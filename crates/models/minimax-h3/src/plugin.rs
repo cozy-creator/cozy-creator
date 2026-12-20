@@ -25,7 +25,7 @@ use cozy_plugin_spec::{
     entrypoint_spec,
 };
 use serde_json::Value;
-use strassen::adapter::{AttentionPolicy, InferenceProfile};
+use strassen::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::toolkit::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
@@ -33,12 +33,14 @@ use strassen::toolkit::plan::{
     DryRunTape, WorkspaceQuery, WorkspaceResolution, WorkspaceResolver,
 };
 use strassen::{DenoiseGeometry, QuantLane, SmArch, WeightLoader};
+use strassen_model::plugin::DryRunOptions;
 use strassen_model::{
     CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result as ModelResult, RunCtx, VARIANT_NAME_RESOURCE_KEY, WarmSessionKeySpec, WeightSlots,
 };
 
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
+use crate::orbit::{ORBIT_GENERATED_FRAMES, OrbitLoopMode};
 use crate::plates::H3AdapterKind;
 use crate::plugin_video_exec::{
     MinimaxH3Session, emit_minimax_h3_output,
@@ -48,12 +50,15 @@ use crate::plugin_video_exec::{
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
 use crate::plugin_video_req::{
-    MinimaxH3PreparedRequest, parse_minimax_h3_wire_request, wire_fields_for_h3_entrypoint,
+    H3_DEFAULT_FULL_STEPS, H3_DEFAULT_TURBO_STEPS, MinimaxH3PreparedRequest,
+    parse_minimax_h3_wire_request, resolve_canvas_from_media_dims, wire_fields_for_h3_entrypoint,
 };
-use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry};
+use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry, clip_latent_frames, clip_size};
 use crate::{
-    H3_AUDIO_SAMPLING_RATE, H3ActivationStripeConfig, H3DualSchedule, H3SequenceGeometry,
-    KeyframeAnchor, MinimaxH3Config, MinimaxH3Model, MinimaxH3Variant,
+    H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_MIN_FRAMES, H3_PATCH_SIZE,
+    H3_VAE_SPATIAL_COMPRESSION, H3ActivationStripeConfig, H3DualSchedule, H3SequenceGeometry,
+    KeyframeAnchor, MinimaxH3Config, MinimaxH3Model, MinimaxH3Variant, align_num_frames,
+    audio_latent_num_frames, video_latent_num_frames,
 };
 
 // ============================================================================
@@ -695,6 +700,170 @@ const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
     include_in_warm_key: false,
 }];
 
+fn build_h3_geometry_and_segments_for_dry_run(
+    width: u32, height: u32, frames: u32, text_tokens: usize,
+    keyframe_anchors: Vec<KeyframeAnchor>, ref_entries: &[RefLayoutEntry],
+) -> ModelResult<(H3SequenceGeometry, Vec<RefSegmentMeta>)> {
+    let (w, h, f) = ((width.max(32) / 32) * 32, (height.max(32) / 32) * 32, frames.max(H3_MIN_FRAMES));
+    let mut h3_geom = H3SequenceGeometry::build(w, h, f, text_tokens.max(1), keyframe_anchors)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    if ref_entries.is_empty() {
+        let segs = build_ref_segments_from_geometry(&h3_geom);
+        return Ok((h3_geom, segs));
+    }
+    let (ph, pw) = (H3_PATCH_SIZE[1].max(1) as usize, H3_PATCH_SIZE[2].max(1) as usize);
+    let (mut extra_vis, mut extra_aud) = (0usize, 0usize);
+    for entry in ref_entries {
+        if let Some([t, hl, wl]) = entry.visual_shape {
+            extra_vis += (t as usize) * ((hl as usize) / ph) * ((wl as usize) / pw);
+        }
+        extra_aud += entry.audio_rows;
+    }
+    let (base_aud, base_vid) = (h3_geom.audio_tokens, h3_geom.target_video_tokens);
+    h3_geom.condition_video_tokens += extra_vis;
+    h3_geom.audio_start += extra_vis;
+    h3_geom.audio_tokens += extra_aud;
+    h3_geom.video_start += extra_vis + extra_aud;
+    h3_geom.total_tokens += extra_vis + extra_aud;
+    h3_geom.protected_prefix = h3_geom.text_tokens + h3_geom.condition_video_tokens + h3_geom.audio_tokens;
+    let mut segs = build_ref_segments_from_entries(h3_geom.text_tokens, ref_entries, H3_PATCH_SIZE[1], H3_PATCH_SIZE[2], 0, 0);
+    let mut offset: usize = segs.iter().map(|s| s.token_len).sum();
+    for &anchor in &h3_geom.keyframe_anchors {
+        let role_tag = match anchor { KeyframeAnchor::First => H3_ROLE_KEYFRAME_FIRST, KeyframeAnchor::Last => H3_ROLE_KEYFRAME_LAST };
+        segs.push(RefSegmentMeta { role_tag, token_len: h3_geom.rows_per_frame, start_offset: offset });
+        offset += h3_geom.rows_per_frame;
+    }
+    if base_aud > 0 { segs.push(RefSegmentMeta { role_tag: H3_ROLE_TARGET_AUDIO, token_len: base_aud, start_offset: offset }); offset += base_aud; }
+    if base_vid > 0 { segs.push(RefSegmentMeta { role_tag: H3_ROLE_TARGET_VIDEO, token_len: base_vid, start_offset: offset }); }
+    Ok((h3_geom, segs))
+}
+
+struct ResolvedH3DryRunPlan {
+    requested_trunk: Option<MinimaxH3Variant>,
+    geom: H3SequenceGeometry,
+    segs: Vec<RefSegmentMeta>,
+    sched: H3DualSchedule,
+    attn_policy: Option<AttentionPolicy>,
+    has_active_loras: bool,
+}
+
+fn h3_latent_hw(width: u32, height: u32) -> (u32, u32) {
+    ((height.max(32) / H3_VAE_SPATIAL_COMPRESSION).max(H3_PATCH_SIZE[1]),
+     (width.max(32) / H3_VAE_SPATIAL_COMPRESSION).max(H3_PATCH_SIZE[2]))
+}
+
+fn h3_audio_rows(frames: u32) -> usize {
+    (audio_latent_num_frames(frames.max(H3_MIN_FRAMES)) as usize) * (H3_AUDIO_CHANNELS as usize)
+}
+
+fn resolve_h3_dry_run_plan(
+    arch: SmArch, geom: &DenoiseGeometry, weights: &WeightSlots,
+    prepared: Option<&PreparedInvocation>, options: &DryRunOptions, ctx_has_loras: bool,
+) -> ModelResult<ResolvedH3DryRunPlan> {
+    let text_tokens = (geom.text_tokens as usize).max(1);
+    let base_lora = options.has_active_loras() || ctx_has_loras;
+    let resolve_policy = |workload: ModelWorkload, def_prof: InferenceProfile, req_be| -> ModelResult<Option<AttentionPolicy>> {
+        if options.attn_policy.is_some() { return Ok(None); }
+        let base = AttentionPolicy::from_table(workload, options.profile.unwrap_or(def_prof), arch);
+        Ok(Some(match options.attention_backend.or(req_be) {
+            Some(be) => base.with_validated_backend(be, arch).map_err(|e| ModelError::InvalidInput(e.to_string()))?,
+            None => base,
+        }))
+    };
+
+    if let Some(req) = prepared.and_then(|p| p.request.downcast_ref::<MinimaxH3PreparedRequest>()) {
+        match req {
+            MinimaxH3PreparedRequest::Standard(r) => {
+                let mut keyframes = Vec::new();
+                if r.first_frame.is_some() { keyframes.push(KeyframeAnchor::First); }
+                if r.last_frame.is_some() { keyframes.push(KeyframeAnchor::Last); }
+                let mut refs = Vec::new();
+                for ref_in in &r.references {
+                    match ref_in.kind {
+                        RefKind::Image => {
+                            let (iw, ih) = ref_in.source.probe_image_dimensions().unwrap_or((r.width, r.height));
+                            let (rw, rh) = resolve_canvas_from_media_dims(iw, ih).unwrap_or((r.width, r.height));
+                            let (lh, lw) = h3_latent_hw(rw, rh);
+                            refs.push(RefLayoutEntry::image(lh, lw));
+                        }
+                        RefKind::Video => {
+                            let (vw, vh) = ref_in.source.probe_video_dimensions().unwrap_or((r.width, r.height));
+                            let (mh, mw) = clip_size(vw, vh, false).unwrap_or((r.height, r.width));
+                            let fc = ref_in.source.probe_video_24fps_frame_count().map(|(c, _)| c as u32).unwrap_or(H3_MIN_FRAMES);
+                            let (lh, lw) = h3_latent_hw(mw, mh);
+                            let aud = if ref_in.has_audio == Some(true) { h3_audio_rows(fc) } else { 0 };
+                            refs.push(RefLayoutEntry::video(clip_latent_frames(fc).unwrap_or(5), lh, lw, aud));
+                        }
+                        RefKind::Audio => refs.push(RefLayoutEntry::audio(h3_audio_rows(r.num_frames))),
+                    }
+                }
+                if let Some(ref guide) = r.guide_video {
+                    let (vw, vh) = guide.probe_video_dimensions().unwrap_or((r.width, r.height));
+                    let (gh, gw) = clip_size(vw, vh, true).unwrap_or((r.height, r.width));
+                    let t_lat = video_latent_num_frames(align_num_frames(r.num_frames.max(H3_MIN_FRAMES)).unwrap_or(H3_MIN_FRAMES)).unwrap_or(5);
+                    let (lh, lw) = h3_latent_hw(gw, gh);
+                    refs.push(RefLayoutEntry::video(t_lat, lh, lw, 0));
+                }
+                for (carry_f, carry_a) in r.continuation.as_ref().map(|c| (c.carry_frames, c.carry_audio)).into_iter()
+                    .chain(r.pickup.as_ref().map(|p| (p.carry_frames, true)))
+                {
+                    let aligned = align_num_frames(carry_f.max(H3_MIN_FRAMES)).unwrap_or(H3_MIN_FRAMES);
+                    let (lh, lw) = h3_latent_hw(r.width, r.height);
+                    refs.push(RefLayoutEntry::context(Some([video_latent_num_frames(aligned).unwrap_or(5), lh, lw]), if carry_a { h3_audio_rows(aligned) } else { 0 }));
+                }
+                let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(r.width, r.height, r.num_frames, text_tokens, keyframes, &refs)?;
+                let sched = H3DualSchedule::build(r.steps, r.turbo).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                let wl = if r.turbo { ModelWorkload::H3Turbo } else { ModelWorkload::H3Regular };
+                return Ok(ResolvedH3DryRunPlan {
+                    requested_trunk: Some(r.target_trunk()), geom: h3_geom, segs, sched,
+                    attn_policy: resolve_policy(wl, r.profile, r.attention_backend)?,
+                    has_active_loras: base_lora || r.turbo || r.plate.is_some() || !r.loras.is_empty(),
+                });
+            }
+            MinimaxH3PreparedRequest::Orbit(o) => {
+                let mut keyframes = vec![KeyframeAnchor::First];
+                if o.loop_mode == OrbitLoopMode::Pinned { keyframes.push(KeyframeAnchor::Last); }
+                let (iw, ih) = o.subject.probe_image_dimensions().unwrap_or((o.width, o.height));
+                let (rw, rh) = resolve_canvas_from_media_dims(iw, ih).unwrap_or((o.width, o.height));
+                let (lh, lw) = h3_latent_hw(rw, rh);
+                let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(o.width, o.height, ORBIT_GENERATED_FRAMES, text_tokens, keyframes, &[RefLayoutEntry::image(lh, lw)])?;
+                let steps = if o.turbo { H3_DEFAULT_TURBO_STEPS } else { H3_DEFAULT_FULL_STEPS };
+                let sched = H3DualSchedule::build(steps, o.turbo).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                let wl = if o.turbo { ModelWorkload::H3Turbo } else { ModelWorkload::H3Regular };
+                return Ok(ResolvedH3DryRunPlan {
+                    requested_trunk: Some(MinimaxH3Variant::Ref2va), geom: h3_geom, segs, sched,
+                    attn_policy: resolve_policy(wl, InferenceProfile::Fast, None)?, has_active_loras: true,
+                });
+            }
+            MinimaxH3PreparedRequest::Upscale(u) => {
+                let (comp_h, comp_w, _) = u.resolution.canonical_16_9();
+                let frames = u.video.probe_video_24fps_frame_count().map(|(c, _)| c as u32).unwrap_or(H3_MIN_FRAMES);
+                let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(comp_w, comp_h, frames, text_tokens, Vec::new(), &[])?;
+                let (dense_opt, _) = u.preset.dense_and_tau();
+                let mut sched = H3DualSchedule::build(4, false).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                sched.sol_dense_steps = dense_opt.unwrap_or(4);
+                return Ok(ResolvedH3DryRunPlan {
+                    requested_trunk: Some(MinimaxH3Variant::Fl2va), geom: h3_geom, segs, sched,
+                    attn_policy: resolve_policy(ModelWorkload::H3Regenerate, u.profile, u.attention_backend)?,
+                    has_active_loras: base_lora || weights.checkpoint("regenerate_lora").is_some(),
+                });
+            }
+        }
+    }
+
+    let (w, h) = ((geom.width.max(32) / 32) * 32, (geom.height.max(32) / 32) * 32);
+    let ref_count = (geom.reference_tokens as usize).min(crate::ref2va::H3_MAX_REFERENCES);
+    let (lh, lw) = h3_latent_hw(w, h);
+    let refs = vec![RefLayoutEntry::image(lh, lw); ref_count];
+    let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(w, h, geom.frames, text_tokens, Vec::new(), &refs)?;
+    let sched = H3DualSchedule::pdd8_turbo().map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    Ok(ResolvedH3DryRunPlan {
+        requested_trunk: (ref_count > 0).then_some(MinimaxH3Variant::Ref2va), geom: h3_geom, segs, sched,
+        attn_policy: resolve_policy(ModelWorkload::H3Turbo, InferenceProfile::Fast, None)?,
+        has_active_loras: base_lora,
+    })
+}
+
 impl ModelPlugin for MinimaxH3Plugin {
     type Inputs = MinimaxH3Inputs;
 
@@ -706,66 +875,41 @@ impl ModelPlugin for MinimaxH3Plugin {
         &[&cozy_model_catalog::models::orbit::SPEC]
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
+    fn dry_run_step(&self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots) -> ModelResult<()> {
+        self.dry_run_step_for_prepared(ctx, geom, weights, None, &DryRunOptions::default())
+    }
+
+    fn dry_run_step_for_prepared(
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+        prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
     ) -> ModelResult<()> {
-        let cfg = weights
-            .resource::<MinimaxH3Config>("transformer_config")
-            .map(|c| (*c).clone())
-            .or_else(|| {
-                let ck = weights
-                    .checkpoint("primary")
-                    .or_else(|| weights.checkpoint("transformer"))
-                    .or_else(|| weights.checkpoint("model"))?;
-                let comp = ck
-                    .component("transformer")
-                    .or_else(|_| ck.component("transformer_ref"))
-                    .ok()?;
-                MinimaxH3Config::from_component(comp).ok()
-            })
-            .unwrap_or_else(|| self.config.clone());
-        let comp_name = if weights
-            .checkpoint("primary")
-            .or_else(|| weights.checkpoint("transformer"))
-            .is_some_and(|ck| {
-                ck.header().component("transformer").is_none()
-                    && ck.header().component("transformer_ref").is_some()
-            }) {
-            "transformer_ref"
-        } else {
-            "transformer"
+        let plan = resolve_h3_dry_run_plan(ctx.engine().arch(), geom, weights, prepared, options, !ctx.loras().is_empty())?;
+        if let Some(attn_policy) = plan.attn_policy { let _ = ctx.replace_attn_policy(attn_policy); }
+        let selected_ck = plan.requested_trunk
+            .and_then(|t| select_minimax_h3_checkpoints_from_weights(weights, t).primary)
+            .or_else(|| weights.checkpoint("primary").or_else(|| weights.checkpoint("transformer")).or_else(|| weights.checkpoint("model")).cloned());
+        let comp_name = match (selected_ck.as_ref(), plan.requested_trunk) {
+            (Some(ck), Some(t)) => resolve_effective_trunk(ck, t).0,
+            (Some(ck), None) if ck.header().component("transformer").is_none() && ck.header().component("transformer_ref").is_some() => "transformer_ref",
+            _ => "transformer",
         };
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["primary", "transformer", "model"],
-            comp_name,
-        )?;
-        let w = (geom.width.max(32) / 32) * 32;
-        let h = (geom.height.max(32) / 32) * 32;
-        let frames = geom.frames.max(22);
-        let text_tokens = (geom.text_tokens as usize).max(1);
-        let h3_geom = H3SequenceGeometry::build(w, h, frames, text_tokens, vec![])
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        let segs = build_ref_segments_from_geometry(&h3_geom);
-        let sched = H3DualSchedule::pdd8_turbo()
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let cfg = weights.resource::<MinimaxH3Config>("transformer_config").map(|c| (*c).clone())
+            .or_else(|| selected_ck.as_ref().and_then(|ck| ck.component(comp_name).or_else(|_| ck.component("transformer")).or_else(|_| ck.component("transformer_ref")).ok()).and_then(|c| MinimaxH3Config::from_component(c).ok()))
+            .unwrap_or_else(|| self.config.clone());
+        let loader = if let Some(ck) = selected_ck.as_ref() && ck.header().component(comp_name).is_some() {
+            WeightLoader::dry_run_from_checkpoint(ck, comp_name, ctx.engine())?
+        } else {
+            strassen_model::dry_run_weight_loader(ctx.engine(), weights, &["primary", "transformer", "model"], comp_name)?
+        };
         let model = MinimaxH3Model::new(cfg.clone());
         let stripe = self.stripe_override.or_else(|| {
-            if ctx.world_size() > 1 {
-                None
-            } else {
-                model.recommended_activation_striping(
-                    Some(ctx.vram_budget_bytes()),
-                    h3_geom.total_tokens,
-                )
-            }
+            (ctx.world_size() <= 1)
+                .then(|| crate::runner::effective_striping_budget_bytes(ctx.vram_budget_bytes(), plan.has_active_loras))
+                .flatten()
+                .and_then(|b| model.recommended_activation_striping(Some(b), plan.geom.total_tokens))
         });
         let mut h3_weights = crate::runner::MinimaxH3Weights::load(&cfg, &loader)?;
-        h3_weights.run_dry_run_step(ctx, &h3_geom, &segs, &sched, stripe, 0)?;
+        h3_weights.run_dry_run_step(ctx, &plan.geom, &plan.segs, &plan.sched, stripe, 0)?;
         Ok(())
     }
 
@@ -2011,5 +2155,52 @@ mod tests {
             "expected honest StepVerifier failure, got: {err}"
         );
         pipe.set_step_verifier_override(None);
+    }
+
+    #[test]
+    fn minimax_h3_dry_run_reflects_keyframes_references_loras_and_vram_budgets() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let (plugin, meta, slots, ws) = (MinimaxH3Plugin::new(), PrepareMeta::default(), WeightSlots::new(), h3_default_workspace_resolver(None));
+        let tape_for = |prep: &PreparedInvocation, opts: &DryRunOptions| {
+            ModelPlugin::build_dry_run_tape_with_options(&plugin, SmArch::Sm89, 1, 0, &prep.geometry.unwrap(), &slots, Some(prep), opts).unwrap()
+        };
+        let opts_32g = DryRunOptions::default().with_vram_budget_bytes(32 * GIB);
+
+        // (a) Reference + keyframe input expands packed sequence & op tape vs text-only baseline.
+        let prep_base = plugin.prepare_wire("generate", json!({"prompt": "ocean waves", "duration_s": 5, "turbo": false}), &meta).unwrap();
+        let prep_ref = plugin.prepare_wire("generate", json!({
+            "prompt": "ocean waves", "duration_s": 5, "turbo": false,
+            "first_frame": "sha256:0000000000000000000000000000000000000000000000000000000000000001",
+            "last_frame": "sha256:0000000000000000000000000000000000000000000000000000000000000002",
+            "references": [{"kind": "image", "file": "sha256:0000000000000000000000000000000000000000000000000000000000000003"}],
+        }), &meta).unwrap();
+        let (t_base, t_ref) = (tape_for(&prep_base, &opts_32g), tape_for(&prep_ref, &opts_32g));
+        assert!(t_ref.persistent_bytes > t_base.persistent_bytes && t_ref.ops.len() > t_base.ops.len());
+        assert_ne!(t_ref.op_sequence_fingerprint(), t_base.op_sequence_fingerprint());
+
+        // (b) Active LoRA / Turbo adapter flips striping at boundary budget and switches step 10 -> 4.
+        let prep_15f = plugin.prepare_wire("generate", json!({"prompt": "long shot", "duration_s": 15, "turbo": false}), &meta).unwrap();
+        let prep_15t = plugin.prepare_wire("generate", json!({"prompt": "long shot", "duration_s": 15, "turbo": true}), &meta).unwrap();
+        let g15 = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
+        let boundary = MinimaxH3Model::fl2va().estimate_activation_bytes_chunked(1, g15.total_tokens, None) + 4 * GIB + 768 * MIB;
+        let t_no_lora = tape_for(&prep_15f, &DryRunOptions::default().with_vram_budget_bytes(boundary));
+        let t_lora = tape_for(&prep_15f, &DryRunOptions::default().with_vram_budget_bytes(boundary).with_has_active_loras(true));
+        let t_turbo = tape_for(&prep_15t, &DryRunOptions::default().with_vram_budget_bytes(boundary));
+        let (p_no, p_lo, p_tu) = (DevicePrepPlan::prepare(&t_no_lora, &ws, 1), DevicePrepPlan::prepare(&t_lora, &ws, 1), DevicePrepPlan::prepare(&t_turbo, &ws, 1));
+        assert!(p_lo.activation_peak_bytes < p_no.activation_peak_bytes && p_tu.activation_peak_bytes < p_no.activation_peak_bytes);
+        let tstep = |t: &DryRunTape| t.ops.iter().find_map(|o| match &o.dynamic_bound {
+            Some(strassen::plan::DynamicBound::RegimeTransition { transition_step, .. }) => Some(*transition_step), _ => None,
+        });
+        assert_eq!((tstep(&t_no_lora), tstep(&t_turbo)), (Some(10), Some(4)));
+
+        // (c) 6 GiB (striped) vs 32 GiB (full-sequence) on 15s 768p.
+        let p_6g = DevicePrepPlan::prepare(&tape_for(&prep_15t, &DryRunOptions::default().with_vram_budget_bytes(6 * GIB)), &ws, 1);
+        let p_32g = DevicePrepPlan::prepare(&tape_for(&prep_15t, &opts_32g), &ws, 1);
+        assert!(p_6g.activation_peak_bytes < p_32g.activation_peak_bytes);
+        let c6 = [DeviceRankCapacity { rank: 0, total_bytes: Some(6 * GIB), usable_bytes: Some(6 * GIB) }];
+        let c32 = [DeviceRankCapacity { rank: 0, total_bytes: Some(32 * GIB), usable_bytes: Some(32 * GIB) }];
+        assert!(p_6g.check_admission(&c6).is_ok() && p_32g.check_admission(&c32).is_ok());
+        assert!(matches!(p_32g.check_admission(&c6), Err(AdmissionError::ImpossibleRequest { .. })));
     }
 }

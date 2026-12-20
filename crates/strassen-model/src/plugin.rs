@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use cozy_plugin_spec::{InputFieldSpec, ModelInputs, ModelOutput, ModelSpec, StagedInputs};
 use serde_json::Value;
-use strassen::adapter::{InferenceProfile, LoraSet};
+use strassen::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::engine::ProcessGroup;
 use strassen::plan::DryRunTape;
 use strassen::{DenoiseGeometry, Engine, QuantLane, SmArch, StepCtx, WeightLoader};
@@ -249,25 +249,71 @@ pub fn dry_run_weight_loader(
     )
 }
 
-/// Record a Stage-1 [`DryRunTape`] (`cr-415`) by running `f` on a fresh values-free
-/// [`Engine::dry_run`] + [`StepCtx::with_engine`] (with simulated multi-rank Ulysses
-/// [`ProcessGroup`] when `world_size > 1`) and finalizing [`Engine::finish_dry_run_tape`].
-pub fn record_dry_run_tape(
+/// Effective runtime execution options threaded into Stage-1 [`DryRunTape`] recording so
+/// admission uses the same VRAM budget, quant/attention policies, and LoRAs as live execution.
+#[derive(Debug, Clone)]
+pub struct DryRunOptions {
+    pub vram_budget_bytes: Option<u64>,
+    pub quant_policy: QuantPolicy,
+    pub attn_policy: Option<AttentionPolicy>,
+    pub loras: Arc<LoraSet>,
+    pub has_active_loras: bool,
+    pub profile: Option<InferenceProfile>,
+    pub attention_backend: Option<AttentionBackend>,
+}
+
+impl Default for DryRunOptions {
+    fn default() -> Self {
+        Self {
+            vram_budget_bytes: None, quant_policy: QuantPolicy::auto(), attn_policy: None,
+            loras: LoraSet::empty_arc(), has_active_loras: false, profile: None, attention_backend: None,
+        }
+    }
+}
+
+impl DryRunOptions {
+    pub fn with_vram_budget_bytes(mut self, bytes: u64) -> Self { self.vram_budget_bytes = (bytes > 0).then_some(bytes); self }
+    pub fn with_quant_policy(mut self, policy: QuantPolicy) -> Self { self.quant_policy = policy; self }
+    pub fn with_attn_policy(mut self, policy: AttentionPolicy) -> Self { self.attn_policy = Some(policy); self }
+    pub fn with_loras(mut self, loras: Arc<LoraSet>) -> Self { self.has_active_loras |= !loras.is_empty(); self.loras = loras; self }
+    pub fn with_has_active_loras(mut self, active: bool) -> Self { self.has_active_loras = active; self }
+    pub fn with_profile(mut self, profile: InferenceProfile) -> Self { self.profile = Some(profile); self }
+    pub fn with_attention_backend(mut self, backend: Option<AttentionBackend>) -> Self { self.attention_backend = backend; self }
+    #[inline] pub fn has_active_loras(&self) -> bool { self.has_active_loras || !self.loras.is_empty() }
+}
+
+/// Record a Stage-1 [`DryRunTape`] (`cr-415`) on a values-free [`Engine::dry_run`] + [`StepCtx`]
+/// configured with exact logical `(world_size, rank)` and [`DryRunOptions`].
+pub fn record_dry_run_tape_with_options(
     label: &str,
     arch: SmArch,
     world_size: usize,
     rank: usize,
+    options: &DryRunOptions,
     f: impl FnOnce(&mut StepCtx) -> Result<()>,
 ) -> Result<DryRunTape> {
-    let engine = Engine::dry_run(arch, world_size, rank);
-    engine.set_dry_run_label(label);
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024)?;
-    if world_size > 1 {
-        ctx = ctx.with_dist(ProcessGroup::simulated_cpu(world_size, rank)?);
+    let eff_world = world_size.max(1);
+    if rank >= eff_world {
+        return Err(ModelError::InvalidInput(format!("dry-run rank {rank} out of range for world_size {eff_world}")));
     }
+    let engine = Engine::dry_run(arch, eff_world, rank);
+    engine.set_dry_run_label(label);
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024)?
+        .with_quant_policy(options.quant_policy.clone())
+        .with_loras(Arc::clone(&options.loras));
+    if let Some(ref attn) = options.attn_policy { ctx = ctx.with_attn_policy(attn.clone()); }
+    if let Some(budget) = options.vram_budget_bytes.filter(|&b| b > 0) { ctx = ctx.with_vram_budget_bytes(budget); }
+    if eff_world > 1 { ctx = ctx.with_dist(ProcessGroup::simulated_cpu(eff_world, rank)?); }
     ctx.begin_step();
     f(&mut ctx)?;
     Ok(engine.finish_dry_run_tape()?)
+}
+
+/// Record a Stage-1 [`DryRunTape`] (`cr-415`) using default [`DryRunOptions`].
+pub fn record_dry_run_tape(
+    label: &str, arch: SmArch, world_size: usize, rank: usize, f: impl FnOnce(&mut StepCtx) -> Result<()>,
+) -> Result<DryRunTape> {
+    record_dry_run_tape_with_options(label, arch, world_size, rank, &DryRunOptions::default(), f)
 }
 
 /// Strongly-typed model execution contract implemented by every migrated model crate.
@@ -467,19 +513,32 @@ pub trait ModelPlugin: Send + Sync {
         ))))
     }
 
+    /// Execute one dry-run step with optional prepared request and [`DryRunOptions`].
+    fn dry_run_step_for_prepared(
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+        _prepared: Option<&PreparedInvocation>, _options: &DryRunOptions,
+    ) -> Result<()> {
+        self.dry_run_step(ctx, geom, weights)
+    }
+
+    /// Record a Stage-1 [`DryRunTape`] (`cr-415`) with logical `(world_size, rank)`, optional
+    /// prepared request, and effective [`DryRunOptions`].
+    #[allow(clippy::too_many_arguments)]
+    fn build_dry_run_tape_with_options(
+        &self, arch: SmArch, world_size: usize, rank: usize, geom: &DenoiseGeometry,
+        weights: &WeightSlots, prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
+    ) -> Result<DryRunTape> {
+        record_dry_run_tape_with_options(self.spec().family, arch, world_size, rank, options, |ctx| {
+            self.dry_run_step_for_prepared(ctx, geom, weights, prepared, options)
+        })
+    }
+
     /// Record a Stage-1 [`DryRunTape`] (`cr-415`) by running [`Self::dry_run_step`] on an
     /// [`Engine::dry_run`] + [`StepCtx::with_engine`] and calling [`Engine::finish_dry_run_tape`].
     fn build_dry_run_tape(
-        &self,
-        arch: SmArch,
-        world_size: usize,
-        rank: usize,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
+        &self, arch: SmArch, world_size: usize, rank: usize, geom: &DenoiseGeometry, weights: &WeightSlots,
     ) -> Result<DryRunTape> {
-        record_dry_run_tape(self.spec().family, arch, world_size, rank, |ctx| {
-            self.dry_run_step(ctx, geom, weights)
-        })
+        self.build_dry_run_tape_with_options(arch, world_size, rank, geom, weights, None, &DryRunOptions::default())
     }
 }
 
@@ -609,6 +668,19 @@ pub trait ErasedModelPlugin: Send + Sync {
         geom: &DenoiseGeometry,
         weights: &WeightSlots,
     ) -> Result<()>;
+
+    /// Execute one dry-run step with optional prepared request and [`DryRunOptions`].
+    fn dry_run_step_for_prepared(
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+        prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
+    ) -> Result<()>;
+
+    /// Record a Stage-1 [`DryRunTape`] with logical `(world_size, rank)`, prepared request, and options.
+    #[allow(clippy::too_many_arguments)]
+    fn build_dry_run_tape_with_options(
+        &self, arch: SmArch, world_size: usize, rank: usize, geom: &DenoiseGeometry,
+        weights: &WeightSlots, prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
+    ) -> Result<DryRunTape>;
 
     /// Record a Stage-1 [`DryRunTape`] (`cr-415`) via [`Self::dry_run_step`] on [`Engine::dry_run`].
     fn build_dry_run_tape(
@@ -753,6 +825,20 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         weights: &WeightSlots,
     ) -> Result<()> {
         ModelPlugin::dry_run_step(self, ctx, geom, weights)
+    }
+
+    fn dry_run_step_for_prepared(
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+        prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
+    ) -> Result<()> {
+        ModelPlugin::dry_run_step_for_prepared(self, ctx, geom, weights, prepared, options)
+    }
+
+    fn build_dry_run_tape_with_options(
+        &self, arch: SmArch, world_size: usize, rank: usize, geom: &DenoiseGeometry,
+        weights: &WeightSlots, prepared: Option<&PreparedInvocation>, options: &DryRunOptions,
+    ) -> Result<DryRunTape> {
+        ModelPlugin::build_dry_run_tape_with_options(self, arch, world_size, rank, geom, weights, prepared, options)
     }
 
     fn build_dry_run_tape(
