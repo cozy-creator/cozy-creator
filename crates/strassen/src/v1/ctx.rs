@@ -552,6 +552,11 @@ impl StepTelemetry {
 #[must_use]
 pub(crate) struct VerifiedOpGuard<'a>(Option<&'a StepCtx>);
 
+struct DryRunScopeGuard { engine: Arc<Engine>, arena_id: u64, epoch: u64 }
+impl Drop for DryRunScopeGuard {
+    fn drop(&mut self) { self.engine.dry_run_release_epoch(self.arena_id, self.epoch); }
+}
+
 impl Drop for VerifiedOpGuard<'_> {
     fn drop(&mut self) {
         if let Some(ctx) = self.0 {
@@ -793,7 +798,7 @@ impl StepCtx {
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
         let _ = self.engine.bind_current_thread_context();
-        self.engine.dry_run_begin_step();
+        self.engine.dry_run_reset_arena(self.scratch.arena_id());
         let step = self.scratch.begin_step();
         if self.ensure_scratch_slab_materialized().is_ok() {
             self.engine
@@ -811,6 +816,7 @@ impl StepCtx {
     /// Reset scratch bump cursor to `0`, invalidate all prior scratch epochs, and clear
     /// [`QuantActCache`] cleanly without incrementing `step_index`.
     pub fn reset_scratch(&self) -> u64 {
+        self.engine.dry_run_reset_arena(self.scratch.arena_id());
         let epoch = self.scratch.reset_scratch();
         self.record_timeline_event("reset_scratch", None);
         epoch
@@ -867,7 +873,7 @@ impl StepCtx {
                 Ok(())
             })?;
         self.with_verifier(|v| v.observe_scratch_cursor(alloc.byte_offset.saturating_add(alloc.aligned_bytes)));
-        let alias_group = self.engine.dry_run_alloc_scratch(shape.as_slice(), dtype, alloc.epoch);
+        let alias_group = self.engine.dry_run_alloc_scratch(alloc.arena_id, alloc.aligned_bytes as u64, alloc.epoch);
         Ok(Tensor::from_scratch(alloc.arena_id, alloc.byte_offset, alloc.byte_len, alloc.epoch, shape, dtype, self.scratch.tracker())?.with_alias_group(alias_group))
     }
 
@@ -913,12 +919,10 @@ impl StepCtx {
     /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
-        let guard = self.scratch.enter_scope();
-        let scope_epoch = guard.epoch();
+        let (guard, dry_guard) = self.enter_scope_with_dry_run();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop(guard);
-        self.engine.dry_run_release_epoch(scope_epoch);
+        drop((guard, dry_guard));
         self.record_timeline_event("scope_exit", None);
         res
     }
@@ -926,14 +930,19 @@ impl StepCtx {
     /// Mutable variant of [`Self::scope`] allowing [`Self::no_graph`] calls inside a lexical
     /// scratch scope while still rewinding every temporary allocation on exit or panic.
     pub fn scope_mut<R>(&mut self, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
-        let guard = self.scratch.enter_scope();
-        let scope_epoch = guard.epoch();
+        let (guard, dry_guard) = self.enter_scope_with_dry_run();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop(guard);
-        self.engine.dry_run_release_epoch(scope_epoch);
+        drop((guard, dry_guard));
         self.record_timeline_event("scope_exit", None);
         res
+    }
+
+    fn enter_scope_with_dry_run(&self) -> (Scope, DryRunScopeGuard) {
+        let guard = self.scratch.enter_scope();
+        let (arena_id, epoch) = (self.scratch.arena_id(), guard.epoch());
+        self.engine.dry_run_enter_scope(arena_id, epoch);
+        (guard, DryRunScopeGuard { engine: Arc::clone(&self.engine), arena_id, epoch })
     }
 
     /// Declare an explicit worst-case dynamic memory bound inside a model forward pass
@@ -941,6 +950,23 @@ impl StepCtx {
     #[inline]
     pub fn declare_dynamic_bound(&self, bound: DynamicBound) {
         if self.engine.is_dry_run() { self.engine.dry_run_declare_dynamic_bound(bound); }
+    }
+
+    /// Execute `f` inside an explicitly scoped [`crate::toolkit::plan::DynamicRegion`] on
+    /// [`Engine::dry_run`] (zero-cost no-op on live execution backends).
+    pub fn dynamic_region<R>(&self, bound: DynamicBound, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
+        let start_op = self.engine.dry_run_op_len();
+        let res = f(self);
+        if let Some(s) = start_op { self.engine.dry_run_record_dynamic_region(bound, s); }
+        res
+    }
+
+    /// Mutable variant of [`Self::dynamic_region`].
+    pub fn dynamic_region_mut<R>(&mut self, bound: DynamicBound, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
+        let start_op = self.engine.dry_run_op_len();
+        let res = f(self);
+        if let Some(s) = start_op { self.engine.dry_run_record_dynamic_region(bound, s); }
+        res
     }
 
     /// Record one virtual op onto the active [`DryRunTape`] when running on [`Engine::dry_run`].
@@ -967,7 +993,7 @@ impl StepCtx {
     /// Finalize & detach the active [`StepVerifier`] against real unclamped `ScratchArena` + `varena` peaks.
     pub fn finish_step_verification(&self) -> std::result::Result<StepVerificationReport, VerificationFailure> {
         let Some(mut v) = self.detach_step_verifier() else {
-            return Err(VerificationFailure { planned_bytes: 0, observed_bytes: 0, op_mismatch: Some("no StepVerifier attached to StepCtx".into()) });
+            return Err(VerificationFailure::detached("no StepVerifier attached to StepCtx"));
         };
         v.finish_with_observed(self.scratch.high_water_bytes() as u64, self.engine.observed_varena_persistent_bytes())
     }
@@ -1243,23 +1269,31 @@ impl StepCtx {
     ) -> Result<Tensor> {
         struct ScopedOutRollback<'a> {
             arena: &'a ScratchArena,
+            engine: &'a Engine,
             pre_cursor: usize,
+            out_alias_group: Option<u64>,
             armed: bool,
         }
         impl Drop for ScopedOutRollback<'_> {
             fn drop(&mut self) {
                 if self.armed {
                     self.arena.rewind_cursor(self.pre_cursor);
+                    if let Some(ag) = self.out_alias_group {
+                        self.engine.dry_run_release_alias(ag);
+                    }
                 }
             }
         }
 
         let mut rollback = ScopedOutRollback {
             arena: &self.scratch,
+            engine: &self.engine,
             pre_cursor: self.scratch.cursor(),
+            out_alias_group: None,
             armed: true,
         };
         let mut out = self.alloc(out_shape, dtype)?;
+        rollback.out_alias_group = out.alias_group();
         self.scope(|s| f(s, &mut out))?;
         out.validate_live()?;
         rollback.armed = false;
@@ -2495,5 +2529,106 @@ mod tests {
             nn::add_in_place(s, &mut real_x, &act)
         }).unwrap();
         assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("gelu_tanh")));
+    }
+
+    #[test]
+    fn dry_run_arena_scratch_peak_matches_live_cursor_across_all_lifetime_cases() {
+        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
+        use crate::v1::nn;
+        const MIB: u64 = 1024 * 1024;
+        // [1, 2048, 2048] Bf16 = 8 MiB, [1, 1024, 2048] Bf16 = 4 MiB, [1, 1536, 2048] Bf16 = 6 MiB
+        let check_case = |label: &str, expected_mib: u64, run: fn(&StepCtx) -> Result<()>| {
+            let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+            let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
+            dry_ctx.begin_step();
+            run(&dry_ctx).unwrap();
+            let tape = dry_eng.finish_dry_run_tape().unwrap();
+            let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+            let cpu_eng = Engine::cpu(SmArch::Sm89);
+            let cpu_ctx = StepCtx::with_engine(cpu_eng, 64 * 1024).unwrap();
+            cpu_ctx.begin_step();
+            run(&cpu_ctx).unwrap();
+            let live_hwm = cpu_ctx.scratch().high_water_bytes() as u64;
+
+            assert_eq!(live_hwm, expected_mib * MIB, "{label}: live ScratchArena HWM");
+            assert_eq!(tape.scratch_peak_bytes(), live_hwm, "{label}: dry-run exact scratch peak");
+            assert_eq!(plan.activation_peak_bytes, expected_mib * MIB, "{label}: plan activation peak");
+        };
+
+        // (a) Delayed use: outer 8 MiB + nested 8 MiB temp, outer first read AFTER scope pop -> 16 MiB!
+        check_case("delayed_use", 16, |ctx| {
+            let outer = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
+            ctx.scope(|s| {
+                let _nested = s.alloc([1, 2048, 2048], DType::Bf16)?; // +8 MiB -> 16 MiB live
+                Ok(())
+            })?;
+            let mut dst = ctx.alloc_persistent([1, 2048, 2048], DType::Bf16)?;
+            nn::add_in_place(ctx, &mut dst, &outer)
+        });
+
+        // (b) Untouched root allocation: survives untouched AND across a subsequent begin_step() -> 8 MiB!
+        check_case("untouched_root", 8, |ctx| {
+            let _untouched = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
+            ctx.begin_step();
+            let _smaller = ctx.alloc([1, 1024, 2048], DType::Bf16)?; // 4 MiB after reset -> peak stays 8 MiB
+            Ok(())
+        });
+
+        // (c) Narrowed output/view write: full 8 MiB backing, first write into 1 MiB narrow slice -> 8 MiB!
+        check_case("narrowed_view_write", 8, |ctx| {
+            let full = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
+            let mut slice_1mib = full.narrow(1, 0, 256)?; // 1 MiB view sharing alias_group
+            let src = ctx.alloc_persistent([1, 256, 2048], DType::Bf16)?;
+            nn::add_in_place(ctx, &mut slice_1mib, &src)
+        });
+
+        // (d) Sibling sequential scopes: two sequential 8 MiB scopes reuse cursor -> 8 MiB (NOT 16 MiB)!
+        check_case("sibling_scopes", 8, |ctx| {
+            ctx.scope(|s| s.alloc([1, 2048, 2048], DType::Bf16).map(|_| ()))?;
+            ctx.scope(|s| s.alloc([1, 2048, 2048], DType::Bf16).map(|_| ()))
+        });
+
+        // (e) scoped_out escape: 4 MiB output survives inner 4 MiB temp pop; +6 MiB afterward -> 10 MiB
+        //     (proves both output survival > 8 MiB and inner-temp release < 14 MiB!).
+        check_case("scoped_out_escape", 10, |ctx| {
+            let _out = ctx.scoped_out([1, 1024, 2048], DType::Bf16, |s, _out| {
+                let _inner = s.alloc([1, 1024, 2048], DType::Bf16)?; // 4 + 4 = 8 MiB
+                Ok(())
+            })?;
+            let _after = ctx.alloc([1, 1536, 2048], DType::Bf16)?; // 4 + 6 = 10 MiB
+            Ok(())
+        });
+
+        // (e2) scoped_out error rollback frees the escaped output allocation cleanly -> 8 MiB (NOT 10 MiB)!
+        check_case("scoped_out_rollback", 8, |ctx| {
+            let _ = ctx.scoped_out([1, 1024, 2048], DType::Bf16, |s, _out| {
+                let _inner = s.alloc([1, 1024, 2048], DType::Bf16)?; // 4 + 4 = 8 MiB peak
+                Err(Error::Config("simulated rollback".into()))
+            });
+            let _after = ctx.alloc([1, 1536, 2048], DType::Bf16)?; // 0 + 6 = 6 MiB <= 8 MiB
+            Ok(())
+        });
+
+        // StepCtx::dynamic_region scopes TilePlanBound to inner ops while keeping outer ops strict!
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
+        let x = dry_ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
+        let _ = nn::silu(&dry_ctx, &x).unwrap();
+        dry_ctx.dynamic_region(DynamicBound::TilePlanBound { max_tiles: 4, tile_activation_bytes: 0, spatial_overlap_bytes: 0 }, |c| {
+            let _ = nn::gelu_tanh(c, &x)?;
+            Ok(())
+        }).unwrap();
+        let _ = nn::silu(&dry_ctx, &x).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        let cpu_ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 64 * 1024).unwrap();
+        let cx = cpu_ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        let _ = (nn::silu(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap());
+        assert!(cpu_ctx.finish_step_verification().is_ok());
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        let _ = (nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap()); // missing pre silu!
+        assert!(cpu_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("index 0") && m.contains("silu")));
     }
 }

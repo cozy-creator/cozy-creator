@@ -31,7 +31,7 @@ use crate::v1::adapter::{
     LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
 };
-use crate::toolkit::plan::{DryRunTape, DynamicBound, TapeOp};
+use crate::toolkit::plan::{DryRunTape, DynamicBound, ScratchArenaEvent, TapeOp};
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
 use crate::v1::weights::WeightTensor;
@@ -1610,8 +1610,8 @@ pub(crate) struct DryRunEngineInner {
     tape: DryRunTape,
     next_alias_group: u64,
     scratch_generation: u64,
-    pending_allocs: HashMap<u64, (Vec<usize>, DType, u64)>,
-    epoch_ops: HashMap<u64, Vec<usize>>,
+    arena_slots: HashMap<u64, u64>,
+    next_arena_slot: u64,
     open_pins: HashMap<u64, (String, u64, usize)>,
     next_pin_id: u64,
 }
@@ -1620,19 +1620,25 @@ impl DryRunEngineInner {
     fn new(world_size: usize) -> Self {
         let mut tape = DryRunTape::new("dry-run");
         tape.collective_bytes_per_rank = vec![0; world_size.max(1)];
-        Self { tape, next_alias_group: 1, scratch_generation: 0, pending_allocs: HashMap::new(), epoch_ops: HashMap::new(), open_pins: HashMap::new(), next_pin_id: 1 }
-    }
-    fn flush_pending_alloc(&mut self, ag: u64) {
-        if let Some((shape, dtype, epoch)) = self.pending_allocs.remove(&ag) {
-            let idx = self.tape.record_op(TapeOp::new("alloc", Vec::new(), vec![shape], dtype).with_alias_group(ag));
-            self.epoch_ops.entry(epoch).or_default().push(idx);
+        Self {
+            tape,
+            next_alias_group: 1,
+            scratch_generation: 0,
+            arena_slots: HashMap::new(),
+            next_arena_slot: 0,
+            open_pins: HashMap::new(),
+            next_pin_id: 1,
         }
     }
-    fn close_ops(&mut self, indices: Vec<usize>) {
-        let last = self.tape.ops.len().saturating_sub(1);
-        for idx in indices {
-            if let Some(op) = self.tape.ops.get_mut(idx) && op.release_after_op.is_none() { op.release_after_op = Some(last.max(idx)); }
+
+    fn arena_slot(&mut self, arena_id: u64) -> u64 {
+        if let Some(&slot) = self.arena_slots.get(&arena_id) {
+            return slot;
         }
+        let slot = self.next_arena_slot;
+        self.next_arena_slot += 1;
+        self.arena_slots.insert(arena_id, slot);
+        slot
     }
 }
 
@@ -2103,46 +2109,30 @@ impl Engine {
     #[inline]
     pub fn is_dry_run(&self) -> bool { matches!(self.backend, EngineBackend::DryRun(_)) }
 
-    pub(crate) fn dry_run_alloc_scratch(&self, shape: &[usize], dtype: DType, epoch: u64) -> Option<u64> {
+    pub(crate) fn dry_run_alloc_scratch(&self, arena_id: u64, aligned_bytes: u64, epoch: u64) -> Option<u64> {
         self.with_dry_run(|g| {
-            let ag = g.next_alias_group;
+            let arena = g.arena_slot(arena_id);
+            let alias_group = g.next_alias_group;
             g.next_alias_group += 1;
-            g.pending_allocs.insert(ag, (shape.to_vec(), dtype, epoch));
-            ag
+            g.tape.record_scratch_event(ScratchArenaEvent::Alloc {
+                arena,
+                alias_group,
+                aligned_bytes,
+                epoch,
+            });
+            alias_group
         })
+    }
+
+    pub(crate) fn dry_run_enter_scope(&self, arena_id: u64, epoch: u64) {
+        self.with_dry_run(|g| {
+            let arena = g.arena_slot(arena_id);
+            g.tape.record_scratch_event(ScratchArenaEvent::EnterScope { arena, epoch });
+        });
     }
 
     pub(crate) fn dry_run_record_op(&self, op_name: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: Option<String>) {
         self.with_dry_run(|g| {
-            // Outputs writing the full allocated buffer merge directly onto this op without an
-            // extra `"alloc"` record. Every other live pending scratch allocation (enclosing
-            // `scoped_out` targets, pre-allocated Q/K/V or quantized activation scratch, narrow
-            // slice parents) already occupies `ScratchArena` before this op runs, so flush them
-            // now in deterministic allocation order to preserve exact simultaneous lifetime peaks.
-            let mut full_out_ags: Vec<u64> = Vec::with_capacity(outputs.len());
-            for &t in outputs {
-                if let Some(ag) = t.alias_group()
-                    && let Some((shape, dtype, _)) = g.pending_allocs.get(&ag)
-                {
-                    let pending_bytes = shape.iter().fold(dtype.byte_size(), |acc, &d| acc.saturating_mul(d));
-                    if t.byte_len() >= pending_bytes {
-                        full_out_ags.push(ag);
-                    }
-                }
-            }
-            let mut to_flush: Vec<u64> = g
-                .pending_allocs
-                .keys()
-                .copied()
-                .filter(|ag| !full_out_ags.contains(ag))
-                .collect();
-            to_flush.sort_unstable();
-            for ag in to_flush {
-                g.flush_pending_alloc(ag);
-            }
-            for ag in full_out_ags {
-                g.pending_allocs.remove(&ag);
-            }
             let in_shapes: Vec<Vec<usize>> = inputs.iter().map(|t| t.shape().to_vec()).collect();
             let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
             if outputs.is_empty() || (all_pers && tag.is_none()) {
@@ -2158,8 +2148,7 @@ impl Engine {
                 let mut op = TapeOp::new(name, in_shapes.clone(), shapes, rep.dtype());
                 if let Some(ag) = rep.alias_group() { op = op.with_alias_group(ag); }
                 if let Some(t) = vtag { op = op.with_vendor_plan(t); }
-                let idx = g.tape.record_op(op);
-                if let Some(ep) = rep.scratch_epoch() { g.epoch_ops.entry(ep).or_default().push(idx); }
+                g.tape.record_op(op);
             };
             if merged {
                 push(op_name.to_owned(), outputs.iter().map(|t| t.shape().to_vec()).collect(), first, tag);
@@ -2172,21 +2161,38 @@ impl Engine {
         });
     }
 
-    pub(crate) fn dry_run_release_epoch(&self, epoch: u64) {
+    pub(crate) fn dry_run_release_epoch(&self, arena_id: u64, epoch: u64) {
         self.with_dry_run(|g| {
-            let mut p: Vec<u64> = g.pending_allocs.iter().filter_map(|(&ag, (_, _, ep))| (*ep == epoch).then_some(ag)).collect();
-            p.sort_unstable();
-            for ag in p { g.flush_pending_alloc(ag); }
-            if let Some(indices) = g.epoch_ops.remove(&epoch) { g.close_ops(indices); }
+            let arena = g.arena_slot(arena_id);
+            g.tape.record_scratch_event(ScratchArenaEvent::ReleaseEpoch { arena, epoch });
         });
     }
-    pub(crate) fn dry_run_begin_step(&self) {
+
+    pub(crate) fn dry_run_release_alias(&self, alias_group: u64) {
         self.with_dry_run(|g| {
-            g.pending_allocs.clear();
-            let drained: Vec<_> = g.epoch_ops.drain().map(|(_, v)| v).collect();
-            for indices in drained { g.close_ops(indices); }
+            g.tape.record_scratch_event(ScratchArenaEvent::ReleaseAlias { alias_group });
         });
     }
+
+    pub(crate) fn dry_run_reset_arena(&self, arena_id: u64) {
+        self.with_dry_run(|g| {
+            if let Some(&arena) = g.arena_slots.get(&arena_id) {
+                g.tape.record_scratch_event(ScratchArenaEvent::ResetArena { arena });
+            }
+        });
+    }
+
+    pub(crate) fn dry_run_op_len(&self) -> Option<usize> {
+        self.with_dry_run(|g| g.tape.ops.len())
+    }
+
+    pub(crate) fn dry_run_record_dynamic_region(&self, bound: DynamicBound, start_op: usize) {
+        self.with_dry_run(|g| {
+            let end_op = g.tape.ops.len();
+            g.tape.record_dynamic_region(bound, start_op, end_op);
+        });
+    }
+
     pub(crate) fn dry_run_declare_dynamic_bound(&self, bound: DynamicBound) {
         self.with_dry_run(|g| { g.tape.record_op(TapeOp::new("dynamic_bound", Vec::new(), Vec::new(), DType::U8).with_dynamic_bound(bound)); });
     }
@@ -3910,7 +3916,9 @@ impl Engine {
                         .remove(&arena_id);
                 }
             }
-            EngineBackend::DryRun(_) => {}
+            EngineBackend::DryRun(_) => {
+                self.dry_run_reset_arena(arena_id);
+            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let (removed, last_arena_dropped) = {

@@ -15,7 +15,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -102,6 +102,21 @@ impl DynamicBound {
         }
     }
 }
+
+/// Immediate arena-boundary scratch event decoupled from logical op markers (`cr-415` Audit A3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ScratchArenaEvent {
+    Alloc { arena: u64, alias_group: u64, aligned_bytes: u64, epoch: u64 },
+    EnterScope { arena: u64, epoch: u64 },
+    ReleaseEpoch { arena: u64, epoch: u64 },
+    ReleaseAlias { alias_group: u64 },
+    ResetArena { arena: u64 },
+}
+
+/// Explicit op-index region on a [`DryRunTape`] governed by a [`DynamicBound`] (`cr-415` Audit A4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicRegion { pub bound: DynamicBound, pub start_op: usize, pub end_op: usize }
 
 /// In-flight H2D/D2H weight or activation transfer kept live until `release_fence_op`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -236,6 +251,12 @@ pub struct DryRunTape {
     pub persistent_bytes: u64,
     pub graph_cost_bytes: u64,
     pub collective_bytes_per_rank: Vec<u64>,
+    /// Immediate arena-boundary scratch allocation and release timeline decoupled from op markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scratch_events: Vec<ScratchArenaEvent>,
+    /// Explicit op-index regions governed by [`DynamicBound`]s for scoped [`StepVerifier`] checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dynamic_regions: Vec<DynamicRegion>,
 }
 
 impl DryRunTape {
@@ -247,7 +268,65 @@ impl DryRunTape {
             persistent_bytes: 0,
             graph_cost_bytes: 0,
             collective_bytes_per_rank: Vec::new(),
+            scratch_events: Vec::new(),
+            dynamic_regions: Vec::new(),
         }
+    }
+
+    /// Record one immediate arena-boundary scratch event onto the tape.
+    pub fn record_scratch_event(&mut self, event: ScratchArenaEvent) { self.scratch_events.push(event); }
+
+    /// Record an explicit scoped [`DynamicRegion`] covering `start_op..end_op` in [`Self::ops`].
+    pub fn record_dynamic_region(&mut self, bound: DynamicBound, start_op: usize, end_op: usize) {
+        self.dynamic_regions.push(DynamicRegion { bound, start_op, end_op: end_op.max(start_op) });
+    }
+
+    /// Execute `f` while recording an explicit [`DynamicRegion`] covering every op appended by `f`.
+    pub fn with_dynamic_region<R>(&mut self, bound: DynamicBound, f: impl FnOnce(&mut Self) -> R) -> R {
+        let start_op = self.ops.len();
+        let res = f(self);
+        self.record_dynamic_region(bound, start_op, self.ops.len());
+        res
+    }
+
+    /// Replay [`Self::scratch_events`] to compute exact peak simultaneous live aligned scratch bytes.
+    pub fn scratch_peak_bytes(&self) -> u64 {
+        let (mut live, mut stacks) = (BTreeMap::<u64, (u64, u64, u64)>::new(), BTreeMap::<u64, Vec<u64>>::new());
+        let (mut live_bytes, mut peak_bytes) = (0u64, 0u64);
+        for ev in &self.scratch_events {
+            match *ev {
+                ScratchArenaEvent::Alloc { arena, alias_group, aligned_bytes, epoch } => {
+                    if let Some(entry) = live.get_mut(&alias_group) {
+                        if aligned_bytes > entry.1 {
+                            live_bytes = live_bytes.saturating_add(aligned_bytes - entry.1);
+                            entry.1 = aligned_bytes;
+                        }
+                    } else {
+                        live.insert(alias_group, (arena, aligned_bytes, epoch));
+                        live_bytes = live_bytes.saturating_add(aligned_bytes);
+                    }
+                    peak_bytes = peak_bytes.max(live_bytes);
+                }
+                ScratchArenaEvent::EnterScope { arena, epoch } => stacks.entry(arena).or_default().push(epoch),
+                ScratchArenaEvent::ReleaseEpoch { arena, epoch } => {
+                    let mut released = BTreeSet::from([epoch]);
+                    if let Some(st) = stacks.get_mut(&arena)
+                        && let Some(pos) = st.iter().rposition(|&e| e == epoch)
+                    {
+                        released.extend(st.drain(pos..));
+                    }
+                    live.retain(|_, &mut (a, b, ep)| if a == arena && released.contains(&ep) { live_bytes = live_bytes.saturating_sub(b); false } else { true });
+                }
+                ScratchArenaEvent::ReleaseAlias { alias_group } => {
+                    if let Some((_, b, _)) = live.remove(&alias_group) { live_bytes = live_bytes.saturating_sub(b); }
+                }
+                ScratchArenaEvent::ResetArena { arena } => {
+                    stacks.remove(&arena);
+                    live.retain(|_, &mut (a, b, _)| if a == arena { live_bytes = live_bytes.saturating_sub(b); false } else { true });
+                }
+            }
+        }
+        peak_bytes
     }
 
     /// Record one op onto the tape and return its zero-based op index.
@@ -579,13 +658,17 @@ impl DevicePrepPlan {
             end_op: usize,
         }
 
+        let has_arena_scratch = !tape.scratch_events.is_empty();
         let mut extents: Vec<Extent> = Vec::new();
         let mut alias_extents: BTreeMap<u64, usize> = BTreeMap::new();
         let mut vendor_workspace_peak: u64 = 0;
-        let mut dynamic_bound_peak: u64 = 0;
+        let mut dynamic_bound_peak: u64 = tape
+            .dynamic_regions
+            .iter()
+            .fold(0u64, |acc, r| acc.max(round_up_vmm_page(r.bound.worst_case_bytes())));
 
         for (idx, op) in tape.ops.iter().enumerate() {
-            let out_bytes = round_up_vmm_page(op.output_bytes());
+            let out_bytes = if has_arena_scratch { 0 } else { round_up_vmm_page(op.output_bytes()) };
             let end_op = op
                 .release_after_op
                 .unwrap_or_else(|| op_count.saturating_sub(1))
@@ -645,7 +728,11 @@ impl DevicePrepPlan {
         }
 
         // Sweep op indices to find peak simultaneous live activations + transfers until fences.
-        let mut activation_peak_bytes: u64 = 0;
+        let mut activation_peak_bytes: u64 = if has_arena_scratch {
+            round_up_vmm_page(tape.scratch_peak_bytes())
+        } else {
+            0
+        };
         let mut transfer_peak_bytes: u64 = 0;
         let sweep_len = op_count.max(1);
         for t in 0..sweep_len {
@@ -791,14 +878,62 @@ impl DevicePrepPlan {
     }
 }
 
+/// Explicit ordered op-fusion rule (`planned_ops -> fused_ops`) for [`StepVerifier`] (`cr-415` A4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FusionRule { pub planned_ops: Vec<String>, pub fused_ops: Vec<String> }
+
+impl FusionRule {
+    pub fn new<P: Into<String>, F: Into<String>>(
+        planned_ops: impl IntoIterator<Item = P>,
+        fused_ops: impl IntoIterator<Item = F>,
+    ) -> Self {
+        Self {
+            planned_ops: planned_ops.into_iter().map(Into::into).collect(),
+            fused_ops: fused_ops.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Which memory limit (if any) was exceeded in a [`VerificationFailure`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerificationLimitKind { TotalBytes, ScratchBytes }
+
 /// One real executed operation recorded live by [`crate::ctx::StepCtx`] into an attached [`StepVerifier`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedOp { pub op_name: String, pub output_bytes: u64, pub all_outputs_persistent: bool }
 
 /// Structured failure returned on memory overshoot or structural op divergence (`cr-415`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
-#[error("step verification failed: planned_bytes={planned_bytes}, observed_bytes={observed_bytes}{}", op_mismatch.as_deref().map(|m| format!(", op_mismatch={m}")).unwrap_or_default())]
-pub struct VerificationFailure { pub planned_bytes: u64, pub observed_bytes: u64, pub op_mismatch: Option<String> }
+#[error(
+    "step verification failed ({}): planned_bytes={planned_bytes}, observed_bytes={observed_bytes} (total={observed_total_bytes}/{planned_total_bytes}, scratch={observed_scratch_bytes}/{planned_scratch_bytes}){}",
+    limit_kind.map_or("op_structure", |k| match k {
+        VerificationLimitKind::TotalBytes => "total_bytes_exceeded",
+        VerificationLimitKind::ScratchBytes => "scratch_bytes_exceeded",
+    }),
+    op_mismatch.as_deref().map(|m| format!(", op_mismatch={m}")).unwrap_or_default()
+)]
+pub struct VerificationFailure {
+    pub planned_bytes: u64, pub observed_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit_kind: Option<VerificationLimitKind>,
+    #[serde(default)] pub planned_total_bytes: u64,
+    #[serde(default)] pub observed_total_bytes: u64,
+    #[serde(default)] pub planned_scratch_bytes: u64,
+    #[serde(default)] pub observed_scratch_bytes: u64,
+    pub op_mismatch: Option<String>,
+}
+
+impl VerificationFailure {
+    pub(crate) fn detached(msg: impl Into<String>) -> Self {
+        Self {
+            planned_bytes: 0, observed_bytes: 0, limit_kind: None,
+            planned_total_bytes: 0, observed_total_bytes: 0,
+            planned_scratch_bytes: 0, observed_scratch_bytes: 0,
+            op_mismatch: Some(msg.into()),
+        }
+    }
+}
 
 impl From<VerificationFailure> for crate::Error {
     fn from(err: VerificationFailure) -> Self { crate::Error::Config(err.to_string()) }
@@ -816,6 +951,16 @@ pub struct StepVerificationReport {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExpectedOp { op_name: String, output_bytes: u64 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LogicalDynamicRegion { bound: DynamicBound, start: usize, end: usize }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VerifySegment {
+    Strict { start: usize, end: usize },
+    Repeating { start: usize, end: usize },
+    RegimeTransition { start: usize, end: usize },
+}
 
 fn hash_op_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
     const PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -835,7 +980,9 @@ fn hash_op_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
 #[derive(Debug, Clone)]
 pub struct StepVerifier {
     planned_total_bytes: u64, planned_scratch_ceiling_bytes: u64,
-    expected_ops: Vec<ExpectedOp>, expected_op_fingerprint: u64, declared_dynamic_bounds: Vec<DynamicBound>,
+    expected_ops: Vec<ExpectedOp>, expected_op_fingerprint: u64,
+    dynamic_regions: Vec<LogicalDynamicRegion>,
+    fusion_rules: Vec<FusionRule>,
     observed_ops: Vec<ObservedOp>, observed_scratch_peak_bytes: u64, baseline_scratch_hwm_bytes: u64,
     baseline_varena_persistent_bytes: u64, observed_step_persistent_alloc_bytes: u64,
     observed_varena_persistent_delta_peak_bytes: u64, step_index: u64,
@@ -844,10 +991,16 @@ pub struct StepVerifier {
 impl StepVerifier {
     pub fn new(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self { Self::for_rank(tape, plan, 0) }
     pub fn for_rank(tape: &DryRunTape, plan: &DevicePrepPlan, rank: usize) -> Self {
-        let (mut expected_ops, mut declared_dynamic_bounds) = (Vec::<ExpectedOp>::new(), Vec::new());
-        for op in &tape.ops {
-            if let Some(b) = &op.dynamic_bound { declared_dynamic_bounds.push(b.clone()); }
-            if op.op_name == "dynamic_bound" || op.op_name == "alloc" { continue; }
+        let mut expected_ops = Vec::<ExpectedOp>::new();
+        let mut raw_to_logical = Vec::with_capacity(tape.ops.len() + 1);
+        let mut inline_bounds: Vec<(usize, DynamicBound, bool)> = Vec::new();
+        for (raw_idx, op) in tape.ops.iter().enumerate() {
+            raw_to_logical.push(expected_ops.len());
+            let is_marker = op.op_name == "dynamic_bound" || op.op_name == "alloc";
+            if let Some(b) = &op.dynamic_bound {
+                inline_bounds.push((raw_idx, b.clone(), is_marker));
+            }
+            if is_marker { continue; }
             if let Some((p, suf)) = op.op_name.rsplit_once(".out")
                 && !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit())
                 && let Some(last) = expected_ops.last_mut() && last.op_name == p
@@ -857,16 +1010,52 @@ impl StepVerifier {
             }
             expected_ops.push(ExpectedOp { op_name: op.op_name.clone(), output_bytes: op.output_bytes() });
         }
+        raw_to_logical.push(expected_ops.len());
+
+        let (mut dynamic_regions, mut boundaries) = (Vec::new(), BTreeSet::new());
+        for region in &tape.dynamic_regions {
+            let start = raw_to_logical[region.start_op.min(tape.ops.len())];
+            let end = raw_to_logical[region.end_op.min(tape.ops.len())].max(start);
+            boundaries.insert(start);
+            dynamic_regions.push(LogicalDynamicRegion { bound: region.bound.clone(), start, end });
+        }
+        for &(raw_idx, _, is_marker) in &inline_bounds {
+            if is_marker { boundaries.insert(raw_to_logical[raw_idx]); }
+        }
+        for (raw_idx, bound, is_marker) in inline_bounds {
+            let start = raw_to_logical[raw_idx];
+            let end = if is_marker {
+                boundaries.range((std::ops::Bound::Excluded(start), std::ops::Bound::Unbounded)).next().copied().unwrap_or(expected_ops.len())
+            } else {
+                raw_to_logical[(raw_idx + 1).min(tape.ops.len())].max(start)
+            };
+            dynamic_regions.push(LogicalDynamicRegion { bound, start, end });
+        }
+
         let expected_op_fingerprint = hash_op_names(expected_ops.iter().map(|o| o.op_name.as_str()));
         let planned_total_bytes = plan.per_rank_total_bytes.get(rank).copied().unwrap_or_else(|| plan.max_rank_peak_bytes());
         let planned_scratch_ceiling_bytes = plan.activation_peak_bytes.saturating_add(plan.dynamic_bound_peak_bytes);
         Self {
             planned_total_bytes, planned_scratch_ceiling_bytes, expected_ops, expected_op_fingerprint,
-            declared_dynamic_bounds, observed_ops: Vec::new(), observed_scratch_peak_bytes: 0,
-            baseline_scratch_hwm_bytes: 0, baseline_varena_persistent_bytes: 0,
-            observed_step_persistent_alloc_bytes: 0, observed_varena_persistent_delta_peak_bytes: 0, step_index: 0,
+            dynamic_regions, fusion_rules: Vec::new(), observed_ops: Vec::new(),
+            observed_scratch_peak_bytes: 0, baseline_scratch_hwm_bytes: 0,
+            baseline_varena_persistent_bytes: 0, observed_step_persistent_alloc_bytes: 0,
+            observed_varena_persistent_delta_peak_bytes: 0, step_index: 0,
         }
     }
+
+    /// Register an explicit ordered fusion rule (`planned_ops -> fused_ops`); empty sides ignored.
+    pub fn with_fusion_rule(mut self, rule: FusionRule) -> Self {
+        if !rule.planned_ops.is_empty() && !rule.fused_ops.is_empty() { self.fusion_rules.push(rule); }
+        self
+    }
+
+    /// Register multiple explicit ordered op-fusion rules.
+    pub fn with_fusion_rules(mut self, rules: impl IntoIterator<Item = FusionRule>) -> Self {
+        for rule in rules { self = self.with_fusion_rule(rule); }
+        self
+    }
+
     pub fn record_op(&mut self, op_name: impl Into<String>, output_bytes: u64) {
         self.observed_ops.push(ObservedOp { op_name: op_name.into(), output_bytes, all_outputs_persistent: false });
     }
@@ -892,28 +1081,127 @@ impl StepVerifier {
         self.observe_scratch_cursor(cursor);
         self.observe_varena_persistent(varena_p);
     }
-    fn verify_op_structure(&self, observed_fp: u64) -> Option<String> {
-        let repeating = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::MaxActiveExperts { .. } | DynamicBound::TilePlanBound { .. }));
-        let kv_growth = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::KvGrowthBound { .. }));
-        let regime = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::RegimeTransition { transition_step, .. } if self.step_index >= *transition_step as u64));
-        if regime { return None; }
-        if repeating {
-            if let Some((i, o)) = self.observed_ops.iter().enumerate().find(|(_, o)| !self.expected_ops.iter().any(|e| e.op_name == o.op_name)) {
-                return Some(format!("undeclared op `{}` at index {i}", o.op_name));
-            }
-            return (self.observed_ops.is_empty() && !self.expected_ops.is_empty()).then(|| "expected >= 1 planned op(s), observed 0".into());
-        }
-        if self.observed_ops.len() != self.expected_ops.len() {
-            return Some(format!("op count mismatch: planned {}, observed {}", self.expected_ops.len(), self.observed_ops.len()));
-        }
-        for (i, (e, o)) in self.expected_ops.iter().zip(&self.observed_ops).enumerate() {
-            if e.op_name != o.op_name { return Some(format!("op mismatch at index {i}: planned `{}`, observed `{}`", e.op_name, o.op_name)); }
-            if !kv_growth && o.output_bytes != e.output_bytes && !(o.all_outputs_persistent && e.output_bytes == 0) {
-                return Some(format!("op `{}` output_bytes mismatch at index {i}: planned {} B, observed {} B", o.op_name, e.output_bytes, o.output_bytes));
+
+    fn build_verify_segments(&self) -> (Vec<VerifySegment>, Vec<bool>, bool) {
+        let len = self.expected_ops.len();
+        let (mut kv_growth, mut active) = (vec![false; len], Vec::<(usize, usize, bool)>::new());
+        for r in &self.dynamic_regions {
+            let (start, end) = (r.start.min(len), r.end.min(len));
+            if start >= end { continue; }
+            match &r.bound {
+                DynamicBound::KvGrowthBound { .. } => kv_growth[start..end].fill(true),
+                DynamicBound::MaxActiveExperts { .. } | DynamicBound::TilePlanBound { .. } => active.push((start, end, false)),
+                DynamicBound::RegimeTransition { transition_step, .. } if self.step_index >= *transition_step as u64 => active.push((start, end, true)),
+                DynamicBound::RegimeTransition { .. } => {}
             }
         }
-        (observed_fp != self.expected_op_fingerprint).then(|| format!("op fingerprint mismatch: planned {:#018x}, observed {:#018x}", self.expected_op_fingerprint, observed_fp))
+        active.sort_unstable_by_key(|&(s, e, is_reg)| (s, !is_reg, e));
+        let mut merged: Vec<(usize, usize, bool)> = Vec::new();
+        for (s, e, is_reg) in active {
+            if let Some(last) = merged.last_mut() && s < last.1 { last.1 = last.1.max(e); last.2 |= is_reg; }
+            else { merged.push((s, e, is_reg)); }
+        }
+        let (has_dynamic, mut segments, mut cur) = (!merged.is_empty(), Vec::new(), 0usize);
+        for (s, e, is_reg) in merged {
+            if cur < s { segments.push(VerifySegment::Strict { start: cur, end: s }); }
+            segments.push(if is_reg { VerifySegment::RegimeTransition { start: s, end: e } } else { VerifySegment::Repeating { start: s, end: e } });
+            cur = e;
+        }
+        if cur < len { segments.push(VerifySegment::Strict { start: cur, end: len }); }
+        (segments, kv_growth, has_dynamic)
     }
+
+    fn record_best_err(best: &mut Option<(usize, u8, String)>, obs_idx: usize, prio: u8, msg: String) {
+        if best.as_ref().is_none_or(|(bi, bp, _)| (obs_idx, prio) > (*bi, *bp)) { *best = Some((obs_idx, prio, msg)); }
+    }
+
+    fn match_static_range(
+        &self, exp_start: usize, exp_end: usize, obs_start: usize, strict_bytes: bool,
+        kv_growth: &[bool], best_err: &mut Option<(usize, u8, String)>,
+    ) -> BTreeSet<usize> {
+        let ((exp, obs), mut ends) = ((&self.expected_ops, &self.observed_ops), BTreeSet::new());
+        let (exp_total, obs_total) = (exp.len(), obs.len());
+        let (mut stack, mut visited) = (vec![(exp_start, obs_start)], (!self.fusion_rules.is_empty()).then(HashSet::new));
+        while let Some((e, o)) = stack.pop() {
+            if e == exp_end { ends.insert(o); continue; }
+            if let Some(vis) = visited.as_mut() && !vis.insert((e, o)) { continue; }
+            let mut progressed = false;
+            if let Some(ob) = obs.get(o) && ob.op_name == exp[e].op_name {
+                if !strict_bytes || kv_growth[e] || ob.output_bytes == exp[e].output_bytes || (ob.all_outputs_persistent && exp[e].output_bytes == 0) {
+                    progressed = true;
+                    stack.push((e + 1, o + 1));
+                } else {
+                    Self::record_best_err(best_err, o, 2, format!("op `{}` output_bytes mismatch at index {o}: planned {} B, observed {} B", exp[e].op_name, exp[e].output_bytes, ob.output_bytes));
+                }
+            }
+            for rule in &self.fusion_rules {
+                let (plen, flen) = (rule.planned_ops.len(), rule.fused_ops.len());
+                if e + plen > exp_end || o + flen > obs_total { continue; }
+                let names_ok = exp[e..e + plen].iter().zip(&rule.planned_ops).all(|(ex, p)| ex.op_name == *p)
+                    && obs[o..o + flen].iter().zip(&rule.fused_ops).all(|(ob, f)| ob.op_name == *f);
+                if !names_ok { continue; }
+                let allow_growth = !strict_bytes || kv_growth[e..e + plen].iter().any(|&g| g);
+                let plan_sum = exp[e..e + plen].iter().fold(0u64, |a, x| a.saturating_add(x.output_bytes));
+                let obs_sum = obs[o..o + flen].iter().fold(0u64, |a, x| a.saturating_add(x.output_bytes));
+                let all_obs_pers = obs[o..o + flen].iter().all(|x| x.all_outputs_persistent);
+                if allow_growth || obs_sum <= plan_sum || (all_obs_pers && plan_sum == 0) {
+                    progressed = true;
+                    stack.push((e + plen, o + flen));
+                } else {
+                    Self::record_best_err(best_err, o, 2, format!("fused op sequence [{}] output_bytes mismatch at index {o}: planned <= {plan_sum} B for [{}], observed {obs_sum} B", rule.fused_ops.join(", "), rule.planned_ops.join(", ")));
+                }
+            }
+            if !progressed {
+                match obs.get(o) {
+                    None => Self::record_best_err(best_err, o, 1, format!("missing planned op `{}` ({} B) at index {o} (planned_count={exp_total}, observed_count={obs_total})", exp[e].op_name, exp[e].output_bytes)),
+                    Some(ob) if ob.op_name != exp[e].op_name => Self::record_best_err(best_err, o, 1, format!("op mismatch at index {o}: planned `{}` ({} B), observed `{}` ({} B) (planned_count={exp_total}, observed_count={obs_total})", exp[e].op_name, exp[e].output_bytes, ob.op_name, ob.output_bytes)),
+                    Some(_) => {}
+                }
+            }
+        }
+        ends
+    }
+
+    fn verify_op_structure(&self, observed_fp: u64) -> Option<String> {
+        let (segments, kv_growth, has_dynamic) = self.build_verify_segments();
+        let (exp_total, obs_total) = (self.expected_ops.len(), self.observed_ops.len());
+        let (mut stack, mut visited, mut best_err) = (vec![(0usize, 0usize)], HashSet::new(), None);
+        while let Some((seg_idx, obs_idx)) = stack.pop() {
+            if !visited.insert((seg_idx, obs_idx)) { continue; }
+            if seg_idx == segments.len() {
+                if obs_idx == obs_total {
+                    return (!has_dynamic && self.fusion_rules.is_empty() && observed_fp != self.expected_op_fingerprint)
+                        .then(|| format!("op fingerprint mismatch: planned {:#018x}, observed {:#018x}", self.expected_op_fingerprint, observed_fp));
+                }
+                let extra = &self.observed_ops[obs_idx];
+                Self::record_best_err(&mut best_err, obs_idx, 1, format!("unexpected extra op `{}` ({} B) at index {obs_idx} (planned_count={exp_total}, observed_count={obs_total})", extra.op_name, extra.output_bytes));
+                continue;
+            }
+            match segments[seg_idx] {
+                VerifySegment::Strict { start, end } => {
+                    stack.extend(self.match_static_range(start, end, obs_idx, true, &kv_growth, &mut best_err).into_iter().map(|o| (seg_idx + 1, o)));
+                }
+                VerifySegment::Repeating { start, end } => {
+                    let mut frontier: Vec<usize> = self.match_static_range(start, end, obs_idx, false, &kv_growth, &mut best_err).into_iter().collect();
+                    let mut reachable = BTreeSet::new();
+                    while let Some(pos) = frontier.pop() {
+                        if !reachable.insert(pos) || pos >= obs_total { continue; }
+                        let mut probe_err = None;
+                        let nexts = self.match_static_range(start, end, pos, false, &kv_growth, &mut probe_err);
+                        if let Some((ei, pr, msg)) = probe_err && ei > pos { Self::record_best_err(&mut best_err, ei, pr, msg); }
+                        frontier.extend(nexts.into_iter().filter(|&n| n > pos));
+                    }
+                    stack.extend(reachable.into_iter().map(|o| (seg_idx + 1, o)));
+                }
+                VerifySegment::RegimeTransition { .. } => {
+                    if seg_idx + 1 == segments.len() { stack.push((seg_idx + 1, obs_total)); }
+                    else { stack.extend((obs_idx..=obs_total).map(|o| (seg_idx + 1, o))); }
+                }
+            }
+        }
+        Some(best_err.map(|(_, _, m)| m).unwrap_or_else(|| format!("op count mismatch: planned {exp_total}, observed {obs_total}")))
+    }
+
     pub fn finish_with_observed(&mut self, scratch_hwm: u64, varena_p: u64) -> std::result::Result<StepVerificationReport, VerificationFailure> {
         if scratch_hwm > self.baseline_scratch_hwm_bytes { self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(scratch_hwm); }
         self.observe_varena_persistent(varena_p);
@@ -922,10 +1210,15 @@ impl StepVerifier {
         let observed_total = observed_scratch.saturating_add(observed_persistent);
         let observed_fp = hash_op_names(self.observed_ops.iter().map(|o| o.op_name.as_str()));
         let op_mismatch = self.verify_op_structure(observed_fp);
-        let err = |planned_bytes, observed_bytes, op_mismatch| Err(VerificationFailure { planned_bytes, observed_bytes, op_mismatch });
-        if observed_total > self.planned_total_bytes { return err(self.planned_total_bytes, observed_total, op_mismatch); }
-        if observed_scratch > self.planned_scratch_ceiling_bytes { return err(self.planned_scratch_ceiling_bytes, observed_scratch, op_mismatch); }
-        if op_mismatch.is_some() { return err(self.planned_total_bytes, observed_total, op_mismatch); }
+        let fail = |limit_kind, planned_bytes, observed_bytes, op_mismatch| Err(VerificationFailure {
+            planned_bytes, observed_bytes, limit_kind,
+            planned_total_bytes: self.planned_total_bytes, observed_total_bytes: observed_total,
+            planned_scratch_bytes: self.planned_scratch_ceiling_bytes, observed_scratch_bytes: observed_scratch,
+            op_mismatch,
+        });
+        if observed_total > self.planned_total_bytes { return fail(Some(VerificationLimitKind::TotalBytes), self.planned_total_bytes, observed_total, op_mismatch); }
+        if observed_scratch > self.planned_scratch_ceiling_bytes { return fail(Some(VerificationLimitKind::ScratchBytes), self.planned_scratch_ceiling_bytes, observed_scratch, op_mismatch); }
+        if op_mismatch.is_some() { return fail(None, self.planned_total_bytes, observed_total, op_mismatch); }
         Ok(StepVerificationReport {
             planned_bytes: self.planned_total_bytes, observed_bytes: observed_total,
             observed_scratch_bytes: observed_scratch, observed_persistent_bytes: observed_persistent,
@@ -1238,5 +1531,86 @@ mod tests {
         post.observe_step_index(4);
         post.record_op("sdpa", 4 * MIB);
         assert!(post.finish_with_observed(4 * MIB, 0).is_ok());
+    }
+
+    #[test]
+    fn step_verifier_scoped_regions_reject_missing_mandatory_ops_and_swaps() {
+        const MIB: u64 = 1024 * 1024;
+        let op = |n| TapeOp::new(n, vec![], vec![vec![1, 1024, 1024]], DType::Bf16);
+        let run = |tape: &DryRunTape, plan: &DevicePrepPlan, step: u64, ops: &[&str]| {
+            let mut v = StepVerifier::new(tape, plan);
+            v.observe_step_index(step);
+            for &name in ops { v.record_op(name, 2 * MIB); }
+            v.finish_with_observed(4 * MIB, 0)
+        };
+        let mut tape = DryRunTape::new("scoped-tile");
+        tape.record_op(op("mandatory_pre"));
+        tape.with_dynamic_region(DynamicBound::TilePlanBound { max_tiles: 4, tile_activation_bytes: 2 * MIB, spatial_overlap_bytes: 0 }, |t| {
+            t.record_op(op("tile_a"));
+            t.record_op(op("tile_b"));
+        });
+        tape.record_op(op("mandatory_post"));
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        assert!(run(&tape, &plan, 0, &["mandatory_pre", "tile_a", "tile_b", "tile_a", "tile_b", "mandatory_post"]).is_ok());
+        // (a) Missing mandatory op BEFORE or AFTER tiled region MUST FAIL!
+        let err = run(&tape, &plan, 0, &["tile_a", "tile_b", "mandatory_post"]).unwrap_err();
+        assert_eq!(err.limit_kind, None);
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 0") && m.contains("mandatory_pre") && m.contains("tile_a")));
+        let err = run(&tape, &plan, 0, &["mandatory_pre", "tile_a", "tile_b"]).unwrap_err();
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 3") && m.contains("mandatory_post")));
+        // (b) Swapping [tile_a, tile_b] -> [tile_a, tile_a] MUST FAIL (never unordered membership)!
+        let err = run(&tape, &plan, 0, &["mandatory_pre", "tile_a", "tile_a", "mandatory_post"]).unwrap_err();
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 2") && m.contains("tile_b") && m.contains("tile_a")));
+
+        // Scoped RegimeTransition relaxes ONLY its region; mandatory ops outside MUST still match!
+        let mut rt = DryRunTape::new("scoped-regime");
+        rt.record_op(op("mandatory_pre"));
+        rt.with_dynamic_region(DynamicBound::RegimeTransition { regime_name: "sol_sparse".into(), transition_step: 4, worst_case_batch: 1, extra_bytes: 2 * MIB }, |t| {
+            t.record_op(op("dense_sdpa"));
+        });
+        rt.record_op(op("mandatory_post"));
+        let rt_plan = DevicePrepPlan::prepare(&rt, &MapWorkspaceResolver::new(), 1);
+        assert!(run(&rt, &rt_plan, 4, &["mandatory_pre", "sol_plan", "sol_sparse_sdpa", "mandatory_post"]).is_ok());
+        assert!(run(&rt, &rt_plan, 4, &["mandatory_pre", "sol_sparse_sdpa"]).unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("mandatory_post")));
+        assert!(run(&rt, &rt_plan, 1, &["mandatory_pre", "sol_sparse_sdpa", "mandatory_post"]).unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("index 1") && m.contains("dense_sdpa")));
+    }
+
+    #[test]
+    fn step_verifier_ordered_fusion_rules_and_scratch_vs_total_limit_discrimination() {
+        const MIB: u64 = 1024 * 1024;
+        let op = |n| TapeOp::new(n, vec![], vec![vec![1, 1024, 1024]], DType::Bf16);
+        let mut tape = DryRunTape::new("evt-fusion");
+        for name in ["rms_norm", "linear_quant", "gate_residual_in_place", "silu"] { tape.record_op(op(name)); }
+        tape.set_persistent_bytes(4 * MIB);
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        let evt_rule = FusionRule::new(["linear_quant", "gate_residual_in_place"], ["linear_quant_evt"]);
+        let run = |ops: &[(&str, u64)], scratch: u64| {
+            let mut v = StepVerifier::new(&tape, &plan).with_fusion_rule(evt_rule.clone());
+            for &(name, b) in ops { v.record_op(name, b); }
+            v.finish_with_observed(scratch, 0)
+        };
+
+        // (d) Declared ordered fusion pair within planned bytes PASSES; unfused exact ALSO passes.
+        assert!(run(&[("rms_norm", 2 * MIB), ("linear_quant_evt", 2 * MIB), ("silu", 2 * MIB)], 6 * MIB).is_ok());
+        assert!(run(&[("rms_norm", 2 * MIB), ("linear_quant", 2 * MIB), ("gate_residual_in_place", 2 * MIB), ("silu", 2 * MIB)], 8 * MIB).is_ok());
+        // (c) Unrelated extra op in unfused run MUST FAIL with exact index + planned vs observed!
+        let err = run(&[("rms_norm", 2 * MIB), ("linear_quant", 2 * MIB), ("gate_residual_in_place", 2 * MIB), ("lora_rogue_extra", 2 * MIB), ("silu", 2 * MIB)], 8 * MIB).unwrap_err();
+        assert_eq!(err.limit_kind, None);
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 3") && m.contains("silu") && m.contains("lora_rogue_extra")));
+        // Undeclared fusion op MUST FAIL!
+        let err = run(&[("rms_norm", 2 * MIB), ("undeclared_evt", 2 * MIB), ("silu", 2 * MIB)], 6 * MIB).unwrap_err();
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 1") && m.contains("linear_quant") && m.contains("undeclared_evt")));
+        // Declared fusion exceeding fused output byte bound MUST FAIL!
+        let err = run(&[("rms_norm", 2 * MIB), ("linear_quant_evt", 6 * MIB), ("silu", 2 * MIB)], 6 * MIB).unwrap_err();
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("index 1") && m.contains("linear_quant_evt")));
+        // Scratch ceiling vs total-bytes limit discrimination!
+        let err = run(&[("rms_norm", 2 * MIB), ("linear_quant_evt", 2 * MIB), ("silu", 2 * MIB)], plan.activation_peak_bytes + MIB).unwrap_err();
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::ScratchBytes));
+        assert_eq!((err.planned_bytes, err.observed_bytes), (plan.activation_peak_bytes, plan.activation_peak_bytes + MIB));
+        assert!(err.to_string().contains("scratch_bytes_exceeded"));
+        let err = run(&[("rms_norm", 2 * MIB), ("linear_quant_evt", 2 * MIB), ("silu", 2 * MIB)], plan.max_rank_peak_bytes() + MIB).unwrap_err();
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::TotalBytes));
+        assert!(err.to_string().contains("total_bytes_exceeded"));
     }
 }
