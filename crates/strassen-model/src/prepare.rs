@@ -90,6 +90,49 @@ fn mismatch(ep: &str) -> ModelError {
     ModelError::InvalidInput(format!("mismatched prepared request type for `{ep}`"))
 }
 
+/// Validate an optional image-to-image strength before applying the endpoint default.
+pub fn denoise_strength(value: Option<f64>) -> Result<Option<f64>> {
+    if let Some(d) = value && (!d.is_finite() || d <= 0.0 || d > 1.0) {
+        return Err(ModelError::InvalidInput(format!(
+            "`denoise` ({d}) must be finite and in (0.0, 1.0]"
+        )));
+    }
+    Ok(value)
+}
+
+pub fn bounded_steps(value: Option<i64>, default: usize, max: i64) -> Result<usize> {
+    match value {
+        Some(s) if !(1..=max).contains(&s) => Err(ModelError::InvalidInput(format!(
+            "`steps` ({s}) must be in 1..={max}"
+        ))),
+        Some(s) => Ok(s as usize),
+        None => Ok(default),
+    }
+}
+
+pub fn image_guidance(value: Option<f64>, default: f32) -> Result<f32> {
+    match value {
+        Some(g) if !g.is_finite() || !(0.0..=50.0).contains(&g) => Err(ModelError::InvalidInput(
+            format!("`guidance` ({g}) must be finite and in 0.0..=50.0"),
+        )),
+        Some(g) => Ok(g as f32),
+        None => Ok(default),
+    }
+}
+
+pub fn parse_aspect_or_square(aspect_ratio: Option<&cozy_plugin_spec::AspectRatio>) -> (u32, u32) {
+    let Some(ar) = aspect_ratio else {
+        return (1, 1);
+    };
+    let Ok((aw, ah)) = strassen_media::aspect::parse_aspect_pair(ar.as_str()) else {
+        return (1, 1);
+    };
+    let scale = 1000.0;
+    let w = (aw * scale).round().max(1.0) as u32;
+    let h = (ah * scale).round().max(1.0) as u32;
+    (w, h)
+}
+
 /// Extract an optional runtime-only argument before parsing the catalog type.
 /// Match ModelInputs alias handling, including null and duplicate keys.
 pub fn take_wire_field<T: serde::de::DeserializeOwned>(
@@ -155,6 +198,18 @@ pub fn normalize_text_fields(payload: &mut Value, label: &str) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn explicit_sampling_values_keep_the_model_bounds_and_defaults() {
+        assert_eq!(denoise_strength(None).unwrap(), None);
+        assert_eq!(denoise_strength(Some(1.0)).unwrap(), Some(1.0));
+        assert!(denoise_strength(Some(0.0)).is_err());
+        assert_eq!(bounded_steps(None, 16, 50).unwrap(), 16);
+        assert_eq!(bounded_steps(Some(50), 16, 50).unwrap(), 50);
+        assert!(bounded_steps(Some(51), 16, 50).is_err());
+        assert_eq!(image_guidance(Some(0.0), 3.5).unwrap(), 0.0);
+        assert!(image_guidance(Some(f64::NAN), 3.5).is_err());
+    }
     #[test]
     fn structured_text_preserves_explicit_settings() {
         let mut request = json!({"instructions":{"text":"clouds"},"negative_prompt":null,"duration":0,"aspect_ratio":" "});

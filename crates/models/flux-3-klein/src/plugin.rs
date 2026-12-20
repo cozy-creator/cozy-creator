@@ -42,6 +42,8 @@ use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::prepare::take_wire_field;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
+use strassen_model::media::probe_staged_image_dims;
+use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession,
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput,
@@ -248,23 +250,11 @@ fn finalize_normalized_request(
         None => Vec::new(),
     };
 
-    let denoise = match denoise_opt {
-        Some(d) => {
-            if !d.is_finite() || d <= 0.0 || d > 1.0 {
-                return Err(ModelError::InvalidInput(format!(
-                    "`denoise` ({d}) must be finite and in (0.0, 1.0]"
-                )));
-            }
-            d
-        }
-        None => {
-            if upscale {
-                FLUX3_UPSCALE_DEFAULT_DENOISE
-            } else {
-                1.0
-            }
-        }
-    };
+    let denoise = denoise_strength(denoise_opt)?.unwrap_or(if upscale {
+        FLUX3_UPSCALE_DEFAULT_DENOISE
+    } else {
+        1.0
+    });
 
     let target_mp = megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
     let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
@@ -299,29 +289,9 @@ fn finalize_normalized_request(
         (ar_w, ar_h)
     };
 
-    let steps = match steps_opt {
-        Some(s) => {
-            if s < 1 || s > FLUX3_BASE_MAX_STEPS as i64 {
-                return Err(ModelError::InvalidInput(format!(
-                    "`steps` ({s}) must be in 1..={FLUX3_BASE_MAX_STEPS}"
-                )));
-            }
-            s as usize
-        }
-        None => default_steps(&meta.variant_name, turbo),
-    };
+    let steps = bounded_steps(steps_opt, default_steps(&meta.variant_name, turbo), FLUX3_BASE_MAX_STEPS as i64)?;
 
-    let guidance_scale = match guidance_opt {
-        Some(g) => {
-            if !g.is_finite() || !(0.0..=50.0).contains(&g) {
-                return Err(ModelError::InvalidInput(format!(
-                    "`guidance` ({g}) must be finite and in 0.0..=50.0"
-                )));
-            }
-            g as f32
-        }
-        None => default_guidance(&meta.variant_name, turbo),
-    };
+    let guidance_scale = image_guidance(guidance_opt, default_guidance(&meta.variant_name, turbo))?;
 
     let seed = seed_opt.unwrap_or(42);
     let aspect_ratio_str = aspect_ratio.map(|a| a.as_str().to_owned());
@@ -365,19 +335,6 @@ fn flux3_conditioning_ref_count(req: &NormalizedFlux3Request) -> u32 {
     let extra_upscale =
         usize::from(req.upscale && req.references.is_empty() && req.init_image.is_some());
     (req.references.len() + extra_upscale) as u32
-}
-
-fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
-    let res = media.resolved()?;
-    res.width
-        .zip(res.height)
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .or_else(|| {
-            res.path()
-                .and_then(strassen_media::image::probe_file)
-                .filter(|h| h.width > 0 && h.height > 0)
-                .map(|h| (h.width, h.height))
-        })
 }
 
 fn build_prepared_invocation(

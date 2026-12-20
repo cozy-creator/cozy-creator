@@ -65,6 +65,32 @@ pub fn staged_image_path(media: &StagedMedia) -> Result<&Path> {
     })
 }
 
+pub fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
+    match role {
+        None => Ok(false),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "reference" | "ref" => Ok(false),
+            "edit" => Ok(true),
+            other => Err(format!(
+                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
+            )),
+        },
+    }
+}
+
+pub fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
+    let res = media.resolved()?;
+    res.width
+        .zip(res.height)
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| {
+            res.path()
+                .and_then(strassen_media::image::probe_file)
+                .filter(|h| h.width > 0 && h.height > 0)
+                .map(|h| (h.width, h.height))
+        })
+}
+
 fn digest(path: &Path) -> Result<String> {
     let error = |e| ModelError::Execution(format!("read staged image {}: {e}", path.display()));
     let mut file = std::fs::File::open(path).map_err(error)?;

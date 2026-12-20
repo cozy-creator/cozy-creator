@@ -26,7 +26,7 @@ use cozy_model_catalog::models::flux_2::{
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{
-    AspectRatio, ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
+    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
     OutputArtifact, PromptInput, SchemaError, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
@@ -47,7 +47,10 @@ use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     Flux2Vae, SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
-use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
+use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+use strassen_model::media::parse_role_is_edit;
+use strassen_model::prepare::parse_aspect_or_square;
+use strassen_model::vram::{resolve_image_vae, trim_for_vae};
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed,
     resolve_effective_edit_frame, resolve_inherited_canvas_aspect,
@@ -57,6 +60,7 @@ use strassen_media::edit_preserve::{
 };
 use strassen_media::fit::SizeRule;
 use strassen_model::prepare::take_wire_field;
+use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     DeferredStagedMedia, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DenoiseConfig, DenoiseLoop,
@@ -279,19 +283,6 @@ impl NormalizedFlux2Request {
     }
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
 fn parse_direct_reference_values(
     field_prefix: &str,
     single: bool,
@@ -382,19 +373,6 @@ fn convert_and_validate_edit_frame(
     };
     frame.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(frame))
-}
-
-fn parse_aspect_pair_u32(aspect_ratio: Option<&AspectRatio>) -> (u32, u32) {
-    let Some(ar) = aspect_ratio else {
-        return (1, 1);
-    };
-    let Ok((aw, ah)) = parse_aspect_pair(ar.as_str()) else {
-        return (1, 1);
-    };
-    let scale = 1000.0;
-    let w = (aw * scale).round().max(1.0) as u32;
-    let h = (ah * scale).round().max(1.0) as u32;
-    (w, h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -512,18 +490,7 @@ fn normalize_flux2_request(
 
     let edit_frame = convert_and_validate_edit_frame(edit_frame_raw)?;
 
-    let denoise = match denoise_opt {
-        Some(d) => {
-            if !d.is_finite() || d <= 0.0 || d > 1.0 {
-                return Err(ModelError::InvalidInput(format!(
-                    "`denoise` ({d}) must be finite and in (0.0, 1.0]"
-                )));
-            }
-            Some(d)
-        }
-        None if upscale => Some(FLUX2_UPSCALE_DEFAULT_DENOISE),
-        None => None,
-    };
+    let denoise = denoise_strength(denoise_opt)?.or(upscale.then_some(FLUX2_UPSCALE_DEFAULT_DENOISE));
 
     let mut adjustments = Vec::new();
 
@@ -553,30 +520,10 @@ fn normalize_flux2_request(
     };
 
     let recipe = flux2_author_recipe(variant, turbo);
-    let steps = match steps_opt {
-        Some(s) => {
-            if !(1..=FLUX2_MAX_STEPS).contains(&s) {
-                return Err(ModelError::InvalidInput(format!(
-                    "`steps` ({s}) must be in 1..={FLUX2_MAX_STEPS}"
-                )));
-            }
-            s as usize
-        }
-        None => recipe.steps,
-    };
+    let steps = bounded_steps(steps_opt, recipe.steps, FLUX2_MAX_STEPS)?;
 
     let explicit_guidance = guidance_opt.is_some();
-    let guidance_scale = match guidance_opt {
-        Some(g) => {
-            if !g.is_finite() || !(0.0..=50.0).contains(&g) {
-                return Err(ModelError::InvalidInput(format!(
-                    "`guidance` ({g}) must be finite and in 0.0..=50.0"
-                )));
-            }
-            g as f32
-        }
-        None => recipe.guidance,
-    };
+    let guidance_scale = image_guidance(guidance_opt, recipe.guidance)?;
 
     // Fail loudly at prepare time if Klein distilled was given an explicit non-1.0 guidance.
     resolve_flux2_guidance_for_variant(&variant_name, explicit_guidance, guidance_scale)
@@ -588,7 +535,7 @@ fn normalize_flux2_request(
             "`megapixels` ({target_mp}) must be positive"
         )));
     }
-    let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
+    let (rw, rh) = parse_aspect_or_square(aspect_ratio.as_ref());
     let (ar_w, ar_h, _notes) = fit_canvas_size(rw, rh, target_mp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
@@ -881,53 +828,6 @@ impl Flux2Plugin {
         f32_to_bf16_bytes(&vals)
     }
 
-    fn resolve_vae_handle(
-        session_vae: &mut Option<Arc<SharedFlux2VaeHandle>>,
-        weights: &WeightSlots,
-        dit_engine: &Arc<Engine>,
-    ) -> Result<Arc<SharedFlux2VaeHandle>> {
-        if let Some(shared) =
-            weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
-        {
-            *session_vae = Some(Arc::clone(&shared));
-            return Ok(shared);
-        }
-        if let Some(existing) = session_vae.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        let vae_ck = weights
-            .checkpoint("vae")
-            .or_else(|| weights.checkpoint("model"))
-            .or_else(|| weights.checkpoint("transformer"))
-            .ok_or_else(|| {
-                ModelError::Weights(
-                    "FLUX.2 requires either a shared Flux2Vae resource or a bound `vae`/`model` checkpoint".into(),
-                )
-            })?;
-        let vae_engine = Arc::clone(dit_engine);
-        let vae = Flux2Vae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(vae_ck))
-            .map_err(|e| ModelError::Weights(format!("failed to load Flux2Vae: {e}")))?;
-        let handle = Arc::new(SharedFlux2VaeHandle {
-            engine: vae_engine,
-            vae: Arc::new(vae),
-        });
-        *session_vae = Some(Arc::clone(&handle));
-        Ok(handle)
-    }
-
-    fn trim_dit_for_vae_if_tight(dit_engine: &Arc<Engine>) {
-        dit_engine.release_ephemeral_buffers();
-        let tight_budget = dit_engine.vram_budget_bytes() > 0
-            && dit_engine.vram_budget_bytes() < FLUX2_CORESIDENT_VAE_MIN_VRAM;
-        let low_free = dit_engine
-            .mem_info()
-            .is_some_and(|(used, total)| total.saturating_sub(used) < FLUX2_VAE_MIN_FREE_VRAM);
-        if tight_budget || low_free {
-            let _ = dit_engine.release_cudnn_scratch();
-            let _ = dit_engine.reclaim_own_vmm_weights();
-        }
-    }
-
     fn build_rope_for_geometry(
         ctx: &StepCtx,
         width: u32,
@@ -1158,24 +1058,22 @@ impl Flux2Plugin {
 
         // 5. Encode reference images (+ optional upscale/img2img start latent) via shared Flux2Vae.
         let active_denoise = req.denoise.filter(|&d| d < 1.0);
-        let vae_handle = if !decoded_refs.is_empty()
-            || ctx
-                .weights()
-                .resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
-                .is_some()
-            || ctx.weights().has_slot("vae")
-            || ctx.weights().has_slot("model")
-        {
-            let weights_clone = ctx.weights().clone();
-            let sess = ctx.session_as_mut::<Flux2Session>()?;
-            Some(Self::resolve_vae_handle(
-                &mut sess.shared_vae,
-                &weights_clone,
-                &dit_engine,
-            )?)
-        } else {
-            None
-        };
+        let weights = ctx.weights();
+        let vae_handle = resolve_image_vae(
+            weights,
+            &mut ctx.session_as_mut::<Flux2Session>()?.shared_vae,
+            SHARED_FLUX2_VAE_RESOURCE_KEY,
+            !decoded_refs.is_empty(),
+            "FLUX.2 requires either a shared Flux2Vae resource or a bound `vae`/`model` checkpoint",
+            |ck| {
+                let vae = Flux2Vae::from_checkpoint(Arc::clone(&dit_engine), ck)
+                    .map_err(|e| ModelError::Weights(format!("failed to load Flux2Vae: {e}")))?;
+                Ok(SharedFlux2VaeHandle {
+                    engine: Arc::clone(&dit_engine),
+                    vae: Arc::new(vae),
+                })
+            },
+        )?;
 
         let (encoded_refs, start_latent_bf16): (Option<EncodedReferences>, Option<Vec<u8>>) =
             if !decoded_refs.is_empty() {
@@ -1185,7 +1083,7 @@ impl Flux2Plugin {
                             .into(),
                     )
                 })?;
-                Self::trim_dit_for_vae_if_tight(&dit_engine);
+                trim_for_vae(&dit_engine, FLUX2_CORESIDENT_VAE_MIN_VRAM, FLUX2_VAE_MIN_FREE_VRAM);
                 let enc_ctx = StepCtx::with_engine(Arc::clone(&vae.engine), 64 * 1024 * 1024)?;
                 let ref_slices: Vec<(&[u8], u32, u32)> = decoded_refs
                     .iter()
@@ -1431,7 +1329,7 @@ impl Flux2Plugin {
 
         // 8. Decode every denoised latent through `Flux2Vae`, apply masked edit preservation when
         //    outpainting, encode lossless WebP/PNG, and emit!
-        Self::trim_dit_for_vae_if_tight(&dit_engine);
+        trim_for_vae(&dit_engine, FLUX2_CORESIDENT_VAE_MIN_VRAM, FLUX2_VAE_MIN_FREE_VRAM);
         let tile_cfg = VaeTileConfig::full();
 
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());

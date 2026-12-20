@@ -520,7 +520,7 @@ impl<'a> RunCtx<'a> {
 
     /// Named weight slots & shared sub-model resources bound for this invocation.
     #[inline]
-    pub fn weights(&self) -> &WeightSlots {
+    pub fn weights(&self) -> &'a WeightSlots {
         self.weights
     }
 
