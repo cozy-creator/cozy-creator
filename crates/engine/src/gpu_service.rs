@@ -2912,6 +2912,9 @@ impl Pool {
             per_rank_host_ram_bytes: self
                 .plan_strassen_host_ram_bytes(plan)
                 .min(self.host_budget.total_budget_bytes()),
+            per_rank_host_ram_credit_bytes: self
+                .plan_strassen_host_ram_credit_bytes(plan)
+                .min(self.host_budget.total_budget_bytes()),
             ..JobSpec::default()
         };
         let halt = preparation.map(|prep| {
@@ -4088,19 +4091,23 @@ impl Pool {
         }
         allowed_widths.sort_unstable();
         allowed_widths.dedup();
+        let explicit_width = record.invocation.gpus > 0;
         let is_gang_capable = allowed_widths.iter().any(|&w| w > 1);
         let max_w = u64::from(allowed_widths.iter().copied().max().unwrap_or(1).max(1));
         let limit = self.host_budget.total_budget_bytes();
-        let desired_host = if is_llm {
-            self.plan_llm_host_ram_bytes(plan, native)
+        let (per_rank_host_ram_bytes, per_rank_host_ram_credit_bytes) = if limit == 0 {
+            (0, 0)
+        } else if is_llm {
+            let committed = self.plan_llm_host_ram_bytes(plan, native);
+            (committed, committed)
         } else {
-            self.plan_strassen_host_ram_bytes(plan)
+            let credit = self
+                .plan_strassen_host_ram_credit_bytes(plan)
+                .min(limit / max_w);
+            let committed = self.plan_strassen_host_ram_bytes(plan).min(credit);
+            (committed, credit)
         };
-        let per_rank_host_ram_bytes = if limit > 0 {
-            desired_host.min(limit / max_w)
-        } else {
-            0
-        };
+        let independent_borrower_path = is_llm || uses_custom_gpu;
         let priority = if record.invocation.background {
             JobPriority::Background
         } else if record.invocation.priority == api::machine::RequestPriority::Interactive {
@@ -4134,11 +4141,14 @@ impl Pool {
             // `per_rank_vram_bytes = 0` so low-VRAM cards never refuse admission statically.
             per_rank_vram_bytes: 0,
             per_rank_host_ram_bytes,
+            per_rank_host_ram_credit_bytes,
             preferred_gpus,
             estimated_one_gpu_ms,
             workload_tokens,
             cold_load_ms: estimate_load_ms(plan_gpu_bytes(plan), SOONEST_COLD_LOAD_BYTES_PER_SEC),
             enqueued_at: Tick(0),
+            independent_borrower_path,
+            explicit_width,
             ..JobSpec::default()
         }
     }
@@ -5743,6 +5753,9 @@ impl Pool {
                         per_rank_vram_bytes: 0,
                         per_rank_host_ram_bytes: pool
                             .plan_strassen_host_ram_bytes(&plan)
+                            .min(pool.host_budget.total_budget_bytes()),
+                        per_rank_host_ram_credit_bytes: pool
+                            .plan_strassen_host_ram_credit_bytes(&plan)
                             .min(pool.host_budget.total_budget_bytes()),
                         ..JobSpec::default()
                     };
@@ -8250,6 +8263,115 @@ if __name__ == "__main__":
             "UUID-keyed prior counter 7 must migrate monotonically to 8"
         );
         mig_pool.stop().expect("stop migrated pool");
+    }
+
+    #[test]
+    fn b1_b4a_production_build_job_spec_preemption_safety_host_ram_and_explicit_width() {
+        use crate::scheduler::{Core, types::{Command, Event}};
+        const GIB: u64 = 1 << 30;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::storage::open(&dir.path().join("store")).expect("store");
+        let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1,2,3" })).unwrap();
+        cfg.inventory = (0..4).map(|i| crate::machine::receipt::Gpu {
+            device_index: i, device_name: format!("GPU {i}"), device_uuid: format!("GPU-prod-{i}"),
+            driver_version: "570.0".into(), memory_bytes: 48 * GIB, pci_bus_id: format!("0000:0{i}:00.0"),
+            compute_cap: "8.9".into(), memory_class: "discrete".into(),
+        }).collect();
+        let pool = Pool::new(&dir.path().join("pool"), cfg, store.clone()).expect("pool");
+        pool.host_budget.set_budget_bytes(128 * GIB);
+        let engine = Engine::open(&dir.path().join("exec"), store).expect("engine");
+
+        let bin = dir.path().join("dummy-bin");
+        fs::write(&bin, b"stub").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let canon = fs::canonicalize(&bin).unwrap();
+        pool.strassen_capabilities.lock().unwrap().insert(
+            (canon, true),
+            CachedStrassenCapabilities { stamp: binary_file_stamp(&bin), option_b_worker: true, parallel_capabilities: vec![], sidecar_schema_hash: None, sidecar_sha256: None, probe_failed: false },
+        );
+
+        let gens_dir = dir.path().join("gens");
+        let h3 = api::builtins::find_by_application("h3:app").expect("h3 builtin");
+        crate::published::publish_native_generation(&gens_dir, "11111111111111111111111111111111", "_/minimax-h3", "0.29.0", &h3.interface_value(), "sha256:h3", &crate::native_executor::NativeExecutor::StrassenMultiCall(bin.clone())).unwrap();
+        crate::published::publish_native_generation(&gens_dir, "22222222222222222222222222222222", "_/qwen-chat", "0.29.0", &h3.interface_value(), "sha256:llm", &crate::native_executor::NativeExecutor::Llm(bin.clone())).unwrap();
+        let catalog = crate::catalog::Catalog::new(&gens_dir).unwrap();
+        let held_h3 = catalog.resolve("11111111111111111111111111111111").unwrap();
+        let held_llm = catalog.resolve("22222222222222222222222222222222").unwrap();
+
+        let accept = |id: &str, gpus: u32, prio: api::machine::RequestPriority| {
+            engine.accept_runs("u", vec![crate::journal::Accepting {
+                id, digest: &format!("sha256:{id}"),
+                invocation: crate::journal::Invocation { package: "_/minimax-h3".into(), entrypoint: "generate".into(), gpus, priority: prio, ..Default::default() },
+                objects: &[], spec: b"{}",
+            }], false).unwrap().into_iter().next().unwrap().unwrap().0
+        };
+        let make_plan = |held: &HeldGeneration, degree: u32, weight_bytes: u64, exec: &crate::native_executor::NativeExecutor| {
+            let mut p = Plan {
+                id: format!("p-{degree}-{weight_bytes}"), construction: format!("c-{degree}-{weight_bytes}"),
+                executor: String::new(), executor_binary: None, installation: "m".into(), generation: held.record.identity.clone(),
+                entrypoint: "generate".into(),
+                slots: vec![PlanSlot { binding: Binding { application: held.record.application.clone(), ..Binding::default() }, lane: "bf16".into(), precision: "bf16".into(), selected_encoded_bytes: weight_bytes, on_demand: false, placeable: vec![], adapted: None, view: None }],
+                sources: vec![], unbound: BTreeMap::new(), degree,
+            };
+            p.bind_native_executor(Some(exec)).unwrap();
+            p
+        };
+
+        let gang_spec = pool.build_job_spec(&engine, &accept("r-gang4", 4, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 4, 24 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        assert_eq!((gang_spec.allowed_widths.as_slice(), gang_spec.explicit_width, gang_spec.independent_borrower_path, gang_spec.per_rank_host_ram_bytes, gang_spec.per_rank_host_ram_credit_bytes), (&[4][..], true, false, 2 * GIB, 32 * GIB));
+        let same_int = pool.build_job_spec(&engine, &accept("r-strassen-int", 1, api::machine::RequestPriority::Interactive), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        assert!(!same_int.independent_borrower_path);
+        let normal_w1 = pool.build_job_spec(&engine, &accept("r-normal", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let llm_small = pool.build_job_spec(&engine, &accept("r-llm-ok", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 8 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
+        assert!(llm_small.independent_borrower_path && llm_small.per_rank_host_ram_bytes == 10 * GIB);
+        let llm_huge = pool.build_job_spec(&engine, &accept("r-llm-oom", 1, api::machine::RequestPriority::Interactive), &held_llm, &make_plan(&held_llm, 1, 100 * GIB, held_llm.record.native_executor.as_ref().unwrap()));
+        assert!(llm_huge.independent_borrower_path && llm_huge.per_rank_host_ram_bytes == 125 * GIB);
+
+        // Drive all specs built by production `build_job_spec` through `Core` on 4 GPUs / 128 GiB host budget!
+        let mut core = Core::new();
+        let gids: Vec<_> = (0..4).map(|i| PhysicalGpuId::new(format!("GPU-prod-{i}"))).collect();
+        let _ = core.apply(Tick(0), Event::BootTopology { gpus: (0..4).map(|i| GpuDeviceInfo { gpu: gids[i as usize].clone(), ordinal: i, total_vram_bytes: 48 * GIB }).collect(), topology: PairwiseTopology::NvSwitchFull, host_budget_limit_bytes: 128 * GIB });
+        for g in &gids { let _ = core.apply(Tick(1), Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
+
+        let m = core.apply(Tick(10), Event::SubmitJob(gang_spec.clone()));
+        let (cid, cgen) = match &m[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
+        let _ = core.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: gids.clone(), unique_id_b64: "U".into(), worker_incarnation: 1 });
+        for g in &gids { let _ = core.apply(Tick(12), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gids.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }); }
+        let _ = core.apply(Tick(13), Event::JobProgress { job_id: gang_spec.id, gpu: gids[0].clone(), phase: executor_api::StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
+
+        // (a) Unsupported same-worker Strassen borrower queues safely without preempting.
+        assert!(core.apply(Tick(14), Event::SubmitJob(same_int.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
+        // (c) Ordinary non-interactive job queues without preempting.
+        assert!(core.apply(Tick(15), Event::SubmitJob(normal_w1)).is_empty() && !core.is_job_suspended(gang_spec.id));
+        // (d) Genuine host RAM exhaustion (125 GiB + 8 GiB committed > 128 GiB) refuses preemption cleanly.
+        assert!(core.apply(Tick(16), Event::SubmitJob(llm_huge.clone())).is_empty() && !core.is_job_suspended(gang_spec.id));
+        // (b) Independently serviceable interactive LLM preempts 4-GPU gang, completes BEFORE RestoreLender, restores all 4 ranks!
+        let sus = core.apply(Tick(17), Event::SubmitJob(llm_small.clone()));
+        assert_eq!(sus.iter().filter(|x| matches!(x, Command::SuspendGang { .. })).count(), 4);
+        let st_by_gpu: BTreeMap<_, _> = sus.iter().filter_map(|x| match x { Command::SuspendGang { stamp, gpu, .. } => Some((gpu.clone(), *stamp)), _ => None }).collect();
+        let y: Vec<_> = gids.iter().flat_map(|g| core.apply(Tick(18), Event::GangStepStopped { stamp: st_by_gpu[g], gpu: g.clone(), step_idx: 3, collectives_drained: true })).collect();
+        assert!(matches!(y.as_slice(), [Command::YieldLenderVram { gpu: g, .. }] if *g == gids[3]));
+        let d = core.apply(Tick(19), Event::AckYielded { stamp: st_by_gpu[&gids[3]], gpu: gids[3].clone(), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
+        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu: g, .. } if *job_id == llm_small.id && *g == gids[3])));
+        let rest = core.apply(Tick(20), Event::JobFinished { job_id: llm_small.id, ok: true, detail: String::new() });
+        assert!(rest.iter().any(|x| matches!(x, Command::RestoreLender { job_id, .. } if *job_id == gang_spec.id)));
+        let res = core.apply(Tick(21), Event::LenderRestored { stamp: st_by_gpu[&gids[3]], gpu: gids[3].clone(), ok: true, registration_valid: true });
+        assert_eq!(res.iter().filter(|x| matches!(x, Command::ResumeGang { job_id, step_idx: 3, .. } if *job_id == gang_spec.id)).count(), 4);
+        for g in &gids { let _ = core.apply(Tick(22), Event::GangResumed { stamp: st_by_gpu[g], gpu: g.clone(), step_idx: 3 }); }
+        assert!(!core.is_job_suspended(gang_spec.id));
+        // B4a: explicit forced width 2 built by production `build_job_spec` carries `explicit_width = true`.
+        let forced2 = pool.build_job_spec(&engine, &accept("r-forced2", 2, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 2, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        assert_eq!((forced2.allowed_widths.as_slice(), forced2.explicit_width), (&[2][..], true));
+        // When 4-GPU gang finishes, queued `same_int` drains without ever having deadlocked, and
+        // once `llm_huge` completes, ordinary non-interactive jobs take free GPUs without preempting.
+        let after_gang = core.apply(Tick(23), Event::JobFinished { job_id: gang_spec.id, ok: true, detail: String::new() });
+        assert!(after_gang.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == same_int.id)));
+        let _ = core.apply(Tick(24), Event::JobFinished { job_id: llm_huge.id, ok: true, detail: String::new() });
+        let idle_norm = pool.build_job_spec(&engine, &accept("r-normal-idle", 1, api::machine::RequestPriority::Background), &held_h3, &make_plan(&held_h3, 1, 8 * GIB, held_h3.record.native_executor.as_ref().unwrap()));
+        let idle_cmds = core.apply(Tick(25), Event::SubmitJob(idle_norm.clone()));
+        assert!(idle_cmds.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, .. } if *job_id == idle_norm.id)) && !idle_cmds.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        pool.stop().expect("stop pool");
     }
 
 }

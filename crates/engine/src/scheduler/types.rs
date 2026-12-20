@@ -45,6 +45,8 @@ pub struct GpuStatusOverlay {
     pub gpu: PhysicalGpuId, pub tier1_capable: bool, pub tier2_yield_eta_ms: Option<u64>,
     pub nvml_free_bytes: u64, pub varena_reclaimable_bytes: u64, pub varena_pinned_bytes: u64,
     pub nccl_comm_bytes: u64, pub warm_models: Vec<String>,
+    #[serde(default)] pub telemetry_reported: bool,
+    #[serde(default)] pub host_ram_used_bytes: u64,
 }
 /// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -81,6 +83,8 @@ impl JobPriority {
     pub fn is_non_interactive(self) -> bool { matches!(self, Self::Normal | Self::Background) }
 }
 
+fn default_true() -> bool { true }
+
 /// Complete deterministic scheduling specification for one submitted job (`cl-1443`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JobSpec {
@@ -89,19 +93,29 @@ pub struct JobSpec {
     pub allowed_widths: Vec<u32>, pub estimated_one_gpu_ms: Option<u64>,
     pub workload_tokens: usize, pub cold_load_ms: u64,
     pub per_rank_vram_bytes: u64, pub per_rank_host_ram_bytes: u64,
+    #[serde(default)] pub per_rank_host_ram_credit_bytes: u64,
     pub shared_slab_key: Option<String>, pub shared_slab_bytes: u64,
     pub preferred_gpus: Vec<PhysicalGpuId>, pub is_gang_capable: bool,
+    #[serde(default)] pub independent_borrower_path: bool,
+    #[serde(default)] pub explicit_width: bool,
+}
+impl JobSpec {
+    /// Maximum optional per-rank host-RAM credit ceiling (`>= per_rank_host_ram_bytes`).
+    pub fn effective_host_ram_credit_bytes(&self) -> u64 {
+        self.per_rank_host_ram_credit_bytes.max(self.per_rank_host_ram_bytes)
+    }
 }
 
 /// Pure input events processed by [`super::Core::apply`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Event {
     BootTopology { gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget_limit_bytes: u64 },
-    WorkerRegistered { gpu: PhysicalGpuId, worker_incarnation: u64, step_yield: bool, nccl_version: i32 },
+    WorkerRegistered { gpu: PhysicalGpuId, worker_incarnation: u64, step_yield: bool, nccl_version: i32, #[serde(default)] can_serve_concurrent_borrower: bool },
     WorkerExited { gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
     GpuFault { gpu: PhysicalGpuId, reason: String },
     GpuRecovered { gpu: PhysicalGpuId },
     ResidencyReport { gpu: PhysicalGpuId, worker_incarnation: u64, residency: GpuResidency },
+    WarmModelsUpdated { gpu: PhysicalGpuId, worker_incarnation: u64, warm_models: Vec<String> },
     SubmitJob(JobSpec),
     PlanFailed { job_id: JobId, reason: String },
     CancelJob { job_id: JobId, reason: String },
@@ -110,9 +124,10 @@ pub enum Event {
     NcclUniqueIdMinted { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, unique_id_b64: String, worker_incarnation: u64 },
     NcclCommReady { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64, comm_vram_bytes: u64 },
     NcclInitFailed { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64, detail: String },
+    NcclCommInvalidated { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, reason: String },
     NcclCommAborted { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64 },
     // D2.5 cross-process 8-step gang preemption extension points (`cl-1445`).
-    GangStepStopped { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64 },
+    GangStepStopped { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64, #[serde(default = "default_true")] collectives_drained: bool },
     AckYielded { stamp: GangControlStamp, gpu: PhysicalGpuId, freed_vram_bytes: u64, post_reclaim_free_bytes: u64 },
     AckNotYieldable { stamp: GangControlStamp, gpu: PhysicalGpuId, eta_ms: Option<u64>, reason: String },
     LenderRestored { stamp: GangControlStamp, gpu: PhysicalGpuId, ok: bool, registration_valid: bool },

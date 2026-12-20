@@ -31,7 +31,13 @@ enum Backend {
 }
 
 /// Exclusive single-writer scheduler WAL backed by SQLite (persistent) or a `VecDeque` ring (`zero_trace`).
-pub struct SchedulerEventLog { backend: Backend, max_events: usize, snapshot_interval: usize }
+pub struct SchedulerEventLog {
+    backend: Backend,
+    max_events: usize,
+    snapshot_interval: usize,
+    #[cfg(test)]
+    fail_next_matching: Option<Box<dyn FnMut(&Event) -> bool + Send>>,
+}
 
 fn db_io(e: rusqlite::Error) -> io::Error { io::Error::other(format!("scheduler WAL sqlite error: {e}")) }
 fn json_io(e: serde_json::Error) -> io::Error { io::Error::new(io::ErrorKind::InvalidData, format!("scheduler WAL json error: {e}")) }
@@ -79,7 +85,18 @@ impl SchedulerEventLog {
             }
             _ => Backend::Memory { boots: VecDeque::new(), records: VecDeque::new(), snapshots: VecDeque::new(), active_boot_id: 0, next_seq: 1, since_snap: 0 },
         };
-        Ok(Self { backend, max_events, snapshot_interval })
+        Ok(Self {
+            backend,
+            max_events,
+            snapshot_interval,
+            #[cfg(test)]
+            fail_next_matching: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn inject_next_failure_when(&mut self, pred: impl FnMut(&Event) -> bool + Send + 'static) {
+        self.fail_next_matching = Some(Box::new(pred));
     }
 
     pub fn active_boot_id(&self) -> u64 {
@@ -89,6 +106,12 @@ impl SchedulerEventLog {
     /// Atomically apply `event` to `core` at `tick` and record `post_state_hash`.
     /// Fails closed on any disk write error without mutating `core` or advancing sequence counters.
     pub fn apply_and_record(&mut self, core: &mut Core, tick: Tick, event: Event) -> io::Result<Vec<Command>> {
+        #[cfg(test)]
+        if let Some(pred) = self.fail_next_matching.as_mut() {
+            if pred(&event) {
+                return Err(io::Error::other("injected scheduler WAL write failure"));
+            }
+        }
         let event_json = serde_json::to_string(&event).map_err(json_io)?;
         let (max_events, snap_int) = (self.max_events, self.snapshot_interval);
         match &mut self.backend {
@@ -245,7 +268,7 @@ mod tests {
     fn gpu(i: u32) -> PhysicalGpuId { PhysicalGpuId::new(format!("GPU-wal-{i}")) }
     fn boot_ev(n: u32) -> Event { Event::BootTopology { gpus: (0..n).map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 }).collect(), topology: if n > 1 { PairwiseTopology::NvSwitchFull } else { PairwiseTopology::SingleGpu }, host_budget_limit_bytes: 64 << 30 } }
     fn job_spec(id: u64) -> JobSpec { JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() } }
-    fn reg_ev(i: u32) -> Event { Event::WorkerRegistered { gpu: gpu(i), worker_incarnation: 1, step_yield: true, nccl_version: 22300 } }
+    fn reg_ev(i: u32) -> Event { Event::WorkerRegistered { gpu: gpu(i), worker_incarnation: 1, step_yield: true, nccl_version: 22300, can_serve_concurrent_borrower: false } }
 
     #[test]
     fn sqlite_multi_boot_compaction_replay_and_tamper_rejection() {

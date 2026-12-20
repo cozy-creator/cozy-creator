@@ -2,7 +2,7 @@
 //! `Engine::NodeScheduler`, `StatusFrame::resident` projection, and `cozy-llama` host-RAM helpers.
 
 use super::*;
-use executor_api::{GpuResidency, PhysicalGpuId, ResidencyTier, ResidentModel};
+use executor_api::{PhysicalGpuId, ResidencyTier, ResidentModel};
 
 /// Typed key for [`Pool::levels`]: a model `construction` (or `sidecar-llm:*` identifier)
 /// resident on physical GPU envelope index `start`.
@@ -242,37 +242,19 @@ impl Pool {
         }
         drop(levels);
 
-        // Push authoritative `Event::ResidencyReport` straight into `NodeScheduler`.
-        let nvml_free_bytes = self
-            .devices
-            .get(gpu_ordinal)
-            .and_then(|d| d.memory.as_ref())
-            .and_then(|m| m.free())
-            .unwrap_or(0);
-        let varena_reclaimable_bytes = self
-            .devices
-            .get(gpu_ordinal)
-            .map_or(0, Device::idle_bytes);
-        let resident_models: Vec<ResidentModel> = snapshot
+        // Update warm-model identity alone without fabricating or clobbering real VRAM/host
+        // telemetry reported by permanent workers (`B4b`).
+        let warm_models: Vec<String> = snapshot
             .iter()
-            .filter(|m| !m.construction.starts_with(SIDECAR_LLM_PREFIX))
-            .cloned()
+            .filter(|m| {
+                !m.construction.starts_with(SIDECAR_LLM_PREFIX)
+                    && m.tier == ResidencyTier::Gpu
+                    && !m.construction.is_empty()
+            })
+            .map(|m| m.construction.clone())
             .collect();
-        self.scheduler.residency_report(
-            gpu_id.clone(),
-            worker_incarnation.max(1),
-            GpuResidency {
-                gpu: gpu_id.clone(),
-                local_ordinal: gpu_ordinal as u32,
-                worker_incarnation: worker_incarnation.max(1),
-                nvml_free_bytes,
-                varena_reclaimable_bytes,
-                varena_pinned_bytes: 0,
-                nccl_comm_bytes: 0,
-                host_ram_used_bytes: 0,
-                resident_models,
-            },
-        );
+        self.scheduler
+            .update_warm_models(gpu_id.clone(), worker_incarnation.max(1), warm_models);
     }
 
     /// Each live GPU's resident models (active, idle, and warm `cozy-llama` sidecars), grouped
@@ -375,8 +357,10 @@ impl Pool {
         total_weight_bytes.saturating_add(overhead)
     }
 
-    /// Desired per-rank host-RAM credit (bytes) for a Strassen (`cozy-runtime`) job.
-    pub(super) fn plan_strassen_host_ram_bytes(&self, plan: &Plan) -> u64 {
+    /// Maximum optional per-rank host-RAM credit ceiling (bytes) for a Strassen (`cozy-runtime`)
+    /// job (`Invoke.host_ram_credit_bytes`). Workers may cache evictable pinned host weights up
+    /// to this ceiling when uncontended and trim back toward their committed floor under sharing.
+    pub(super) fn plan_strassen_host_ram_credit_bytes(&self, plan: &Plan) -> u64 {
         let total_budget = self.host_budget().total_budget_bytes();
         if total_budget == 0 {
             return 0;
@@ -401,6 +385,23 @@ impl Pool {
         } else {
             total_budget / total_gpus
         }
+    }
+
+    /// Committed (non-reclaimable) per-rank host-RAM floor (bytes) for a Strassen job (`B1`).
+    /// Separates real working/resume reservation from the full-width optional cache credit
+    /// (`plan_strassen_host_ram_credit_bytes`) so a full-width gang leaves reclaimable headroom.
+    pub(super) fn plan_strassen_host_ram_bytes(&self, plan: &Plan) -> u64 {
+        let max_credit = self.plan_strassen_host_ram_credit_bytes(plan);
+        if max_credit == 0 || plan.degree == 0 {
+            return max_credit;
+        }
+        let weights = plan_gpu_bytes(plan);
+        let floor = if weights > 0 {
+            (weights / 4).clamp(512 << 20, Self::COZY_LLAMA_MIN_HOST_OVERHEAD_BYTES)
+        } else {
+            Self::COZY_LLAMA_MIN_HOST_OVERHEAD_BYTES
+        };
+        floor.min(max_credit / 2)
     }
 }
 

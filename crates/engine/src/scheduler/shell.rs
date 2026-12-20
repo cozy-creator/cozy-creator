@@ -6,7 +6,7 @@
 //! `Gang*`) and immediate EOF/exit (`Event::WorkerExited`) straight into the reactor inbox.
 //! Status and liveness polls read lock-free `RwLock` / `AtomicBool` snapshots without touching `Core`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
@@ -19,7 +19,7 @@ use executor_api::{
     AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
     DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
     InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release,
-    ResidentModel, RestoreLender, ResumeGang, Start, SuspendGang, YieldLenderVram,
+    RestoreLender, ResumeGang, Start, SuspendGang, YieldLenderVram,
 };
 use platform::ipc::LocalStream;
 
@@ -435,11 +435,6 @@ enum InboxMsg {
         incarnation: u64,
         reason: String,
     },
-    UpdateWarmModels {
-        gpu: PhysicalGpuId,
-        incarnation: u64,
-        models: Vec<ResidentModel>,
-    },
     NcclRefused {
         gpu: PhysicalGpuId,
         incarnation: u64,
@@ -463,6 +458,9 @@ enum InboxMsg {
     },
     KillAllNonblocking { reply: mpsc::Sender<usize> },
     Replay { from_seq: Option<u64>, reply: mpsc::Sender<io::Result<ReplayReport>> },
+    FlushPendingWal,
+    #[cfg(test)]
+    InjectWalFailure { pred: Box<dyn FnMut(&CoreEvent) -> bool + Send>, reply: mpsc::Sender<()> },
     Shutdown { reply: mpsc::Sender<()> },
 }
 
@@ -533,6 +531,8 @@ impl NodeScheduler {
             core: Core::new(),
             wal,
             wal_error: None,
+            pending_wal_events: VecDeque::new(),
+            wal_retry_scheduled: false,
             gpu_info: gpus.iter().map(|g| (g.gpu.clone(), g.clone())).collect(),
             multi_gpu: gpus.len() > 1,
             spawner,
@@ -657,6 +657,16 @@ impl NodeScheduler {
             }));
     }
 
+    pub(crate) fn update_warm_models(&self, gpu: PhysicalGpuId, worker_incarnation: u64, warm_models: Vec<String>) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::WarmModelsUpdated { gpu, worker_incarnation, warm_models }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_wal_failure_when(&self, pred: impl FnMut(&CoreEvent) -> bool + Send + 'static) {
+        let (reply, rx) = mpsc::channel();
+        if self.inbox.send(InboxMsg::InjectWalFailure { pred: Box::new(pred), reply }).is_ok() { let _ = rx.recv(); }
+    }
+
     pub(crate) fn forget_project(&self, project: &str) {
         let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
     }
@@ -766,6 +776,8 @@ struct Reactor {
     core: Core,
     wal: SchedulerEventLog,
     wal_error: Option<String>,
+    pending_wal_events: VecDeque<(Tick, CoreEvent)>,
+    wal_retry_scheduled: bool,
     gpu_info: BTreeMap<PhysicalGpuId, GpuDeviceInfo>,
     multi_gpu: bool,
     spawner: Arc<dyn WorkerSpawner>,
@@ -881,47 +893,6 @@ impl Reactor {
                             reason,
                         });
                     }
-                }
-                InboxMsg::UpdateWarmModels {
-                    gpu,
-                    incarnation,
-                    models,
-                } => {
-                    // Preserve last known VRAM telemetry (or total VRAM if never reported) when
-                    // synthesizing residency from a legacy Load/Invoke reply's `resident_models`.
-                    let prev = self.overlays.read().unwrap_or_else(|e| e.into_inner());
-                    let existing = prev.get(&gpu);
-                    let nvml_free = existing
-                        .map(|o| o.nvml_free_bytes)
-                        .filter(|&b| b > 0)
-                        .unwrap_or_else(|| {
-                            self.gpu_info.get(&gpu).map_or(0, |i| i.total_vram_bytes)
-                        });
-                    let (reclaimable, pinned, nccl_comm) = existing
-                        .map(|o| {
-                            (
-                                o.varena_reclaimable_bytes,
-                                o.varena_pinned_bytes,
-                                o.nccl_comm_bytes,
-                            )
-                        })
-                        .unwrap_or((0, 0, 0));
-                    drop(prev);
-                    self.apply_event(CoreEvent::ResidencyReport {
-                        gpu: gpu.clone(),
-                        worker_incarnation: incarnation,
-                        residency: GpuResidency {
-                            gpu,
-                            local_ordinal: 0,
-                            worker_incarnation: incarnation,
-                            nvml_free_bytes: nvml_free,
-                            varena_reclaimable_bytes: reclaimable,
-                            varena_pinned_bytes: pinned,
-                            nccl_comm_bytes: nccl_comm,
-                            resident_models: models,
-                            ..Default::default()
-                        },
-                    });
                 }
                 InboxMsg::NcclRefused {
                     gpu,
@@ -1062,11 +1033,23 @@ impl Reactor {
                     }
                     let _ = reply.send(killed);
                 }
+                InboxMsg::FlushPendingWal => {
+                    self.wal_retry_scheduled = false;
+                    if !self.pending_wal_events.is_empty() { self.flush_pending_wal_events(); }
+                }
                 InboxMsg::Replay { from_seq, reply } => {
+                    if !self.pending_wal_events.is_empty() {
+                        self.flush_pending_wal_events();
+                    }
                     let _ = reply.send(match &self.wal_error {
                         Some(err) => Err(io::Error::other(format!("scheduler WAL failed closed: {err}"))),
                         None => self.wal.replay(from_seq),
                     });
+                }
+                #[cfg(test)]
+                InboxMsg::InjectWalFailure { pred, reply } => {
+                    self.wal.inject_next_failure_when(pred);
+                    let _ = reply.send(());
                 }
                 InboxMsg::Shutdown { reply } => {
                     self.shutdown_all();
@@ -1195,9 +1178,9 @@ impl Reactor {
         if let Some(hook) = self.preemption_hook.read().unwrap_or_else(|e| e.into_inner()).as_ref() { hook(&rec); }
     }
 
-    fn apply_event(&mut self, ev: CoreEvent) {
-        let pre = match &ev {
-            CoreEvent::GangStepStopped { stamp, gpu, step_idx } => self.core.preempt_round(stamp.job_id)
+    fn preemption_log_preview(&self, ev: &CoreEvent) -> Option<(JobId, &'static str, PhysicalGpuId, u64, u64, u64)> {
+        match ev {
+            CoreEvent::GangStepStopped { stamp, gpu, step_idx, collectives_drained: true } => self.core.preempt_round(stamp.job_id)
                 .filter(|r| matches!(r.phase, PreemptPhase::SuspendingRanks { .. }) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
                 .map(|r| (stamp.job_id, "gang_step_stopped", r.lending_gpu.clone(), *step_idx, r.pause_epoch, 0u64)),
             CoreEvent::AckYielded { stamp, gpu, freed_vram_bytes, .. } => self.core.preempt_round(stamp.job_id)
@@ -1210,30 +1193,22 @@ impl Reactor {
                 .filter(|r| matches!(r.phase, PreemptPhase::ResumingRanks { step_idx: s, .. } if s == *step_idx) && r.matches_stamp(gpu, *stamp) && self.core.live_inc(gpu, stamp.worker_incarnation))
                 .map(|r| (stamp.job_id, "gang_resumed", r.lending_gpu.clone(), *step_idx, r.pause_epoch, 0u64)),
             _ => None,
-        };
-        let submit_job_id = match &ev { CoreEvent::SubmitJob(spec) => Some(spec.id), _ => None };
-        let sync_yield_job = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
-        let tick = self.now_tick();
-        let cmds = match self.wal.apply_and_record(&mut self.core, tick, ev) {
-            Ok(cmds) => cmds,
-            Err(err) => {
-                let msg = err.to_string();
-                self.wal_error = Some(msg.clone());
-                tracing::error!(error = %msg, "scheduler WAL write failed; failing closed");
-                if let Some(job_id) = submit_job_id {
-                    self.yield_flags.remove(&job_id);
-                    if let Some(pending) = self.pending_jobs.remove(&job_id) {
-                        let e = io::Error::other(format!("scheduler WAL write failed: {msg}"));
-                        match pending.action {
-                            JobAction::GangInvoke { reply, .. } => { let _ = reply.send(Err(e)); }
-                            JobAction::ExclusiveLease { reply } => { let _ = reply.send(Err(e)); }
-                            JobAction::OnDispatch(cb) => cb(Err(format!("scheduler WAL write failed: {msg}"))),
-                        }
-                    }
-                }
-                return;
+        }
+    }
+
+    fn fail_wal_submission(&mut self, job_id: JobId, msg: &str) {
+        self.yield_flags.remove(&job_id);
+        if let Some(pending) = self.pending_jobs.remove(&job_id) {
+            let e = io::Error::other(format!("scheduler WAL write failed: {msg}"));
+            match pending.action {
+                JobAction::GangInvoke { reply, .. } => { let _ = reply.send(Err(e)); }
+                JobAction::ExclusiveLease { reply } => { let _ = reply.send(Err(e)); }
+                JobAction::OnDispatch(cb) => cb(Err(format!("scheduler WAL write failed: {msg}"))),
             }
-        };
+        }
+    }
+
+    fn finish_applied_event(&mut self, pre: Option<(JobId, &'static str, PhysicalGpuId, u64, u64, u64)>, sync_yield_job: Option<JobId>, cmds: Vec<CoreCommand>) {
         if let Some(jid) = sync_yield_job {
             if let Some(a) = self.active_jobs.get(&jid) { a.yielded.store(self.core.is_job_suspended(jid), Ordering::Release); }
         }
@@ -1249,6 +1224,49 @@ impl Reactor {
         }
         self.execute_commands(cmds);
         self.publish_snapshots();
+    }
+
+    /// Flush ordered unpersisted WAL events (`B5`) before allowing new scheduling transitions.
+    fn flush_pending_wal_events(&mut self) -> bool {
+        while let Some((tick, ev)) = self.pending_wal_events.front().cloned() {
+            let pre = self.preemption_log_preview(&ev);
+            let sync = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
+            match self.wal.apply_and_record(&mut self.core, tick, ev) {
+                Ok(cmds) => { self.pending_wal_events.pop_front(); self.finish_applied_event(pre, sync, cmds); }
+                Err(err) => {
+                    let msg = err.to_string();
+                    self.wal_error = Some(msg.clone());
+                    tracing::error!(pending = self.pending_wal_events.len(), error = %msg, "scheduler WAL retry failed; admissions remain halted");
+                    return false;
+                }
+            }
+        }
+        self.wal_error = None;
+        true
+    }
+
+    fn apply_event(&mut self, ev: CoreEvent) {
+        let tick = self.now_tick();
+        if !self.pending_wal_events.is_empty() && !self.flush_pending_wal_events() {
+            if let CoreEvent::SubmitJob(spec) = ev { self.fail_wal_submission(spec.id, &self.wal_error.clone().unwrap_or_else(|| "pending WAL recovery".into())); }
+            else { self.pending_wal_events.push_back((tick, ev)); }
+            return;
+        }
+        let pre = self.preemption_log_preview(&ev);
+        let sync = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
+        match self.wal.apply_and_record(&mut self.core, tick, ev.clone()) {
+            Ok(cmds) => { self.wal_error = None; self.finish_applied_event(pre, sync, cmds); }
+            Err(err) => {
+                let msg = err.to_string();
+                self.wal_error = Some(msg.clone());
+                tracing::error!(error = %msg, "scheduler WAL write failed; failing closed");
+                if let CoreEvent::SubmitJob(spec) = ev { self.fail_wal_submission(spec.id, &msg); }
+                else {
+                    self.pending_wal_events.push_back((tick, ev));
+                    if !self.wal_retry_scheduled { self.wal_retry_scheduled = true; let _ = self.inbox_tx.send(InboxMsg::FlushPendingWal); }
+                }
+            }
+        }
     }
 
     fn execute_commands(&mut self, cmds: Vec<CoreCommand>) {
@@ -1588,6 +1606,7 @@ impl Reactor {
                     worker_incarnation: incarnation,
                     step_yield: false,
                     nccl_version: 0,
+                    can_serve_concurrent_borrower: false,
                 });
             }
             Ok(Some(spawned)) => {
@@ -1658,6 +1677,7 @@ impl Reactor {
                     worker_incarnation: incarnation,
                     step_yield,
                     nccl_version,
+                    can_serve_concurrent_borrower: false,
                 });
             }
             Err(err) => {
@@ -1877,17 +1897,8 @@ struct DispatchedRank {
     vram_budget_bytes: u64,
 }
 
-fn abort_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str, reason: &str) {
+fn cancel_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str) {
     for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
-        if let (Some(comm_id), Some(comm_generation)) = (peer.comm_id, peer.comm_generation) {
-            let _ = peer.client.send_wire(&WireCommand::AbortNcclComm(AbortNcclComm {
-                comm_id,
-                gang_gpus: peer.gang_gpus.clone(),
-                comm_generation,
-                worker_incarnation: peer.client.incarnation,
-                reason: reason.to_owned(),
-            }));
-        }
         let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
             request_id: request_id.to_owned(),
         }));
@@ -1937,7 +1948,17 @@ fn execute_gang_job(
                     };
                     if let Some(reason) = failed {
                         if !aborted_ref.swap(true, Ordering::AcqRel) && r.world_size > 1 {
-                            abort_gang_peers(ranks_ref, r.rank, &payload_ref.request_id, &reason);
+                            if let (Some(comm_id), Some(comm_generation)) = (r.comm_id, r.comm_generation) {
+                                let _ = inbox_ref.send(InboxMsg::CoreEvent(
+                                    CoreEvent::NcclCommInvalidated {
+                                        comm_id,
+                                        comm_generation,
+                                        gang_gpus: r.gang_gpus.clone(),
+                                        reason: reason.clone(),
+                                    },
+                                ));
+                            }
+                            cancel_gang_peers(ranks_ref, r.rank, &payload_ref.request_id);
                         }
                     }
                     (r.rank, res)
@@ -2275,6 +2296,7 @@ fn handle_worker_frame(
                     stamp,
                     gpu: gpu.clone(),
                     step_idx,
+                    collectives_drained: frame.collectives_drained,
                 }));
             }
             return;
@@ -2410,15 +2432,16 @@ fn handle_worker_frame(
         return;
     }
     if let Some(ref models) = frame.resident_models {
-        let mut by_gpu: Vec<ResidentModel> = models.clone();
-        for m in &mut by_gpu {
-            m.gpu = 0;
-        }
-        let _ = inbox.send(InboxMsg::UpdateWarmModels {
+        let warm_models: Vec<String> = models
+            .iter()
+            .filter(|m| m.tier == executor_api::ResidencyTier::Gpu && !m.construction.is_empty())
+            .map(|m| m.construction.clone())
+            .collect();
+        let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::WarmModelsUpdated {
             gpu: gpu.clone(),
-            incarnation,
-            models: by_gpu,
-        });
+            worker_incarnation: incarnation,
+            warm_models,
+        }));
     }
     let mut list = client.pending_replies.lock().unwrap_or_else(|e| e.into_inner());
     let matched = if !frame.request_id.is_empty() {
@@ -2435,8 +2458,9 @@ fn handle_worker_frame(
 mod tests {
     use super::*;
     use crate::scheduler::types::JobPriority;
-    use executor_api::{Outcome, ResidencyTier, ResultRef};
+    use executor_api::{Outcome, ResidencyTier, ResidentModel, ResultRef};
     use std::sync::atomic::AtomicU64;
+    use std::sync::Condvar;
     use std::time::Duration;
 
     const GIB: u64 = 1 << 30;
@@ -2463,6 +2487,12 @@ mod tests {
         kill_rank1_on_invoke: bool,
         hold_before_reply_ms: u64,
         hold_gang_for_preempt_step: Option<u64>,
+        /// Model the real serial `cozy-runtime` command loop (`server.rs:10510-10553`): active
+        /// `Invoke` blocks the command thread in a yield gate while out-of-band control frames run.
+        serial_command_loop: bool,
+        collectives_drained_override: Option<bool>,
+        enforce_two_comm_limit: bool,
+        invoke_resident_models: Option<Vec<ResidentModel>>,
     }
 
     struct RecordedSpawn {
@@ -2480,6 +2510,7 @@ mod tests {
         invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
         preempt_cmds: Arc<Mutex<Vec<(PhysicalGpuId, &'static str, bool, u64)>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
+        refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         peer_streams: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Arc<Mutex<LocalStream>>>>>,
     }
 
@@ -2493,6 +2524,7 @@ mod tests {
                 invokes_seen: Arc::new(Mutex::new(Vec::new())),
                 preempt_cmds: Arc::new(Mutex::new(Vec::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
+                refuse_next_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 peer_streams: Arc::new(Mutex::new(BTreeMap::new())),
             })
         }
@@ -2555,10 +2587,10 @@ mod tests {
                 .unwrap()
                 .insert((gpu.clone(), incarnation), Arc::clone(&peer_write));
 
-            let (override_uuid, override_inc, kill_rank1, hold_ms, hold_preempt_step) = {
+            let (override_uuid, override_inc, kill_rank1, hold_ms, hold_preempt_step, serial_loop, drained_override, enforce_two_comm_limit, invoke_resident_models) = {
                 let map = self.behaviors.lock().unwrap();
-                map.get(gpu).map_or((None, None, false, 0, None), |b| {
-                    (b.override_uuid.clone(), b.override_incarnation, b.kill_rank1_on_invoke, b.hold_before_reply_ms, b.hold_gang_for_preempt_step)
+                map.get(gpu).map_or((None, None, false, 0, None, false, None, false, None), |b| {
+                    (b.override_uuid.clone(), b.override_incarnation, b.kill_rank1_on_invoke, b.hold_before_reply_ms, b.hold_gang_for_preempt_step, b.serial_command_loop, b.collectives_drained_override, b.enforce_two_comm_limit, b.invoke_resident_models.clone())
                 })
             };
 
@@ -2584,119 +2616,86 @@ mod tests {
                 Arc::clone(&self.preempt_cmds),
             );
             let mut peer_read = peer_stream;
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let (cmd_tx, cmd_rx) = mpsc::channel::<WireCommand>();
+            let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
+
+            // Serial worker command thread (models `cozy-runtime/server.rs:10548-10553`).
+            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, refuse_cmd) = (
+                g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen), Arc::clone(&invokes_seen),
+                Arc::clone(&gate), Arc::clone(&live_comms), Arc::clone(&self.refuse_next_prepare),
+            );
+            std::thread::spawn(move || {
+                let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
+                while let Ok(cmd) = cmd_rx.recv() {
+                    let reply: Option<Frame> = match cmd {
+                        WireCommand::Start(_) => Some(Frame { reply: "start".into(), ok: true, quiescent: true, ..Frame::default() }),
+                        WireCommand::Load(_) => Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() }),
+                        WireCommand::PrepareRequest(p) => {
+                            if refuse_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "prepare_refused".into(), detail: "injected_rank_prepare_refusal".into(), ..Frame::default() })
+                            } else {
+                                Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() })
+                            }
+                        }
+                        WireCommand::MintNcclUniqueId(m) => Some(Frame {
+                            event: Some(WireEvent::NcclUniqueIdMinted), reply: "mint_nccl_unique_id".into(), ok: true, quiescent: true,
+                            comm_id: m.comm_id, comm_generation: m.comm_generation, gang_gpus: m.gang_gpus,
+                            nccl_unique_id_b64: format!("UID-{}-{}", m.comm_id, m.comm_generation),
+                            hello: Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default()
+                        }),
+                        WireCommand::InitNcclComm(i) => {
+                            let mut set = live_cmd.lock().unwrap();
+                            let h = Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, ..Hello::default() };
+                            if enforce_two_comm_limit && !set.contains(&i.comm_id) && set.len() >= 2 {
+                                Some(Frame { event: Some(WireEvent::NcclInitFailed), reply: "init_nccl_comm".into(), ok: false, quiescent: true, comm_id: i.comm_id, comm_generation: i.comm_generation, gang_gpus: i.gang_gpus, detail: "exceeded 2-communicator per-GPU limit".into(), hello: h, ..Frame::default() })
+                            } else {
+                                set.insert(i.comm_id);
+                                *inits_cmd.lock().unwrap().entry(g_cmd.clone()).or_insert(0) += 1;
+                                Some(Frame { event: Some(WireEvent::NcclCommReady), reply: "init_nccl_comm".into(), ok: true, quiescent: true, comm_id: i.comm_id, comm_generation: i.comm_generation, gang_gpus: i.gang_gpus, nccl_comm_bytes: 64 << 20, hello: h, ..Frame::default() })
+                            }
+                        }
+                        WireCommand::Invoke(inv) => {
+                            let (rank, ws) = inv.nccl_bootstrap.as_ref().map_or((0, 1), |b| (b.rank, b.world_size));
+                            invokes_cmd.lock().unwrap().push((g_cmd.clone(), rank, ws, inv.nccl_bootstrap.clone()));
+                            if kill_rank1 && rank == 1 { let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both); break; }
+                            let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| ws > 1 && serial_loop) {
+                                *gate_cmd.0.lock().unwrap() = (false, false);
+                                let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
+                                let mut st = gate_cmd.0.lock().unwrap();
+                                while !st.0 && !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
+                                if st.1 { (false, "canceled") } else { (true, "succeeded") }
+                            } else {
+                                if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
+                                (true, "succeeded")
+                            };
+                            let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
+                            Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                        }
+                        _ => None,
+                    };
+                    if let Some(frame) = reply {
+                        if !send_frame(&frame) { break; }
+                    }
+                }
+            });
+
+            // Out-of-band IPC reader thread (models `cozy-runtime/server.rs:10437-10530`).
             std::thread::spawn(move || {
                 let mut reader = seam::FrameReader::default();
-                let mut held_gang: Option<(String, u32)> = None;
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut peer_write.lock().unwrap(), &b).is_ok());
                 while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
                     let Ok(cmd) = WireCommand::decode(&raw) else { continue };
-                    let reply: Option<Frame> = match cmd {
-                        WireCommand::Start(_) => Some(Frame {
-                            reply: "start".into(),
-                            ok: true,
-                            quiescent: true,
-                            ..Frame::default()
-                        }),
-                        WireCommand::Load(_) => Some(Frame {
-                            reply: "load".into(),
-                            ok: true,
-                            quiescent: true,
-                            ..Frame::default()
-                        }),
-                        WireCommand::PrepareRequest(p) => Some(Frame {
-                            reply: "prepare_request".into(),
-                            request_id: p.request_id,
-                            ok: true,
-                            quiescent: true,
-                            ..Frame::default()
-                        }),
-                        WireCommand::MintNcclUniqueId(m) => Some(Frame {
-                            event: Some(WireEvent::NcclUniqueIdMinted),
-                            reply: "mint_nccl_unique_id".into(),
-                            ok: true,
-                            quiescent: true,
-                            comm_id: m.comm_id,
-                            comm_generation: m.comm_generation,
-                            gang_gpus: m.gang_gpus,
-                            nccl_unique_id_b64: format!("UID-{}", m.comm_id),
-                            hello: Hello {
-                                gpu_uuid: g_clone.0.clone(),
-                                worker_incarnation: incarnation,
-                                ..Hello::default()
-                            },
-                            ..Frame::default()
-                        }),
-                        WireCommand::InitNcclComm(i) => {
-                            *inits_seen.lock().unwrap().entry(g_clone.clone()).or_insert(0) += 1;
-                            Some(Frame {
-                                event: Some(WireEvent::NcclCommReady),
-                                reply: "init_nccl_comm".into(),
-                                ok: true,
-                                quiescent: true,
-                                comm_id: i.comm_id,
-                                comm_generation: i.comm_generation,
-                                gang_gpus: i.gang_gpus,
-                                nccl_comm_bytes: 64 << 20,
-                                hello: Hello {
-                                    gpu_uuid: g_clone.0.clone(),
-                                    worker_incarnation: incarnation,
-                                    ..Hello::default()
-                                },
-                                ..Frame::default()
-                            })
-                        }
+                    let oob_reply: Option<Frame> = match cmd {
                         WireCommand::AbortNcclComm(a) => {
-                            aborts
-                                .lock()
-                                .unwrap()
-                                .push((g_clone.clone(), a.comm_id, a.comm_generation));
-                            Some(Frame {
-                                event: Some(WireEvent::NcclCommAborted),
-                                reply: "abort_nccl_comm".into(),
-                                ok: true,
-                                quiescent: true,
-                                comm_id: a.comm_id,
-                                comm_generation: a.comm_generation,
-                                gang_gpus: a.gang_gpus,
-                                hello: Hello {
-                                    gpu_uuid: g_clone.0.clone(),
-                                    worker_incarnation: incarnation,
-                                    ..Hello::default()
-                                },
-                                ..Frame::default()
-                            })
-                        }
-                        WireCommand::Invoke(inv) => {
-                            let rank = inv.nccl_bootstrap.as_ref().map_or(0, |b| b.rank);
-                            let ws = inv.nccl_bootstrap.as_ref().map_or(1, |b| b.world_size);
-                            invokes_seen.lock().unwrap().push((
-                                g_clone.clone(),
-                                rank,
-                                ws,
-                                inv.nccl_bootstrap.clone(),
-                            ));
-                            if kill_rank1 && rank == 1 {
-                                // Simulate sudden death of nonzero rank mid-invoke (EOF!).
-                                let _ = peer_write
-                                    .lock()
-                                    .unwrap()
-                                    .shutdown(std::net::Shutdown::Both);
-                                break;
-                            }
-                            if let Some(step) = hold_preempt_step.filter(|_| ws > 1) {
-                                held_gang = Some((inv.request_id.clone(), rank));
-                                let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id, phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
-                                None
-                            } else {
-                                if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
-                                let result_ref = (rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
-                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, ..Frame::default() })
-                            }
+                            live_comms.lock().unwrap().remove(&a.comm_id);
+                            aborts.lock().unwrap().push((g_clone.clone(), a.comm_id, a.comm_generation));
+                            Some(Frame { event: Some(WireEvent::NcclCommAborted), reply: "abort_nccl_comm".into(), ok: true, quiescent: true, comm_id: a.comm_id, comm_generation: a.comm_generation, gang_gpus: a.gang_gpus, hello: Hello { gpu_uuid: g_clone.0.clone(), worker_incarnation: incarnation, ..Hello::default() }, ..Frame::default() })
                         }
                         WireCommand::SuspendGang(s) => {
                             let step = hold_preempt_step.unwrap_or(1);
                             preempt_cmds.lock().unwrap().push((g_clone.clone(), "suspend_gang", s.is_lender, step));
-                            Some(Frame { event: Some(WireEvent::GangStepStopped), request_id: s.request_id, stamp: Some(s.stamp), lending_gpu: Some(s.lending_gpu), step_idx: Some(step), collectives_drained: true, ..Frame::default() })
+                            Some(Frame { event: Some(WireEvent::GangStepStopped), request_id: s.request_id, stamp: Some(s.stamp), lending_gpu: Some(s.lending_gpu), step_idx: Some(step), collectives_drained: drained_override.unwrap_or(true), ..Frame::default() })
                         }
                         WireCommand::YieldLenderVram(y) => {
                             preempt_cmds.lock().unwrap().push((g_clone.clone(), "yield_lender_vram", true, y.step_idx));
@@ -2709,20 +2708,27 @@ mod tests {
                         WireCommand::ResumeGang(r) => {
                             preempt_cmds.lock().unwrap().push((g_clone.clone(), "resume_gang", false, r.step_idx));
                             let _ = send_frame(&Frame { event: Some(WireEvent::GangResumed), request_id: r.request_id, stamp: Some(r.stamp), step_idx: Some(r.step_idx), ..Frame::default() });
-                            held_gang.take().map(|(req, rank)| Frame {
-                                reply: "invoke".into(), request_id: req.clone(), ok: true, quiescent: true,
-                                outcome: Some(Outcome { terminal: "succeeded".into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }),
-                                result_ref: (rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{req}"), length: 42 }),
-                                ..Frame::default()
-                            })
+                            gate.0.lock().unwrap().0 = true;
+                            gate.1.notify_all();
+                            None
                         }
-                        WireCommand::Cancel(_) | WireCommand::Release(_) => None,
-                        _ => None,
+                        WireCommand::Cancel(_) => {
+                            gate.0.lock().unwrap().1 = true;
+                            gate.1.notify_all();
+                            None
+                        }
+                        WireCommand::Release(_) => None,
+                        other => {
+                            if cmd_tx.send(other).is_err() { break; }
+                            None
+                        }
                     };
-                    if let Some(frame) = reply {
+                    if let Some(frame) = oob_reply {
                         if !send_frame(&frame) { break; }
                     }
                 }
+                gate.0.lock().unwrap().1 = true;
+                gate.1.notify_all();
             });
 
             Ok(Some(SpawnedWorker {
@@ -3176,7 +3182,7 @@ mod tests {
     #[test]
     fn out_of_band_eight_step_gang_preemption_yield_interactive_restore_resume_e2e() {
         let spawner = MockSpawner::new();
-        for i in 0..2 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), ..Default::default() }); }
+        for i in 0..2 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() }); }
         let gpus = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
         let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
@@ -3184,7 +3190,7 @@ mod tests {
         let records: Arc<Mutex<Vec<(PreemptionLogRecord, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx_bg, rx_bg) = mpsc::channel();
         let bg = sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-bg-video")), request_id: "run-bg-video".into(), ..Default::default() },
             JobAction::GangInvoke { payload: make_gang_payload("run-bg-video", "minimax-h3"), reply: tx_bg },
         );
@@ -3192,14 +3198,17 @@ mod tests {
         sched.set_preemption_event_hook(Arc::new(move |r| rec_hook.lock().unwrap().push((r.clone(), yf_hook.load(Ordering::Acquire)))));
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
+        // Interactive borrower on independent execution path (standalone LLM) completes BEFORE RestoreLender!
         let (tx_int, rx_int) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), request_id: "run-int-1".into(), ..Default::default() },
-            JobAction::GangInvoke { payload: make_gang_payload("run-int-1", "qwen4"), reply: tx_int },
+            JobAction::ExclusiveLease { reply: tx_int },
         );
-        let int_frame = rx_int.recv_timeout(Duration::from_secs(5)).expect("interactive reply").expect("interactive ok");
-        assert_eq!(int_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-int-1"));
+        let lease = rx_int.recv_timeout(Duration::from_secs(5)).expect("interactive lease").expect("lease ok");
+        assert_eq!(lease.gpu, gpu_id(1));
+        assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "restore_lender"), "borrower must execute BEFORE RestoreLender");
+        lease.finish(true, "");
         let bg_frame = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg reply").expect("bg ok");
         assert_eq!(bg_frame.result_ref.as_ref().map(|r| r.digest.as_str()), Some("sha256:rank0-run-bg-video"));
         assert!(!bg.yield_flag.load(Ordering::Acquire));
@@ -3222,6 +3231,178 @@ mod tests {
             r.timestamp_utc.parse::<jiff::Timestamp>().expect("valid UTC timestamp")
         }).collect();
         assert!(ts[0] <= ts[1] && ts[1] <= ts[2] && ts[2] <= ts[3] && log[1].0.freed_vram_bytes == 24 * GIB);
+        sched.stop();
+    }
+
+    #[test]
+    fn b1_same_worker_borrower_queues_safely_and_b2_undrained_wire_frame_fails_closed() {
+        let spawner = MockSpawner::new();
+        for i in 0..2 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(2), serial_command_loop: true, collectives_drained_override: Some(false), ..Default::default() }); }
+        let gpus = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        let (tx_bg, rx_bg) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "bg-1".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_gang_payload("bg-1", "minimax-h3"), reply: tx_bg },
+        );
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+
+        // Unsupported same-worker interactive GangInvoke MUST queue without issuing SuspendGang!
+        let (tx_same, rx_same) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "flux2".into(), allowed_widths: vec![1], independent_borrower_path: false, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "same-worker-int".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_gang_payload("same-worker-int", "flux2"), reply: tx_same },
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(spawner.preempt_cmds.lock().unwrap().is_empty(), "same-worker borrower must not trigger SuspendGang");
+
+        // Independent borrower triggers SuspendGang, whose wire reply sends `collectives_drained: false` -> MUST abort without YieldLenderVram!
+        let (tx_ind, rx_ind) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(3), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "ind-int".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_ind },
+        );
+        let _ = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg terminated");
+        assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "yield_lender_vram"), "undrained collectives must never emit YieldLenderVram");
+        // Both queued interactive jobs then run cleanly on the freed GPUs!
+        let lease = rx_ind.recv_timeout(Duration::from_secs(5)).expect("ind lease").expect("ind ok");
+        lease.finish(true, "");
+        assert!(rx_same.recv_timeout(Duration::from_secs(5)).expect("same reply").expect("same ok").ok);
+        sched.stop();
+    }
+
+    #[test]
+    fn b3_rank1_prepare_refusal_invalidates_generation_and_two_comm_limit_evicts_cleanly() {
+        let spawner = MockSpawner::new();
+        for i in 0..4 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { enforce_two_comm_limit: true, ..Default::default() }); }
+        let gpus: Vec<_> = (0..4).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 80 * GIB }).collect();
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(256 * GIB)), spawner.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+
+        let run_gang = |id: u64, req: &str, pref: Vec<PhysicalGpuId>| {
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(
+                JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "h3".into(), allowed_widths: vec![2], is_gang_capable: true, preferred_gpus: pref, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+                JobMeta { request_id: req.into(), ..Default::default() },
+                JobAction::GangInvoke { payload: make_gang_payload(req, "h3"), reply: tx },
+            );
+            rx.recv_timeout(Duration::from_secs(5)).expect("gang reply")
+        };
+
+        // Warm [0, 1] -> gen 1 on live incarnation 1.
+        assert!(run_gang(1, "g01-warm", vec![gpu_id(0), gpu_id(1)]).expect("ok").ok);
+        let gen1 = spawner.invokes_seen.lock().unwrap().iter().find(|(g, _, _, _)| *g == gpu_id(0)).unwrap().3.as_ref().unwrap().comm_generation;
+
+        // Exact B3 reproducer: on the SAME warmed incarnation, rank 1 refuses PrepareRequest before Invoke!
+        spawner.refuse_next_prepare.lock().unwrap().insert(gpu_id(1));
+        assert!(run_gang(2, "g01-prep-refused", vec![gpu_id(0), gpu_id(1)]).is_err(), "rank 1 PrepareRequest refusal must fail gang");
+        // Core must invalidate gen1 on BOTH ranks (including the refuser!) before any retry.
+        assert!(wait_until(Duration::from_secs(2), || {
+            let ab = spawner.aborts.lock().unwrap();
+            ab.iter().any(|(g, _, gen)| *g == gpu_id(0) && *gen == gen1)
+                && ab.iter().any(|(g, _, gen)| *g == gpu_id(1) && *gen == gen1)
+        }));
+        // Retry MUST mint a strictly newer comm_generation on ALL ranks and succeed!
+        assert!(run_gang(3, "g01-retry", vec![gpu_id(0), gpu_id(1)]).expect("retry ok").ok);
+        let gens: Vec<u64> = spawner.invokes_seen.lock().unwrap().iter().rev().take(2).map(|(_, _, _, b)| b.as_ref().unwrap().comm_generation).collect();
+        assert_eq!(gens.len(), 2);
+        assert!(gens[0] == gens[1] && gens[0] > gen1, "retry must mint strictly newer comm_generation on all ranks: {gens:?} vs {gen1}");
+
+        // 3 overlapping groups on GPU-0 under strict 2-communicator limit: [0, 1] already live -> [0, 2] -> [0, 3] evicts [0, 1] first!
+        assert!(run_gang(4, "g02", vec![gpu_id(0), gpu_id(2)]).expect("g02 ok").ok);
+        assert!(run_gang(5, "g03", vec![gpu_id(0), gpu_id(3)]).expect("g03 ok").ok);
+        assert!(spawner.aborts.lock().unwrap().iter().any(|(g, _, _)| *g == gpu_id(0)));
+        sched.stop();
+    }
+
+    #[test]
+    fn b4b_reply_resident_models_preserves_real_zero_free_vram_and_host_used() {
+        let spawner = MockSpawner::new();
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior {
+            invoke_resident_models: Some(vec![ResidentModel { construction: "gpu-qwen4".into(), gpu: 0, tier: ResidencyTier::Gpu, ..Default::default() }]),
+            ..Default::default()
+        });
+        let sched = NodeScheduler::boot(vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }], PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+
+        // Push real report of 0 free VRAM, 0 reclaimable, 8 GiB host use, then run an invoke returning resident_models.
+        spawner.push_unsolicited_residency(&gpu_id(0), 1, GpuResidency { gpu: gpu_id(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 0, varena_reclaimable_bytes: 0, host_ram_used_bytes: 8 * GIB, ..Default::default() });
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.telemetry_reported && o.host_ram_used_bytes == 8 * GIB)));
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "gpu-qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 0, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "b4b-1".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_gang_payload("b4b-1", "gpu-qwen4"), reply: tx },
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(5)).expect("reply").expect("ok").ok);
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.warm_models == vec!["gpu-qwen4".to_owned()])));
+        let ov = sched.gpu_status_overlays().remove(&gpu_id(0)).unwrap();
+        assert_eq!((ov.telemetry_reported, ov.nvml_free_bytes, ov.varena_reclaimable_bytes, ov.host_ram_used_bytes, ov.tier1_capable), (true, 0, 0, 8 * GIB, false));
+        sched.stop();
+    }
+
+    #[test]
+    fn b5_wal_write_failure_on_job_finished_and_worker_exited_recovers_with_replay_equality() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE);
+        let spawner = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot_with_wal(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone(), Some(wal), false).expect("boot");
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+
+        // (a) One-shot WAL failure on JobFinished(1) while Job 2 is queued -> exactly one release, zero duplicate dispatch, replay equality!
+        let (tx1, rx1) = mpsc::channel();
+        sched.submit_job(JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx1 });
+        let lease1 = rx1.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let dispatches_j2 = Arc::new(AtomicU64::new(0));
+        let d2_clone = Arc::clone(&dispatches_j2);
+        let (tx2, rx2) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(2), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobMeta::default(),
+            JobAction::OnDispatch(Box::new(move |res| { if res.is_ok() { d2_clone.fetch_add(1, Ordering::AcqRel); } let _ = tx2.send(res); })),
+        );
+        let fired = Arc::new(AtomicBool::new(false));
+        let f_clone = Arc::clone(&fired);
+        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::JobFinished { job_id: JobId(1), .. }) && !f_clone.swap(true, Ordering::AcqRel));
+        lease1.finish(true, "");
+        let grant2 = rx2.recv_timeout(Duration::from_secs(3)).expect("j2 dispatched after WAL recovery").expect("j2 ok");
+        assert!(fired.load(Ordering::Acquire));
+        assert_eq!(dispatches_j2.load(Ordering::Acquire), 1, "exactly one dispatch after JobFinished WAL recovery");
+        grant2.finish(true, "");
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
+        let rep1 = sched.replay(None).expect("replay after JobFinished recovery");
+        assert!(rep1.hash_matches && rep1.mismatches.is_empty(), "rep1={rep1:?}");
+
+        // (b) Persistent WAL failure halts new SubmitJob admissions cleanly until cleared!
+        let (tx3, rx3) = mpsc::channel();
+        sched.submit_job(JobSpec { id: JobId(3), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx3 });
+        let lease3 = rx3.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        let hold_fail = Arc::new(AtomicBool::new(true));
+        let hf_clone = Arc::clone(&hold_fail);
+        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::JobFinished { job_id: JobId(3), .. }) && hf_clone.load(Ordering::Acquire));
+        lease3.finish(true, "");
+        std::thread::sleep(Duration::from_millis(40));
+        let (tx4, rx4) = mpsc::channel();
+        sched.submit_job(JobSpec { id: JobId(4), priority: JobPriority::Normal, model_key: "q".into(), allowed_widths: vec![1], per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() }, JobMeta::default(), JobAction::ExclusiveLease { reply: tx4 });
+        assert!(rx4.recv_timeout(Duration::from_secs(2)).expect("j4 reply").is_err(), "new admissions must halt while WAL recovery is pending");
+        hold_fail.store(false, Ordering::Release);
+        assert!(sched.replay(None).expect("replay after halt recovery").hash_matches);
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
+
+        // (c) One-shot WAL failure on WorkerExited(gpu 0, inc 1) -> retained & flushed, exact respawn at inc 2, replay equality!
+        let fired_exit = Arc::new(AtomicBool::new(false));
+        let fe_clone = Arc::clone(&fired_exit);
+        sched.inject_next_wal_failure_when(move |ev| matches!(ev, CoreEvent::WorkerExited { worker_incarnation: 1, .. }) && !fe_clone.swap(true, Ordering::AcqRel));
+        let _ = spawner.peer_streams.lock().unwrap().get(&(gpu_id(0), 1)).unwrap().lock().unwrap().shutdown(std::net::Shutdown::Both);
+        assert!(wait_until(Duration::from_secs(3), || fired_exit.load(Ordering::Acquire) && sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
+        let rep2 = sched.replay(None).expect("replay after WorkerExited recovery");
+        assert!(rep2.hash_matches && rep2.mismatches.is_empty(), "rep2={rep2:?}");
         sched.stop();
     }
 
