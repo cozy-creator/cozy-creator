@@ -611,37 +611,66 @@ impl Store {
         Ok(())
     }
 
-    pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize)> {
+    /// Sweeps abandoned staging debris (`put-*`, `record-*`, `*.tmp`) and corrupt/unjournaled
+    /// orphan partials under `tmp/`, while preserving active partials (`live_partials` /
+    /// in-process `active.partials`) AND valid resumable partial downloads (`partial-<sha256>`
+    /// paired with a readable `.held` journal recording at least one valid in-bounds stretch).
+    ///
+    /// Valid resumable partials survive boot reconciliation when there is no disk pressure and
+    /// are reclaimed only under disk pressure (`Store::drop_partials` / `StoreWriter::make_room`).
+    ///
+    /// Returns `(preserved_resumable_partials, swept_orphan_partials, swept_orphan_staging)`.
+    pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize, usize)> {
         self.ensure_not_reconciling()?;
         let (active_partials, active_temps) = {
             let a = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             (a.partials.clone(), a.temps.clone())
         };
         let (mut swept_partials, mut swept_staging) = (0, 0);
+        let mut partial_data = Vec::new();
+        let mut partial_journals = Vec::new();
         for entry in list(&self.root.join("tmp"))? {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             if let Some(rest) = name.strip_prefix("partial-") {
-                let sha = rest.strip_suffix(".held").unwrap_or(rest);
-                if live_partials.contains(sha) || active_partials.contains(sha) || rest.ends_with(".held") { continue; }
-                let _ = fs::remove_file(super::journal_path(&entry));
-                if fs::remove_file(&entry).is_ok() { swept_partials += 1; }
-            } else if (name.starts_with("put-") || name.starts_with("record-"))
+                if let Some(sha) = rest.strip_suffix(".held") {
+                    if !live_partials.contains(sha) && !active_partials.contains(sha) {
+                        partial_journals.push((sha.to_owned(), entry));
+                    }
+                } else if !live_partials.contains(rest) && !active_partials.contains(rest) {
+                    partial_data.push((rest.to_owned(), entry));
+                }
+            } else if (name.starts_with("put-") || name.starts_with("record-") || name.ends_with(".tmp"))
                 && !active_temps.contains(&entry)
                 && fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file())
             {
                 if fs::remove_file(&entry).is_ok() { swept_staging += 1; }
             }
         }
-        Ok((swept_partials, swept_staging))
+        let mut preserved = BTreeSet::new();
+        for (sha, entry) in partial_data {
+            let jpath = super::journal_path(&entry);
+            if is_digest(&sha) && is_valid_resumable_partial(&entry, &jpath) {
+                preserved.insert(sha);
+                continue;
+            }
+            let _ = fs::remove_file(&jpath);
+            if fs::remove_file(&entry).is_ok() { swept_partials += 1; }
+        }
+        for (sha, journal) in partial_journals {
+            if preserved.contains(&sha) { continue; }
+            if fs::remove_file(&journal).is_ok() { swept_partials += 1; }
+        }
+        Ok((preserved.len(), swept_partials, swept_staging))
     }
 
-    /// Removes abandoned `put-*` / `record-*` temp files not owned by an active in-process op.
-    /// Cut fetches' partials (`partial-*` and `.held` journals) survive until [`Store::drop_partials`]
-    /// runs under disk pressure (tfs-311).
-    fn sweep_tmp(&self) -> Result<()> {
+    /// Removes abandoned `put-*` / `record-*` / staging temp files not owned by an active
+    /// in-process op. Cut fetches' partials (`partial-*` and `.held` journals) survive until
+    /// [`Store::drop_partials`] runs under disk pressure (tfs-311).
+    pub(super) fn sweep_tmp(&self) -> Result<()> {
         let active_temps = self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.clone();
         for entry in list(&self.root.join("tmp"))? {
-            if entry.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("partial-")) {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
+            if name.starts_with("partial-") || name.starts_with(".tensorfs-view-") {
                 continue;
             }
             if active_temps.contains(&entry) {
@@ -653,6 +682,46 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Whether `data_path` (`tmp/partial-<sha256>`) and `journal_path` (`tmp/partial-<sha256>.held`)
+/// represent a valid resumable partial download with at least one verified in-bounds byte stretch.
+/// Mirrors [`super::read_held`] by tolerating a single torn final line without trailing newline
+/// after earlier flushed stretches, while rejecting missing, empty, unreadable, non-UTF-8,
+/// malformed, or out-of-bounds journals.
+fn is_valid_resumable_partial(data_path: &std::path::Path, journal_path: &std::path::Path) -> bool {
+    let Ok(data_meta) = fs::symlink_metadata(data_path) else { return false };
+    if !data_meta.is_file() || data_meta.len() == 0 {
+        return false;
+    }
+    let data_len = data_meta.len();
+    let Ok(journal_meta) = fs::symlink_metadata(journal_path) else { return false };
+    if !journal_meta.is_file() || journal_meta.len() == 0 || journal_meta.len() > MAX_DOCUMENT {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(journal_path) else { return false };
+    let ends_with_newline = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let mut valid_stretches = 0usize;
+    for (idx, line) in lines.iter().enumerate() {
+        let is_last = idx + 1 == lines.len();
+        match parse_stretch_line(line, data_len) {
+            Some(_) => valid_stretches += 1,
+            None if is_last && !ends_with_newline => {}
+            None => return false,
+        }
+    }
+    valid_stretches > 0
+}
+
+fn parse_stretch_line(line: &str, data_len: u64) -> Option<(u64, u64)> {
+    let (a, b) = line.split_once(' ')?;
+    let start: u64 = a.parse().ok()?;
+    let end: u64 = b.parse().ok()?;
+    (start < end && end <= data_len).then_some((start, end))
 }
 
 /// Bytes for people: MiB to a tenth below a GiB, else GiB to a hundredth.

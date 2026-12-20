@@ -136,9 +136,11 @@ fn machine_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
     Ok(RUNTIME.get_or_init(|| runtime))
 }
 
-/// The state root's one owner: its lock held while the process lives, and the TensorFS store it
-/// serves (which may live outside `root`), claimed for this machine alone. An earlier service that
-/// can't exit (`stuck`) may still hold them: it runs no code again, and this one takes them over.
+/// The state root's one owner: its exclusive OS lock held while the process lives, and the
+/// TensorFS store it serves (which may live outside `root`), claimed exclusively for this machine
+/// alone. Even when an earlier service was recorded stuck (`stuck`), ownership requires acquiring
+/// the real OS exclusive locks on both `root/owner.lock` and `<store>/owner.lock`; a still-held
+/// lock is refused loudly so two writers can never run concurrently.
 pub(crate) fn own(
     root: &std::path::Path,
     store: &std::path::Path,
@@ -150,12 +152,26 @@ pub(crate) fn own(
         .open(root.join("owner.lock"))?;
     match (lock.try_lock(), stuck) {
         (Ok(()), _) => {}
-        (Err(_), Some(holder)) => tracing::warn!("this state's lock is held by {holder}; this machine takes the state over"),
-        (Err(_), None) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "state already has a machine owner")),
+        (Err(std::fs::TryLockError::WouldBlock), Some(holder)) => {
+            tracing::warn!("this state's lock is still held by {holder}; refusing unlocked takeover");
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("state already has a machine owner (lock still held by {holder})"),
+            ));
+        }
+        (Err(std::fs::TryLockError::WouldBlock), None) => {
+            return Err(io::Error::new(io::ErrorKind::AlreadyExists, "state already has a machine owner"));
+        }
+        (Err(std::fs::TryLockError::Error(error)), _) => return Err(error),
     }
     platform::durable::set_mode(root, 0o700)?;
-    let (writer, store) = crate::storage::open_writer(store, zero_trace, stuck)?;
-    Ok((lock, writer, store))
+    match crate::storage::open_writer(store, zero_trace, stuck) {
+        Ok((writer, store)) => Ok((lock, writer, store)),
+        Err(error) => {
+            let _ = lock.unlock();
+            Err(error)
+        }
+    }
 }
 
 /// Replace environment install locks held by a stuck earlier engine (cl-977).
@@ -979,5 +995,30 @@ mod tests {
         let dev_build_no_cfg = validate_allow_unpinned_kernels(true, true, false).unwrap_err();
         assert_eq!(dev_build_no_cfg.kind(), io::ErrorKind::InvalidInput);
         assert!(dev_build_no_cfg.to_string().contains("dev = true"));
+    }
+
+    #[test]
+    fn own_refuses_contended_takeover_and_keeps_store_lock_until_store_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_root = dir.path().join("engine");
+        let store_root = dir.path().join("store");
+
+        let (lock_a, writer_a, store_a) = own(&state_root, &store_root, false, None).unwrap();
+        // Contended takeover with a stuck-holder description MUST fail while A holds the locks.
+        let err = own(&state_root, &store_root, false, Some("stuck pid 99")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Releasing state lock + writer_a while store_a still lives MUST still block store takeover.
+        drop(lock_a);
+        drop(writer_a);
+        let err = own(&state_root, &store_root, false, Some("stuck pid 99")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+
+        // Once the last writable store handle drops, takeover acquires real OS locks and excludes C.
+        drop(store_a);
+        let (lock_b, writer_b, store_b) = own(&state_root, &store_root, false, Some("stuck pid 99")).unwrap();
+        let err_c = own(&state_root, &store_root, false, None).unwrap_err();
+        assert_eq!(err_c.kind(), io::ErrorKind::AlreadyExists);
+        drop((lock_b, writer_b, store_b));
     }
 }

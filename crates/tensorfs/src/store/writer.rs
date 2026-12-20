@@ -48,12 +48,17 @@ pub struct LeaseRecord {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReconciliationReport {
     pub retained_leases: Vec<LeaseId>, pub released_leases: Vec<LeaseId>,
+    pub preserved_resumable_partials: usize,
     pub swept_orphan_partials: usize, pub swept_orphan_staging: usize,
 }
 #[derive(Clone, Debug, Default)]
 pub struct StoreWriterOptions {
     pub zero_trace: bool, pub budget_limit_bytes: Option<u64>,
-    pub derived_dir: Option<PathBuf>, pub take_over_holder: Option<String>,
+    pub derived_dir: Option<PathBuf>,
+    /// Diagnostic label for a prior holder reported by the caller (e.g. a recorded stuck daemon).
+    /// Acquisition still requires obtaining the real OS exclusive lock on `owner.lock`; a
+    /// contended lock always fails with [`Error::StoreBusy`].
+    pub take_over_holder: Option<String>,
 }
 #[derive(Debug)]
 pub(crate) struct OwnerLock(File);
@@ -63,10 +68,13 @@ impl OwnerLock {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
             .open(&lock_path).map_err(fail("open", &lock_path))?;
         if !platform::lock::try_claim(&file).map_err(platform("lock", &lock_path))? {
-            match take_over_holder {
-                Some(h) => tracing::warn!("tensorfs: {} owner.lock held by {h}; taking over", real.display()),
-                None => return Err(Error::StoreBusy { path: real.to_path_buf() }),
+            if let Some(h) = take_over_holder {
+                tracing::warn!(
+                    "tensorfs: {} owner.lock is still exclusively held ({h}); refusing unlocked takeover",
+                    real.display()
+                );
             }
+            return Err(Error::StoreBusy { path: real.to_path_buf() });
         }
         Ok(Self(file))
     }
@@ -114,11 +122,13 @@ impl LeaseGate {
 }
 
 /// Single-writer authority for a TensorFS store root (`!Clone`; wrap in `Arc<Mutex<_>>` only at
-/// the single daemon owner).
+/// the single daemon owner). Shares its exclusive OS `owner.lock` guard (`Arc<OwnerLock>`) with
+/// its [`Store`] handle so no cloned writable handle can ever outlive OS lock exclusivity.
 #[derive(Debug)]
 pub struct StoreWriter {
-    store: Store, _owner_lock: OwnerLock, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
+    store: Store, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
     budget_limit_bytes: Option<u64>, derived_dir: Option<PathBuf>, staging_dirs: Vec<PathBuf>,
+    _owner_lock: Arc<OwnerLock>,
 }
 
 impl StoreWriter {
@@ -128,15 +138,15 @@ impl StoreWriter {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(platform("resolve", &root))?;
-        let _owner_lock = OwnerLock::acquire(&real, options.take_over_holder.as_deref())?;
+        let owner_lock = Arc::new(OwnerLock::acquire(&real, options.take_over_holder.as_deref())?);
         let persisted = if options.zero_trace { BTreeMap::new() } else {
             let dir = real.join(LEASES_DIR);
             fs::create_dir_all(&dir).map_err(fail("create", &dir))?;
             load_persisted_leases(&dir)?
         };
         let gate = Arc::new(Mutex::new(LeaseGate::reconciling(persisted)));
-        let store = Store::open_with_gate(&real, Arc::clone(&gate))?;
-        Ok(Self { store, _owner_lock, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Vec::new() })
+        let store = Store::open_with_gate(&real, Arc::clone(&gate), Arc::clone(&owner_lock))?;
+        Ok(Self { store, gate, zero_trace: options.zero_trace, budget_limit_bytes: options.budget_limit_bytes, derived_dir: options.derived_dir, staging_dirs: Vec::new(), _owner_lock: owner_lock })
     }
 
     fn gate(&self) -> MutexGuard<'_, LeaseGate> { self.gate.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -186,8 +196,8 @@ impl StoreWriter {
 
     fn complete_reconciliation_cleanup(&mut self, orphaned: Vec<LeaseId>, live_partials: &BTreeSet<String>, retained: Vec<LeaseId>) -> Result<ReconciliationReport> {
         for id in &orphaned { if !self.zero_trace { if let Ok(p) = self.lease_path(id) { let _ = self.store.remove_record(&p)?; } } }
-        let (swept_orphan_partials, swept_orphan_staging) = self.store.sweep_orphan_tmp(live_partials)?;
-        Ok(ReconciliationReport { retained_leases: retained, released_leases: orphaned, swept_orphan_partials, swept_orphan_staging })
+        let (preserved_resumable_partials, swept_orphan_partials, swept_orphan_staging) = self.store.sweep_orphan_tmp(live_partials)?;
+        Ok(ReconciliationReport { retained_leases: retained, released_leases: orphaned, preserved_resumable_partials, swept_orphan_partials, swept_orphan_staging })
     }
 
     pub fn complete_reconciliation(&mut self, live_leases: &BTreeSet<LeaseId>, live_partials: &BTreeSet<String>) -> Result<ReconciliationReport> {
@@ -207,6 +217,7 @@ impl StoreWriter {
     pub fn make_room(&mut self, incoming: u64) -> Result<Collected> {
         self.store.ensure_not_reconciling()?;
         let mut all = self.store.make_room(incoming)?;
+        if self.budget_shortfall(incoming)? > 0 { self.store.sweep_tmp()?; }
         if self.budget_shortfall(incoming)? > 0 { self.store.drop_partials()?; }
         let need = self.budget_shortfall(incoming)?;
         if need > 0 { if let Some(d) = &self.derived_dir { crate::derived::give_back_dir(d, need); } else { crate::derived::give_back(self.root(), need); } }
@@ -232,7 +243,12 @@ impl StoreWriter {
         if !self.store.holds(&obj) { self.enforce_budget(obj.length)?; }
         self.store.put_bytes(bytes)
     }
-    pub fn partial(&mut self, object: &ObjectRef) -> Result<Partial> { self.enforce_budget(object.length)?; self.store.partial(object) }
+    pub fn partial(&mut self, object: &ObjectRef) -> Result<Partial> {
+        let existing = self.root().join("tmp").join(format!("partial-{}", object.sha256));
+        let already = fs::symlink_metadata(&existing).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
+        self.enforce_budget(object.length.saturating_sub(already))?;
+        self.store.partial(object)
+    }
     pub fn used<'a>(&mut self, name: &str, objects: impl IntoIterator<Item = &'a ObjectRef>) -> Result<()> { self.store.used(name, objects) }
     pub fn publish_header(&mut self, header_bytes: &[u8]) -> Result<ObjectRef> {
         crate::ExecLayout::validate_header(&Header::from_cbor(header_bytes)?)?;
@@ -417,5 +433,263 @@ mod tests {
             }], BTreeMap::new()).unwrap().to_cbor().unwrap();
             assert!(matches!(w.publish_header(&bad), Err(Error::Format(_))) && !w.store().holds(&ObjectRef::of(&bad)));
         }
+    }
+
+    #[test]
+    fn contended_takeover_refuses_while_held_and_holds_real_lock_after_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let w_a = StoreWriter::open_exclusive(dir.path()).unwrap();
+
+        // Attempt takeover B while A still holds owner.lock -> MUST fail with StoreBusy.
+        let takeover_opts = StoreWriterOptions {
+            take_over_holder: Some("stuck earlier engine (pid 4242)".into()),
+            ..Default::default()
+        };
+        let err = StoreWriter::open_with_options(dir.path(), takeover_opts.clone()).unwrap_err();
+        assert!(
+            matches!(err, Error::StoreBusy { .. }),
+            "contended takeover must fail with StoreBusy while writer A holds owner.lock, got {err:?}"
+        );
+
+        // Release A -> takeover B now genuinely acquires the OS exclusive lock.
+        drop(w_a);
+        let mut w_b = StoreWriter::open_with_options(dir.path(), takeover_opts.clone()).unwrap();
+        w_b.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let written = w_b.put_bytes(b"written-by-b").unwrap();
+        assert_eq!(w_b.store().read(&written).unwrap(), b"written-by-b");
+
+        // While B is active, a third opener C (normal or takeover) MUST fail with StoreBusy.
+        assert!(matches!(StoreWriter::open_exclusive(dir.path()), Err(Error::StoreBusy { .. })));
+        assert!(matches!(
+            StoreWriter::open_with_options(dir.path(), takeover_opts),
+            Err(Error::StoreBusy { .. })
+        ));
+
+        // Releasing B releases owner.lock so C can now acquire it cleanly.
+        drop(w_b);
+        let w_c = StoreWriter::open_exclusive(dir.path()).unwrap();
+        assert_eq!(w_c.store().read(&written).unwrap(), b"written-by-b");
+    }
+
+    #[test]
+    fn cloned_writable_store_keeps_owner_lock_until_last_handle_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w_a = StoreWriter::open_exclusive(dir.path()).unwrap();
+        w_a.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+
+        // Clone writable Store handle out of writer A, then drop StoreWriter A while clone lives.
+        let store_clone = w_a.store().clone();
+        drop(w_a);
+
+        // Because `store_clone` can still mutate the store, OS exclusive `owner.lock` MUST stay
+        // held and any second StoreWriter / legacy Store::open MUST fail with StoreBusy.
+        let err = StoreWriter::open_exclusive(dir.path()).unwrap_err();
+        assert!(
+            matches!(err, Error::StoreBusy { .. }),
+            "second StoreWriter must fail with StoreBusy while writable Store clone is alive, got {err:?}"
+        );
+        #[allow(deprecated)]
+        let legacy_err = Store::open(dir.path()).unwrap_err();
+        assert!(matches!(legacy_err, Error::StoreBusy { .. }));
+
+        // Retained clone stays the sole writer; ReadOnlyStore can still read concurrently.
+        let obj = store_clone.put_bytes(b"written-via-retained-clone").unwrap();
+        assert_eq!(
+            ReadOnlyStore::open(dir.path()).unwrap().inner().read_document(&obj).unwrap(),
+            b"written-via-retained-clone"
+        );
+
+        // Once the last writable handle drops, owner.lock is released and writer B succeeds.
+        drop(store_clone);
+        let w_b = StoreWriter::open_exclusive(dir.path()).unwrap();
+        assert_eq!(w_b.store().read(&obj).unwrap(), b"written-via-retained-clone");
+    }
+
+    #[test]
+    fn boot_reconciliation_preserves_valid_resumable_partial_for_range_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..(64 << 10)).map(|i| (i % 251) as u8).collect();
+        let obj = ObjectRef::of(&payload);
+        let split = payload.len() / 2;
+
+        // Session 1: write the first half into a resumable partial, flush its .held journal on
+        // Stretch drop, then simulate a clean restart by dropping the writer.
+        let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        {
+            let partial = w1.partial(&obj).unwrap();
+            let mut stretch = partial.writer().unwrap();
+            stretch.write_at(0, &payload[..split]).unwrap();
+            drop(stretch);
+            assert_eq!(partial.held(), vec![(0, split as u64)]);
+        }
+        let partial_path = w1.root().join("tmp").join(format!("partial-{}", obj.sha256));
+        let journal_path = super::super::journal_path(&partial_path);
+        assert!(partial_path.exists() && journal_path.exists());
+        drop(w1);
+
+        // Session 2: boot reconciliation with empty active sets (as engine/service.rs calls).
+        let mut w2 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        let rep = w2.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(rep.preserved_resumable_partials, 1, "valid resumable partial must be preserved on boot");
+        assert_eq!(rep.swept_orphan_partials, 0, "valid resumable partial must not be swept on boot");
+        assert!(partial_path.exists(), "resumable partial data file must survive boot reconciliation");
+        assert!(journal_path.exists(), "resumable partial .held journal must survive boot reconciliation");
+
+        // Range resume: previously downloaded stretch is still recorded; write only the tail.
+        let resumed = w2.partial(&obj).unwrap();
+        assert_eq!(
+            resumed.held(),
+            vec![(0, split as u64)],
+            "reopened partial must preserve previously downloaded byte range"
+        );
+        let mut stretch = resumed.writer().unwrap();
+        stretch.write_at(split as u64, &payload[split..]).unwrap();
+        drop(stretch);
+        resumed.commit().unwrap();
+
+        assert!(!partial_path.exists() && !journal_path.exists());
+        assert_eq!(w2.store().read(&obj).unwrap(), payload);
+    }
+
+    #[test]
+    fn boot_reconciliation_sweeps_corrupt_unjournaled_partials_and_orphan_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+
+        // 1. Valid resumable partial (must survive!)
+        let valid_payload = vec![0x42u8; 32 << 10];
+        let valid_obj = ObjectRef::of(&valid_payload);
+        {
+            let p = w1.partial(&valid_obj).unwrap();
+            p.writer().unwrap().write_at(0, &valid_payload[..16 << 10]).unwrap();
+        }
+        let tmp = w1.root().join("tmp");
+        let valid_data = tmp.join(format!("partial-{}", valid_obj.sha256));
+        let valid_journal = super::super::journal_path(&valid_data);
+
+        // 2. Unjournaled orphan partial (no .held file)
+        let unjournaled_sha = ObjectRef::of(b"unjournaled-orphan").sha256;
+        let unjournaled_data = tmp.join(format!("partial-{unjournaled_sha}"));
+        fs::write(&unjournaled_data, vec![0x11u8; 4096]).unwrap();
+
+        // 3. Corrupt journal partial (invalid stretch lines)
+        let corrupt_sha = ObjectRef::of(b"corrupt-journal").sha256;
+        let corrupt_data = tmp.join(format!("partial-{corrupt_sha}"));
+        let corrupt_journal = super::super::journal_path(&corrupt_data);
+        fs::write(&corrupt_data, vec![0x22u8; 4096]).unwrap();
+        fs::write(&corrupt_journal, "not-a-valid-stretch\n").unwrap();
+
+        // 4. Out-of-bounds journal partial (stretch exceeds data length)
+        let oob_sha = ObjectRef::of(b"oob-journal").sha256;
+        let oob_data = tmp.join(format!("partial-{oob_sha}"));
+        let oob_journal = super::super::journal_path(&oob_data);
+        fs::write(&oob_data, vec![0x33u8; 1024]).unwrap();
+        fs::write(&oob_journal, "0 999999\n").unwrap();
+
+        // 5. Orphan .held journal with no data file
+        let orphan_j_sha = ObjectRef::of(b"orphan-journal-only").sha256;
+        let orphan_journal = tmp.join(format!("partial-{orphan_j_sha}.held"));
+        fs::write(&orphan_journal, "0 1024\n").unwrap();
+
+        // 6. Abandoned staging files (`put-*`, `record-*`, `*.tmp`)
+        let orphan_put = tmp.join("put-99999-0");
+        let orphan_record = tmp.join("record-99999-1");
+        let orphan_dot_tmp = tmp.join("staging-abandoned.tmp");
+        fs::write(&orphan_put, b"abandoned-put").unwrap();
+        fs::write(&orphan_record, b"abandoned-record").unwrap();
+        fs::write(&orphan_dot_tmp, b"abandoned-tmp").unwrap();
+
+        drop(w1);
+
+        let mut w2 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        let rep = w2.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+
+        assert!(valid_data.exists() && valid_journal.exists(), "valid partial must survive");
+        assert!(!unjournaled_data.exists(), "unjournaled partial must be swept");
+        assert!(!corrupt_data.exists() && !corrupt_journal.exists(), "corrupt-journal partial must be swept");
+        assert!(!oob_data.exists() && !oob_journal.exists(), "out-of-bounds-journal partial must be swept");
+        assert!(!orphan_journal.exists(), "orphan .held journal without data file must be swept");
+        assert!(!orphan_put.exists() && !orphan_record.exists() && !orphan_dot_tmp.exists(), "orphan staging files must be swept");
+        assert_eq!(rep.preserved_resumable_partials, 1);
+        assert_eq!(rep.swept_orphan_partials, 4);
+        assert_eq!(rep.swept_orphan_staging, 3);
+    }
+
+    #[test]
+    fn enforce_budget_evicts_resumable_partials_before_derived_and_models_in_priority_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let derived_dir = dir.path().join("derived");
+        let store_dir = dir.path().join("store");
+
+        let cap = 224u64 << 10;
+        let model_bytes = vec![0x11u8; 64 << 10];
+        let partial_payload = vec![0x22u8; 64 << 10];
+        let partial_obj = ObjectRef::of(&partial_payload);
+
+        let mut w1 = StoreWriter::open_with_options(&store_dir, StoreWriterOptions {
+            budget_limit_bytes: Some(cap),
+            derived_dir: Some(derived_dir.clone()),
+            ..Default::default()
+        }).unwrap();
+        w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+
+        let model_obj = w1.put_bytes(&model_bytes).unwrap();
+        w1.used(&model_obj.sha256, [&model_obj]).unwrap();
+        backdate_uses(&store_dir);
+
+        let (slot, page) = (ObjectRef::of(b"slot").sha256, ObjectRef::of(b"page").sha256);
+        let derived_page = derived_dir.join(&slot).join(&page);
+        fs::create_dir_all(derived_page.parent().unwrap()).unwrap();
+        fs::write(&derived_page, vec![0x33u8; 48 << 10]).unwrap();
+
+        {
+            let p = w1.partial(&partial_obj).unwrap();
+            p.writer().unwrap().write_at(0, &partial_payload[..32 << 10]).unwrap();
+        }
+        let partial_data = w1.root().join("tmp").join(format!("partial-{}", partial_obj.sha256));
+        let partial_journal = super::super::journal_path(&partial_data);
+        drop(w1);
+
+        // Clean restart + boot reconciliation: resumable partial MUST survive with no pressure yet.
+        let mut w2 = StoreWriter::open_with_options(&store_dir, StoreWriterOptions {
+            budget_limit_bytes: Some(cap),
+            derived_dir: Some(derived_dir.clone()),
+            ..Default::default()
+        }).unwrap();
+        let rep = w2.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        assert_eq!(rep.swept_orphan_partials, 0);
+        assert!(partial_data.exists() && partial_journal.exists());
+
+        // Add an abandoned 32 KiB staging file in tmp/ -> total ~ 208 KiB (< 224 KiB cap).
+        let staging_file = w2.root().join("tmp").join("put-stale-staging");
+        fs::write(&staging_file, vec![0x44u8; 32 << 10]).unwrap();
+
+        // Step 1: Admit 24 KiB -> exceeds cap -> evicts Staging first, keeping Partial/Derived/Model.
+        let n1 = w2.put_bytes(&vec![0x51u8; 24 << 10]).unwrap();
+        w2.used(&n1.sha256, [&n1]).unwrap();
+        assert!(!staging_file.exists(), "category 1 (Staging) must be evicted first");
+        assert!(partial_data.exists() && partial_journal.exists(), "Partial must survive while Staging covered pressure");
+        assert!(derived_page.exists(), "Derived must survive");
+        assert!(w2.store().holds(&model_obj), "Model must survive");
+
+        // Step 2: Admit 32 KiB -> exceeds cap -> evicts resumable Partial second, keeping Derived/Model.
+        let n2 = w2.put_bytes(&vec![0x52u8; 32 << 10]).unwrap();
+        w2.used(&n2.sha256, [&n2]).unwrap();
+        assert!(!partial_data.exists() && !partial_journal.exists(), "category 2 (Partial) must be evicted before Derived/Model");
+        assert!(derived_page.exists(), "Derived must survive while Partial covered pressure");
+        assert!(w2.store().holds(&model_obj), "Model must survive");
+
+        // Step 3: Admit 64 KiB -> exceeds cap -> evicts Derived third, keeping Model.
+        let n3 = w2.put_bytes(&vec![0x53u8; 64 << 10]).unwrap();
+        w2.used(&n3.sha256, [&n3]).unwrap();
+        assert!(!derived_page.exists(), "category 3 (Derived) must be evicted before Model");
+        assert!(w2.store().holds(&model_obj), "Model must survive while Derived covered pressure");
+
+        // Step 4: Admit 64 KiB -> exceeds cap -> evicts LRU Model fourth.
+        let _n4 = w2.put_bytes(&vec![0x54u8; 64 << 10]).unwrap();
+        assert!(!w2.store().holds(&model_obj), "category 4 (LRU Model) must be evicted last");
+        assert!(w2.disk_budget().unwrap().total_bytes() <= cap);
     }
 }

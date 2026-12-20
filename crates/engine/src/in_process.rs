@@ -644,7 +644,7 @@ impl InProcessHost {
         let reach: Arc<Mutex<Option<String>>> = Arc::default();
         let remote_listener: Arc<Mutex<Option<tokio::task::AbortHandle>>> = Arc::default();
         // Wake lifecycle and close unused remote listener whenever admitted peer keys change.
-        let (mut changes, woken) = (keys.subscribe(), runs.service.engine.clone());
+        let (mut changes, woken) = (keys.subscribe(), Arc::downgrade(&runs.service.engine));
         let home_for_keys = home_for_host.clone();
         let pairing_for_keys = identity.pairing.clone();
         let remote_for_keys = remote_listener.clone();
@@ -661,7 +661,9 @@ impl InProcessHost {
                             &reach_for_keys,
                             &reach_addrs_for_keys,
                         );
-                        woken.notify_activity();
+                        if let Some(woken) = woken.upgrade() {
+                            woken.notify_activity();
+                        }
                     }
                 })
                 .abort_handle(),
