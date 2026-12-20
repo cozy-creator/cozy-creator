@@ -1572,6 +1572,167 @@ struct SdxlDenoiseBatch {
     latents: Vec<(u64, Vec<f32>)>,
 }
 
+
+#[allow(clippy::too_many_arguments)]
+fn decode_sdxl_batch(
+    ctx: &mut RunCtx<'_>,
+    engine: &Arc<Engine>,
+    decoder: &VaeDecoder,
+    latents: Vec<(u64, Vec<f32>)>,
+    req: &NormalizedSdxlRequest,
+    width: u32,
+    height: u32,
+    inpaint: Option<&PreparedSdxlInpaint>,
+    peak_vram_bytes: &mut u64,
+    emitted: &mut Vec<OutputArtifact>,
+    mut after_decode: impl FnMut(),
+) -> Result<()> {
+    let dec_ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
+    let tile_cfg = select_sdxl_vae_tile_config(width, height, engine.vram_budget_bytes());
+    let composite =
+        inpaint.map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
+    for (index, (seed, latent)) in latents.into_iter().enumerate() {
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        dec_ctx.begin_step();
+        let (bytes, rgba) = decode_sdxl_latent_tiled_to_bytes_with_inpaint(
+            decoder,
+            &dec_ctx,
+            &latent,
+            width,
+            height,
+            tile_cfg,
+            composite,
+            req.output_format,
+        )?;
+        if ctx.tap_enabled() && index == 0 {
+            let rgb: Vec<_> = rgba
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|p| [p[0], p[1], p[2]])
+                .map(|v| f32::from(v) / 255.0)
+                .collect();
+            ctx.tap_f32(
+                "image",
+                None,
+                vec![height as usize, width as usize, 3],
+                &rgb,
+            );
+        }
+        after_decode();
+        if let Some((used, _)) = engine.mem_info() {
+            *peak_vram_bytes = (*peak_vram_bytes).max(used);
+        }
+        ctx.progress(index + 1, req.num_images.max(1) as usize);
+        let artifact = ctx.emit_image(
+            bytes,
+            req.output_format,
+            width,
+            height,
+            Some(seed),
+            Some(req.prompt.clone()),
+        )?;
+        emitted.push(OutputArtifact::Image(artifact));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_sdxl_batch_prompt(
+    ctx: &mut RunCtx<'_>,
+    engine: &Arc<Engine>,
+    encoder: &SdxlPromptEncoder,
+    cfg: &SdxlConfig,
+    loras: &Arc<LoraSet>,
+    prompt: &str,
+    negative: &str,
+    guidance: f32,
+    width: u32,
+    height: u32,
+    peak_vram_bytes: &mut u64,
+) -> Result<SdxlHostConditioning> {
+    let mut clip_ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
+    clip_ctx.set_loras(Arc::clone(loras));
+    let conditioning = encode_sdxl_conditioning(
+        encoder,
+        &clip_ctx,
+        prompt,
+        negative,
+        guidance,
+        width,
+        height,
+        cfg.addition_time_embed_dim,
+    )?;
+    if let Some((used, _)) = engine.mem_info() {
+        *peak_vram_bytes = (*peak_vram_bytes).max(used);
+    }
+    drop(clip_ctx);
+    if ctx.tap_enabled() {
+        ctx.tap_f32(
+            "text.hidden",
+            None,
+            vec![
+                conditioning.batch,
+                conditioning.seq_len,
+                cfg.cross_attention_dim as usize,
+            ],
+            &conditioning.prompt_embeds_f32,
+        );
+        ctx.tap_f32(
+            "text.pooled",
+            None,
+            vec![conditioning.batch, encoder.pooled_embed_dim()],
+            &conditioning.pooled_embeds_f32,
+        );
+    }
+    Ok(conditioning)
+}
+
+fn normalize_generate_inputs(
+    inputs: GenerateInput,
+    raw: Option<&serde_json::Map<String, Value>>,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<NormalizedSdxlRequest> {
+    let GenerateInputFields {
+        prompt,
+        aspect_ratio,
+        megapixels,
+        seed,
+        image,
+        strength,
+        control,
+        reference_strength,
+        steps,
+        guidance,
+        negative_prompt,
+        hidiffusion,
+        edit_frame,
+    } = inputs.into_fields();
+    normalize_sdxl_request(
+        "generate",
+        raw,
+        prompt,
+        negative_prompt,
+        aspect_ratio,
+        megapixels,
+        width,
+        height,
+        seed,
+        steps,
+        guidance,
+        hidiffusion,
+        image,
+        strength,
+        reference_strength,
+        control,
+        false,
+        edit_frame,
+    )
+}
+
 struct PreparedSdxlIpTokens {
     tokens_f32: Vec<f32>,
     batch: usize,
@@ -1846,6 +2007,11 @@ fn maybe_yield_sdxl_step(
     Ok(())
 }
 
+fn ddim_step_seed(seed: u64, step_idx: usize) -> u64 {
+    seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add((step_idx as u64).wrapping_add(1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sdxl_denoise_loop(
     run_ctx: &mut RunCtx<'_>,
@@ -1888,6 +2054,38 @@ fn run_sdxl_denoise_loop(
         let img_seed = seed.wrapping_add(u64::from(img_idx));
         let noise_f32 = deterministic_gaussian_f32(img_seed, 4 * h0 * w0);
 
+        // Scheduling and latent uploads stay in their solver. Share the exact
+        // ControlNet / IP-Adapter / HiDiffusion versus graph decision.
+        let mut predict_step = |unet: &mut SdxlUnet,
+                                step_ctx: &mut StepCtx,
+                                state: &mut SdxlStepState,
+                                step_idx: usize, total_steps: usize, timestep: f64| -> Result<()> {
+            if !has_conditioning && !hidiffusion_applied {
+                unet.predict_cfg_noise(
+                    step_ctx, state, Some(&mut *graph), timestep, 0.0, guidance_scale,
+                )?;
+                return Ok(());
+            }
+            let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
+                config: HiDiffusionConfig::default(),
+                step_idx, total_steps, seed: img_seed,
+            });
+            let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
+                Some((cn, conds)) if !conds.is_empty() => {
+                    let sample = build_controlnet_sample(step_ctx, &state.latent_x, state.batch, 0.0)?;
+                    Some(cn.forward(
+                        step_ctx, &sample, timestep, &state.prompt_embeds, &state.add_emb_in, conds,
+                    )?)
+                }
+                _ => None,
+            };
+            unet.predict_cfg_noise_with_hidiffusion(
+                step_ctx, state, None, timestep, 0.0, guidance_scale, residuals.as_ref(),
+                ip_steering, hd_step,
+            )?;
+            Ok(())
+        };
+
         match effective_scheduler {
             SdxlSchedulerKind::Ddim => {
                 let mut sched = DdimScheduler::new(DdimSchedulerConfig {
@@ -1929,53 +2127,7 @@ fn run_sdxl_denoise_loop(
                             nn::copy_into(s, &x_bf16, &mut state.latent_x)
                         })?;
                         let t_val = sched.timesteps()[step_idx] as f64;
-                        let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
-                            config: HiDiffusionConfig::default(),
-                            step_idx,
-                            total_steps: n_steps,
-                            seed: img_seed,
-                        });
-                        if has_conditioning || hd_step.is_some() {
-                            let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
-                                Some((cn, conds)) if !conds.is_empty() => {
-                                    let sample = build_controlnet_sample(
-                                        step_ctx,
-                                        &state.latent_x,
-                                        state.batch,
-                                        0.0,
-                                    )?;
-                                    Some(cn.forward(
-                                        step_ctx,
-                                        &sample,
-                                        t_val,
-                                        &state.prompt_embeds,
-                                        &state.add_emb_in,
-                                        conds,
-                                    )?)
-                                }
-                                _ => None,
-                            };
-                            unet.predict_cfg_noise_with_hidiffusion(
-                                step_ctx,
-                                state,
-                                None,
-                                t_val,
-                                0.0,
-                                guidance_scale,
-                                residuals.as_ref(),
-                                ip_steering,
-                                hd_step,
-                            )?;
-                        } else {
-                            unet.predict_cfg_noise(
-                                step_ctx,
-                                state,
-                                Some(graph),
-                                t_val,
-                                0.0,
-                                guidance_scale,
-                            )?;
-                        }
+                        predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
 
                         if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
                             engine.sync_compute()?;
@@ -1995,13 +2147,7 @@ fn run_sdxl_denoise_loop(
                             )
                         })?;
                         if coeffs.noise_coeff > 0.0 {
-                            let step_seed = img_seed
-                                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                                .wrapping_add(
-                                    (step_idx as u64)
-                                        .wrapping_add(1)
-                                        .wrapping_mul(0xbf58_476d_1ce4_e5b9),
-                                );
+                            let step_seed = ddim_step_seed(img_seed, step_idx);
                             let vn_f32 = deterministic_gaussian_f32(step_seed, 4 * h0 * w0);
                             let vn_gpu = step_ctx
                                 .from_host_f32(&vn_f32, [1, 4, h0, w0])?
@@ -2046,67 +2192,15 @@ fn run_sdxl_denoise_loop(
                         )?;
                         step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
                         let t_val = sched.timesteps()[step_idx] as f64;
-                        let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
-                            config: HiDiffusionConfig::default(),
-                            step_idx,
-                            total_steps: n_steps,
-                            seed: img_seed,
-                        });
-                        if has_conditioning || hd_step.is_some() {
-                            step_ctx.begin_step();
-                            let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
-                                Some((cn, conds)) if !conds.is_empty() => {
-                                    let sample = build_controlnet_sample(
-                                        step_ctx,
-                                        &state.latent_x,
-                                        state.batch,
-                                        0.0,
-                                    )?;
-                                    Some(cn.forward(
-                                        step_ctx,
-                                        &sample,
-                                        t_val,
-                                        &state.prompt_embeds,
-                                        &state.add_emb_in,
-                                        conds,
-                                    )?)
-                                }
-                                _ => None,
-                            };
-                            unet.predict_cfg_noise_with_hidiffusion(
-                                step_ctx,
-                                state,
-                                None,
-                                t_val,
-                                0.0,
-                                guidance_scale,
-                                residuals.as_ref(),
-                                ip_steering,
-                                hd_step,
-                            )?;
-                        } else {
-                            unet.predict_cfg_noise(
-                                step_ctx,
-                                state,
-                                Some(graph),
-                                t_val,
-                                0.0,
-                                guidance_scale,
-                            )?;
-                        }
+                        if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
+                        predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
                         engine.sync_compute()?;
                         let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
                         if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
                             run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_f32);
                         }
                         let var_noise = if eta > 0.0 {
-                            let step_seed = img_seed
-                                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
-                                .wrapping_add(
-                                    (step_idx as u64)
-                                        .wrapping_add(1)
-                                        .wrapping_mul(0xbf58_476d_1ce4_e5b9),
-                                );
+                            let step_seed = ddim_step_seed(img_seed, step_idx);
                             Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
                         } else {
                             None
@@ -2191,54 +2285,8 @@ fn run_sdxl_denoise_loop(
                     )?;
                     step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
                     let t_val = sched.timesteps()[step_idx];
-                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
-                        config: HiDiffusionConfig::default(),
-                        step_idx,
-                        total_steps: n_steps,
-                        seed: img_seed,
-                    });
-                    if has_conditioning || hd_step.is_some() {
-                        step_ctx.begin_step();
-                        let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
-                            Some((cn, conds)) if !conds.is_empty() => {
-                                let sample = build_controlnet_sample(
-                                    step_ctx,
-                                    &state.latent_x,
-                                    state.batch,
-                                    0.0,
-                                )?;
-                                Some(cn.forward(
-                                    step_ctx,
-                                    &sample,
-                                    t_val,
-                                    &state.prompt_embeds,
-                                    &state.add_emb_in,
-                                    conds,
-                                )?)
-                            }
-                            _ => None,
-                        };
-                        unet.predict_cfg_noise_with_hidiffusion(
-                            step_ctx,
-                            state,
-                            None,
-                            t_val,
-                            0.0,
-                            guidance_scale,
-                            residuals.as_ref(),
-                            ip_steering,
-                            hd_step,
-                        )?;
-                    } else {
-                        unet.predict_cfg_noise(
-                            step_ctx,
-                            state,
-                            Some(graph),
-                            t_val,
-                            0.0,
-                            guidance_scale,
-                        )?;
-                    }
+                    if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
+                    predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
                     engine.sync_compute()?;
                     let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
                     if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
@@ -2317,54 +2365,8 @@ fn run_sdxl_denoise_loop(
                     let scaled_f32: Vec<f32> =
                         latent_f32.iter().map(|&v| v * input_scale).collect();
                     step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &scaled_f32)?;
-                    let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
-                        config: HiDiffusionConfig::default(),
-                        step_idx,
-                        total_steps: n_steps,
-                        seed: img_seed,
-                    });
-                    if has_conditioning || hd_step.is_some() {
-                        step_ctx.begin_step();
-                        let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
-                            Some((cn, conds)) if !conds.is_empty() => {
-                                let sample = build_controlnet_sample(
-                                    step_ctx,
-                                    &state.latent_x,
-                                    state.batch,
-                                    0.0,
-                                )?;
-                                Some(cn.forward(
-                                    step_ctx,
-                                    &sample,
-                                    t_val,
-                                    &state.prompt_embeds,
-                                    &state.add_emb_in,
-                                    conds,
-                                )?)
-                            }
-                            _ => None,
-                        };
-                        unet.predict_cfg_noise_with_hidiffusion(
-                            step_ctx,
-                            state,
-                            None,
-                            t_val,
-                            0.0,
-                            guidance_scale,
-                            residuals.as_ref(),
-                            ip_steering,
-                            hd_step,
-                        )?;
-                    } else {
-                        unet.predict_cfg_noise(
-                            step_ctx,
-                            state,
-                            Some(graph),
-                            t_val,
-                            0.0,
-                            guidance_scale,
-                        )?;
-                    }
+                    if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
+                    predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
                     engine.sync_compute()?;
                     let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
                     if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
@@ -2588,40 +2590,10 @@ impl SdxlPlugin {
             let run_result: Result<()> = (|| {
                 // Phase 1: Dual-CLIP prompt conditioning with active LoRA scoping.
                 ctx.set_stage("text_encoding");
-                let mut clip_ctx = StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-                clip_ctx.set_loras(Arc::clone(&active_loras));
-                let conditioning = encode_sdxl_conditioning(
-                    &warm.prompt_encoder,
-                    &clip_ctx,
-                    &req.prompt,
-                    &eff_negative_prompt,
-                    eff_guidance,
-                    eff_w,
-                    eff_h,
-                    warm.model_cfg.addition_time_embed_dim,
+                let conditioning = encode_sdxl_batch_prompt(
+                    ctx, &warm.engine, &warm.prompt_encoder, &warm.model_cfg, &active_loras,
+                    &req.prompt, &eff_negative_prompt, eff_guidance, eff_w, eff_h, &mut peak_vram_bytes,
                 )?;
-                if let Some((used, _)) = warm.engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
-                // Release CLIP scratch immediately after Phase 1 so it never co-resides with
-                // Phase 4 UNet or Phase 5 VAE decode buffers.
-                drop(clip_ctx);
-                if ctx.tap_enabled() {
-                    let cross_dim = warm.model_cfg.cross_attention_dim as usize;
-                    ctx.tap_f32(
-                        "text.hidden",
-                        None,
-                        vec![conditioning.batch, conditioning.seq_len, cross_dim],
-                        &conditioning.prompt_embeds_f32,
-                    );
-                    let pooled_dim = warm.prompt_encoder.pooled_embed_dim();
-                    ctx.tap_f32(
-                        "text.pooled",
-                        None,
-                        vec![conditioning.batch, pooled_dim],
-                        &conditioning.pooled_embeds_f32,
-                    );
-                }
 
                 // Phase 1b: Optional IP-Adapter Plus ViT-H.
                 let prepared_ip: Option<PreparedSdxlIpTokens> =
@@ -2902,72 +2874,20 @@ impl SdxlPlugin {
                 // `SdxlCoresident`) so 100% of VAE scratch VRAM is released before the next
                 // warm invoke's Phase 1 `clip_ctx`.
                 ctx.set_stage("decoding");
-                let dec_ctx = StepCtx::with_engine(
-                    Arc::clone(&warm.engine),
-                    64 * 1024 * 1024,
-                )?;
-                let tile_cfg = select_sdxl_vae_tile_config(
-                    eff_w,
-                    eff_h,
-                    warm.engine.vram_budget_bytes(),
-                );
-                let inpaint_comp = prepared_inpaint
-                    .as_ref()
-                    .map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
-                for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
-                    if ctx.is_cancelled() {
-                        return Err(ModelError::Cancelled);
-                    }
-                    dec_ctx.begin_step();
-                    let (bytes, rgba_u8) = decode_sdxl_latent_tiled_to_bytes_with_inpaint(
-                        &warm.vae_decoder,
-                        &dec_ctx,
-                        &latent_f32,
-                        eff_w,
-                        eff_h,
-                        tile_cfg,
-                        inpaint_comp,
-                        req.output_format,
-                    )?;
-                    if ctx.tap_enabled() && img_idx == 0 {
-                        let rgb_f32: Vec<f32> = rgba_u8
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .flat_map(|p| [p[0], p[1], p[2]])
-                            .map(|v| f32::from(v) / 255.0)
-                            .collect();
-                        ctx.tap_f32(
-                            "image",
-                            None,
-                            vec![eff_h as usize, eff_w as usize, 3],
-                            &rgb_f32,
-                        );
-                    }
-                    if !warm.vae_decoder_primed {
-                        warm.vae_decoder_primed = true;
-                        if !warm.engine.has_cudnn_scratch_generation()
-                            && let Some(ref mut sc) = warm.step_cache
-                        {
-                            sc.graph.invalidate_all();
+                decode_sdxl_batch(
+                    ctx, &warm.engine, &warm.vae_decoder, denoised_latents, &req, eff_w, eff_h,
+                    prepared_inpaint.as_ref(), &mut peak_vram_bytes, &mut emitted_artifacts,
+                    || {
+                        if !warm.vae_decoder_primed {
+                            warm.vae_decoder_primed = true;
+                            if !warm.engine.has_cudnn_scratch_generation()
+                                && let Some(ref mut sc) = warm.step_cache
+                            {
+                                sc.graph.invalidate_all();
+                            }
                         }
-                    }
-                    if let Some((used, _)) = warm.engine.mem_info() {
-                        peak_vram_bytes = peak_vram_bytes.max(used);
-                    }
-                    ctx.progress(img_idx + 1, num_images as usize);
-                    let artifact = ctx.emit_image(
-                        bytes,
-                        req.output_format,
-                        eff_w,
-                        eff_h,
-                        Some(img_seed),
-                        Some(req.prompt.clone()),
-                    )?;
-                    emitted_artifacts.push(OutputArtifact::Image(artifact));
-                }
-                drop(dec_ctx);
-                Ok(())
+                    },
+                )
             })();
 
             // Always restore coresident state back to the warm session.
@@ -3004,38 +2924,10 @@ impl SdxlPlugin {
                     "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
                 )
             })?;
-            let mut clip_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            clip_ctx.set_loras(Arc::clone(&active_loras));
-            let conditioning = encode_sdxl_conditioning(
-                &prompt_encoder,
-                &clip_ctx,
-                &req.prompt,
-                &eff_negative_prompt,
-                eff_guidance,
-                eff_w,
-                eff_h,
-                model_cfg.addition_time_embed_dim,
+            let conditioning = encode_sdxl_batch_prompt(
+                ctx, &engine, &prompt_encoder, &model_cfg, &active_loras,
+                &req.prompt, &eff_negative_prompt, eff_guidance, eff_w, eff_h, &mut peak_vram_bytes,
             )?;
-            if let Some((used, _)) = engine.mem_info() {
-                peak_vram_bytes = peak_vram_bytes.max(used);
-            }
-            if ctx.tap_enabled() {
-                let cross_dim = model_cfg.cross_attention_dim as usize;
-                ctx.tap_f32(
-                    "text.hidden",
-                    None,
-                    vec![conditioning.batch, conditioning.seq_len, cross_dim],
-                    &conditioning.prompt_embeds_f32,
-                );
-                let pooled_dim = prompt_encoder.pooled_embed_dim();
-                ctx.tap_f32(
-                    "text.pooled",
-                    None,
-                    vec![conditioning.batch, pooled_dim],
-                    &conditioning.pooled_embeds_f32,
-                );
-            }
-            drop(clip_ctx);
             drop(prompt_encoder);
             engine.release_ephemeral_buffers();
             let _ = engine.reclaim_own_vmm_weights();
@@ -3296,56 +3188,10 @@ impl SdxlPlugin {
                 QuantPolicy::force_bf16(),
             )?;
             let vae_decoder = VaeDecoder::load(vae_cfg, &vae_loader)?;
-            let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            let tile_cfg = select_sdxl_vae_tile_config(eff_w, eff_h, engine.vram_budget_bytes());
-            let inpaint_comp = prepared_inpaint
-                .as_ref()
-                .map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
-
-            for (img_idx, (img_seed, latent_f32)) in denoised_latents.into_iter().enumerate() {
-                if ctx.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
-                dec_ctx.begin_step();
-                let (bytes, rgba_u8) = decode_sdxl_latent_tiled_to_bytes_with_inpaint(
-                    &vae_decoder,
-                    &dec_ctx,
-                    &latent_f32,
-                    eff_w,
-                    eff_h,
-                    tile_cfg,
-                    inpaint_comp,
-                    req.output_format,
-                )?;
-                if ctx.tap_enabled() && img_idx == 0 {
-                    let rgb_f32: Vec<f32> = rgba_u8
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .flat_map(|p| [p[0], p[1], p[2]])
-                        .map(|v| f32::from(v) / 255.0)
-                        .collect();
-                    ctx.tap_f32(
-                        "image",
-                        None,
-                        vec![eff_h as usize, eff_w as usize, 3],
-                        &rgb_f32,
-                    );
-                }
-                if let Some((used, _)) = engine.mem_info() {
-                    peak_vram_bytes = peak_vram_bytes.max(used);
-                }
-                ctx.progress(img_idx + 1, num_images as usize);
-                let artifact = ctx.emit_image(
-                    bytes,
-                    req.output_format,
-                    eff_w,
-                    eff_h,
-                    Some(img_seed),
-                    Some(req.prompt.clone()),
-                )?;
-                emitted_artifacts.push(OutputArtifact::Image(artifact));
-            }
+            decode_sdxl_batch(
+                ctx, &engine, &vae_decoder, denoised_latents, &req, eff_w, eff_h,
+                prepared_inpaint.as_ref(), &mut peak_vram_bytes, &mut emitted_artifacts, || {},
+            )?;
         }
 
         // Collect content-addressed reference provenance records.
@@ -3546,41 +3392,7 @@ impl ModelPlugin for SdxlPlugin {
                 let width = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "width", &[])?;
                 let height = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "height", &[])?;
                 let parsed = GenerateInput::from_wire_value(preprocessed)?;
-                let GenerateInputFields {
-                    prompt,
-                    aspect_ratio,
-                    megapixels,
-                    seed,
-                    image,
-                    strength,
-                    control,
-                    reference_strength,
-                    steps,
-                    guidance,
-                    negative_prompt,
-                    hidiffusion,
-                    edit_frame,
-                } = parsed.into_fields();
-                normalize_sdxl_request(
-                    ep,
-                    raw_obj,
-                    prompt,
-                    negative_prompt,
-                    aspect_ratio,
-                    megapixels,
-                    width,
-                    height,
-                    seed,
-                    steps,
-                    guidance,
-                    hidiffusion,
-                    image,
-                    strength,
-                    reference_strength,
-                    control,
-                    false,
-                    edit_frame,
-                )?
+                normalize_generate_inputs(parsed, raw_obj, width, height)?
             }
             "image" => {
                 let parsed = ImageInput::from_wire_value(preprocessed)?;
@@ -3714,16 +3526,11 @@ impl ModelPlugin for SdxlPlugin {
 
         let turbo = normalized.turbo;
         Ok(PreparedInvocation {
-            entrypoint: normalized.entrypoint.clone(),
-            request: Box::new(normalized),
             features,
             geometry: Some(geometry),
             adjustments,
-            text_pre_encode: None,
             turbo,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(normalized.entrypoint.clone(), normalized)
         })
     }
 
@@ -3732,12 +3539,7 @@ impl ModelPlugin for SdxlPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedSdxlRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput("mismatched prepared inputs type for sdxl".into())
-            })?;
+        let req = prepared.request_mut::<NormalizedSdxlRequest>()?;
         if let Some(ref mut media) = req.init_image {
             media.resolve("image", MediaKind::Image, staged)?;
         }
@@ -3752,54 +3554,10 @@ impl ModelPlugin for SdxlPlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let (width, height) = (None, None);
-        let GenerateInputFields {
-            prompt,
-            aspect_ratio,
-            megapixels,
-            seed,
-            image,
-            strength,
-            control,
-            reference_strength,
-            steps,
-            guidance,
-            negative_prompt,
-            hidiffusion,
-            edit_frame,
-        } = inputs.into_fields();
-        let mut req = normalize_sdxl_request(
-            "generate",
-            None,
-            prompt,
-            negative_prompt,
-            aspect_ratio,
-            megapixels,
-            width,
-            height,
-            seed,
-            steps,
-            guidance,
-            hidiffusion,
-            image,
-            strength,
-            reference_strength,
-            control,
-            false,
-            edit_frame,
-        )?;
-        let staged = ctx.staged_inputs().clone();
-        if let Some(ref mut media) = req.init_image {
-            media.resolve("image", MediaKind::Image, &staged)?;
-        }
-        for (idx, media) in req.reference_images.iter_mut().enumerate() {
-            media.resolve(&format!("references[{idx}]"), MediaKind::Image, &staged)?;
-        }
-        for (idx, ctrl) in req.controls.iter_mut().enumerate() {
-            ctrl.image
-                .resolve(&format!("control[{idx}].image"), MediaKind::Image, &staged)?;
-        }
-        self.execute_normalized(ctx, req)
+        let req = normalize_generate_inputs(inputs, None, None, None)?;
+        let mut prepared = PreparedInvocation::new("generate", req);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 
     fn run_prepared(
@@ -3807,13 +3565,7 @@ impl ModelPlugin for SdxlPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = prepared
-            .request
-            .downcast::<NormalizedSdxlRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput("mismatched prepared inputs type for sdxl".into())
-            })?;
-        self.execute_normalized(ctx, *req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedSdxlRequest>()?)
     }
 }
 
@@ -3854,6 +3606,13 @@ mod tests {
             .downcast::<NormalizedSdxlRequest>()
             .expect("NormalizedSdxlRequest");
         Ok(*boxed)
+    }
+
+    #[test]
+    fn shared_ddim_noise_keeps_wrapping_seed_and_step_index() {
+        assert_eq!(ddim_step_seed(42, 0), 0xb4723fdbff1d412b);
+        assert_eq!(ddim_step_seed(42, 4), 0xb1d35d9072b0d80f);
+        assert_eq!(ddim_step_seed(u64::MAX, 9), 0xdb3b5089a1a67d25);
     }
 
     #[test]
