@@ -3058,6 +3058,26 @@ mod tests {
         assert!(parse_args(&s(&["qualify", "--model", "x", "--vram-cap-mib", "0"])).is_err());
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires the Qwen3.5 0.8B Q8_0 fixture and matching CUDA sidecar"]
+    fn cuda_tiled_prefill_partial_tail_and_16k_under_three_gib() {
+        let Command::Qualify(args) = parse_args(&s(&[
+            "qualify", "--model", &std::env::var("COZY_QWEN_TE_GGUF").unwrap(),
+            "--sidecar", &std::env::var("COZY_QWEN_TE_SIDECAR").unwrap(),
+            "--vram-cap-mib", "3072", "--kv-dtype", "f16",
+            "--ctx-short", "1025", "--ctx-long", "16384", "--warmup", "6",
+            "--max-tokens", "33", "--mtp-steps", "2", "--json-schema",
+        ])).unwrap() else { panic!() };
+        let rep = run_qualify(&args).unwrap();
+        assert!(rep.ctx_1k.passed && rep.ctx_16k.passed);
+        assert_eq!(rep.ctx_1k.measurement.prompt_tokens, 1025);
+        assert_eq!(rep.ctx_16k.measurement.generated_ids_sha256,
+            "8ec7f75410c2a7c3195822941251274ccb776a2d22d1c39a396c1ff024ad1f1a");
+        assert!(rep.ctx_16k.measurement.peak_vram_mib <= 3072.0);
+        assert!(!rep.all_gates_passed);
+    }
+
     #[test]
     fn cli_parse_te_parity_all_flags() {
         let cmd = parse_args(&s(&[
