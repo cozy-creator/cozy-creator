@@ -43,6 +43,7 @@ use strassen_media::mux::{
     DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
 };
 use strassen_model::NormalizedModelPlugin;
+use strassen_model::plugin::DryRunOptions;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     WeightSlots,
@@ -50,7 +51,7 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
-    FLASH_COMPONENT_NAME, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
+    FLASH_COMPONENT_NAME, FRAME_STRIDE, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
     WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig, looks_like_flash_vsr_component,
 };
 use crate::flash_vsr::{FlashHistory, FlashVsr};
@@ -73,6 +74,9 @@ enum RelayVideoSource {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProbedRelaySource { width: u32, height: u32, frame_count: Option<u64>, is_bypass: bool }
+
 #[derive(Debug, Clone)]
 struct NormalizedRelayVsrRequest {
     video: RelayVideoSource,
@@ -80,6 +84,7 @@ struct NormalizedRelayVsrRequest {
     aspect_ratio: Option<AspectRatio>,
     window_size: usize,
     seed: u64,
+    probed_source: Option<ProbedRelaySource>,
 }
 
 impl NormalizedRelayVsrRequest {
@@ -89,6 +94,52 @@ impl NormalizedRelayVsrRequest {
             aspect_ratio: self.aspect_ratio,
             window_size: self.window_size,
             seed: self.seed,
+        }
+    }
+
+    fn effective_window_size(&self) -> usize {
+        let base = self.window_size.clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE);
+        match self.probed_source.and_then(|p| p.frame_count) {
+            Some(fc) if fc > 0 => (fc as usize).min(base).max(1),
+            _ => base,
+        }
+    }
+
+    fn planning_geometry(&self) -> DenoiseGeometry {
+        let eff_win = self.effective_window_size() as u32;
+        if let Some(p) = self.probed_source {
+            let scale = FlashVsrConfig::canonical().upscale_factor.max(1);
+            let pad = |d: u32| (d as usize).max(1).div_ceil(FRAME_STRIDE) * FRAME_STRIDE;
+            return DenoiseGeometry::video(
+                u32::try_from(pad(p.width).saturating_mul(scale)).unwrap_or(u32::MAX),
+                u32::try_from(pad(p.height).saturating_mul(scale)).unwrap_or(u32::MAX),
+                eff_win,
+            );
+        }
+        let (cw, ch) = self.resolution.canvas_size();
+        DenoiseGeometry::video(cw as u32, ch as u32, eff_win)
+    }
+
+    fn probe_source_geometry(&mut self) {
+        let raw = match &self.video {
+            RelayVideoSource::Staged(m) => m.resolved().and_then(|r| r.path()).and_then(|p| Mp4Reader::probe(p).ok())
+                .filter(|p| p.width > 0 && p.height > 0)
+                .map(|p| {
+                    let fc = p.frame_count.filter(|&n| n > 0).or_else(|| {
+                        let (dur, fps) = (p.duration_secs.filter(|d| d.is_finite() && *d > 0.0)?, p.fps());
+                        (fps.is_finite() && fps > 0.0).then(|| (dur * fps).round().max(1.0) as u64)
+                    });
+                    (p.width, p.height, fc)
+                }),
+            #[cfg(test)]
+            RelayVideoSource::InlineFrames { width, height, frames_rgb, .. } => {
+                (*width > 0 && *height > 0).then_some((*width, *height, Some(frames_rgb.len() as u64)))
+            }
+        };
+        if let Some((width, height, frame_count)) = raw {
+            let is_bypass = output_sizes(width as usize, height as usize, self.resolution, self.aspect_ratio)
+                .is_ok_and(|(fitted, canvas)| fitted.0 <= width as usize && fitted.1 <= height as usize && canvas == fitted);
+            self.probed_source = Some(ProbedRelaySource { width, height, frame_count, is_bypass });
         }
     }
 
@@ -231,6 +282,7 @@ fn consume_inputs(inputs: UpscaleInput) -> Result<NormalizedRelayVsrRequest> {
         aspect_ratio: parsed_ar,
         window_size,
         seed,
+        probed_source: None,
     })
 }
 
@@ -935,61 +987,40 @@ impl ModelPlugin for RelayVsrPlugin {
     }
 
     fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+    ) -> Result<()> {
+        self.dry_run_step_for_prepared(ctx, geom, weights, None, &DryRunOptions::default())
+    }
+
+    fn dry_run_step_for_prepared(
+        &self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots,
+        prepared: Option<&PreparedInvocation>, _options: &DryRunOptions,
     ) -> Result<()> {
         let cfg = if let Some(c) = weights.resource::<RelayVsrConfig>("relayvsr_config") {
             (*c).clone()
         } else {
-            let wan_cfg = weights
-                .checkpoint("model")
-                .or_else(|| weights.checkpoint("transformer"))
-                .and_then(|ck| ck.component(WAN_COMPONENT_NAME).ok())
-                .and_then(|c| WanVsrConfig::from_component(c).ok())
+            let wan_cfg = weights.checkpoint("model").or_else(|| weights.checkpoint("transformer"))
+                .and_then(|ck| ck.component(WAN_COMPONENT_NAME).ok()).and_then(|c| WanVsrConfig::from_component(c).ok())
                 .unwrap_or_else(WanVsrConfig::canonical);
-            let flash_cfg = weights
-                .checkpoint("flash")
-                .or_else(|| weights.checkpoint("model"))
-                .and_then(|ck| ck.component(FLASH_COMPONENT_NAME).ok())
-                .and_then(|c| FlashVsrConfig::from_component(c).ok())
+            let flash_cfg = weights.checkpoint("flash").or_else(|| weights.checkpoint("model"))
+                .and_then(|ck| ck.component(FLASH_COMPONENT_NAME).ok()).and_then(|c| FlashVsrConfig::from_component(c).ok())
                 .unwrap_or_else(FlashVsrConfig::canonical);
-            RelayVsrConfig {
-                wan: wan_cfg,
-                flash: flash_cfg,
-            }
+            RelayVsrConfig { wan: wan_cfg, flash: flash_cfg }
         };
-        let wan_loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["model", "transformer", "wan"],
-            WAN_COMPONENT_NAME,
-        )?;
-        let flash_loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["flash", "model"],
-            FLASH_COMPONENT_NAME,
-        )?;
+        let wan_loader = strassen_model::dry_run_weight_loader(ctx.engine(), weights, &["model", "transformer", "wan"], WAN_COMPONENT_NAME)?;
+        let flash_loader = strassen_model::dry_run_weight_loader(ctx.engine(), weights, &["flash", "model"], FLASH_COMPONENT_NAME)?;
         let scale = cfg.flash.upscale_factor.max(1);
-        let lr_w = ((geom.width as usize) / scale).max(16);
-        let lr_h = ((geom.height as usize) / scale).max(16);
-        let window_size = if geom.frames > 1 {
-            (geom.frames as usize).clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE)
+        let (lr_w, lr_h, window_size) = if let Some(req) = prepared.and_then(|p| p.request.downcast_ref::<NormalizedRelayVsrRequest>())
+            && let Some(probed) = req.probed_source
+        {
+            if probed.is_bypass { return Ok(()); }
+            let pad = |d: u32| (d as usize).max(16).div_ceil(FRAME_STRIDE) * FRAME_STRIDE;
+            (pad(probed.width), pad(probed.height), req.effective_window_size())
         } else {
-            crate::DEFAULT_WINDOW_SIZE
+            let win = if geom.frames > 1 { (geom.frames as usize).clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE) } else { crate::DEFAULT_WINDOW_SIZE };
+            (((geom.width as usize).div_ceil(scale)).max(16), ((geom.height as usize).div_ceil(scale)).max(16), win)
         };
-        run_relayvsr_dry_run_step(
-            ctx,
-            &cfg,
-            lr_w,
-            lr_h,
-            window_size,
-            &wan_loader,
-            &flash_loader,
-            DType::Bf16,
-        )
+        run_relayvsr_dry_run_step(ctx, &cfg, lr_w, lr_h, window_size, &wan_loader, &flash_loader, DType::Bf16)
     }
 
     fn wire_fields_for_entrypoint(
@@ -1108,9 +1139,10 @@ impl ModelPlugin for RelayVsrPlugin {
         let inputs = self.parse_inputs::<UpscaleInput>(normalize_wire_payload(payload))?;
         let req = consume_inputs(inputs)?;
         let features = req.summary_features(meta);
+        let geometry = Some(req.planning_geometry());
         Ok(PreparedInvocation {
             features,
-            geometry: Some(DenoiseGeometry::image_1024()),
+            geometry,
             ..PreparedInvocation::new(ep, req)
         })
     }
@@ -1126,6 +1158,8 @@ impl ModelPlugin for RelayVsrPlugin {
             #[cfg(test)]
             RelayVideoSource::InlineFrames { .. } => {}
         }
+        req.probe_source_geometry();
+        prepared.geometry = Some(req.planning_geometry());
         Ok(())
     }
 
@@ -1307,7 +1341,8 @@ mod tests {
         assert_eq!(parsed.features["resolution"], json!("1080p"));
         assert_eq!(parsed.features["window_size"], json!(4));
         assert_eq!(parsed.features["seed"], json!(19));
-        assert_eq!(parsed.geometry, Some(DenoiseGeometry::image_1024()));
+        // Audit A5a removed the `image_1024()` placeholder; pre-staging uses target canvas & window.
+        assert_eq!(parsed.geometry, Some(DenoiseGeometry::video(1920, 1080, 4)));
         let err = ModelPlugin::resolve_staged_prepared(&plugin, &mut parsed, &StagedInputs::new())
             .unwrap_err();
         assert!(matches!(
@@ -1384,6 +1419,7 @@ mod tests {
             aspect_ratio: None,
             window_size: 4,
             seed: 19,
+            probed_source: None,
         };
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
@@ -1497,6 +1533,7 @@ mod tests {
         let req = NormalizedRelayVsrRequest {
             video: RelayVideoSource::InlineFrames { width: 8, height: 8, fps: 24.0, frames_rgb: vec![vec![110u8; 8 * 8 * 3]; 5] },
             resolution: Resolution::Hd1080p, aspect_ratio: None, window_size: 3, seed: 7,
+            probed_source: None,
         };
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
@@ -1506,5 +1543,50 @@ mod tests {
         drop(ctx);
         assert_eq!(harness.sink.stages, vec!["upscaling", "muxing"]);
         assert_eq!(harness.sink.progress_events, vec![(1, 5, None), (2, 5, None), (3, 5, None), (4, 5, None), (5, 5, None), (1, 1, None)]);
+    }
+
+    #[test]
+    fn relayvsr_dry_run_scales_with_real_staged_256x256_vs_1344x768_geometry() {
+        let (plugin, meta, mut slots) = (RelayVsrPlugin::new(), PrepareMeta::default(), WeightSlots::new());
+        slots.insert_resource("relayvsr_config", Arc::new(RelayVsrConfig::canonical()));
+        let plan_inline = |w: u32, h: u32, frames: usize| {
+            let mut prep = plugin.prepare_wire("upscale", json!({"video": "v", "resolution": "1080p", "window_size": 8}), &meta).unwrap();
+            prep.request_mut::<NormalizedRelayVsrRequest>().unwrap().video = RelayVideoSource::InlineFrames { width: w, height: h, fps: 24.0, frames_rgb: vec![Vec::new(); frames] };
+            ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &StagedInputs::new()).unwrap();
+            let g = prep.geometry.unwrap();
+            let tp = ModelPlugin::build_dry_run_tape_with_options(&plugin, SmArch::Sm89, 1, 0, &g, &slots, Some(&prep), &DryRunOptions::default()).unwrap();
+            let tg = ModelPlugin::build_dry_run_tape(&plugin, SmArch::Sm89, 1, 0, &g, &slots).unwrap();
+            (g, tp, tg)
+        };
+        let ((gs, ts, tgs), (gl, tl, tgl)) = (plan_inline(256, 256, 8), plan_inline(1344, 768, 8));
+        assert_eq!((gs, gl), (DenoiseGeometry::video(1024, 1024, 8), DenoiseGeometry::video(5376, 3072, 8)));
+        assert_eq!(u64::from(gl.width) * u64::from(gl.height) * 4, u64::from(gs.width) * u64::from(gs.height) * 63);
+        assert_eq!((ts.op_sequence_fingerprint(), tl.op_sequence_fingerprint()), (tgs.op_sequence_fingerprint(), tgl.op_sequence_fingerprint()));
+        let ps = strassen::plan::DevicePrepPlan::prepare(&ts, &strassen::plan::OfflineUnknownResolver, 1);
+        let pl = strassen::plan::DevicePrepPlan::prepare(&tl, &strassen::plan::OfflineUnknownResolver, 1);
+        assert!(pl.max_rank_peak_bytes() > ps.max_rank_peak_bytes() * 10);
+        assert!(pl.dynamic_bound_peak_bytes > ps.dynamic_bound_peak_bytes * 10);
+        assert!(plan_inline(1920, 1080, 8).1.ops.is_empty());
+
+        if ffmpeg_available() && ffprobe_available() {
+            let dir = tempfile::tempdir().unwrap();
+            let run_mp4 = |name: &str, w: u32, h: u32| {
+                let p = dir.path().join(name);
+                let mut sw = Mp4StreamWriter::start(Mp4StreamWriterConfig::new(&p, w, h).with_preset("ultrafast").with_silent()).unwrap();
+                sw.push_rgb8_chunk(&vec![64u8; (w * h * 3 * 2) as usize], 2).unwrap();
+                sw.finish().unwrap();
+                let mut prep = plugin.prepare_wire("upscale", json!({"video": "video", "resolution": "1080p", "window_size": 8}), &meta).unwrap();
+                let mut staged = StagedInputs::new();
+                staged.insert(ResolvedStagedMedia::from_path("video", MediaKind::Video, p));
+                ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();
+                let g = prep.geometry.unwrap();
+                let tape = ModelPlugin::build_dry_run_tape_with_options(&plugin, SmArch::Sm89, 1, 0, &g, &slots, Some(&prep), &DryRunOptions::default()).unwrap();
+                (g, strassen::plan::DevicePrepPlan::prepare(&tape, &strassen::plan::OfflineUnknownResolver, 1))
+            };
+            let ((mgs, mps), (mgl, mpl)) = (run_mp4("s256.mp4", 256, 256), run_mp4("s1344.mp4", 1344, 768));
+            assert_eq!((mgs.width, mgs.height, mgs.frames), (1024, 1024, 2));
+            assert_eq!((mgl.width, mgl.height, mgl.frames), (5376, 3072, 2));
+            assert!(mpl.max_rank_peak_bytes() > mps.max_rank_peak_bytes() * 10);
+        }
     }
 }
