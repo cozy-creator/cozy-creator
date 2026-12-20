@@ -1068,10 +1068,14 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             Error::Cancelled => ModelError::Cancelled,
             other => ModelError::TextEncoder(other.to_string()),
         })?;
-        Ok((
-            TextEncodeOutput::from_bf16(hs.hidden_states_bf16, hs.seq_len, hs.hidden_dim),
-            hs.token_tags,
-        ))
+        let mut out = TextEncodeOutput::from_bf16_with_mask(
+            hs.hidden_states_bf16,
+            hs.seq_len,
+            hs.hidden_dim,
+            hs.attention_mask,
+        );
+        out.image_pad_mask = hs.image_pad_mask;
+        Ok((out, hs.token_tags))
     }
 
     fn encode_with_tags_and_stage(
@@ -1092,10 +1096,14 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
             Error::Cancelled => ModelError::Cancelled,
             other => ModelError::TextEncoder(other.to_string()),
         })?;
-        Ok((
-            TextEncodeOutput::from_bf16(hs.hidden_states_bf16, hs.seq_len, hs.hidden_dim),
-            hs.token_tags,
-        ))
+        let mut out = TextEncodeOutput::from_bf16_with_mask(
+            hs.hidden_states_bf16,
+            hs.seq_len,
+            hs.hidden_dim,
+            hs.attention_mask,
+        );
+        out.image_pad_mask = hs.image_pad_mask;
+        Ok((out, hs.token_tags))
     }
 
     fn is_disjoint_from_device(&self, engine_device: i32) -> bool {
