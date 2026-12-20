@@ -14,16 +14,14 @@
 //! and `runner.rs`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use tensorfs::format::{ObjectRef, TABLE_INDEX_FORMAT, TableEntry};
+use tensorfs::format::{TABLE_INDEX_FORMAT, TableEntry};
 use tensorfs::sha256::{Sha256, hex, hex_digest};
 use tensorfs::store::Checkpoint;
-use tensorfs_tools::tables::attach_side_file_to_dir;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
 use crate::plates::decode_float_bytes;
@@ -891,22 +889,6 @@ pub struct H3AdalnSideFileBundle {
     pub tables: AdalnPrunedHostTables,
 }
 
-impl H3AdalnSideFileBundle {
-    /// Atomically write this bundle's `.safetensors`, companion `.json`, and updated
-    /// `tables/index.json` (with canonical sorted JSON + SHA-256 digests) into `repo_dir`.
-    pub fn write_to_repo_dir(&self, repo_dir: &Path) -> Result<ObjectRef> {
-        let attached = attach_side_file_to_dir(
-            repo_dir,
-            &self.spec.table_id,
-            self.entry.clone(),
-            &self.safetensors_bytes,
-            Some(&self.meta_json_bytes),
-        )
-        .map_err(|e| MinimaxH3Error::Runtime(e.to_string()))?;
-        Ok(attached.index_object)
-    }
-}
-
 /// Canonical `(table_id, table_repo_path, meta_repo_path)` naming for MiniMax-H3 trunks.
 pub fn default_h3_table_paths(component: &str, schedule_tag: &str) -> (String, String, String) {
     let trunk = match component {
@@ -943,13 +925,11 @@ pub fn build_h3_adaln_side_file_bundle(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype as TfsDtype, Header, Location, Metadata,
-        Tensor as TfsTensor,
+        ObjectRef, TableIndex, Tensor as TfsTensor,
     };
-    use tensorfs_tools::tables::verify_repo_dir;
+    use tensorfs::store::{Selection, wanted_filtered};
 
     use super::*;
     use crate::{H3_AUDIO_TAG, H3_TEXT_TAG, H3_VIDEO_TAG, MinimaxH3Modulation, MinimaxH3Variant};
@@ -1146,16 +1126,7 @@ mod tests {
     }
 
     #[test]
-    fn side_file_bundle_writes_repo_dir_and_passes_tensorfs_table_verify() {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let repo_dir = std::env::temp_dir().join(format!(
-            "minimax-h3-adaln-table-test-{}-{unique}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&repo_dir);
-        std::fs::create_dir_all(&repo_dir).unwrap();
-
+    fn side_file_bundle_roundtrips_and_excludes_adaln_chunks() {
         // Build a minimal isolated repo header (chunk 0 = core attn, chunk 1 = adaln_proj/time_embedder/norm_out).
         let core_chunk = ObjectRef::of(&vec![0x11u8; 4096]);
         let adaln_chunk = ObjectRef::of(&vec![0x22u8; 16_384]);
@@ -1198,11 +1169,6 @@ mod tests {
             Metadata::new(),
         )
         .unwrap();
-        std::fs::write(
-            repo_dir.join(tensorfs::format::HEADER_PATH),
-            header.to_cbor().unwrap(),
-        )
-        .unwrap();
 
         let cfg = tiny_h3_config(2, 8);
         let weights = synthetic_weights(&cfg);
@@ -1231,20 +1197,71 @@ mod tests {
         let parsed_layout = AdalnTableLayout::from_config_json(&meta_val).unwrap();
         assert_eq!(parsed_layout, bundle.tables.layout);
 
-        // Write bundle atomically into repo_dir and verify end-to-end with `tensorfs_tools::tables::verify_repo_dir`!
-        let _idx_obj = bundle.write_to_repo_dir(&repo_dir).unwrap();
-        let report = verify_repo_dir(&repo_dir).expect("verify_repo_dir must pass");
-        assert_eq!(report.entries.len(), 1);
-        assert_eq!(report.entries[0].table_id, "adaln/transformer/turbo");
-        assert_eq!(report.entries[0].file_sha256, bundle.spec.tensor_sha256);
-        assert_eq!(report.entries[0].skipped_bytes, 16_384);
+        // Verify safetensors framing & exact reload parity.
+        let reloaded = AdalnPrunedHostTables::from_safetensors_bytes(
+            &bundle.entry.file,
+            &bundle.safetensors_bytes,
+            bundle.tables.layout.clone(),
+            cfg.num_layers,
+            cfg.hidden_size as usize,
+        )
+        .unwrap();
+        assert_eq!(reloaded, bundle.tables);
+
+        // Verify `TableEntry` + digests round-trip through `cozy.tables/1` `TableIndex`.
+        let meta_path = bundle.entry.meta.as_deref().expect("companion meta path");
+        let meta_sha = hex_digest(&bundle.meta_json_bytes);
+        let mut index = TableIndex::new();
+        index.set_digest(bundle.entry.file.as_str(), bundle.spec.tensor_sha256.as_str());
+        index.set_digest(meta_path, meta_sha.as_str());
+        index
+            .tables
+            .insert(bundle.spec.table_id.clone(), bundle.entry.clone());
+        let parsed_index = TableIndex::parse(&index.to_bytes().unwrap())
+            .expect("cozy.tables/1 TableIndex must round-trip");
+        assert_eq!(parsed_index.tables.len(), 1);
+        let entry = parsed_index
+            .find("adaln/transformer/turbo")
+            .expect("table entry present");
+        assert_eq!(entry, &bundle.entry);
+        assert_eq!(
+            parsed_index.digest_of(&entry.file),
+            Some(bundle.spec.tensor_sha256.as_str())
+        );
+        assert_eq!(parsed_index.digest_of(meta_path), Some(meta_sha.as_str()));
+
+        // Verify selective chunk exclusion via `tensorfs::store::wanted_filtered`.
+        let component_bytes: u64 = wanted_filtered(
+            &header,
+            None,
+            &[Selection::ExactComponents(vec!["transformer".into()])],
+        )
+        .unwrap()
+        .iter()
+        .map(|o| o.length)
+        .sum();
+        let kept_bytes: u64 = wanted_filtered(
+            &header,
+            None,
+            &[Selection::ComponentFilter {
+                component: "transformer".into(),
+                include: None,
+                exclude: entry.replaces.clone(),
+                include_assets: false,
+            }],
+        )
+        .unwrap()
+        .iter()
+        .map(|o| o.length)
+        .sum();
+        assert_eq!(component_bytes, 4096 + 16_384);
+        assert_eq!(kept_bytes, 4096);
+        assert_eq!(component_bytes - kept_bytes, 16_384);
 
         // Verify canonical 50-block MiniMax-H3 savings summary reports ~26 GB / ~24.3 GiB savings.
         let full_bytes = estimated_h3_adaln_weight_bytes_bf16(&MinimaxH3Config::fl2va());
         assert!(full_bytes > 26_000_000_000);
         let summary = SideFileTableSpec::format_byte_savings_summary(full_bytes, 50 * 1024 * 1024);
         assert!(summary.contains("GiB") && summary.contains("adaln_proj"));
-
-        let _ = std::fs::remove_dir_all(&repo_dir);
     }
 }
