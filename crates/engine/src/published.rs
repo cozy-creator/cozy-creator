@@ -4072,18 +4072,16 @@ mod tests {
                 .unwrap_or_default()
         };
 
-        // 1. `shot_1` request with references -> `ref2va_segment` active, `fl2va_segment` inactive.
-        //    `plan.needs(&wants)` (fed into `Fetch::ahead` before GPU dispatch!) MUST include
-        //    `transformer_ref` and `ref2va_turbo`, and MUST NOT force downloading 21 GB `transformer`.
+        // 1. Ref2VA request (`prompt.references` non-empty, no pickup) -> `ref2va_segment` active,
+        //    `fl2va_segment` inactive. `plan.needs(&wants)` (fed into `Fetch::ahead` before GPU
+        //    dispatch!) MUST include `transformer_ref` and `ref2va_turbo`, and MUST NOT force
+        //    downloading the 21 GB FL2VA `transformer` or `fl2va_turbo`.
         let ref2va_req = json!({
-            "summary": {
+            "prompt": {
                 "text": "hero walks into frame",
                 "references": [{ "id": "ref_1", "type": "image" }]
             },
-            "beats": [{
-                "description": { "text": "beat 1", "references": [] },
-                "duration": 5.0
-            }]
+            "duration_s": 5.0
         });
         let ref2va_answers = needs::answers(generate, &ref2va_req);
         assert!(ref2va_answers.unanswered.is_empty(), "unanswered: {:?}", ref2va_answers.unanswered);
@@ -4099,14 +4097,14 @@ mod tests {
         assert_eq!(te_ref_comps, vec!["text_encoder".to_string()]);
         assert_eq!(turbo_ref_comps, vec!["ref2va_turbo".to_string()]);
 
-        // 2. Plain FL2VA-only request (no references, 1 beat) -> MUST pull `transformer` +
-        //    `fl2va_turbo` and MUST NOT pull 21 GB `transformer_ref` or `ref2va_turbo`.
+        // 2. Plain FL2VA-only request (empty `prompt.references`, no pickup) -> MUST pull
+        //    `transformer` + `fl2va_turbo` and MUST NOT pull 21 GB `transformer_ref` or `ref2va_turbo`.
         let fl2va_req = json!({
-            "summary": { "text": "waves on a beach", "references": [] },
-            "beats": [{
-                "description": { "text": "beat 1", "references": [] },
-                "duration": 5.0
-            }]
+            "prompt": {
+                "text": "waves on a beach",
+                "references": []
+            },
+            "duration_s": 5.0
         });
         let fl2va_answers = needs::answers(generate, &fl2va_req);
         assert!(fl2va_answers.unanswered.is_empty(), "unanswered: {:?}", fl2va_answers.unanswered);
@@ -4116,27 +4114,39 @@ mod tests {
         let te_fl_comps = comps_for(&fl2va_needs.needed, &te_sha);
         let turbo_fl_comps = comps_for(&fl2va_needs.needed, &turbo_sha);
         assert!(h3_fl_comps.contains(&"transformer".to_string()), "got {h3_fl_comps:?}");
+        assert!(h3_fl_comps.contains(&"vae".to_string()), "got {h3_fl_comps:?}");
+        assert!(h3_fl_comps.contains(&"audio_vae".to_string()), "got {h3_fl_comps:?}");
         assert!(!h3_fl_comps.contains(&"transformer_ref".to_string()), "fl2va-only must not pull transformer_ref: {h3_fl_comps:?}");
         assert_eq!(te_fl_comps, vec!["text_encoder".to_string()]);
         assert_eq!(turbo_fl_comps, vec!["fl2va_turbo".to_string()]);
 
-        // 3. Multi-beat request (beat 0 without refs + beat 1 -> BOTH trunks needed).
-        let both_req = json!({
-            "summary": { "text": "two-beat scene", "references": [] },
-            "beats": [
-                { "description": { "text": "beat 1", "references": [] }, "duration": 5.0 },
-                { "description": { "text": "beat 2", "references": [] }, "duration": 5.0 }
-            ]
+        // 3. Pickup continuation request (empty `prompt.references`, `pickup != null`) ->
+        //    `ref2va_segment` active, `fl2va_segment` inactive: MUST pull `transformer_ref` +
+        //    `ref2va_turbo` and skip the 21 GB FL2VA `transformer`.
+        let pickup_req = json!({
+            "prompt": {
+                "text": "continue the walk down the beach",
+                "references": []
+            },
+            "duration_s": 10.0,
+            "pickup": {
+                "take": { "video": "take_1" },
+                "out_frame": 124
+            }
         });
-        let both_answers = needs::answers(generate, &both_req);
-        let both_wants = needs::wants(&promoted, &[], "generate", &both_answers);
-        let both_needs = plan.needs(&both_wants);
-        let h3_both_comps = comps_for(&both_needs.needed, &h3_sha);
-        let turbo_both_comps = comps_for(&both_needs.needed, &turbo_sha);
-        assert!(h3_both_comps.contains(&"transformer".to_string()), "got {h3_both_comps:?}");
-        assert!(h3_both_comps.contains(&"transformer_ref".to_string()), "got {h3_both_comps:?}");
-        assert!(turbo_both_comps.contains(&"fl2va_turbo".to_string()), "got {turbo_both_comps:?}");
-        assert!(turbo_both_comps.contains(&"ref2va_turbo".to_string()), "got {turbo_both_comps:?}");
+        let pickup_answers = needs::answers(generate, &pickup_req);
+        assert!(pickup_answers.unanswered.is_empty(), "unanswered: {:?}", pickup_answers.unanswered);
+        let pickup_wants = needs::wants(&promoted, &[], "generate", &pickup_answers);
+        let pickup_needs = plan.needs(&pickup_wants);
+        let h3_pickup_comps = comps_for(&pickup_needs.needed, &h3_sha);
+        let te_pickup_comps = comps_for(&pickup_needs.needed, &te_sha);
+        let turbo_pickup_comps = comps_for(&pickup_needs.needed, &turbo_sha);
+        assert!(h3_pickup_comps.contains(&"transformer_ref".to_string()), "got {h3_pickup_comps:?}");
+        assert!(h3_pickup_comps.contains(&"vae".to_string()), "got {h3_pickup_comps:?}");
+        assert!(h3_pickup_comps.contains(&"audio_vae".to_string()), "got {h3_pickup_comps:?}");
+        assert!(!h3_pickup_comps.contains(&"transformer".to_string()), "pickup ref2va must not pull fl2va transformer: {h3_pickup_comps:?}");
+        assert_eq!(te_pickup_comps, vec!["text_encoder".to_string()]);
+        assert_eq!(turbo_pickup_comps, vec!["ref2va_turbo".to_string()]);
     }
 
     #[test]

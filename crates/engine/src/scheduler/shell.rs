@@ -1897,7 +1897,7 @@ impl Reactor {
         }
         match result {
             Ok(None) => {
-                self.spawn_failures.remove(&gpu);
+                let was_spawn_fault = self.spawn_failures.remove(&gpu).is_some();
                 // No embedded Strassen binary configured (e.g., pure-CPU/unit-test Pool): register
                 // GPU capacity for exclusive-lease scheduling without a permanent Strassen worker.
                 self.workers.insert(
@@ -1918,12 +1918,15 @@ impl Reactor {
                     },
                 );
                 self.apply_event(CoreEvent::WorkerRegistered {
-                    gpu,
+                    gpu: gpu.clone(),
                     worker_incarnation: incarnation,
                     step_yield: false,
                     nccl_version: 0,
                     can_serve_concurrent_borrower: false,
                 });
+                if was_spawn_fault {
+                    self.apply_event(CoreEvent::GpuRecovered { gpu });
+                }
             }
             Ok(Some(spawned)) => {
                 if let Err(reason) = verify_worker_hello(&gpu, incarnation, &spawned.hello) {
@@ -1938,7 +1941,7 @@ impl Reactor {
                     self.record_spawn_failure(gpu, incarnation, reason, false);
                     return;
                 }
-                self.spawn_failures.remove(&gpu);
+                let was_spawn_fault = self.spawn_failures.remove(&gpu).is_some();
                 self.spawner.on_worker_hello(&gpu, &spawned.hello);
                 let stderr_from = Arc::new(AtomicU64::new(0));
                 let exit_evidence = Arc::new(WorkerExitSlot::new(
@@ -1999,12 +2002,15 @@ impl Reactor {
                 }
                 self.leases.register_permanent_owner(&gpu, incarnation);
                 self.apply_event(CoreEvent::WorkerRegistered {
-                    gpu,
+                    gpu: gpu.clone(),
                     worker_incarnation: incarnation,
                     step_yield,
                     nccl_version,
                     can_serve_concurrent_borrower: false,
                 });
+                if was_spawn_fault {
+                    self.apply_event(CoreEvent::GpuRecovered { gpu });
+                }
             }
             Err(err) => {
                 let reason = format!("permanent worker spawn failed: {err}");
@@ -3170,7 +3176,7 @@ mod tests {
                             } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new() }), ..Frame::default() })
                             } else {
-                                let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| ws > 1 && serial_loop) {
+                                let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| serial_loop && (inv.request_id.starts_with("run-bg-") || inv.request_id.starts_with("bg-"))) {
                                     *gate_cmd.0.lock().unwrap() = (false, false);
                                     let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
                                     let mut st = gate_cmd.0.lock().unwrap();
@@ -3694,32 +3700,35 @@ mod tests {
 
     #[test]
     fn out_of_band_eight_step_gang_preemption_yield_interactive_restore_resume_e2e() {
+        // Owner decision (2026-12-20): preempt ONLY single-GPU long runs (even when holding the
+        // full host-RAM budget, `P1-5`), NEVER pause a 2-GPU/4-GPU gang for an interactive request.
+        // Part A: 1-GPU long run on a 1-GPU machine executes full 8-step suspend/yield/borrow/restore/resume.
         let spawner = MockSpawner::new();
-        for i in 0..2 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() }); }
-        let gpus = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() });
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
 
         let records: Arc<Mutex<Vec<(PreemptionLogRecord, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let (tx_bg, rx_bg) = mpsc::channel();
         let bg = sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], is_gang_capable: false, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 64 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-bg-video")), request_id: "run-bg-video".into(), ..Default::default() },
             JobAction::GangInvoke { payload: make_gang_payload("run-bg-video", "minimax-h3"), reply: tx_bg },
         );
         let (rec_hook, yf_hook) = (Arc::clone(&records), Arc::clone(&bg.yield_flag));
         sched.set_preemption_event_hook(Arc::new(move |r| rec_hook.lock().unwrap().push((r.clone(), yf_hook.load(Ordering::Acquire)))));
-        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
         // Interactive borrower on independent execution path (standalone LLM) completes BEFORE RestoreLender!
         let (tx_int, rx_int) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(2), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 12 * GIB, per_rank_host_ram_bytes: 16 * GIB, ..JobSpec::default() },
             JobMeta { run_key: Some(RunKey::unscoped("run-int-1")), request_id: "run-int-1".into(), ..Default::default() },
             JobAction::ExclusiveLease { reply: tx_int },
         );
         let lease = rx_int.recv_timeout(Duration::from_secs(5)).expect("interactive lease").expect("lease ok");
-        assert_eq!(lease.gpu, gpu_id(1));
+        assert_eq!(lease.gpu, gpu_id(0));
         assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "restore_lender"), "borrower must execute BEFORE RestoreLender");
         lease.finish(true, "");
         let bg_frame = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg reply").expect("bg ok");
@@ -3727,41 +3736,67 @@ mod tests {
         assert!(!bg.yield_flag.load(Ordering::Acquire));
 
         let cmds = spawner.preempt_cmds.lock().unwrap().clone();
-        assert!(cmds.iter().any(|(g, k, l, _)| *g == gpu_id(0) && *k == "suspend_gang" && !*l));
-        assert!(cmds.iter().any(|(g, k, l, _)| *g == gpu_id(1) && *k == "suspend_gang" && *l));
-        assert_eq!(cmds.iter().filter(|(_, k, _, _)| *k == "yield_lender_vram").count(), 1);
-        assert!(cmds.iter().any(|(g, k, _, s)| *g == gpu_id(1) && *k == "yield_lender_vram" && *s == 3));
-        assert_eq!(cmds.iter().filter(|(_, k, _, _)| *k == "restore_lender").count(), 1);
-        assert!(cmds.iter().any(|(g, k, _, _)| *g == gpu_id(1) && *k == "restore_lender"));
-        assert_eq!(cmds.iter().filter(|(_, k, _, s)| *k == "resume_gang" && *s == 3).count(), 2);
+        assert_eq!(cmds.iter().filter(|(g, k, l, _)| *g == gpu_id(0) && *k == "suspend_gang" && *l).count(), 1);
+        assert_eq!(cmds.iter().filter(|(g, k, _, s)| *g == gpu_id(0) && *k == "yield_lender_vram" && *s == 3).count(), 1);
+        assert_eq!(cmds.iter().filter(|(g, k, _, _)| *g == gpu_id(0) && *k == "restore_lender").count(), 1);
+        assert_eq!(cmds.iter().filter(|(g, k, _, s)| *g == gpu_id(0) && *k == "resume_gang" && *s == 3).count(), 1);
 
         let log = records.lock().unwrap().clone();
         let kinds: Vec<&str> = log.iter().map(|(r, _)| r.event).collect();
         assert_eq!(kinds, vec!["gang_step_stopped", "ack_yielded", "lender_restored", "gang_resumed"]);
         assert!(log[1].1 && !log[3].1, "yield_flag must be true while suspended and false once resumed");
         let ts: Vec<jiff::Timestamp> = log.iter().map(|(r, _)| {
-            assert_eq!((r.run_id.as_str(), r.job_id, &r.lending_gpu, r.step_idx, r.pause_epoch), ("run-bg-video", JobId(1), &gpu_id(1), 3, 1));
+            assert_eq!((r.run_id.as_str(), r.job_id, &r.lending_gpu, r.step_idx, r.pause_epoch), ("run-bg-video", JobId(1), &gpu_id(0), 3, 1));
             r.timestamp_utc.parse::<jiff::Timestamp>().expect("valid UTC timestamp")
         }).collect();
         assert!(ts[0] <= ts[1] && ts[1] <= ts[2] && ts[2] <= ts[3] && log[1].0.freed_vram_bytes == 24 * GIB);
         sched.stop();
+
+        // Part B: 2-GPU gang MUST NEVER be preempted by an interactive request (stays running; interactive queues).
+        let sp2 = MockSpawner::new();
+        for i in 0..2 { sp2.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(3), serial_command_loop: true, ..Default::default() }); }
+        let g2 = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
+        let sched2 = NodeScheduler::boot(g2, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), sp2.clone()).expect("boot 2-gpu");
+        assert!(wait_until(Duration::from_secs(3), || sched2.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let (tx_g2, rx_g2) = mpsc::channel();
+        sched2.submit_job(
+            JobSpec { id: JobId(10), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 16 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "bg-2gpu".into(), ..Default::default() },
+            JobAction::GangInvoke { payload: make_gang_payload("bg-2gpu", "minimax-h3"), reply: tx_g2 },
+        );
+        assert!(wait_until(Duration::from_secs(3), || sched2.gpu_occupancy().iter().all(|o| o.busy)));
+        let (tx_i2, rx_i2) = mpsc::channel();
+        sched2.submit_job(
+            JobSpec { id: JobId(20), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 4 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "int-behind-2gpu".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx_i2 },
+        );
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(sp2.preempt_cmds.lock().unwrap().is_empty(), "2-GPU gang must NEVER receive SuspendGang");
+        assert!(rx_i2.try_recv().is_err(), "interactive request must queue behind running 2-GPU gang");
+        for i in 0..2 { assert_eq!(sched2.gpu_status_overlays()[&gpu_id(i)].tier2_yield_eta_ms, None); }
+        sched2.cancel_job(JobId(10), "canceled");
+        let _ = rx_g2.recv_timeout(Duration::from_secs(5)).expect("2-gpu gang finished");
+        let l2 = rx_i2.recv_timeout(Duration::from_secs(5)).expect("queued interactive dispatched").expect("lease ok");
+        l2.finish(true, "");
+        sched2.stop();
     }
 
     #[test]
     fn b1_same_worker_borrower_queues_safely_and_b2_undrained_wire_frame_fails_closed() {
         let spawner = MockSpawner::new();
-        for i in 0..2 { spawner.behaviors.lock().unwrap().insert(gpu_id(i), MockWorkerBehavior { hold_gang_for_preempt_step: Some(2), serial_command_loop: true, collectives_drained_override: Some(false), ..Default::default() }); }
-        let gpus = (0..2).map(|i| GpuDeviceInfo { gpu: gpu_id(i), ordinal: i, total_vram_bytes: 48 * GIB }).collect();
-        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        spawner.behaviors.lock().unwrap().insert(gpu_id(0), MockWorkerBehavior { hold_gang_for_preempt_step: Some(2), serial_command_loop: true, collectives_drained_override: Some(false), ..Default::default() });
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 48 * GIB }];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
         assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
 
         let (tx_bg, rx_bg) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(1), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![1], is_gang_capable: false, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 64 * GIB, per_rank_host_ram_credit_bytes: 64 * GIB, ..JobSpec::default() },
             JobMeta { request_id: "bg-1".into(), ..Default::default() },
             JobAction::GangInvoke { payload: make_gang_payload("bg-1", "minimax-h3"), reply: tx_bg },
         );
-        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(1)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_status_overlays().get(&gpu_id(0)).is_some_and(|o| o.tier2_yield_eta_ms.is_some())));
 
         // Unsupported same-worker interactive GangInvoke MUST queue without issuing SuspendGang!
         let (tx_same, rx_same) = mpsc::channel();
@@ -3773,16 +3808,16 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         assert!(spawner.preempt_cmds.lock().unwrap().is_empty(), "same-worker borrower must not trigger SuspendGang");
 
-        // Independent borrower triggers SuspendGang, whose wire reply sends `collectives_drained: false` -> MUST abort without YieldLenderVram!
+        // Independent borrower triggers SuspendGang on 1-GPU victim, whose wire reply sends `collectives_drained: false` -> MUST abort without YieldLenderVram!
         let (tx_ind, rx_ind) = mpsc::channel();
         sched.submit_job(
-            JobSpec { id: JobId(3), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobSpec { id: JobId(3), priority: JobPriority::Interactive, model_key: "qwen4".into(), allowed_widths: vec![1], independent_borrower_path: true, per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 8 * GIB, ..JobSpec::default() },
             JobMeta { request_id: "ind-int".into(), ..Default::default() },
             JobAction::ExclusiveLease { reply: tx_ind },
         );
         let _ = rx_bg.recv_timeout(Duration::from_secs(5)).expect("bg terminated");
         assert!(!spawner.preempt_cmds.lock().unwrap().iter().any(|(_, k, _, _)| *k == "yield_lender_vram"), "undrained collectives must never emit YieldLenderVram");
-        // Both queued interactive jobs then run cleanly on the freed GPUs!
+        // Both queued interactive jobs then run cleanly on the freed GPU!
         let lease = rx_ind.recv_timeout(Duration::from_secs(5)).expect("ind lease").expect("ind ok");
         lease.finish(true, "");
         assert!(rx_same.recv_timeout(Duration::from_secs(5)).expect("same reply").expect("same ok").ok);

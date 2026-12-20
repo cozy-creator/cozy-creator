@@ -88,11 +88,11 @@ impl Core {
     fn matching_preempt_round(&self, gpu: &PhysicalGpuId, stamp: GangControlStamp) -> Option<JobId> {
         self.live_inc(gpu, stamp.worker_incarnation).then(|| self.preemptions.get(&stamp.job_id)?.matches_stamp(gpu, stamp).then_some(stamp.job_id)).flatten()
     }
-    fn dispatch_borrowed(&mut self, victim_id: JobId, bid: JobId, lg: PhysicalGpuId, cmds: &mut Vec<Command>) -> bool {
+    fn dispatch_borrowed(&mut self, at: Tick, victim_id: JobId, bid: JobId, lg: PhysicalGpuId, cmds: &mut Vec<Command>) -> bool {
         let Some(e) = self.queued.remove(&bid) else { return false };
         self.record_commit_fairness(&e.spec);
         if let Some(PreemptRound { phase: PreemptPhase::Leased { lease, .. }, .. }) = self.preemptions.get_mut(&victim_id) { lease.active_borrower = Some(bid); lease.borrowed_count = lease.borrowed_count.saturating_add(1); }
-        self.dispatch_job_with_mode(e.spec, vec![lg], None, DispatchMode::Borrowed { victim_job_id: victim_id }, cmds); true
+        self.dispatch_job_with_mode(at, e.spec, vec![lg], None, DispatchMode::Borrowed { victim_job_id: victim_id }, cmds); true
     }
     fn release_suspended_ranks(&mut self, at: Tick, round: &PreemptRound, exclude_dead: Option<&PhysicalGpuId>, cancel_reason: Option<&str>, cmds: &mut Vec<Command>) {
         let borrower = match &round.phase { PreemptPhase::Leased { lease, .. } => lease.active_borrower, _ => None };
@@ -109,31 +109,40 @@ impl Core {
         }
     }
     pub(super) fn try_preempt_or_coreside(&mut self, at: Tick, spec: &JobSpec, cmds: &mut Vec<Command>) -> bool {
-        if self.interactive_consecutive >= MAX_INTERACTIVE_CONSECUTIVE || self.has_starved_background(at) || !self.host_ram_fits_now(spec, 1) { return false; }
+        if self.interactive_consecutive >= MAX_INTERACTIVE_CONSECUTIVE || self.has_starved_background(at) { return false; }
+        // Tier 1 co-residency runs concurrently alongside a 1-GPU non-peak job without suspending it,
+        // so host RAM MUST fit right now (`host_ram_fits_now`).
         let need = spec.per_rank_vram_bytes.saturating_add(TIER1_HEADROOM_BYTES);
-        if let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
-            let r = &self.gpus[g];
-            let vram_ok = r.nvml_free.is_some_and(|free| {
-                let avail = free.saturating_add(r.reclaimable);
-                if spec.per_rank_vram_bytes > 0 { avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
-            });
-            r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
-                && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && self.running.get(job_id).is_some_and(|run| run.priority.is_non_interactive() && run.canceling.is_none()))
-        }).max_by_key(|g| { let r = &self.gpus[g]; (spec.preferred_gpus.contains(g), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), r.ordinal) }) {
-            if let Some(e) = self.queued.remove(&spec.id) { self.record_commit_fairness(&e.spec); self.dispatch_job_with_mode(e.spec, vec![gpu], None, DispatchMode::Tier1Coresident, cmds); return true; }
+        if self.host_ram_fits_now(spec, 1) {
+            if let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
+                let r = &self.gpus[g];
+                let vram_ok = r.nvml_free.is_some_and(|free| {
+                    let avail = free.saturating_add(r.reclaimable);
+                    if spec.per_rank_vram_bytes > 0 { avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
+                });
+                r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
+                    && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && self.running.get(job_id).is_some_and(|run| run.priority.is_non_interactive() && run.canceling.is_none()))
+            }).max_by_key(|g| { let r = &self.gpus[g]; (spec.preferred_gpus.contains(g), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), r.ordinal) }) {
+                if let Some(e) = self.queued.remove(&spec.id) { self.record_commit_fairness(&e.spec); self.dispatch_job_with_mode(at, e.spec, vec![gpu], None, DispatchMode::Tier1Coresident, cmds); return true; }
+            }
         }
+        // Tier 2: reuse an already-yielded single-GPU lease if host RAM fits after accounting for victim yield.
         if let Some((vid, lg)) = self.preemptions.iter().find_map(|(&vid, r)| match &r.phase {
-            PreemptPhase::Leased { lease, .. } if lease.active_borrower.is_none() && self.can_borrow_gpu(spec, &r.lending_gpu) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.avail_vram() >= spec.per_rank_vram_bytes) => Some((vid, r.lending_gpu.clone())),
+            PreemptPhase::Leased { lease, .. } if r.gang_gpus.len() == 1 && lease.active_borrower.is_none() && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.avail_vram() >= spec.per_rank_vram_bytes) => Some((vid, r.lending_gpu.clone())),
             _ => None,
-        }) { return self.dispatch_borrowed(vid, spec.id, lg, cmds); }
-        if self.preemptions.values().any(|r| matches!(r.phase, PreemptPhase::SuspendingRanks { .. } | PreemptPhase::AwaitingLenderYield { .. }) && self.can_borrow_gpu(spec, &r.lending_gpu) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.total_vram >= spec.per_rank_vram_bytes)) { return false; }
-        // Tier 2 victim selection: prefer highest-ordinal `lending_gpu` in victim's `gang_gpus` (NEVER assuming `GPU N-1`)
-        // and NEVER preempt unless the borrower has an independently serviceable execution path (`B1`).
+        }) { return self.dispatch_borrowed(at, vid, spec.id, lg, cmds); }
+        if self.preemptions.iter().any(|(&vid, r)| r.gang_gpus.len() == 1 && matches!(r.phase, PreemptPhase::SuspendingRanks { .. } | PreemptPhase::AwaitingLenderYield { .. }) && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.total_vram >= spec.per_rank_vram_bytes)) { return false; }
+        // Tier 2 victim selection (Owner decision 2026-12-20):
+        // ONLY single-GPU victims (`gang_gpus.len() == 1`) may be preempted — NEVER suspend/idle a
+        // multi-GPU gang (`gang_gpus.len() > 1`) for an interactive request. Evaluate host-RAM fit
+        // AFTER factoring in the single-GPU victim's yieldable host-RAM reservation (`P1-5`), while
+        // preserving `B1` (`can_borrow_gpu`) circular-wait safety.
         let victim = self.running.iter().filter_map(|(&vid, run)| {
-            if !run.priority.is_non_interactive() || run.canceling.is_some() || run.is_not_yieldable(at) || self.preemptions.contains_key(&vid) || run.gang_gpus.is_empty() { return None; }
-            let lg = run.gang_gpus.iter().filter(|g| self.can_borrow_gpu(spec, g)).max_by_key(|g| self.gpus.get(*g).map_or(0, |r| r.ordinal))?.clone();
+            if !run.priority.is_non_interactive() || run.canceling.is_some() || run.is_not_yieldable(at) || self.preemptions.contains_key(&vid) || run.gang_gpus.len() != 1 { return None; }
+            let lg = run.gang_gpus[0].clone();
+            if !self.can_borrow_gpu(spec, &lg) || !self.host_ram_fits_with_victim_yield(spec, vid) { return None; }
             if self.gpus.get(&lg)?.total_vram < spec.per_rank_vram_bytes || self.coresident_by_gpu.contains_key(&lg) { return None; }
-            run.gang_gpus.iter().all(|g| self.gpus.get(g).is_some_and(|r| r.is_live() && r.step_yield && matches!(r.state, GpuState::Busy { job_id, phase, .. } if job_id == vid && phase.is_yieldable()))).then_some((vid, lg, run.priority))
+            self.gpus.get(&lg).is_some_and(|r| r.is_live() && r.step_yield && matches!(r.state, GpuState::Busy { job_id, phase, .. } if job_id == vid && phase.is_yieldable())).then_some((vid, lg, run.priority))
         }).max_by_key(|(vid, lg, p)| { let r = &self.gpus[lg]; (spec.preferred_gpus.contains(lg), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), *p == JobPriority::Background, r.ordinal, std::cmp::Reverse(*vid)) });
         if let Some((vid, lg, _)) = victim { self.start_preemption_round(vid, lg, spec.id, cmds); }
         false
@@ -141,6 +150,8 @@ impl Core {
 
     fn start_preemption_round(&mut self, victim_id: JobId, lending_gpu: PhysicalGpuId, trigger_job: JobId, cmds: &mut Vec<Command>) {
         let Some(run) = self.running.get(&victim_id) else { return };
+        // Owner decision (2026-12-20): never preempt multi-GPU gangs.
+        if run.gang_gpus.len() != 1 { return; }
         let (gang_gpus, attempt_id, group_generation, host_ram_credit_bytes) = (run.gang_gpus.clone(), run.attempt_id, run.comm.map_or(0, |(_, g)| g), run.effective_host_ram_credit_bytes());
         self.next_pause_epoch = self.next_pause_epoch.saturating_add(1);
         let rank_incarnations: BTreeMap<PhysicalGpuId, u64> = gang_gpus.iter().map(|g| (g.clone(), self.gpus[g].incarnation)).collect();
@@ -267,9 +278,9 @@ impl Core {
         let can_borrow = self.interactive_consecutive < MAX_INTERACTIVE_CONSECUTIVE && !self.has_starved_background(at) && self.gpus.get(&lg).is_some_and(super::core::GpuRecord::is_live);
         if let Some(bid) = can_borrow.then(|| {
             let r = &self.gpus[&lg];
-            self.queued.values().filter(|e| e.spec.priority == JobPriority::Interactive && !self.job_already_waiting_comm_init(e.spec.id) && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg) && r.avail_vram() >= e.spec.per_rank_vram_bytes && self.host_ram_fits_now(&e.spec, 1))
+            self.queued.values().filter(|e| e.spec.priority == JobPriority::Interactive && !self.job_already_waiting_comm_init(e.spec.id) && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg) && r.avail_vram() >= e.spec.per_rank_vram_bytes && self.host_ram_fits_with_victim_yield(&e.spec, victim_id))
                 .min_by_key(|e| (!(!e.spec.model_key.is_empty() && r.warm_models.contains(&e.spec.model_key)), e.spec.enqueued_at, e.spec.id)).map(|e| e.spec.id)
-        }).flatten() { let _ = self.dispatch_borrowed(victim_id, bid, lg, cmds); return; }
+        }).flatten() { let _ = self.dispatch_borrowed(at, victim_id, bid, lg, cmds); return; }
         if borrowed_count == 0 && can_borrow && self.queued.values().any(|e| e.spec.priority == JobPriority::Interactive && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg)) {
             if let Some(run) = self.running.get_mut(&victim_id) { run.not_yieldable = Some(NotYieldableGuard { until: None }); }
         }
@@ -371,31 +382,82 @@ mod tests {
     }
 
     #[test]
-    fn full_eight_step_saturated_four_gpu_m07_burst_capped_at_four_and_recovered() {
-        let mut c = boot(4, 48, 128);
-        let _ = start_gang(&mut c, 1, vec![gpu(0), gpu(1), gpu(2), gpu(3)], 10, true);
-        let s1 = c.apply(Tick(20), Event::SubmitJob(job(101, JobPriority::Interactive, "qwen4", vec![1], 12)));
-        for i in 102..=105 { assert!(c.apply(Tick(20 + i - 100), Event::SubmitJob(job(i, JobPriority::Interactive, "qwen4", vec![1], 12))).is_empty()); }
+    fn multi_gpu_gangs_are_never_preempted_interactive_uses_free_gpu_or_queues() {
+        // Owner decision (2026-12-20): NEVER pause a 4-GPU or 2-GPU gang to serve a 1-GPU interactive request.
+        // 1. Saturated 4-GPU gang: interactive queues cleanly, zero SuspendGang, zero tier2_yield_eta_ms.
+        let mut c4 = boot(4, 48, 128);
+        let _ = start_gang(&mut c4, 1, vec![gpu(0), gpu(1), gpu(2), gpu(3)], 10, true);
+        for i in 0..4 {
+            assert_eq!(c4.gpu_status_overlays()[&gpu(i)].tier2_yield_eta_ms, None);
+        }
+        let s4 = c4.apply(Tick(20), Event::SubmitJob(job(101, JobPriority::Interactive, "qwen4", vec![1], 12)));
+        assert!(s4.is_empty() && !c4.is_job_suspended(JobId(1)) && c4.queued_len() == 1);
+        for i in 0..4 {
+            assert!(matches!(c4.gpu_state(&gpu(i)), Some(GpuState::Busy { job_id: JobId(1), .. })));
+        }
+        let fin4 = c4.apply(Tick(30), Event::JobFinished { job_id: JobId(1), ok: true, detail: String::new() });
+        assert!(fin4.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(101), .. })));
+
+        // 2. 2-GPU gang on [0, 1] with [2, 3] PeakDecode: interactive MUST queue without suspending [0, 1].
+        let mut c2 = boot(4, 48, 128);
+        let _ = start_gang(&mut c2, 1, vec![gpu(0), gpu(1)], 10, true);
+        for (id, g) in [(2, gpu(2)), (3, gpu(3))] {
+            let mut s = job(id, JobPriority::Normal, "vae", vec![1], 16); s.preferred_gpus = vec![g.clone()];
+            let _ = c2.apply(Tick(15), Event::SubmitJob(s));
+            let _ = c2.apply(Tick(16), Event::JobProgress { job_id: JobId(id), gpu: g, phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: Some(5_000) });
+        }
+        assert!(c2.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "qwen4", vec![1], 8))).is_empty());
+        assert!(!c2.is_job_suspended(JobId(1)) && c2.queued_len() == 1);
+
+        // 3. 2-GPU gang on [0, 1] with free GPU-2/3: interactive dispatches directly to a free GPU.
+        let mut c2_free = boot(4, 48, 128);
+        let _ = start_gang(&mut c2_free, 1, vec![gpu(0), gpu(1)], 10, true);
+        let d = c2_free.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "qwen4", vec![1], 8)));
+        assert!(!d.iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), gpu: g, .. } if *g == gpu(2) || *g == gpu(3))));
+        assert!(!c2_free.is_job_suspended(JobId(1)));
+    }
+
+    #[test]
+    fn single_gpu_eight_step_preemption_burst_capped_at_four_and_works_with_full_host_budget() {
+        // P1-5 + Owner decision (2026-12-20): a 1-GPU long render holding the FULL 64 GiB host RAM
+        // budget on a 1-GPU machine MUST still be preemptible by an independently serviceable 1-GPU
+        // interactive burst, capped at 4 before restoring and resuming the render.
+        let mut c = boot(1, 48, 64);
+        let mut long_run = job(1, JobPriority::Normal, "minimax-h3", vec![1], 16);
+        (long_run.per_rank_host_ram_bytes, long_run.per_rank_host_ram_credit_bytes) = (64 * GIB, 64 * GIB);
+        let _ = c.apply(Tick(10), Event::SubmitJob(long_run));
+        let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(800), remaining_ms: Some(12_000) });
+        assert_eq!(c.gpu_status_overlays()[&gpu(0)].tier2_yield_eta_ms, Some(800));
+        assert_eq!(c.committed_host_ram_bytes(), 64 * GIB);
+
+        let int_job = |id| {
+            let mut s = job(id, JobPriority::Interactive, "qwen4", vec![1], 12);
+            s.per_rank_host_ram_bytes = 16 * GIB;
+            s
+        };
+        let s1 = c.apply(Tick(20), Event::SubmitJob(int_job(101)));
+        for i in 102..=105 { assert!(c.apply(Tick(20 + i - 100), Event::SubmitJob(int_job(i))).is_empty()); }
         let st = suspends(&s1);
-        assert_eq!(st.len(), 4);
-        for i in 0..4 { assert_eq!((st[&gpu(i)].2.clone(), st[&gpu(i)].1), (gpu(3), i == 3)); }
-        let y: Vec<_> = (0..4).flat_map(|i| c.apply(Tick(30 + u64::from(i)), Event::GangStepStopped { stamp: st[&gpu(i)].0, gpu: gpu(i), step_idx: 7, collectives_drained: true })).collect();
+        assert_eq!(st.len(), 1);
+        assert_eq!((st[&gpu(0)].2.clone(), st[&gpu(0)].1), (gpu(0), true));
+        let y = c.apply(Tick(30), Event::GangStepStopped { stamp: st[&gpu(0)].0, gpu: gpu(0), step_idx: 7, collectives_drained: true });
         assert_eq!(y.len(), 1);
-        assert!(matches!(&y[0], Command::YieldLenderVram { job_id: JobId(1), gpu: g, lending_gpu: lg, step_idx: 7, .. } if *g == gpu(3) && *lg == gpu(3)));
-        let ls = st[&gpu(3)].0;
-        let d1 = c.apply(Tick(40), Event::AckYielded { stamp: ls, gpu: gpu(3), freed_vram_bytes: 28 * GIB, post_reclaim_free_bytes: 36 * GIB });
-        assert!(d1.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(101), gpu: g, .. } if *g == gpu(3))));
+        assert!(matches!(&y[0], Command::YieldLenderVram { job_id: JobId(1), gpu: g, lending_gpu: lg, step_idx: 7, .. } if *g == gpu(0) && *lg == gpu(0)));
+        let ls = st[&gpu(0)].0;
+        let d1 = c.apply(Tick(40), Event::AckYielded { stamp: ls, gpu: gpu(0), freed_vram_bytes: 28 * GIB, post_reclaim_free_bytes: 36 * GIB });
+        assert!(d1.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(101), gpu: g, .. } if *g == gpu(0))));
         for (idx, jid) in [101u64, 102, 103].into_iter().enumerate() {
             let nxt = c.apply(Tick(50 + idx as u64), Event::JobFinished { job_id: JobId(jid), ok: true, detail: String::new() });
-            assert!(nxt.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu: g, .. } if *job_id == JobId(jid + 1) && *g == gpu(3))) && !nxt.iter().any(|x| matches!(x, Command::RestoreLender { .. })));
+            assert!(nxt.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id, gpu: g, .. } if *job_id == JobId(jid + 1) && *g == gpu(0))) && !nxt.iter().any(|x| matches!(x, Command::RestoreLender { .. })));
         }
         let rest = c.apply(Tick(60), Event::JobFinished { job_id: JobId(104), ok: true, detail: String::new() });
         assert!(!rest.iter().any(|x| matches!(x, Command::DispatchGangRank { .. } | Command::ResumeGang { .. })));
-        assert_eq!(rest.iter().filter(|x| matches!(x, Command::RestoreLender { job_id: JobId(1), gpu: g, lending_gpu: lg, host_ram_credit_bytes, .. } if *g == gpu(3) && *lg == gpu(3) && *host_ram_credit_bytes == 2 * GIB)).count(), 1);
-        let res = c.apply(Tick(70), Event::LenderRestored { stamp: ls, gpu: gpu(3), ok: true, registration_valid: true });
-        assert_eq!(res.iter().filter(|x| matches!(x, Command::ResumeGang { job_id: JobId(1), step_idx: 7, .. })).count(), 4);
-        for i in 0..4 { assert!(!c.apply(Tick(80 + u64::from(i)), Event::GangResumed { stamp: st[&gpu(i)].0, gpu: gpu(i), step_idx: 7 }).iter().any(|x| matches!(x, Command::SuspendGang { .. }))); }
-        assert!(c.preempt_round(JobId(1)).is_none() && c.queued_len() == 1 && (0..4).all(|i| matches!(c.gpu_state(&gpu(i)), Some(GpuState::Busy { job_id: JobId(1), phase: StagePhase::Denoise, .. }))));
+        assert_eq!(rest.iter().filter(|x| matches!(x, Command::RestoreLender { job_id: JobId(1), gpu: g, lending_gpu: lg, host_ram_credit_bytes, .. } if *g == gpu(0) && *lg == gpu(0) && *host_ram_credit_bytes == 64 * GIB)).count(), 1);
+        let res = c.apply(Tick(70), Event::LenderRestored { stamp: ls, gpu: gpu(0), ok: true, registration_valid: true });
+        assert_eq!(res.iter().filter(|x| matches!(x, Command::ResumeGang { job_id: JobId(1), step_idx: 7, .. })).count(), 1);
+        assert!(!c.apply(Tick(80), Event::GangResumed { stamp: ls, gpu: gpu(0), step_idx: 7 }).iter().any(|x| matches!(x, Command::SuspendGang { .. })));
+        assert!(c.preempt_round(JobId(1)).is_none() && c.queued_len() == 1 && matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(1), phase: StagePhase::Denoise, .. })));
         let r2 = c.apply(Tick(90), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(800), remaining_ms: Some(11_000) });
         assert_eq!(suspends(&r2).values().next().unwrap().0.pause_epoch, 2);
     }
@@ -403,80 +465,68 @@ mod tests {
     #[test]
     fn stale_stamp_ack_not_yieldable_eta_and_denoise_clear_without_magic_timer() {
         let mut c = boot(4, 48, 128);
-        let _ = start_gang(&mut c, 1, vec![gpu(0), gpu(1)], 10, true);
-        for (id, g) in [(2, gpu(2)), (3, gpu(3))] {
+        let _ = start_gang(&mut c, 1, vec![gpu(1)], 10, true);
+        for (id, g) in [(2, gpu(0)), (3, gpu(2)), (4, gpu(3))] {
             let mut s = job(id, JobPriority::Normal, "vae", vec![1], 16); s.preferred_gpus = vec![g.clone()];
             let _ = c.apply(Tick(15), Event::SubmitJob(s));
             let _ = c.apply(Tick(16), Event::JobProgress { job_id: JobId(id), gpu: g, phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: Some(5_000) });
         }
         let st = suspends(&c.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        assert_eq!((st.len(), st[&gpu(1)].2.clone(), st[&gpu(1)].1, st[&gpu(0)].1), (2, gpu(1), true, false));
+        assert_eq!((st.len(), st[&gpu(1)].2.clone(), st[&gpu(1)].1), (1, gpu(1), true));
         let h0 = c.state_hash();
-        for bad in [GangControlStamp { pause_epoch: 99, ..st[&gpu(0)].0 }, GangControlStamp { attempt_id: AttemptId(99), ..st[&gpu(0)].0 }, GangControlStamp { group_generation: 99, ..st[&gpu(0)].0 }, GangControlStamp { worker_incarnation: 99, ..st[&gpu(0)].0 }] {
-            assert!(c.apply(Tick(21), Event::GangStepStopped { stamp: bad, gpu: gpu(0), step_idx: 3, collectives_drained: true }).is_empty() && c.state_hash() == h0);
+        for bad in [GangControlStamp { pause_epoch: 99, ..st[&gpu(1)].0 }, GangControlStamp { attempt_id: AttemptId(99), ..st[&gpu(1)].0 }, GangControlStamp { group_generation: 99, ..st[&gpu(1)].0 }, GangControlStamp { worker_incarnation: 99, ..st[&gpu(1)].0 }] {
+            assert!(c.apply(Tick(21), Event::GangStepStopped { stamp: bad, gpu: gpu(1), step_idx: 3, collectives_drained: true }).is_empty() && c.state_hash() == h0);
         }
-        assert!(c.apply(Tick(22), Event::GangStepStopped { stamp: st[&gpu(0)].0, gpu: gpu(0), step_idx: 3, collectives_drained: true }).is_empty());
         let ny = c.apply(Tick(23), Event::AckNotYieldable { stamp: st[&gpu(1)].0, gpu: gpu(1), eta_ms: None, reason: "mid_step".into() });
-        assert_eq!(ny.len(), 1);
-        assert!(matches!(&ny[0], Command::ResumeGang { job_id: JobId(1), gpu: g, step_idx: 3, .. } if *g == gpu(0)));
+        assert!(ny.is_empty());
+        assert!(matches!(c.gpu_state(&gpu(1)), Some(GpuState::Busy { job_id: JobId(1), .. })));
         assert!(c.apply(Tick(10_023), Event::SubmitJob(job(11, JobPriority::Interactive, "q", vec![1], 8))).is_empty());
-        let st2 = suspends(&c.apply(Tick(10_050), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(700), remaining_ms: Some(9_000) }));
-        assert_eq!(st2.len(), 2);
+        let st2 = suspends(&c.apply(Tick(10_050), Event::JobProgress { job_id: JobId(1), gpu: gpu(1), phase: StagePhase::Denoise, step_ms: Some(700), remaining_ms: Some(9_000) }));
+        assert_eq!(st2.len(), 1);
         let _ = c.apply(Tick(10_060), Event::AckNotYieldable { stamp: st2[&gpu(1)].0, gpu: gpu(1), eta_ms: Some(500), reason: "busy".into() });
         assert!(c.apply(Tick(10_559), Event::SubmitJob(job(12, JobPriority::Interactive, "q", vec![1], 8))).is_empty());
-        assert_eq!(suspends(&c.apply(Tick(10_560), Event::SubmitJob(job(13, JobPriority::Interactive, "q", vec![1], 8)))).len(), 2);
+        assert_eq!(suspends(&c.apply(Tick(10_560), Event::SubmitJob(job(13, JobPriority::Interactive, "q", vec![1], 8)))).len(), 1);
     }
 
     #[test]
-    fn skew_lender_yield_failure_and_restore_failure_abort_without_resume_gang() {
+    fn lender_yield_failure_and_restore_failure_abort_without_resume_gang() {
         let assert_aborted = |cmds: &[Command]| {
             assert!(!cmds.iter().any(|x| matches!(x, Command::ResumeGang { .. })));
-            assert_eq!(cmds.iter().filter(|x| matches!(x, Command::AbortNcclComm { .. })).count(), 2);
-            assert_eq!(cmds.iter().filter(|x| matches!(x, Command::CancelWorkerJob { job_id: JobId(1), .. })).count(), 2);
+            assert_eq!(cmds.iter().filter(|x| matches!(x, Command::CancelWorkerJob { job_id: JobId(1), .. })).count(), 1);
             assert!(cmds.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })));
         };
-        let mut c1 = boot(2, 48, 64); let _ = start_gang(&mut c1, 1, vec![gpu(0), gpu(1)], 10, true);
-        let st1 = suspends(&c1.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        assert!(c1.apply(Tick(21), Event::GangStepStopped { stamp: st1[&gpu(0)].0, gpu: gpu(0), step_idx: 4, collectives_drained: true }).is_empty());
-        assert_aborted(&c1.apply(Tick(22), Event::GangStepStopped { stamp: st1[&gpu(1)].0, gpu: gpu(1), step_idx: 5, collectives_drained: true }));
-
-        let mut c2 = boot(2, 48, 64); let _ = start_gang(&mut c2, 1, vec![gpu(0), gpu(1)], 10, true);
+        let mut c2 = boot(1, 48, 64); let _ = start_gang(&mut c2, 1, vec![gpu(0)], 10, true);
         let st2 = suspends(&c2.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        for g in [gpu(0), gpu(1)] { let _ = c2.apply(Tick(21), Event::GangStepStopped { stamp: st2[&g].0, gpu: g, step_idx: 4, collectives_drained: true }); }
-        assert_aborted(&c2.apply(Tick(23), Event::AckNotYieldable { stamp: st2[&gpu(1)].0, gpu: gpu(1), eta_ms: Some(1000), reason: "unmap_oom".into() }));
+        let _ = c2.apply(Tick(21), Event::GangStepStopped { stamp: st2[&gpu(0)].0, gpu: gpu(0), step_idx: 4, collectives_drained: true });
+        assert_aborted(&c2.apply(Tick(23), Event::AckNotYieldable { stamp: st2[&gpu(0)].0, gpu: gpu(0), eta_ms: Some(1000), reason: "unmap_oom".into() }));
 
         for (ok, reg) in [(false, true), (true, false)] {
-            let mut c3 = boot(2, 48, 64); let _ = start_gang(&mut c3, 1, vec![gpu(0), gpu(1)], 10, true);
+            let mut c3 = boot(1, 48, 64); let _ = start_gang(&mut c3, 1, vec![gpu(0)], 10, true);
             let st3 = suspends(&c3.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-            for g in [gpu(0), gpu(1)] { let _ = c3.apply(Tick(21), Event::GangStepStopped { stamp: st3[&g].0, gpu: g, step_idx: 4, collectives_drained: true }); }
-            let _ = c3.apply(Tick(23), Event::AckYielded { stamp: st3[&gpu(1)].0, gpu: gpu(1), freed_vram_bytes: 20 * GIB, post_reclaim_free_bytes: 30 * GIB });
+            let _ = c3.apply(Tick(21), Event::GangStepStopped { stamp: st3[&gpu(0)].0, gpu: gpu(0), step_idx: 4, collectives_drained: true });
+            let _ = c3.apply(Tick(23), Event::AckYielded { stamp: st3[&gpu(0)].0, gpu: gpu(0), freed_vram_bytes: 20 * GIB, post_reclaim_free_bytes: 30 * GIB });
             let _ = c3.apply(Tick(24), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() });
-            assert_aborted(&c3.apply(Tick(25), Event::LenderRestored { stamp: st3[&gpu(1)].0, gpu: gpu(1), ok, registration_valid: reg }));
+            assert_aborted(&c3.apply(Tick(25), Event::LenderRestored { stamp: st3[&gpu(0)].0, gpu: gpu(0), ok, registration_valid: reg }));
         }
     }
 
     #[test]
-    fn m09_nonzero_rank_worker_exited_mid_preemption_isolates_fault_and_preserves_disjoint_gang() {
+    fn m09_worker_exited_mid_preemption_isolates_fault_and_preserves_disjoint_gang() {
         let mut c = boot(4, 48, 128);
-        let _ = start_gang(&mut c, 1, vec![gpu(0), gpu(1)], 10, true);
+        let _ = start_gang(&mut c, 1, vec![gpu(0)], 10, true);
+        let mut busy1 = job(3, JobPriority::Normal, "vae", vec![1], 16); busy1.preferred_gpus = vec![gpu(1)];
+        let _ = c.apply(Tick(12), Event::SubmitJob(busy1));
+        let _ = c.apply(Tick(13), Event::JobProgress { job_id: JobId(3), gpu: gpu(1), phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: Some(5_000) });
         let _ = start_gang(&mut c, 2, vec![gpu(2), gpu(3)], 15, false);
         let st = suspends(&c.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        for g in [gpu(0), gpu(1)] { let _ = c.apply(Tick(21), Event::GangStepStopped { stamp: st[&g].0, gpu: g, step_idx: 2, collectives_drained: true }); }
-        let dead = c.apply(Tick(25), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: "sigkill".into() });
+        assert_eq!(st.len(), 1);
+        let _ = c.apply(Tick(21), Event::GangStepStopped { stamp: st[&gpu(0)].0, gpu: gpu(0), step_idx: 2, collectives_drained: true });
+        let dead = c.apply(Tick(25), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "sigkill".into() });
         assert!(!dead.iter().any(|x| matches!(x, Command::ResumeGang { .. })));
-        assert!(dead.iter().any(|x| matches!(x, Command::AbortNcclComm { gpu: g, .. } if *g == gpu(0))) && dead.iter().any(|x| matches!(x, Command::CancelWorkerJob { job_id: JobId(1), gpu: g, .. } if *g == gpu(0))));
-        assert!(dead.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })) && dead.iter().any(|x| matches!(x, Command::SpawnWorker { gpu: g, next_incarnation: 2 } if *g == gpu(1))));
+        assert!(dead.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })) && dead.iter().any(|x| matches!(x, Command::SpawnWorker { gpu: g, next_incarnation: 2 } if *g == gpu(0))));
         assert!(!dead.iter().any(|x| matches!(x, Command::AbortNcclComm { gpu: g, .. } | Command::CancelWorkerJob { gpu: g, .. } if *g == gpu(2) || *g == gpu(3))));
         assert!(matches!(c.comm_state(&CommKey::new(vec![gpu(2), gpu(3)])), Some(CommState::Ready { .. })) && matches!(c.gpu_state(&gpu(2)), Some(GpuState::Busy { job_id: JobId(2), .. })) && c.preempt_round(JobId(1)).is_none());
         assert!(c.apply(Tick(40), Event::JobFinished { job_id: JobId(2), ok: true, detail: String::new() }).iter().any(|x| matches!(x, Command::CompleteJob { job_id: JobId(2) })));
-
-        let mut c2 = boot(2, 48, 64); let _ = start_gang(&mut c2, 1, vec![gpu(0), gpu(1)], 10, true);
-        let st2 = suspends(&c2.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        for g in [gpu(0), gpu(1)] { let _ = c2.apply(Tick(21), Event::GangStepStopped { stamp: st2[&g].0, gpu: g, step_idx: 2, collectives_drained: true }); }
-        let _ = c2.apply(Tick(22), Event::AckYielded { stamp: st2[&gpu(1)].0, gpu: gpu(1), freed_vram_bytes: 20 * GIB, post_reclaim_free_bytes: 30 * GIB });
-        let d0 = c2.apply(Tick(25), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "oom".into() });
-        assert!(!d0.iter().any(|x| matches!(x, Command::ResumeGang { .. })) && d0.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })) && matches!(c2.gpu_state(&gpu(1)), Some(GpuState::Busy { job_id: JobId(10), .. })));
-        assert!(c2.apply(Tick(30), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() }).iter().any(|x| matches!(x, Command::CompleteJob { job_id: JobId(10) })));
     }
 
     #[test]
@@ -484,8 +534,10 @@ mod tests {
         let mut g = boot(2, 80, 128); let _ = start_gang(&mut g, 1, vec![gpu(0), gpu(1)], 10, true);
         for i in 0..2 { let _ = g.apply(Tick(15), Event::ResidencyReport { gpu: gpu(i), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(i), local_ordinal: i, worker_incarnation: 1, nvml_free_bytes: 50 * GIB, varena_reclaimable_bytes: 10 * GIB, ..Default::default() } }); }
         assert!(!g.gpu_status_overlays()[&gpu(0)].tier1_capable);
+        assert_eq!(g.gpu_status_overlays()[&gpu(0)].tier2_yield_eta_ms, None);
+        // Owner decision (2026-12-20): neither Tier 1 co-residency nor Tier 2 preemption runs on a 2-GPU gang.
         let gc = g.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8)));
-        assert!(gc.iter().any(|x| matches!(x, Command::SuspendGang { .. })) && !gc.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), .. })));
+        assert!(gc.is_empty() && !g.is_job_suspended(JobId(1)) && g.queued_len() == 1);
 
         let mut s = boot(1, 80, 128); let _ = s.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "h3", vec![1], 16)));
         let _ = s.apply(Tick(11), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, varena_reclaimable_bytes: 10 * GIB, ..Default::default() } });
@@ -499,18 +551,15 @@ mod tests {
     }
 
     #[test]
-    fn b1_same_worker_borrower_queues_and_committed_host_ram_preserves_resume_headroom() {
-        let mut c = boot(4, 48, 128);
-        let mut gang = job(1, JobPriority::Normal, "minimax-h3", vec![4], 0);
-        (gang.per_rank_host_ram_bytes, gang.per_rank_host_ram_credit_bytes) = (2 * GIB, 32 * GIB);
-        let m = c.apply(Tick(10), Event::SubmitJob(gang));
-        let (cid, cgen) = match &m[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
-        let gpus = vec![gpu(0), gpu(1), gpu(2), gpu(3)];
-        let _ = c.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), unique_id_b64: "U".into(), worker_incarnation: 1 });
-        let disp: Vec<_> = gpus.iter().flat_map(|g| c.apply(Tick(12), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), gpu: g.clone(), worker_incarnation: 1, comm_vram_bytes: 64 << 20 })).collect();
-        // Full 32 GiB optional credit granted per rank, while committed host RAM is 4 * 2 GiB = 8 GiB (NOT 128 GiB!).
-        assert!(disp.iter().all(|cmd| matches!(cmd, Command::DispatchGangRank { host_ram_credit_bytes, .. } if *host_ram_credit_bytes == 32 * GIB)));
-        assert_eq!(c.committed_host_ram_bytes(), 8 * GIB);
+    fn b1_same_worker_borrower_queues_and_single_gpu_preempt_respects_live_host_ram() {
+        let mut c = boot(1, 48, 64);
+        let mut long_run = job(1, JobPriority::Normal, "minimax-h3", vec![1], 0);
+        // Victim reserves full 64 GiB host budget (`P1-5`): Tier 2 preemption must factor in victim yield
+        // while still respecting live reported `host_ram_used_bytes` and `B1` circular-wait safety.
+        (long_run.per_rank_host_ram_bytes, long_run.per_rank_host_ram_credit_bytes) = (64 * GIB, 64 * GIB);
+        let disp = c.apply(Tick(10), Event::SubmitJob(long_run));
+        assert!(disp.iter().all(|cmd| matches!(cmd, Command::DispatchGangRank { host_ram_credit_bytes, .. } if *host_ram_credit_bytes == 64 * GIB)));
+        assert_eq!(c.committed_host_ram_bytes(), 64 * GIB);
         let _ = c.apply(Tick(13), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
 
         // (a) Non-LLM same-worker interactive borrower (`independent_borrower_path: false`) MUST queue, NEVER suspend!
@@ -519,84 +568,52 @@ mod tests {
         assert!(c.apply(Tick(14), Event::SubmitJob(same_worker)).is_empty() && !c.is_job_suspended(JobId(1)));
         // (b) Ordinary Normal job queues without preempting.
         assert!(c.apply(Tick(15), Event::SubmitJob(job(3, JobPriority::Normal, "flux2", vec![1], 0))).is_empty() && !c.is_job_suspended(JobId(1)));
-        // (c) Genuine host RAM exhaustion (125 GiB > 120 GiB remaining) refuses preemption cleanly, preserving victim resume floor.
+        // (c) Borrower exceeding node host RAM budget (65 GiB > 64 GiB) refuses preemption cleanly.
         let mut huge_llm = job(4, JobPriority::Interactive, "qwen4-huge", vec![1], 0);
-        (huge_llm.independent_borrower_path, huge_llm.per_rank_host_ram_bytes) = (true, 125 * GIB);
+        (huge_llm.independent_borrower_path, huge_llm.per_rank_host_ram_bytes) = (true, 65 * GIB);
         assert!(c.apply(Tick(16), Event::SubmitJob(huge_llm)).is_empty() && !c.is_job_suspended(JobId(1)));
-        // (d) Live reported host RAM exhaustion across all 4 ranks (4 * 30 GiB = 120 GiB) blocks a 16 GiB interactive LLM.
-        for i in 0..4 {
-            let _ = c.apply(Tick(17), Event::ResidencyReport { gpu: gpu(i), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(i), local_ordinal: i, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 30 * GIB, ..Default::default() } });
-        }
+        // (d) Live reported host RAM usage (56 GiB pinned) blocks a 16 GiB interactive LLM (56 + 16 > 64).
+        let _ = c.apply(Tick(17), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 56 * GIB, ..Default::default() } });
         let mut llm16 = job(5, JobPriority::Interactive, "qwen4", vec![1], 0);
         (llm16.independent_borrower_path, llm16.per_rank_host_ram_bytes) = (true, 16 * GIB);
         assert!(c.apply(Tick(18), Event::SubmitJob(llm16)).is_empty() && !c.is_job_suspended(JobId(1)));
-        // Once live host RAM drops back to 2 GiB/rank, the 16 GiB independent LLM preempts and completes before restoration!
-        let mut trig = Vec::new();
-        for i in 0..4 {
-            trig.extend(c.apply(Tick(19), Event::ResidencyReport { gpu: gpu(i), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(i), local_ordinal: i, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() } }));
-        }
+        // Once live host RAM drops to 2 GiB, the 16 GiB independent LLM preempts even though victim holds 64 GiB reservation!
+        let trig = c.apply(Tick(19), Event::ResidencyReport { gpu: gpu(0), worker_incarnation: 1, residency: GpuResidency { gpu: gpu(0), local_ordinal: 0, worker_incarnation: 1, nvml_free_bytes: 20 * GIB, host_ram_used_bytes: 2 * GIB, ..Default::default() } });
         let st = suspends(&trig);
-        assert_eq!(st.len(), 4);
-        let y: Vec<_> = (0..4).flat_map(|i| c.apply(Tick(20), Event::GangStepStopped { stamp: st[&gpu(i)].0, gpu: gpu(i), step_idx: 2, collectives_drained: true })).collect();
+        assert_eq!(st.len(), 1);
+        let y = c.apply(Tick(20), Event::GangStepStopped { stamp: st[&gpu(0)].0, gpu: gpu(0), step_idx: 2, collectives_drained: true });
         assert!(matches!(y.as_slice(), [Command::YieldLenderVram { .. }]));
-        let d = c.apply(Tick(21), Event::AckYielded { stamp: st[&gpu(3)].0, gpu: gpu(3), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
-        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(5), gpu: g, .. } if *g == gpu(3))));
+        let d = c.apply(Tick(21), Event::AckYielded { stamp: st[&gpu(0)].0, gpu: gpu(0), freed_vram_bytes: 24 * GIB, post_reclaim_free_bytes: 36 * GIB });
+        assert!(d.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(5), gpu: g, .. } if *g == gpu(0))));
         // Note: same-worker borrower JobId(2) MUST NOT be dispatched onto the suspended lender!
         let rest = c.apply(Tick(22), Event::JobFinished { job_id: JobId(5), ok: true, detail: String::new() });
         assert!(!rest.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), .. })));
-        assert!(rest.iter().any(|x| matches!(x, Command::RestoreLender { job_id: JobId(1), host_ram_credit_bytes, .. } if *host_ram_credit_bytes == 32 * GIB)));
+        assert!(rest.iter().any(|x| matches!(x, Command::RestoreLender { job_id: JobId(1), host_ram_credit_bytes, .. } if *host_ram_credit_bytes == 64 * GIB)));
     }
 
     #[test]
-    fn b2_aborting_pause_epoch_handles_both_orders_cancel_exit_stale_and_undrained_collectives() {
-        // Order A: rank 0 sends `AckNotYieldable` BEFORE rank 1 sends late `GangStepStopped`!
-        let mut c = boot(2, 48, 64);
-        let _ = start_gang(&mut c, 1, vec![gpu(0), gpu(1)], 10, true);
+    fn b2_single_gpu_ack_not_yieldable_cancel_exit_and_undrained_collectives() {
+        // AckNotYieldable on 1-GPU victim settles cleanly and returns GPU to Busy.
+        let mut c = boot(1, 48, 64);
+        let _ = start_gang(&mut c, 1, vec![gpu(0)], 10, true);
         let st = suspends(&c.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
         assert!(c.apply(Tick(21), Event::AckNotYieldable { stamp: st[&gpu(0)].0, gpu: gpu(0), eta_ms: Some(1_000), reason: "busy".into() }).is_empty());
-        assert_eq!(c.aborting_preemptions().len(), 1);
-        let late = c.apply(Tick(22), Event::GangStepStopped { stamp: st[&gpu(1)].0, gpu: gpu(1), step_idx: 6, collectives_drained: true });
-        assert!(matches!(late.as_slice(), [Command::ResumeGang { job_id: JobId(1), gpu: g, step_idx: 6, .. }] if *g == gpu(1)));
-        // Duplicate late stop is idempotent; GangResumed settles and prunes the epoch; stale ack afterward is ignored.
-        let dup = c.apply(Tick(23), Event::GangStepStopped { stamp: st[&gpu(1)].0, gpu: gpu(1), step_idx: 6, collectives_drained: true });
-        assert!(matches!(dup.as_slice(), [Command::ResumeGang { gpu: g, step_idx: 6, .. }] if *g == gpu(1)));
-        assert!(c.apply(Tick(24), Event::GangResumed { stamp: st[&gpu(1)].0, gpu: gpu(1), step_idx: 6 }).is_empty() && c.aborting_preemptions().is_empty());
+        assert!(c.aborting_preemptions().is_empty() && !c.is_job_suspended(JobId(1)));
         let h = c.state_hash();
-        assert!(c.apply(Tick(25), Event::GangStepStopped { stamp: st[&gpu(1)].0, gpu: gpu(1), step_idx: 6, collectives_drained: true }).is_empty() && c.state_hash() == h);
+        assert!(c.apply(Tick(22), Event::GangStepStopped { stamp: st[&gpu(0)].0, gpu: gpu(0), step_idx: 6, collectives_drained: true }).is_empty() && c.state_hash() == h);
 
-        // Order B (4 ranks): rank 0 stops -> rank 1 refuses -> rank 0 resumed immediately, rank 2 late stops & resumes, rank 3 late disarms!
-        let mut c4 = boot(4, 48, 64);
-        let _ = start_gang(&mut c4, 1, vec![gpu(0), gpu(1), gpu(2), gpu(3)], 10, true);
-        let st4 = suspends(&c4.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        assert!(c4.apply(Tick(21), Event::GangStepStopped { stamp: st4[&gpu(0)].0, gpu: gpu(0), step_idx: 4, collectives_drained: true }).is_empty());
-        let r0 = c4.apply(Tick(22), Event::AckNotYieldable { stamp: st4[&gpu(1)].0, gpu: gpu(1), eta_ms: None, reason: "mid".into() });
-        assert!(matches!(r0.as_slice(), [Command::ResumeGang { gpu: g, step_idx: 4, .. }] if *g == gpu(0)) && c4.aborting_preemptions().len() == 1);
-        let r2 = c4.apply(Tick(23), Event::GangStepStopped { stamp: st4[&gpu(2)].0, gpu: gpu(2), step_idx: 4, collectives_drained: true });
-        assert!(matches!(r2.as_slice(), [Command::ResumeGang { gpu: g, step_idx: 4, .. }] if *g == gpu(2)));
-        assert!(c4.apply(Tick(24), Event::AckNotYieldable { stamp: st4[&gpu(3)].0, gpu: gpu(3), eta_ms: None, reason: "disarm".into() }).is_empty());
-        let _ = c4.apply(Tick(25), Event::GangResumed { stamp: st4[&gpu(0)].0, gpu: gpu(0), step_idx: 4 });
-        assert!(!c4.aborting_preemptions().is_empty());
-        let _ = c4.apply(Tick(26), Event::GangResumed { stamp: st4[&gpu(2)].0, gpu: gpu(2), step_idx: 4 });
-        assert!(c4.aborting_preemptions().is_empty());
-
-        // Cancellation mid-abort suppresses late ResumeGang; worker exit mid-abort cleans up cleanly.
-        let mut cc = boot(2, 48, 64);
-        let _ = start_gang(&mut cc, 1, vec![gpu(0), gpu(1)], 10, true);
+        // Cancellation mid-suspend aborts cleanly without ResumeGang.
+        let mut cc = boot(1, 48, 64);
+        let _ = start_gang(&mut cc, 1, vec![gpu(0)], 10, true);
         let stc = suspends(&cc.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        let _ = cc.apply(Tick(21), Event::AckNotYieldable { stamp: stc[&gpu(0)].0, gpu: gpu(0), eta_ms: None, reason: "busy".into() });
-        let _ = cc.apply(Tick(22), Event::CancelJob { job_id: JobId(1), reason: "user_cancel".into() });
-        assert!(cc.aborting_preemptions().is_empty() && cc.apply(Tick(23), Event::GangStepStopped { stamp: stc[&gpu(1)].0, gpu: gpu(1), step_idx: 5, collectives_drained: true }).is_empty());
-
-        let mut ce = boot(2, 48, 64);
-        let _ = start_gang(&mut ce, 1, vec![gpu(0), gpu(1)], 10, true);
-        let ste = suspends(&ce.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
-        let _ = ce.apply(Tick(21), Event::AckNotYieldable { stamp: ste[&gpu(0)].0, gpu: gpu(0), eta_ms: None, reason: "busy".into() });
-        let _ = ce.apply(Tick(22), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: "died".into() });
-        assert!(ce.aborting_preemptions().is_empty());
+        let _ = cc.apply(Tick(21), Event::CancelJob { job_id: JobId(1), reason: "user_cancel".into() });
+        let after = cc.apply(Tick(22), Event::GangStepStopped { stamp: stc[&gpu(0)].0, gpu: gpu(0), step_idx: 5, collectives_drained: true });
+        assert!(!after.iter().any(|x| matches!(x, Command::YieldLenderVram { .. } | Command::ResumeGang { .. })));
+        assert!(after.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })));
 
         // Missing `collectives_drained: true` proof fails closed with ZERO YieldLenderVram or ResumeGang!
-        let mut cu = boot(2, 48, 64);
-        let _ = start_gang(&mut cu, 1, vec![gpu(0), gpu(1)], 10, true);
+        let mut cu = boot(1, 48, 64);
+        let _ = start_gang(&mut cu, 1, vec![gpu(0)], 10, true);
         let stu = suspends(&cu.apply(Tick(20), Event::SubmitJob(job(10, JobPriority::Interactive, "q", vec![1], 8))));
         let fail = cu.apply(Tick(21), Event::GangStepStopped { stamp: stu[&gpu(0)].0, gpu: gpu(0), step_idx: 3, collectives_drained: false });
         assert!(!fail.iter().any(|x| matches!(x, Command::YieldLenderVram { .. } | Command::ResumeGang { .. })));
