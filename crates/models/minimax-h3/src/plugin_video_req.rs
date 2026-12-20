@@ -1543,12 +1543,7 @@ impl MinimaxH3Request {
             }
 
             let opts = SegmentCallOptions {
-                soundscape: String::new(),
-                music: String::new(),
-                index: 0,
                 forced,
-                retained: BTreeMap::new(),
-                added: BTreeSet::new(),
                 keyframes: first_frame.is_some() || last_frame.is_some(),
                 continues: continuation.is_some() || pickup.is_some(),
             };
@@ -1602,7 +1597,7 @@ impl MinimaxH3Request {
         } else {
             let is_fl2va = continuation.is_none() && pickup.is_none();
             let base = if is_fl2va {
-                h3_story::fl2va_text(&prompt, "", "")
+                h3_story::fl2va_text(&prompt)
             } else {
                 let normalized = h3_story::normalize_prompt_headers(&prompt);
                 h3_story::encoder_prompt(false, &normalized)
@@ -1945,12 +1940,7 @@ impl MinimaxH3Request {
         let mut forced = BTreeSet::new();
         forced.insert("Image 1".to_owned());
         let opts = SegmentCallOptions {
-            soundscape: String::new(),
-            music: String::new(),
-            index: 0,
             forced,
-            retained: BTreeMap::new(),
-            added: BTreeSet::new(),
             keyframes: true,
             continues: false,
         };

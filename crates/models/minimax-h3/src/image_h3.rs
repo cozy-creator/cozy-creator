@@ -1510,14 +1510,8 @@ impl DitArchitecture for MinimaxH3ImageModel {
         lane: QuantLane,
     ) -> BlockGraphSpec {
         let seq_len = geom.total_sequence_tokens(H3_IMAGE_GRID);
-        let plan = self.inner_video_model().block_plan(block_index, seq_len, lane);
-        BlockGraphSpec {
-            block_index: plan.block_index,
-            name: plan.name,
-            region_bytes: plan.weight_bytes,
-            estimated_ms: 12.0,
-            ops: plan.ops,
-        }
+        self.inner_video_model()
+            .block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }
 

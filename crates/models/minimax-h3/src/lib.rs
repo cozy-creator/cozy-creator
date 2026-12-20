@@ -29,12 +29,10 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
-pub mod adaln_table;
 pub mod audio_vae;
 pub mod checkpoints;
 pub mod continuation;
 pub mod image_h3;
-pub mod mux;
 pub mod orbit;
 pub mod p_h3_image;
 pub mod pdd;
@@ -145,19 +143,14 @@ pub use regenerate::{
 pub use runner::{H3BlockProgress, H3ProgressCallback};
 pub use story::{
     KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
-    StoryReference, StoryReferenceKind, description_span, encoder_prompt, expand_voices,
-    fl2va_text, name_key, named_in, normalize_prompt_headers, own_retention, segment_call,
-    unique_names, without_sections,
+    StoryReference, StoryReferenceKind, encoder_prompt, fl2va_text, name_key,
+    normalize_prompt_headers, segment_call, starts_with_section_header, unique_names,
 };
-
-use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
@@ -622,88 +615,8 @@ pub fn looks_like_minimax_h3_component(component: &Component) -> bool {
 }
 
 // ============================================================================
-// Video & Audio VAE Architecture Metadata & Geometry Arithmetic
+// Video & Audio VAE Geometry Arithmetic
 // ============================================================================
-
-/// Exact metadata for the MiniMax-H3 video VAE (`AutoencoderKLMiniMaxH3`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VideoVaeMetadata {
-    pub class_name: String,
-    pub in_channels: u32,
-    pub out_channels: u32,
-    pub latent_channels: u32,
-    pub spatial_downsample_factors: [u32; 6],
-    pub temporal_downsample_factors: [u32; 6],
-    pub spatial_compression_ratio: u32,
-    pub clip_length: u32,
-    pub tokens_chunk_size: u32,
-    pub token_drop: u32,
-    pub block_out_channels: [u32; 6],
-    pub decoder_num_layers: u32,
-    pub decoder_num_attention_heads: u32,
-    pub decoder_attention_head_dim: u32,
-    pub decoder_ffn_mult: u32,
-    pub decoder_num_register_tokens: u32,
-    pub decoder_rope_dim_ratio: f32,
-    pub decoder_rope_theta: f32,
-}
-
-impl Default for VideoVaeMetadata {
-    fn default() -> Self {
-        Self {
-            class_name: "AutoencoderKLMiniMaxH3".into(),
-            in_channels: 3,
-            out_channels: 3,
-            latent_channels: 24,
-            spatial_downsample_factors: [2, 2, 2, 2, 1, 1],
-            temporal_downsample_factors: [1, 2, 2, 1, 1, 1],
-            spatial_compression_ratio: H3_VAE_SPATIAL_COMPRESSION,
-            clip_length: H3_FRAMES_PER_CHUNK,
-            tokens_chunk_size: H3_LATENTS_PER_CHUNK,
-            token_drop: 3,
-            block_out_channels: [128, 256, 256, 512, 512, 1024],
-            decoder_num_layers: 36,
-            decoder_num_attention_heads: 32,
-            decoder_attention_head_dim: 64,
-            decoder_ffn_mult: 4,
-            decoder_num_register_tokens: 4,
-            decoder_rope_dim_ratio: 0.75,
-            decoder_rope_theta: 100.0,
-        }
-    }
-}
-
-/// Exact metadata for the MiniMax-H3 audio VAE (`AutoencoderKLMiniMaxH3Audio`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AudioVaeMetadata {
-    pub class_name: String,
-    pub sampling_rate: u32,
-    pub latent_channels: u32,
-    pub audio_channels: u32,
-    pub encoder_dim: u32,
-    pub encoder_rates: [u32; 5],
-    pub decoder_dim: u32,
-    pub decoder_rates: [u32; 7],
-    pub hop_length: u32,
-    pub latents_per_second: u32,
-}
-
-impl Default for AudioVaeMetadata {
-    fn default() -> Self {
-        Self {
-            class_name: "AutoencoderKLMiniMaxH3Audio".into(),
-            sampling_rate: H3_AUDIO_SAMPLING_RATE,
-            latent_channels: 32,
-            audio_channels: H3_AUDIO_CHANNELS,
-            encoder_dim: 64,
-            encoder_rates: [2, 4, 4, 5, 5],
-            decoder_dim: 1024,
-            decoder_rates: [5, 5, 2, 2, 2, 2, 2],
-            hop_length: H3_AUDIO_HOP_LENGTH,
-            latents_per_second: H3_AUDIO_LATENTS_PER_SECOND,
-        }
-    }
-}
 
 /// Snap a frame count up to the next `17 * n + 5` grid point the video VAE can decode
 /// (matching `diffusers.modular_pipelines.minimax_h3.modular_pipeline::align_num_frames`).
@@ -1523,22 +1436,6 @@ pub fn minimax_h3_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLan
     }
 }
 
-/// Returns `true` if transformer block `block_index` uses dense attention on `step`
-/// (`official.py::_DENSE_ATTENTION_PATHS`: token refiner & blocks 0–1 are always dense;
-/// all blocks are dense for `step < sol_dense_steps`).
-#[inline]
-pub fn h3_block_attention_is_dense(block_index: usize, step: usize, sol_dense_steps: usize) -> bool {
-    block_index <= 1 || step < sol_dense_steps
-}
-
-/// Returns `true` if transformer block `block_index` requires exact/INT8 attention rather than
-/// coarser FP8/FP4 quantization (`official.py::_EXACT_ATTENTION_PATHS`: block 1 + key-outlier
-/// blocks 45, 48, 49).
-#[inline]
-pub fn h3_block_attention_requires_exact(block_index: usize) -> bool {
-    matches!(block_index, 1 | 45 | 48 | 49)
-}
-
 /// Returns `true` if transformer block `block_index` must execute exact 16-bit attention under
 /// `policy`.
 ///
@@ -1566,60 +1463,8 @@ pub fn h3_block_is_exact_layer(
 }
 
 // ============================================================================
-// Block Plan & Double-Buffered VMM Streaming Decomposition
+// Low-VRAM Activation Striping Configuration & Accounting
 // ============================================================================
-
-/// Logical block group category for MiniMax-H3 VMM residency.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum H3BlockGroupKind {
-    /// Small shared embedders, `time_embedder`, `token_refiner.final_norm`, `norm_out`, output heads.
-    PinnedShared,
-    /// One text token refiner block (`token_refiner.refiner_blocks.{0,1}` — runs once per request).
-    RefinerBlock,
-    /// One main DiT block (`transformer_blocks.{0..49}` — streamed via double-buffered VMM).
-    StreamedBlock,
-}
-
-/// Logical grouping of MiniMax-H3 tensors into a streamed residency group.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct H3BlockGroup {
-    pub name: String,
-    pub kind: H3BlockGroupKind,
-    pub tensor_keys: Vec<String>,
-}
-
-/// Per-block execution and residency plan for one MiniMax-H3 transformer block.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BlockPlan {
-    pub block_index: usize,
-    pub name: String,
-    pub weight_bytes: u64,
-    pub quant_lane: QuantLane,
-    pub dense_on_step0: bool,
-    pub requires_exact_attention: bool,
-    pub ops: Vec<BlockKernelOp>,
-}
-
-/// Full double-buffered VMM streaming plan for a target GPU VRAM budget
-/// (6 GiB, 8 GiB RTX 3070, 24 GiB 4090, 32 GiB 5090, 141 GiB H200, 180 GiB B200).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct VmmStreamingPlan {
-    pub vram_budget_bytes: u64,
-    pub vram_budget_gib: f64,
-    pub lane: QuantLane,
-    pub pinned_bytes: u64,
-    pub refiner_bytes: u64,
-    pub per_block_bytes: u64,
-    pub total_weight_bytes: u64,
-    pub activation_bytes: u64,
-    pub available_cache_bytes: u64,
-    pub resident_block_slots: usize,
-    pub full_resident: bool,
-    pub double_buffered_streaming: bool,
-    pub estimated_h2d_bytes_per_step: u64,
-    pub block_plans: Vec<BlockPlan>,
-}
 
 /// Hard ceiling (`2.5 GiB`) for peak simultaneous live DiT activations in algorithmic low-VRAM
 /// striped mode (`cr-408` Finding #15), guaranteeing `>= 3.5 GiB` headroom for streamed weights,
@@ -1741,29 +1586,6 @@ pub struct H3StripedActivationBreakdown {
     pub num_head_groups: usize,
 }
 
-/// Estimate stored byte size of a single tensor under `lane` (256-byte aligned).
-fn estimated_tensor_stored_bytes(shape: &[u64], lane: QuantLane) -> u64 {
-    let elems: u64 = shape.iter().copied().product();
-    let raw = match lane {
-        QuantLane::Bf16 | QuantLane::Fp16 => elems * 2,
-        QuantLane::Fp8Rowwise | QuantLane::Int8ConvRot => {
-            let rows = shape.first().copied().unwrap_or(1);
-            elems + rows * 4
-        }
-        QuantLane::Fp8Tensorwise => elems + 4,
-        QuantLane::W4A8ConvRot => {
-            let rows = shape.first().copied().unwrap_or(1);
-            elems.div_ceil(2) + rows * 4
-        }
-        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 => {
-            let rows = shape.first().copied().unwrap_or(1);
-            let cols = shape.get(1).copied().unwrap_or(1);
-            elems.div_ceil(2) + rows * cols.div_ceil(16) + 4
-        }
-    };
-    (raw + 255) & !255
-}
-
 // ============================================================================
 // Core MiniMaxH3Model Topology & `DitArchitecture` Implementation
 // ============================================================================
@@ -1772,17 +1594,11 @@ fn estimated_tensor_stored_bytes(shape: &[u64], lane: QuantLane) -> u64 {
 #[derive(Debug, Clone)]
 pub struct MinimaxH3Model {
     pub config: MinimaxH3Config,
-    pub video_vae: VideoVaeMetadata,
-    pub audio_vae: AudioVaeMetadata,
 }
 
 impl MinimaxH3Model {
     pub fn new(config: MinimaxH3Config) -> Self {
-        Self {
-            config,
-            video_vae: VideoVaeMetadata::default(),
-            audio_vae: AudioVaeMetadata::default(),
-        }
+        Self { config }
     }
 
     pub fn fl2va() -> Self {
@@ -1828,83 +1644,6 @@ impl MinimaxH3Model {
     /// All 638 canonical transformer tensors derived directly from [`Self::manifest`].
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest().to_expected_tensors()
-    }
-
-    /// The 18 pinned non-block tensors (derived from [`Self::manifest`]).
-    pub fn pinned_expected(&self) -> Vec<ExpectedTensor> {
-        self.expected_tensors()
-            .into_iter()
-            .filter(|t| {
-                !t.key.starts_with("token_refiner.refiner_blocks.")
-                    && !t.key.starts_with("transformer_blocks.")
-            })
-            .collect()
-    }
-
-    /// The 10 tensors in one text token refiner block (`token_refiner.refiner_blocks.{idx}`).
-    pub fn refiner_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let prefix = format!("token_refiner.refiner_blocks.{idx}.");
-        self.expected_tensors()
-            .into_iter()
-            .filter(|t| t.key.starts_with(&prefix))
-            .collect()
-    }
-
-    /// The 12 tensors in one main DiT block (`transformer_blocks.{idx}`).
-    pub fn transformer_block_expected(&self, idx: usize) -> Vec<ExpectedTensor> {
-        let prefix = format!("transformer_blocks.{idx}.");
-        self.expected_tensors()
-            .into_iter()
-            .filter(|t| t.key.starts_with(&prefix))
-            .collect()
-    }
-
-    /// Detailed VMM block-group decomposition separating `PinnedShared`, `RefinerBlock`,
-    /// and `StreamedBlock` regions (derived from [`Self::manifest`]).
-    pub fn h3_block_groups(&self) -> Vec<H3BlockGroup> {
-        let manifest = self.manifest();
-        let mut pinned_keys = Vec::new();
-        let mut refiner_keys: Vec<Vec<String>> = vec![Vec::new(); self.config.num_refiner_layers];
-        let mut streamed = Vec::with_capacity(self.config.num_layers);
-
-        for g in manifest.groups {
-            if g.kind == BlockGroupKind::PinnedShared {
-                for key in g.weights {
-                    if let Some(rest) = key.strip_prefix("token_refiner.refiner_blocks.")
-                        && let Some((idx_s, _)) = rest.split_once('.')
-                        && let Ok(idx) = idx_s.parse::<usize>()
-                        && idx < refiner_keys.len()
-                    {
-                        refiner_keys[idx].push(key);
-                    } else {
-                        pinned_keys.push(key);
-                    }
-                }
-            } else {
-                streamed.push(H3BlockGroup {
-                    name: g.name,
-                    kind: H3BlockGroupKind::StreamedBlock,
-                    tensor_keys: g.weights,
-                });
-            }
-        }
-
-        let mut groups =
-            Vec::with_capacity(1 + self.config.num_refiner_layers + self.config.num_layers);
-        groups.push(H3BlockGroup {
-            name: "pinned_shared".into(),
-            kind: H3BlockGroupKind::PinnedShared,
-            tensor_keys: pinned_keys,
-        });
-        for (i, keys) in refiner_keys.into_iter().enumerate() {
-            groups.push(H3BlockGroup {
-                name: format!("token_refiner.refiner_blocks.{i}"),
-                kind: H3BlockGroupKind::RefinerBlock,
-                tensor_keys: keys,
-            });
-        }
-        groups.extend(streamed);
-        groups
     }
 
     /// Estimate peak activation & scratch bytes for `total_tokens` with optional token-chunking
@@ -2159,7 +1898,12 @@ impl MinimaxH3Model {
     }
 
     /// Build the ordered kernel capture specification for main block `block_index`.
-    pub fn block_plan(&self, block_index: usize, seq_len: usize, lane: QuantLane) -> BlockPlan {
+    pub(crate) fn block_graph_spec_for_seq(
+        &self,
+        block_index: usize,
+        seq_len: usize,
+        lane: QuantLane,
+    ) -> BlockGraphSpec {
         let p = format!("transformer_blocks.{block_index}");
         let h = self.config.hidden_size as usize;
         let inner = self.config.attn_inner_dim() as usize;
@@ -2256,178 +2000,12 @@ impl MinimaxH3Model {
             },
         ]);
 
-        // Streamed block bytes EXCLUDE hoisted `adaln_proj` (520 MB BF16/block = 26.0 GB total),
-        // which is precomputed once per schedule in lazy stage groups and evicted before step 0.
-        let weight_bytes: u64 = self
-            .transformer_block_expected(block_index)
-            .iter()
-            .filter(|t| !t.key.contains(".adaln_proj."))
-            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
-            .sum();
-
-        BlockPlan {
+        BlockGraphSpec {
             block_index,
             name: p,
-            weight_bytes,
-            quant_lane: qkv_lane,
-            dense_on_step0: true,
-            requires_exact_attention: h3_block_attention_requires_exact(block_index),
+            region_bytes: 0,
+            estimated_ms: 12.0,
             ops,
-        }
-    }
-
-    /// Plan double-buffered VMM streaming across consumer (6/8 GiB RTX 3070, 24 GiB 4090,
-    /// 32 GiB 5090) and datacenter (141 GiB H200, 180 GiB B200) VRAM budgets.
-    pub fn plan_vmm_streaming(
-        &self,
-        vram_budget_bytes: u64,
-        geom: &H3SequenceGeometry,
-        lane: QuantLane,
-    ) -> VmmStreamingPlan {
-        self.plan_vmm_streaming_chunked(vram_budget_bytes, geom, lane, None)
-    }
-
-    /// Variant of [`Self::plan_vmm_streaming`] that accounts for optional `--chunk-tokens <N>`
-    /// activation chunking (auto-selected for 15s `109k`-token runs on 6–8 GiB GPUs when `None`
-    /// is passed with `chunk_tokens` requested via [`Self::recommended_chunk_tokens`]).
-    pub fn plan_vmm_streaming_chunked(
-        &self,
-        vram_budget_bytes: u64,
-        geom: &H3SequenceGeometry,
-        lane: QuantLane,
-        chunk_tokens: Option<usize>,
-    ) -> VmmStreamingPlan {
-        let pinned_bytes: u64 = self
-            .pinned_expected()
-            .iter()
-            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
-            .sum();
-        let refiner_bytes: u64 = (0..self.config.num_refiner_layers)
-            .flat_map(|i| self.refiner_block_expected(i))
-            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
-            .sum();
-
-        let block_plans: Vec<BlockPlan> = (0..self.config.num_layers)
-            .map(|i| self.block_plan(i, geom.total_tokens, lane))
-            .collect();
-        let per_block_bytes = block_plans
-            .iter()
-            .map(|b| b.weight_bytes)
-            .max()
-            .unwrap_or(0);
-        let blocks_total_bytes: u64 = block_plans.iter().map(|b| b.weight_bytes).sum();
-        let total_weight_bytes = pinned_bytes + refiner_bytes + blocks_total_bytes;
-
-        let activation_bytes =
-            self.estimate_activation_bytes_chunked(1, geom.total_tokens, chunk_tokens);
-        let fixed_overhead = pinned_bytes + activation_bytes;
-        let available_cache_bytes = vram_budget_bytes.saturating_sub(fixed_overhead);
-
-        let resident_block_slots = available_cache_bytes
-            .checked_div(per_block_bytes)
-            .map_or(self.config.num_layers, |slots| {
-                (slots as usize).min(self.config.num_layers)
-            });
-        let full_resident = resident_block_slots >= self.config.num_layers;
-        let double_buffered_streaming = !full_resident && resident_block_slots >= 2;
-        let estimated_h2d_bytes_per_step = if full_resident {
-            0
-        } else {
-            // LRU eviction across 50-block sequential ring reloads all 50 blocks per step.
-            blocks_total_bytes
-        };
-
-        VmmStreamingPlan {
-            vram_budget_bytes,
-            vram_budget_gib: (vram_budget_bytes as f64) / ((1u64 << 30) as f64),
-            lane,
-            pinned_bytes,
-            refiner_bytes,
-            per_block_bytes,
-            total_weight_bytes,
-            activation_bytes,
-            available_cache_bytes,
-            resident_block_slots,
-            full_resident,
-            double_buffered_streaming,
-            estimated_h2d_bytes_per_step,
-            block_plans,
-        }
-    }
-
-    /// Variant of [`Self::plan_vmm_streaming`] using the algorithmic low-VRAM activation striping
-    /// path (`H3ActivationStripeConfig`) — auto-selected via [`Self::recommended_activation_striping`]
-    /// when `stripe` is `None` — proving that even 15s 768p/1080p runs stay strictly `<= 2.5 GiB`
-    /// peak activations and keep `>= 3.5 GiB` headroom for double-buffered block streaming under a
-    /// 6 GiB VRAM cap (`cr-408` Finding #15).
-    pub fn plan_vmm_streaming_striped(
-        &self,
-        vram_budget_bytes: u64,
-        geom: &H3SequenceGeometry,
-        lane: QuantLane,
-        stripe: Option<H3ActivationStripeConfig>,
-    ) -> VmmStreamingPlan {
-        let effective_stripe = stripe
-            .or_else(|| self.recommended_activation_striping(Some(vram_budget_bytes), geom.total_tokens));
-        let Some(sc) = effective_stripe else {
-            let auto_chunk =
-                Self::recommended_chunk_tokens(Some(vram_budget_bytes), geom.total_tokens);
-            return self.plan_vmm_streaming_chunked(vram_budget_bytes, geom, lane, auto_chunk);
-        };
-
-        let pinned_bytes: u64 = self
-            .pinned_expected()
-            .iter()
-            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
-            .sum();
-        let refiner_bytes: u64 = (0..self.config.num_refiner_layers)
-            .flat_map(|i| self.refiner_block_expected(i))
-            .map(|t| estimated_tensor_stored_bytes(&t.shape, minimax_h3_tensor_lane(lane, &t.key)))
-            .sum();
-
-        let block_plans: Vec<BlockPlan> = (0..self.config.num_layers)
-            .map(|i| self.block_plan(i, geom.total_tokens, lane))
-            .collect();
-        let per_block_bytes = block_plans
-            .iter()
-            .map(|b| b.weight_bytes)
-            .max()
-            .unwrap_or(0);
-        let blocks_total_bytes: u64 = block_plans.iter().map(|b| b.weight_bytes).sum();
-        let total_weight_bytes = pinned_bytes + refiner_bytes + blocks_total_bytes;
-
-        let activation_bytes = self.estimate_activation_bytes_striped(1, geom.total_tokens, sc);
-        let fixed_overhead = pinned_bytes + activation_bytes;
-        let available_cache_bytes = vram_budget_bytes.saturating_sub(fixed_overhead);
-
-        let resident_block_slots = available_cache_bytes
-            .checked_div(per_block_bytes)
-            .map_or(self.config.num_layers, |slots| {
-                (slots as usize).min(self.config.num_layers)
-            });
-        let full_resident = resident_block_slots >= self.config.num_layers;
-        let double_buffered_streaming = !full_resident && resident_block_slots >= 2;
-        let estimated_h2d_bytes_per_step = if full_resident {
-            0
-        } else {
-            blocks_total_bytes
-        };
-
-        VmmStreamingPlan {
-            vram_budget_bytes,
-            vram_budget_gib: (vram_budget_bytes as f64) / ((1u64 << 30) as f64),
-            lane,
-            pinned_bytes,
-            refiner_bytes,
-            per_block_bytes,
-            total_weight_bytes,
-            activation_bytes,
-            available_cache_bytes,
-            resident_block_slots,
-            full_resident,
-            double_buffered_streaming,
-            estimated_h2d_bytes_per_step,
-            block_plans,
         }
     }
 }
@@ -2465,14 +2043,7 @@ impl DitArchitecture for MinimaxH3Model {
         lane: QuantLane,
     ) -> BlockGraphSpec {
         let seq_len = geom.total_sequence_tokens(H3_CANVAS_MULTIPLE);
-        let plan = self.block_plan(block_index, seq_len, lane);
-        BlockGraphSpec {
-            block_index: plan.block_index,
-            name: plan.name,
-            region_bytes: plan.weight_bytes,
-            estimated_ms: 12.0,
-            ops: plan.ops,
-        }
+        self.block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }
 
@@ -2526,19 +2097,11 @@ pub fn summarize_f32(values: &[f32]) -> TensorStats {
     }
 }
 
-/// Helper mapping each canonical tensor key to its exact expected shape for quick lookup.
-pub fn expected_shape_map(model: &MinimaxH3Model) -> BTreeMap<String, Vec<u64>> {
-    model
-        .expected_tensors()
-        .into_iter()
-        .map(|t| (t.key, t.shape))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
+    use strassen::models::BlockGroupKind;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
 
     use super::*;
@@ -2578,7 +2141,10 @@ mod tests {
         );
         assert_eq!(canonical.len(), expected.len());
 
-        let rust_map = expected_shape_map(&model);
+        let rust_map: BTreeMap<String, Vec<u64>> = expected
+            .iter()
+            .map(|t| (t.key.clone(), t.shape.clone()))
+            .collect();
         assert_eq!(rust_map, canonical);
 
         // Verify exactly 313 quantizable linear weights match `h3-dit-quantization-plan.json`.
@@ -2593,13 +2159,7 @@ mod tests {
             );
         }
 
-        // Verify block groups partition all 638 tensors cleanly into 1 pinned + 2 refiner + 50 main.
-        let h3_groups = model.h3_block_groups();
-        assert_eq!(h3_groups.len(), 1 + 2 + 50);
-        let grouped_count: usize = h3_groups.iter().map(|g| g.tensor_keys.len()).sum();
-        assert_eq!(grouped_count, H3_CANONICAL_TENSOR_COUNT);
-
-        // Verify `DitArchitecture::block_groups` also partitions all 638 tensors cleanly into
+        // Verify `DitArchitecture::block_groups` partitions all 638 tensors cleanly into
         // 1 pinned_shared + 50 streamed blocks (excluding `adaln_proj`) + 50 hoisted `adaln_proj`
         // stage groups.
         let dit_groups = DitArchitecture::block_groups(&model);
@@ -2871,45 +2431,6 @@ mod tests {
     }
 
     #[test]
-    fn vmm_streaming_plan_scales_across_6g_8g_24g_32g_141g_180g() {
-        let model = MinimaxH3Model::fl2va();
-        let geom_5s = H3SequenceGeometry::for_duration(1344, 768, 5, 128, vec![]).unwrap();
-        let gib = 1u64 << 30;
-
-        // 8 GiB RTX 3070 on NVFP4 / FP8 streams cleanly with double-buffered slots.
-        let p8_nvfp4 = model.plan_vmm_streaming(8 * gib, &geom_5s, QuantLane::Nvfp4);
-        assert!(p8_nvfp4.double_buffered_streaming);
-        assert!(p8_nvfp4.resident_block_slots >= 2);
-        assert!(!p8_nvfp4.full_resident);
-
-        // 24 GiB RTX 4090 / 32 GiB RTX 5090 stream on BF16 (~75 GiB weights), fit more blocks.
-        let p24_bf16 = model.plan_vmm_streaming(24 * gib, &geom_5s, QuantLane::Bf16);
-        assert!(p24_bf16.double_buffered_streaming);
-        assert!(p24_bf16.resident_block_slots >= 10);
-
-        let p32_bf16 = model.plan_vmm_streaming(32 * gib, &geom_5s, QuantLane::Bf16);
-        assert!(p32_bf16.resident_block_slots > p24_bf16.resident_block_slots);
-
-        // With `adaln_proj` hoisted (26 GB removed from streamed blocks), all 50 INT8 blocks
-        // (~19.3 GB) fit 100% resident on a 32 GiB RTX 5090 (0 H2D per step)!
-        let p32_int8 = model.plan_vmm_streaming(32 * gib, &geom_5s, QuantLane::Int8ConvRot);
-        assert!(
-            p32_int8.full_resident,
-            "hoisted INT8 H3 (~19.3 GB) must fit 100% resident on 32 GiB GPU: {p32_int8:?}"
-        );
-        assert_eq!(p32_int8.estimated_h2d_bytes_per_step, 0);
-
-        // 141 GiB H200 / 180 GiB B200 hold all 50 BF16 blocks fully resident (0 H2D per step).
-        let p141_bf16 = model.plan_vmm_streaming(141 * gib, &geom_5s, QuantLane::Bf16);
-        assert!(p141_bf16.full_resident);
-        assert_eq!(p141_bf16.estimated_h2d_bytes_per_step, 0);
-
-        let p180_bf16 = model.plan_vmm_streaming(180 * gib, &geom_5s, QuantLane::Bf16);
-        assert!(p180_bf16.full_resident);
-        assert_eq!(p180_bf16.estimated_h2d_bytes_per_step, 0);
-    }
-
-    #[test]
     fn fifteen_second_109k_tokens_activation_estimate_matches_live_tensors() {
         let model = MinimaxH3Model::fl2va();
         let geom_15s = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
@@ -2937,39 +2458,6 @@ mod tests {
             chunked + gib < unchunked,
             "chunking norm1/to_out work_buf should save >1 GiB (unchunked={unchunked}, chunked={chunked})"
         );
-
-        // Without true query/output striping, 15s 109k tokens cannot fit inside 6 GiB VRAM:
-        // the planner must honestly report 0 resident block slots rather than green-lighting 6 GiB.
-        let p6_int8 = model.plan_vmm_streaming_chunked(
-            6 * gib,
-            &geom_15s,
-            QuantLane::Int8ConvRot,
-            auto_chunk,
-        );
-        assert!(p6_int8.activation_bytes > 6 * gib);
-        assert_eq!(p6_int8.resident_block_slots, 0);
-        assert_eq!(p6_int8.available_cache_bytes, 0);
-
-        // On 12 GiB / 16 GiB consumer cards, the honest ~6.99 GiB activation peak leaves room for
-        // double-buffered INT8 block streaming.
-        let p12_int8 = model.plan_vmm_streaming_chunked(
-            12 * gib,
-            &geom_15s,
-            QuantLane::Int8ConvRot,
-            auto_chunk,
-        );
-        assert!(
-            p12_int8.resident_block_slots >= 2,
-            "expected >=2 resident INT8 blocks at 12 GiB, got {:?}",
-            p12_int8
-        );
-        let p16_int8 = model.plan_vmm_streaming_chunked(
-            16 * gib,
-            &geom_15s,
-            QuantLane::Int8ConvRot,
-            Some(4096),
-        );
-        assert!(p16_int8.resident_block_slots > p12_int8.resident_block_slots);
     }
 
     #[test]

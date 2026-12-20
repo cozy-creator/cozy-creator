@@ -42,7 +42,7 @@ pub use canvas::{
     Ltx25TwoStagePlan, Ltx25TwoStageRequest, TemporalRegionMask, ancestral_euler_step,
     counter_gaussian_f32, noised_masked_f32, pack_audio_latents_4d_to_2d_f32,
     pack_video_latents_5d_to_2d_f32, resolve_canvas_dimensions, run_canvas_av, run_dfr_av,
-    run_two_stage_av, run_two_stage_av_extended, snap_duration_frames, snap_retake_grid,
+    run_two_stage_av_extended, snap_duration_frames, snap_retake_grid,
     unpack_audio_latents_2d_to_4d_f32, unpack_video_latents_2d_to_5d_f32,
 };
 pub use conditioning::{
@@ -79,11 +79,9 @@ pub use edits::{
     LTX25_RETAKE_MASK_WIDEN_FRAMES, LTX25_RETAKE_MIN_CONTEXT_FRAMES,
     LTX25_SHOT_CUT_FLASH_GUARD_FRAMES, LTX25_SHOT_CUT_MIN_COLOUR_TV,
     LTX25_SHOT_CUT_MIN_PICTURE_MAD, LTX25_SHOT_CUT_OUTLIER_MULT, LTX25_SHOT_CUT_SNAP_RADIUS,
-    LTX25_SHOT_CUT_TARGET_SIDE, LTX25_VIDEO_FADE_FRAMES, Mp4Probe, ShotCutConfig, aligned_down_8k1,
-    blend_rgb8_frame, crossfade_audio_equal_power, crossfade_audio_planar,
-    crossfade_video_frames_rgb8, detect_shot_changes, detect_shot_changes_with_config,
-    ffmpeg_available, ffprobe_available, nearest_shot_cut, piece_frame_weight, plan_pickup,
-    plan_retake, probe_mp4, splice_audio_waveform, splice_mp4_packet_copy,
+    LTX25_SHOT_CUT_TARGET_SIDE, LTX25_VIDEO_FADE_FRAMES, Mp4Probe, aligned_down_8k1,
+    blend_rgb8_frame, detect_shot_changes, nearest_shot_cut, piece_frame_weight, plan_pickup,
+    plan_retake, probe_mp4, splice_audio_waveform,
 };
 pub use mel::{
     LTX25_MEL_DEFAULT_CHANNELS, LTX25_MEL_DEFAULT_HOP_LENGTH, LTX25_MEL_DEFAULT_N_FFT,
@@ -130,15 +128,10 @@ pub use plugin::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{
-    BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
-    build_block_stream_schedule, verify_schedule,
-};
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
 use strassen::diffusion::rational_time_shift;
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
@@ -160,7 +153,6 @@ pub const LTX25_ANCESTRAL_SEED_OFFSET: u64 = 10_000;
 pub const LTX25_TRANSFORMER_TENSOR_COUNT: usize = 4091;
 pub const LTX25_PINNED_TENSOR_COUNT: usize = 59;
 pub const LTX25_TENSORS_PER_BLOCK: usize = 84;
-pub const LTX25_GPU_TIERS_GIB: [f64; 6] = [6.0, 8.0, 24.0, 32.0, 141.0, 180.0];
 
 #[derive(Debug, thiserror::Error)]
 pub enum Ltx25Error {
@@ -200,20 +192,6 @@ pub struct Ltx25ExpectedTensor {
     pub shape: Vec<u64>,
     pub quantizable: bool,
     pub optional: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Ltx25BlockGroupKind {
-    PinnedShared,
-    StreamedBlock,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Ltx25BlockGroup {
-    pub name: String,
-    pub kind: Ltx25BlockGroupKind,
-    pub tensor_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1062,28 +1040,6 @@ pub fn build_ltx25_schedule(kind: &Ltx25ScheduleKind) -> Vec<f64> {
 // LTX-2.5 Model Topology (Single Source of Truth via `WeightLoader::manifest`)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Ltx25BlockPlan {
-    pub block_index: usize,
-    pub name: String,
-    pub estimated_ms: f64,
-    pub ops: Vec<BlockKernelOp>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Ltx25TierPlan {
-    pub tier_gib: f64,
-    pub lane: QuantLane,
-    pub pinned_bytes: u64,
-    pub block_count: usize,
-    pub max_block_bytes: u64,
-    pub total_weight_bytes: u64,
-    pub activation_bytes: u64,
-    pub budget: VmmBudget,
-    pub schedule: BlockStreamSchedule,
-    pub verification: ScheduleVerification,
-}
-
 #[derive(Debug, Clone)]
 pub struct Ltx25Model {
     pub config: Ltx25Config,
@@ -1141,152 +1097,6 @@ impl Ltx25Model {
             })
             .collect()
     }
-
-    pub fn block_groups(&self) -> Vec<Ltx25BlockGroup> {
-        self.manifest()
-            .to_block_group_specs()
-            .into_iter()
-            .map(|g| Ltx25BlockGroup {
-                name: g.name,
-                kind: match g.kind {
-                    BlockGroupKind::PinnedShared => Ltx25BlockGroupKind::PinnedShared,
-                    BlockGroupKind::StreamedBlock => Ltx25BlockGroupKind::StreamedBlock,
-                },
-                tensor_keys: g.tensor_keys,
-            })
-            .collect()
-    }
-
-    pub fn estimate_region_bytes_for_lane(&self, lane: QuantLane) -> (u64, u64) {
-        let manifest = self.manifest();
-        let bytes_of = |w: &strassen::weights::ExpectedWeight| -> u64 {
-            let elems = w.shape.numel().unwrap_or(0) as u64;
-            let raw = match ltx25_tensor_lane(lane, &w.key) {
-                QuantLane::Bf16 | QuantLane::Fp16 => elems * 2,
-                QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise => {
-                    elems + w.shape.as_slice().first().copied().unwrap_or(1) as u64 * 4
-                }
-                QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
-                    elems / 2 + elems / 16 + w.shape.as_slice().first().copied().unwrap_or(1) as u64 * 4
-                }
-            };
-            (raw + 255) & !255
-        };
-        let pinned: u64 = manifest.weights.iter().filter(|w| w.group == "pinned_shared").map(bytes_of).sum();
-        let block: u64 = manifest.weights.iter().filter(|w| w.group == "transformer_blocks.0").map(bytes_of).sum();
-        (pinned, block)
-    }
-
-    pub fn block_kernel_plan(
-        &self,
-        block_index: usize,
-        video_tokens: usize,
-        audio_tokens: usize,
-        lane: QuantLane,
-    ) -> Ltx25BlockPlan {
-        let vd = self.config.video_dim() as usize;
-        let ad = self.config.audio_dim() as usize;
-        let (v_ff, a_ff) = (self.config.video_ff_dim() as usize, self.config.audio_ff_dim() as usize);
-        let (vh, vhd) = (self.config.num_attention_heads as usize, self.config.attention_head_dim as usize);
-        let (ah, ahd) = (self.config.audio_num_attention_heads as usize, self.config.audio_attention_head_dim as usize);
-        let p = format!("transformer_blocks.{block_index}");
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| {
-            let key = format!("{p}.{suf}");
-            let eff = ltx25_tensor_lane(lane, &key);
-            BlockKernelOp::Linear { label: label.into(), weight_key: key, in_features: inf, out_features: outf, lane: eff }
-        };
-        Ltx25BlockPlan {
-            block_index,
-            name: p.clone(),
-            estimated_ms: 9.0,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm { label: "video_rms_adaln_attn1".into(), hidden_dim: vd, fused_with_quant: fused },
-                lin("video_attn1_q", "attn1.to_q.weight", vd, vd),
-                lin("video_attn1_k", "attn1.to_k.weight", vd, vd),
-                lin("video_attn1_v", "attn1.to_v.weight", vd, vd),
-                BlockKernelOp::QkRmsNormRope { label: "video_attn1_qk_rms_split_rope".into(), heads: vh, head_dim: vhd, interleaved: false },
-                BlockKernelOp::Attention { label: "video_self_attn".into(), heads: vh, head_dim: vhd, seq_len: video_tokens },
-                lin("video_attn1_out", "attn1.to_out.0.weight", vd, vd),
-                BlockKernelOp::ModulatedNorm { label: "audio_rms_adaln_attn1".into(), hidden_dim: ad, fused_with_quant: fused },
-                lin("audio_attn1_q", "audio_attn1.to_q.weight", ad, ad),
-                lin("audio_attn1_k", "audio_attn1.to_k.weight", ad, ad),
-                lin("audio_attn1_v", "audio_attn1.to_v.weight", ad, ad),
-                BlockKernelOp::QkRmsNormRope { label: "audio_attn1_qk_rms_split_rope".into(), heads: ah, head_dim: ahd, interleaved: false },
-                BlockKernelOp::Attention { label: "audio_self_attn".into(), heads: ah, head_dim: ahd, seq_len: audio_tokens },
-                lin("audio_attn1_out", "audio_attn1.to_out.0.weight", ad, ad),
-                lin("video_attn2_q", "attn2.to_q.weight", vd, vd),
-                lin("video_attn2_out", "attn2.to_out.0.weight", vd, vd),
-                lin("audio_attn2_q", "audio_attn2.to_q.weight", ad, ad),
-                lin("audio_attn2_out", "audio_attn2.to_out.0.weight", ad, ad),
-                lin("a2v_q", "audio_to_video_attn.to_q.weight", vd, ad),
-                lin("a2v_out", "audio_to_video_attn.to_out.0.weight", ad, vd),
-                lin("v2a_q", "video_to_audio_attn.to_q.weight", ad, ad),
-                lin("v2a_out", "video_to_audio_attn.to_out.0.weight", ad, ad),
-                lin("video_ff_in", "ff.net.0.proj.weight", vd, v_ff),
-                lin("video_ff_out", "ff.net.2.weight", v_ff, vd),
-                lin("audio_ff_in", "audio_ff.net.0.proj.weight", ad, a_ff),
-                lin("audio_ff_out", "audio_ff.net.2.weight", a_ff, ad),
-            ],
-        }
-    }
-
-    pub fn plan_for_vram_tier(
-        &self,
-        vram_gib: f64,
-        grid: &Ltx25LatentGrid,
-        text_tokens: usize,
-        lane: QuantLane,
-    ) -> Result<Ltx25TierPlan> {
-        let cap = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
-        let (pinned_bytes, block_bytes) = self.estimate_region_bytes_for_lane(lane);
-        let geom = DenoiseGeometry::video(grid.pixel_width, grid.pixel_height, grid.pixel_frames)
-            .with_text_tokens(text_tokens as u32);
-        let mut dry_slots = strassen_model::WeightSlots::new();
-        dry_slots.insert_resource("transformer_config", std::sync::Arc::new(self.config.clone()));
-        let tape = <crate::plugin::Ltx25Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-            &crate::plugin::Ltx25Plugin::new(),
-            strassen::SmArch::Sm89,
-            1,
-            0,
-            &geom,
-            &dry_slots,
-        )
-        .map_err(|e| Ltx25Error::Grid(format!("ltx-2.5 dry-run tape failed: {e}")))?;
-        let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        )
-        .working_activation_bytes();
-        let budget = VmmBudget::new(cap, pinned_bytes, activation_bytes)?;
-        let specs: Vec<BlockGraphSpec> = (0..self.config.num_layers)
-            .map(|idx| {
-                let p = self.block_kernel_plan(idx, grid.video_tokens(), grid.audio_tokens(), lane);
-                BlockGraphSpec {
-                    block_index: p.block_index,
-                    name: p.name,
-                    region_bytes: block_bytes,
-                    estimated_ms: p.estimated_ms,
-                    ops: p.ops,
-                }
-            })
-            .collect();
-        let schedule = build_block_stream_schedule(&specs, &budget)?;
-        let verification = verify_schedule(&schedule, &specs, &budget)?;
-        Ok(Ltx25TierPlan {
-            tier_gib: vram_gib,
-            lane,
-            pinned_bytes,
-            block_count: self.config.num_layers,
-            max_block_bytes: block_bytes,
-            total_weight_bytes: pinned_bytes + block_bytes * (self.config.num_layers as u64),
-            activation_bytes,
-            budget,
-            schedule,
-            verification,
-        })
-    }
 }
 
 impl DitArchitecture for Ltx25Model {
@@ -1319,18 +1129,53 @@ impl DitArchitecture for Ltx25Model {
         let lf = ((pf - 1) / LTX25_VAE_TEMPORAL_STRIDE + 1) as usize;
         let lh = (geom.height / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
         let lw = (geom.width / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
-        let plan = self.block_kernel_plan(
-            block_index,
-            lf * lh * lw,
-            audio_latent_frame_count(pf, LTX25_FPS),
-            lane,
-        );
+        let video_tokens = lf * lh * lw;
+        let audio_tokens = audio_latent_frame_count(pf, LTX25_FPS);
+        let vd = self.config.video_dim() as usize;
+        let ad = self.config.audio_dim() as usize;
+        let (v_ff, a_ff) = (self.config.video_ff_dim() as usize, self.config.audio_ff_dim() as usize);
+        let (vh, vhd) = (self.config.num_attention_heads as usize, self.config.attention_head_dim as usize);
+        let (ah, ahd) = (self.config.audio_num_attention_heads as usize, self.config.audio_attention_head_dim as usize);
+        let p = format!("transformer_blocks.{block_index}");
+        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
+        let lin = |label: &str, suf: &str, inf: usize, outf: usize| {
+            let key = format!("{p}.{suf}");
+            let eff = ltx25_tensor_lane(lane, &key);
+            BlockKernelOp::Linear { label: label.into(), weight_key: key, in_features: inf, out_features: outf, lane: eff }
+        };
         BlockGraphSpec {
-            block_index: plan.block_index,
-            name: plan.name,
+            block_index,
+            name: p.clone(),
             region_bytes: 0,
-            estimated_ms: plan.estimated_ms,
-            ops: plan.ops,
+            estimated_ms: 9.0,
+            ops: vec![
+                BlockKernelOp::ModulatedNorm { label: "video_rms_adaln_attn1".into(), hidden_dim: vd, fused_with_quant: fused },
+                lin("video_attn1_q", "attn1.to_q.weight", vd, vd),
+                lin("video_attn1_k", "attn1.to_k.weight", vd, vd),
+                lin("video_attn1_v", "attn1.to_v.weight", vd, vd),
+                BlockKernelOp::QkRmsNormRope { label: "video_attn1_qk_rms_split_rope".into(), heads: vh, head_dim: vhd, interleaved: false },
+                BlockKernelOp::Attention { label: "video_self_attn".into(), heads: vh, head_dim: vhd, seq_len: video_tokens },
+                lin("video_attn1_out", "attn1.to_out.0.weight", vd, vd),
+                BlockKernelOp::ModulatedNorm { label: "audio_rms_adaln_attn1".into(), hidden_dim: ad, fused_with_quant: fused },
+                lin("audio_attn1_q", "audio_attn1.to_q.weight", ad, ad),
+                lin("audio_attn1_k", "audio_attn1.to_k.weight", ad, ad),
+                lin("audio_attn1_v", "audio_attn1.to_v.weight", ad, ad),
+                BlockKernelOp::QkRmsNormRope { label: "audio_attn1_qk_rms_split_rope".into(), heads: ah, head_dim: ahd, interleaved: false },
+                BlockKernelOp::Attention { label: "audio_self_attn".into(), heads: ah, head_dim: ahd, seq_len: audio_tokens },
+                lin("audio_attn1_out", "audio_attn1.to_out.0.weight", ad, ad),
+                lin("video_attn2_q", "attn2.to_q.weight", vd, vd),
+                lin("video_attn2_out", "attn2.to_out.0.weight", vd, vd),
+                lin("audio_attn2_q", "audio_attn2.to_q.weight", ad, ad),
+                lin("audio_attn2_out", "audio_attn2.to_out.0.weight", ad, ad),
+                lin("a2v_q", "audio_to_video_attn.to_q.weight", vd, ad),
+                lin("a2v_out", "audio_to_video_attn.to_out.0.weight", ad, vd),
+                lin("v2a_q", "video_to_audio_attn.to_q.weight", ad, ad),
+                lin("v2a_out", "video_to_audio_attn.to_out.0.weight", ad, ad),
+                lin("video_ff_in", "ff.net.0.proj.weight", vd, v_ff),
+                lin("video_ff_out", "ff.net.2.weight", v_ff, vd),
+                lin("audio_ff_in", "audio_ff.net.0.proj.weight", ad, a_ff),
+                lin("audio_ff_out", "audio_ff.net.2.weight", a_ff, ad),
+            ],
         }
     }
 }
@@ -1339,7 +1184,6 @@ impl DitArchitecture for Ltx25Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::graph::ResidencyMode;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
 
     use super::*;
@@ -1521,24 +1365,5 @@ mod tests {
             build_ltx25_schedule(&Ltx25ScheduleKind::DistilledRefine),
             vec![0.909375, 0.725, 0.421875, 0.0]
         );
-    }
-
-    #[test]
-    fn vmm_block_group_decomposition_verifies_across_all_gpu_tiers() {
-        let model = Ltx25Model::ltx25_22b();
-        let grid = Ltx25LatentGrid::from_pixels(49, 320, 512, 24.0).unwrap();
-        for &tier_gib in &LTX25_GPU_TIERS_GIB {
-            let lane = if tier_gib <= 8.0 { QuantLane::Int8ConvRot } else { QuantLane::Bf16 };
-            let plan = model.plan_for_vram_tier(tier_gib, &grid, 128, lane).unwrap();
-            assert!(plan.verification.zero_budget_overflow);
-            assert!(plan.verification.zero_use_before_ready);
-            assert!(plan.verification.wddm_safe);
-            assert_eq!(plan.verification.blocks_launched, 48);
-            if tier_gib >= 141.0 {
-                assert_eq!(plan.schedule.mode, ResidencyMode::FullResident);
-            } else if tier_gib <= 24.0 {
-                assert_ne!(plan.schedule.mode, ResidencyMode::FullResident);
-            }
-        }
     }
 }

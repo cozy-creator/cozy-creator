@@ -37,7 +37,8 @@ use strassen::weights::WeightLoader;
 use strassen::{Error, Result, StepYieldGate};
 use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_media::mux::{
-    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, try_decode_wav_stereo_f32,
+    Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, splice_mp4_packet_copy,
+    try_decode_wav_stereo_f32,
 };
 use strassen_model::{
     BinaryPacketReader, BinaryPacketWriter, EmittedSidecar, ModelError, ModelSession,
@@ -61,7 +62,6 @@ use crate::continuation::{
     ContinuationPlan, RETAKE_PREFIX_FRAMES, RETAKE_SUFFIX_FRAMES, Rational, RenderProvenance,
     RetakePlan, align_context_rows, carries, export_context, unprotect_carried,
 };
-use crate::mux::splice_retake_mp4;
 use crate::orbit::{
     OrbitBackdrop, OrbitLoopMode, compute_seam_psnr_db, orbit_metadata_json, orbit_mp4_config,
     plan_bridged_loop, plan_pinned_loop,
@@ -3906,7 +3906,7 @@ pub fn execute_minimax_h3_on_session(
             let ef = (retake.end_s * f64::from(H3_FPS)).round() as u32;
             (sf, ef, delivered_video_frames)
         };
-        splice_retake_mp4(
+        splice_mp4_packet_copy(
             src_video,
             &raw_mp4_path,
             &spliced_path,
@@ -3914,7 +3914,7 @@ pub fn execute_minimax_h3_on_session(
             end_f,
             H3_FPS,
         )
-        .map_err(|e| ModelError::Execution(format!("splice_retake_mp4 failed: {e}")))?;
+        .map_err(|e| ModelError::Execution(format!("splice_mp4_packet_copy failed: {e}")))?;
         (spliced_path, total_spliced_frames)
     } else {
         (raw_mp4_path, delivered_video_frames)

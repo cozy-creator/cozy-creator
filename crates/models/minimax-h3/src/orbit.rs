@@ -15,7 +15,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::mux::Mp4StreamWriterConfig;
+use strassen_media::mux::Mp4StreamWriterConfig;
 use crate::plates::{
     H3_ORB360_ALIGNED_FRAMES, H3_ORB360_DEFAULT_REF, H3_ORB360_DURATION_S, H3_ORB360_TRIGGER,
     Orb360Spec,
