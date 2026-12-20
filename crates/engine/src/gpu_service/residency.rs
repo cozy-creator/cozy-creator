@@ -73,6 +73,16 @@ pub(super) struct ResidentLevel {
     pub(super) manifests: Vec<String>,
 }
 
+struct LlmHostRamSnapshot {
+    same_env_retained: u64,
+    same_env_lease_id: Option<crate::scheduler::JobId>,
+    reclaimable_idle_bytes: u64,
+    reclaimable_idle_leased: u64,
+    other_active_bytes: u64,
+    same_lane_warm: bool,
+    wait_lanes: Vec<usize>,
+}
+
 /// Build a [`crate::scheduler::allocation::GpuAffinity`] hint for `target` from a snapshot of resident
 /// `(construction, lane, level)` entries across the machine's GPUs.
 fn affinity_from_levels<'a>(
@@ -1209,6 +1219,118 @@ impl Pool {
         *self.test_host_available_bytes.lock().unwrap() = Some(available_bytes);
     }
 
+    /// Whether an idle `session` in `self.sessions` (distinct from `(start, incoming_env)`) can be
+    /// safely retired to reclaim its host-RAM lease for an LLM job on `start`.
+    ///
+    /// `owns_lane_exclusively` is `true` when the caller already holds an exclusive (non-shared)
+    /// GPU permit on `start` (`commit_llm_host_lease(..., false)` and
+    /// `retire_idle_cozy_llama_on_other_lanes(..., true)`), and `false` during pre-permit checks
+    /// (`check_llm_host_ram_for_lane`) or Tier-1 shared-interactive co-tenancy alongside an active
+    /// Strassen render.
+    fn is_reclaimable_idle_for_llm(
+        session: &Session,
+        start: usize,
+        incoming_env: Option<&str>,
+        active: &BTreeMap<usize, ActiveLlmLane>,
+        free_devices: &std::collections::HashSet<usize>,
+        owns_lane_exclusively: bool,
+    ) -> bool {
+        if session.degree == 0 {
+            return false;
+        }
+        if session.start == start {
+            match incoming_env {
+                Some(env) if session.env == env => return false,
+                None => return false,
+                Some(_) => {}
+            }
+        }
+        if session.llm_host_bytes > 0 {
+            if session.start == start {
+                !active.get(&start).is_some_and(|e| e.env == session.env)
+            } else {
+                !active.contains_key(&session.start)
+            }
+        } else if session.retained_host_lease.is_some() {
+            (session.start == start || !active.contains_key(&session.start))
+                && session.lane().all(|d| {
+                    (owns_lane_exclusively && d == start) || free_devices.contains(&d)
+                })
+        } else {
+            false
+        }
+    }
+
+    /// Compute consistent host-RAM residency and reclaimability accounting for an LLM candidate
+    /// `(start, env)` under caller-held `sessions` and `active` locks.
+    fn llm_host_ram_snapshot(
+        &self,
+        sessions: &BTreeMap<SessionKey, Session>,
+        active: &BTreeMap<usize, ActiveLlmLane>,
+        start: usize,
+        env: &str,
+        owns_lane_exclusively: bool,
+    ) -> LlmHostRamSnapshot {
+        let mut other_active_llm_bytes = 0u64;
+        let mut matching_env_lanes = Vec::new();
+        let mut other_env_lanes = Vec::new();
+        for (&lane_start, entry) in active.iter() {
+            if lane_start == start {
+                continue;
+            }
+            other_active_llm_bytes = other_active_llm_bytes.saturating_add(entry.host_bytes);
+            if entry.env == env {
+                matching_env_lanes.push(lane_start);
+            } else {
+                other_env_lanes.push(lane_start);
+            }
+        }
+        matching_env_lanes.extend(other_env_lanes);
+        let (same_env_retained, same_env_lease_id) = sessions
+            .get(&SessionKey::new(env, start))
+            .and_then(|s| s.retained_host_lease.as_ref())
+            .map_or((0, None), |lease| (lease.granted_bytes(), Some(lease.job_id())));
+        let free_devices: std::collections::HashSet<usize> =
+            self.allocations.free_devices().into_iter().collect();
+        let mut reclaimable_idle_bytes = 0u64;
+        let mut reclaimable_idle_leased = 0u64;
+        for session in sessions.values() {
+            if !Self::is_reclaimable_idle_for_llm(
+                session,
+                start,
+                Some(env),
+                active,
+                &free_devices,
+                owns_lane_exclusively,
+            ) {
+                continue;
+            }
+            let lease_bytes = session
+                .retained_host_lease
+                .as_ref()
+                .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes);
+            reclaimable_idle_bytes =
+                reclaimable_idle_bytes.saturating_add(session.llm_host_bytes.max(lease_bytes));
+            reclaimable_idle_leased = reclaimable_idle_leased.saturating_add(lease_bytes);
+        }
+        let total_budget_reserved = self.host_budget().reserved_bytes();
+        let other_non_reclaimable = total_budget_reserved
+            .saturating_sub(same_env_retained)
+            .saturating_sub(reclaimable_idle_leased);
+        let other_active_bytes = other_active_llm_bytes.max(other_non_reclaimable);
+        let same_lane_warm = active.get(&start).is_some_and(|e| e.env == env)
+            || sessions.contains_key(&SessionKey::new(env, start));
+        LlmHostRamSnapshot {
+            same_env_retained,
+            same_env_lease_id,
+            reclaimable_idle_bytes,
+            reclaimable_idle_leased,
+            other_active_bytes,
+            same_lane_warm,
+            wait_lanes: matching_env_lanes,
+        }
+    }
+
     /// Check whether admitting a standalone `cozy-llama` requiring `incoming_bytes` of host RAM
     /// onto GPU lane `start` fits within the single node-wide `HostRamBudget` (D2)
     /// and live host RAM headroom (`MG-1`).
@@ -1224,87 +1346,46 @@ impl Pool {
         if incoming_bytes == 0 {
             return Ok(false);
         }
-        // Lock order: `self.sessions` -> `self.active_llm_lanes` -> `self.host_budget`.
-        let (other_active_bytes, other_idle_bytes, same_lane_warm, mut other_active_lanes) = {
+        // Lock order: `self.sessions` -> `self.active_llm_lanes` -> `self.allocations`/`self.host_budget`.
+        let mut snap = {
             let sessions = self.sessions.lock().unwrap();
             let active = self.active_llm_lanes.lock().unwrap();
-            let mut other_active_llm_bytes = 0u64;
-            let mut matching_env_lanes = Vec::new();
-            let mut other_env_lanes = Vec::new();
-            for (&lane_start, entry) in active.iter() {
-                if lane_start == start {
-                    continue;
-                }
-                other_active_llm_bytes = other_active_llm_bytes.saturating_add(entry.host_bytes);
-                if entry.env == env {
-                    matching_env_lanes.push(lane_start);
-                } else {
-                    other_env_lanes.push(lane_start);
-                }
-            }
-            matching_env_lanes.extend(other_env_lanes);
-            let same_lane_retained = sessions
-                .get(&SessionKey::new(env, start))
-                .and_then(|s| s.retained_host_lease.as_ref())
-                .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes);
-            let mut other_idle_bytes = 0u64;
-            let mut other_idle_reclaimable_leased = 0u64;
-            for session in sessions.values() {
-                if session.start == start
-                    || active.contains_key(&session.start)
-                    || session.llm_host_bytes == 0
-                {
-                    continue;
-                }
-                other_idle_bytes = other_idle_bytes.saturating_add(session.llm_host_bytes);
-                if let Some(ref lease) = session.retained_host_lease {
-                    other_idle_reclaimable_leased =
-                        other_idle_reclaimable_leased.saturating_add(lease.granted_bytes());
-                }
-            }
-            let total_budget_reserved = self.host_budget().reserved_bytes();
-            let other_non_reclaimable = total_budget_reserved
-                .saturating_sub(same_lane_retained)
-                .saturating_sub(other_idle_reclaimable_leased);
-            let other_active_bytes = other_active_llm_bytes.max(other_non_reclaimable);
-            let same_lane_warm = active.get(&start).is_some_and(|e| e.env == env)
-                || sessions.contains_key(&SessionKey::new(env, start));
-            (
-                other_active_bytes,
-                other_idle_bytes,
-                same_lane_warm,
-                matching_env_lanes,
-            )
+            self.llm_host_ram_snapshot(&sessions, &active, start, env, false)
         };
 
         let budget_cap = self.host_budget().total_budget_bytes();
         // Never deadlock the sole `cozy-llama` instance on a tight-RAM host when zero other
         // active or non-reclaimable host-RAM leases exist.
-        if other_active_bytes == 0 {
-            let needs_retire_idle = other_idle_bytes > 0
-                && other_idle_bytes.saturating_add(incoming_bytes) > budget_cap;
+        if snap.other_active_bytes == 0 {
+            let needs_retire_idle = snap.reclaimable_idle_bytes > 0
+                && snap
+                    .reclaimable_idle_bytes
+                    .saturating_add(incoming_bytes)
+                    > budget_cap;
             return Ok(needs_retire_idle);
         }
 
         let live_avail = self.host_available_bytes();
-        let fits_budget = other_active_bytes.saturating_add(incoming_bytes) <= budget_cap;
-        let fits_live = same_lane_warm || live_avail >= incoming_bytes;
+        let fits_budget = snap.other_active_bytes.saturating_add(incoming_bytes) <= budget_cap;
+        let fits_live = snap.same_lane_warm || live_avail >= incoming_bytes;
         if !fits_budget || !fits_live {
-            if other_active_lanes.is_empty() {
-                other_active_lanes = self.busy_gpu_lanes_excluding(start);
+            if snap.wait_lanes.is_empty() {
+                snap.wait_lanes = self.busy_gpu_lanes_excluding(start);
             }
-            return Err(other_active_lanes);
+            return Err(snap.wait_lanes);
         }
-        let needs_retire_idle = other_idle_bytes > 0
-            && other_active_bytes
-                .saturating_add(other_idle_bytes)
+        let needs_retire_idle = snap.reclaimable_idle_bytes > 0
+            && snap
+                .other_active_bytes
+                .saturating_add(snap.reclaimable_idle_bytes)
                 .saturating_add(incoming_bytes)
                 > budget_cap;
         Ok(needs_retire_idle)
     }
 
-    /// Retire least-recently-used idle standalone `cozy-llama` sessions on lanes other than
-    /// `exclude_start` until `other_active + other_idle + needed_bytes <= budget_cap`.
+    /// Retire conflicting or least-recently-used reclaimable idle sessions (same-lane
+    /// different-env sessions first, then other-lane idle `cozy-llama` and idle retained-cache
+    /// sessions) until `other_active + reclaimable_idle + needed_bytes <= budget_cap`.
     /// Runs on worker threads (before spawning/loading an LLM session) so `dispatch()` stays
     /// strictly non-blocking.
     ///
@@ -1314,37 +1395,51 @@ impl Pool {
     pub(super) fn retire_idle_cozy_llama_on_other_lanes(
         &self,
         exclude_start: usize,
-        budget_cap: u64,
+        incoming_env: Option<&str>,
         needed_bytes: u64,
+        owns_lane_exclusively: bool,
         mut receiving_grant: Option<&mut crate::scheduler::host_budget::HostRamGrant>,
         target_grant_bytes: u64,
     ) {
+        let budget_cap = self.host_budget().total_budget_bytes();
         loop {
             let victim = {
                 let mut sessions = self.sessions.lock().unwrap();
                 let active = self.active_llm_lanes.lock().unwrap();
+                let free_devices: std::collections::HashSet<usize> =
+                    self.allocations.free_devices().into_iter().collect();
                 let other_active_llm: u64 = active
                     .iter()
                     .filter(|&(&s, _)| s != exclude_start)
                     .map(|(_, e)| e.host_bytes)
                     .fold(0u64, u64::saturating_add);
-                let mut other_idle = 0u64;
-                let mut other_idle_leased = 0u64;
+                let mut reclaimable_idle = 0u64;
+                let mut reclaimable_idle_leased = 0u64;
                 for s in sessions.values() {
-                    if s.start != exclude_start
-                        && !active.contains_key(&s.start)
-                        && s.llm_host_bytes > 0
-                    {
-                        other_idle = other_idle.saturating_add(s.llm_host_bytes);
-                        if let Some(ref lease) = s.retained_host_lease {
-                            other_idle_leased =
-                                other_idle_leased.saturating_add(lease.granted_bytes());
-                        }
+                    if !Self::is_reclaimable_idle_for_llm(
+                        s,
+                        exclude_start,
+                        incoming_env,
+                        &active,
+                        &free_devices,
+                        owns_lane_exclusively,
+                    ) {
+                        continue;
                     }
+                    let lease_bytes = s
+                        .retained_host_lease
+                        .as_ref()
+                        .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes);
+                    reclaimable_idle =
+                        reclaimable_idle.saturating_add(s.llm_host_bytes.max(lease_bytes));
+                    reclaimable_idle_leased = reclaimable_idle_leased.saturating_add(lease_bytes);
                 }
-                let same_lane_leased: u64 = sessions
+                let same_env_leased: u64 = sessions
                     .values()
-                    .filter(|s| s.start == exclude_start)
+                    .filter(|s| {
+                        s.start == exclude_start
+                            && incoming_env.is_none_or(|env| s.env == env)
+                    })
                     .filter_map(|s| s.retained_host_lease.as_ref())
                     .map(crate::scheduler::host_budget::HostRamGrant::granted_bytes)
                     .fold(0u64, u64::saturating_add);
@@ -1355,11 +1450,11 @@ impl Pool {
                     .host_budget()
                     .reserved_bytes()
                     .saturating_sub(receiver_leased)
-                    .saturating_sub(same_lane_leased)
-                    .saturating_sub(other_idle_leased);
+                    .saturating_sub(same_env_leased)
+                    .saturating_sub(reclaimable_idle_leased);
                 let other_active = other_active_llm.max(other_non_reclaimable);
                 if other_active
-                    .saturating_add(other_idle)
+                    .saturating_add(reclaimable_idle)
                     .saturating_add(needed_bytes)
                     <= budget_cap
                 {
@@ -1368,11 +1463,16 @@ impl Pool {
                 let victim_key = sessions
                     .iter()
                     .filter(|(_, s)| {
-                        s.start != exclude_start
-                            && !active.contains_key(&s.start)
-                            && s.llm_host_bytes > 0
+                        Self::is_reclaimable_idle_for_llm(
+                            s,
+                            exclude_start,
+                            incoming_env,
+                            &active,
+                            &free_devices,
+                            owns_lane_exclusively,
+                        )
                     })
-                    .min_by_key(|(_, s)| s.used)
+                    .min_by_key(|(_, s)| (s.start != exclude_start, s.llm_host_bytes == 0, s.used))
                     .map(|(k, _)| k.clone());
                 victim_key.and_then(|k| sessions.remove(&k))
             };
@@ -1381,11 +1481,16 @@ impl Pool {
             let birth = stale.executor.birth.clone();
             let env = stale.env.clone();
             let stale_start = stale.start;
-            let freed_host_bytes = stale.llm_host_bytes;
             let stale_lease = stale.retained_host_lease.take();
+            let stale_lease_bytes = stale_lease
+                .as_ref()
+                .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes);
+            let freed_host_bytes = stale.llm_host_bytes.max(stale_lease_bytes);
             let _ = self.terminate_session_executor(
                 stale.executor,
-                &format!("retiring idle cozy-llama {env} on GPU {stale_start} for node host-RAM budget"),
+                &format!(
+                    "retiring idle executor {env} on GPU {stale_start} for node host-RAM budget"
+                ),
             );
             // Release or atomically transfer the victim's host-RAM lease ONLY AFTER the process exits.
             if let Some(lease) = stale_lease {
@@ -1406,6 +1511,13 @@ impl Pool {
                 "incoming_host_bytes": needed_bytes,
             }));
         }
+        // If reclaimable idle sessions exited concurrently or held zero retained lease, top up
+        // `receiving_grant` (bounded by available budget, or force-reserved if sole).
+        if let Some(receiver) = receiving_grant.as_deref_mut() {
+            if target_grant_bytes > 0 && receiver.granted_bytes() < target_grant_bytes {
+                let _ = receiver.resize_up_to_or_force_sole(target_grant_bytes, true);
+            }
+        }
     }
 
     /// Atomically commit a node-wide `HostRamBudget` lease on `start` after its GPU permit has
@@ -1416,64 +1528,45 @@ impl Pool {
         start: usize,
         plan: &Plan,
         incoming_bytes: u64,
+        shared_on_lane: bool,
     ) -> Result<(crate::scheduler::host_budget::HostRamGrant, ActiveLlmGuard), Vec<usize>> {
         let budget_cap = self.host_budget().total_budget_bytes();
-        // Lock order: `self.sessions` -> `self.active_llm_lanes` -> `self.host_budget`.
+        // Lock order: `self.sessions` -> `self.active_llm_lanes` -> `self.allocations`/`self.host_budget`.
         let wait_lanes = {
             let sessions = self.sessions.lock().unwrap();
             let mut active = self.active_llm_lanes.lock().unwrap();
-            let mut other_active_llm_bytes = 0u64;
-            let mut matching_env_lanes = Vec::new();
-            let mut other_env_lanes = Vec::new();
-            for (&lane_start, entry) in active.iter() {
-                if lane_start == start {
-                    continue;
-                }
-                other_active_llm_bytes = other_active_llm_bytes.saturating_add(entry.host_bytes);
-                if entry.env == plan.executor {
-                    matching_env_lanes.push(lane_start);
-                } else {
-                    other_env_lanes.push(lane_start);
-                }
-            }
-            matching_env_lanes.extend(other_env_lanes);
-            let same_lane_retained = sessions
-                .get(&SessionKey::new(&plan.executor, start))
-                .and_then(|s| s.retained_host_lease.as_ref())
-                .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes);
-            let other_idle_reclaimable: u64 = sessions
-                .values()
-                .filter(|s| {
-                    s.start != start
-                        && !active.contains_key(&s.start)
-                        && s.llm_host_bytes > 0
-                })
-                .filter_map(|s| s.retained_host_lease.as_ref())
-                .map(crate::scheduler::host_budget::HostRamGrant::granted_bytes)
-                .fold(0u64, u64::saturating_add);
-            let total_reserved = self.host_budget().reserved_bytes();
-            let other_non_reclaimable = total_reserved
-                .saturating_sub(same_lane_retained)
-                .saturating_sub(other_idle_reclaimable);
-            let other_active_bytes = other_active_llm_bytes.max(other_non_reclaimable);
-            if other_active_bytes > 0
-                && other_active_bytes.saturating_add(incoming_bytes) > budget_cap
+            let snap = self.llm_host_ram_snapshot(
+                &sessions,
+                &active,
+                start,
+                &plan.executor,
+                !shared_on_lane,
+            );
+            if snap.other_active_bytes > 0
+                && snap.other_active_bytes.saturating_add(incoming_bytes) > budget_cap
             {
-                matching_env_lanes
+                snap.wait_lanes
             } else {
-                let delta_needed = incoming_bytes.saturating_sub(same_lane_retained);
-                let allow_force_sole = other_active_bytes == 0
-                    && other_idle_reclaimable == 0
-                    && same_lane_retained == 0;
-                let grant = match self
-                    .host_budget()
-                    .try_grant_exact(delta_needed, allow_force_sole)
-                {
+                let delta_needed = incoming_bytes.saturating_sub(snap.same_env_retained);
+                let allow_force_sole =
+                    snap.other_active_bytes == 0 && snap.reclaimable_idle_leased == 0;
+                let grant = match self.host_budget().try_grant_exact_for_lane(
+                    delta_needed,
+                    allow_force_sole,
+                    snap.same_env_lease_id,
+                ) {
                     Some(grant) => Some(grant),
-                    None if other_active_bytes == 0 && other_idle_reclaimable > 0 => {
+                    None if snap.reclaimable_idle_leased > 0
+                        && (snap.other_active_bytes == 0
+                            || self
+                                .host_budget()
+                                .available_bytes()
+                                .saturating_add(snap.reclaimable_idle_leased)
+                                >= delta_needed) =>
+                    {
                         // Reserve the full currently-available slice without exceeding budget;
-                        // `retire_idle_cozy_llama_on_other_lanes` will atomically transfer the
-                        // retired idle LLM's lease into this grant before spawning the worker.
+                        // `retire_idle_cozy_llama_on_other_lanes` will atomically transfer each
+                        // retired idle session's lease into this grant before spawning the worker.
                         Some(self.host_budget().grant_up_to(delta_needed))
                     }
                     None => None,
@@ -1501,7 +1594,7 @@ impl Pool {
                         },
                     ));
                 }
-                matching_env_lanes
+                snap.wait_lanes
             }
         };
         let wait_lanes = if wait_lanes.is_empty() {
@@ -2362,14 +2455,13 @@ mod tests {
                 .expect("cache idle qwen4 on gpu 1"),
             Disposition::Cached
         ));
-        let budget_cap = pool.host_budget().total_budget_bytes();
         let needed = pool.plan_llm_host_ram_bytes(&plan_qwen4, Some(&llm_exec));
         assert_eq!(
             pool.host_budget().reserved_bytes(),
             needed,
             "cached idle cozy-llama must keep its retained host RAM charged in HostRamBudget"
         );
-        pool.retire_idle_cozy_llama_on_other_lanes(0, budget_cap, needed, None, 0);
+        pool.retire_idle_cozy_llama_on_other_lanes(0, Some("env-qwen4"), needed, true, None, 0);
         assert!(
             idle_birth.ended().unwrap_or(false),
             "idle 23 GiB cozy-llama on GPU 1 must be retired before spawning on GPU 0 under 65 GiB host budget"
@@ -2620,5 +2712,161 @@ mod tests {
         );
         assert_eq!(pool.host_budget().available_bytes(), 48 * GIB);
         pool.stop().expect("stop pool");
+    }
+
+    #[test]
+    fn oversized_llm_never_deadlocks_without_active_siblings_and_still_defers_active_sibling() {
+        // Reproduce live `washuu` P0 deadlock (32 GiB host -> 24 GiB budget, incoming 45 GiB
+        // `qwen4/ask`): must proceed when idle (cold, warm same-env, idle different-env LLM,
+        // idle Strassen on same or other GPU), while still deferring when a sibling GPU is active.
+        const GIB: u64 = 1 << 30;
+        let llm_exec = crate::native_executor::NativeExecutor::Llm(std::path::PathBuf::from(
+            "/usr/local/bin/cozy-llama",
+        ));
+        let llm_plan = |name: &str, env: &str, weight_bytes: u64| {
+            let mut plan = test_plan(name, env, 1);
+            plan.slots.push(PlanSlot {
+                binding: executor_api::Binding {
+                    model_class: "CozyLlama".into(),
+                    snapshot: format!("sha256:{name}"),
+                    components: vec!["model".into()],
+                    ..Default::default()
+                },
+                lane: "q4_k_m".into(),
+                precision: "q4_k_m".into(),
+                selected_encoded_bytes: weight_bytes,
+                on_demand: false,
+                placeable: vec![],
+                adapted: None,
+                view: None,
+            });
+            plan
+        };
+        let place_llm = |pool: &Arc<Pool>,
+                         engine: &Engine,
+                         plan: &Plan,
+                         seq: u64,
+                         lane: Option<std::ops::Range<usize>>,
+                         claims: &mut Claims| {
+            pool.place_for_dispatch(
+                engine,
+                plan,
+                (Some(&RootKey::unscoped(seq)), None),
+                lane,
+                api::machine::RequestPriority::Interactive,
+                Some(&llm_exec),
+                claims,
+            )
+        };
+        let plan_qwen4 = llm_plan("qwen4-ask", "env-qwen4", 36 * GIB);
+        let plan_gemma4 = llm_plan("gemma4-ask", "env-gemma4", 10 * GIB);
+
+        // --- Single-GPU tight-RAM host (`washuu`: 1 GPU, 24 GiB budget, 45 GiB incoming) ---
+        let (dir1, pool1) = make_pool("0");
+        let eng1 = Engine::open(&dir1.path().join("exec"), pool1.store.clone()).expect("engine");
+        pool1.set_simulated_host_ram_bytes(32 * GIB, 20 * GIB);
+        let qwen4_needed = pool1.plan_llm_host_ram_bytes(&plan_qwen4, Some(&llm_exec));
+        assert_eq!(qwen4_needed, 45 * GIB);
+
+        // 1. Cold GPU 0.
+        let mut c = vec![None; 1];
+        let (gpu, p) = place_llm(&pool1, &eng1, &plan_qwen4, 1, None, &mut c)
+            .expect("cold oversized LLM must never deadlock");
+        assert_eq!((gpu, p.host_grant_bytes(), pool1.host_budget().reserved_bytes()), (0, 45 * GIB, 45 * GIB));
+        drop(p);
+
+        // 2. Warm same-env `cozy-llama` holding `retained_host_lease` (12 GiB < 45 GiB).
+        let mut warm = make_stub_session("env-qwen4", 0, 1, BTreeMap::from([("qwen4-ask".into(), Level::Gpu)]));
+        warm.llm_host_bytes = 12 * GIB;
+        assert!(matches!(pool1.keep_idle(&eng1, warm).unwrap(), Disposition::Cached));
+        let mut c = vec![None; 1];
+        let (gpu, mut p) = place_llm(&pool1, &eng1, &plan_qwen4, 2, None, &mut c)
+            .expect("warm same-env retained lease must never deadlock oversized LLM");
+        assert_eq!((gpu, p.host_grant_bytes(), pool1.host_budget().reserved_bytes()), (0, 33 * GIB, 45 * GIB));
+        let mut reused = pool1.sessions.lock().unwrap().remove(&SessionKey::new("env-qwen4", 0)).unwrap();
+        p.absorb_session_lease(reused.retained_host_lease.take().unwrap());
+        assert_eq!((p.host_grant_bytes(), pool1.host_budget().reserved_bytes()), (45 * GIB, 45 * GIB));
+        let _ = reused.executor.terminate();
+        drop(p);
+        assert_eq!(pool1.host_budget().reserved_bytes(), 0);
+
+        // 3. Idle different-env `cozy-llama` on GPU 0 (exact `PRO-33` -> `PRO-34` reproduction).
+        let mut other_llm = make_stub_session("env-gemma4", 0, 1, BTreeMap::from([("gemma4-ask".into(), Level::Gpu)]));
+        other_llm.llm_host_bytes = 12 * GIB;
+        let other_birth = other_llm.executor.birth.clone();
+        assert!(matches!(pool1.keep_idle(&eng1, other_llm).unwrap(), Disposition::Cached));
+        let mut c = vec![None; 1];
+        let (gpu, mut p) = place_llm(&pool1, &eng1, &plan_qwen4, 3, None, &mut c)
+            .expect("PRO-33 -> PRO-34 idle different-env cozy-llama on GPU 0 must never deadlock");
+        assert_eq!(gpu, 0);
+        pool1.retire_idle_cozy_llama_on_other_lanes(0, Some("env-qwen4"), qwen4_needed, true, p.host_grant.as_mut(), qwen4_needed);
+        assert!(other_birth.ended().unwrap_or(false));
+        assert_eq!((p.host_grant_bytes(), pool1.host_budget().reserved_bytes()), (45 * GIB, 45 * GIB));
+        drop(p);
+
+        // 4. Idle Strassen (`Level::Host`) session on GPU 0 holding retained lease.
+        let mut idle_s = make_stub_session("env-strassen", 0, 1, BTreeMap::from([("flux-a".into(), Level::Host)]));
+        idle_s.loaded_host_bytes.insert("flux-a".into(), 12 * GIB);
+        idle_s.last_host_ram_credit_bytes = Some(15 * GIB);
+        let s_birth = idle_s.executor.birth.clone();
+        assert!(matches!(pool1.keep_idle(&eng1, idle_s).unwrap(), Disposition::Cached));
+        let mut c = vec![None; 1];
+        let (gpu, mut p) = place_llm(&pool1, &eng1, &plan_qwen4, 4, None, &mut c)
+            .expect("idle Strassen Level::Host lease on GPU 0 must never deadlock");
+        assert_eq!(gpu, 0);
+        pool1.retire_idle_cozy_llama_on_other_lanes(0, Some("env-qwen4"), qwen4_needed, true, p.host_grant.as_mut(), qwen4_needed);
+        assert!(s_birth.ended().unwrap_or(false));
+        assert_eq!((p.host_grant_bytes(), pool1.host_budget().reserved_bytes()), (45 * GIB, 45 * GIB));
+        drop(p);
+        pool1.stop().expect("stop pool1");
+
+        // --- Multi-GPU tight-RAM host: reclaim idle GPU 1, but defer active GPU 1 ---
+        let (dir2, pool2) = make_pool("0,1");
+        let eng2 = Engine::open(&dir2.path().join("exec"), pool2.store.clone()).expect("engine");
+        pool2.set_simulated_host_ram_bytes(32 * GIB, 20 * GIB);
+
+        // 5. Idle `cozy-llama` on GPU 1 (`reclaimable_idle > 0`) -> GPU 0 proceeds & retires GPU 1.
+        let mut idle_gpu1 = make_stub_session("env-gemma4", 1, 1, BTreeMap::from([("gemma4-ask".into(), Level::Gpu)]));
+        idle_gpu1.llm_host_bytes = 12 * GIB;
+        let idle1_birth = idle_gpu1.executor.birth.clone();
+        assert!(matches!(pool2.keep_idle(&eng2, idle_gpu1).unwrap(), Disposition::Cached));
+        let mut c = vec![None; 2];
+        let (gpu, mut p) = place_llm(&pool2, &eng2, &plan_qwen4, 10, Some(0..1), &mut c)
+            .expect("idle cozy-llama on GPU 1 must be reclaimable for GPU 0");
+        assert_eq!(gpu, 0);
+        pool2.retire_idle_cozy_llama_on_other_lanes(0, Some("env-qwen4"), qwen4_needed, true, p.host_grant.as_mut(), qwen4_needed);
+        assert!(idle1_birth.ended().unwrap_or(false));
+        assert_eq!((p.host_grant_bytes(), pool2.host_budget().reserved_bytes()), (45 * GIB, 45 * GIB));
+        drop(p);
+
+        // 6. Idle Strassen caches on BOTH GPUs 0 & 1 (all GPUs idle) -> proceeds without deadlock.
+        for g in 0..2 {
+            let mut s = make_stub_session("env-strassen", g, 1, BTreeMap::from([("flux-a".into(), Level::Host)]));
+            s.loaded_host_bytes.insert("flux-a".into(), 10 * GIB);
+            s.last_host_ram_credit_bytes = Some(12 * GIB);
+            assert!(matches!(pool2.keep_idle(&eng2, s).unwrap(), Disposition::Cached));
+        }
+        let mut c = vec![None; 2];
+        let (gpu, mut p) = place_llm(&pool2, &eng2, &plan_qwen4, 11, None, &mut c)
+            .expect("all-idle Strassen caches across 2 GPUs must not deadlock LLM");
+        pool2.retire_idle_cozy_llama_on_other_lanes(gpu, Some("env-qwen4"), qwen4_needed, true, p.host_grant.as_mut(), qwen4_needed);
+        assert_eq!((p.host_grant_bytes(), pool2.host_budget().reserved_bytes()), (45 * GIB, 45 * GIB));
+        drop(p);
+
+        // 7. GPU 1 actively executing another LLM (`other_active_bytes > 0`) -> MUST still defer.
+        let mut c = vec![None; 2];
+        let (g1, active_gemma) = place_llm(&pool2, &eng2, &plan_gemma4, 12, None, &mut c)
+            .expect("active sibling LLM admitted on GPU 1");
+        assert_eq!(g1, 1);
+        let mut c_defer = vec![None; 2];
+        assert!(
+            place_llm(&pool2, &eng2, &plan_qwen4, 13, None, &mut c_defer).is_none(),
+            "oversized LLM must defer while GPU 1 is actively executing another LLM"
+        );
+        assert_eq!(c_defer[1].as_ref(), Some(&RootKey::unscoped(13)));
+        assert_eq!(c_defer[0], None);
+        drop(active_gemma);
+        assert_eq!(pool2.host_budget().reserved_bytes(), 0);
+        pool2.stop().expect("stop pool2");
     }
 }

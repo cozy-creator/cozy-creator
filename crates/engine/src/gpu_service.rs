@@ -1554,6 +1554,10 @@ impl Permit {
         self.token.hint();
     }
 
+    pub(crate) fn is_shared_interactive(&self) -> bool {
+        self.token.is_shared_interactive()
+    }
+
     pub(crate) fn host_grant_job_id(&self) -> Option<crate::scheduler::JobId> {
         self.host_grant
             .as_ref()
@@ -4819,7 +4823,7 @@ impl Pool {
                 continue;
             };
             if incoming_llm_host_bytes > 0 {
-                match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
+                match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes, false) {
                     Ok((grant, active_llm)) => {
                         permit.host_grant = Some(grant);
                         permit.desired_host_bytes = incoming_llm_host_bytes;
@@ -5013,7 +5017,12 @@ impl Pool {
             if let Some(token) = self.allocations.call_shared_interactive(root, device, headroom) {
                 let (host_grant, desired_host_bytes, is_llm, active_llm) =
                     if incoming_llm_host_bytes > 0 {
-                        match self.commit_llm_host_lease(device, plan, incoming_llm_host_bytes) {
+                        match self.commit_llm_host_lease(
+                            device,
+                            plan,
+                            incoming_llm_host_bytes,
+                            true,
+                        ) {
                             Ok((grant, guard)) => {
                                 (Some(grant), incoming_llm_host_bytes, true, Some(guard))
                             }
@@ -5146,7 +5155,7 @@ impl Pool {
             }
             if let Some(token) = token {
                 if incoming_llm_host_bytes > 0 {
-                    match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
+                    match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes, false) {
                         Ok((grant, active_llm)) => {
                             placed = Some((
                                 *start,
@@ -5163,6 +5172,14 @@ impl Pool {
                         }
                         Err(wait_lanes) => {
                             drop(token);
+                            tracing::info!(
+                                root = root.map_or(0, |r| r.seq),
+                                candidate_gpu = *start,
+                                active_llm_gpus = ?wait_lanes,
+                                incoming_host_mib = incoming_llm_host_bytes >> 20,
+                                budget_mib = self.host_budget.total_budget_bytes() >> 20,
+                                "host-ram-bound: deferring concurrent cozy-llama spawn at lease commit (MG-1, D2)"
+                            );
                             for lane_start in wait_lanes {
                                 if !host_ram_wait_lanes.contains(&lane_start) {
                                     host_ram_wait_lanes.push(lane_start);
@@ -5549,6 +5566,20 @@ impl Pool {
                 session
             }
             None => {
+                let llm_host_bytes =
+                    self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
+                if llm_host_bytes > 0 {
+                    let owns_lane_exclusively =
+                        permit.as_deref().is_none_or(|p| !p.is_shared_interactive());
+                    self.retire_idle_cozy_llama_on_other_lanes(
+                        start,
+                        Some(&plan.executor),
+                        llm_host_bytes,
+                        owns_lane_exclusively,
+                        permit.as_deref_mut().and_then(|p| p.host_grant.as_mut()),
+                        llm_host_bytes,
+                    );
+                }
                 if let Some(permit) = permit.as_deref_mut() {
                     permit.refresh_host_grant_if_short();
                 }
@@ -6191,10 +6222,13 @@ impl Pool {
                 let llm_host_bytes =
                     self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
                 if llm_host_bytes > 0 {
+                    let owns_lane_exclusively =
+                        permit.as_deref().is_none_or(|p| !p.is_shared_interactive());
                     self.retire_idle_cozy_llama_on_other_lanes(
                         start,
-                        self.host_budget.total_budget_bytes(),
+                        Some(&plan.executor),
                         llm_host_bytes,
+                        owns_lane_exclusively,
                         permit.as_deref_mut().and_then(|p| p.host_grant.as_mut()),
                         llm_host_bytes,
                     );
@@ -6540,10 +6574,13 @@ impl Pool {
         let llm_host_bytes =
             self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
         if llm_host_bytes > 0 {
+            let owns_lane_exclusively =
+                permit.as_deref().is_none_or(|p| !p.is_shared_interactive());
             self.retire_idle_cozy_llama_on_other_lanes(
                 start,
-                self.host_budget.total_budget_bytes(),
+                Some(&plan.executor),
                 llm_host_bytes,
+                owns_lane_exclusively,
                 permit.as_deref_mut().and_then(|p| p.host_grant.as_mut()),
                 llm_host_bytes,
             );

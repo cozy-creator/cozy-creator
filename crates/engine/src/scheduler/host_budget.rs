@@ -300,15 +300,35 @@ impl HostRamBudget {
         bytes: u64,
         allow_force_if_sole: bool,
     ) -> Option<HostRamGrant> {
+        self.try_grant_exact_for_lane(bytes, allow_force_if_sole, None)
+    }
+
+    /// Variant of [`Self::try_grant_exact`] that excludes `exempt_job_id` (an idle same-lane
+    /// retained lease that the caller is about to absorb) when checking whether no other
+    /// reservations exist for `allow_force_if_sole`.
+    pub(crate) fn try_grant_exact_for_lane(
+        self: &Arc<Self>,
+        bytes: u64,
+        allow_force_if_sole: bool,
+        exempt_job_id: Option<JobId>,
+    ) -> Option<HostRamGrant> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let other_reserved = state
+        let total_reserved = state
             .reserved_by_job
             .values()
             .copied()
             .fold(0u64, u64::saturating_add);
-        let available = state.total_budget_bytes.saturating_sub(other_reserved);
-        if bytes > available && !(allow_force_if_sole && other_reserved == 0) {
-            return None;
+        let available = state.total_budget_bytes.saturating_sub(total_reserved);
+        if bytes > available {
+            let other_reserved = state
+                .reserved_by_job
+                .iter()
+                .filter(|&(&id, _)| Some(id) != exempt_job_id)
+                .map(|(_, &b)| b)
+                .fold(0u64, u64::saturating_add);
+            if !(allow_force_if_sole && other_reserved == 0) {
+                return None;
+            }
         }
         let job_id = self.alloc_job_id();
         state.reserved_by_job.insert(job_id, bytes);
@@ -584,5 +604,44 @@ mod tests {
         assert!(next.split_retained(0, false).is_none());
         assert_eq!(budget.reserved_bytes(), 0);
         assert_eq!(budget.available_bytes(), 48 * GIB);
+    }
+
+    #[test]
+    fn try_grant_exact_for_lane_force_allows_sole_same_lane_retained_but_blocks_siblings() {
+        let budget = Arc::new(HostRamBudget::new(24 * GIB));
+
+        // Retained warm lease on the sole lane holds 12 GiB; next same-lane job needs 44 GiB
+        // (delta = 32 GiB > remaining 12 GiB). Exempting its own retained lease allows force-sole.
+        let retained = budget
+            .try_grant_exact(12 * GIB, false)
+            .expect("initial retained lease");
+        assert!(
+            budget.try_grant_exact(32 * GIB, true).is_none(),
+            "without exempting the same-lane retained lease, try_grant_exact treats it as another holder"
+        );
+        let mut delta = budget
+            .try_grant_exact_for_lane(32 * GIB, true, Some(retained.job_id()))
+            .expect("sole lane force-grant must succeed when only its own retained lease exists");
+        assert_eq!(delta.granted_bytes(), 32 * GIB);
+        assert_eq!(budget.reserved_bytes(), 44 * GIB);
+
+        // Atomically absorbing the retained lease keeps total reserved at 44 GiB with zero gap.
+        assert_eq!(delta.absorb(retained, 44 * GIB, true), 44 * GIB);
+        assert_eq!(budget.reserved_bytes(), 44 * GIB);
+        drop(delta);
+        assert_eq!(budget.reserved_bytes(), 0);
+
+        // When a sibling reservation ALSO exists, force-sole must STILL be refused.
+        let retained2 = budget.try_grant_exact(8 * GIB, false).unwrap();
+        let sibling = budget.try_grant_exact(8 * GIB, false).unwrap();
+        assert!(
+            budget
+                .try_grant_exact_for_lane(36 * GIB, true, Some(retained2.job_id()))
+                .is_none(),
+            "force-sole must fail when any non-exempt sibling reservation exists"
+        );
+        drop(sibling);
+        drop(retained2);
+        assert_eq!(budget.reserved_bytes(), 0);
     }
 }
