@@ -76,8 +76,10 @@ pub struct BenchJudgeArgs {
     #[arg(long, default_value_t = 0.0)]
     pub floor_ms: f64,
 
-    /// Allow bootstrapping a new SKU with zero prior baseline rows (still fails if any candidate cell failed).
-    #[arg(long)]
+    /// Allow bootstrapping a genuinely new SKU with zero prior baseline rows in the ledger
+    /// (still fails closed on empty candidate files, failed/OOMed rows, or missing/non-positive
+    /// timing measurements).
+    #[arg(long, visible_alias = "bootstrap-new-sku")]
     pub allow_empty_ledger: bool,
 
     /// Optional output path to write the structured JSON verdict (`bench-judge.json`).
@@ -162,10 +164,55 @@ impl LedgerRow {
         val.filter(|v| v.is_finite() && *v > 0.0)
     }
 
+    /// Return the first timing field explicitly present with a non-finite or non-positive value.
+    pub fn invalid_timing_field(&self) -> Option<(&'static str, f64)> {
+        for (name, val) in [
+            ("steady_ms", self.steady_ms),
+            ("warm_ms", self.warm_ms),
+            ("execution_ms", self.execution_ms),
+            ("total_ms", self.total_ms),
+        ] {
+            if let Some(v) = val
+                && (!v.is_finite() || v <= 0.0)
+            {
+                return Some((name, v));
+            }
+        }
+        None
+    }
+
     /// True if this row is clean enough to serve in a rolling baseline window.
     pub fn is_clean_baseline(&self) -> bool {
-        self.passed && !self.throttled && self.error.is_none() && self.primary_warm_ms().is_some()
+        self.passed
+            && !self.throttled
+            && self.error.is_none()
+            && normalize_cell_key(&self.cell).is_some()
+            && self.invalid_timing_field().is_none()
+            && self.primary_warm_ms().is_some()
     }
+}
+
+/// Normalize a benchmark workload/cell key for strict exact matching.
+///
+/// Canonical journey runs ([`extract_ledger_rows`] / `rows_from_summary`) key cells by journey ID
+/// (`J3`, `J6a`, `J6a:dit_2`, ...), whereas legacy `release-gate/ledger.py` rows without a `cell`
+/// field derive `<workload.package>/<workload.function>`. Keys are trimmed and validated as
+/// non-empty (and `<package>/<function>` keys require non-empty segments on both sides), while
+/// distinct key namespaces are NEVER silently skipped or aliased across each other.
+pub fn normalize_cell_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((pkg, func)) = trimmed.split_once('/') {
+        let pkg = pkg.trim();
+        let func = func.trim();
+        if pkg.is_empty() || func.is_empty() {
+            return None;
+        }
+        return Some(format!("{pkg}/{func}"));
+    }
+    Some(trimmed.to_owned())
 }
 
 /// Per-stage latency delta between baseline and candidate in milliseconds.
@@ -533,11 +580,17 @@ fn rows_from_summary(
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        // Canonical journey benchmark cell key (`J3`, `J6a`, ...). Legacy `release-gate/ledger.py`
+        // rows without an explicit `cell` field derive `<workload.package>/<workload.function>` in
+        // `parse_single_ledger_value`; `judge_warm_regression` enforces complete exact key-set
+        // coverage and fails closed if namespaces diverge.
+        let canonical_cell = normalize_cell_key(&j.id).unwrap_or_else(|| j.id.clone());
+
         out.push(LedgerRow {
             schema: BENCH_LEDGER_SCHEMA.to_owned(),
             timestamp_utc: ts.clone(),
             sku: sku.to_owned(),
-            cell: j.id.clone(),
+            cell: canonical_cell.clone(),
             git_sha: git_sha.clone(),
             tested_binary_sha256: tested_binary_sha256.clone(),
             engine_version: engine_version.clone(),
@@ -568,7 +621,7 @@ fn rows_from_summary(
                         schema: BENCH_LEDGER_SCHEMA.to_owned(),
                         timestamp_utc: ts.clone(),
                         sku: sku.to_owned(),
-                        cell: format!("{}:{sub_name}", j.id),
+                        cell: format!("{canonical_cell}:{sub_name}"),
                         git_sha: git_sha.clone(),
                         tested_binary_sha256: tested_binary_sha256.clone(),
                         engine_version: engine_version.clone(),
@@ -732,25 +785,37 @@ fn parse_ledger_jsonl_file(
 }
 
 /// Parse either a native `cozy.bench-ledger/1` row OR a legacy `release-gate/ledger.py` row.
+///
+/// Workload key resolution:
+/// - Native journey rows provide `cell` (e.g. `"J3"`, `"J6a"`, `"J6a:dit_2"`).
+/// - Legacy `release-gate/ledger.py` rows omit `cell` and instead encode
+///   `/workload/package` + `/workload/function`, normalized as `"<package>/<function>"`.
 fn parse_single_ledger_value(val: &Value, default_sku: &str) -> Option<LedgerRow> {
     if val.get("schema").and_then(Value::as_str) == Some(BENCH_LEDGER_SCHEMA)
-        && let Ok(row) = serde_json::from_value::<LedgerRow>(val.clone())
+        && let Ok(mut row) = serde_json::from_value::<LedgerRow>(val.clone())
     {
+        if let Some(norm) = normalize_cell_key(&row.cell) {
+            row.cell = norm;
+        }
         return Some(row);
     }
 
     let cell = val
         .get("cell")
         .and_then(Value::as_str)
-        .map(str::to_owned)
+        .and_then(normalize_cell_key)
         .or_else(|| {
-            let pkg = val.pointer("/workload/package").and_then(Value::as_str)?;
-            let func = val.pointer("/workload/function").and_then(Value::as_str)?;
-            Some(format!("{pkg}/{func}"))
+            let pkg = val.pointer("/workload/package").and_then(Value::as_str)?.trim();
+            let func = val.pointer("/workload/function").and_then(Value::as_str)?.trim();
+            if pkg.is_empty() || func.is_empty() {
+                return None;
+            }
+            normalize_cell_key(&format!("{pkg}/{func}"))
         })?;
     let sku = val
         .get("sku")
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(default_sku)
         .to_owned();
@@ -766,21 +831,25 @@ fn parse_single_ledger_value(val: &Value, default_sku: &str) -> Option<LedgerRow
         val.pointer("/phases/steady_s")
             .and_then(Value::as_f64)
             .map(|s| s * 1000.0)
+            .filter(|v| v.is_finite() && *v > 0.0)
     });
     let warm_ms = json_f64(val, "warm_ms").or_else(|| {
         val.pointer("/warm/warm_ms")
             .and_then(Value::as_f64)
             .or_else(|| val.pointer("/warm/steady_ms").and_then(Value::as_f64))
+            .filter(|v| v.is_finite() && *v > 0.0)
     });
     let execution_ms = json_f64(val, "execution_ms").or_else(|| {
         val.pointer("/phases/execution_s")
             .and_then(Value::as_f64)
             .map(|s| s * 1000.0)
+            .filter(|v| v.is_finite() && *v > 0.0)
     });
     let total_ms = json_f64(val, "total_ms").or_else(|| {
         val.pointer("/phases/total_s")
             .and_then(Value::as_f64)
             .map(|s| s * 1000.0)
+            .filter(|v| v.is_finite() && *v > 0.0)
     });
     let sm_mhz = json_f64(val, "sm_mhz")
         .or_else(|| val.pointer("/host/sm_mhz_mean").and_then(Value::as_f64))
@@ -892,7 +961,19 @@ fn parse_baseline_cells_json(val: &Value, default_sku: &str) -> Option<Vec<Ledge
 }
 
 /// Judge candidate benchmark rows against historical baseline ledger rows using the rolling
-/// median window and fail-loud warm latency regression ceiling (default `10.0%`).
+/// median window and fail-closed warm latency regression ceiling (default `10.0%`).
+///
+/// Fail-closed coverage & bootstrap contract:
+/// - Empty candidate inputs ALWAYS fail — even when `allow_empty_ledger` (`--bootstrap-new-sku`)
+///   is enabled.
+/// - Every candidate row MUST carry a valid non-empty cell key, `passed == true`, zero OOM errors,
+///   and a valid positive finite latency measurement.
+/// - `BOOTSTRAP` is permitted ONLY when `allow_empty_ledger == true` AND the ledger contains ZERO
+///   prior clean baseline rows for `sku` (a genuinely new SKU) AND all candidate rows are valid.
+/// - Whenever the ledger already has clean baseline rows for `sku`, complete coverage is enforced
+///   in BOTH directions: any expected baseline cell missing from the candidate AND any candidate
+///   cell without a matching baseline entry (e.g., renamed cell or legacy `<package>/<function>`
+///   vs journey-ID key mismatch) fails closed rather than silently skipping or bootstrapping.
 pub fn judge_warm_regression(
     baseline_rows: &[LedgerRow],
     candidate_rows: &[LedgerRow],
@@ -908,37 +989,171 @@ pub fn judge_warm_regression(
     } else {
         DEFAULT_MAX_REGRESSION_PCT
     };
+    let filter_sku = sku.trim();
+    let sku_matches = |row_sku: &str| {
+        filter_sku.is_empty()
+            || filter_sku.eq_ignore_ascii_case("unknown")
+            || row_sku.trim().is_empty()
+            || row_sku.trim().eq_ignore_ascii_case(filter_sku)
+    };
 
-    // Group clean baseline rows by cell preserving chronological order.
+    // Group clean baseline rows for this SKU by normalized cell key preserving chronological order.
     let mut base_by_cell: BTreeMap<String, Vec<&LedgerRow>> = BTreeMap::new();
     for row in baseline_rows {
-        if row.is_clean_baseline() {
-            base_by_cell.entry(row.cell.clone()).or_default().push(row);
+        if !sku_matches(&row.sku) || !row.is_clean_baseline() {
+            continue;
         }
-    }
-
-    // Index candidate rows by cell (latest row wins if duplicate cell names exist).
-    let mut cand_by_cell: BTreeMap<String, &LedgerRow> = BTreeMap::new();
-    for row in candidate_rows {
-        cand_by_cell.insert(row.cell.clone(), row);
+        if let Some(cell) = normalize_cell_key(&row.cell) {
+            base_by_cell.entry(cell).or_default().push(row);
+        }
     }
 
     let mut failures = Vec::new();
     let mut outcomes = Vec::new();
 
-    // First, any candidate cell that explicitly failed or OOMed ALWAYS fails loudly.
-    for row in candidate_rows {
+    // Empty candidate inputs ALWAYS fail closed, even under `--allow-empty-ledger` / `--bootstrap-new-sku`.
+    if candidate_rows.is_empty() {
+        let msg = format!(
+            "candidate contains 0 benchmark rows for sku={sku} (empty candidate cannot pass or bootstrap)"
+        );
+        return BenchJudgeReport {
+            schema: BENCH_JUDGE_SCHEMA.to_owned(),
+            verdict: "FAIL".to_owned(),
+            passed: false,
+            sku: sku.to_owned(),
+            max_regression_pct: limit_pct,
+            rolling_window: window,
+            evaluated_cells: 0,
+            passed_cells: 0,
+            failed_cells: 0,
+            summary: format!("bench-judge FAILED: {msg}"),
+            failures: vec![msg],
+            cells: outcomes,
+        };
+    }
+
+    // Validate EVERY candidate row (valid cell key, passed/no-OOM, valid positive finite timing)
+    // and index by normalized cell key (latest row wins if duplicate cell names exist).
+    let mut cand_by_cell: BTreeMap<String, &LedgerRow> = BTreeMap::new();
+    for (idx, row) in candidate_rows.iter().enumerate() {
+        let cell_label = match normalize_cell_key(&row.cell) {
+            Some(norm) => {
+                cand_by_cell.insert(norm.clone(), row);
+                norm
+            }
+            None => {
+                failures.push(format!(
+                    "candidate row #{idx}: empty or invalid workload/cell key {:?}",
+                    row.cell
+                ));
+                format!("<invalid-row-{idx}>")
+            }
+        };
         if !row.passed || is_oom_error(row.error.as_deref()) {
-            let reason = format!(
-                "{}: candidate cell failed/OOMed ({})",
-                row.cell,
+            failures.push(format!(
+                "{cell_label}: candidate cell failed/OOMed ({})",
                 row.error.as_deref().unwrap_or("passed=false")
-            );
-            failures.push(reason);
+            ));
+        }
+        if let Some((field, bad_val)) = row.invalid_timing_field() {
+            failures.push(format!(
+                "{cell_label}: candidate cell has invalid non-positive timing `{field}`={bad_val}"
+            ));
+        } else if row.primary_warm_ms().is_none() {
+            failures.push(format!(
+                "{cell_label}: candidate cell missing a valid positive timing measurement"
+            ));
         }
     }
 
-    // Evaluate every candidate cell that has clean historical baseline rows.
+    // Genuinely empty baseline for this SKU: allow BOOTSTRAP ONLY when explicitly requested AND
+    // all candidate rows are valid positive passing measurements.
+    if base_by_cell.is_empty() {
+        if !failures.is_empty() {
+            return BenchJudgeReport {
+                schema: BENCH_JUDGE_SCHEMA.to_owned(),
+                verdict: "FAIL".to_owned(),
+                passed: false,
+                sku: sku.to_owned(),
+                max_regression_pct: limit_pct,
+                rolling_window: window,
+                evaluated_cells: 0,
+                passed_cells: 0,
+                failed_cells: 0,
+                summary: format!(
+                    "bench-judge FAILED: {} candidate failure(s) with zero baseline rows",
+                    failures.len()
+                ),
+                failures,
+                cells: outcomes,
+            };
+        }
+        if allow_empty_ledger {
+            return BenchJudgeReport {
+                schema: BENCH_JUDGE_SCHEMA.to_owned(),
+                verdict: "BOOTSTRAP".to_owned(),
+                passed: true,
+                sku: sku.to_owned(),
+                max_regression_pct: limit_pct,
+                rolling_window: window,
+                evaluated_cells: 0,
+                passed_cells: 0,
+                failed_cells: 0,
+                failures: vec![],
+                cells: outcomes,
+                summary: format!(
+                    "bench-judge BOOTSTRAP: no prior clean ledger baseline rows for sku={sku}; {} candidate row(s) passed",
+                    candidate_rows.len()
+                ),
+            };
+        }
+        let msg = format!(
+            "no comparable baseline rows found in ledger for sku={sku} (pass --allow-empty-ledger / --bootstrap-new-sku only when bootstrapping a new SKU)"
+        );
+        return BenchJudgeReport {
+            schema: BENCH_JUDGE_SCHEMA.to_owned(),
+            verdict: "FAIL".to_owned(),
+            passed: false,
+            sku: sku.to_owned(),
+            max_regression_pct: limit_pct,
+            rolling_window: window,
+            evaluated_cells: 0,
+            passed_cells: 0,
+            failed_cells: 0,
+            summary: format!("bench-judge FAILED: {msg}"),
+            failures: vec![msg],
+            cells: outcomes,
+        };
+    }
+
+    // Complete expected coverage enforcement for SKUs with existing baseline history:
+    // NEVER silently skip missing expected baseline cells or renamed/unmatched candidate cells,
+    // and NEVER fall back to BOOTSTRAP when the SKU already has baseline rows in the ledger!
+    let missing_baseline_cells: Vec<&String> = base_by_cell
+        .keys()
+        .filter(|cell| !cand_by_cell.contains_key(*cell))
+        .collect();
+    const MAX_LISTED_MISSING: usize = 10;
+    for cell in missing_baseline_cells.iter().take(MAX_LISTED_MISSING) {
+        failures.push(format!(
+            "{cell}: expected baseline cell missing from candidate (incomplete coverage for sku={sku})"
+        ));
+    }
+    if missing_baseline_cells.len() > MAX_LISTED_MISSING {
+        failures.push(format!(
+            "{} additional baseline cell(s) missing from candidate for sku={sku} (check workload key compatibility: journey IDs vs legacy <package>/<function>)",
+            missing_baseline_cells.len() - MAX_LISTED_MISSING
+        ));
+    }
+    for cell in cand_by_cell.keys() {
+        if !base_by_cell.contains_key(cell) {
+            failures.push(format!(
+                "{cell}: candidate cell has no matching baseline in ledger for sku={sku} (renamed cell or incompatible workload key namespace)"
+            ));
+        }
+    }
+
+    // Evaluate every candidate cell that matches a clean historical baseline cell.
     for (cell, cand) in &cand_by_cell {
         let Some(history) = base_by_cell.get(cell) else {
             continue;
@@ -1047,65 +1262,13 @@ pub fn judge_warm_regression(
     let passed_cells = outcomes.iter().filter(|o| o.passed).count();
     let failed_cells = evaluated_cells - passed_cells;
 
-    if evaluated_cells == 0 {
-        if !failures.is_empty() {
-            return BenchJudgeReport {
-                schema: BENCH_JUDGE_SCHEMA.to_owned(),
-                verdict: "FAIL".to_owned(),
-                passed: false,
-                sku: sku.to_owned(),
-                max_regression_pct: limit_pct,
-                rolling_window: window,
-                evaluated_cells: 0,
-                passed_cells: 0,
-                failed_cells: 0,
-                summary: format!(
-                    "bench-judge FAILED: {} candidate failure(s) with zero baseline rows",
-                    failures.len()
-                ),
-                failures,
-                cells: outcomes,
-            };
-        }
-        if allow_empty_ledger {
-            return BenchJudgeReport {
-                schema: BENCH_JUDGE_SCHEMA.to_owned(),
-                verdict: "BOOTSTRAP".to_owned(),
-                passed: true,
-                sku: sku.to_owned(),
-                max_regression_pct: limit_pct,
-                rolling_window: window,
-                evaluated_cells: 0,
-                passed_cells: 0,
-                failed_cells: 0,
-                failures: vec![],
-                cells: outcomes,
-                summary: format!(
-                    "bench-judge BOOTSTRAP: no prior clean ledger baseline rows for sku={sku}; {} candidate row(s) passed",
-                    candidate_rows.len()
-                ),
-            };
-        }
-        let msg = format!(
-            "no comparable baseline rows found in ledger for sku={sku} (pass --allow-empty-ledger only when bootstrapping a new SKU)"
-        );
-        return BenchJudgeReport {
-            schema: BENCH_JUDGE_SCHEMA.to_owned(),
-            verdict: "FAIL".to_owned(),
-            passed: false,
-            sku: sku.to_owned(),
-            max_regression_pct: limit_pct,
-            rolling_window: window,
-            evaluated_cells: 0,
-            passed_cells: 0,
-            failed_cells: 0,
-            summary: format!("bench-judge FAILED: {msg}"),
-            failures: vec![msg],
-            cells: outcomes,
-        };
+    if evaluated_cells == 0 && failures.is_empty() {
+        failures.push(format!(
+            "0 benchmark cells were evaluated against baseline ledger for sku={sku}"
+        ));
     }
 
-    let overall_passed = failures.is_empty();
+    let overall_passed = failures.is_empty() && evaluated_cells > 0;
     let verdict = if overall_passed { "PASS" } else { "FAIL" }.to_owned();
     let summary = if overall_passed {
         format!(
@@ -1739,5 +1902,163 @@ mod tests {
             resolve_latest_rc_branch("aaaa\trefs/heads/master\nbbbb\trefs/tags/rc/0.29.0\n"),
             None
         );
+    }
+
+    #[test]
+    fn renamed_missing_cell_empty_candidate_and_invalid_timing_fail_closed() {
+        let mut h_j3 = make_row("J3", 100.0);
+        h_j3.sku = "rtx-5090".into();
+        let mut h_j6a = make_row("J6a", 100.0);
+        h_j6a.sku = "rtx-5090".into();
+        let history = vec![h_j3.clone(), h_j6a];
+
+        // 1. 25% slowdown on matched J6a -> FAIL.
+        let mut c_j6a_slow = make_row("J6a", 125.0);
+        c_j6a_slow.sku = "rtx-5090".into();
+        let matched = judge_warm_regression(
+            &history,
+            &[h_j3.clone(), c_j6a_slow],
+            "rtx-5090",
+            10.0,
+            10,
+            0.0,
+            false,
+        );
+        assert!(!matched.passed);
+        assert_eq!(matched.verdict, "FAIL");
+        assert_eq!(matched.evaluated_cells, 2);
+        assert_eq!(matched.failed_cells, 1);
+
+        // 2. Renaming the regressed cell (`J6a` -> `J6a-renamed`) MUST FAIL (complete coverage!).
+        let mut c_j6a_renamed = make_row("J6a-renamed", 125.0);
+        c_j6a_renamed.sku = "rtx-5090".into();
+        let partial = judge_warm_regression(
+            &history,
+            &[h_j3.clone(), c_j6a_renamed.clone()],
+            "rtx-5090",
+            10.0,
+            10,
+            0.0,
+            false,
+        );
+        assert!(!partial.passed, "renamed/missing cell must never silently PASS");
+        assert_eq!(partial.verdict, "FAIL");
+        assert!(
+            partial.failures.iter().any(|f| f.contains("J6a") && f.contains("missing")),
+            "expected missing baseline cell failure, got: {:?}",
+            partial.failures
+        );
+        assert!(
+            partial
+                .failures
+                .iter()
+                .any(|f| f.contains("J6a-renamed") && f.contains("no matching baseline")),
+            "expected unmatched candidate cell failure, got: {:?}",
+            partial.failures
+        );
+
+        // 3. Disjoint candidate against non-empty SKU history MUST FAIL even with bootstrap enabled!
+        let disjoint_boot = judge_warm_regression(
+            &history,
+            &[c_j6a_renamed],
+            "rtx-5090",
+            10.0,
+            10,
+            0.0,
+            true,
+        );
+        assert!(
+            !disjoint_boot.passed,
+            "existing SKU with non-empty baseline must not silently bootstrap on renamed cells"
+        );
+        assert_eq!(disjoint_boot.verdict, "FAIL");
+
+        // 4. Legacy `<package>/<function>` ledger for `rtx-5090` vs journey IDs `J3`/`J6a` -> FAIL
+        //    even when `allow_empty_ledger == true` (incompatible workload key namespaces).
+        let mut legacy_row = make_row("qwen-image-2/image", 1200.0);
+        legacy_row.sku = "rtx-5090".into();
+        let legacy_mismatch = judge_warm_regression(
+            &[legacy_row],
+            &[h_j3.clone()],
+            "rtx-5090",
+            10.0,
+            10,
+            0.0,
+            true,
+        );
+        assert!(!legacy_mismatch.passed);
+        assert_eq!(legacy_mismatch.verdict, "FAIL");
+
+        // 5. Empty candidate (`[]`) MUST ALWAYS FAIL — even with `--bootstrap-new-sku` /
+        //    `--allow-empty-ledger` on both non-empty and empty ledgers!
+        let empty_with_history =
+            judge_warm_regression(&history, &[], "rtx-5090", 10.0, 10, 0.0, true);
+        assert!(!empty_with_history.passed);
+        assert_eq!(empty_with_history.verdict, "FAIL");
+
+        let empty_with_empty_ledger =
+            judge_warm_regression(&[], &[], "b300-new", 10.0, 10, 0.0, true);
+        assert!(!empty_with_empty_ledger.passed);
+        assert_eq!(empty_with_empty_ledger.verdict, "FAIL");
+        assert!(
+            empty_with_empty_ledger
+                .failures
+                .iter()
+                .any(|f| f.contains("0 benchmark rows")),
+            "got: {:?}",
+            empty_with_empty_ledger.failures
+        );
+
+        // 6. Invalid / non-positive timing rows MUST FAIL even during bootstrap!
+        let mut zero_timing = make_row("J3", 100.0);
+        zero_timing.sku = "b300-new".into();
+        zero_timing.warm_ms = Some(0.0);
+        zero_timing.execution_ms = None;
+        zero_timing.total_ms = None;
+        let bad_boot = judge_warm_regression(&[], &[zero_timing], "b300-new", 10.0, 10, 0.0, true);
+        assert!(!bad_boot.passed);
+        assert_eq!(bad_boot.verdict, "FAIL");
+
+        // 7. Genuinely new SKU (no prior baseline rows for `b300-new`, even if ledger holds
+        //    rows for `rtx-5090`) with valid positive candidate rows -> BOOTSTRAP!
+        let mut valid_new_sku = make_row("J3", 95.0);
+        valid_new_sku.sku = "b300-new".into();
+        let valid_boot =
+            judge_warm_regression(&history, &[valid_new_sku], "b300-new", 10.0, 10, 0.0, true);
+        assert!(valid_boot.passed, "got: {:?}", valid_boot.failures);
+        assert_eq!(valid_boot.verdict, "BOOTSTRAP");
+
+        // 8. CLI round-trip with empty candidate JSON `[]` and `--allow-empty-ledger` -> EXIT FAILURE + FAIL verdict file!
+        let tmp = tempfile::tempdir().unwrap();
+        let empty_cand_path = tmp.path().join("empty.json");
+        std::fs::write(&empty_cand_path, "[]").unwrap();
+        let history_path = tmp.path().join("history.json");
+        std::fs::write(&history_path, serde_json::to_string(&history).unwrap()).unwrap();
+        let empty_out = tmp.path().join("empty-verdict.json");
+        let empty_code = run_bench_judge(&BenchJudgeArgs {
+            ledger: history_path,
+            candidate: empty_cand_path,
+            sku: Some("rtx-5090".into()),
+            max_regression_pct: 10.0,
+            rolling_window: 10,
+            floor_ms: 0.0,
+            allow_empty_ledger: true,
+            out: Some(empty_out.clone()),
+        });
+        assert_eq!(empty_code, ExitCode::FAILURE);
+        let empty_rep: BenchJudgeReport =
+            serde_json::from_slice(&std::fs::read(&empty_out).unwrap()).unwrap();
+        assert!(!empty_rep.passed);
+        assert_eq!(empty_rep.verdict, "FAIL");
+
+        // 9. Workload key normalization trims whitespace and rejects empty/malformed keys.
+        assert_eq!(normalize_cell_key("  J3  ").as_deref(), Some("J3"));
+        assert_eq!(
+            normalize_cell_key(" qwen-image-2 / image ").as_deref(),
+            Some("qwen-image-2/image")
+        );
+        assert_eq!(normalize_cell_key("   "), None);
+        assert_eq!(normalize_cell_key("/image"), None);
+        assert_eq!(normalize_cell_key("qwen-image-2/"), None);
     }
 }

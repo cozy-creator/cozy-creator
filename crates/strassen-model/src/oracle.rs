@@ -156,6 +156,10 @@ pub struct TapRecorder {
     samples: Vec<TapSample>,
     output_digest: Option<String>,
     decoded_rgb: Option<Vec<u8>>,
+    width: Option<u32>,
+    height: Option<u32>,
+    frames: Option<u32>,
+    steps: Option<u32>,
 }
 
 impl Default for TapRecorder {
@@ -181,6 +185,10 @@ impl TapRecorder {
             samples: Vec::new(),
             output_digest: None,
             decoded_rgb: None,
+            width: None,
+            height: None,
+            frames: None,
+            steps: None,
         }
     }
 
@@ -233,6 +241,22 @@ impl TapRecorder {
         self.decoded_rgb = Some(rgb);
     }
 
+    /// Attach output spatial dimensions `(width, height)` for oracle identity verification.
+    pub fn set_dimensions(&mut self, width: u32, height: u32) {
+        self.width = Some(width);
+        self.height = Some(height);
+    }
+
+    /// Attach video frame count for oracle identity verification.
+    pub fn set_frames(&mut self, frames: u32) {
+        self.frames = Some(frames);
+    }
+
+    /// Attach denoising step count for oracle identity verification.
+    pub fn set_steps(&mut self, steps: u32) {
+        self.steps = Some(steps);
+    }
+
     pub fn samples(&self) -> &[TapSample] {
         &self.samples
     }
@@ -248,6 +272,10 @@ impl TapRecorder {
             model_id: model_id.into(),
             lane: lane.into(),
             seed,
+            width: self.width,
+            height: self.height,
+            frames: self.frames,
+            steps: self.steps,
             taps: self.samples.clone(),
             output_digest: self.output_digest.clone(),
             decoded_rgb: self.decoded_rgb.clone(),
@@ -261,6 +289,14 @@ pub struct OracleReport {
     pub model_id: String,
     pub lane: String,
     pub seed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
     pub taps: Vec<TapSample>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_digest: Option<String>,
@@ -269,6 +305,25 @@ pub struct OracleReport {
 }
 
 impl OracleReport {
+    /// Attach output spatial dimensions `(width, height)` to this report.
+    pub fn with_dimensions(mut self, width: u32, height: u32) -> Self {
+        self.width = Some(width);
+        self.height = Some(height);
+        self
+    }
+
+    /// Attach video frame count to this report.
+    pub fn with_frames(mut self, frames: u32) -> Self {
+        self.frames = Some(frames);
+        self
+    }
+
+    /// Attach denoising step count to this report.
+    pub fn with_steps(mut self, steps: u32) -> Self {
+        self.steps = Some(steps);
+        self
+    }
+
     pub fn to_json_pretty(&self) -> std::result::Result<String, serde_json::Error> {
         serde_json::to_string_pretty(self)
     }
@@ -368,13 +423,19 @@ fn psnr_u8(oracle: &[u8], candidate: &[u8]) -> f64 {
 
 /// Compare `candidate` against a pre-rewrite `oracle` report (`cr-420`).
 ///
-/// Fails loudly whenever:
-/// - tap count, tap names, shapes, or sketch lengths diverge;
-/// - any candidate tap contains NaN/Inf;
+/// Fails closed whenever:
+/// - `min_cosine` or `min_psnr` is non-finite;
+/// - report identity metadata (`model_id`, `lane`, `seed`, `width`, `height`, `frames`, `steps`)
+///   is missing (`model_id`/`lane`) or diverges between `oracle` and `candidate`;
+/// - `oracle.taps` or `candidate.taps` is empty (0 comparisons NEVER pass);
+/// - tap count, tap names, step indices, shapes, element counts, or sketch lengths diverge, or
+///   any tap has 0 elements;
+/// - any oracle or candidate tap contains NaN/Inf;
 /// - any tap's cosine similarity drops below `min_cosine` (e.g., flipped CFG sign / wrong mask);
 /// - any tap's PSNR drops below `min_psnr` (e.g., dropped quantization scale where cosine alone
 ///   would remain 1.0!);
-/// - decoded RGB PSNR (when present on both reports) drops below `min_psnr`.
+/// - decoded RGB buffer is empty, missing on candidate, length-mismatched, or drops below
+///   `min_psnr`.
 pub fn compare_against_oracle(
     oracle: &OracleReport,
     candidate: &OracleReport,
@@ -385,6 +446,87 @@ pub fn compare_against_oracle(
     let mut deltas = Vec::with_capacity(oracle.taps.len());
     let mut min_observed_cosine = 1.0_f64;
     let mut min_observed_psnr_db = f64::INFINITY;
+
+    if !min_cosine.is_finite() {
+        failures.push(format!("invalid non-finite min_cosine threshold: {min_cosine}"));
+    }
+    if !min_psnr.is_finite() {
+        failures.push(format!("invalid non-finite min_psnr threshold: {min_psnr}"));
+    }
+
+    // Report identity metadata verification (fail closed on empty or mismatched identity/settings).
+    let oracle_model = oracle.model_id.trim();
+    let candidate_model = candidate.model_id.trim();
+    if oracle_model.is_empty() || candidate_model.is_empty() {
+        failures.push(format!(
+            "missing non-empty model_id: oracle {:?} vs candidate {:?}",
+            oracle.model_id, candidate.model_id
+        ));
+    } else if oracle_model != candidate_model {
+        failures.push(format!(
+            "model_id mismatch: oracle {:?} vs candidate {:?}",
+            oracle.model_id, candidate.model_id
+        ));
+    }
+
+    let oracle_lane = oracle.lane.trim();
+    let candidate_lane = candidate.lane.trim();
+    if oracle_lane.is_empty() || candidate_lane.is_empty() {
+        failures.push(format!(
+            "missing non-empty lane: oracle {:?} vs candidate {:?}",
+            oracle.lane, candidate.lane
+        ));
+    } else if oracle_lane != candidate_lane {
+        failures.push(format!(
+            "lane mismatch: oracle {:?} vs candidate {:?}",
+            oracle.lane, candidate.lane
+        ));
+    }
+
+    if oracle.seed != candidate.seed {
+        failures.push(format!(
+            "seed mismatch: oracle {} vs candidate {}",
+            oracle.seed, candidate.seed
+        ));
+    }
+    if oracle.width != candidate.width {
+        failures.push(format!(
+            "width mismatch: oracle {:?} vs candidate {:?}",
+            oracle.width, candidate.width
+        ));
+    }
+    if oracle.height != candidate.height {
+        failures.push(format!(
+            "height mismatch: oracle {:?} vs candidate {:?}",
+            oracle.height, candidate.height
+        ));
+    }
+    if oracle.frames != candidate.frames {
+        failures.push(format!(
+            "frames mismatch: oracle {:?} vs candidate {:?}",
+            oracle.frames, candidate.frames
+        ));
+    }
+    if oracle.steps != candidate.steps {
+        failures.push(format!(
+            "steps mismatch: oracle {:?} vs candidate {:?}",
+            oracle.steps, candidate.steps
+        ));
+    }
+
+    // Fail closed when expected taps are empty (0 comparisons MUST NEVER pass).
+    if oracle.taps.is_empty() {
+        failures.push(
+            "oracle report contains 0 taps; parity comparison requires at least one expected tap"
+                .to_owned(),
+        );
+    }
+    if candidate.taps.is_empty() {
+        failures.push(
+            "candidate report contains 0 taps; parity comparison requires at least one candidate tap"
+                .to_owned(),
+        );
+    }
 
     if oracle.taps.len() != candidate.taps.len() {
         failures.push(format!(
@@ -399,23 +541,52 @@ pub fn compare_against_oracle(
             failures.push(format!("missing candidate tap[{idx}] `{}`", o_tap.name));
             continue;
         };
-        if o_tap.name != c_tap.name {
+        if o_tap.name.trim().is_empty() || o_tap.name != c_tap.name {
             failures.push(format!(
                 "tap[{idx}] name mismatch: oracle `{}` vs candidate `{}`",
                 o_tap.name, c_tap.name
             ));
             continue;
         }
-        if o_tap.shape != c_tap.shape || o_tap.sketch.len() != c_tap.sketch.len() {
+        if o_tap.step != c_tap.step {
             failures.push(format!(
-                "tap `{}` shape mismatch: oracle {:?} vs candidate {:?}",
-                o_tap.name, o_tap.shape, c_tap.shape
+                "tap `{}` step mismatch: oracle {:?} vs candidate {:?}",
+                o_tap.name, o_tap.step, c_tap.step
             ));
             continue;
         }
+        if o_tap.shape != c_tap.shape
+            || o_tap.numel != c_tap.numel
+            || o_tap.sketch.len() != c_tap.sketch.len()
+        {
+            failures.push(format!(
+                "tap `{}` shape mismatch: oracle {:?} (numel={}, sketch={}) vs candidate {:?} (numel={}, sketch={})",
+                o_tap.name,
+                o_tap.shape,
+                o_tap.numel,
+                o_tap.sketch.len(),
+                c_tap.shape,
+                c_tap.numel,
+                c_tap.sketch.len()
+            ));
+            continue;
+        }
+        if o_tap.numel == 0 || o_tap.sketch.is_empty() {
+            failures.push(format!(
+                "tap `{}` has 0 elements (empty tensor/sketch cannot prove parity)",
+                o_tap.name
+            ));
+            continue;
+        }
+        if o_tap.non_finite_count > 0 {
+            failures.push(format!(
+                "oracle tap `{}` contains {} non-finite value(s)",
+                o_tap.name, o_tap.non_finite_count
+            ));
+        }
         if c_tap.non_finite_count > 0 {
             failures.push(format!(
-                "tap `{}` contains {} non-finite value(s)",
+                "candidate tap `{}` contains {} non-finite value(s)",
                 c_tap.name, c_tap.non_finite_count
             ));
         }
@@ -457,7 +628,10 @@ pub fn compare_against_oracle(
 
     let decode_psnr_db = match (&oracle.decoded_rgb, &candidate.decoded_rgb) {
         (Some(o_rgb), Some(c_rgb)) => {
-            if o_rgb.len() != c_rgb.len() {
+            if o_rgb.is_empty() {
+                failures.push("decoded RGB buffer is empty".to_owned());
+                None
+            } else if o_rgb.len() != c_rgb.len() {
                 failures.push(format!(
                     "decoded RGB byte length mismatch: oracle {} vs candidate {}",
                     o_rgb.len(),
@@ -481,8 +655,19 @@ pub fn compare_against_oracle(
         _ => None,
     };
 
+    if deltas.is_empty() {
+        min_observed_cosine = 0.0;
+        min_observed_psnr_db = 0.0;
+        if failures.is_empty() {
+            failures.push(
+                "0 tap comparisons completed; parity comparison requires at least one compared tap"
+                    .to_owned(),
+            );
+        }
+    }
+
     let comparison = OracleComparison {
-        passed: failures.is_empty(),
+        passed: failures.is_empty() && !deltas.is_empty(),
         min_observed_cosine,
         min_observed_psnr_db,
         decode_psnr_db,
@@ -568,5 +753,117 @@ mod tests {
             .expect_err("dropped quant scale must fail oracle comparison via PSNR");
         assert!(!err_scale.comparison.passed);
         assert!(err_scale.comparison.min_observed_psnr_db < 40.0);
+    }
+
+    #[test]
+    fn oracle_fails_closed_on_empty_reports_identity_mismatch_and_perturbation() {
+        // Reproduces Codex `oracle_probe.rs`:
+        // 1. Two empty reports (0 comparisons) -> MUST FAIL CLOSED!
+        let empty_oracle = TapRecorder::disabled().to_report("m", "bf16", 1);
+        let empty_candidate = TapRecorder::disabled().to_report("m", "bf16", 1);
+        let err_empty = compare_against_oracle(&empty_oracle, &empty_candidate, 0.999, 40.0)
+            .expect_err("two empty oracle reports (0 comparisons) must fail closed");
+        assert!(!err_empty.comparison.passed);
+        assert!(err_empty.comparison.deltas.is_empty());
+        assert!(
+            err_empty
+                .comparison
+                .failures
+                .iter()
+                .any(|f| f.contains("0 taps")),
+            "expected empty-tap diagnostic, got: {:?}",
+            err_empty.comparison.failures
+        );
+
+        // 2. Identical values tagged with mismatched model / lane / seed -> MUST FAIL CLOSED!
+        let mut tap = TapRecorder::enabled();
+        tap.record_f32("reference", Some(0), vec![3], &[1.0, 2.0, 3.0]);
+        let report_a = tap.to_report("model-A", "bf16", 1);
+        let report_b = tap.to_report("model-B", "fp8", 2);
+        let err_identity = compare_against_oracle(&report_a, &report_b, 0.999, 40.0)
+            .expect_err("mismatched model_id/lane/seed must fail closed");
+        assert!(!err_identity.comparison.passed);
+        assert!(
+            err_identity
+                .comparison
+                .failures
+                .iter()
+                .any(|f| f.contains("model_id mismatch")),
+            "expected model_id mismatch: {:?}",
+            err_identity.comparison.failures
+        );
+        assert!(
+            err_identity
+                .comparison
+                .failures
+                .iter()
+                .any(|f| f.contains("lane mismatch")),
+            "expected lane mismatch: {:?}",
+            err_identity.comparison.failures
+        );
+        assert!(
+            err_identity
+                .comparison
+                .failures
+                .iter()
+                .any(|f| f.contains("seed mismatch")),
+            "expected seed mismatch: {:?}",
+            err_identity.comparison.failures
+        );
+
+        // 3. Individual metadata mismatches (model_id, lane, seed, dimensions, steps, tap step) -> FAIL!
+        assert!(compare_against_oracle(&report_a, &tap.to_report("model-B", "bf16", 1), 0.999, 40.0).is_err());
+        assert!(compare_against_oracle(&report_a, &tap.to_report("model-A", "fp8", 1), 0.999, 40.0).is_err());
+        assert!(compare_against_oracle(&report_a, &tap.to_report("model-A", "bf16", 2), 0.999, 40.0).is_err());
+        assert!(compare_against_oracle(&report_a, &tap.to_report("", "bf16", 1), 0.999, 40.0).is_err());
+
+        let sized_a = report_a.clone().with_dimensions(1024, 1024).with_steps(20);
+        let sized_wrong_dim = report_a.clone().with_dimensions(512, 512).with_steps(20);
+        let sized_wrong_steps = report_a.clone().with_dimensions(1024, 1024).with_steps(4);
+        assert!(compare_against_oracle(&sized_a, &sized_wrong_dim, 0.999, 40.0).is_err());
+        assert!(compare_against_oracle(&sized_a, &sized_wrong_steps, 0.999, 40.0).is_err());
+        assert!(compare_against_oracle(&sized_a, &report_a, 0.999, 40.0).is_err());
+
+        let mut wrong_step_tap = TapRecorder::enabled();
+        wrong_step_tap.record_f32("reference", Some(1), vec![3], &[1.0, 2.0, 3.0]);
+        let err_step = compare_against_oracle(
+            &report_a,
+            &wrong_step_tap.to_report("model-A", "bf16", 1),
+            0.999,
+            40.0,
+        )
+        .expect_err("mismatched tap step index must fail closed");
+        assert!(
+            err_step
+                .comparison
+                .failures
+                .iter()
+                .any(|f| f.contains("step mismatch"))
+        );
+
+        // 4. Empty tensor tap (0 elements) -> MUST FAIL CLOSED!
+        let mut zero_elem = TapRecorder::enabled();
+        zero_elem.record_f32("reference", Some(0), vec![0], &[]);
+        let zero_rep = zero_elem.to_report("model-A", "bf16", 1);
+        assert!(compare_against_oracle(&zero_rep, &zero_rep, 0.999, 40.0).is_err());
+
+        // 5. Intentional value perturbation -> MUST FAIL!
+        let mut neg = TapRecorder::enabled();
+        neg.record_f32("reference", Some(0), vec![3], &[-1.0, -2.0, -3.0]);
+        let bad = neg.to_report("model-A", "bf16", 1);
+        let err_neg = compare_against_oracle(&report_a, &bad, 0.999, 40.0)
+            .expect_err("intentional perturbation must fail");
+        assert!(!err_neg.comparison.passed);
+        assert!(err_neg.comparison.min_observed_cosine < 0.0);
+
+        // 6. Matched non-empty baseline vs candidate with matching identity/dimensions/steps -> PASS!
+        let sized_match = tap
+            .to_report("model-A", "bf16", 1)
+            .with_dimensions(1024, 1024)
+            .with_steps(20);
+        let ok = compare_against_oracle(&sized_a, &sized_match, 0.999, 40.0)
+            .expect("matched non-empty baseline and candidate must pass");
+        assert!(ok.passed);
+        assert_eq!(ok.deltas.len(), 1);
     }
 }
