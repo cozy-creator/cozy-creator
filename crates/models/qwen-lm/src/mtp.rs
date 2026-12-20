@@ -977,6 +977,15 @@ impl MtpSpeculativeDecoder {
     ) -> Result<MtpGenerationReport> {
         self.reset_stats();
         let mut cur_logits = session.prefill_prompt(ctx, model, bank, prompt_tokens)?;
+        let mut anchor = if self.is_enabled() && req.sampling == SamplingParams::greedy()
+            && req.draft_override.is_none() && session.session.decode.grammar.is_none()
+            && ctx.engine().is_cuda() && strassen::nn::has_ggml_ops(ctx) && bank.is_some()
+        {
+            Some(sample_canonical(&cur_logits, None, &session.session.decode.penalty_histogram,
+                &[], req.sampling, session.session.decode.pos_c))
+        } else {
+            None
+        };
         let mut generated = Vec::new();
         let mut stopped_on_eos = false;
         let mut stopped_on_overrun = false;
@@ -989,18 +998,18 @@ impl MtpSpeculativeDecoder {
                 .as_ref()
                 .and_then(|list| list.get(step_idx))
                 .map(Vec::as_slice);
-            let (step, next_logits) = self.step_from_logits(
-                ctx,
-                session,
-                model,
-                bank,
-                &cur_logits,
-                req.sampling,
-                req.eos_token_id,
-                ov,
-            )?;
+            let step = if let (Some(id), Some(weights)) = (anchor, bank) {
+                let (step, next) = self.step_greedy(ctx, session, model, weights, id, req.eos_token_id)?;
+                anchor = Some(next);
+                step
+            } else {
+                let (step, next) = self.step_from_logits(
+                    ctx, session, model, bank, &cur_logits, req.sampling, req.eos_token_id, ov,
+                )?;
+                cur_logits = next;
+                step
+            };
             step_idx += 1;
-            cur_logits = next_logits;
 
             let mut matched_stop = false;
             for (tok_idx, &tok) in step.committed_tokens.iter().enumerate() {

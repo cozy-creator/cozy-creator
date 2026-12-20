@@ -8291,13 +8291,13 @@ impl QwenDecodeSession {
             Prediction::Greedy(id) if (id as usize) < model.config.vocab_size => id,
             Prediction::Greedy(_) => return Err(Error::Config("invalid MTP anchor ID".into())),
             Prediction::Scores(prev_logits) => sample_canonical(
-            prev_logits,
-            mask0.as_ref(),
-            &self.session.decode.penalty_histogram,
-            &[],
-            params,
-            base_pos,
-        ),
+                prev_logits,
+                mask0.as_ref(),
+                &self.session.decode.penalty_histogram,
+                &[],
+                params,
+                base_pos,
+            ),
         };
 
         let tok0_stops = eos_token_id == Some(tok0)
@@ -8416,12 +8416,12 @@ impl QwenDecodeSession {
                 ids[j - 1]
             } else {
                 sample_canonical(
-                &verify_fwd.logits[j - 1],
-                plan.masks.get(j),
-                &self.session.decode.penalty_histogram,
-                &candidates[..j],
-                params,
-                base_pos + j,
+                    &verify_fwd.logits[j - 1],
+                    plan.masks.get(j),
+                    &self.session.decode.penalty_histogram,
+                    &candidates[..j],
+                    params,
+                    base_pos + j,
                 )
             };
             let grammar_ok = if j < eff_k {
