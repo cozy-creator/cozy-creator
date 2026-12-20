@@ -16,7 +16,6 @@
 pub mod pdd;
 pub mod plugin;
 pub mod runner;
-pub mod vae;
 
 pub use plugin::{
     QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
@@ -34,11 +33,13 @@ pub use pdd::{
     load_qwen2_lora_from_checkpoint, pdd_euler_step_f32_in_place, qwen2_lora_site_map,
     qwen2_lora_sites,
 };
-pub use vae::{
+pub use strassen_components::vae::qwen_image::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
-    QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_VAE_ALPHA_NOISE_BAND, QWEN2_VAE_DEFAULT_STRIP_BUDGET_BYTES,
-    QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD, QwenImage21Vae,
-    QwenImage21VaeConfig, QwenImageVaeVariant, RowStripConfig, avg_down_3d_lone_frame,
+    QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_EXPECTED_VAE_TENSORS, QWEN2_VAE_ALPHA_NOISE_BAND,
+    QWEN2_VAE_DEFAULT_STRIP_BUDGET_BYTES, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
+    QWEN2_VAE_RMS_NORM_EPS, QWEN2_VAE_SCALE_FACTOR, QWEN2_VAE_TRANSPARENT_FRACTION_THRESHOLD,
+    QwenImage2VaeMetadata, QwenImage21Vae, QwenImage21VaeConfig, QwenImageVaeVariant,
+    RowStripConfig, VaeRowStripPlan, VaeRowStripStage, avg_down_3d_lone_frame,
     denormalize_latents_nchw, dup_up_3d_lone_frame, normalize_latents_nchw, pack_latents,
     postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
     unpack_latents, validate_vae_dtype,
@@ -54,11 +55,6 @@ pub use strassen::diffusion::{
     linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
 };
 use tensorfs::format::Component;
-
-pub use strassen_components::vae::qwen_image::{
-    QWEN2_EXPECTED_VAE_TENSORS, QWEN2_VAE_LATENTS_MEAN, QWEN2_VAE_LATENTS_STD,
-    QWEN2_VAE_SCALE_FACTOR, QwenImage2VaeMetadata, VaeRowStripPlan, VaeRowStripStage,
-};
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
 pub const QWEN2_IMG_TOKENS_PER_SLOT: usize = 4;

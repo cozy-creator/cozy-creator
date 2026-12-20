@@ -60,9 +60,9 @@ use crate::pdd::{
 use crate::runner::{Qwen2DenoiseHooks, Qwen2DenoiseOptions, QwenImage2Pipeline};
 #[cfg(feature = "cuda")]
 use crate::runner::QwenImage2Weights;
-use crate::vae::{QwenImage21Vae, RowStripConfig};
+use strassen_components::vae::qwen_image::{QwenImage21Vae, RowStripConfig};
 #[cfg(feature = "cuda")]
-use crate::vae::QwenImage21VaeConfig;
+use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
 #[cfg(feature = "cuda")]
 use crate::QwenImage2Config;
 use crate::{

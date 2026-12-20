@@ -24,7 +24,7 @@ use crate::SourceImage;
 use crate::pdd::{
     BoundPddOutputHeads, PddOutputHeads, Qwen2AdapterStack, pdd_euler_step_f32_in_place,
 };
-use crate::vae::{
+use strassen_components::vae::qwen_image::{
     DecodedImage, QwenImage21Vae, RowStripConfig, postprocess_decoded_nchw_f32,
     preprocess_rgba8_to_nchw_f32,
 };
@@ -1787,7 +1787,7 @@ mod tests {
 
     #[test]
     fn wired_qwen_image_21_vae_encode_row_strips_denoise_and_decode() {
-        use crate::vae::{QwenImage21VaeConfig, QwenImageVaeVariant};
+        use strassen_components::vae::qwen_image::{QwenImage21VaeConfig, QwenImageVaeVariant};
 
         let engine = Engine::cpu(SmArch::Sm89);
         // Tiny 2-stage residual RGBA VAE (`scale = 2x2 = 4`, `z_dim = 8`) paired with mini DiT (`in_c = 8`).

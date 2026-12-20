@@ -13,7 +13,6 @@ pub mod config;
 pub mod layout;
 pub mod model;
 pub mod plugin;
-pub mod upsampler;
 
 #[cfg(test)]
 mod tests;
@@ -49,13 +48,3 @@ pub use plugin::{
     Flux3NoiseSource, flux3_klein_text_encode_request,
 };
 pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
-pub use upsampler::{
-    FLUX3_PUP_DEFAULT_REF, FLUX3_PUP_I2I_PRESENCE_PENALTY, FLUX3_PUP_MAX_ASPECT_RATIO,
-    FLUX3_PUP_MAX_TOKENS, FLUX3_PUP_MEDIA_MARKER, FLUX3_PUP_MIN_N_CTX,
-    FLUX3_PUP_REFERENCE_MULTIPLE, FLUX3_PUP_STOP_TOKENS, FLUX3_PUP_SYSTEM_I2I,
-    FLUX3_PUP_SYSTEM_I2I_BBOX, FLUX3_PUP_SYSTEM_PROMPTS_ASSET, FLUX3_PUP_SYSTEM_T2I,
-    FLUX3_PUP_SYSTEM_T2I_BBOX, FLUX3_PUP_T2I_PRESENCE_PENALTY, FLUX3_PUP_TEMPERATURE,
-    FLUX3_PUP_TOP_K, FLUX3_PUP_TOP_P, Flux3PupMode, Flux3PupPlan, Flux3PupSystemPrompts,
-    build_flux3_pup_plan, finalize_flux3_pup_caption, flux3_pup_max_pixels,
-    flux3_pup_reference_size, format_flux3_pup_layout_input, parse_flux3_pup_boxes,
-};

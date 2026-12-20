@@ -13,7 +13,6 @@
 
 pub mod config;
 pub mod dit;
-pub mod magic_prompt;
 pub mod pipeline;
 pub mod plugin;
 pub mod snapback;
@@ -48,17 +47,6 @@ pub use dit::{
     Ideogram46TransformerBlock, build_ideogram46_mrope, ideogram46_compute_mrope_cos_sin,
     ideogram46_output_position_ids, ideogram46_reference_position_ids,
     ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32,
-};
-pub use magic_prompt::{
-    IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM, IDEOGRAM46_MAGIC_PROMPT_MAX_ASPECT_QUOTIENT,
-    IDEOGRAM46_MAGIC_PROMPT_MAX_TOKENS, IDEOGRAM46_MAGIC_PROMPT_MEDIA_MARKER,
-    IDEOGRAM46_MAGIC_PROMPT_MIN_N_CTX, IDEOGRAM46_MAGIC_PROMPT_REFERENCE_MAX_SIDE,
-    IDEOGRAM46_MAGIC_PROMPT_STOP_TOKENS, IDEOGRAM46_MAGIC_PROMPT_T2I_BRIEF_SYSTEM,
-    IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM, IDEOGRAM46_MAGIC_PROMPT_TEMPERATURE,
-    IDEOGRAM46_MAGIC_PROMPT_TOP_K, IDEOGRAM46_MAGIC_PROMPT_TOP_P, Ideogram46MagicPromptSystems,
-    format_magic_prompt_i2i_chat, format_magic_prompt_t2i_chat, lowest_terms_aspect_ratio,
-    parse_magic_prompt_brief, parse_magic_prompt_instruction_caption,
-    parse_magic_prompt_t2i_caption, shrink_reference_dimensions, strip_think_and_code_fences,
 };
 pub use pipeline::{
     Ideogram46DenoiseConditioning, Ideogram46DenoiseOutput, Ideogram46Flux2VaeBnStats,
