@@ -8,8 +8,8 @@
 //!   [`MemoryRegime::StreamedExperts`] (tight 6–8 GiB VRAM cap where backbone weights stay
 //!   GPU-resident and routed MoE experts stream on-demand through a bounded `varena` LRU pool).
 //! - [`HostPleTable`]: Zero-VRAM host-resident PLE table supporting `F32`, `F16`, `BF16`,
-//!   `FP8 E4M3` (+ optional scalar `scale`), and GGML block-quantized rows (`Q4_0`/`Q8_0`/`Q4_K`/
-//!   `Q5_K`/`Q6_K`) with exact transfer accounting (`HostPleStats`).
+//!   `FP8 E4M3` (+ optional scalar `scale`), and GGML block-quantized rows (`Q4_0`/`Q4_1`/`Q5_0`/
+//!   `Q5_1`/`Q8_0`/`Q4_K`/`Q5_K`/`Q6_K`) with exact transfer accounting (`HostPleStats`).
 //! - [`StreamedExpertPlan`] & [`StreamedExpertRuntime`]: Explicit 3-phase split-at-routing
 //!   execution per MoE layer:
 //!   1. **Segment A (GPU):** attention/GDN + router top-k logits -> explicit host readback of
@@ -364,6 +364,15 @@ impl HostPleTable {
             }
             HostPleDType::Ggml(GgmlType::Q4_0) => {
                 decode_ggml_q4_0_row(row, dst, s);
+            }
+            HostPleDType::Ggml(GgmlType::Q4_1) => {
+                decode_ggml_q4_1_row(row, dst, s);
+            }
+            HostPleDType::Ggml(GgmlType::Q5_0) => {
+                decode_ggml_q5_0_row(row, dst, s);
+            }
+            HostPleDType::Ggml(GgmlType::Q5_1) => {
+                decode_ggml_q5_1_row(row, dst, s);
             }
             HostPleDType::Ggml(GgmlType::Q4K) => {
                 decode_ggml_q4_k_row(row, dst, s);
@@ -1596,6 +1605,54 @@ fn decode_ggml_q4_0_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
     }
 }
 
+fn decode_ggml_q4_1_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
+    for (b_idx, blk) in raw.as_chunks::<20>().0.iter().enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * extra_scale;
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) * extra_scale;
+        let out = &mut dst[b_idx * 32..(b_idx + 1) * 32];
+        for j in 0..16 {
+            let packed = blk[4 + j];
+            out[j] = f32::from(packed & 0x0F) * d + m;
+            out[j + 16] = f32::from(packed >> 4) * d + m;
+        }
+    }
+}
+
+fn decode_ggml_q5_0_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
+    for (b_idx, blk) in raw.as_chunks::<22>().0.iter().enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * extra_scale;
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let out = &mut dst[b_idx * 32..(b_idx + 1) * 32];
+        for j in 0..16 {
+            let packed = blk[6 + j];
+            let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = i32::from((packed & 0x0F) | xh_0) - 16;
+            let x1 = i32::from((packed >> 4) | xh_1) - 16;
+            out[j] = (x0 as f32) * d;
+            out[j + 16] = (x1 as f32) * d;
+        }
+    }
+}
+
+fn decode_ggml_q5_1_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
+    for (b_idx, blk) in raw.as_chunks::<24>().0.iter().enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * extra_scale;
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]])) * extra_scale;
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let out = &mut dst[b_idx * 32..(b_idx + 1) * 32];
+        for j in 0..16 {
+            let packed = blk[8 + j];
+            let xh_0 = (((qh >> j) << 4) & 0x10) as u8;
+            let xh_1 = ((qh >> (j + 12)) & 0x10) as u8;
+            let x0 = (packed & 0x0F) | xh_0;
+            let x1 = (packed >> 4) | xh_1;
+            out[j] = f32::from(x0) * d + m;
+            out[j + 16] = f32::from(x1) * d + m;
+        }
+    }
+}
+
 fn decode_ggml_q4_k_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
     for (b_idx, blk) in raw.as_chunks::<144>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]])) * extra_scale;
@@ -1701,6 +1758,138 @@ fn decode_ggml_q6_k_row(raw: &[u8], dst: &mut [f32], extra_scale: f32) {
                 out[n + l + 64] = d * f32::from(sc[sc_base + is + 4] as i8) * (q3 as f32);
                 out[n + l + 96] = d * f32::from(sc[sc_base + is + 6] as i8) * (q4 as f32);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_q5_0(dst: &mut Vec<u8>, d: u16, qh: u32, qs: [u8; 16]) {
+        dst.extend_from_slice(&d.to_le_bytes());
+        dst.extend_from_slice(&qh.to_le_bytes());
+        dst.extend_from_slice(&qs);
+    }
+
+    fn push_q5_1(dst: &mut Vec<u8>, d: u16, m: u16, qh: u32, qs: [u8; 16]) {
+        dst.extend_from_slice(&d.to_le_bytes());
+        dst.extend_from_slice(&m.to_le_bytes());
+        dst.extend_from_slice(&qh.to_le_bytes());
+        dst.extend_from_slice(&qs);
+    }
+
+    fn push_q4_1(dst: &mut Vec<u8>, d: u16, m: u16, qs: [u8; 16]) {
+        dst.extend_from_slice(&d.to_le_bytes());
+        dst.extend_from_slice(&m.to_le_bytes());
+        dst.extend_from_slice(&qs);
+    }
+
+    fn assert_bits_eq(actual: &[f32], expected: &[f32]) {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(a.to_bits(), e.to_bits(), "idx={i}: actual={a} expected={e}");
+        }
+    }
+
+    #[test]
+    fn host_ple_decodes_ggml_q5_0_bit_exact_against_upstream_reference() {
+        // f16: 0x3400=0.25, 0xB800=-0.5, 0x3C00=1.0, 0x3800=0.5; asymmetric qh hits all 4 bytes.
+        let (qh0, qh1) = (0xA5C3_6917u32, 0xFFFF_0000u32);
+        let qs0: [u8; 16] = std::array::from_fn(|j| (j as u8) | (((15 - j) as u8) << 4));
+        let qs1: [u8; 16] = std::array::from_fn(|j| (((j * 3 + 1) & 0x0F) as u8) | ((((j * 5 + 2) & 0x0F) as u8) << 4));
+        assert_eq!(HostPleDType::Ggml(GgmlType::Q5_0).row_bytes(64).unwrap(), 44);
+        assert!(HostPleTable::new(1, 20, HostPleDType::Ggml(GgmlType::Q5_0), 1.0, vec![0; 22]).is_err());
+
+        let mut raw = Vec::new();
+        push_q5_0(&mut raw, 0x3400, qh0, qs0);
+        push_q5_0(&mut raw, 0xB800, qh1, qs1);
+        push_q5_0(&mut raw, 0x3C00, 0x0000_FFFF, [0x0F; 16]);
+        push_q5_0(&mut raw, 0x3800, 0xFFFF_FFFF, [0xFF; 16]);
+
+        for scale in [1.0_f32, 1.5_f32] {
+            let tbl = HostPleTable::new(2, 64, HostPleDType::Ggml(GgmlType::Q5_0), scale, raw.clone()).unwrap();
+            let mut row0 = vec![0.0_f32; 64];
+            tbl.decode_row_into_f32(0, &mut row0).unwrap();
+
+            let mut expected = vec![0.0_f32; 64];
+            for j in 0..16 {
+                expected[j] = (((qs0[j] & 0x0F) as i32 | ((((qh0 >> j) & 1) as i32) << 4)) - 16) as f32 * (0.25 * scale);
+                expected[j + 16] = (((qs0[j] >> 4) as i32 | ((((qh0 >> (j + 16)) & 1) as i32) << 4)) - 16) as f32 * (0.25 * scale);
+                expected[32 + j] = (((qs1[j] & 0x0F) as i32 | ((((qh1 >> j) & 1) as i32) << 4)) - 16) as f32 * (-0.5 * scale);
+                expected[48 + j] = (((qs1[j] >> 4) as i32 | ((((qh1 >> (j + 16)) & 1) as i32) << 4)) - 16) as f32 * (-0.5 * scale);
+            }
+            assert_bits_eq(&row0, &expected);
+            // Hand-computed upstream ggml-quants.c spot checks on block 0 (d=0.25*scale, qh0=0xA5C3_6917):
+            // j=0: lo=0|16->0, hi=15|16->+15; j=3: lo=3|0->-13, hi=12|0->-4.
+            assert_bits_eq(&[row0[0], row0[16], row0[3], row0[19]], &[0.0, 3.75 * scale, -3.25 * scale, -scale]);
+
+            let staged = tbl.gather_staged_rows_f32(&[vec![1]]).unwrap();
+            let mut exp1 = vec![0.0_f32; 64];
+            exp1[..16].fill(15.0 * scale);
+            exp1[16..32].fill(-16.0 * scale);
+            exp1[32..64].fill(7.5 * scale);
+            assert_bits_eq(&staged, &exp1);
+            assert_eq!((tbl.stats().rows_transferred, tbl.stats().bytes_transferred), (1, 64 * 4));
+        }
+    }
+
+    #[test]
+    fn host_ple_decodes_ggml_q5_1_bit_exact_against_upstream_reference() {
+        // f16: 0x3400=0.25, 0xBE00=-1.5, 0x3800=0.5, 0x3C00=1.0
+        let (qh0, qh1) = (0x5A3C_96E8u32, 0x00FF_FF00u32);
+        let qs0: [u8; 16] = std::array::from_fn(|j| (j as u8) | ((((j + 7) & 0x0F) as u8) << 4));
+        let qs1: [u8; 16] = [0xF0; 16];
+        assert_eq!(HostPleDType::Ggml(GgmlType::Q5_1).row_bytes(64).unwrap(), 48);
+
+        let mut raw = Vec::new();
+        push_q5_1(&mut raw, 0x3400, 0xBE00, qh0, qs0);
+        push_q5_1(&mut raw, 0x3800, 0x3C00, qh1, qs1);
+
+        for scale in [1.0_f32, 0.5_f32] {
+            let tbl = HostPleTable::new(1, 64, HostPleDType::Ggml(GgmlType::Q5_1), scale, raw.clone()).unwrap();
+            let mut out = vec![0.0_f32; 64];
+            tbl.decode_row_into_f32(0, &mut out).unwrap();
+
+            let mut expected = vec![0.0_f32; 64];
+            for j in 0..16 {
+                expected[j] = f32::from((qs0[j] & 0x0F) | ((((qh0 >> j) & 1) as u8) << 4)) * (0.25 * scale) + (-1.5 * scale);
+                expected[j + 16] = f32::from((qs0[j] >> 4) | ((((qh0 >> (j + 16)) & 1) as u8) << 4)) * (0.25 * scale) + (-1.5 * scale);
+                expected[32 + j] = f32::from((qs1[j] & 0x0F) | ((((qh1 >> j) & 1) as u8) << 4)) * (0.5 * scale) + scale;
+                expected[48 + j] = f32::from((qs1[j] >> 4) | ((((qh1 >> (j + 16)) & 1) as u8) << 4)) * (0.5 * scale) + scale;
+            }
+            assert_bits_eq(&out, &expected);
+            // Hand-computed spot checks: blk0 j=0 (x0=0->-1.5*s, x1=7->0.25*s), blk1 j=8 (y0=16->9.0*s, y1=15->8.5*s).
+            assert_bits_eq(&[out[0], out[16], out[40], out[56]], &[-1.5 * scale, 0.25 * scale, 9.0 * scale, 8.5 * scale]);
+        }
+    }
+
+    #[test]
+    fn host_ple_decodes_ggml_q4_1_bit_exact_against_upstream_reference() {
+        // f16: 0x3800=0.5, 0xC000=-2.0, 0x3400=0.25, 0x3C00=1.0
+        let qs0: [u8; 16] = std::array::from_fn(|j| (j as u8) | (((15 - j) as u8) << 4));
+        let qs1: [u8; 16] = std::array::from_fn(|j| (((j * 7) & 0x0F) as u8) | ((((j * 11 + 3) & 0x0F) as u8) << 4));
+        assert_eq!(HostPleDType::Ggml(GgmlType::Q4_1).row_bytes(64).unwrap(), 40);
+
+        let mut raw = Vec::new();
+        push_q4_1(&mut raw, 0x3800, 0xC000, qs0);
+        push_q4_1(&mut raw, 0x3400, 0x3C00, qs1);
+
+        for scale in [1.0_f32, 2.0_f32] {
+            let tbl = HostPleTable::new(1, 64, HostPleDType::Ggml(GgmlType::Q4_1), scale, raw.clone()).unwrap();
+            let mut out = vec![0.0_f32; 64];
+            tbl.decode_row_into_f32(0, &mut out).unwrap();
+
+            let mut expected = vec![0.0_f32; 64];
+            for j in 0..16 {
+                expected[j] = f32::from(qs0[j] & 0x0F) * (0.5 * scale) + (-2.0 * scale);
+                expected[j + 16] = f32::from(qs0[j] >> 4) * (0.5 * scale) + (-2.0 * scale);
+                expected[32 + j] = f32::from(qs1[j] & 0x0F) * (0.25 * scale) + scale;
+                expected[48 + j] = f32::from(qs1[j] >> 4) * (0.25 * scale) + scale;
+            }
+            assert_bits_eq(&out, &expected);
+            // Hand-computed spot checks: blk0 j=0 (x0=0->-2.0*s, x1=15->5.5*s), j=4 (x0=4->0.0, x1=11->3.5*s).
+            assert_bits_eq(&[out[0], out[16], out[4], out[20]], &[-2.0 * scale, 5.5 * scale, 0.0, 3.5 * scale]);
         }
     }
 }
