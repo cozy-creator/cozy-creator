@@ -2685,3 +2685,6 @@ mod tests {
         assert_eq!(mask.iter().filter(|&&b| b).count(), 1);
     }
 }
+
+#[cfg(test)]
+mod block_count_tests;
