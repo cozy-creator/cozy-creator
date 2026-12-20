@@ -1,12 +1,11 @@
 //! Live GPU/CPU execution engine for `MinimaxH3Plugin`:
-//! - `MinimaxH3Session` (warm base DiT + Video VAE + Audio VAE + `H3ReferenceMemo` + hot-swapped
-//!   PDD-8 Turbo / Plate / ORB360 / Regenerate-2K adapters)
-//! - `MinimaxH3FollowerSession` (DiT-only Ulysses follower session on GPUs `1..P-1`)
+//! - `MinimaxH3Session` (warm base DiT + lazy Video VAE + Audio VAE + `H3ReferenceMemo` +
+//!   hot-swapped PDD-8 Turbo / Plate / ORB360 / Regenerate-2K adapters)
 //! - `execute_minimax_h3_on_session` (standard `generate`/`edit`/`retake`/`fl2va_segment`/
 //!   `ref2va_segment`, `concurrently(TE, VAE)` overlap, 6 GiB algorithmic activation striping,
-//!   multi-GPU Ulysses via `UlyssesDriver`, Steppe-H3-Video latent 2× upscaling, canonical
-//!   `256×256` tiled `H3ViTDecoder` with OOM retry via `VramReliever`, BT.709 H.264+AAC MP4 mux,
-//!   and `AVContext` v3 `.safetensors` sidecar export)
+//!   Option B multi-GPU Ulysses via `UlyssesContext`, Steppe-H3-Video latent 2× upscaling,
+//!   canonical `256×256` tiled `H3ViTDecoder` with OOM retry via `VramReliever`, BT.709 H.264+AAC
+//!   MP4 mux, and `AVContext` v3 `.safetensors` sidecar export)
 //! - `execute_minimax_h3_upscale_on_session` (Open-H3-Regenerate-2K `upscale`/`regenerate_shot`)
 //! - `execute_orbit_on_session` (Orbit 360° clockwise looping turntable over `MinimaxH3Session`)
 
@@ -24,6 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Instant, UNIX_EPOCH};
 
 use cozy_plugin_spec::ModelOutput;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use steppe_h3_video::{
     SteppeH3VideoConfig, SteppeH3VideoPipeline, SteppeH3VideoTransformer,
@@ -40,8 +40,8 @@ use strassen_media::mux::{
     Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, ffmpeg_available, try_decode_wav_stereo_f32,
 };
 use strassen_model::{
-    EmittedSidecar, ModelError, ModelSession, Result as ModelResult, RunCtx, TapSample,
-    TextEncodeRefMedia, TextEncodeRgbImage, WeightSlots,
+    BinaryPacketReader, BinaryPacketWriter, EmittedSidecar, ModelError, ModelSession,
+    Result as ModelResult, RunCtx, TapSample, TextEncodeRefMedia, TextEncodeRgbImage, WeightSlots,
 };
 use tensorfs::sha256::{digest as sha256_digest, hex_digest};
 use tensorfs::store::Checkpoint;
@@ -1016,65 +1016,59 @@ impl ModelSession for MinimaxH3Session {
     }
 }
 
-/// Strictly DiT-only follower [`ModelSession`] cached on Ulysses GPUs `1..P-1` (zero Video VAE
-/// or Audio VAE weights, saving 3–5 GiB VRAM per follower GPU).
-pub struct MinimaxH3FollowerSession {
-    pub engine: Arc<Engine>,
-    pub pipeline: MinimaxH3Pipeline,
+#[derive(Serialize, Deserialize)]
+struct H3BroadcastMeta {
+    plan_hdr: Ref2VaPackedPlan,
+    clip_rows: ClipRows,
+    schedule: H3DualSchedule,
 }
 
-impl MinimaxH3FollowerSession {
-    fn load(
-        engine: Arc<Engine>,
-        ck: &Arc<Checkpoint>,
-        trunk_name: &'static str,
-        quant_policy: QuantPolicy,
-    ) -> ModelResult<Self> {
-        let comp = ck
-            .component(trunk_name)
-            .map_err(|e| ModelError::Weights(e.to_string()))?;
-        let mut cfg =
-            MinimaxH3Config::from_component(comp).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        if let Some(needs) = h3_trunk_need_set(ck, trunk_name)? {
-            WeightLoader::prefetch_needed(ck, &needs)?;
-            cfg.modulation = MinimaxH3Modulation::AdalnPruned;
-        }
-        let loader = live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(ck),
-            trunk_name,
-            quant_policy,
-        )?
-        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-        let (weights, _) = MinimaxH3Weights::load_with_loras(&cfg, &loader, None)?;
-        let pipeline = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, true);
-        Ok(Self { engine, pipeline })
+fn pack_h3_broadcast_packet(
+    plan: &Ref2VaPackedPlan,
+    clip_rows: &ClipRows,
+    schedule: &H3DualSchedule,
+    hidden_states_bf16: &[u8],
+) -> ModelResult<Vec<u8>> {
+    let mut plan_hdr = plan.clone();
+    let v_lat = std::mem::take(&mut plan_hdr.video_latents);
+    let a_lat = std::mem::take(&mut plan_hdr.audio_latents);
+    let pos_ids = std::mem::take(&mut plan_hdr.position_ids);
+    let meta = H3BroadcastMeta {
+        plan_hdr,
+        clip_rows: clip_rows.clone(),
+        schedule: schedule.clone(),
+    };
+    let mut w = BinaryPacketWriter::new(&meta)?;
+    w.push_f32_slice(&v_lat);
+    w.push_f32_slice(&a_lat);
+    let mut pos_flat = Vec::with_capacity(pos_ids.len() * 3);
+    for p in &pos_ids {
+        pos_flat.extend_from_slice(p);
     }
+    w.push_f64_slice(&pos_flat);
+    w.push_bytes(hidden_states_bf16);
+    Ok(w.finish())
 }
 
-impl ModelSession for MinimaxH3FollowerSession {
-    fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(&self.engine)]
+fn unpack_h3_broadcast_packet(
+    raw: &[u8],
+) -> ModelResult<(Ref2VaPackedPlan, ClipRows, H3DualSchedule, Vec<u8>)> {
+    let (mut meta, mut r) = BinaryPacketReader::open::<H3BroadcastMeta>(raw)?;
+    meta.plan_hdr.video_latents = r.next_f32_vec()?;
+    meta.plan_hdr.audio_latents = r.next_f32_vec()?;
+    let pos_flat = r.next_f64_vec()?;
+    if !pos_flat.len().is_multiple_of(3) {
+        return Err(ModelError::Execution(
+            "H3 broadcast position_ids length not multiple of 3".into(),
+        ));
     }
-
-    fn supports_host_ram_demotion(&self) -> bool {
-        self.engine.use_vmm_streaming()
-    }
-
-    fn release_scratch(&mut self) {
-        self.pipeline.set_dist(None);
-        self.pipeline.clear_cached_ctx();
-        self.engine.release_ephemeral_buffers();
-    }
-
-    fn demote(&mut self) {
-        self.release_scratch();
-        self.engine.reclaim_own_vmm_weights();
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
+    meta.plan_hdr.position_ids = pos_flat
+        .chunks_exact(3)
+        .map(|c| [c[0], c[1], c[2]])
+        .collect();
+    let hidden_states_bf16 = r.next_bytes()?.to_vec();
+    r.finish()?;
+    Ok((meta.plan_hdr, meta.clip_rows, meta.schedule, hidden_states_bf16))
 }
 
 // ============================================================================
@@ -2080,6 +2074,35 @@ pub struct MinimaxH3ExecOutput {
     pub warnings: Vec<String>,
     pub upscale_resolution: Option<RegenerateResolution>,
     pub upscale_strength: Option<f64>,
+    pub follower_completed: bool,
+}
+
+impl MinimaxH3ExecOutput {
+    fn follower_completed(peak_vram_bytes: u64) -> Self {
+        Self {
+            mp4_bytes: Vec::new(),
+            has_audio: false,
+            width: 0,
+            height: 0,
+            num_frames: 0,
+            fps: 0,
+            duration_s: 0.0,
+            av_context_safetensors: None,
+            av_context_provenance: None,
+            effective_prompt: String::new(),
+            plate_mode: None,
+            plate_adapter: None,
+            turbo: false,
+            steps: 0,
+            seed: 0,
+            adapter_names: Vec::new(),
+            peak_vram_bytes,
+            warnings: Vec::new(),
+            upscale_resolution: None,
+            upscale_strength: None,
+            follower_completed: true,
+        }
+    }
 }
 
 fn check_mux(
@@ -2255,6 +2278,66 @@ pub fn execute_minimax_h3_on_session(
     eff_req.profile = eff_profile;
     eff_req.attention_backend = eff_attn_backend;
 
+    let ulysses = ctx.ulysses().cloned();
+    if let Some(ref u) = ulysses
+        && u.is_follower()
+    {
+        let engine = Arc::clone(&session.engine);
+        let raw = u.broadcast_host_bytes(&engine, None)?;
+        let (mut plan, mut clip_rows, schedule, hidden_states_bf16) =
+            unpack_h3_broadcast_packet(&raw)?;
+        let built_adapters = session.adapters.to_built();
+        let attn_policy = eff_req.resolve_attention_policy(engine.arch())?;
+        let cancel_token = Arc::clone(ctx.cancellation());
+        let yield_gate = ctx.yield_gate().cloned();
+        let pg = Arc::clone(u.process_group());
+        engine.make_current()?;
+        let mut f_guard = H3PipelineSessionGuard::attach(
+            &mut session.pipeline,
+            Some(Some(Arc::clone(&pg))),
+            built_adapters.lora_set,
+            built_adapters.pdd8_heads,
+            built_adapters.adaln_tables,
+            false,
+            true,
+            false,
+            true,
+        );
+        f_guard.pipeline().set_yield_gate(yield_gate.clone());
+        let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+        let mut cb = strassen_model::denoise::follower_callbacks(
+            Arc::clone(&cancel_token),
+            yield_gate,
+        );
+        let denoise = f_guard.pipeline().denoise_ref2va(
+            &mut plan,
+            clips_opt,
+            &schedule,
+            &hidden_states_bf16,
+            QuantPolicy::auto(),
+            attn_policy,
+            &mut cb,
+        )?;
+        let gather_res = if cancel_token.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            f_guard
+                .pipeline()
+                .gather_ref2va_targets_to_rank0(&plan, &denoise)
+                .map(|_| ())
+        };
+        drop(denoise);
+        if gather_res.is_ok() && !pg.is_poisoned() && !cancel_token.load(Ordering::Acquire) {
+            f_guard.preserve_warm_dist_on_drop();
+        }
+        gather_res?;
+        if cancel_token.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
+        }
+        let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
+        return Ok(MinimaxH3ExecOutput::follower_completed(peak_vram_bytes));
+    }
+
     // Keep `H3ViTDecoder` strictly lazy until post-denoise Step 8, and only load `H3AudioVae`
     // pre-denoise when the request actually carries audio/video conditioning that requires audio
     // encoding (T2VA, FL2VA keyframes, and image-only Ref2VA defer Audio VAE until Step 7).
@@ -2341,39 +2424,6 @@ pub fn execute_minimax_h3_on_session(
 
     let (work_dir, _tmp_dir) = resolve_work_dir(ctx)?;
     let engine = Arc::clone(&session.engine);
-    let ulysses_driver = ctx.ulysses_driver().cloned();
-    let multi_gpu_active = ulysses_driver
-        .as_ref()
-        .is_some_and(|d| d.target_devices().len() > 1);
-    let follower_key_tag = format!("minimax-h3:{}:{trunk_name}", primary_ck.id().sha256);
-
-    // Overlap follower DiT warmup on GPUs `1..P-1` with rank-0 text/reference encoding (`cr-396`).
-    let _follower_warmup_guard = if let Some(ref drv) = ulysses_driver
-        && multi_gpu_active
-    {
-        let drv_clone = Arc::clone(drv);
-        let warm_ck = Arc::clone(primary_ck);
-        let warm_tag = follower_key_tag.clone();
-        let warm_cancel = Arc::clone(ctx.cancellation());
-        Some(drv.kickoff_follower_warmup(Box::new(move |dev, warmup_abort| {
-            if warm_cancel.load(Ordering::Acquire) || warmup_abort.load(Ordering::Acquire) {
-                return;
-            }
-            let mut build = |f_eng: Arc<Engine>| -> ModelResult<Box<dyn ModelSession>> {
-                Ok(Box::new(MinimaxH3FollowerSession::load(
-                    f_eng,
-                    &warm_ck,
-                    trunk_name,
-                    QuantPolicy::auto(),
-                )?))
-            };
-            let mut noop_use = |_s: &mut dyn ModelSession| -> ModelResult<()> { Ok(()) };
-            let _ = drv_clone.with_follower_session(dev, &warm_tag, &mut build, &mut noop_use);
-        })))
-    } else {
-        None
-    };
-
     let cfg = session.pipeline.config().clone();
     let v_channels = cfg.in_channels as usize;
     let a_channels = cfg.audio_in_channels as usize;
@@ -3464,10 +3514,13 @@ pub fn execute_minimax_h3_on_session(
         target_audio_rows,
         target_audio_cols,
     ) = {
-        let initial_dist = if multi_gpu_active { None } else { Some(None) };
+        let active_pg = ulysses
+            .as_ref()
+            .filter(|u| u.is_distributed())
+            .map(|u| Arc::clone(u.process_group()));
         let mut rank0_guard = H3PipelineSessionGuard::attach(
             &mut session.pipeline,
-            initial_dist,
+            Some(active_pg.clone()),
             active_lora_set.clone(),
             active_pdd8_heads.clone(),
             active_adaln_tables.clone(),
@@ -3477,145 +3530,41 @@ pub fn execute_minimax_h3_on_session(
             false,
         );
 
-        if let Some(ref drv) = ulysses_driver
-            && multi_gpu_active
+        if let Some(ref u) = ulysses
+            && u.is_distributed()
         {
-            let shared_plan = Arc::new(plan.clone());
-            let shared_clips = Arc::new(clip_rows.clone());
-            let shared_schedule = Arc::new(schedule.clone());
-            let shared_hs_bf16 = Arc::new(hidden_states_bf16.clone());
-            let shared_loras = active_lora_set.clone();
-            let shared_pdd8 = active_pdd8_heads.clone();
-            let shared_adaln = active_adaln_tables.clone();
-            let drv_for_follower = Arc::clone(drv);
-            let follower_ck = Arc::clone(primary_ck);
-            let follower_tag = follower_key_tag.clone();
-            let follower_cancel = Arc::clone(&cancel_token);
-            let follower_yield = yield_gate.clone();
-            let follower_attn = attn_policy.clone();
-
-            let mut gathered_out: Option<(Vec<f32>, Vec<f32>, usize, usize)> = None;
-            let mut rank0_pg_clean = false;
+            let pkt =
+                pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hidden_states_bf16)?;
+            let _ = u.broadcast_host_bytes(&engine, Some(&pkt))?;
+            let pg = Arc::clone(u.process_group());
+            let p0 = rank0_guard.pipeline();
+            p0.engine().make_current()?;
             let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-            let mut rank0_fn = |_dev0: i32, pg0: Arc<ProcessGroup>| -> ModelResult<()> {
-                let pg0_check = Arc::clone(&pg0);
-                let p0 = rank0_guard.pipeline();
-                p0.engine().make_current()?;
-                p0.set_dist(Some(pg0));
-                let mut cb = SinkRunCallbacks {
-                    report_steps: true,
-                    sink: sink_ref,
-                    cancel: Arc::clone(&cancel_token),
-                    yield_gate: yield_gate.clone(),
-                };
-                let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
-                let denoise = p0.denoise_ref2va_with_progress(
-                    &mut plan,
-                    clips_opt,
-                    &schedule,
-                    &hidden_states_bf16,
-                    QuantPolicy::auto(),
-                    attn_policy.clone(),
-                    &mut cb,
-                )?;
-                if cancel_token.load(Ordering::Acquire) {
-                    return Err(ModelError::Cancelled);
-                }
-                let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
-                drop(denoise);
-                rank0_pg_clean =
-                    !pg0_check.is_poisoned() && !cancel_token.load(Ordering::Acquire);
-                gathered_out = gathered;
-                Ok(())
+            let mut cb = SinkRunCallbacks {
+                report_steps: true,
+                sink: sink_ref,
+                cancel: Arc::clone(&cancel_token),
+                yield_gate,
             };
-            let follower_fn = Arc::new(
-                move |_rank: usize, dev: i32, pg: Arc<ProcessGroup>| -> ModelResult<()> {
-                    let mut build = |f_eng: Arc<Engine>| -> ModelResult<Box<dyn ModelSession>> {
-                        Ok(Box::new(MinimaxH3FollowerSession::load(
-                            f_eng,
-                            &follower_ck,
-                            trunk_name,
-                            QuantPolicy::auto(),
-                        )?))
-                    };
-                    let mut run_follower = |sess: &mut dyn ModelSession| -> ModelResult<()> {
-                        let follower = sess
-                            .as_any_mut()
-                            .downcast_mut::<MinimaxH3FollowerSession>()
-                            .ok_or_else(|| {
-                                ModelError::Execution("unexpected follower session type".into())
-                            })?;
-                        follower.engine.make_current()?;
-                        let pg_check = Arc::clone(&pg);
-                        let mut f_guard = H3PipelineSessionGuard::attach(
-                            &mut follower.pipeline,
-                            Some(Some(Arc::clone(&pg))),
-                            shared_loras.clone(),
-                            shared_pdd8.clone(),
-                            shared_adaln.clone(),
-                            false,
-                            true,
-                            false,
-                            true,
-                        );
-                        f_guard.pipeline().set_yield_gate(follower_yield.clone());
-                        let mut local_plan = (*shared_plan).clone();
-                        let mut local_clips = (*shared_clips).clone();
-                        let clips_opt = local_clips.releases().then_some(&mut local_clips);
-                        let mut cb = strassen_model::denoise::follower_callbacks(
-                            Arc::clone(&follower_cancel), follower_yield.clone(),
-                        );
-                        let denoise = f_guard.pipeline().denoise_ref2va(
-                            &mut local_plan,
-                            clips_opt,
-                            &shared_schedule,
-                            &shared_hs_bf16,
-                            QuantPolicy::auto(),
-                            follower_attn.clone(),
-                            &mut cb,
-                        )?;
-                        let g = if follower_cancel.load(Ordering::Acquire) {
-                            Ok(())
-                        } else {
-                            f_guard
-                                .pipeline()
-                                .gather_ref2va_targets_to_rank0(&local_plan, &denoise)
-                                .map(|_| ())
-                        };
-                        drop(denoise);
-                        if g.is_ok()
-                            && !pg_check.is_poisoned()
-                            && !follower_cancel.load(Ordering::Acquire)
-                        {
-                            f_guard.preserve_warm_dist_on_drop();
-                        }
-                        g.map_err(ModelError::Strassen)
-                    };
-                    drv_for_follower.with_follower_session(
-                        dev,
-                        &follower_tag,
-                        &mut build,
-                        &mut run_follower,
-                    )
-                },
-            );
-
-            let gang_res = drv.run_gang(
-                Arc::clone(&cancel_token),
-                yield_gate.clone(),
-                &mut rank0_fn,
-                follower_fn,
-            );
-            if gang_res.is_ok() && rank0_pg_clean && !cancel_token.load(Ordering::Acquire) {
-                rank0_guard.preserve_warm_dist_on_drop();
-            } else {
-                drv.release_follower_scratch();
-            }
-            gang_res?;
+            let clips_opt = clip_rows.releases().then_some(&mut clip_rows);
+            let denoise = p0.denoise_ref2va_with_progress(
+                &mut plan,
+                clips_opt,
+                &schedule,
+                &hidden_states_bf16,
+                QuantPolicy::auto(),
+                attn_policy,
+                &mut cb,
+            )?;
             if cancel_token.load(Ordering::Acquire) {
                 return Err(ModelError::Cancelled);
             }
-            gathered_out.ok_or_else(|| {
+            let gathered = p0.gather_ref2va_targets_to_rank0(&plan, &denoise)?;
+            drop(denoise);
+            if !pg.is_poisoned() && !cancel_token.load(Ordering::Acquire) {
+                rank0_guard.preserve_warm_dist_on_drop();
+            }
+            gathered.ok_or_else(|| {
                 ModelError::Execution("MiniMax-H3 rank 0 gather returned None".into())
             })?
         } else {
@@ -4081,6 +4030,7 @@ pub fn execute_minimax_h3_on_session(
         warnings: out_warnings,
         upscale_resolution: None,
         upscale_strength: None,
+        follower_completed: false,
     })
 }
 
@@ -4091,6 +4041,13 @@ pub fn emit_minimax_h3_output(
     active_variant_name: String,
     out: MinimaxH3ExecOutput,
 ) -> ModelResult<ModelOutput> {
+    if out.follower_completed {
+        let meta = ctx.run_meta_mut();
+        meta.peak_vram_bytes = meta.peak_vram_bytes.max(out.peak_vram_bytes);
+        return Ok(ModelOutput::Multi {
+            artifacts: Vec::new(),
+        });
+    }
     let mut video_fields = BTreeMap::new();
     video_fields.insert("has_audio".into(), json!(out.has_audio));
     video_fields.insert("num_frames".into(), json!(out.num_frames));
@@ -4597,6 +4554,7 @@ pub fn execute_minimax_h3_upscale_on_session(
             warnings,
             upscale_resolution: Some(eff_req.resolution),
             upscale_strength: Some(eff_req.strength),
+            follower_completed: false,
         });
     }
 
@@ -5091,6 +5049,7 @@ pub fn execute_minimax_h3_upscale_on_session(
         warnings,
         upscale_resolution: Some(eff_req.resolution),
         upscale_strength: Some(eff_req.strength),
+        follower_completed: false,
     })
 }
 
@@ -5144,6 +5103,13 @@ pub fn execute_orbit_on_session(
     let ((sw, sh, srgb), plan) = prepare_orbit_plan(&orbit_req, decode_image_source)?;
     let h3_req = build_orbit_h3_request(&orbit_req, &plan, &srgb, sw, sh)?;
     let h3_out = execute_minimax_h3_on_session(session, ctx, &h3_req)?;
+    if h3_out.follower_completed {
+        let meta = ctx.run_meta_mut();
+        meta.peak_vram_bytes = meta.peak_vram_bytes.max(h3_out.peak_vram_bytes);
+        return Ok(ModelOutput::Multi {
+            artifacts: Vec::new(),
+        });
+    }
 
     let raw_mp4_path = work_dir.join("orbit_raw_h3.mp4");
     fs::write(&raw_mp4_path, &h3_out.mp4_bytes)
@@ -5285,5 +5251,22 @@ mod lazy_vae_tests {
         let mut pickup = t2va;
         pickup.pickup = Some(PickupRequest { take_video: Some(src()), latents: None, own: false, out_frame: 24, beats_from: None, carry_frames: 24 });
         assert_eq!((minimax_h3_request_needs_video_encoder(&pickup), minimax_h3_request_needs_audio_encoder(&pickup)), (true, true));
+    }
+
+    #[test]
+    fn option_b_h3_broadcast_packet_roundtrip_bit_exact() {
+        let mut plan = Ref2VaPackedPlan::build(&[1, 1, 1], &[], 64, 64, 5, [1, 2, 2], 96, 32).unwrap();
+        plan.video_latents.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32) * 0.125 - 1.0);
+        plan.audio_latents.iter_mut().enumerate().for_each(|(i, v)| *v = (i as f32) * -0.25);
+        let schedule = H3DualSchedule::build(4, false).unwrap();
+        plan.build_timestep_plan(&schedule).unwrap();
+        let clip_rows = ClipRows::new(&plan, &[], 0).unwrap();
+        let hs = vec![0x3Cu8, 0x00, 0xBF, 0x80, 0x01, 0x02];
+        let pkt = pack_h3_broadcast_packet(&plan, &clip_rows, &schedule, &hs).unwrap();
+        let (got_plan, got_clips, got_sched, got_hs) = unpack_h3_broadcast_packet(&pkt).unwrap();
+        assert_eq!(got_plan, plan);
+        assert_eq!(got_clips, clip_rows);
+        assert_eq!(got_sched, schedule);
+        assert_eq!(got_hs, hs);
     }
 }

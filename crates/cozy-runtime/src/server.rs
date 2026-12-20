@@ -108,8 +108,6 @@ struct ServerPreLlmVramHost {
     vram_authority: Arc<GpuMemoryAuthority>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: SharedFlux2VaeCache,
-    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    worker_state: Arc<WorkerState>,
 }
 
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
@@ -148,11 +146,6 @@ impl PreLlmVramHost for ServerPreLlmVramHost {
                 #[cfg(feature = "cuda")]
                 let _ = crate::gpu_residency::trim_gpu_fast(device);
             }
-        }
-        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        if !should_stop() && self.worker_state.ulysses_runtime().demote_follower_device(device) {
-            demoted += 1;
-            let _ = crate::gpu_residency::trim_gpu_fast(device);
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !should_stop() && self.shared_flux2_vae.count_on_device(device) > 0 {
@@ -2236,7 +2229,7 @@ impl Drop for ExecutorSession {
         self.llm_client_cache.shutdown_and_terminate();
         self.worker_state.shutdown_all_llm_clients();
         if !any_poisoned {
-            self.worker_state.ulysses_runtime().clear_all();
+            let _ = self.worker_state.abort_all_nccl_comms("session_shutdown");
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if !any_poisoned {
@@ -2893,6 +2886,7 @@ impl ExecutorSession {
                 let mut frame = self.on_load(*load);
                 if frame.ok {
                     frame.resident_models = Some(self.snapshot_resident_models());
+                    self.emit_residency_report(writer)?;
                 }
                 Ok(Some(frame))
             }
@@ -2931,6 +2925,7 @@ impl ExecutorSession {
                 }
                 if frame.ok {
                     frame.resident_models = Some(self.snapshot_resident_models());
+                    self.emit_residency_report(writer)?;
                 }
                 Ok(Some(frame))
             }
@@ -2941,6 +2936,7 @@ impl ExecutorSession {
                     frame.request_id = req_id;
                 }
                 frame.resident_models = Some(self.snapshot_resident_models());
+                self.emit_residency_report(writer)?;
                 Ok(Some(frame))
             }
             Command::ForgetProject(forget) => Ok(Some(self.on_forget_project(&forget.project))),
@@ -2997,6 +2993,86 @@ impl ExecutorSession {
         Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
     }
 
+    fn snapshot_gpu_residency(&self) -> executor_api::GpuResidency {
+        let primary_dev = first_device_ordinal(&self.devices).unwrap_or(0);
+        #[cfg(feature = "cuda")]
+        let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
+            let stats = varena::device_stats(primary_dev);
+            let free = varena::query_nvml_free_bytes(primary_dev)
+                .or_else(|| stats.as_ref().map(|st| st.free_bytes as u64))
+                .unwrap_or(0);
+            let (reclaimable, pinned) = stats.map_or((0, 0), |st| {
+                (
+                    st.weight_resident_bytes.saturating_sub(st.pinned_bytes) as u64,
+                    st.pinned_bytes as u64,
+                )
+            });
+            (free, reclaimable, pinned)
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = (0u64, 0u64, 0u64);
+        executor_api::GpuResidency {
+            gpu: self.worker_state.gpu_uuid(),
+            local_ordinal: u32::try_from(primary_dev).unwrap_or(0),
+            worker_incarnation: self.worker_state.worker_incarnation(),
+            nvml_free_bytes,
+            varena_reclaimable_bytes,
+            varena_pinned_bytes,
+            nccl_comm_bytes: self.worker_state.total_nccl_comm_bytes(),
+            host_ram_used_bytes: varena::global_pinned_host_budget().used_bytes() as u64,
+            resident_models: self.snapshot_resident_models(),
+        }
+    }
+
+    fn emit_residency_report<W: Write + Send>(&self, writer: &mut W) -> io::Result<()> {
+        let residency = self.snapshot_gpu_residency();
+        let gpu = self.worker_state.gpu_uuid();
+        let inc = self.worker_state.worker_incarnation();
+        let frame = Frame {
+            event: Some(Event::ResidencyReport),
+            gpu_residency: vec![residency],
+            hello: Hello {
+                gpu_uuid: gpu.0,
+                worker_incarnation: inc,
+                ..Hello::default()
+            },
+            ..Frame::default()
+        };
+        write_frame(writer, &frame)
+    }
+
+    fn nccl_init_failed_frame(
+        &self,
+        reply: &str,
+        code: &str,
+        comm_id: u64,
+        comm_generation: u64,
+        gang_gpus: Vec<executor_api::PhysicalGpuId>,
+        detail: String,
+    ) -> Frame {
+        let gpu = self.worker_state.gpu_uuid();
+        let inc = self.worker_state.worker_incarnation();
+        Frame {
+            event: Some(Event::NcclInitFailed),
+            reply: reply.into(),
+            ok: false,
+            quiescent: true,
+            code: code.into(),
+            detail,
+            terminal: "failed".into(),
+            origin: "runtime".into(),
+            comm_id,
+            comm_generation,
+            gang_gpus,
+            hello: executor_api::Hello {
+                gpu_uuid: gpu.0,
+                worker_incarnation: inc,
+                ..executor_api::Hello::default()
+            },
+            ..Frame::default()
+        }
+    }
+
     fn on_mint_nccl_unique_id(&mut self, cmd: executor_api::MintNcclUniqueId) -> Frame {
         let gpu = self.worker_state.gpu_uuid();
         let inc = self.worker_state.worker_incarnation();
@@ -3028,7 +3104,14 @@ impl ExecutorSession {
                 },
                 ..Frame::default()
             },
-            Err(err) => refusal("mint_nccl_unique_id", "nccl_unique_id_failed", &err),
+            Err(err) => self.nccl_init_failed_frame(
+                "mint_nccl_unique_id",
+                "nccl_unique_id_failed",
+                comm_id,
+                cmd.comm_generation,
+                cmd.gang_gpus,
+                err,
+            ),
         }
     }
 
@@ -3071,7 +3154,14 @@ impl ExecutorSession {
                 },
                 ..Frame::default()
             },
-            Err(err) => refusal("init_nccl_comm", "nccl_init_failed", &err),
+            Err(err) => self.nccl_init_failed_frame(
+                "init_nccl_comm",
+                "nccl_init_failed",
+                comm_id,
+                cmd.comm_generation,
+                cmd.gang_gpus,
+                err,
+            ),
         }
     }
 
@@ -5432,13 +5522,7 @@ impl ExecutorSession {
                     dev_ctx.update_llm_residency(LlmSidecarResidency::default());
                 }
             },
-            || {
-                if worker_state.ulysses_runtime().demote_follower_device(dev) {
-                    for &d in devs {
-                        let _ = crate::gpu_residency::trim_gpu_fast(d);
-                    }
-                }
-            },
+            || {},
             || {
                 if shared_flux2_vae.count_on_device(dev) > 0 {
                     for entry in shared_flux2_vae.take_device(dev) {
@@ -5499,20 +5583,11 @@ impl ExecutorSession {
         #[cfg(any(feature = "cuda", feature = "metal"))]
         if self.constructions.is_empty() {
             if session_devs.is_empty() {
-                for ctx in self.vram_authority.device_contexts() {
-                    let dev = ctx.gpu_id();
-                    self.worker_state
-                        .ulysses_runtime()
-                        .demote_follower_device(dev);
-                }
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
                 }
             } else {
                 for &dev in &session_devs {
-                    self.worker_state
-                        .ulysses_runtime()
-                        .demote_follower_device(dev);
                     if self.shared_flux2_vae.clear_device(dev) > 0 {
                         reclaim_gpu_idle(dev);
                     }
@@ -5712,6 +5787,7 @@ impl ExecutorSession {
         let request_id = invoke.request_id.clone();
         let construction = invoke.construction.clone();
         let entrypoint = invoke.entrypoint.clone();
+        let active_comm_key = resolve_invoke_comm_key(&invoke);
         let prepared_pin = self
             .requested_attention_pins
             .remove(&request_id)
@@ -5759,10 +5835,8 @@ impl ExecutorSession {
                 .get(&construction)
                 .map(|c| c.family())
                 .unwrap_or("strassen");
-            let nccl_version = if active_devices.len() > 1 {
-                self.worker_state
-                    .ulysses_runtime()
-                    .nccl_version_for(&active_devices)
+            let nccl_version = if active_comm_key != 0 {
+                self.worker_state.nccl_version_for(active_comm_key)
             } else {
                 None
             };
@@ -6178,11 +6252,75 @@ impl ExecutorSession {
                     boot.ordered_physical_ranks.clone(),
                     &boot.unique_id_b64,
                 ) {
+                    let fail_evt = self.nccl_init_failed_frame(
+                        "init_nccl_comm",
+                        "nccl_init_failed",
+                        comm_id,
+                        boot.comm_generation,
+                        boot.gang_gpus.clone(),
+                        err.clone(),
+                    );
+                    let _ = write_frame(writer, &fail_evt);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                     return Ok(refusal("invoke", "nccl_init_failed", &err));
                 }
             }
         }
+        let active_comm_key = resolve_invoke_comm_key(&invoke);
+        let active_comm_gen = invoke
+            .nccl_bootstrap
+            .as_ref()
+            .map_or(invoke.group_generation, |b| b.comm_generation);
+        let active_pg: Option<Arc<strassen::engine::ProcessGroup>> = if active_comm_key != 0 {
+            let Some(pg) = self.worker_state.process_group_for(active_comm_key) else {
+                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                return Ok(typed_invoke_refusal(
+                    invoke.request_id,
+                    "nccl_comm_missing",
+                    format!(
+                        "Option B multi-GPU invoke references missing or poisoned NCCL comm key {active_comm_key}"
+                    ),
+                    t0,
+                ));
+            };
+            if pg.world_size() > 1 {
+                let fam = self
+                    .constructions
+                    .get(&invoke.construction)
+                    .map(|c| c.family())
+                    .unwrap_or("");
+                if !crate::ulysses_runtime::supports_multi_gpu_target(
+                    fam,
+                    &invoke.entrypoint,
+                    pg.world_size(),
+                ) {
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return Ok(typed_invoke_refusal(
+                        invoke.request_id,
+                        "unsupported_multi_gpu",
+                        format!(
+                            "multi-GPU Ulysses degree {} is unsupported for {fam}/{}",
+                            pg.world_size(),
+                            invoke.entrypoint
+                        ),
+                        t0,
+                    ));
+                }
+            }
+            Some(pg)
+        } else if target_devs.len() > 1 {
+            clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+            return Ok(typed_invoke_refusal(
+                invoke.request_id,
+                "nccl_bootstrap_required",
+                format!(
+                    "multi-GPU invoke on devices {target_devs:?} requires Option B nccl_bootstrap or group_generation"
+                ),
+                t0,
+            ));
+        } else {
+            None
+        };
 
         // Preempt any speculative `PreEncodeText` currently running on our target GPU(s) so an
         // arriving DiT or Ulysses gang executes immediately without waiting behind speculative TE.
@@ -6372,7 +6510,6 @@ impl ExecutorSession {
                     siblings: sibling_caches,
                     vram_authority: Arc::clone(&self.vram_authority),
                     shared_flux2_vae: self.shared_flux2_vae.clone(),
-                    worker_state: Arc::clone(&self.worker_state),
                 })));
                 let leases: Vec<_> = target_devs
                     .iter()
@@ -6548,6 +6685,32 @@ impl ExecutorSession {
             quant_policy: strassen::adapter::QuantPolicy::auto(),
         };
         let work_base = invoke.scratch.as_deref().unwrap_or(invoke.spool.as_path());
+        struct NcclInvokeGuard {
+            worker_state: Arc<WorkerState>,
+            comm_key: u64,
+            comm_generation: u64,
+            pg: Arc<strassen::engine::ProcessGroup>,
+            succeeded: bool,
+        }
+        impl Drop for NcclInvokeGuard {
+            fn drop(&mut self) {
+                if !self.succeeded {
+                    let _ = self.worker_state.abort_nccl_comm_by_id(
+                        self.comm_key,
+                        self.comm_generation,
+                        "invoke_error_or_cancel",
+                    );
+                }
+                self.pg.clear_workspaces();
+            }
+        }
+        let mut nccl_guard = active_pg.as_ref().map(|pg| NcclInvokeGuard {
+            worker_state: Arc::clone(&self.worker_state),
+            comm_key: active_comm_key,
+            comm_generation: active_comm_gen,
+            pg: Arc::clone(pg),
+            succeeded: false,
+        });
         let mut run_ctx = RunCtx::new(
             &invoke.request_id,
             Arc::clone(&cancel_flag),
@@ -6557,9 +6720,8 @@ impl ExecutorSession {
         .with_target_devices(&target_devs)
         .with_scratch_base(work_base)
         .with_llm(&llm_client_cfg, Some(llm_cache), None);
-        #[cfg(feature = "cuda")]
-        {
-            run_ctx = run_ctx.with_ulysses_runtime(self.worker_state.ulysses_runtime());
+        if let Some(ref pg) = active_pg {
+            run_ctx = run_ctx.with_process_group(Arc::clone(pg));
         }
         #[cfg(any(feature = "cuda", feature = "metal"))]
         {
@@ -6582,6 +6744,7 @@ impl ExecutorSession {
         let app_out = match app_res {
             Ok(out) => out,
             Err(err) => {
+                drop(nccl_guard);
                 return invoke_error_to_frame(
                     err,
                     invoke.request_id,
@@ -6593,7 +6756,38 @@ impl ExecutorSession {
             }
         };
         if app_out.is_cancelled() {
+            drop(nccl_guard);
             return Ok(cancelled_invoke_frame(&invoke.request_id, t0));
+        }
+        if let Some(ref mut g) = nccl_guard {
+            g.succeeded = true;
+        }
+        drop(nccl_guard);
+        if let AppOutputs::FollowerCompleted { peak_vram_bytes } = app_out {
+            let peak_vram = peak_vram_bytes.max(verified_peak_vram);
+            return Ok(attach_frame_adjustments(
+                Frame {
+                    reply: "invoke".into(),
+                    ok: true,
+                    request_id: invoke.request_id,
+                    quiescent: true,
+                    outcome: Some(Outcome {
+                        terminal: "succeeded".into(),
+                        origin: String::new(),
+                        code: String::new(),
+                        message: String::new(),
+                        traceback: String::new(),
+                    }),
+                    metrics: Some(Metrics {
+                        handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+                        peak_vram_bytes: Some(peak_vram as i64),
+                        gpu_count: Some(u32::from(!devices.is_empty())),
+                        ..Default::default()
+                    }),
+                    ..Frame::default()
+                },
+                &adjustments,
+            ));
         }
         let peak_vram = app_out.peak_vram_bytes().max(verified_peak_vram);
         Ok(attach_frame_adjustments(
@@ -9512,6 +9706,41 @@ fn write_plugin_spool_outputs(
             io::ErrorKind::Interrupted,
             "cannot spool cancelled plugin output",
         )),
+        AppOutputs::FollowerCompleted { .. } => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot spool Option B follower rank output",
+        )),
+    }
+}
+
+fn resolve_invoke_comm_key(invoke: &executor_api::Invoke) -> u64 {
+    invoke
+        .nccl_bootstrap
+        .as_ref()
+        .map(executor_api::NcclBootstrap::effective_comm_id)
+        .filter(|&k| k != 0)
+        .or_else(|| (invoke.group_generation != 0).then_some(invoke.group_generation))
+        .unwrap_or(0)
+}
+
+fn typed_invoke_refusal(request_id: String, code: &str, message: String, t0: Instant) -> Frame {
+    Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id,
+        quiescent: true,
+        outcome: Some(Outcome {
+            terminal: "refused".into(),
+            origin: "runtime".into(),
+            code: code.into(),
+            message,
+            traceback: String::new(),
+        }),
+        metrics: Some(Metrics {
+            handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0),
+            ..Default::default()
+        }),
+        ..Frame::default()
     }
 }
 
@@ -11356,7 +11585,13 @@ mod tests {
             }),
         ];
 
-        let replies = round_trip_commands(commands, ServerConfig::default());
+        let all_frames = round_trip_commands(commands, ServerConfig::default());
+        // Load, Map, and Invoke each emit an authoritative Event::ResidencyReport before replying.
+        assert_eq!(
+            all_frames.iter().filter(|f| f.event == Some(Event::ResidencyReport)).count(),
+            3
+        );
+        let replies: Vec<Frame> = all_frames.into_iter().filter(|f| f.event.is_none()).collect();
         // Hello, Start, Load, Map, PrepareRequest, Invoke reply (Cancel, Preview, Release are OOB).
         assert_eq!(replies.len(), 6);
         assert_eq!(replies[0].reply, "hello");
@@ -11467,7 +11702,10 @@ mod tests {
             })),
         ];
 
-        let frames = round_trip_commands(commands, cfg);
+        let frames: Vec<Frame> = round_trip_commands(commands, cfg)
+            .into_iter()
+            .filter(|f| f.event.is_none())
+            .collect();
         assert_eq!(frames[3].reply, "prepare_request");
         assert!(!frames[3].ok);
         assert_eq!(frames[3].code, "invalid_request");
@@ -18318,5 +18556,88 @@ mod tests {
             }
         }
         assert!(violations.is_empty(), "Live RW Store::open( outside #[cfg(test)]:\n{}", violations.join("\n"));
+    }
+
+    #[test]
+    fn option_b_nccl_init_failed_and_missing_comm_and_residency_report_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let header_path = dir.path().join("flux2.cozytensors");
+        fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
+        let gang = vec![
+            executor_api::PhysicalGpuId::new("GPU-a"),
+            executor_api::PhysicalGpuId::new("GPU-b"),
+        ];
+
+        // 1. MintNcclUniqueId & InitNcclComm errors emit Event::NcclInitFailed with comm identity + hello.
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let mint_err = session
+                .handle_command(Command::MintNcclUniqueId(executor_api::MintNcclUniqueId {
+                    comm_id: 17,
+                    gang_gpus: gang.clone(),
+                    comm_generation: 3,
+                    worker_incarnation: 0,
+                }))
+                .expect("mint reply");
+            assert_eq!(mint_err.event, Some(Event::NcclInitFailed));
+            assert!(!mint_err.ok && mint_err.comm_id == 17 && mint_err.comm_generation == 3);
+            assert_eq!(mint_err.gang_gpus, gang);
+            assert!(!mint_err.hello.gpu_uuid.is_empty() && mint_err.hello.worker_incarnation >= 1);
+        }
+        let init_err = session
+            .handle_command(Command::InitNcclComm(executor_api::InitNcclComm {
+                comm_id: 19,
+                gang_gpus: gang.clone(),
+                comm_generation: 4,
+                rank: 1,
+                world_size: 2,
+                ordered_physical_ranks: vec![0, 1],
+                unique_id_b64: "not-valid-base64!!!".into(),
+                worker_incarnation: 0,
+            }))
+            .expect("init reply");
+        assert_eq!(init_err.event, Some(Event::NcclInitFailed));
+        assert!(!init_err.ok && init_err.comm_id == 19 && init_err.comm_generation == 4);
+        assert_eq!(init_err.gang_gpus, gang);
+        assert!(!init_err.hello.gpu_uuid.is_empty());
+
+        // 2. Invoke referencing unknown group_generation fails closed with nccl_comm_missing and emits Event::ResidencyReport.
+        let spool = dir.path().join("spool-missing-comm");
+        let mut inv = match sample_invoke_command("req-missing-comm", &spool) {
+            Command::Invoke(i) => *i,
+            _ => unreachable!(),
+        };
+        inv.group_generation = 777;
+        let frames = round_trip_commands(
+            vec![
+                sample_start_command(),
+                sample_load_command(&header_path),
+                Command::PrepareRequest(PrepareRequest {
+                    request_id: "req-missing-comm".into(),
+                    construction: "c1".into(),
+                    entrypoint: "generate_turbo".into(),
+                    payload: Json(json!({ "width": 512, "height": 512, "steps": 4 })),
+                    attention_kernel: String::new(),
+                    bits: 8,
+                    input_metadata: BTreeMap::new(),
+                    project_scope: None,
+                }),
+                Command::Invoke(Box::new(inv)),
+            ],
+            ServerConfig::default(),
+        );
+        let reports: Vec<&Frame> = frames
+            .iter()
+            .filter(|f| f.event == Some(Event::ResidencyReport))
+            .collect();
+        assert_eq!(reports.len(), 2, "Load + Invoke must emit Event::ResidencyReport");
+        assert_eq!(reports[0].gpu_residency.len(), 1);
+        let reply = frames.last().expect("invoke reply");
+        assert_eq!(reply.reply, "invoke");
+        assert_eq!(
+            reply.outcome.as_ref().map(|o| o.code.as_str()),
+            Some("nccl_comm_missing")
+        );
     }
 }

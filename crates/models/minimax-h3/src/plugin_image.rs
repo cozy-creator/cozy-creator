@@ -8,9 +8,8 @@
 //!   [`cozy_model_catalog::models::minimax_h3_image::GenerateInput`], retiring `keep_unchanged`.
 //! - Live Qwen3-VL layer-50 (`l_out-49`) multimodal text+vision encoding via
 //!   [`strassen_model::TextEncoderService`], 6-step PDD flow-matching DiT
-//!   ([`MinimaxH3ImagePipeline::denoise_6step`]), optional multi-GPU Ulysses via
-//!   [`strassen_model::UlyssesDriver`] (DiT-only followers on GPUs `1..P-1`), lazy `H3VaeEncoder`
-//!   (pure T2I never requires `vae_encoder`), canonical 256×256 tiled 2D `H3ViTDecoder(Image2d)`
+//!   ([`MinimaxH3ImagePipeline::denoise_6step`], single-GPU `parallel_degrees = &[1]`), lazy
+//!   `H3VaeEncoder` (pure T2I never requires `vae_encoder`), canonical 256×256 tiled 2D `H3ViTDecoder(Image2d)`
 //!   (refusing 3D `video_vae`), dynamic pre-decode VRAM guard + 1× OOM retry via
 //!   [`strassen_model::VramReliever`], `strassen_media::edit_frame` + `edit_preserve`, `DryRunTape`,
 //!   `GraphKey`, `StepYieldGate`, and `cr-420` `TapRecorder` parity taps.
@@ -568,33 +567,6 @@ impl ModelSession for MinimaxH3ImageSession {
     }
 }
 
-/// DiT-only follower [`ModelSession`] cached on Ulysses follower GPUs `1..P-1` (zero VAE weights).
-struct MinimaxH3ImageFollowerSession {
-    pipeline: MinimaxH3ImagePipeline,
-    active_lora_ptr: usize,
-}
-
-impl ModelSession for MinimaxH3ImageFollowerSession {
-    fn engines(&self) -> Vec<Arc<Engine>> {
-        vec![Arc::clone(self.pipeline.engine())]
-    }
-
-    fn set_loras(&mut self, loras: Arc<LoraSet>) -> ModelResult<()> {
-        self.active_lora_ptr = Arc::as_ptr(&loras) as usize;
-        self.pipeline.set_loras(loras);
-        Ok(())
-    }
-
-    fn release_scratch(&mut self) {
-        self.pipeline.set_dist(None);
-        self.pipeline.engine().release_ephemeral_buffers();
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
 use strassen_model::denoise::BatchProgress as H3ImageProgressCallbacks;
 
 // ============================================================================
@@ -792,9 +764,6 @@ impl MinimaxH3ImagePlugin {
         )?;
         let cancel_token = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
-        let active_loras = Arc::clone(ctx.loras());
-        let quant_policy = ctx.quant_policy().clone();
-        let ulysses = ctx.ulysses_driver().cloned();
 
         let mut peak_vram_bytes = 0u64;
         let mut artifacts = Vec::with_capacity(num_images as usize);
@@ -878,162 +847,10 @@ impl MinimaxH3ImagePlugin {
             let (ref_rows_f32, target_rows_f32) =
                 packed_image_rows.split_at(ref_row_count * patch_dim);
 
-            // 5. Execute 6-step PDD denoising (single-GPU or multi-GPU Ulysses via `UlyssesDriver`).
+            // 5. Execute 6-step PDD denoising (single-GPU; catalog `parallel_degrees = &[1]`).
             ctx.set_stage("denoising");
             let step_offset = (img_idx as usize) * H3_IMAGE_STEPS;
-            let denoised_rows: Vec<f32> = if let Some(ref driver) = ulysses
-                && driver.target_devices().len() > 1
-                && let Some(ref pck) = primary_ck
-            {
-                let shared_layout = Arc::new(layout.clone());
-                let shared_text = Arc::new(text_hidden_bf16.clone());
-                let shared_ref = Arc::new(ref_rows_f32.to_vec());
-                let shared_tgt = Arc::new(target_rows_f32.to_vec());
-                let follower_driver = Arc::clone(driver);
-                let follower_ck = Arc::clone(pck);
-                let follower_loras = Arc::clone(&active_loras);
-                let follower_quant = quant_policy.clone();
-                let follower_attn = attn_policy.clone();
-                let follower_cancel = Arc::clone(&cancel_token);
-                let follower_gate = yield_gate.clone();
-                let follower_tag = format!("minimax-h3-image:{}", follower_ck.id().sha256);
-
-                let mut rank0_rows: Option<Vec<f32>> = None;
-                let (sess_opt, sink, _) = ctx.split_session_sink_and_taps_mut();
-                let sess = sess_opt
-                    .and_then(|s| s.as_any_mut().downcast_mut::<MinimaxH3ImageSession>())
-                    .expect("MinimaxH3ImageSession verified above");
-
-                let gang_res = driver.run_gang(
-                    Arc::clone(&cancel_token),
-                    yield_gate.clone(),
-                    &mut |_dev0, pg0| {
-                        sess.pipeline.engine().make_current()?;
-                        sess.pipeline.set_dist(Some(pg0));
-                        let mut cbs = H3ImageProgressCallbacks {
-                            sink,
-                            cancel: Arc::clone(&cancel_token),
-                            yield_gate: yield_gate.clone(),
-                            step_offset,
-                            total_steps: total_steps_all,
-                        };
-                        let (rows, _ms) = sess.pipeline.denoise_6step(
-                            &layout,
-                            &text_hidden_bf16,
-                            ref_rows_f32,
-                            target_rows_f32,
-                            QuantPolicy::auto(),
-                            attn_policy.clone(),
-                            &mut cbs,
-                        )?;
-                        rank0_rows = Some(rows);
-                        Ok(())
-                    },
-                    Arc::new(move |_rank, dev, pg| {
-                        let ck_build = Arc::clone(&follower_ck);
-                        let q_build = follower_quant.clone();
-                        let loras_build = Arc::clone(&follower_loras);
-                        let loras_run = Arc::clone(&follower_loras);
-                        let lay_run = Arc::clone(&shared_layout);
-                        let txt_run = Arc::clone(&shared_text);
-                        let ref_run = Arc::clone(&shared_ref);
-                        let tgt_run = Arc::clone(&shared_tgt);
-                        let attn_run = follower_attn.clone();
-                        let cancel_run = Arc::clone(&follower_cancel);
-                        let gate_run = follower_gate.clone();
-
-                        follower_driver.with_follower_session(
-                            dev,
-                            &follower_tag,
-                            &mut |f_eng| {
-                                let dit_comp = ck_build
-                                    .component("transformer")
-                                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                                let f_cfg = MinimaxH3ImageConfig::from_component(dit_comp)
-                                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                                let side_tables = if let Some(needs) =
-                                    h3_trunk_need_set(&ck_build, "transformer")?
-                                {
-                                    WeightLoader::prefetch_needed(&ck_build, &needs)?;
-                                    load_side_file_adaln_tables(
-                                        &ck_build,
-                                        "transformer",
-                                        "default",
-                                        &f_cfg.dit,
-                                    )?
-                                } else {
-                                    None
-                                };
-                                let dit_loader = live_weight_loader(
-                                    Arc::clone(&f_eng),
-                                    Arc::clone(&ck_build),
-                                    "transformer",
-                                    q_build.clone(),
-                                )?
-                                .with_vram_budget(f_eng.vram_budget_bytes(), 512 * 1024 * 1024);
-                                let weights = MinimaxH3ImageWeights::load_with_adaln_tables(
-                                    &f_cfg,
-                                    &dit_loader,
-                                    side_tables,
-                                )?;
-                                let ptr = Arc::as_ptr(&loras_build) as usize;
-                                let pipe = MinimaxH3ImagePipeline::new(f_eng, weights)
-                                    .with_loras(Arc::clone(&loras_build));
-                                Ok(Box::new(MinimaxH3ImageFollowerSession {
-                                    pipeline: pipe,
-                                    active_lora_ptr: ptr,
-                                }))
-                            },
-                            &mut |f_sess| {
-                                let fs = f_sess
-                                    .as_any_mut()
-                                    .downcast_mut::<MinimaxH3ImageFollowerSession>()
-                                    .ok_or_else(|| {
-                                        ModelError::Execution(
-                                            "follower slot held wrong ModelSession type".into(),
-                                        )
-                                    })?;
-                                let want_ptr = Arc::as_ptr(&loras_run) as usize;
-                                if fs.active_lora_ptr != want_ptr {
-                                    fs.pipeline.set_loras(Arc::clone(&loras_run));
-                                    fs.active_lora_ptr = want_ptr;
-                                }
-                                fs.pipeline.engine().make_current()?;
-                                fs.pipeline.set_dist(Some(Arc::clone(&pg)));
-                                let mut cb = strassen_model::denoise::follower_callbacks(
-                                    Arc::clone(&cancel_run), gate_run.clone(),
-                                );
-                                let res = fs
-                                    .pipeline
-                                    .denoise_6step(
-                                        &lay_run,
-                                        &txt_run,
-                                        &ref_run,
-                                        &tgt_run,
-                                        QuantPolicy::auto(),
-                                        attn_run.clone(),
-                                        &mut cb,
-                                    )
-                                    .map(|_| ());
-                                fs.pipeline.set_dist(None);
-                                fs.pipeline.engine().release_ephemeral_buffers();
-                                res.map_err(ModelError::Strassen)
-                            },
-                        )
-                    }),
-                );
-                sess.pipeline.set_dist(None);
-                if let Err(err) = gang_res {
-                    driver.release_follower_scratch();
-                    return Err(err);
-                }
-                if ctx.is_cancelled() {
-                    return Err(ModelError::Cancelled);
-                }
-                rank0_rows.ok_or_else(|| {
-                    ModelError::Execution("minimax-h3-image rank 0 produced no output".into())
-                })?
-            } else {
+            let denoised_rows: Vec<f32> = {
                 let rows = {
                     let (sess_opt, sink, _) = ctx.split_session_sink_and_taps_mut();
                     let sess = sess_opt

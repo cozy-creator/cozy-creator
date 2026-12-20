@@ -6,14 +6,10 @@
 
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "cuda")]
-use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
-#[cfg(feature = "cuda")]
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -22,14 +18,8 @@ use cozy_plugin_spec::{
     SchemaError, StagedInputs as PluginStagedInputs,
 };
 use serde_json::Value;
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet};
 use strassen::engine::Engine;
-#[cfg(feature = "cuda")]
-use strassen::engine::ProcessGroup;
-#[cfg(feature = "cuda")]
-use strassen::StepYieldGate;
 use strassen::{
     DenoiseGeometry, DitArchitecture, Error, InspectPlanReport, Result, SmArch,
     inspect_header_with_architecture,
@@ -37,10 +27,9 @@ use strassen::{
 use strassen_model::{
     EmittedSidecar, EmittedVideo, ErasedModelPlugin, ModelError, ModelPlugin, ModelSession,
     PrepareMeta as PluginPrepareMeta, PreparedInvocation, RunCtx as PluginRunCtx, RunProgressSink,
-    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService, VramReliever,
+    TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncoderService, UlyssesContext,
+    VramReliever,
 };
-#[cfg(feature = "cuda")]
-use strassen_model::UlyssesDriver;
 use tensorfs::format::{Component, Header};
 use thiserror::Error;
 
@@ -63,8 +52,6 @@ use crate::server::{
     GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame,
     send_stage_frame_with_phase,
 };
-#[cfg(feature = "cuda")]
-use crate::ulysses_runtime::{FollowerDitRunner, UlyssesRuntime};
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use crate::warm_cache::{SharedFlux2VaeEntry, SharedVaeKey, WarmRunner, WarmRunnerKey};
@@ -1411,116 +1398,6 @@ impl strassen_model::LoraLoader for HostLoraLoader {
     }
 }
 
-/// Host [`UlyssesDriver`] adapter bridging `UlyssesRuntime` + [`FollowerDitRunner`] onto any
-/// multi-GPU `ModelPlugin`.
-#[cfg(feature = "cuda")]
-struct HostUlyssesDriver {
-    runtime: Arc<UlyssesRuntime>,
-    family: &'static str,
-    target_devices: Vec<i32>,
-    vram_cap_bytes: Option<u64>,
-    sidecar_path: PathBuf,
-    quant_policy: QuantPolicy,
-}
-
-#[cfg(feature = "cuda")]
-impl UlyssesDriver for HostUlyssesDriver {
-    fn target_devices(&self) -> &[i32] {
-        &self.target_devices
-    }
-
-    fn nccl_version(&self) -> Option<i32> {
-        self.runtime.nccl_version_for(&self.target_devices)
-    }
-
-    fn kickoff_follower_warmup(
-        &self,
-        warmup_fn: Box<dyn Fn(i32, &AtomicBool) + Send + Sync>,
-    ) -> Box<dyn Any + Send> {
-        Box::new(
-            self.runtime
-                .kickoff_follower_warmup(&self.target_devices, move |dev, abort| {
-                    warmup_fn(dev, abort);
-                }),
-        )
-    }
-
-    fn run_gang(
-        &self,
-        cancel: Arc<AtomicBool>,
-        yield_gate: Option<Arc<StepYieldGate>>,
-        rank0_fn: &mut dyn FnMut(i32, Arc<ProcessGroup>) -> strassen_model::Result<()>,
-        follower_fn: Arc<
-            dyn Fn(usize, i32, Arc<ProcessGroup>) -> strassen_model::Result<()> + Send + Sync,
-        >,
-    ) -> strassen_model::Result<()> {
-        self.runtime
-            .run_rank0_and_followers_with_yield_gate(
-                &self.target_devices,
-                cancel,
-                yield_gate,
-                |dev, pg| rank0_fn(dev, pg).map_err(model_error_to_strassen),
-                move |rank, dev, pg| follower_fn(rank, dev, pg).map_err(model_error_to_strassen),
-            )
-            .map_err(ModelError::Strassen)
-    }
-
-    fn with_follower_session(
-        &self,
-        device: i32,
-        key_tag: &str,
-        build: &mut dyn FnMut(Arc<Engine>) -> strassen_model::Result<Box<dyn ModelSession>>,
-        f: &mut dyn FnMut(&mut dyn ModelSession) -> strassen_model::Result<()>,
-    ) -> strassen_model::Result<()> {
-        let cache = self.runtime.follower_warm_cache(device, self.family);
-        let f_key = WarmRunnerKey::new(
-            self.family,
-            device,
-            key_tag,
-            "dit_only",
-            self.quant_policy.clone(),
-        );
-        let (existing, evicted_dev) = cache.take_matching_or_evict(&f_key);
-        if let Some(ev_dev) = evicted_dev {
-            let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
-        }
-        let mut runner = match existing {
-            Some(runner) => runner,
-            None => {
-                let engine = build_plugin_engine(device, &self.sidecar_path, self.vram_cap_bytes)
-                    .map_err(ModelError::Strassen)?;
-                let session = build(Arc::clone(&engine))?;
-                FollowerDitRunner { session, engine }
-            }
-        };
-        let res = f(&mut *runner.session);
-        let keep_cached = match &res {
-            Ok(()) => true,
-            Err(ModelError::Cancelled) => true,
-            Err(ModelError::Strassen(e)) => {
-                !crate::warm_cache::is_sticky_device_fault_error(e)
-                    && matches!(e, Error::Cancelled | Error::OutOfMemory(_))
-            }
-            _ => false,
-        };
-        if res.is_ok() {
-            cache.insert(f_key, runner);
-        } else if keep_cached {
-            runner.release_scratch();
-            cache.insert(f_key, runner);
-        } else {
-            drop(runner);
-            let _ = crate::gpu_residency::reclaim_after_eviction(device);
-        }
-        res
-    }
-
-    fn release_follower_scratch(&self) {
-        self.runtime
-            .release_follower_scratch_on_devices(&self.target_devices);
-    }
-}
-
 fn infer_media_kind(media_type: &str, path: &Path) -> MediaKind {
     let mt = media_type.trim().to_ascii_lowercase();
     if mt.starts_with("video/") {
@@ -1630,11 +1507,16 @@ fn map_plugin_image_format(fmt: PluginImageFormat) -> RuntimeImageFormat {
 #[derive(Debug, Default)]
 pub struct PluginHost {
     registry: PluginRegistry,
+    #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+    unsupported_follower_plugins: Mutex<BTreeSet<&'static str>>,
 }
 
 impl PluginHost {
     pub fn new(registry: PluginRegistry) -> Self {
-        Self { registry }
+        Self {
+            registry,
+            unsupported_follower_plugins: Mutex::new(BTreeSet::new()),
+        }
     }
 
     pub fn default_builtin() -> Self {
@@ -2240,25 +2122,73 @@ impl PluginHost {
                 key
             };
 
-            let mut lease = warm_cache.acquire_typed_lease(
-                warm_key,
-                |r| Ok(*r.0),
-                |runner| WarmRunner(Box::new(runner)),
-                |ev_dev| {
-                    let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
-                },
-                || -> Result<WarmPluginRunner> {
-                    let engine = build_plugin_engine(
-                        load_ctx.device,
-                        load_ctx.sidecar_path,
-                        load_ctx.vram_cap_bytes,
-                    )?;
-                    let session = plugin
-                        .load_session_for(engine, &load_weights, warm_spec.as_ref())
-                        .map_err(model_error_to_strassen)?;
-                    Ok(WarmPluginRunner::new(session))
-                },
-            )?;
+            let active_pg = run_ctx.process_group().cloned();
+            let is_follower = active_pg
+                .as_ref()
+                .is_some_and(|pg| pg.is_distributed() && pg.rank() > 0);
+            let try_follower_session = is_follower
+                && !self
+                    .unsupported_follower_plugins
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(spec.id);
+
+            let load_standard_lease = |key: WarmRunnerKey| {
+                warm_cache.acquire_typed_lease(
+                    key,
+                    |r| Ok(*r.0),
+                    |runner| WarmRunner(Box::new(runner)),
+                    |ev_dev| {
+                        let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+                    },
+                    || -> Result<WarmPluginRunner> {
+                        let engine = build_plugin_engine(
+                            load_ctx.device,
+                            load_ctx.sidecar_path,
+                            load_ctx.vram_cap_bytes,
+                        )?;
+                        let session = plugin
+                            .load_session_for(engine, &load_weights, warm_spec.as_ref())
+                            .map_err(model_error_to_strassen)?;
+                        Ok(WarmPluginRunner::new(session))
+                    },
+                )
+            };
+
+            let mut lease = if try_follower_session {
+                let follower_key = warm_key.clone().with_flag("role", "follower");
+                match warm_cache.acquire_typed_lease(
+                    follower_key,
+                    |r| Ok(*r.0),
+                    |runner| WarmRunner(Box::new(runner)),
+                    |ev_dev| {
+                        let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
+                    },
+                    || -> Result<WarmPluginRunner> {
+                        let engine = build_plugin_engine(
+                            load_ctx.device,
+                            load_ctx.sidecar_path,
+                            load_ctx.vram_cap_bytes,
+                        )?;
+                        let session = plugin
+                            .load_follower_session(engine, &load_weights)
+                            .map_err(model_error_to_strassen)?;
+                        Ok(WarmPluginRunner::new(session))
+                    },
+                ) {
+                    Ok(lease) => lease,
+                    Err(Error::Unsupported(_)) => {
+                        self.unsupported_follower_plugins
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(spec.id);
+                        load_standard_lease(warm_key)?
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                load_standard_lease(warm_key)?
+            };
 
             // Build per-invoke WeightSlots, attaching companion checkpoints and pooled Flux2Vae
             // when the VAE component is AutoencoderKLFlux2 (0s cross-model VAE reuse).
@@ -2429,31 +2359,6 @@ impl PluginHost {
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
 
-            #[cfg(feature = "cuda")]
-            let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = {
-                let policies = run_ctx.policies();
-                let target_devices = run_ctx.target_devices();
-                let effective_devices: Vec<i32> = if target_devices.is_empty() {
-                    vec![policies.device]
-                } else {
-                    target_devices.to_vec()
-                };
-                if effective_devices.len() > 1 {
-                    run_ctx.ulysses_runtime().map(|runtime| {
-                        Arc::new(HostUlyssesDriver {
-                            runtime,
-                            family: bind.family,
-                            target_devices: effective_devices,
-                            vram_cap_bytes: load_ctx.vram_cap_bytes,
-                            sidecar_path: load_ctx.sidecar_path.to_path_buf(),
-                            quant_policy: load_ctx.quant_policy.clone(),
-                        }) as Arc<dyn UlyssesDriver>
-                    })
-                } else {
-                    None
-                }
-            };
-
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
                 let mut progress_sink = IpcRunProgressSink::new(
@@ -2505,9 +2410,8 @@ impl PluginHost {
                 .with_vram_reliever(&vram_reliever)
                 .with_lora_loader(&lora_loader)
                 .with_invoke_meta(invoke_meta);
-                #[cfg(feature = "cuda")]
-                if let Some(ref drv) = ulysses_driver {
-                    plugin_ctx = plugin_ctx.with_ulysses_driver(Arc::clone(drv));
+                if let Some(pg) = active_pg {
+                    plugin_ctx = plugin_ctx.with_ulysses(UlyssesContext::new(pg));
                 }
 
                 let run_res = plugin.run_prepared(&mut plugin_ctx, call.invocation);
@@ -2598,6 +2502,7 @@ impl PluginHost {
                             emitted_sidecars,
                             meta,
                             peak_vram_bytes,
+                            is_follower,
                         ),
                         Err(err) => Err(model_error_to_strassen(err)),
                     }
@@ -2661,7 +2566,11 @@ fn convert_plugin_output(
     emitted_sidecars: Vec<EmittedSidecar>,
     meta: strassen_model::RunArtifactMeta,
     peak_vram_bytes: u64,
+    is_follower: bool,
 ) -> Result<AppOutputs> {
+    if is_follower && matches!(model_out, ModelOutput::Multi { ref artifacts } if artifacts.is_empty()) {
+        return Ok(AppOutputs::FollowerCompleted { peak_vram_bytes });
+    }
     match model_out {
         ModelOutput::Image(artifact) => {
             let img = emitted_images.into_iter().next().ok_or_else(|| {
@@ -4614,5 +4523,18 @@ mod tests {
         assert!(f3.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
         assert!(ltx.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
         assert!(k6.load_follower_session(engine, &empty_weights).is_err());
+
+        // 6. Option B follower empty Multi output converts cleanly to FollowerCompleted; non-follower fails closed.
+        let follower_out = convert_plugin_output(
+            ModelOutput::Multi { artifacts: Vec::new() },
+            Vec::new(), Vec::new(), Vec::new(),
+            strassen_model::RunArtifactMeta::default(), 42, true,
+        ).unwrap();
+        assert!(matches!(follower_out, AppOutputs::FollowerCompleted { peak_vram_bytes: 42 }));
+        assert!(convert_plugin_output(
+            ModelOutput::Multi { artifacts: Vec::new() },
+            Vec::new(), Vec::new(), Vec::new(),
+            strassen_model::RunArtifactMeta::default(), 42, false,
+        ).is_err());
     }
 }

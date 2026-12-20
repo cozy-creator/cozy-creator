@@ -122,12 +122,11 @@ pub use vocoder::{
 pub use plugin::{
     LTX25_DETAILING_IC_META_RESOURCE_KEY, LTX25_DETAILING_LORA_SET_RESOURCE_KEY,
     LTX25_GEMMA_MAX_TOKENS, LTX25_GEMMA_NUM_LAYERS, LTX25_IC_LORA_META_RESOURCE_KEY,
-    LTX25_MULTI_RANK_RESOURCE_KEY, LTX25_NON_IC_LORAS_RESOURCE_KEY, Ltx25GenerateInputs,
-    Ltx25GenerateInputsFields, Ltx25MultiRankHandle, Ltx25Plugin, Ltx25RedoMode,
-    Ltx25RetakeInputs, Ltx25RetakeInputsFields, Ltx25Session, build_ltx25_dry_run_tape,
-    build_ltx25_graph_key, compose_lora_sets, decode_ltx25_audio_input, is_ic_lora_adapter,
-    is_ltx25_detailing_slot, left_pad_ltx25_hidden_states, ltx25_text_encode_request,
-    resolve_ltx25_padded_seq_len,
+    LTX25_NON_IC_LORAS_RESOURCE_KEY, Ltx25GenerateInputs, Ltx25GenerateInputsFields, Ltx25Plugin,
+    Ltx25RedoMode, Ltx25RetakeInputs, Ltx25RetakeInputsFields, Ltx25Session,
+    build_ltx25_dry_run_tape, build_ltx25_graph_key, compose_lora_sets, decode_ltx25_audio_input,
+    is_ic_lora_adapter, is_ltx25_detailing_slot, left_pad_ltx25_hidden_states,
+    ltx25_text_encode_request, resolve_ltx25_padded_seq_len,
 };
 
 use serde::{Deserialize, Serialize};

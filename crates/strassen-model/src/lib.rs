@@ -35,9 +35,9 @@ pub use crate::session::{GraphSessionState, VmmDenoiseSession};
 pub use crate::vram::run_vae_with_oom_retry;
 
 pub use crate::ctx::{
-    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, InvokeMeta, LocalRunHarness,
-    LoraLoader, NoopProgressSink, RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
-    UlyssesDriver, VramReliever,
+    BinaryPacketReader, BinaryPacketWriter, BoundReferenceRecord, EmittedImage, EmittedSidecar,
+    EmittedVideo, InvokeMeta, LocalRunHarness, LoraLoader, NoopProgressSink, RecordingProgressSink,
+    RunArtifactMeta, RunCtx, RunProgressSink, UlyssesContext, VramReliever,
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
@@ -277,5 +277,42 @@ mod tests {
         // Identical oracle self-check passes cleanly.
         let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
         assert!(cmp.passed);
+    }
+
+    #[test]
+    fn ulysses_context_and_binary_packet_roundtrip_bit_exact() {
+        let single = UlyssesContext::single();
+        assert_eq!((single.rank(), single.world_size(), single.is_distributed(), single.is_rank0(), single.is_follower()), (0, 1, false, true, false));
+        let engine = strassen::Engine::cpu(strassen::SmArch::Sm89);
+        assert_eq!(single.broadcast_host_bytes(&engine, Some(b"ok")).unwrap(), b"ok");
+
+        let pg = strassen::engine::ProcessGroup::simulated_cpu_with_ranks(2, 1, 7, vec![2, 5]).unwrap();
+        let ulysses = UlyssesContext::new(pg);
+        assert_eq!((ulysses.rank(), ulysses.world_size(), ulysses.is_distributed(), ulysses.is_rank0(), ulysses.is_follower()), (1, 2, true, false, true));
+        assert_eq!((ulysses.comm_generation(), ulysses.ordered_physical_ranks(), ulysses.nccl_version()), (7, &[2, 5][..], None));
+
+        let mut harness = LocalRunHarness::new().with_ulysses(ulysses);
+        let ctx = harness.ctx().unwrap();
+        assert!(ctx.is_ulysses_follower());
+        assert_eq!((ctx.ulysses_world_size(), ctx.ulysses_rank()), (2, 1));
+        assert!(ctx.process_group().is_some());
+
+        let f32s = [0.0f32, -0.0f32, 1.5f32, f32::MIN_POSITIVE];
+        let f64s = [f64::INFINITY, -f64::INFINITY, std::f64::consts::PI];
+        let mut w = BinaryPacketWriter::new(&json!({"tag": "stage1", "steps": 8})).unwrap();
+        w.push_bytes(b"bf16-raw");
+        w.push_f32_slice(&f32s);
+        w.push_f64_slice(&f64s);
+        let pkt = w.finish();
+
+        let (meta, mut r): (serde_json::Value, _) = BinaryPacketReader::open(&pkt).unwrap();
+        assert_eq!(meta["tag"], "stage1");
+        assert_eq!(r.next_bytes().unwrap(), b"bf16-raw");
+        let got_f32 = r.next_f32_vec().unwrap();
+        assert_eq!(got_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), f32s.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let got_f64 = r.next_f64_vec().unwrap();
+        assert_eq!(got_f64.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), f64s.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        r.finish().unwrap();
+        assert!(BinaryPacketReader::open::<serde_json::Value>(&pkt[..2]).is_err());
     }
 }

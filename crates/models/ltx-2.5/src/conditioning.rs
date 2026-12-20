@@ -466,7 +466,7 @@ impl Ltx25ConditioningSet {
 }
 
 /// Token span descriptor for a contiguous appended conditioning group (for self-attention masking).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AppendedTokenGroup {
     pub start: usize,
     pub len: usize,

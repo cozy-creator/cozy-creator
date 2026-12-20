@@ -10,7 +10,7 @@
 //!     via `Command::InitNcclComm` or aborts via `Command::AbortNcclComm`.
 //!   - Dynamic `host_ram_credit_bytes` granted by `Engine::NodeScheduler` (never static `RAM/N`!).
 //!   - Local `GpuMemoryAuthority`, `SharedLlmClientCache`, `PreEncodeCache`, `StageMemoCache`,
-//!     `UlyssesRuntime`, `shared_flux2_vae`, poison tracking, and project-scope forget hooks.
+//!     `shared_flux2_vae`, poison tracking, and project-scope forget hooks.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,6 @@ use strassen::weights::{SharedHostWeightMapping, SharedWeightProvider};
 use crate::llm_client::SharedLlmClientCache;
 use crate::pre_encode::PreEncodeCache;
 use crate::stage_memo::StageMemoCache;
-use crate::ulysses_runtime::UlyssesRuntime;
 use crate::gpu_residency::NodeGpuResidency as GpuMemoryAuthority;
 
 /// Cached per-gang NCCL communicator entry held by [`NcclCommTable`] (`cl-1444`).
@@ -33,6 +32,7 @@ pub struct NcclCommEntry {
     pub comm_id: u64, pub gang_gpus: Vec<PhysicalGpuId>, pub comm_generation: u64,
     pub rank: usize, pub world_size: usize, pub ordered_physical_ranks: Vec<u32>,
     pub comm_vram_bytes: u64, pub aborted: bool,
+    pub process_group: Option<Arc<strassen::engine::ProcessGroup>>,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     pub handle: Option<Arc<strassen::internal::nccl_ffi::NcclProcessRankComm>>,
 }
@@ -45,6 +45,17 @@ pub struct NcclCommTable { entries: Mutex<HashMap<u64, NcclCommEntry>> }
 impl NcclCommTable {
     pub fn new() -> Self { Self::default() }
     #[inline] fn key(comm_id: u64, comm_generation: u64) -> u64 { if comm_id != 0 { comm_id } else { comm_generation } }
+    fn find_entry(map: &HashMap<u64, NcclCommEntry>, comm_id_or_gen: u64) -> Option<&NcclCommEntry> {
+        map.get(&comm_id_or_gen)
+            .or_else(|| (comm_id_or_gen != 0).then(|| map.values().find(|e| e.comm_generation == comm_id_or_gen)).flatten())
+    }
+    fn teardown_entry(mut entry: NcclCommEntry, reason: &str) {
+        entry.aborted = true;
+        tracing::info!(comm_id = entry.comm_id, comm_generation = entry.comm_generation, reason, "aborting Option B NCCL comm");
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if let Some(comm) = entry.handle.take() { comm.revoke(); comm.abort(); }
+        if let Some(pg) = entry.process_group.take() { pg.clear_workspaces(); }
+    }
     pub fn mint_unique_id(&self, _comm_id: u64) -> Result<String, String> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         {
@@ -68,41 +79,80 @@ impl NcclCommTable {
                 .map_err(|e| format!("invalid base64 ncclUniqueId: {e}"))?
                 .try_into().map_err(|v: Vec<u8>| format!("invalid ncclUniqueId byte length: expected 128, got {}", v.len()))?;
             let phys = if ordered_physical_ranks.is_empty() { (0..world_size as u32).collect() } else { ordered_physical_ranks };
-            let comm = strassen::internal::nccl_ffi::NcclProcessRankComm::init_rank_with_physical_ranks(
+            let comm = Arc::new(strassen::internal::nccl_ffi::NcclProcessRankComm::init_rank_with_physical_ranks(
                 comm_generation, world_size, rank, 0, phys.clone(), strassen::internal::nccl_ffi::NcclUniqueId { internal: raw },
-            ).map_err(|e| format!("ncclCommInitRank(rank={rank}, world={world_size}) failed: {e}"))?;
+            ).map_err(|e| format!("ncclCommInitRank(rank={rank}, world={world_size}) failed: {e}"))?);
+            let pg = strassen::engine::ProcessGroup::from_rank_comm(Arc::clone(&comm))
+                .map_err(|e| { comm.abort(); format!("ProcessGroup::from_rank_comm failed: {e}") })?;
             let comm_vram_bytes = comm.debit_external_vram().or_else(|_| comm.mem_stats_bytes()).unwrap_or_else(|_| comm.estimated_vram_bytes());
             let key = Self::key(comm_id, comm_generation);
             let old = self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(key, NcclCommEntry {
                 comm_id: key, gang_gpus, comm_generation, rank, world_size, ordered_physical_ranks: phys,
-                comm_vram_bytes, aborted: false, handle: Some(Arc::new(comm)),
+                comm_vram_bytes, aborted: false, process_group: Some(pg), handle: Some(comm),
             });
-            if let Some(old) = old && let Some(h) = old.handle { h.revoke(); h.abort(); }
+            if let Some(old) = old { Self::teardown_entry(old, "replaced_by_new_comm"); }
             Ok(comm_vram_bytes)
         }
     }
-    pub fn process_group_for_comm(&self, comm_id: u64) -> strassen::Result<Arc<strassen::engine::ProcessGroup>> {
+    pub fn process_group_for_comm(&self, comm_id_or_gen: u64) -> strassen::Result<Arc<strassen::engine::ProcessGroup>> {
         let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let e = map.get(&comm_id).ok_or_else(|| strassen::Error::Config(format!("unknown NCCL comm_id={comm_id}")))?;
+        let e = Self::find_entry(&map, comm_id_or_gen)
+            .ok_or_else(|| strassen::Error::Config(format!("unknown NCCL comm_id={comm_id_or_gen}")))?;
         if e.aborted { return Err(strassen::Error::Cancelled); }
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        if let Some(ref handle) = e.handle { return strassen::engine::ProcessGroup::from_rank_comm(Arc::clone(handle)); }
-        strassen::engine::ProcessGroup::simulated_cpu_with_ranks(e.world_size, e.rank, e.comm_generation, e.ordered_physical_ranks.clone())
+        let pg = if let Some(ref pg) = e.process_group {
+            Arc::clone(pg)
+        } else {
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            if let Some(ref handle) = e.handle { return strassen::engine::ProcessGroup::from_rank_comm(Arc::clone(handle)); }
+            strassen::engine::ProcessGroup::simulated_cpu_with_ranks(e.world_size, e.rank, e.comm_generation, e.ordered_physical_ranks.clone())?
+        };
+        if pg.is_poisoned() { return Err(strassen::Error::Cancelled); }
+        Ok(pg)
+    }
+    pub fn process_group_for(&self, comm_id_or_gen: u64) -> Option<Arc<strassen::engine::ProcessGroup>> {
+        self.process_group_for_comm(comm_id_or_gen).ok()
+    }
+    pub fn nccl_version_for(&self, comm_id_or_gen: u64) -> Option<i32> {
+        self.process_group_for(comm_id_or_gen).and_then(|pg| pg.nccl_version())
+    }
+    pub fn clear_workspaces(&self, comm_id_or_gen: u64) {
+        if let Some(pg) = self.process_group_for(comm_id_or_gen) {
+            pg.clear_workspaces();
+        }
     }
     pub fn abort_comm(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool {
         let key = Self::key(comm_id, comm_generation);
         let removed = {
             let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&key).is_some_and(|e| comm_generation == 0 || e.comm_generation == comm_generation).then(|| map.remove(&key)).flatten()
+            let target_key = if map.contains_key(&key) {
+                Some(key)
+            } else if comm_generation != 0 {
+                map.iter().find(|(_, e)| e.comm_generation == comm_generation).map(|(&k, _)| k)
+            } else {
+                None
+            };
+            target_key
+                .filter(|k| map.get(k).is_some_and(|e| comm_generation == 0 || e.comm_generation == comm_generation))
+                .and_then(|k| map.remove(&k))
         };
-        let Some(mut entry) = removed else { return false; };
-        entry.aborted = true;
-        tracing::info!(comm_id = entry.comm_id, comm_generation = entry.comm_generation, reason, "aborting Option B NCCL comm");
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        if let Some(comm) = entry.handle { comm.revoke(); comm.abort(); }
+        let Some(entry) = removed else { return false; };
+        Self::teardown_entry(entry, reason);
         true
     }
-    pub fn has_comm(&self, comm_id: u64) -> bool { self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&comm_id).is_some_and(|e| !e.aborted) }
+    pub fn abort_all(&self, reason: &str) -> usize {
+        let drained: Vec<NcclCommEntry> = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, v)| v).collect()
+        };
+        let count = drained.len();
+        for entry in drained { Self::teardown_entry(entry, reason); }
+        count
+    }
+    pub fn has_comm(&self, comm_id: u64) -> bool {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&comm_id)
+            .is_some_and(|e| !e.aborted && !e.process_group.as_ref().is_some_and(|pg| pg.is_poisoned()))
+    }
     pub fn live_count(&self) -> usize { self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| !e.aborted).count() }
     pub fn total_vram_bytes(&self) -> u64 { self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| !e.aborted).map(|e| e.comm_vram_bytes).fold(0, u64::saturating_add) }
     #[cfg(test)]
@@ -110,8 +160,10 @@ impl NcclCommTable {
     pub fn insert_stub_for_test(&self, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, rank: usize, world_size: usize, ordered_physical_ranks: Vec<u32>, comm_vram_bytes: u64) {
         let key = Self::key(comm_id, comm_generation);
         let phys = if ordered_physical_ranks.is_empty() { (0..world_size as u32).collect() } else { ordered_physical_ranks };
+        let pg = strassen::engine::ProcessGroup::simulated_cpu_with_ranks(world_size, rank, comm_generation, phys.clone()).ok();
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(key, NcclCommEntry {
             comm_id: key, gang_gpus, comm_generation, rank, world_size, ordered_physical_ranks: phys, comm_vram_bytes, aborted: false,
+            process_group: pg,
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             handle: None,
         });
@@ -243,7 +295,6 @@ pub struct WorkerState {
     llm_clients: Mutex<BTreeMap<i32, SharedLlmClientCache>>,
     pre_encode_cache: Arc<PreEncodeCache>,
     stage_memo_cache: Arc<StageMemoCache>,
-    ulysses_runtime: Arc<UlyssesRuntime>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache,
     nccl_comms: NcclCommTable,
@@ -285,7 +336,6 @@ impl WorkerState {
         let gpu_uuid = Self::detect_gpu_uuid(device_ids.first().copied().unwrap_or(0));
         let pre_encode_cache = PreEncodeCache::new();
         let stage_memo_cache = StageMemoCache::new();
-        let ulysses_runtime = Arc::new(UlyssesRuntime::new());
         let mut llm_clients = BTreeMap::new();
         for &dev in device_ids {
             let cache = SharedLlmClientCache::new();
@@ -299,7 +349,6 @@ impl WorkerState {
             llm_clients: Mutex::new(llm_clients),
             pre_encode_cache,
             stage_memo_cache,
-            ulysses_runtime,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache::default(),
             nccl_comms: NcclCommTable::new(),
@@ -449,10 +498,6 @@ impl WorkerState {
 
     pub fn stage_memo_cache(&self) -> Arc<StageMemoCache> {
         Arc::clone(&self.stage_memo_cache)
-    }
-
-    pub fn ulysses_runtime(&self) -> Arc<UlyssesRuntime> {
-        Arc::clone(&self.ulysses_runtime)
     }
 
     pub fn discover_and_register_visible_gpus(&self) {
@@ -615,8 +660,12 @@ impl WorkerState {
         self.nccl_comms.init_comm(comm_id, comm_generation, gang_gpus, rank, world_size, ordered_physical_ranks, unique_id_b64)
     }
     pub fn process_group_for_comm(&self, comm_id: u64) -> strassen::Result<Arc<strassen::engine::ProcessGroup>> { self.nccl_comms.process_group_for_comm(comm_id) }
+    pub fn process_group_for(&self, comm_id_or_gen: u64) -> Option<Arc<strassen::engine::ProcessGroup>> { self.nccl_comms.process_group_for(comm_id_or_gen) }
+    pub fn nccl_version_for(&self, comm_id_or_gen: u64) -> Option<i32> { self.nccl_comms.nccl_version_for(comm_id_or_gen) }
+    pub fn clear_nccl_workspaces(&self, comm_id_or_gen: u64) { self.nccl_comms.clear_workspaces(comm_id_or_gen); }
     pub fn abort_nccl_comm(&self, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(0, comm_generation, reason) }
     pub fn abort_nccl_comm_by_id(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(comm_id, comm_generation, reason) }
+    pub fn abort_all_nccl_comms(&self, reason: &str) -> usize { self.nccl_comms.abort_all(reason) }
     pub fn total_nccl_comm_bytes(&self) -> u64 { self.nccl_comms.total_vram_bytes() }
     pub fn has_nccl_comm(&self, comm_id: u64) -> bool { self.nccl_comms.has_comm(comm_id) }
     pub fn live_nccl_comm_count(&self) -> usize { self.nccl_comms.live_count() }
@@ -810,6 +859,13 @@ mod tests {
         assert!(state.has_nccl_comm(id_b) && state.process_group_for_comm(id_b).is_ok());
         assert_eq!((state.live_nccl_comm_count(), state.total_nccl_comm_bytes()), (1, 64 << 20));
         assert!(!state.abort_nccl_comm_by_id(id_a, 7, "duplicate abort"));
+        // Cached Arc<ProcessGroup> is reused by both comm_id and comm_generation, and abort_all_nccl_comms drains cleanly.
+        let pg_b_by_gen = state.process_group_for(9).expect("lookup by comm_generation");
+        assert!(Arc::ptr_eq(&pg_b, &pg_b_by_gen));
+        state.clear_nccl_workspaces(id_b);
+        assert_eq!(state.abort_all_nccl_comms("session_shutdown"), 1);
+        assert_eq!(state.live_nccl_comm_count(), 0);
+        assert!(state.process_group_for(id_b).is_none());
     }
 
     #[test]

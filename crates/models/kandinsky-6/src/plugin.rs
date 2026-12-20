@@ -9,9 +9,10 @@
 //! - VSR 2.0 video super-resolution (2× / 2.25× / 4×) with bounded temporal decode windows,
 //!   Hann-blended spatial tiling, [`Kandinsky6SRLatentUpscalerBank`], and original stereo audio
 //!   preservation.
-//! - Multi-GPU Ulysses Sequence Parallelism via [`Kandinsky6MultiRankDriver`] (zero `cozy-runtime`
-//!   dependency), [`StepYieldGate`] preemption on every step, [`TapRecorder`] parity hooks,
-//!   Stage-1 [`DryRunTape`] + [`DynamicBound`] memory planning, and structural [`GraphKey`].
+//! - Option B multi-GPU Ulysses Sequence Parallelism via [`strassen_model::UlyssesContext`]
+//!   (zero `cozy-runtime` dependency), [`StepYieldGate`] preemption on every step, [`TapRecorder`]
+//!   parity hooks, Stage-1 [`DryRunTape`] + [`DynamicBound`] memory planning, and structural
+//!   [`GraphKey`].
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -22,31 +23,34 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::kandinsky_6::{
     GenerateInput, GenerateInputFields, SPEC as KANDINSKY_6_SPEC, UpscaleInput, UpscaleInputFields,
 };
 use cozy_plugin_spec::{MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use strassen::DenoiseGeometry;
-use strassen::adapter::{
-    AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, QuantPolicy,
-};
+use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
+#[cfg(feature = "cuda")]
+use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
-use strassen::engine::{Engine, ProcessGroup};
+use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::plan::{DryRunTape, DynamicBound};
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
-use strassen::{QuantLane, SmArch, StepYieldGate, WeightLoader};
+use strassen::{QuantLane, SmArch, WeightLoader};
 use strassen_media::mux::{Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
 use strassen_model::{
-    CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, TextEncodeRequest, UlyssesDriver, WeightSlots,
+    BinaryPacketReader, BinaryPacketWriter, CompanionSlotSpec, ModelError, ModelPlugin,
+    ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, TextEncodeRequest,
+    UlyssesContext, WeightSlots,
 };
+#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 use crate::audio::MelConverter44k;
@@ -63,8 +67,8 @@ use crate::config::{
 };
 use crate::dit::Kandinsky6Dit;
 use crate::pipeline::{
-    Kandinsky6ConditioningMedia, Kandinsky6GenerateParams, Kandinsky6Mode, Kandinsky6Output,
-    Kandinsky6Pipeline, Kandinsky6TextConditioning, format_kandinsky6_qwen_prompt,
+    Kandinsky6ConditioningMedia, Kandinsky6GenerateParams, Kandinsky6Mode, Kandinsky6Pipeline,
+    Kandinsky6TextConditioning, format_kandinsky6_qwen_prompt,
 };
 use crate::sr::{
     KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
@@ -98,55 +102,6 @@ const KANDINSKY6_VSR_MAX_FRAMES: usize = 720;
 const KANDINSKY6_VSR_TARGET_WINDOW_ACC_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// Maximum frames per streamed VSR temporal window (`1 + 16 * 4 = 65` frames).
 const KANDINSKY6_VSR_MAX_WINDOW_FRAMES: usize = 65;
-
-/// Resource key under [`WeightSlots`] carrying an optional multi-GPU Ulysses Sequence Parallelism
-/// driver attached by the runtime host when `target_devices.len() > 1`.
-pub const KANDINSKY6_MULTI_RANK_RESOURCE_KEY: &str = "kandinsky_6.multi_rank_driver";
-
-/// Host-encoded conditioning payload broadcast from Rank 0 to DiT-only follower GPUs during
-/// multi-GPU Kandinsky 6.0 Ulysses Sequence Parallelism.
-pub struct Kandinsky6FollowerPayload {
-    pub qwen_bf16: Arc<Vec<u8>>,
-    pub qwen_seq_len: usize,
-    pub qwen_hidden_dim: usize,
-    pub attention_mask: Arc<Option<Vec<Vec<bool>>>>,
-    pub clip_pooled_f32: Arc<Vec<f32>>,
-    pub clip_pooled_dim: usize,
-    pub neg_qwen_host: Arc<Option<(Vec<u8>, usize, usize)>>,
-    pub neg_attention_mask: Arc<Option<Vec<Vec<bool>>>>,
-    pub neg_clip_pooled_f32: Option<Arc<Vec<f32>>>,
-    pub ref_image_latents: Arc<Option<(Vec<f32>, [usize; 5])>>,
-    pub ref_video_latent: Arc<Option<(Vec<f32>, [usize; 5])>>,
-    pub ref_audio_latent: Arc<Option<(Vec<f32>, [usize; 3])>>,
-    pub active_loras: Arc<LoraSet>,
-    pub dit_lane: QuantLane,
-    pub profile: InferenceProfile,
-    pub attention_backend: Option<AttentionBackend>,
-}
-
-/// Abstract multi-rank Ulysses execution driver for Kandinsky 6.0 (keeps `kandinsky-6` acyclic
-/// with zero `cozy-runtime` dependency).
-pub trait Kandinsky6MultiRankDriver: Send + Sync {
-    /// Total participating GPU ranks (`>= 2`).
-    fn world_size(&self) -> usize;
-
-    /// Run Rank 0 + DiT-only follower ranks in lockstep over NCCL Ulysses Sequence Parallelism.
-    #[allow(clippy::too_many_arguments)]
-    fn run_generate(
-        &self,
-        pipeline: &mut Kandinsky6Pipeline,
-        ctx: StepCtx,
-        params: &Kandinsky6GenerateParams,
-        text: &Kandinsky6TextConditioning,
-        media: &Kandinsky6ConditioningMedia,
-        follower: Kandinsky6FollowerPayload,
-        yield_gate: Option<Arc<StepYieldGate>>,
-        on_step: &mut (dyn FnMut(usize, usize) + Send),
-    ) -> strassen::Result<Kandinsky6Output>;
-}
-
-/// Type-erased [`WeightSlots`] wrapper around a [`Kandinsky6MultiRankDriver`].
-pub struct Kandinsky6MultiRankHandle(pub Arc<dyn Kandinsky6MultiRankDriver>);
 
 /// Resolve Kandinsky 6.0 canvas dimensions from an optional aspect ratio pair or first-frame
 /// dimensions (`16`-pixel aligned) via [`strassen_media::fit::video_canvas`].
@@ -1014,6 +969,7 @@ fn load_kandinsky6_ti2va_dit(
 /// Field drop order invariant: `pipeline` drops BEFORE `engine`.
 struct Kandinsky6FollowerSession {
     pipeline: Box<Kandinsky6Pipeline>,
+    dit_lane: QuantLane,
     engine: Arc<Engine>,
 }
 
@@ -1021,10 +977,11 @@ impl Kandinsky6FollowerSession {
     fn load(engine: Arc<Engine>, weights: &WeightSlots) -> Result<Self> {
         #[cfg(feature = "cuda")]
         {
-            let (dit, _dit_lane) = load_kandinsky6_ti2va_dit(&engine, weights)?;
+            let (dit, dit_lane) = load_kandinsky6_ti2va_dit(&engine, weights)?;
             let pipeline = Kandinsky6Pipeline::new(dit, None, None, None, None, false);
             Ok(Self {
                 pipeline: Box::new(pipeline),
+                dit_lane,
                 engine,
             })
         }
@@ -1057,188 +1014,121 @@ impl ModelSession for Kandinsky6FollowerSession {
     }
 }
 
-fn model_err_to_strassen(err: ModelError) -> strassen::Error {
-    match err {
-        ModelError::Cancelled => strassen::Error::Cancelled,
-        ModelError::Strassen(e) => e,
-        ModelError::Weights(m) => strassen::Error::Weights(m),
-        ModelError::TextEncoder(m) => strassen::Error::TextEncoder(m),
-        ModelError::Media(e) => strassen::Error::Media(e.to_string()),
-        ModelError::Schema(e) => strassen::Error::Config(e.to_string()),
-        ModelError::InvalidInput(m) | ModelError::Execution(m) | ModelError::OracleMismatch(m) => {
-            strassen::Error::Config(m)
-        }
-    }
+#[derive(Serialize, Deserialize)]
+struct Kandinsky6FollowerPacketMeta {
+    params: Kandinsky6GenerateParams,
+    qwen_seq_len: usize,
+    qwen_hidden_dim: usize,
+    attention_mask: Option<Vec<Vec<bool>>>,
+    clip_pooled_dim: usize,
+    neg_qwen_shape: Option<(usize, usize)>,
+    neg_attention_mask: Option<Vec<Vec<bool>>>,
+    has_neg_clip_pooled: bool,
+    ref_image_shape: Option<[usize; 5]>,
+    ref_video_shape: Option<[usize; 5]>,
+    ref_audio_shape: Option<[usize; 3]>,
 }
 
-/// Multi-rank Ulysses Sequence Parallelism driver for [`Kandinsky6Pipeline`] built purely on
-/// [`strassen_model::UlyssesDriver`] + [`Kandinsky6Plugin::load_follower_session`].
-struct UlyssesKandinsky6Driver {
-    driver: Arc<dyn UlyssesDriver>,
-    primary_checkpoint: Arc<Checkpoint>,
-    quant_policy: QuantPolicy,
-    cancel_flag: Arc<AtomicBool>,
+struct Kandinsky6FollowerUnpacked {
+    meta: Kandinsky6FollowerPacketMeta,
+    qwen_bf16: Vec<u8>,
+    clip_pooled_f32: Vec<f32>,
+    neg_qwen_host: Option<(Vec<u8>, usize, usize)>,
+    neg_clip_pooled_f32: Option<Vec<f32>>,
+    ref_image_latents: Option<(Vec<f32>, [usize; 5])>,
+    ref_video_latent: Option<(Vec<f32>, [usize; 5])>,
+    ref_audio_latent: Option<(Vec<f32>, [usize; 3])>,
 }
 
-impl Kandinsky6MultiRankDriver for UlyssesKandinsky6Driver {
-    fn world_size(&self) -> usize {
-        self.driver.target_devices().len()
+#[allow(clippy::too_many_arguments)]
+fn pack_k6_follower_packet(
+    params: &Kandinsky6GenerateParams,
+    qwen_bf16: &[u8],
+    qwen_seq_len: usize,
+    qwen_hidden_dim: usize,
+    attention_mask: &Option<Vec<Vec<bool>>>,
+    clip_pooled_f32: &[f32],
+    clip_pooled_dim: usize,
+    neg_qwen_host: &Option<(Vec<u8>, usize, usize)>,
+    neg_attention_mask: &Option<Vec<Vec<bool>>>,
+    neg_clip_pooled_f32: Option<&[f32]>,
+    ref_image_latents: Option<(&[f32], [usize; 5])>,
+    ref_video_latent: Option<(&[f32], [usize; 5])>,
+    ref_audio_latent: Option<(&[f32], [usize; 3])>,
+) -> Result<Vec<u8>> {
+    let mut params_follower = params.clone();
+    params_follower.decode_video = false;
+    params_follower.decode_audio = false;
+    let meta = Kandinsky6FollowerPacketMeta {
+        params: params_follower,
+        qwen_seq_len,
+        qwen_hidden_dim,
+        attention_mask: attention_mask.clone(),
+        clip_pooled_dim,
+        neg_qwen_shape: neg_qwen_host.as_ref().map(|(_, sl, hd)| (*sl, *hd)),
+        neg_attention_mask: neg_attention_mask.clone(),
+        has_neg_clip_pooled: neg_clip_pooled_f32.is_some(),
+        ref_image_shape: ref_image_latents.map(|(_, s)| s),
+        ref_video_shape: ref_video_latent.map(|(_, s)| s),
+        ref_audio_shape: ref_audio_latent.map(|(_, s)| s),
+    };
+    let mut w = BinaryPacketWriter::new(&meta)?;
+    w.push_bytes(qwen_bf16);
+    w.push_f32_slice(clip_pooled_f32);
+    if let Some((bytes, _, _)) = neg_qwen_host {
+        w.push_bytes(bytes);
     }
-
-    fn run_generate(
-        &self,
-        pipeline: &mut Kandinsky6Pipeline,
-        ctx: StepCtx,
-        params: &Kandinsky6GenerateParams,
-        text: &Kandinsky6TextConditioning,
-        media: &Kandinsky6ConditioningMedia,
-        follower: Kandinsky6FollowerPayload,
-        yield_gate: Option<Arc<StepYieldGate>>,
-        on_step: &mut (dyn FnMut(usize, usize) + Send),
-    ) -> strassen::Result<Kandinsky6Output> {
-        let mut params_follower = params.clone();
-        params_follower.decode_video = false;
-        params_follower.decode_audio = false;
-
-        let driver_f = Arc::clone(&self.driver);
-        let primary_f = Arc::clone(&self.primary_checkpoint);
-        let f_key_tag = self.primary_checkpoint.id().sha256.clone();
-        let qp_for_f = self.quant_policy.clone();
-        let cancel_for_f = Arc::clone(&self.cancel_flag);
-        let yg_r0 = yield_gate.clone();
-        let yg_f = yield_gate.clone();
-
-        tracing::info!(
-            target_devices = ?self.driver.target_devices(),
-            world_size = self.driver.target_devices().len(),
-            "Kandinsky 6.0 launching multi-GPU Ulysses Sequence Parallelism"
-        );
-
-        let mut step_ctx_slot = Some(ctx);
-        let mut rank0_out: Option<Kandinsky6Output> = None;
-        let mut rank0_fn = |_dev0: i32, pg0: Arc<ProcessGroup>| -> Result<()> {
-            let step_ctx = step_ctx_slot.take().ok_or_else(|| {
-                ModelError::Execution("Kandinsky 6.0 rank0_fn invoked more than once".into())
-            })?;
-            step_ctx.engine().make_current()?;
-            let mut r0_ctx = step_ctx.with_dist(pg0);
-            pipeline.set_yield_gate(yg_r0.clone());
-            let res = pipeline
-                .generate(&mut r0_ctx, params, text, media, |step_idx, total| {
-                    on_step(step_idx, total);
-                })
-                .map_err(map_k6_err);
-            pipeline.set_yield_gate(None);
-            rank0_out = Some(res?);
-            Ok(())
-        };
-
-        let follower_fn = Arc::new(
-            move |_rank: usize, f_dev: i32, f_pg: Arc<ProcessGroup>| -> Result<()> {
-                let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
-                    let fw =
-                        WeightSlots::transformer_follower(Arc::clone(&primary_f), qp_for_f.clone());
-                    Kandinsky6Plugin::new().load_follower_session(f_eng, &fw)
-                };
-                let mut run_on_sess = |sess: &mut dyn ModelSession| -> Result<()> {
-                    let f_sess = sess
-                        .as_any_mut()
-                        .downcast_mut::<Kandinsky6FollowerSession>()
-                        .ok_or_else(|| {
-                            ModelError::Execution(
-                                "expected Kandinsky6FollowerSession on follower rank".into(),
-                            )
-                        })?;
-                    let f_engine = Arc::clone(&f_sess.engine);
-                    f_engine.make_current()?;
-                    f_sess.pipeline.set_loras(Arc::clone(&follower.active_loras));
-                    f_sess.pipeline.set_yield_gate(yg_f.clone());
-
-                    let mut f_attn_policy = AttentionPolicy::from_table_for_lane(
-                        ModelWorkload::ImageDit,
-                        follower.profile,
-                        f_engine.arch(),
-                        follower.dit_lane,
-                    );
-                    if let Some(backend) = follower.attention_backend {
-                        f_attn_policy =
-                            f_attn_policy.with_validated_backend(backend, f_engine.arch())?;
-                    }
-                    let mut f_ctx = StepCtx::with_engine(Arc::clone(&f_engine), 256 * 1024 * 1024)?
-                        .with_attn_policy(f_attn_policy)
-                        .with_cancel(Arc::clone(&cancel_for_f))
-                        .with_dist(Arc::clone(&f_pg));
-                    let f_qwen_embeds = f_ctx.from_host_bf16(
-                        &follower.qwen_bf16,
-                        [1, follower.qwen_seq_len, follower.qwen_hidden_dim],
-                    )?;
-                    let f_clip_pooled = f_ctx.from_host_f32(
-                        &follower.clip_pooled_f32,
-                        [1, follower.clip_pooled_dim],
-                    )?;
-                    let f_neg_qwen_embeds = match follower.neg_qwen_host.as_ref() {
-                        Some((bytes, sl, hd)) => {
-                            Some(f_ctx.from_host_bf16(bytes, [1, *sl, *hd])?)
-                        }
-                        None => None,
-                    };
-                    let f_neg_clip_pooled = match follower.neg_clip_pooled_f32.as_ref() {
-                        Some(vals) => {
-                            Some(f_ctx.from_host_f32(vals, [1, follower.clip_pooled_dim])?)
-                        }
-                        None => None,
-                    };
-                    let f_text = Kandinsky6TextConditioning {
-                        qwen_embeds: f_qwen_embeds,
-                        clip_pooled: f_clip_pooled,
-                        attention_mask: (*follower.attention_mask).clone(),
-                        neg_qwen_embeds: f_neg_qwen_embeds,
-                        neg_clip_pooled: f_neg_clip_pooled,
-                        neg_attention_mask: (*follower.neg_attention_mask).clone(),
-                    };
-                    let f_media = Kandinsky6ConditioningMedia {
-                        ref_image_latents: match follower.ref_image_latents.as_ref() {
-                            Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
-                            None => None,
-                        },
-                        ref_video_latent: match follower.ref_video_latent.as_ref() {
-                            Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
-                            None => None,
-                        },
-                        ref_audio_latent: match follower.ref_audio_latent.as_ref() {
-                            Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
-                            None => None,
-                        },
-                        ..Kandinsky6ConditioningMedia::default()
-                    };
-
-                    let res = f_sess
-                        .pipeline
-                        .generate(&mut f_ctx, &params_follower, &f_text, &f_media, |_, _| {})
-                        .map(|_| ())
-                        .map_err(map_k6_err);
-                    f_sess.pipeline.set_yield_gate(None);
-                    f_engine.release_ephemeral_buffers();
-                    res
-                };
-                driver_f.with_follower_session(f_dev, &f_key_tag, &mut build, &mut run_on_sess)
-            },
-        );
-
-        self.driver
-            .run_gang(
-                Arc::clone(&self.cancel_flag),
-                yield_gate,
-                &mut rank0_fn,
-                follower_fn,
-            )
-            .map_err(model_err_to_strassen)?;
-        rank0_out.ok_or_else(|| {
-            strassen::Error::Kernel(
-                "Kandinsky 6.0 multi-rank gang completed without rank-0 output".into(),
-            )
-        })
+    if let Some(vals) = neg_clip_pooled_f32 {
+        w.push_f32_slice(vals);
     }
+    if let Some((vals, _)) = ref_image_latents {
+        w.push_f32_slice(vals);
+    }
+    if let Some((vals, _)) = ref_video_latent {
+        w.push_f32_slice(vals);
+    }
+    if let Some((vals, _)) = ref_audio_latent {
+        w.push_f32_slice(vals);
+    }
+    Ok(w.finish())
+}
+
+fn unpack_k6_follower_packet(raw: &[u8]) -> Result<Kandinsky6FollowerUnpacked> {
+    let (meta, mut r) = BinaryPacketReader::open::<Kandinsky6FollowerPacketMeta>(raw)?;
+    let qwen_bf16 = r.next_bytes()?.to_vec();
+    let clip_pooled_f32 = r.next_f32_vec()?;
+    let neg_qwen_host = match meta.neg_qwen_shape {
+        Some((sl, hd)) => Some((r.next_bytes()?.to_vec(), sl, hd)),
+        None => None,
+    };
+    let neg_clip_pooled_f32 = if meta.has_neg_clip_pooled {
+        Some(r.next_f32_vec()?)
+    } else {
+        None
+    };
+    let ref_image_latents = match meta.ref_image_shape {
+        Some(shape) => Some((r.next_f32_vec()?, shape)),
+        None => None,
+    };
+    let ref_video_latent = match meta.ref_video_shape {
+        Some(shape) => Some((r.next_f32_vec()?, shape)),
+        None => None,
+    };
+    let ref_audio_latent = match meta.ref_audio_shape {
+        Some(shape) => Some((r.next_f32_vec()?, shape)),
+        None => None,
+    };
+    r.finish()?;
+    Ok(Kandinsky6FollowerUnpacked {
+        meta,
+        qwen_bf16,
+        clip_pooled_f32,
+        neg_qwen_host,
+        neg_clip_pooled_f32,
+        ref_image_latents,
+        ref_video_latent,
+        ref_audio_latent,
+    })
 }
 
 const KANDINSKY6_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
@@ -1990,24 +1880,8 @@ impl Kandinsky6Plugin {
         let mode = req.inferred_mode();
         let use_cfg = !cfg.is_piflow() && guidance_scale > 1.0;
 
-        let multi_rank_driver: Option<Arc<dyn Kandinsky6MultiRankDriver>> = ctx
-            .weights()
-            .resource::<Kandinsky6MultiRankHandle>(KANDINSKY6_MULTI_RANK_RESOURCE_KEY)
-            .map(|h| Arc::clone(&h.0))
-            .or_else(|| {
-                let ulysses = ctx.ulysses_driver().cloned()?;
-                if ulysses.target_devices().len() <= 1 {
-                    return None;
-                }
-                let primary = ctx.weights().checkpoint("transformer").map(Arc::clone)?;
-                Some(Arc::new(UlyssesKandinsky6Driver {
-                    driver: ulysses,
-                    primary_checkpoint: primary,
-                    quant_policy: ctx.quant_policy().clone(),
-                    cancel_flag: Arc::clone(ctx.cancellation()),
-                }) as Arc<dyn Kandinsky6MultiRankDriver>)
-            });
-        let world_size = multi_rank_driver.as_ref().map_or(1, |d| d.world_size());
+        let ulysses = ctx.ulysses().cloned();
+        let world_size = ulysses.as_ref().map_or(1, UlyssesContext::world_size);
         let dtype = if engine.is_cuda() {
             DType::Bf16
         } else {
@@ -2227,8 +2101,6 @@ impl Kandinsky6Plugin {
             decode_audio: req.generate_audio && mode != Kandinsky6Mode::T2v,
         };
 
-        let req_profile = ctx.profile();
-        let req_attn_backend = ctx.attention_backend();
         ctx.set_stage("denoising");
 
         let gen_out = {
@@ -2247,7 +2119,9 @@ impl Kandinsky6Plugin {
                 ));
             };
 
-            let out = if let Some(ref driver) = multi_rank_driver {
+            let out = if let Some(ref u) = ulysses
+                && u.is_distributed()
+            {
                 // Pre-encode conditioning media ONCE on rank 0 so follower GPUs stay DiT-only.
                 let mut ref_img_lat_host: Option<(Vec<f32>, [usize; 5])> = None;
                 if matches!(mode, Kandinsky6Mode::I2av | Kandinsky6Mode::Flf2av)
@@ -2321,44 +2195,42 @@ impl Kandinsky6Plugin {
                     ref_aud_lat_host = Some((host, lat_shape));
                 }
 
-                let clip_pooled_f32 = Arc::new(step_ctx.to_host_f32(&text.clip_pooled)?);
+                let clip_pooled_f32 = step_ctx.to_host_f32(&text.clip_pooled)?;
                 let clip_pooled_dim = text.clip_pooled.dim(1)?;
                 let neg_clip_pooled_f32 = match text.neg_clip_pooled {
-                    Some(ref t) => Some(Arc::new(step_ctx.to_host_f32(t)?)),
+                    Some(ref t) => Some(step_ctx.to_host_f32(t)?),
                     None => None,
                 };
-                let follower = Kandinsky6FollowerPayload {
-                    qwen_bf16: Arc::new(qwen_bf16),
+                let pkt = pack_k6_follower_packet(
+                    &params,
+                    &qwen_bf16,
                     qwen_seq_len,
                     qwen_hidden_dim,
-                    attention_mask: Arc::new(text.attention_mask.clone()),
-                    clip_pooled_f32,
+                    &text.attention_mask,
+                    &clip_pooled_f32,
                     clip_pooled_dim,
-                    neg_qwen_host: Arc::new(neg_qwen_host),
-                    neg_attention_mask: Arc::new(text.neg_attention_mask.clone()),
-                    neg_clip_pooled_f32,
-                    ref_image_latents: Arc::new(ref_img_lat_host),
-                    ref_video_latent: Arc::new(ref_vid_lat_host),
-                    ref_audio_latent: Arc::new(ref_aud_lat_host),
-                    active_loras: Arc::clone(pipeline.loras()),
-                    dit_lane,
-                    profile: req_profile,
-                    attention_backend: req_attn_backend,
-                };
+                    &neg_qwen_host,
+                    &text.neg_attention_mask,
+                    neg_clip_pooled_f32.as_deref(),
+                    ref_img_lat_host.as_ref().map(|(v, s)| (v.as_slice(), *s)),
+                    ref_vid_lat_host.as_ref().map(|(v, s)| (v.as_slice(), *s)),
+                    ref_aud_lat_host.as_ref().map(|(v, s)| (v.as_slice(), *s)),
+                )?;
+                let _ = u.broadcast_host_bytes(&engine, Some(&pkt))?;
 
-                let mut on_step = |step_idx: usize, total: usize| {
+                let mut r0_ctx = step_ctx.with_dist(Arc::clone(u.process_group()));
+                pipeline.set_yield_gate(yield_gate.clone());
+                let res = pipeline.generate(&mut r0_ctx, &params, &text, &media, |step_idx, total| {
                     sink.on_progress(step_idx, total, None);
-                };
-                driver.run_generate(
-                    pipeline,
-                    step_ctx,
-                    &params,
-                    &text,
-                    &media,
-                    follower,
-                    yield_gate.clone(),
-                    &mut on_step,
-                )?
+                });
+                pipeline.set_yield_gate(None);
+                match res {
+                    Ok(o) => o,
+                    Err(_) if cancel_flag.load(Ordering::Acquire) => {
+                        return Err(ModelError::Cancelled);
+                    }
+                    Err(e) => return Err(map_k6_err(e)),
+                }
             } else {
                 pipeline.set_yield_gate(yield_gate.clone());
                 let res = pipeline.generate(&mut step_ctx, &params, &text, &media, |step_idx, total| {
@@ -2441,11 +2313,95 @@ impl Kandinsky6Plugin {
         )
     }
 
+    fn execute_ti2va_follower(
+        &self,
+        ctx: &mut RunCtx<'_>,
+        ulysses: &UlyssesContext,
+    ) -> Result<ModelOutput> {
+        let cancel_flag = Arc::clone(ctx.cancellation());
+        let yield_gate = ctx.yield_gate().cloned();
+        let (f_engine, dit_lane) = {
+            let f_sess = ctx.session_as_mut::<Kandinsky6FollowerSession>()?;
+            (Arc::clone(&f_sess.engine), f_sess.dit_lane)
+        };
+        let raw = ulysses.broadcast_host_bytes(&f_engine, None)?;
+        let unpacked = unpack_k6_follower_packet(&raw)?;
+        let f_attn_policy = Self::resolve_attention_policy(ctx, &f_engine, dit_lane)?;
+        f_engine.make_current()?;
+        let mut f_ctx = StepCtx::with_engine(Arc::clone(&f_engine), 256 * 1024 * 1024)?
+            .with_attn_policy(f_attn_policy)
+            .with_cancel(Arc::clone(&cancel_flag))
+            .with_dist(Arc::clone(ulysses.process_group()));
+        let f_qwen_embeds = f_ctx.from_host_bf16(
+            &unpacked.qwen_bf16,
+            [1, unpacked.meta.qwen_seq_len, unpacked.meta.qwen_hidden_dim],
+        )?;
+        let f_clip_pooled =
+            f_ctx.from_host_f32(&unpacked.clip_pooled_f32, [1, unpacked.meta.clip_pooled_dim])?;
+        let f_neg_qwen_embeds = match unpacked.neg_qwen_host.as_ref() {
+            Some((bytes, sl, hd)) => Some(f_ctx.from_host_bf16(bytes, [1, *sl, *hd])?),
+            None => None,
+        };
+        let f_neg_clip_pooled = match unpacked.neg_clip_pooled_f32.as_ref() {
+            Some(vals) => Some(f_ctx.from_host_f32(vals, [1, unpacked.meta.clip_pooled_dim])?),
+            None => None,
+        };
+        let f_text = Kandinsky6TextConditioning {
+            qwen_embeds: f_qwen_embeds,
+            clip_pooled: f_clip_pooled,
+            attention_mask: unpacked.meta.attention_mask,
+            neg_qwen_embeds: f_neg_qwen_embeds,
+            neg_clip_pooled: f_neg_clip_pooled,
+            neg_attention_mask: unpacked.meta.neg_attention_mask,
+        };
+        let f_media = Kandinsky6ConditioningMedia {
+            ref_image_latents: match unpacked.ref_image_latents.as_ref() {
+                Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                None => None,
+            },
+            ref_video_latent: match unpacked.ref_video_latent.as_ref() {
+                Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                None => None,
+            },
+            ref_audio_latent: match unpacked.ref_audio_latent.as_ref() {
+                Some((vals, shape)) => Some(f_ctx.from_host_f32(vals, *shape)?),
+                None => None,
+            },
+            ..Kandinsky6ConditioningMedia::default()
+        };
+        let run_res = {
+            let f_sess = ctx.session_as_mut::<Kandinsky6FollowerSession>()?;
+            f_sess.pipeline.set_yield_gate(yield_gate);
+            let res = f_sess
+                .pipeline
+                .generate(&mut f_ctx, &unpacked.meta.params, &f_text, &f_media, |_, _| {})
+                .map(|_| ());
+            f_sess.pipeline.set_yield_gate(None);
+            f_engine.release_ephemeral_buffers();
+            match res {
+                Ok(()) => Ok(()),
+                Err(_) if cancel_flag.load(Ordering::Acquire) => Err(ModelError::Cancelled),
+                Err(e) => Err(map_k6_err(e)),
+            }
+        };
+        run_res?;
+        let peak_vram_bytes = f_engine.mem_info().map_or(0, |(used, _)| used);
+        ctx.run_meta_mut().peak_vram_bytes = ctx.run_meta().peak_vram_bytes.max(peak_vram_bytes);
+        Ok(ModelOutput::Multi {
+            artifacts: Vec::new(),
+        })
+    }
+
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
         req: NormalizedKandinsky6Request,
     ) -> Result<ModelOutput> {
+        if let Some(ulysses) = ctx.ulysses().cloned()
+            && ulysses.is_follower()
+        {
+            return self.execute_ti2va_follower(ctx, &ulysses);
+        }
         ctx.ensure_session::<Kandinsky6Session>(self)?;
         let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
         let work_dir = scratch.path();
@@ -3126,5 +3082,29 @@ mod tests {
         assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "fps": 30.0 }), &meta).unwrap().features["num_frames"], json!(153));
         assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "fps": 12.0 }), &meta).unwrap().features["num_frames"], json!(61));
         assert_eq!(plugin.prepare("generate", json!({ "prompt": "clouds", "duration": 2.0, "fps": 30.0 }), &meta).unwrap().features["num_frames"], json!(61));
+    }
+
+    #[test]
+    fn option_b_kandinsky6_follower_packet_roundtrip_bit_exact() {
+        let params = Kandinsky6GenerateParams {
+            mode: Kandinsky6Mode::I2av,
+            width: 512, height: 512, num_frames: 25, fps: 24.0, steps: 10,
+            guidance_scale: 3.5, shift: 5.0, seed: 77, decode_video: true, decode_audio: true,
+        };
+        let pkt = pack_k6_follower_packet(
+            &params, &[0x3C, 0x00, 0xBF, 0x80], 2, 1, &Some(vec![vec![true, false]]),
+            &[0.5, -0.25], 2, &Some((vec![1, 2, 3, 4], 2, 1)), &Some(vec![vec![true, true]]),
+            Some(&[0.125, -0.75]), Some((&[1.0, 2.0], [1, 1, 1, 1, 2])), None, Some((&[3.0], [1, 1, 1])),
+        ).unwrap();
+        let u = unpack_k6_follower_packet(&pkt).unwrap();
+        assert!(!u.meta.params.decode_video && !u.meta.params.decode_audio);
+        assert_eq!((u.meta.params.mode, u.meta.params.seed, u.meta.qwen_seq_len, u.meta.clip_pooled_dim), (Kandinsky6Mode::I2av, 77, 2, 2));
+        assert_eq!(u.qwen_bf16, vec![0x3C, 0x00, 0xBF, 0x80]);
+        assert_eq!(u.clip_pooled_f32, vec![0.5, -0.25]);
+        assert_eq!(u.neg_qwen_host, Some((vec![1, 2, 3, 4], 2, 1)));
+        assert_eq!(u.neg_clip_pooled_f32, Some(vec![0.125, -0.75]));
+        assert_eq!(u.ref_image_latents, Some((vec![1.0, 2.0], [1, 1, 1, 1, 2])));
+        assert_eq!(u.ref_video_latent, None);
+        assert_eq!(u.ref_audio_latent, Some((vec![3.0], [1, 1, 1])));
     }
 }

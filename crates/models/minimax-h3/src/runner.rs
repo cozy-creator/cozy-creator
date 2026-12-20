@@ -3686,7 +3686,11 @@ impl MinimaxH3Pipeline {
         let changed = match (&self.dist, &dist) {
             (None, None) => false,
             (Some(a), Some(b)) => {
-                !Arc::ptr_eq(a, b) || a.world_size() != b.world_size() || a.rank() != b.rank()
+                !Arc::ptr_eq(a, b)
+                    || a.world_size() != b.world_size()
+                    || a.rank() != b.rank()
+                    || a.comm_generation() != b.comm_generation()
+                    || a.ordered_physical_ranks() != b.ordered_physical_ranks()
             }
             _ => true,
         };

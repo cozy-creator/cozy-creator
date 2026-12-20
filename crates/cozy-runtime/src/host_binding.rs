@@ -252,8 +252,7 @@ pub struct RunCtx<'a> {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: Option<&'a SharedFlux2VaeCache>,
     target_devices: &'a [i32],
-    #[cfg(feature = "cuda")]
-    ulysses_runtime: Option<Arc<crate::ulysses_runtime::UlyssesRuntime>>,
+    process_group: Option<Arc<strassen::engine::ProcessGroup>>,
     llm_cfg: Option<&'a LlmClientConfig>,
     llm_cache: Option<&'a SharedLlmClientCache>,
     precomputed_override: Option<&'a Path>,
@@ -276,8 +275,7 @@ impl<'a> RunCtx<'a> {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: None,
             target_devices: &[],
-            #[cfg(feature = "cuda")]
-            ulysses_runtime: None,
+            process_group: None,
             llm_cfg: None,
             llm_cache: None,
             precomputed_override: None,
@@ -301,12 +299,11 @@ impl<'a> RunCtx<'a> {
         self
     }
 
-    #[cfg(feature = "cuda")]
-    pub fn with_ulysses_runtime(
+    pub fn with_process_group(
         mut self,
-        runtime: Arc<crate::ulysses_runtime::UlyssesRuntime>,
+        pg: Arc<strassen::engine::ProcessGroup>,
     ) -> Self {
-        self.ulysses_runtime = Some(runtime);
+        self.process_group = Some(pg);
         self
     }
 
@@ -343,10 +340,9 @@ impl<'a> RunCtx<'a> {
         self.target_devices
     }
 
-    #[cfg(feature = "cuda")]
     #[inline]
-    pub fn ulysses_runtime(&self) -> Option<Arc<crate::ulysses_runtime::UlyssesRuntime>> {
-        self.ulysses_runtime.clone()
+    pub fn process_group(&self) -> Option<&Arc<strassen::engine::ProcessGroup>> {
+        self.process_group.as_ref()
     }
 
     #[inline]
@@ -474,12 +470,16 @@ pub enum AppOutputs {
         extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
+    /// Option B Ulysses follower rank (`rank > 0`) completed distributed denoising cleanly without
+    /// emitting spool artifacts (`cl-1444`).
+    FollowerCompleted { peak_vram_bytes: u64 },
 }
 
 impl AppOutputs {
     pub fn peak_vram_bytes(&self) -> u64 {
         match self {
             Self::Cancelled { peak_vram_bytes }
+            | Self::FollowerCompleted { peak_vram_bytes }
             | Self::SingleImage { peak_vram_bytes, .. }
             | Self::ImageCollection { peak_vram_bytes, .. }
             | Self::GeneratedImages { peak_vram_bytes, .. }

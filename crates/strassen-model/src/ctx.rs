@@ -6,13 +6,14 @@
 
 mod image_collection;
 
-use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cozy_plugin_spec::{ImageArtifact, ImageFormat, StagedInputs, VideoArtifact};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use strassen::adapter::{AttentionBackend, InferenceProfile, LoraSet, QuantPolicy};
 use strassen::engine::ProcessGroup;
@@ -112,50 +113,128 @@ pub trait VramReliever: Send + Sync {
     fn relieve_for_decode(&self, engine: &Engine, min_free_bytes: u64, force_aggressive: bool);
 }
 
-/// Host-injected multi-GPU Ulysses Sequence Parallelism driver (`cr-396`, `cr-408`).
-///
-/// Decouples model plugins from `cozy-runtime::ulysses_runtime` while preserving persistent
-/// per-GPU rank worker threads, cached NCCL cliques, lockstep `StepYieldGate` preemption,
-/// RAII revocation on error/cancel/panic, and DiT-only warm follower caching on GPUs `1..P-1`.
-pub trait UlyssesDriver: Send + Sync {
-    /// Ordered target CUDA device ordinals for this invocation (rank 0 is index 0).
-    fn target_devices(&self) -> &[i32];
+/// Per-GPU Option B multi-GPU Ulysses Sequence Parallelism context wrapping this worker's
+/// [`ProcessGroup`] (`cl-1444`, `var-047`, Owner decision D2).
+#[derive(Debug, Clone)]
+pub struct UlyssesContext {
+    pg: Arc<ProcessGroup>,
+}
 
-    /// Optional linked NCCL version integer for the active clique, if already warm.
-    fn nccl_version(&self) -> Option<i32> {
-        None
+impl UlyssesContext {
+    pub fn new(pg: Arc<ProcessGroup>) -> Self { Self { pg } }
+    pub fn single() -> Self { Self { pg: ProcessGroup::single() } }
+    #[inline] pub fn process_group(&self) -> &Arc<ProcessGroup> { &self.pg }
+    #[inline] pub fn rank(&self) -> usize { self.pg.rank() }
+    #[inline] pub fn world_size(&self) -> usize { self.pg.world_size() }
+    #[inline] pub fn is_distributed(&self) -> bool { self.pg.is_distributed() }
+    #[inline] pub fn is_rank0(&self) -> bool { self.pg.rank() == 0 }
+    #[inline] pub fn is_follower(&self) -> bool { self.pg.is_distributed() && self.pg.rank() > 0 }
+    #[inline] pub fn comm_generation(&self) -> u64 { self.pg.comm_generation() }
+    #[inline] pub fn ordered_physical_ranks(&self) -> &[u32] { self.pg.ordered_physical_ranks() }
+    #[inline] pub fn nccl_version(&self) -> Option<i32> { self.pg.nccl_version() }
+
+    /// Broadcast a variable-length host byte packet from rank 0 to every rank over NCCL.
+    pub fn broadcast_host_bytes(&self, engine: &Arc<Engine>, rank0_payload: Option<&[u8]>) -> Result<Vec<u8>> {
+        Ok(self.pg.broadcast_host_bytes(engine, rank0_payload, 0)?)
+    }
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) framing writer `[u32 json_len][json_meta][u64 blob_len][raw_bytes]...`
+/// for bit-exact rank-0 host conditioning broadcasts across Option B Ulysses workers.
+#[derive(Debug, Default)]
+pub struct BinaryPacketWriter {
+    buf: Vec<u8>,
+}
+
+impl BinaryPacketWriter {
+    pub fn new<T: Serialize>(meta: &T) -> Result<Self> {
+        let json = serde_json::to_vec(meta)
+            .map_err(|e| ModelError::Execution(format!("BinaryPacketWriter meta encode failed: {e}")))?;
+        let json_len = u32::try_from(json.len())
+            .map_err(|_| ModelError::Execution("BinaryPacketWriter json meta exceeds u32".into()))?;
+        let mut buf = Vec::with_capacity(4 + json.len());
+        buf.extend_from_slice(&json_len.to_le_bytes());
+        buf.extend_from_slice(&json);
+        Ok(Self { buf })
     }
 
-    /// Kick off asynchronous follower warmup on `devices[1..]` overlapping rank-0 text/reference
-    /// encoding. Dropping the returned guard cancels & joins any in-flight warmup cleanly.
-    fn kickoff_follower_warmup(
-        &self,
-        warmup_fn: Box<dyn Fn(i32, &AtomicBool) + Send + Sync>,
-    ) -> Box<dyn Any + Send>;
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+        self.buf.extend_from_slice(bytes);
+    }
 
-    /// Execute rank 0 on the calling thread (`rank0_fn`) concurrently with follower ranks `1..P-1`
-    /// on persistent per-GPU worker threads (`follower_fn`), binding `yield_gate` to `world_size`
-    /// lockstep ranks and revoking the NCCL clique immediately on error, panic, or cancel.
-    fn run_gang(
-        &self,
-        cancel: Arc<AtomicBool>,
-        yield_gate: Option<Arc<StepYieldGate>>,
-        rank0_fn: &mut dyn FnMut(i32, Arc<ProcessGroup>) -> Result<()>,
-        follower_fn: Arc<dyn Fn(usize, i32, Arc<ProcessGroup>) -> Result<()> + Send + Sync>,
-    ) -> Result<()>;
+    pub fn push_f32_slice(&mut self, vals: &[f32]) {
+        self.buf.extend_from_slice(&((vals.len() * 4) as u64).to_le_bytes());
+        self.buf.reserve(vals.len() * 4);
+        for &v in vals { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    }
 
-    /// Run `f` against a cached DiT-only follower [`ModelSession`] on `device` keyed by `key_tag`.
-    /// On cache miss, invokes `build(engine)` with a freshly constructed CUDA [`Engine`] on `device`.
-    fn with_follower_session(
-        &self,
-        device: i32,
-        key_tag: &str,
-        build: &mut dyn FnMut(Arc<Engine>) -> Result<Box<dyn ModelSession>>,
-        f: &mut dyn FnMut(&mut dyn ModelSession) -> Result<()>,
-    ) -> Result<()>;
+    pub fn push_f64_slice(&mut self, vals: &[f64]) {
+        self.buf.extend_from_slice(&((vals.len() * 8) as u64).to_le_bytes());
+        self.buf.reserve(vals.len() * 8);
+        for &v in vals { self.buf.extend_from_slice(&v.to_le_bytes()); }
+    }
 
-    /// Release scratch and detached `ProcessGroup` handles across follower sessions after error/cancel.
-    fn release_follower_scratch(&self);
+    pub fn finish(self) -> Vec<u8> { self.buf }
+}
+
+/// Safe (`#![forbid(unsafe_code)]`) reader matching [`BinaryPacketWriter`].
+#[derive(Debug)]
+pub struct BinaryPacketReader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> BinaryPacketReader<'a> {
+    pub fn open<T: DeserializeOwned>(buf: &'a [u8]) -> Result<(T, Self)> {
+        if buf.len() < 4 {
+            return Err(ModelError::Execution("BinaryPacketReader truncated json length header".into()));
+        }
+        let json_len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let end = 4usize.checked_add(json_len).filter(|&e| e <= buf.len())
+            .ok_or_else(|| ModelError::Execution("BinaryPacketReader truncated json meta".into()))?;
+        let meta: T = serde_json::from_slice(&buf[4..end])
+            .map_err(|e| ModelError::Execution(format!("BinaryPacketReader meta decode failed: {e}")))?;
+        Ok((meta, Self { rest: &buf[end..] }))
+    }
+
+    pub fn next_bytes(&mut self) -> Result<&'a [u8]> {
+        if self.rest.len() < 8 {
+            return Err(ModelError::Execution("BinaryPacketReader truncated blob length".into()));
+        }
+        let len_u64 = u64::from_le_bytes(self.rest[..8].try_into().expect("8 bytes"));
+        let len = usize::try_from(len_u64)
+            .map_err(|_| ModelError::Execution("BinaryPacketReader blob length overflows usize".into()))?;
+        let end = 8usize.checked_add(len).filter(|&e| e <= self.rest.len())
+            .ok_or_else(|| ModelError::Execution("BinaryPacketReader truncated blob payload".into()))?;
+        let slice = &self.rest[8..end];
+        self.rest = &self.rest[end..];
+        Ok(slice)
+    }
+
+    pub fn next_f32_vec(&mut self) -> Result<Vec<f32>> {
+        let bytes = self.next_bytes()?;
+        if !bytes.len().is_multiple_of(4) {
+            return Err(ModelError::Execution("BinaryPacketReader f32 blob length not multiple of 4".into()));
+        }
+        Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    }
+
+    pub fn next_f64_vec(&mut self) -> Result<Vec<f64>> {
+        let bytes = self.next_bytes()?;
+        if !bytes.len().is_multiple_of(8) {
+            return Err(ModelError::Execution("BinaryPacketReader f64 blob length not multiple of 8".into()));
+        }
+        Ok(bytes.chunks_exact(8).map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])).collect())
+    }
+
+    pub fn finish(self) -> Result<()> {
+        if !self.rest.is_empty() {
+            return Err(ModelError::Execution(format!(
+                "BinaryPacketReader {} unexpected trailing bytes", self.rest.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Host-injected TensorFS LoRA checkpoint loader (`cr-402`) so plugins with conditional or
@@ -240,7 +319,7 @@ pub struct RunCtx<'a> {
     emitted_sidecars: Vec<EmittedSidecar>,
     work_dir: Option<PathBuf>,
     vram_reliever: Option<&'a dyn VramReliever>,
-    ulysses_driver: Option<Arc<dyn UlyssesDriver>>,
+    ulysses: Option<UlyssesContext>,
     lora_loader: Option<&'a dyn LoraLoader>,
     invoke_meta: InvokeMeta,
     run_meta: RunArtifactMeta,
@@ -283,7 +362,7 @@ impl<'a> RunCtx<'a> {
             emitted_sidecars: Vec::new(),
             work_dir: None,
             vram_reliever: None,
-            ulysses_driver: None,
+            ulysses: None,
             lora_loader: None,
             invoke_meta: InvokeMeta::default(),
             run_meta: RunArtifactMeta::default(),
@@ -351,9 +430,9 @@ impl<'a> RunCtx<'a> {
         self
     }
 
-    /// Attach a host-owned multi-GPU Ulysses driver when executing across multiple GPUs.
-    pub fn with_ulysses_driver(mut self, driver: Arc<dyn UlyssesDriver>) -> Self {
-        self.ulysses_driver = Some(driver);
+    /// Attach an Option B multi-GPU [`UlyssesContext`] when executing across a distributed gang.
+    pub fn with_ulysses(mut self, ulysses: UlyssesContext) -> Self {
+        self.ulysses = Some(ulysses);
         self
     }
 
@@ -375,10 +454,34 @@ impl<'a> RunCtx<'a> {
         self.vram_reliever
     }
 
-    /// Optional host-owned multi-GPU Ulysses driver.
+    /// Optional Option B multi-GPU [`UlyssesContext`].
     #[inline]
-    pub fn ulysses_driver(&self) -> Option<&Arc<dyn UlyssesDriver>> {
-        self.ulysses_driver.as_ref()
+    pub fn ulysses(&self) -> Option<&UlyssesContext> {
+        self.ulysses.as_ref()
+    }
+
+    /// Active distributed [`ProcessGroup`] when executing under an Option B [`UlyssesContext`].
+    #[inline]
+    pub fn process_group(&self) -> Option<&Arc<ProcessGroup>> {
+        self.ulysses.as_ref().map(UlyssesContext::process_group)
+    }
+
+    /// Returns `true` when this worker is a distributed follower rank (`world_size > 1 && rank > 0`).
+    #[inline]
+    pub fn is_ulysses_follower(&self) -> bool {
+        self.ulysses.as_ref().is_some_and(UlyssesContext::is_follower)
+    }
+
+    /// Distributed Ulysses world size (`1` for single-GPU invocations).
+    #[inline]
+    pub fn ulysses_world_size(&self) -> usize {
+        self.ulysses.as_ref().map_or(1, UlyssesContext::world_size)
+    }
+
+    /// Distributed Ulysses rank (`0` for single-GPU invocations).
+    #[inline]
+    pub fn ulysses_rank(&self) -> usize {
+        self.ulysses.as_ref().map_or(0, UlyssesContext::rank)
     }
 
     /// Generic per-invoke host metadata (variant name, optional VRAM cap, unbound slots).
@@ -846,6 +949,7 @@ pub struct LocalRunHarness {
     pub yield_gate: Option<Arc<StepYieldGate>>,
     pub cancel: Arc<AtomicBool>,
     pub session: Option<Box<dyn ModelSession>>,
+    pub ulysses: Option<UlyssesContext>,
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
 }
@@ -868,6 +972,7 @@ impl LocalRunHarness {
             yield_gate: None,
             cancel: Arc::new(AtomicBool::new(false)),
             session: None,
+            ulysses: None,
             profile: InferenceProfile::Quality,
             attention_backend: None,
         }
@@ -903,6 +1008,11 @@ impl LocalRunHarness {
         self
     }
 
+    pub fn with_ulysses(mut self, ulysses: UlyssesContext) -> Self {
+        self.ulysses = Some(ulysses);
+        self
+    }
+
     /// Borrow a live [`RunCtx`] over this harness's services.
     pub fn ctx(&mut self) -> Result<RunCtx<'_>> {
         let step_ctx = StepCtx::with_engine(Arc::clone(&self.engine), 4 * 1024 * 1024)?;
@@ -918,6 +1028,9 @@ impl LocalRunHarness {
             Arc::clone(&self.cancel),
         )
         .with_policies(self.profile, self.attention_backend, QuantPolicy::auto());
+        if let Some(ref ulysses) = self.ulysses {
+            ctx = ctx.with_ulysses(ulysses.clone());
+        }
         if let Some(ref mut sess) = self.session {
             ctx = ctx.with_session(sess.as_mut());
         }
