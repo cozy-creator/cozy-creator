@@ -356,7 +356,11 @@ fn adain_2d_nchw(
             let normed_4d = normed.view([bc, hw, 1, 1])?;
             let gamma_4d = nn::contiguous(s, &s_c.narrow(1, 0, c)?)?.view([bc, 1, 1, 1])?;
             // (1 + gamma) * normed = normed + gamma * normed.
-            let mut modulated = nn::mul_spatial_gate_nchw(s, &normed_4d, &gamma_4d)?;
+            let mut modulated = if s.engine().is_dry_run() {
+                s.alloc([bc, hw, 1, 1], x_c.dtype())?
+            } else {
+                nn::mul_spatial_gate_nchw(s, &normed_4d, &gamma_4d)?
+            };
             nn::add_in_place(s, &mut modulated, &normed_4d)?;
             let mut out_nchw = modulated.view([b, c, h, w])?.with_layout(Layout::Nchw);
             let beta = nn::contiguous(s, &s_c.narrow(1, c, c)?)?;
@@ -584,7 +588,12 @@ impl AdaInSwapperNet {
             for (up_conv, skip) in m.dec_ups.iter().zip(skips.iter().rev()) {
                 let target_h = skip.dim(2)?;
                 let target_w = skip.dim(3)?;
-                let up = nn::interpolate_2d_bilinear(ctx, &h, target_h, target_w, false)?;
+                let up = if ctx.engine().is_dry_run() {
+                    ctx.alloc([b, h.dim(1)?, target_h, target_w], h.dtype())?
+                        .with_layout(Layout::Nchw)
+                } else {
+                    nn::interpolate_2d_bilinear(ctx, &h, target_h, target_w, false)?
+                };
                 let cat = nn::cat(ctx, &[&up, skip], 1)?;
                 h = up_conv.forward(ctx, &cat)?;
                 h = nn::unary(ctx, &h, nn::UnaryOp::LeakyRelu(LEAKY_RELU_SLOPE))?;

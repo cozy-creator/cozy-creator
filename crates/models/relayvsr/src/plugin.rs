@@ -34,11 +34,11 @@ use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 #[cfg(feature = "cuda")]
 use strassen::plan::{DevicePrepPlan, OfflineUnknownResolver};
-use strassen::plan::{DryRunTape, TapeOp};
-use strassen::tensor::DType;
+use strassen::plan::{DryRunTape, DynamicBound};
+use strassen::tensor::{DType, Layout};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
-use strassen::{DenoiseGeometry, Error as StrassenError};
+use strassen::{DenoiseGeometry, Error as StrassenError, QuantLane, SmArch, WeightLoader};
 use strassen_media::mux::{
     DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
 };
@@ -50,14 +50,15 @@ use strassen_model::{
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
-    FLASH_COMPONENT_NAME, RelayVsrConfig, looks_like_flash_vsr_component,
+    FLASH_COMPONENT_NAME, FlashVsrConfig, RelayVsrConfig, WAN_COMPONENT_NAME,
+    WAN_LQ_UNSHUFFLE_FACTOR, WanVsrConfig, looks_like_flash_vsr_component,
 };
-#[cfg(feature = "cuda")]
-use crate::config::{FlashVsrConfig, WAN_COMPONENT_NAME, WanVsrConfig};
+use crate::flash_vsr::{FlashHistory, FlashVsr};
 use crate::pipeline::{
     AspectRatio, MAX_WINDOW_SIZE, MIN_WINDOW_SIZE, RelayVsrPipeline, Resolution, RgbFrame,
     UpscaleOptions, output_sizes,
 };
+use crate::wan_vsr::WanVsr;
 
 /// Optional inline RGB8 frames source for standalone CPU tests (never parsed from wire JSON).
 #[derive(Debug, Clone)]
@@ -428,40 +429,87 @@ pub fn resolve_relayvsr_flash_component(
     ))
 }
 
-/// Build a Stage-1 [`DryRunTape`] describing one RelayVSR temporal window (`WanVSR` keyframe
-/// step + `FlashVSR` streaming decoder, `cr-415`, zero hand-rolled VRAM formulas).
+fn run_relayvsr_dry_run_step(
+    ctx: &mut StepCtx,
+    cfg: &RelayVsrConfig,
+    width: usize,
+    height: usize,
+    window_size: usize,
+    wan_loader: &WeightLoader,
+    flash_loader: &WeightLoader,
+    dtype: DType,
+) -> Result<()> {
+    let scale = cfg.flash.upscale_factor.max(1);
+    let patch_h = cfg.wan.patch_size[1].max(1);
+    let patch_w = cfg.wan.patch_size[2].max(1);
+    let align_h = ((WAN_LQ_UNSHUFFLE_FACTOR * patch_h).div_ceil(scale)).max(4);
+    let align_w = ((WAN_LQ_UNSHUFFLE_FACTOR * patch_w).div_ceil(scale)).max(4);
+    let h_lr = height.max(align_h).div_ceil(align_h) * align_h;
+    let w_lr = width.max(align_w).div_ceil(align_w) * align_w;
+    let h_up = h_lr * scale;
+    let w_up = w_lr * scale;
+    let lh = h_up / WAN_LQ_UNSHUFFLE_FACTOR;
+    let lw = w_up / WAN_LQ_UNSHUFFLE_FACTOR;
+    let win = window_size.clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE);
+
+    let mut wan = WanVsr::load(wan_loader, &cfg.wan)?;
+    let mut flash = FlashVsr::load(flash_loader, &cfg.flash)?;
+
+    let upsampled = ctx
+        .alloc_persistent([1, 3, h_up, w_up], dtype)?
+        .with_layout(Layout::Nchw);
+    let noise = ctx.alloc_persistent([1, cfg.wan.in_channels, lh, lw], dtype)?;
+    let lr_frame = ctx
+        .alloc_persistent([1, 3, h_lr, w_lr], dtype)?
+        .with_layout(Layout::Nchw);
+
+    let mut ring = wan.new_ring()?;
+    let keyframe_lat = wan.keyframe(ctx, &upsampled, &noise, &mut ring)?;
+    let cond = flash.condition(ctx, &keyframe_lat)?;
+    let _ = flash.decode(ctx, &lr_frame, &cond, &cond, &FlashHistory::empty())?;
+
+    if win > 1 {
+        let wan_tokens = (lh / patch_h) * (lw / patch_w);
+        let wan_kv_per_kf = (cfg.wan.num_layers as u64)
+            .saturating_mul(2)
+            .saturating_mul(wan_tokens as u64)
+            .saturating_mul(cfg.wan.dim as u64)
+            .saturating_mul(dtype.byte_size() as u64);
+        ctx.declare_dynamic_bound(DynamicBound::KvGrowthBound {
+            initial_tokens: 1,
+            max_tokens: cfg.wan.ring_keyframes.max(1),
+            bytes_per_token: wan_kv_per_kf,
+        });
+    }
+    Ok(())
+}
+
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one RelayVSR temporal window
+/// (`WanVSR::keyframe` + `FlashVSR::condition` + `FlashVSR::decode`) under `Engine::dry_run`.
 pub fn build_relayvsr_dry_run_tape(
     cfg: &RelayVsrConfig,
     width: usize,
     height: usize,
     window_size: usize,
 ) -> DryRunTape {
-    let w = width.max(16);
-    let h = height.max(16);
-    let win = window_size.clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE);
-    let wan_seq = (h / 16).max(1) * (w / 16).max(1);
-    let mut tape = DryRunTape::new("relayvsr");
-    tape.record_op(TapeOp::new(
-        "wan_vsr.lq_proj",
-        vec![vec![1, 3, h, w]],
-        vec![vec![1, wan_seq, cfg.wan.dim]],
-        DType::Bf16,
-    ));
-    for block in 0..cfg.wan.num_layers {
-        tape.record_op(TapeOp::new(
-            format!("wan_vsr.block.{block}"),
-            vec![vec![1, wan_seq, cfg.wan.dim]],
-            vec![vec![1, wan_seq, cfg.wan.dim]],
+    strassen_model::record_dry_run_tape("relayvsr", SmArch::Sm89, 1, 0, |ctx| {
+        let wan_loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let flash_loader =
+            WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 1)
+                .with_vram_budget(u64::MAX, 0);
+        run_relayvsr_dry_run_step(
+            ctx,
+            cfg,
+            width,
+            height,
+            window_size,
+            &wan_loader,
+            &flash_loader,
             DType::Bf16,
-        ));
-    }
-    tape.record_op(TapeOp::new(
-        "flash_vsr.decode_window",
-        vec![vec![1, win, 3, h, w]],
-        vec![vec![1, win, 3, h * 4, w * 4]],
-        DType::Bf16,
-    ));
-    tape
+        )
+    })
+    .expect("RelayVsrPlugin Engine::dry_run step")
 }
 
 /// Deterministic [`GraphKey`] for RelayVSR's temporal-window `StepGraph` cache.
@@ -886,6 +934,64 @@ impl ModelPlugin for RelayVsrPlugin {
         &RELAYVSR_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = if let Some(c) = weights.resource::<RelayVsrConfig>("relayvsr_config") {
+            (*c).clone()
+        } else {
+            let wan_cfg = weights
+                .checkpoint("model")
+                .or_else(|| weights.checkpoint("transformer"))
+                .and_then(|ck| ck.component(WAN_COMPONENT_NAME).ok())
+                .and_then(|c| WanVsrConfig::from_component(c).ok())
+                .unwrap_or_else(WanVsrConfig::canonical);
+            let flash_cfg = weights
+                .checkpoint("flash")
+                .or_else(|| weights.checkpoint("model"))
+                .and_then(|ck| ck.component(FLASH_COMPONENT_NAME).ok())
+                .and_then(|c| FlashVsrConfig::from_component(c).ok())
+                .unwrap_or_else(FlashVsrConfig::canonical);
+            RelayVsrConfig {
+                wan: wan_cfg,
+                flash: flash_cfg,
+            }
+        };
+        let wan_loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["model", "transformer", "wan"],
+            WAN_COMPONENT_NAME,
+        )?;
+        let flash_loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["flash", "model"],
+            FLASH_COMPONENT_NAME,
+        )?;
+        let scale = cfg.flash.upscale_factor.max(1);
+        let lr_w = ((geom.width as usize) / scale).max(16);
+        let lr_h = ((geom.height as usize) / scale).max(16);
+        let window_size = if geom.frames > 1 {
+            (geom.frames as usize).clamp(MIN_WINDOW_SIZE, MAX_WINDOW_SIZE)
+        } else {
+            crate::DEFAULT_WINDOW_SIZE
+        };
+        run_relayvsr_dry_run_step(
+            ctx,
+            &cfg,
+            lr_w,
+            lr_h,
+            window_size,
+            &wan_loader,
+            &flash_loader,
+            DType::Bf16,
+        )
+    }
+
     fn wire_fields_for_entrypoint(
         &self,
         entrypoint: &str,
@@ -1070,14 +1176,87 @@ mod tests {
         let mut t2 = build_relayvsr_dry_run_tape(&cfg, 64, 64, 8);
         t1.label = "relayvsr".into();
         t2.label = "renamed".into();
-        assert!(!t1.ops.is_empty());
+        assert!(t1.ops.len() > 20, "real Engine::dry_run tape must record WanVSR + FlashVSR ops");
+        assert!(t1.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
         assert_eq!(t1.op_sequence_fingerprint(), t2.op_sequence_fingerprint());
-        let plan = strassen::plan::DevicePrepPlan::prepare(
+        let plan_small = strassen::plan::DevicePrepPlan::prepare(
             &t1,
             &strassen::plan::OfflineUnknownResolver,
             1,
         );
-        assert!(plan.max_rank_peak_bytes() > 0);
+        assert!(plan_small.activation_peak_bytes > 0);
+        let canon = RelayVsrConfig::canonical();
+        let canon_small = strassen::plan::DevicePrepPlan::prepare(
+            &build_relayvsr_dry_run_tape(&canon, 128, 128, 8),
+            &strassen::plan::OfflineUnknownResolver,
+            1,
+        );
+        let canon_large = strassen::plan::DevicePrepPlan::prepare(
+            &build_relayvsr_dry_run_tape(&canon, 512, 512, 8),
+            &strassen::plan::OfflineUnknownResolver,
+            1,
+        );
+        assert!(canon_small.activation_peak_bytes > 0);
+        assert!(
+            canon_large.max_rank_peak_bytes() > canon_small.max_rank_peak_bytes(),
+            "RelayVSR canonical dry-run peak must scale monotonically with resolution ({} vs {})",
+            canon_large.max_rank_peak_bytes(),
+            canon_small.max_rank_peak_bytes()
+        );
+
+        let mut slots = WeightSlots::new();
+        slots.insert_resource("relayvsr_config", Arc::new(cfg.clone()));
+        let plugin_tape = ModelPlugin::build_dry_run_tape(
+            &plugin,
+            SmArch::Sm89,
+            1,
+            0,
+            &DenoiseGeometry::video(256, 256, 8),
+            &slots,
+        )
+        .expect("RelayVsrPlugin::build_dry_run_tape");
+        assert_eq!(plugin_tape.op_sequence_fingerprint(), t1.op_sequence_fingerprint());
+
+        // Real anti-cheat StepVerifier proof on tiny_test: CPU WanVsr + FlashVsr passes, extra op/alloc fails!
+        let single_tape = build_relayvsr_dry_run_tape(&cfg, 8, 8, 1);
+        let single_plan = strassen::plan::DevicePrepPlan::prepare(
+            &single_tape,
+            &strassen::plan::MapWorkspaceResolver::new(),
+            1,
+        );
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+        let wan_wl = WeightLoader::synthetic_on(Arc::clone(&cpu_eng), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let flash_wl = WeightLoader::synthetic_on(Arc::clone(&cpu_eng), QuantLane::Bf16, 1)
+            .with_vram_budget(u64::MAX, 0);
+        let mut wan = WanVsr::load(&wan_wl, &cfg.wan).unwrap();
+        let mut flash = FlashVsr::load(&flash_wl, &cfg.flash).unwrap();
+        let up = cpu_ctx.alloc_persistent([1, 3, 32, 32], DType::Bf16).unwrap().with_layout(Layout::Nchw);
+        let noise = cpu_ctx.alloc_persistent([1, cfg.wan.in_channels, 2, 2], DType::Bf16).unwrap();
+        let lr = cpu_ctx.alloc_persistent([1, 3, 8, 8], DType::Bf16).unwrap().with_layout(Layout::Nchw);
+
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&single_tape, &single_plan));
+        let mut ring = wan.new_ring().unwrap();
+        let kf = wan.keyframe(&mut cpu_ctx, &up, &noise, &mut ring).unwrap();
+        let cond = flash.condition(&mut cpu_ctx, &kf).unwrap();
+        let _ = flash.decode(&mut cpu_ctx, &lr, &cond, &cond, &FlashHistory::empty()).unwrap();
+        let report = cpu_ctx
+            .finish_step_verification()
+            .expect("real RelayVSR CPU step must pass StepVerifier");
+        assert!(report.observed_op_count > 20);
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // Negative anti-cheat test: extra undeclared op MUST fail StepVerifier!
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&single_tape, &single_plan));
+        let mut ring2 = wan.new_ring().unwrap();
+        let kf2 = wan.keyframe(&mut cpu_ctx, &up, &noise, &mut ring2).unwrap();
+        let cond2 = flash.condition(&mut cpu_ctx, &kf2).unwrap();
+        let _ = flash.decode(&mut cpu_ctx, &lr, &cond2, &cond2, &FlashHistory::empty()).unwrap();
+        let _ = strassen::nn::silu(&cpu_ctx, &noise).unwrap();
+        assert!(
+            cpu_ctx.finish_step_verification().expect_err("extra op must fail StepVerifier").op_mismatch.is_some()
+        );
 
         assert_eq!(
             build_relayvsr_graph_key(0, 64, 64, 8),

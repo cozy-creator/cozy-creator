@@ -36,11 +36,12 @@ use strassen::adapter::{
 use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
-use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
+use strassen::nn::{RopeLayout, RopeTable};
+use strassen::plan::{DryRunTape, DynamicBound};
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
-use strassen::{QuantLane, StepYieldGate};
+use strassen::{QuantLane, SmArch, StepYieldGate, WeightLoader};
 use strassen_media::mux::{Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
 use strassen_model::{
     CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
@@ -58,11 +59,8 @@ use crate::config::{
     KANDINSKY6_AUDIO_SAMPLE_RATE, KANDINSKY6_DEFAULT_FRAMES, KANDINSKY6_DEFAULT_HEIGHT,
     KANDINSKY6_DEFAULT_SHIFT, KANDINSKY6_DEFAULT_WIDTH, KANDINSKY6_FPS,
     KANDINSKY6_QWEN_CROP_START, KANDINSKY6_SPATIAL_STRIDE, KANDINSKY6_TEXT_MAX_LEN,
-    audio_latent_frames, snap_video_frames, video_latent_frames,
+    Kandinsky6Config, audio_latent_frames, snap_video_frames, video_latent_frames,
 };
-#[cfg(feature = "cuda")]
-use crate::config::Kandinsky6Config;
-#[cfg(feature = "cuda")]
 use crate::dit::Kandinsky6Dit;
 use crate::pipeline::{
     Kandinsky6ConditioningMedia, Kandinsky6GenerateParams, Kandinsky6Mode, Kandinsky6Output,
@@ -72,14 +70,14 @@ use crate::sr::{
     KANDINSKY6_SR_DEFAULT_LQ_NOISE_SCALE, KANDINSKY6_SR_DEFAULT_MIN_OVERLAP,
     KANDINSKY6_SR_DEFAULT_SCALE, KANDINSKY6_SR_DEFAULT_STEPS,
     KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT, KANDINSKY6_SR_MAX_WINDOW_ACC_BYTES,
-    KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE, Kandinsky6SRParams,
-    Kandinsky6SRPipeline, resolve_sr_output_geometry, select_sr_tile_size,
+    KANDINSKY6_SR_VAE_SPATIAL_STRIDE, KANDINSKY6_SR_VAE_TEMPORAL_STRIDE, Kandinsky6SRConfig,
+    Kandinsky6SRParams, Kandinsky6SRPipeline, Kandinsky6SRTransformer3DModel,
+    looks_like_kandinsky6_sr_component, resolve_sr_output_geometry, select_sr_tile_size,
 };
 #[cfg(feature = "cuda")]
 use crate::sr::{
-    Kandinsky6SRConfig, Kandinsky6SRLatentUpscalerBank, Kandinsky6SRLatentUpscalerConfig,
-    Kandinsky6SRTransformer3DModel, Kandinsky6SRVAE, Kandinsky6SRVaeConfig,
-    looks_like_kandinsky6_sr_component,
+    Kandinsky6SRLatentUpscalerBank, Kandinsky6SRLatentUpscalerConfig, Kandinsky6SRVAE,
+    Kandinsky6SRVaeConfig,
 };
 #[cfg(feature = "cuda")]
 use crate::video_vae::{AutoencoderKLHunyuanVideo, HunyuanVideoVaeConfig};
@@ -534,10 +532,155 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build a Stage-1 [`DryRunTape`] (`cr-415`) capturing Kandinsky 6.0's exact TI2VA (joint
-/// audio-video CrossDiT + optional Base 50-step CFG regime + 3D HunyuanVideo VAE + MMAudio
-/// BigVGAN vocoder) OR VSR 2.0 (Hann-blended spatial tile plan + temporal windowing) geometry
-/// with zero hand-rolled VRAM formulas.
+fn dry_run_interleaved_rope(
+    ctx: &StepCtx,
+    seq_len: usize,
+    head_dim: usize,
+) -> Result<RopeTable> {
+    let cos = ctx.alloc_persistent([seq_len.max(1), head_dim / 2], DType::F32)?;
+    let sin = ctx.alloc_persistent([seq_len.max(1), head_dim / 2], DType::F32)?;
+    Ok(RopeTable::from_cos_sin(
+        cos,
+        sin,
+        head_dim,
+        RopeLayout::Interleaved,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_kandinsky6_dry_run_step(
+    ctx: &mut StepCtx,
+    cfg: &Kandinsky6Config,
+    sr_cfg: Option<&Kandinsky6SRConfig>,
+    loader: WeightLoader,
+    width: u32,
+    height: u32,
+    num_frames: u32,
+    fps: f64,
+    mode: Kandinsky6Mode,
+    is_vsr: bool,
+    resolution_scale: f64,
+    use_cfg: bool,
+    text_tokens: usize,
+    dtype: DType,
+) -> Result<()> {
+    let elem_bytes = dtype.byte_size() as u64;
+
+    if is_vsr {
+        let sr = sr_cfg
+            .cloned()
+            .unwrap_or_else(Kandinsky6SRConfig::canonical_vsr2_distill);
+        let snap = KANDINSKY6_SR_VAE_SPATIAL_STRIDE as usize;
+        let (_tiling_scale, work_h, work_w, out_h, out_w) =
+            resolve_sr_output_geometry(width as usize, height as usize, resolution_scale, snap)
+                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let (tile_h, tile_w) = select_sr_tile_size(
+            &[(512, 512), (384, 672), (672, 384)],
+            work_w as u32,
+            work_h as u32,
+        );
+        let tiles_y = work_h.div_ceil(tile_h.max(1));
+        let tiles_x = work_w.div_ceil(tile_w.max(1));
+        let max_tiles = tiles_y.saturating_mul(tiles_x).max(1);
+        let t_win = (num_frames as usize).clamp(1, KANDINSKY6_VSR_MAX_WINDOW_FRAMES);
+        let t_lat = (t_win - 1) / (KANDINSKY6_SR_VAE_TEMPORAL_STRIDE as usize) + 1;
+        let h_lat = (tile_h / snap).max(1);
+        let w_lat = (tile_w / snap).max(1);
+
+        let mut sr_dit = Kandinsky6SRTransformer3DModel::load(&sr, loader)
+            .map_err(|e| ModelError::Weights(e.to_string()))?;
+        let x_tile = ctx.alloc_persistent([1, t_lat, h_lat, w_lat, sr.visual_input_channels()], dtype)?;
+        let rope = dry_run_interleaved_rope(ctx, t_lat * h_lat * w_lat, sr.head_dim())?;
+        let _ = sr_dit
+            .forward(ctx, &x_tile, &[1.0], &rope)
+            .map_err(|e| ModelError::Execution(e.to_string()))?;
+
+        let tile_act_bytes = ((t_lat * h_lat * w_lat) as u64)
+            .saturating_mul(sr.model_dim as u64)
+            .saturating_mul(elem_bytes);
+        let overlap_bytes = ((t_win * out_h * out_w * 3) as u64)
+            .saturating_mul(4)
+            .min(KANDINSKY6_VSR_TARGET_WINDOW_ACC_BYTES as u64);
+        ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
+            max_tiles,
+            tile_activation_bytes: tile_act_bytes,
+            spatial_overlap_bytes: overlap_bytes,
+        });
+        return Ok(());
+    }
+
+    let [pt, ph, pw] = cfg.patch_size;
+    let t_lat = video_latent_frames(num_frames).max(pt).div_ceil(pt) * pt;
+    let h_lat = ((height as usize) / 8).max(ph).div_ceil(ph) * ph;
+    let w_lat = ((width as usize) / 8).max(pw).div_ceil(pw) * pw;
+    let v_tokens = (t_lat / pt) * (h_lat / ph) * (w_lat / pw);
+    let a_lat = if mode == Kandinsky6Mode::T2v {
+        0
+    } else {
+        audio_latent_frames(t_lat, fps).max(1)
+    };
+    let s_txt = text_tokens.max(1);
+
+    let mut dit =
+        Kandinsky6Dit::load(cfg, loader).map_err(|e| ModelError::Weights(e.to_string()))?;
+    let qwen_embeds = ctx.alloc_persistent([1, s_txt, cfg.in_text_dim], dtype)?;
+    let clip_pooled = ctx.alloc_persistent([1, cfg.in_text_dim2], dtype)?;
+    let projected_text = dit
+        .project_text(ctx, &qwen_embeds, &clip_pooled)
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+
+    let x_video = ctx.alloc_persistent([1, t_lat, h_lat, w_lat, cfg.visual_input_channels()], dtype)?;
+    let x_audio = (a_lat > 0)
+        .then(|| ctx.alloc_persistent([1, a_lat, cfg.in_audio_dim], dtype))
+        .transpose()?;
+    let vis_rope = dry_run_interleaved_rope(ctx, v_tokens, cfg.head_dim())?;
+    let aud_rope = (a_lat > 0)
+        .then(|| dry_run_interleaved_rope(ctx, a_lat, cfg.head_dim_a()))
+        .transpose()?;
+    let text_rope_v = dry_run_interleaved_rope(ctx, s_txt, cfg.head_dim())?;
+    let text_rope_a = dry_run_interleaved_rope(ctx, s_txt, cfg.head_dim_a())?;
+
+    let _ = dit
+        .forward(
+            ctx,
+            Some(&x_video),
+            x_audio.as_ref(),
+            &projected_text,
+            &[1.0],
+            &[1.0],
+            Some(&vis_rope),
+            aud_rope.as_ref(),
+            &text_rope_v,
+            &text_rope_a,
+            None,
+            None,
+            None,
+        )
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+
+    if use_cfg {
+        let extra = ((t_lat * h_lat * w_lat * cfg.in_visual_dim + a_lat * cfg.in_audio_dim) as u64)
+            .saturating_mul(elem_bytes);
+        ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+            regime_name: "base_sft_cfg".to_owned(),
+            transition_step: 0,
+            worst_case_batch: 2,
+            extra_bytes: extra,
+        });
+    }
+
+    let vae_tile_bytes =
+        ((t_lat.min(8) * h_lat * w_lat * cfg.in_visual_dim) as u64).saturating_mul(elem_bytes);
+    ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
+        max_tiles: (t_lat.div_ceil(4)).max(1),
+        tile_activation_bytes: vae_tile_bytes,
+        spatial_overlap_bytes: vae_tile_bytes / 4,
+    });
+    Ok(())
+}
+
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running Kandinsky 6.0's CrossDiT (TI2VA) or
+/// VSR 2.0 `Kandinsky6SRTransformer3DModel` under `Engine::dry_run`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_kandinsky6_dry_run_tape(
     width: u32,
@@ -551,147 +694,36 @@ pub fn build_kandinsky6_dry_run_tape(
     world_size: usize,
     dtype: DType,
 ) -> Result<DryRunTape> {
-    let ranks = world_size.max(1);
-    let elem_bytes = dtype.byte_size() as u64;
-
-    if is_vsr {
-        let snap = KANDINSKY6_SR_VAE_SPATIAL_STRIDE as usize;
-        let (_tiling_scale, work_h, work_w, out_h, out_w) =
-            resolve_sr_output_geometry(width as usize, height as usize, resolution_scale, snap)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        let (tile_h, tile_w) = select_sr_tile_size(
-            &[(512, 512), (384, 672), (672, 384)],
-            work_w as u32,
-            work_h as u32,
-        );
-        let tiles_y = work_h.div_ceil(tile_h.max(1));
-        let tiles_x = work_w.div_ceil(tile_w.max(1));
-        let max_tiles = tiles_y.saturating_mul(tiles_x).max(1);
-        let t_win = (num_frames as usize).min(KANDINSKY6_VSR_MAX_WINDOW_FRAMES);
-        let t_lat = (t_win - 1) / (KANDINSKY6_SR_VAE_TEMPORAL_STRIDE as usize) + 1;
-        let h_lat = tile_h / snap;
-        let w_lat = tile_w / snap;
-
-        let mut tape = DryRunTape::new("kandinsky6_vsr");
-        let op_enc = tape.record_op(TapeOp::new(
-            "kvae_encode_window",
-            vec![vec![1, 3, t_win, work_h, work_w]],
-            vec![vec![1, 16, t_lat, work_h / snap, work_w / snap]],
-            dtype,
-        ));
-        let tile_act_bytes = ((t_lat * h_lat * w_lat) as u64)
-            .saturating_mul(2048)
-            .saturating_mul(elem_bytes);
-        let overlap_bytes = ((t_win * out_h * out_w * 3) as u64)
-            .saturating_mul(4)
-            .min(KANDINSKY6_VSR_TARGET_WINDOW_ACC_BYTES as u64);
-        let op_dit = tape.record_op(
-            TapeOp::new(
-                "vsr_dit_tile_step",
-                vec![vec![1, 32, t_lat, h_lat, w_lat]],
-                vec![vec![1, 16, t_lat, h_lat, w_lat]],
-                dtype,
-            )
-            .with_dynamic_bound(DynamicBound::TilePlanBound {
-                max_tiles,
-                tile_activation_bytes: tile_act_bytes,
-                spatial_overlap_bytes: overlap_bytes,
-            })
-            .with_vendor_plan(format!("sdpa_vsr_t{t_lat}_h{h_lat}_w{w_lat}")),
-        );
-        let op_dec = tape.record_op(
-            TapeOp::new(
-                "kvae_decode_hann_blend",
-                vec![vec![1, 16, t_lat, h_lat, w_lat]],
-                vec![vec![1, 3, t_win, out_h, out_w]],
-                dtype,
-            )
-            .with_release_after(op_dit + 1),
-        );
-        tape.record_transfer("vsr_window_rgb_h2d", (t_win * work_h * work_w * 3) as u64, op_enc, op_dec);
-        tape.set_persistent_bytes((t_lat * (work_h / snap) * (work_w / snap) * 16 * 4) as u64);
-        return Ok(tape);
-    }
-
-    let t_lat = video_latent_frames(num_frames);
-    let h_lat = (height as usize) / 8;
-    let w_lat = (width as usize) / 8;
-    let duration_s = f64::from(num_frames.saturating_sub(1)) / fps.max(1.0);
-    let a_lat = if mode == Kandinsky6Mode::T2v {
-        0
+    let label = if is_vsr {
+        "kandinsky6_vsr"
     } else {
-        audio_latent_frames(t_lat, fps)
+        "kandinsky6_ti2va"
     };
-    let vis_shape = vec![1, t_lat, h_lat, w_lat, 16];
-    let aud_shape = vec![1, a_lat.max(1), 20];
-
-    let mut tape = DryRunTape::new("kandinsky6_ti2va");
-    let op_proj = tape.record_op(TapeOp::new(
-        "text_project",
-        vec![vec![1, KANDINSKY6_TEXT_MAX_LEN, 3584], vec![1, 768]],
-        vec![vec![1, KANDINSKY6_TEXT_MAX_LEN, 2048]],
-        dtype,
-    ));
-
-    let mut dit_op = TapeOp::new(
-        "cross_dit_av_step",
-        vec![vis_shape.clone(), aud_shape.clone()],
-        vec![vis_shape.clone(), aud_shape.clone()],
-        dtype,
-    )
-    .with_vendor_plan(format!(
-        "sdpa_k6_v{}x{}x{}_a{}_r{}",
-        t_lat, h_lat, w_lat, a_lat, ranks
-    ));
-    if use_cfg {
-        let extra = ((t_lat * h_lat * w_lat * 16 + a_lat * 20) as u64).saturating_mul(elem_bytes);
-        dit_op = dit_op.with_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: "base_sft_cfg".to_owned(),
-            transition_step: 0,
-            worst_case_batch: 2,
-            extra_bytes: extra,
-        });
-    }
-    let op_dit = tape.record_op(dit_op);
-
-    // 3D HunyuanVideo VAE spatial/temporal decode + BigVGAN 44.1 kHz vocoder.
-    let vae_tile_bytes = ((t_lat.min(8) * h_lat * w_lat * 16) as u64).saturating_mul(elem_bytes);
-    let op_vae = tape.record_op(
-        TapeOp::new(
-            "hunyuan_3d_vae_decode",
-            vec![vis_shape],
-            vec![vec![1, 3, num_frames as usize, height as usize, width as usize]],
+    let cfg = if use_cfg {
+        Kandinsky6Config::lite_base()
+    } else {
+        Kandinsky6Config::lite_distill()
+    };
+    strassen_model::record_dry_run_tape(label, SmArch::Sm89, world_size.max(1), 0, |ctx| {
+        let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        run_kandinsky6_dry_run_step(
+            ctx,
+            &cfg,
+            None,
+            loader,
+            width,
+            height,
+            num_frames,
+            fps,
+            mode,
+            is_vsr,
+            resolution_scale,
+            use_cfg,
+            KANDINSKY6_TEXT_MAX_LEN,
             dtype,
         )
-        .with_dynamic_bound(DynamicBound::TilePlanBound {
-            max_tiles: (t_lat.div_ceil(4)).max(1),
-            tile_activation_bytes: vae_tile_bytes,
-            spatial_overlap_bytes: vae_tile_bytes / 4,
-        })
-        .with_release_after(op_dit + 1),
-    );
-    if a_lat > 0 {
-        tape.record_op(
-            TapeOp::new(
-                "mmaudio_bigvgan_decode",
-                vec![aud_shape],
-                vec![vec![1, (duration_s * f64::from(KANDINSKY6_AUDIO_SAMPLE_RATE)).round() as usize]],
-                DType::F32,
-            )
-            .with_release_after(op_vae + 1),
-        );
-    }
-
-    let lat_bytes = ((t_lat * h_lat * w_lat * 16 + a_lat * 20) as u64) * 4;
-    tape.record_transfer("text_cond_h2d", (KANDINSKY6_TEXT_MAX_LEN * 3584 * 2) as u64, op_proj, op_dit);
-    tape.set_persistent_bytes(lat_bytes);
-    if ranks > 1 {
-        let per_rank = ((t_lat * h_lat * w_lat / ranks.max(1)) as u64)
-            .saturating_mul(2048)
-            .saturating_mul(elem_bytes);
-        tape.set_collective_bytes_per_rank(vec![per_rank; ranks]);
-    }
-    Ok(tape)
+    })
 }
 
 /// Build a structural [`GraphKey`] (`cr-416`) that invalidates automatically across resolution,
@@ -2438,6 +2470,77 @@ impl ModelPlugin for Kandinsky6Plugin {
         &KANDINSKY_6_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let primary = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"));
+        let is_vsr = weights.resource::<Kandinsky6SRConfig>("sr_config").is_some()
+            || primary
+                .and_then(|ck| ck.component("transformer").ok())
+                .is_some_and(looks_like_kandinsky6_sr_component);
+        let sr_cfg = if is_vsr {
+            Some(
+                weights
+                    .resource::<Kandinsky6SRConfig>("sr_config")
+                    .map(|c| (*c).clone())
+                    .or_else(|| {
+                        primary
+                            .and_then(|ck| ck.component("transformer").ok())
+                            .and_then(|c| Kandinsky6SRConfig::from_component(c).ok())
+                    })
+                    .unwrap_or_else(Kandinsky6SRConfig::canonical_vsr2_distill),
+            )
+        } else {
+            None
+        };
+        let cfg = weights
+            .resource::<Kandinsky6Config>("transformer_config")
+            .map(|c| (*c).clone())
+            .or_else(|| {
+                (!is_vsr)
+                    .then(|| {
+                        primary
+                            .and_then(|ck| ck.component("transformer").ok())
+                            .and_then(|c| Kandinsky6Config::from_component(c).ok())
+                    })
+                    .flatten()
+            })
+            .unwrap_or_else(Kandinsky6Config::lite_distill);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            "transformer",
+        )?;
+        let frames = geom.frames.max(5);
+        let text_tokens = if geom.text_tokens > 0 {
+            geom.text_tokens as usize
+        } else {
+            KANDINSKY6_TEXT_MAX_LEN
+        };
+        run_kandinsky6_dry_run_step(
+            ctx,
+            &cfg,
+            sr_cfg.as_ref(),
+            loader,
+            geom.width.max(16),
+            geom.height.max(16),
+            frames,
+            f64::from(KANDINSKY6_FPS),
+            Kandinsky6Mode::T2av,
+            is_vsr,
+            KANDINSKY6_SR_DEFAULT_SCALE,
+            cfg.piflow_n_grid.is_none(),
+            text_tokens,
+            DType::Bf16,
+        )
+    }
+
     fn wire_fields_for_entrypoint(
         &self,
         entrypoint: &str,
@@ -2707,9 +2810,9 @@ mod tests {
     #[test]
     fn dry_run_tape_captures_cfg_and_vsr_tile_bounds() {
         let tape_cfg = build_kandinsky6_dry_run_tape(
-            848,
-            480,
-            121,
+            256,
+            256,
+            17,
             24.0,
             Kandinsky6Mode::T2av,
             false,
@@ -2719,19 +2822,57 @@ mod tests {
             DType::Bf16,
         )
         .unwrap();
-        assert!(matches!(
-            tape_cfg.ops[1].dynamic_bound,
+        assert!(tape_cfg.ops.len() > 20, "CrossDiT Engine::dry_run must record real ops");
+        assert!(tape_cfg.ops.iter().any(|o| matches!(
+            o.dynamic_bound,
             Some(DynamicBound::RegimeTransition {
                 worst_case_batch: 2,
                 ..
             })
-        ));
+        )));
+        assert!(tape_cfg.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
         assert_eq!(tape_cfg.collective_bytes_per_rank.len(), 2);
+
+        let tape_small = build_kandinsky6_dry_run_tape(
+            256,
+            256,
+            9,
+            24.0,
+            Kandinsky6Mode::T2av,
+            false,
+            1.0,
+            false,
+            1,
+            DType::Bf16,
+        )
+        .unwrap();
+        let tape_large = build_kandinsky6_dry_run_tape(
+            512,
+            512,
+            33,
+            24.0,
+            Kandinsky6Mode::T2av,
+            false,
+            1.0,
+            false,
+            1,
+            DType::Bf16,
+        )
+        .unwrap();
+        let plan_small = DevicePrepPlan::prepare(&tape_small, &OfflineUnknownResolver, 1);
+        let plan_large = DevicePrepPlan::prepare(&tape_large, &OfflineUnknownResolver, 1);
+        assert!(plan_small.activation_peak_bytes > 0);
+        assert!(
+            plan_large.activation_peak_bytes > plan_small.activation_peak_bytes,
+            "Kandinsky-6 dry-run peak must scale monotonically with resolution/frames ({} vs {})",
+            plan_large.activation_peak_bytes,
+            plan_small.activation_peak_bytes
+        );
 
         let tape_vsr = build_kandinsky6_dry_run_tape(
             848,
             480,
-            65,
+            17,
             24.0,
             Kandinsky6Mode::T2v,
             true,
@@ -2741,15 +2882,20 @@ mod tests {
             DType::Bf16,
         )
         .unwrap();
-        assert!(matches!(
-            tape_vsr.ops[1].dynamic_bound,
+        assert!(tape_vsr.ops.len() > 20, "VSR Engine::dry_run must record real ops");
+        assert!(tape_vsr.ops.iter().any(|o| matches!(
+            o.dynamic_bound,
             Some(DynamicBound::TilePlanBound { .. })
-        ));
+        )));
 
         let offline = DevicePrepPlan::prepare(&tape_vsr, &OfflineUnknownResolver, 1).offline_quote();
         assert!(offline.has_unknowns());
-        let tag = tape_vsr.ops[1].vendor_plan_tag.clone().unwrap();
-        let resolver = MapWorkspaceResolver::new().with_plan(tag, 8 * 1024 * 1024);
+        let mut resolver = MapWorkspaceResolver::new();
+        for op in &tape_vsr.ops {
+            if let Some(ref tag) = op.vendor_plan_tag {
+                resolver = resolver.with_plan(tag.clone(), 8 * 1024 * 1024);
+            }
+        }
         let plan = DevicePrepPlan::prepare(&tape_vsr, &resolver, 1);
         let cap = DeviceRankCapacity {
             rank: 0,
@@ -2757,6 +2903,95 @@ mod tests {
             usable_bytes: Some(20 * 1024 * 1024 * 1024),
         };
         assert!(plan.check_admission(&[cap]).is_ok());
+
+        // Real anti-cheat StepVerifier proof on tiny CrossDiT: CPU forward passes; extra op/alloc fails!
+        let tiny_cfg = Kandinsky6Config::tiny_for_test(false);
+        let plugin = Kandinsky6Plugin::new();
+        let mut weights = WeightSlots::new();
+        weights.insert_resource("transformer_config", Arc::new(tiny_cfg.clone()));
+        let geom = DenoiseGeometry::video(32, 32, 5).with_text_tokens(4);
+        let tiny_tape = plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &geom, &weights)
+            .expect("Kandinsky6Plugin::build_dry_run_tape");
+        let tiny_plan = DevicePrepPlan::prepare(&tiny_tape, &MapWorkspaceResolver::new(), 1);
+        assert!(tiny_plan.activation_peak_bytes > 0);
+
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+        let cpu_wl = WeightLoader::synthetic_on(Arc::clone(&cpu_eng), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let mut dit = Kandinsky6Dit::load(&tiny_cfg, cpu_wl).unwrap();
+        let t_lat = video_latent_frames(5);
+        let h_lat = 4;
+        let w_lat = 4;
+        let a_lat = audio_latent_frames(t_lat, 24.0).max(1);
+        let qwen = cpu_ctx.alloc_persistent([1, 4, tiny_cfg.in_text_dim], DType::Bf16).unwrap();
+        let clip = cpu_ctx.alloc_persistent([1, tiny_cfg.in_text_dim2], DType::Bf16).unwrap();
+        let xv = cpu_ctx
+            .alloc_persistent([1, t_lat, h_lat, w_lat, tiny_cfg.visual_input_channels()], DType::Bf16)
+            .unwrap();
+        let xa = cpu_ctx.alloc_persistent([1, a_lat, tiny_cfg.in_audio_dim], DType::Bf16).unwrap();
+        let v_tok = (t_lat / tiny_cfg.patch_size[0])
+            * (h_lat / tiny_cfg.patch_size[1])
+            * (w_lat / tiny_cfg.patch_size[2]);
+        let vis_rope = dry_run_interleaved_rope(&cpu_ctx, v_tok, tiny_cfg.head_dim()).unwrap();
+        let aud_rope = dry_run_interleaved_rope(&cpu_ctx, a_lat, tiny_cfg.head_dim_a()).unwrap();
+        let txt_rope_v = dry_run_interleaved_rope(&cpu_ctx, 4, tiny_cfg.head_dim()).unwrap();
+        let txt_rope_a = dry_run_interleaved_rope(&cpu_ctx, 4, tiny_cfg.head_dim_a()).unwrap();
+
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&tiny_tape, &tiny_plan));
+        let proj = dit.project_text(&cpu_ctx, &qwen, &clip).unwrap();
+        let _ = dit
+            .forward(
+                &mut cpu_ctx,
+                Some(&xv),
+                Some(&xa),
+                &proj,
+                &[1.0],
+                &[1.0],
+                Some(&vis_rope),
+                Some(&aud_rope),
+                &txt_rope_v,
+                &txt_rope_a,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let report = cpu_ctx
+            .finish_step_verification()
+            .expect("real Kandinsky-6 CPU forward must pass StepVerifier");
+        assert!(report.observed_op_count > 10);
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // Negative anti-cheat test: extra unbudgeted allocation exceeding planned peak MUST fail!
+        let overshoot_elems = (tiny_plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&tiny_tape, &tiny_plan));
+        let proj2 = dit.project_text(&cpu_ctx, &qwen, &clip).unwrap();
+        let _ = dit
+            .forward(
+                &mut cpu_ctx,
+                Some(&xv),
+                Some(&xa),
+                &proj2,
+                &[1.0],
+                &[1.0],
+                Some(&vis_rope),
+                Some(&aud_rope),
+                &txt_rope_v,
+                &txt_rope_a,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        cpu_ctx
+            .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
+            .unwrap();
+        let err = cpu_ctx
+            .finish_step_verification()
+            .expect_err("unbudgeted memory overshoot must fail Kandinsky-6 StepVerifier");
+        assert!(err.observed_bytes > err.planned_bytes);
     }
 
     #[test]
