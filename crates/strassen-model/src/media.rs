@@ -85,6 +85,26 @@ pub fn decode_staged_image_rgba(media: &StagedMedia) -> Result<(u32, u32, Vec<u8
     Ok((w, h, rgba, digest(path)?))
 }
 
+/// Validate a parsed prompt and keep the original edit index for label remapping.
+pub fn take_edit_references(
+    mut prompt: PromptInput,
+    model: &str,
+    limit: usize,
+) -> Result<(String, Vec<StagedMedia>, Option<usize>)> {
+    if prompt.references.len() > limit {
+        return Err(ModelError::InvalidInput(format!(
+            "{model} supports at most {limit} reference images (got {})",
+            prompt.references.len()
+        )));
+    }
+    let edit = order_edit_reference(&mut prompt, true)?;
+    Ok((
+        prompt.text,
+        prompt.references.into_iter().map(|r| r.media).collect(),
+        edit,
+    ))
+}
+
 /// Parse direct references before the prompt references, preserving list order,
 /// names, boxes and descriptions. Promote the sole edit target when requested.
 /// Both reference collections accept a list or a map ordered by its keys.

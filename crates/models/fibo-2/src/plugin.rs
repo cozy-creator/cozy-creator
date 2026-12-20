@@ -473,34 +473,6 @@ impl Fibo2BundleCache {
 // Wire Parsing Helpers
 // ============================================================================
 
-fn collect_references(mut prompt: PromptInput) -> Result<(String, Vec<StagedMedia>, bool)> {
-    if prompt.references.len() > FIBO2_MAX_EDIT_PICTURES {
-        return Err(ModelError::InvalidInput(format!(
-            "Fibo 2.0 supports at most {limit} reference images (got {})",
-            prompt.references.len(), limit = FIBO2_MAX_EDIT_PICTURES
-        )));
-    }
-    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?;
-    let images = prompt.references.into_iter().map(|r| r.media).collect();
-    Ok((prompt.text, images, edit.is_some()))
-}
-
-fn convert_catalog_edit_frame(
-    frame: Option<cozy_model_catalog::shared::EditFrame>,
-) -> Result<Option<EditFrame>> {
-    let Some(f) = frame else {
-        return Ok(None);
-    };
-    let ef = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
-    ef.validate().map_err(ModelError::InvalidInput)?;
-    Ok(Some(ef))
-}
-
 struct CommonFibo2Fields {
     prompt: PromptInput,
     aspect_ratio: Option<AspectRatio>,
@@ -536,21 +508,19 @@ fn normalize_fibo2(
         mask,
     } = fields;
 
-    if let Some(mp) = megapixels
-        && (!mp.is_finite() || mp <= 0.0)
-    {
-        return Err(ModelError::InvalidInput(format!(
-            "`megapixels` ({mp}) must be finite and positive"
-        )));
-    }
+    strassen_model::geometry::validate_megapixels(megapixels)?;
 
-    let (prompt_text, references, has_edit_target) = collect_references(prompt)?;
+    let (prompt_text, references, edit) =
+        strassen_model::media::take_edit_references(prompt, "Fibo 2.0", FIBO2_MAX_EDIT_PICTURES)?;
+    let has_edit_target = edit.is_some();
     if mask.is_some() && references.len() != 1 {
         return Err(ModelError::InvalidInput(
             "Fibo 2.0 `mask` requires exactly one edit image".into(),
         ));
     }
-    let edit_frame = convert_catalog_edit_frame(edit_frame_raw)?;
+    let edit_frame = strassen_model::geometry::validated_edit_frame(
+        edit_frame_raw.map(|f| [f.x, f.y, f.w, f.h]),
+    )?;
 
     let eff_turbo = entrypoint.contains("turbo") || turbo;
     let explicit_dimensions =
@@ -566,41 +536,12 @@ fn normalize_fibo2(
     let area = (clamped_mp * 1_048_576.0).round() as u32;
     let (ar_w, ar_h) = BriaFibo2ImageProcessor::default().get_image_size(aspect_f, area);
 
-    let mut adjustments = Vec::new();
-    let (width, height) = if explicit_w.is_some() || explicit_h.is_some() {
-        let req_w = u64::from(explicit_w.unwrap_or(ar_w));
-        let req_h = u64::from(explicit_h.unwrap_or(ar_h));
-        if req_w == 0 || req_h == 0 {
-            return Err(ModelError::InvalidInput(
-                "`width` and `height` must be positive integers".into(),
-            ));
-        }
-        let size_rule = SizeRule::new(FIBO2_PIXEL_STRIDE, 64, FIBO2_MAX_SIDE);
-        let (sw, sh, warning) = size_rule.snap_explicit_size(req_w, req_h);
-        if let Some(msg) = warning {
-            adjustments.push(json!({
-                "field": "size",
-                "kind": "adjusted",
-                "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{sw}x{sh}"),
-                "reason": msg,
-                "source": "handler",
-            }));
-        }
-        (sw, sh)
-    } else {
-        (ar_w, ar_h)
-    };
-
-    let steps = match raw_steps {
-        Some(s) if s > 0 => s as usize,
-        Some(s) => {
-            return Err(ModelError::InvalidInput(format!(
-                "`steps` must be >= 1, got {s}"
-            )));
-        }
-        None => default_steps(&meta.variant_name, eff_turbo),
-    };
+    let ((width, height), adjustments) = strassen_model::geometry::resolve_image_overrides(
+        (explicit_w, explicit_h),
+        (ar_w, ar_h),
+        SizeRule::new(FIBO2_PIXEL_STRIDE, 64, FIBO2_MAX_SIDE),
+    )?;
+    let steps = strassen_model::prepare::positive_steps(raw_steps, default_steps(&meta.variant_name, eff_turbo))?;
     let guidance_scale = match raw_guidance {
         Some(g) => {
             let gf = g as f32;
@@ -725,17 +666,12 @@ fn consume_image_inputs(
         edit_frame,
         mask,
     } = inputs.into_fields();
-    let mp_opt = if explicit_mp_present {
-        Some(megapixels as f64)
-    } else {
-        None
-    };
     normalize_fibo2(
         "image",
         CommonFibo2Fields {
             prompt: instructions,
             aspect_ratio,
-            megapixels: mp_opt,
+            megapixels: explicit_mp_present.then_some(megapixels as f64),
             width: None,
             height: None,
             seed,
@@ -1499,10 +1435,7 @@ impl ModelPlugin for Fibo2Plugin {
                 }
             };
             let mut normalized_payload = self.normalize_request(ep_name, payload)?;
-            let explicit_mp_present = normalized_payload
-                .as_object()
-                .and_then(|o| o.get("megapixels"))
-                .is_some_and(|v| !v.is_null());
+            let explicit_mp_present = !normalized_payload["megapixels"].is_null();
 
             match ep_name {
                 "generate" => {

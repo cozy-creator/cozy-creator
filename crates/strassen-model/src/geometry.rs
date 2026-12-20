@@ -51,6 +51,66 @@ impl CanvasSizeSpec {
     }
 }
 
+pub fn validate_megapixels(mp: Option<f64>) -> Result<()> {
+    if let Some(mp) = mp
+        && (!mp.is_finite() || mp <= 0.0)
+    {
+        return Err(ModelError::InvalidInput(format!(
+            "`megapixels` ({mp}) must be finite and positive"
+        )));
+    }
+    Ok(())
+}
+
+/// Convert decimal aspect parts without truncating ratios such as 2.39:1.
+pub fn aspect_pair_u32(aspect: Option<&cozy_plugin_spec::AspectRatio>) -> (u32, u32) {
+    aspect.map_or((1, 1), |ar| {
+        let part = |x: f64| (x * 1000.0).round().max(1.0) as u32;
+        (part(ar.width_part()), part(ar.height_part()))
+    })
+}
+
+/// If no dimension was given, keep the model's computed size verbatim.
+/// Only explicit overrides go through this extra snap and warning path.
+pub fn resolve_image_overrides(
+    (w, h): (Option<u32>, Option<u32>),
+    computed: (u32, u32),
+    rule: strassen_media::fit::SizeRule,
+) -> Result<((u32, u32), Vec<serde_json::Value>)> {
+    if w.is_none() && h.is_none() {
+        return Ok((computed, Vec::new()));
+    }
+    let (w, h) = (
+        u64::from(w.unwrap_or(computed.0)),
+        u64::from(h.unwrap_or(computed.1)),
+    );
+    if w == 0 || h == 0 {
+        return Err(ModelError::InvalidInput(
+            "`width` and `height` must be positive integers".into(),
+        ));
+    }
+    let (sw, sh, warning) = rule.snap_explicit_size(w, h);
+    let adjustments = warning
+        .map(|msg| {
+            serde_json::json!({
+                "field": "size", "kind": "adjusted", "requested": format!("{w}x{h}"),
+                "applied": format!("{sw}x{sh}"), "reason": msg, "source": "handler",
+            })
+        })
+        .into_iter()
+        .collect();
+    Ok(((sw, sh), adjustments))
+}
+
+pub fn validated_edit_frame(rect: Option<[f64; 4]>) -> Result<Option<EditFrame>> {
+    rect.map(|[x, y, w, h]| {
+        let frame = EditFrame { x, y, w, h };
+        frame.validate().map_err(ModelError::InvalidInput)?;
+        Ok(frame)
+    })
+    .transpose()
+}
+
 pub fn apply_primary_edit_frame_rgb(
     rgb: &[u8],
     source: (u32, u32),
@@ -69,6 +129,23 @@ pub fn apply_primary_edit_frame_rgb(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_explicit_dimensions_are_resnapped_and_reported() {
+        let apply = |w| {
+            resolve_image_overrides(
+                (w, None),
+                (333, 256),
+                strassen_media::fit::SizeRule::new(16, 64, 4096),
+            )
+        };
+        assert_eq!(apply(None).unwrap(), ((333, 256), vec![]));
+        let ((w, h), warnings) = apply(Some(333)).unwrap();
+        assert_eq!((w % 16, h), (0, 256));
+        assert_eq!(warnings[0]["requested"], "333x256");
+        assert!(apply(Some(0)).is_err());
+        assert!(validated_edit_frame(Some([0., 0., 0., 1.])).is_err());
+    }
 
     #[test]
     fn inherited_and_explicit_aspects_obey_post_snap_limit() {

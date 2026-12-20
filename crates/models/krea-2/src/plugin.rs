@@ -23,7 +23,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::{Value, json};
 use strassen::adapter::{
-    AttentionPolicy, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole,
+    AttentionPolicy, LoraSet,
     ModelWorkload, parse_lora_key,
 };
 #[cfg(feature = "cuda")]
@@ -40,7 +40,6 @@ use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
-use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::rope::persist_rope;
 #[cfg(feature = "cuda")]
 use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
@@ -609,102 +608,6 @@ fn normalize_krea2_lora_target(target: &str) -> String {
     t.to_owned()
 }
 
-fn load_krea2_lora_from_checkpoint(
-    name: &str,
-    ck: &Checkpoint,
-    strength: f32,
-) -> strassen::Result<Option<LoraAdapter>> {
-    struct Partial {
-        down: Option<(Vec<usize>, Vec<f32>)>,
-        up: Option<(Vec<usize>, Vec<f32>)>,
-        alpha: Option<f32>,
-    }
-    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
-    let mut config_alpha: Option<f32> = None;
-
-    for comp in ck.components() {
-        let cfg_json: Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-                .unwrap_or(Value::Null);
-        if config_alpha.is_none() {
-            config_alpha = cfg_json
-                .get("lora_alpha")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32);
-        }
-        for t in &comp.tensors {
-            let Some(parsed) = parse_lora_key(&t.key) else {
-                continue;
-            };
-            let raw = ck.read(&comp.name, &t.key).map_err(|e| {
-                strassen::weights::describe_checkpoint_read_error(
-                    ck,
-                    &comp.name,
-                    Some(&format!("Krea 2 LoRA {name}")),
-                    Some(&t.key),
-                    None,
-                    e,
-                )
-            })?;
-            let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
-                .map_err(|e| Error::Weights(format!("decode Krea 2 LoRA {}: {e}", t.key)))?;
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            let target = normalize_krea2_lora_target(&parsed.target_module);
-            let entry = partials.entry(target).or_insert(Partial {
-                down: None,
-                up: None,
-                alpha: None,
-            });
-            match parsed.role {
-                LoraTensorRole::Down => entry.down = Some((shape, vals)),
-                LoraTensorRole::Up => entry.up = Some((shape, vals)),
-                LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
-                _ => {}
-            }
-        }
-    }
-
-    if partials.is_empty() {
-        return Ok(None);
-    }
-
-    let mut layers = Vec::with_capacity(partials.len());
-    for (target, p) in partials {
-        let (down_shape, down) = p
-            .down
-            .ok_or_else(|| Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_A")))?;
-        let (up_shape, up) = p
-            .up
-            .ok_or_else(|| Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_B")))?;
-        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
-            return Err(Error::Weights(format!(
-                "Krea 2 LoRA {name:?} {target} invalid shapes down={down_shape:?} up={up_shape:?}"
-            )));
-        }
-        let (rank, in_features) = (down_shape[0], down_shape[1]);
-        let out_features = up_shape[0];
-        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
-        layers.push(LoraLayerDelta::new(
-            target,
-            in_features,
-            out_features,
-            rank,
-            alpha,
-            down,
-            up,
-            None,
-            LoraFormat::DiffusersLora,
-        )?);
-    }
-
-    Ok(Some(LoraAdapter::from_layers(
-        name,
-        LoraFormat::DiffusersLora,
-        strength,
-        layers,
-    )))
-}
-
 fn load_krea2_adapters(
     engine: &Arc<Engine>,
     dim: usize,
@@ -719,9 +622,13 @@ fn load_krea2_adapters(
 
     for slot in adapter_slots {
         let adapter_name = format!("{}:{}", slot.slot_name, slot.sha256);
-        if let Some(lora) =
-            load_krea2_lora_from_checkpoint(&adapter_name, &slot.checkpoint, slot.strength)?
-        {
+        if let Some(lora) = strassen_model::adapters::load_peft_overlay(
+            &adapter_name,
+            &slot.checkpoint,
+            slot.strength,
+            normalize_krea2_lora_target,
+            "Krea 2 LoRA",
+        )? {
             set.push(lora);
         }
 
@@ -924,29 +831,6 @@ impl NormalizedKrea2Request {
     }
 }
 
-fn collect_references(mut prompt: PromptInput) -> Result<(String, Vec<StagedMedia>, bool)> {
-    if prompt.references.len() > 8 {
-        return Err(ModelError::InvalidInput(format!(
-            "Krea 2 supports at most {limit} reference images (got {})",
-            prompt.references.len(), limit = 8
-        )));
-    }
-    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?;
-    let images = prompt.references.into_iter().map(|r| r.media).collect();
-    Ok((prompt.text, images, edit.is_some()))
-}
-
-fn parse_aspect_pair_u32(aspect: Option<&AspectRatio>) -> (u32, u32) {
-    match aspect {
-        None => (1, 1),
-        Some(ar) => {
-            let w = (ar.width_part() * 1000.0).round().max(1.0) as u32;
-            let h = (ar.height_part() * 1000.0).round().max(1.0) as u32;
-            (w, h)
-        }
-    }
-}
-
 struct CommonKrea2Fields {
     prompt: PromptInput,
     aspect_ratio: Option<AspectRatio>,
@@ -982,13 +866,7 @@ fn normalize_common(
         mask: mask_image,
     } = fields;
 
-    if let Some(mp) = megapixels
-        && (!mp.is_finite() || mp <= 0.0)
-    {
-        return Err(ModelError::InvalidInput(format!(
-            "`megapixels` ({mp}) must be finite and positive"
-        )));
-    }
+    strassen_model::geometry::validate_megapixels(megapixels)?;
     if let Some(d) = denoise
         && (!d.is_finite() || d <= 0.0 || d > 1.0)
     {
@@ -1076,7 +954,9 @@ fn normalize_common(
         }
     }
 
-    let (prompt_text, references, has_edit_target) = collect_references(prompt)?;
+    let (prompt_text, references, edit) =
+        strassen_model::media::take_edit_references(prompt, "Krea 2", 8)?;
+    let has_edit_target = edit.is_some();
 
     if !references.is_empty() && control_mode == Krea2ControlMode::Base && !explicit_control_mode {
         control_mode = Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit);
@@ -1091,7 +971,7 @@ fn normalize_common(
     let explicit_dimensions = aspect_ratio.is_some();
 
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
-    let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
+    let (rw, rh) = strassen_model::geometry::aspect_pair_u32(aspect_ratio.as_ref());
     let target_mp = megapixels.unwrap_or(default_mp);
     let (mut width, mut height) =
         resolve_krea2_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
@@ -1134,15 +1014,7 @@ fn normalize_common(
         }
     }
 
-    let steps = match raw_steps {
-        Some(s) if s > 0 => s as usize,
-        Some(s) => {
-            return Err(ModelError::InvalidInput(format!(
-                "`steps` must be >= 1, got {s}"
-            )));
-        }
-        None => default_steps(&meta.variant_name, eff_turbo),
-    };
+    let steps = strassen_model::prepare::positive_steps(raw_steps, default_steps(&meta.variant_name, eff_turbo))?;
     let guidance_scale = match raw_guidance {
         Some(g) => {
             let gf = g as f32;
@@ -1273,17 +1145,12 @@ fn consume_image_inputs(
         control,
         mask,
     } = inputs.into_fields();
-    let mp_opt = if explicit_mp_present {
-        Some(megapixels as f64)
-    } else {
-        None
-    };
     normalize_common(
         "image",
         CommonKrea2Fields {
             prompt: instructions,
             aspect_ratio,
-            megapixels: mp_opt,
+            megapixels: explicit_mp_present.then_some(megapixels as f64),
             seed,
             steps: None,
             guidance: None,
@@ -2696,10 +2563,7 @@ impl ModelPlugin for Krea2Plugin {
         };
         let normalized_payload = self.normalize_request(ep_name, payload)?;
 
-        let explicit_mp_present = normalized_payload
-            .as_object()
-            .and_then(|o| o.get("megapixels"))
-            .is_some_and(|v| !v.is_null());
+        let explicit_mp_present = !normalized_payload["megapixels"].is_null();
 
         let req = match ep_name {
             "generate" => {
