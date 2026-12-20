@@ -1,9 +1,9 @@
-//! Single-writer GC (`tfs-315`, `tfs-316`): mark what live roots (in-process holds, durable
-//! [`super::StoreWriter`] leases, file roots, `local/` refs) and kept uses reference, then unlink
-//! unmarked objects and snapshot folders directly — no `GRACE` delay or `tmp/gc/` deferred unlink
-//! dance. A collection may first drop lanes least recently used first when they free enough bytes;
-//! a lane is one checkpoint's uses dropped whole. Each drop and sweep that frees bytes is logged,
-//! and any removal stamps `uses/.evicted` (`Store::evicted_at`).
+//! Single-writer GC (`tfs-315`, `tfs-316`): mark what live roots (in-process holds, [`super::StorePin`]
+//! admission pins, durable [`super::StoreWriter`] leases, file roots, `local/` refs) and kept uses
+//! reference, then unlink unmarked objects and snapshot folders directly — no `GRACE` delay or
+//! `tmp/gc/` deferred unlink dance. A collection may first drop lanes least recently used first when
+//! they free enough bytes; a lane is one checkpoint's uses dropped whole. Each drop and sweep that
+//! frees bytes is logged, and any removal stamps `uses/.evicted` (`Store::evicted_at`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -591,14 +591,16 @@ impl Store {
     /// pressure; active partials owned by this single writer stay intact.
     pub(super) fn drop_partials(&self) -> Result<()> {
         self.ensure_not_reconciling()?;
-        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner).partials.clone();
+        // Hold the leaf `active` lock across listing and unlinking so a concurrent `Store::partial`
+        // cannot reopen a `partial-<sha256>` path mid-sweep.
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
         let mut journals = Vec::new();
         let mut data = Vec::new();
         for entry in list(&self.root.join("tmp"))? {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             let Some(rest) = name.strip_prefix("partial-") else { continue };
             let sha = rest.strip_suffix(".held").unwrap_or(rest);
-            if active.contains(sha) { continue; }
+            if active.partials.contains(sha) { continue; }
             if rest.ends_with(".held") { journals.push(entry); } else { data.push(entry); }
         }
         for entry in data {
@@ -622,6 +624,8 @@ impl Store {
     /// Returns `(preserved_resumable_partials, swept_orphan_partials, swept_orphan_staging)`.
     pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize, usize)> {
         self.ensure_not_reconciling()?;
+        // List `tmp/` before inspecting `active` so files tracked before creation are always seen.
+        let entries = list(&self.root.join("tmp"))?;
         let (active_partials, active_temps) = {
             let a = self.active.lock().unwrap_or_else(PoisonError::into_inner);
             (a.partials.clone(), a.temps.clone())
@@ -629,7 +633,7 @@ impl Store {
         let (mut swept_partials, mut swept_staging) = (0, 0);
         let mut partial_data = Vec::new();
         let mut partial_journals = Vec::new();
-        for entry in list(&self.root.join("tmp"))? {
+        for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             if let Some(rest) = name.strip_prefix("partial-") {
                 if let Some(sha) = rest.strip_suffix(".held") {
@@ -667,8 +671,12 @@ impl Store {
     /// in-process op. Cut fetches' partials (`partial-*` and `.held` journals) survive until
     /// [`Store::drop_partials`] runs under disk pressure (tfs-311).
     pub(super) fn sweep_tmp(&self) -> Result<()> {
+        // List `tmp/` BEFORE reading `active.temps`: `Store::temp` inserts the path into
+        // `active.temps` before creating the file on disk, so any live temp file visible to
+        // `list()` is guaranteed to appear in `active_temps` (no TOCTOU unlink of live puts).
+        let entries = list(&self.root.join("tmp"))?;
         let active_temps = self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.clone();
-        for entry in list(&self.root.join("tmp"))? {
+        for entry in entries {
             let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
             if name.starts_with("partial-") || name.starts_with(".tensorfs-view-") {
                 continue;
@@ -781,5 +789,122 @@ mod drop_uses_tests {
         assert!(collected.bytes >= 32 << 10, "must actually free >= 32 KiB, freed {}", collected.bytes);
         assert!(store.holds(&shared), "root-pinned shared blob must remain intact");
         assert!(!store.holds(&c_blob), "evicted lane C's unrooted blob must be deleted");
+    }
+}
+
+#[cfg(test)]
+mod pin_gc_tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn unpinned_put_is_collected_immediately_while_pinned_paths_survive_and_reclaim_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+
+        let unpinned = store.put_bytes(b"ephemeral-unpinned-blob").unwrap();
+        assert!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().bytes >= unpinned.length);
+        assert!(!store.holds(&unpinned));
+
+        let b1 = vec![0x11u8; 16 << 10];
+        let (o1, p1) = store.put_bytes_pinned(&b1).unwrap();
+        let src_path = dir.path().join("src-file.bin");
+        let b2 = vec![0x22u8; 24 << 10];
+        fs::write(&src_path, &b2).unwrap();
+        let (o2, p2) = store.put_file_pinned(&src_path, None).unwrap();
+        let b3 = vec![0x33u8; 12 << 10];
+        let mut admit = store.admit(None).unwrap();
+        admit.write_all(&b3).unwrap();
+        let (o3, p3) = admit.finish_pinned().unwrap();
+        let b4 = vec![0x44u8; 20 << 10];
+        let o4 = ObjectRef::of(&b4);
+        let partial = store.partial(&o4).unwrap();
+        partial.writer().unwrap().write_at(0, &b4).unwrap();
+        let p4 = partial.commit_pinned().unwrap();
+
+        assert_eq!(store.room().unwrap().spare, 0, "pinned blobs must never count as spare");
+        assert_eq!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
+        let retired = store.retire_objects(&[o1.clone(), o2.clone(), o3.clone(), o4.clone()], &[], &[]).unwrap();
+        assert!(retired.removed.is_empty() && retired.retained.len() == 4);
+        for (obj, expected) in [(&o1, &b1), (&o2, &b2), (&o3, &b3), (&o4, &b4)] {
+            assert_eq!(store.read(obj).unwrap(), *expected);
+        }
+
+        // Duplicate pin refcount + zero-gap absorb.
+        let mut merged = store.pin_if_present(&o1).unwrap().expect("o1 must be present");
+        drop(p1);
+        assert_eq!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
+        assert!(store.holds(&o1));
+        for pin in [p2, p3, p4] { merged.absorb(pin); }
+        assert_eq!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
+
+        drop(merged);
+        let freed = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(freed.objects, 4);
+        assert_eq!(freed.bytes, o1.length + o2.length + o3.length + o4.length);
+        for obj in [&o1, &o2, &o3, &o4] { assert!(!store.holds(obj)); }
+    }
+
+    #[test]
+    fn concurrent_pinned_admissions_and_partials_survive_aggressive_gc_storm() {
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (_writer, store) = super::super::test_store(dir.path());
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_runs = Arc::new(AtomicUsize::new(0));
+
+        std::thread::scope(|s| {
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            for _ in 0..2 {
+                let (st, stop_bg, gc_runs_bg) = (store.clone(), Arc::clone(&stop), Arc::clone(&gc_runs));
+                s.spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        let _ = st.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+                        let _ = st.room().unwrap();
+                        gc_runs_bg.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(Duration::from_micros(500));
+                    }
+                });
+            }
+            let writers: Vec<_> = (0..4u32).map(|tid| {
+                let st = store.clone();
+                s.spawn(move || {
+                    for iter in 0..12u32 {
+                        let payload = format!("tid={tid}:iter={iter}:{}", "x".repeat(4096)).into_bytes();
+                        let expected = ObjectRef::of(&payload);
+                        let (obj, pin) = match iter % 3 {
+                            0 => st.put_pinned(payload.as_slice(), Some(&expected)).unwrap(),
+                            1 => {
+                                let mut a = st.admit(Some(&expected)).unwrap();
+                                a.write_all(&payload).unwrap();
+                                a.finish_pinned().unwrap()
+                            }
+                            _ => {
+                                let p = st.partial(&expected).unwrap();
+                                p.writer().unwrap().write_at(0, &payload).unwrap();
+                                (expected.clone(), p.commit_pinned().unwrap())
+                            }
+                        };
+                        assert_eq!(obj, expected);
+                        let repin = st.pin_if_present(&obj).unwrap().expect("pinned blob must be present");
+                        assert_eq!(st.read(&obj).unwrap(), payload);
+                        let hold = st.hold(std::slice::from_ref(&obj)).unwrap();
+                        drop((pin, repin));
+                        assert_eq!(st.read(&obj).unwrap(), payload);
+                        drop(hold);
+                    }
+                })
+            }).collect();
+            for writer in writers { writer.join().unwrap(); }
+        });
+
+        assert!(gc_runs.load(Ordering::Relaxed) > 0);
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(store.objects().unwrap().is_empty(), "all unrooted blobs must be reclaimed");
     }
 }

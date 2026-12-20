@@ -39,10 +39,29 @@ pub(crate) fn retain(
     source: &mut dyn io::Read,
     object: &ObjectRef,
 ) -> io::Result<stored::NativeByteRetentionRequest> {
-    // Bytes already held (a product published while the run made it, a memoized or child
-    // result) are not read again.
-    engine.put_run_object(Some(run), source, Some(object))?;
-    let tree = crate::trees::put_for(engine, run, owner, [("payload".to_string(), object.clone())].into())?;
+    retain_with_hooks(engine, actor, run, owner, source, object, || {}, || {})
+}
+
+fn retain_with_hooks(
+    engine: &Engine, actor: &str, run: &str, owner: &str, source: &mut dyn io::Read, object: &ObjectRef,
+    after_object_put: impl FnOnce(), after_tree_put: impl FnOnce(),
+) -> io::Result<stored::NativeByteRetentionRequest> {
+    // Bytes already held are not read again. Hold RAII StorePins across put -> tree manifest ->
+    // journal -> root_objects_for so concurrent GC can never unlink outputs before rooting.
+    let scope = engine.private_storage(run)?;
+    let _object_pin = if scope.is_none() && engine.is_encrypted_fallback() {
+        engine.put_run_object(Some(run), source, Some(object))?;
+        None
+    } else {
+        let store = match &scope {
+            Some(scope) => crate::private_io::store(scope)?,
+            None => engine.run_store().clone(),
+        };
+        Some(store.put_pinned(source, Some(object)).map_err(crate::storage::io_error)?.1)
+    };
+    after_object_put();
+    let (tree, _tree_pin) = crate::trees::put_for_pinned(engine, run, owner, [("payload".to_string(), object.clone())].into())?;
+    after_tree_put();
     let native = stored::NativeByteRetentionRequest {
         source: Some(stored::NativeByteTreeRef {
             producer_root_id: tree.hold,
@@ -55,13 +74,16 @@ pub(crate) fn retain(
         }),
         retention_id: owner.into(),
     };
-    crate::private_io::within(engine.private_storage(run)?, || {
-        engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
-    })?;
-    // The signer's own, so a later run of it may name these bytes by their hash, with nothing written.
-    engine.with_journal(|j| j.adopt_object(actor, run, object))?;
-    // Journaled, so the next sweep finds them; held from now so nothing evicts them before it.
-    engine.root_objects_for(run, &[tree.manifest, object.clone()])?;
+    {
+        let _custody = engine.object_custody.lock().unwrap();
+        crate::private_io::within(scope, || {
+            engine.bind_native_output_for(run, actor, owner, &crate::stored::encode(&native))
+        })?;
+        // The signer's own, so a later run of it may name these bytes by their hash, with nothing written.
+        engine.with_journal(|j| j.adopt_object(actor, run, object))?;
+        // Journaled, so the next sweep finds them; held from now so nothing evicts them before it.
+        engine.root_objects_for(run, &[tree.manifest, object.clone()])?;
+    }
     Ok(native)
 }
 
@@ -476,3 +498,145 @@ pub(crate) fn shown(log: &[stored::RunProduct], product: &stored::RunProduct) ->
 
 /// The product bytes held by the execution journal.
 pub(crate) fn encode(product: &stored::RunProduct) -> Vec<u8> { crate::stored::encode(product) }
+
+#[cfg(test)]
+mod pin_regression_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tensorfs::store::StoreWriter;
+
+    fn test_engine() -> (tempfile::TempDir, StoreWriter, Arc<tensorfs::store::Store>, Arc<Engine>) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = StoreWriter::open_exclusive(dir.path().join("store")).unwrap();
+        writer.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let store = Arc::new(writer.store().clone());
+        let engine = Engine::open(&dir.path().join("engine"), Arc::clone(&store)).unwrap();
+        (dir, writer, store, engine)
+    }
+
+    fn accept_test_run(engine: &Engine, actor: &str, req_id: &str) -> String {
+        let req_digest = format!("sha256:{}", sha256::hex(&sha256::digest(req_id.as_bytes())));
+        engine.accept_runs(actor, vec![crate::journal::Accepting {
+            id: req_id, digest: &req_digest,
+            invocation: crate::journal::Invocation { package: "test/pkg".into(), entrypoint: "generate".into(), ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0.id
+    }
+
+    fn manifest_of(native: &stored::NativeByteRetentionRequest) -> ObjectRef {
+        let m = native.source.as_ref().unwrap().manifest.as_ref().unwrap();
+        ObjectRef { sha256: sha256::hex(&m.digest), length: m.length }
+    }
+
+    #[test]
+    fn retain_survives_gc_between_put_tree_and_rooting_then_reclaims_when_unrooted() {
+        let (_dir, _writer, store, engine) = test_engine();
+        let actor = "actor-custody";
+        let run_id = accept_test_run(&engine, actor, "req-gc-custody-1");
+        let payload = vec![0xA5u8; 64 << 10];
+        let object = ObjectRef::of(&payload);
+        let mut src = Cursor::new(payload.as_slice());
+
+        // Trigger aggressive GC right after put AND right after trees::put_for (before rooting).
+        let native = retain_with_hooks(
+            &engine, actor, &run_id, "owner:req-gc-custody-1:video:0", &mut src, &object,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).expect("retain must survive aggressive GC before rooting");
+
+        let manifest = manifest_of(&native);
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(store.read(&object).unwrap(), payload);
+        assert!(store.holds(&manifest));
+
+        // Unrooting must allow GC to reclaim both blobs (zero leaked pins).
+        engine.reroot_objects(&[]).unwrap();
+        let collected = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(collected.bytes >= object.length + manifest.length);
+        assert!(!store.holds(&object) && !store.holds(&manifest));
+    }
+
+    #[test]
+    fn retain_duplicate_output_survives_gc_at_every_boundary() {
+        let (_dir, _writer, store, engine) = test_engine();
+        let actor = "actor-dup";
+        let (run1, run2) = (accept_test_run(&engine, actor, "req-dup-1"), accept_test_run(&engine, actor, "req-dup-2"));
+        let payload = vec![0x3Cu8; 32 << 10];
+        let object = ObjectRef::of(&payload);
+
+        let n1 = retain_with_hooks(
+            &engine, actor, &run1, "owner:req-dup-1:image:0", &mut Cursor::new(payload.as_slice()), &object,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).unwrap();
+        let n2 = retain_with_hooks(
+            &engine, actor, &run2, "owner:req-dup-2:image:0", &mut Cursor::new(payload.as_slice()), &object,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).unwrap();
+
+        let (m1, m2) = (manifest_of(&n1), manifest_of(&n2));
+        assert_eq!(m1, m2);
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(store.read(&object).unwrap(), payload);
+        assert!(store.holds(&m1));
+
+        engine.reroot_objects(&[]).unwrap();
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(!store.holds(&object) && !store.holds(&m1));
+    }
+
+    #[test]
+    fn retain_survives_concurrent_gc_and_sweep_storm_then_reclaims_all() {
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let (_dir, _writer, store, engine) = test_engine();
+        let objects = Arc::new(crate::objects::Objects::new(Arc::clone(&engine)));
+        let actor = "actor-storm";
+        let run_id = accept_test_run(&engine, actor, "req-storm");
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_runs = Arc::new(AtomicUsize::new(0));
+        let mut retained = Vec::new();
+
+        std::thread::scope(|s| {
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            let (st, objs, stop_bg, gc_runs_bg) = (Arc::clone(&store), Arc::clone(&objects), Arc::clone(&stop), Arc::clone(&gc_runs));
+            s.spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let _ = st.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+                    let _ = objs.sweep();
+                    gc_runs_bg.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            });
+
+            for i in 0..12u32 {
+                let payload = format!("render-output-{i}-{}", "z".repeat(4096)).into_bytes();
+                let obj = ObjectRef::of(&payload);
+                let owner = format!("owner:req-storm:out:{i}");
+                let native = retain(&engine, actor, &run_id, &owner, &mut Cursor::new(payload.as_slice()), &obj)
+                    .expect("retain must never lose output under concurrent GC + sweep");
+                retained.push((obj, manifest_of(&native), payload));
+            }
+        });
+
+        assert!(gc_runs.load(Ordering::Relaxed) > 0);
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        for (obj, manifest, payload) in &retained {
+            assert_eq!(store.read(obj).unwrap(), *payload);
+            assert!(store.holds(manifest));
+        }
+
+        engine.reroot_objects(&[]).unwrap();
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        for (obj, manifest, _) in &retained {
+            assert!(!store.holds(obj) && !store.holds(manifest));
+        }
+    }
+}
