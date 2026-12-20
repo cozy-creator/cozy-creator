@@ -72,7 +72,7 @@ fn empty_prefix_reset_clears_dirty_history_without_moving_it() {
 fn bulk_prefill_must_not_drop_past_kv_or_sparse_attention() {
     let engine = Engine::cpu(SmArch::Sm89);
     let ctx = StepCtx::with_engine(engine.clone(), 1 << 22).unwrap();
-    for (arch, pos) in [(QwenArch::Qwen3, 3), (QwenArch::Qwen4Exp, 0)] {
+    for (arch, pos) in [(QwenArch::Qwen3, 3), (QwenArch::Qwen4Exp, 3)] {
         let model = QwenLmModel::load(
             QwenLmConfig::tiny_for_arch(arch),
             &WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 4),
@@ -161,7 +161,10 @@ fn malformed_gdn_and_missing_routed_weights_fail_before_launch() {
         validate_decode_layers(&cfg, &bank, false),
         Err(Error::Weights(_))
     ));
-    assert!(needs_incremental_prefill(&cfg, 0));
+    // Qwen4Exp QSA now supports tiled bulk prefill at `base_pos == 0` (`qwen4exp.cpp:895-1214`),
+    // while any non-zero `base_pos` still requires the incremental path so past KV isn't dropped.
+    assert!(!needs_incremental_prefill(&cfg, 0));
+    assert!(needs_incremental_prefill(&cfg, 1));
     let dense = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
     assert!(!needs_incremental_prefill(&dense, 0));
     assert!(needs_incremental_prefill(&dense, 1));

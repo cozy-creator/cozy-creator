@@ -17,7 +17,9 @@ use strassen::nn::{add_in_place, cat, contiguous, copy_into, scatter_rows_in_pla
 use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 
-use crate::model::QwenLmModel;
+use crate::model::{
+    QwenLmModel, hc_head_mix_plain, hc_init_streams, hc_stream_mean, inject_deepstack_hc_in_place,
+};
 use crate::vision::VisionPrefillInjection;
 
 /// Packing layout for multi-layer extracted hidden states.
@@ -231,6 +233,32 @@ impl PrefillOnlyCtx {
         let mut shared_kv_cache: Vec<Option<(Tensor, Tensor)>> = vec![None; total_layers];
         let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
 
+        if model.config.has_hyper_connections() {
+            let mut res_hc = hc_init_streams(ctx, &h, model.config.hyper_connection_count)?;
+            for layer_idx in 0..capture.depth {
+                let layer = &model.layers[layer_idx];
+                model.forward_layer_prefill_hc_with_lora(
+                    ctx,
+                    layer,
+                    &mut res_hc,
+                    token_ids,
+                    positions_3d,
+                    &mut shared_kv_cache,
+                    model.lora.as_deref().filter(|l| !l.is_empty()),
+                )?;
+                if let Some(vis) = vision
+                    && let Some(ds_feat) = vis.deepstack_features.get(layer_idx)
+                {
+                    inject_deepstack_hc_in_place(ctx, &mut res_hc, &vis.image_pad_indices, ds_feat)?;
+                }
+                if capture.wants(layer_idx + 1) {
+                    let mean = hc_stream_mean(ctx, &res_hc)?;
+                    capture.record(ctx, layer_idx + 1, &mean)?;
+                }
+            }
+            return capture.finish(ctx, model, &res_hc, spec, &full_image_pad_mask);
+        }
+
         for layer_idx in 0..capture.depth {
             let layer = &model.layers[layer_idx];
             model.forward_layer_prefill(
@@ -331,6 +359,10 @@ impl LayerCapture {
         self.indices.len() + usize::from(spec.include_final_norm)
     }
 
+    pub(crate) fn wants(&self, depth: usize) -> bool {
+        self.indices.contains(&depth)
+    }
+
     pub(crate) fn record(&mut self, ctx: &StepCtx, depth: usize, h: &Tensor) -> Result<()> {
         if self.indices.contains(&depth) {
             // Residual adds mutate h. contiguous(h) can be a zero-copy view.
@@ -370,7 +402,25 @@ impl LayerCapture {
             captured.push((label, state.clone()));
         }
         if spec.include_final_norm {
-            let normed = crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, h)?;
+            let normed = if model.config.has_hyper_connections() {
+                if let Some(ref ohc) = model.output_hc
+                    && h.ndim() == 3
+                    && h.dim(0)? == seq_len
+                    && h.dim(1)? == model.config.hyper_connection_count
+                {
+                    hc_head_mix_plain(
+                        ctx,
+                        h,
+                        ohc,
+                        model.config.rms_norm_eps,
+                        model.config.zero_centered_rmsnorm,
+                    )?
+                } else {
+                    h.clone()
+                }
+            } else {
+                crate::model::rms_norm_match_weight_dtype(ctx, &model.final_norm, h)?
+            };
             captured.push(("result_norm".into(), normed));
         }
 

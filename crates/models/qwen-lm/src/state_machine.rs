@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::config::PleConfig;
 use crate::gdn::{PendingGdnToken, gdn_step_single_token};
 
 /// Typed errors returned by [`DecodeStateMachine`] and [`ChatSessionState`].
@@ -153,6 +154,70 @@ pub fn ple_ngram_hash(
     mixed = mixed.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
     mixed ^= mixed >> 33;
     (mixed as usize) % table_rows
+}
+
+/// Exact 64-bit prime-multiplier PLE n-gram hash matching `llama.cpp b13235`
+/// (`qwen4exp.cpp:1465-1492`) verbatim.
+///
+/// - `ctx[0] = window.last()` (an EOS at `ctx[0]` does NOT cut its own predecessor context).
+/// - For `s in 1..ngram_size`: missing predecessors (`s >= window.len()`) or `eos_token_id` set
+///   `cut = true`; once cut, `ctx[s]` and all older slots read as `eos_token_id`.
+/// - For each n-gram length `n in 2..=ngram_size`:
+///   `mixed = XOR_{j=0..n} (ctx[j] as u64).wrapping_mul(layer_multipliers[j])`
+///   and for `g in 0..heads_per_ngram`:
+///   `row[h_i] = (mixed % head_vocab_sizes[h_i]) + head_offsets[h_i]`.
+pub fn ple_ngram_hash_exact_u64(
+    window: &[u32],
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    eos_token_id: u32,
+    layer_multipliers: &[u64],
+    head_offsets: &[u64],
+    head_vocab_sizes: &[u64],
+) -> Vec<usize> {
+    let n_heads = ngram_size.saturating_sub(1) * heads_per_ngram;
+    if n_heads == 0
+        || window.is_empty()
+        || layer_multipliers.len() < ngram_size
+        || head_offsets.len() < n_heads
+        || head_vocab_sizes.len() < n_heads
+    {
+        return vec![0; n_heads];
+    }
+    let mut ctx = vec![eos_token_id; ngram_size];
+    ctx[0] = *window.last().expect("window non-empty");
+    let mut cut = false;
+    for s in 1..ngram_size {
+        if !cut {
+            if s >= window.len() {
+                cut = true;
+            } else {
+                let t = window[window.len() - 1 - s];
+                if t == eos_token_id {
+                    cut = true;
+                } else {
+                    ctx[s] = t;
+                }
+            }
+        }
+        if cut {
+            ctx[s] = eos_token_id;
+        }
+    }
+    let mut out = vec![0usize; n_heads];
+    for n in 2..=ngram_size {
+        let mut mixed = u64::from(ctx[0]).wrapping_mul(layer_multipliers[0]);
+        for j in 1..n {
+            mixed ^= u64::from(ctx[j]).wrapping_mul(layer_multipliers[j]);
+        }
+        let base = (n - 2) * heads_per_ngram;
+        for g in 0..heads_per_ngram {
+            let h_i = base + g;
+            let vocab = head_vocab_sizes[h_i].max(1);
+            out[h_i] = (mixed % vocab + head_offsets[h_i]) as usize;
+        }
+    }
+    out
 }
 
 /// Per-layer Gated DeltaNet recurrent + conv1d state with `cr-417` deferred-commit replay.
@@ -502,10 +567,17 @@ impl PleConvHistory {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PleTokenWindow {
     pub ngram_size: usize,
+    pub heads_per_ngram: usize,
     pub num_heads: usize,
     pub table_rows: usize,
     pub eos_token_id: u32,
     pub image_token_id: Option<u32>,
+    /// Exact 64-bit prime multipliers from `qwen4exp.ple.layer_multipliers` (empty -> legacy fallback).
+    pub layer_multipliers: Vec<u64>,
+    /// Exact per-head table row offsets from `qwen4exp.ple.head_offsets`.
+    pub head_offsets: Vec<u64>,
+    /// Exact per-head vocab modulo sizes from `qwen4exp.ple.head_vocab_sizes`.
+    pub head_vocab_sizes: Vec<u64>,
     /// Committed token history (exact rollback & prefix-cache rebuild).
     pub committed_tokens: Vec<u32>,
 }
@@ -518,14 +590,56 @@ impl PleTokenWindow {
         eos_token_id: u32,
         image_token_id: Option<u32>,
     ) -> Self {
+        let ng = ngram_size.max(1);
+        let nh = num_heads.max(1);
         Self {
-            ngram_size: ngram_size.max(1),
-            num_heads: num_heads.max(1),
+            ngram_size: ng,
+            heads_per_ngram: (nh / ng.saturating_sub(1).max(1)).max(1),
+            num_heads: nh,
             table_rows: table_rows.max(1),
             eos_token_id,
             image_token_id,
+            layer_multipliers: Vec::new(),
+            head_offsets: Vec::new(),
+            head_vocab_sizes: Vec::new(),
             committed_tokens: Vec::new(),
         }
+    }
+
+    /// Construct a [`PleTokenWindow`] carrying exact 64-bit prime-multiplier parameters from [`PleConfig`].
+    pub fn from_ple_config(ple: &PleConfig) -> Self {
+        let mut w = Self::new(
+            ple.ngram_size,
+            ple.num_heads,
+            ple.table_rows,
+            ple.eos_token_id,
+            ple.image_token_id,
+        );
+        w.apply_ple_config(ple);
+        w
+    }
+
+    /// Populate exact 64-bit prime-multiplier parameters from [`PleConfig`].
+    pub fn apply_ple_config(&mut self, ple: &PleConfig) {
+        self.ngram_size = ple.ngram_size.max(1);
+        self.heads_per_ngram = ple.heads_per_ngram.max(1);
+        self.num_heads = ple.num_heads.max(1);
+        self.table_rows = ple.table_rows.max(1);
+        self.eos_token_id = ple.eos_token_id;
+        self.image_token_id = ple.image_token_id;
+        self.layer_multipliers = ple.layer_multipliers.clone();
+        self.head_offsets = ple.head_offsets.iter().map(|&x| u64::from(x)).collect();
+        self.head_vocab_sizes = ple.head_vocab_sizes.iter().map(|&x| u64::from(x)).collect();
+    }
+
+    /// Returns `true` when exact 64-bit prime-multiplier parameters are configured.
+    pub fn has_exact_u64_params(&self) -> bool {
+        self.ngram_size >= 2
+            && self.heads_per_ngram > 0
+            && (self.ngram_size - 1) * self.heads_per_ngram == self.num_heads
+            && self.layer_multipliers.len() >= self.ngram_size
+            && self.head_offsets.len() == self.num_heads
+            && self.head_vocab_sizes.len() == self.num_heads
     }
 
     /// Compute per-head PLE table row indices for `candidate_tokens` appended hypothetically after
@@ -534,21 +648,34 @@ impl PleTokenWindow {
         let tail_keep = self.ngram_size.saturating_sub(1);
         let tail_start = self.committed_tokens.len().saturating_sub(tail_keep);
         let mut scratch = self.committed_tokens[tail_start..].to_vec();
+        let use_exact = self.has_exact_u64_params();
         let mut out = Vec::with_capacity(candidate_tokens.len());
         for &tok in candidate_tokens {
             scratch.push(tok);
-            let rows = (0..self.num_heads)
-                .map(|h| {
-                    ple_ngram_hash(
-                        &scratch,
-                        self.ngram_size,
-                        h,
-                        self.table_rows,
-                        self.eos_token_id,
-                        self.image_token_id,
-                    )
-                })
-                .collect();
+            let rows = if use_exact {
+                ple_ngram_hash_exact_u64(
+                    &scratch,
+                    self.ngram_size,
+                    self.heads_per_ngram,
+                    self.eos_token_id,
+                    &self.layer_multipliers,
+                    &self.head_offsets,
+                    &self.head_vocab_sizes,
+                )
+            } else {
+                (0..self.num_heads)
+                    .map(|h| {
+                        ple_ngram_hash(
+                            &scratch,
+                            self.ngram_size,
+                            h,
+                            self.table_rows,
+                            self.eos_token_id,
+                            self.image_token_id,
+                        )
+                    })
+                    .collect()
+            };
             out.push(rows);
         }
         out
@@ -1133,6 +1260,11 @@ impl DecodeStateMachine {
             device_owned: false,
             phase: TransactionPhase::Committed,
         })
+    }
+
+    /// Configure exact 64-bit prime-multiplier PLE hash parameters from a model's [`PleConfig`].
+    pub fn set_ple_exact_params(&mut self, ple: &PleConfig) {
+        self.ple_window.apply_ple_config(ple);
     }
 
     /// Returns `true` iff no draft/verify transaction is open and the sequence is not in `Overrun`.

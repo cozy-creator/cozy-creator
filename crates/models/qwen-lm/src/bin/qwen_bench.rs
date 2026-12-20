@@ -4,8 +4,8 @@
 //! CPU and `--features cuda` builds.
 //!
 //! Usage:
-//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp] [--mtp-steps <1..3>] [--vram-cap-mib <MiB>] [--host-ple] [--json-schema] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--sidecar <path>] [--cpu]`
-//! - `qwen-bench qualify --model <dir|file|synthetic:arch> [--max-tokens 32] [--warmup 8] [--ctx-short 1024] [--ctx-long 16384] [--long-ctx 33000] [--mtp] [--mtp-steps 2] [--vram-cap-mib 6144] [--json-schema] [--kv-dtype f16] [--sidecar <path>] [--cpu]`
+//! - `qwen-bench decode --model <dir|file|synthetic:arch> --prompt "..." --max-tokens 128 --warmup 16 [--graph] [--verify-graph] [--mtp] [--mtp-steps <1..3>] [--draft-model <gguf>] [--vram-cap-mib <MiB>] [--host-ple] [--json-schema] [--vram-gib <cap>] [--kv-dtype f16|bf16|q8_0|q4_0|fp8] [--sidecar <path>] [--cpu]`
+//! - `qwen-bench qualify --model <dir|file|synthetic:arch> [--max-tokens 32] [--warmup 8] [--ctx-short 1024] [--ctx-long 16384] [--long-ctx 33000] [--mtp] [--mtp-steps 2] [--draft-model <gguf>] [--vram-cap-mib 6144] [--json-schema] [--kv-dtype f16] [--sidecar <path>] [--cpu]`
 //!   Supply `--model-revision org/model@revision --commit-sha <40-hex> --stock-baseline <json>`
 //!   for a D3 decision. JSON uses [`StockBaseline`] and the exact `d3_selector_decision.key`
 //!   from the diagnostic report. `--swap-from <checkpoint>` also times dropping and loading.
@@ -67,6 +67,7 @@ enum Command {
 #[derive(Debug, Clone, PartialEq)]
 struct DecodeArgs {
     model: String,
+    draft_model: Option<PathBuf>,
     prompt: String,
     max_tokens: usize,
     warmup: usize,
@@ -99,6 +100,7 @@ struct TeParityArgs {
 #[derive(Debug, Clone, PartialEq)]
 struct QualifyArgs {
     model: String,
+    draft_model: Option<PathBuf>,
     max_tokens: usize,
     warmup: usize,
     ctx_short: usize,
@@ -295,6 +297,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
     match sub {
         "decode" => {
             let mut model: Option<String> = None;
+            let mut draft_model: Option<PathBuf> = None;
             let mut prompt = "Hello, world!".to_owned();
             let mut max_tokens = 128usize;
             let mut warmup = 16usize;
@@ -303,6 +306,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             let mut chat = false;
             let mut profile = false;
             let mut mtp_draft = 0usize;
+            let mut mtp_explicit = false;
             let mut vram_gib: Option<f64> = None;
             let mut vram_cap_mib: Option<usize> = None;
             let mut host_ple = false;
@@ -323,6 +327,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 } else {
                     match tok {
                         "--model" => model = Some(next_val(args, &mut i, "--model")?.to_owned()),
+                        "--draft-model" | "--mtp-model" => {
+                            draft_model = Some(PathBuf::from(next_val(args, &mut i, tok)?));
+                        }
                         "--prompt" => prompt = next_val(args, &mut i, "--prompt")?.to_owned(),
                         "--max-tokens" => {
                             let v = next_val(args, &mut i, "--max-tokens")?;
@@ -342,11 +349,13 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                         "--chat" => chat = true,
                         "--profile" => profile = true,
                         "--mtp" => {
+                            mtp_explicit = true;
                             if mtp_draft == 0 {
                                 mtp_draft = 1;
                             }
                         }
                         "--mtp-steps" => {
+                            mtp_explicit = true;
                             let v = next_val(args, &mut i, "--mtp-steps")?;
                             mtp_draft = v
                                 .parse::<usize>()
@@ -358,6 +367,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                             }
                         }
                         "--mtp-draft" => {
+                            mtp_explicit = true;
                             let v = next_val(args, &mut i, "--mtp-draft")?;
                             mtp_draft = v
                                 .parse::<usize>()
@@ -403,8 +413,12 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             if max_tokens == 0 {
                 return Err("--max-tokens must be > 0".into());
             }
+            if draft_model.is_some() && !mtp_explicit && mtp_draft == 0 {
+                mtp_draft = 1;
+            }
             Ok(Command::Decode(DecodeArgs {
                 model,
+                draft_model,
                 prompt,
                 max_tokens,
                 warmup,
@@ -424,12 +438,14 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
         }
         "qualify" => {
             let mut model: Option<String> = None;
+            let mut draft_model: Option<PathBuf> = None;
             let mut max_tokens = 32usize;
             let mut warmup = 8usize;
             let mut ctx_short = 1024usize;
             let mut ctx_long = 16384usize;
             let mut long_ctx: Option<usize> = None;
             let mut mtp_steps = 0usize;
+            let mut mtp_explicit = false;
             let mut vram_cap_mib = None;
             let mut json_schema = true;
             let mut kv_dtype = KvDType::F16;
@@ -446,6 +462,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             while i < args.len() {
                 match args[i].as_str() {
                     "--model" => model = Some(next_val(args, &mut i, "--model")?.to_owned()),
+                    flag @ ("--draft-model" | "--mtp-model") => {
+                        draft_model = Some(PathBuf::from(next_val(args, &mut i, flag)?));
+                    }
                     "--max-tokens" => {
                         let v = next_val(args, &mut i, "--max-tokens")?;
                         max_tokens = v
@@ -481,11 +500,13 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                         long_ctx = Some(parsed);
                     }
                     "--mtp" => {
+                        mtp_explicit = true;
                         if mtp_steps == 0 {
                             mtp_steps = 1;
                         }
                     }
                     "--mtp-steps" | "--mtp-draft" => {
+                        mtp_explicit = true;
                         let v = next_val(args, &mut i, "--mtp-steps")?;
                         mtp_steps = v
                             .parse::<usize>()
@@ -552,8 +573,12 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
             if ctx_short == 0 || ctx_long == 0 {
                 return Err("--ctx-short and --ctx-long must be > 0".into());
             }
+            if draft_model.is_some() && !mtp_explicit && mtp_steps == 0 {
+                mtp_steps = 1;
+            }
             Ok(Command::Qualify(QualifyArgs {
                 model,
+                draft_model,
                 max_tokens,
                 warmup,
                 ctx_short,
@@ -903,6 +928,7 @@ fn load_from_gguf_with_options(
         if canonical_key == "model.ple_embed.scale" && gtype == GgmlType::F32 && raw.len() >= 4 {
             let s = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
             ple_scale = Some(s);
+            bank.set_ple_scale(s);
             if let Some(hp) = bank.host_ple_mut() {
                 hp.scale = s;
             }
@@ -1029,16 +1055,28 @@ fn load_from_gguf_with_options(
             }
         }
 
-        // Normalize GGUF squeezed / 3D shapes to match `QwenLmModel`:
+        // Normalize GGUF squeezed / 3D / 2D grouped-norm shapes to match `QwenLmModel`:
         // - `ffn_gate_inp_shexp.weight` is stored 1D `[d]` in GGUF -> `[1, d]`
-        // - `ssm_conv1d.weight` may be `[qkv_dim, 1, k]` -> `[qkv_dim, k]`
+        // - `ssm_conv1d.weight` / `ple_conv1d.weight` may be `[C, 1, k]` -> `[C, k]`
+        // - 2D HC / PLE grouped norms `[hc, d]` -> flat `[hc * d]`
         if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && shape.len() == 1 {
             shape = vec![1, shape[0]];
-        } else if canonical_key.ends_with(".linear_attn.conv1d.weight")
+        } else if (canonical_key.ends_with(".linear_attn.conv1d.weight")
+            || canonical_key.ends_with(".ple.conv1d.weight"))
             && shape.len() == 3
             && shape[1] == 1
         {
             shape = vec![shape[0], shape[2]];
+        } else if shape.len() == 2
+            && (canonical_key.ends_with(".hc_attn.norm.weight")
+                || canonical_key.ends_with(".hc_ffn.norm.weight")
+                || canonical_key == "model.output_hc.norm.weight"
+                || canonical_key.ends_with(".nextn.hc_head_norm.weight")
+                || canonical_key.ends_with(".ple.norm_key.weight")
+                || canonical_key.ends_with(".ple.norm_query.weight")
+                || canonical_key.ends_with(".ple.norm_conv.weight"))
+        {
+            shape = vec![shape[0] * shape[1]];
         }
 
         if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
@@ -1121,7 +1159,8 @@ fn load_from_gguf_with_options(
     bank.tie_lm_head_to_embed_tokens_if_missing();
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
-    let model = QwenLmModel::load(cfg, &loader)?;
+    let mut model = QwenLmModel::load(cfg, &loader)?;
+    model.ple_scale = bank.ple_scale();
     // Stack eligible Full/QSA Q/K/V and GDN projections into single fused `mmvq` buffers
     // (100% SM occupancy on decode `mmvq` + 0 steady-state VRAM overhead).
     let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
@@ -1132,6 +1171,160 @@ fn load_from_gguf_with_options(
         gguf_vocab,
         streamed_experts,
     })
+}
+
+/// Load a standalone `--mtp-only` draft GGUF (or `.cozytensors`) into a [`GgmlWeightBank`] for
+/// separate-file speculative drafting (`--draft-model` / `--mtp-model`, `qwen4exp.cpp` / `cr-401`).
+fn load_draft_gguf_bank(
+    ctx: &StepCtx,
+    draft_path: &Path,
+    target_cfg: &QwenLmConfig,
+) -> Result<Arc<GgmlWeightBank>> {
+    if !draft_path.exists() {
+        return Err(Error::Config(format!(
+            "draft model path does not exist: '{}'",
+            draft_path.display()
+        )));
+    }
+    if draft_path.is_dir()
+        || draft_path.extension().and_then(|e| e.to_str()) == Some("cozytensors")
+    {
+        let ckpt = if draft_path.is_dir() {
+            Checkpoint::open_folder(draft_path, None)
+        } else {
+            Checkpoint::open_file(draft_path)
+        }
+        .map_err(|e| Error::Weights(format!("open draft cozytensors failed: {e}")))?;
+        let header = ckpt.header();
+        let comp = header
+            .components()
+            .iter()
+            .find(|c| {
+                c.tensors
+                    .iter()
+                    .any(|t| t.key.contains("nextn") || t.key.contains("mtp"))
+            })
+            .or_else(|| header.components().first())
+            .ok_or_else(|| Error::Weights("draft cozytensors contains 0 components".into()))?;
+        let bank = GgmlWeightBank::load_from_cozytensors_with_regime(
+            ctx,
+            header,
+            &comp.name,
+            target_cfg.post_block_norms,
+            false,
+            |loc, dst| {
+                ckpt.bytes_into(loc, dst)
+                    .map_err(|e| Error::Weights(format!("draft cozytensors read failed: {e}")))
+            },
+        )?;
+        return Ok(Arc::new(bank));
+    }
+
+    let file = File::open(draft_path).map_err(Error::Io)?;
+    let mut r = BufReader::new(file);
+    let header = parse_gguf_header(&mut r)?;
+    let mut bank = GgmlWeightBank::new();
+
+    for meta in &header.tensors {
+        if meta.name.starts_with("v.")
+            || meta.name.starts_with("mm.")
+            || meta.name.starts_with("visual.")
+        {
+            continue;
+        }
+        let gtype = GgmlType::from_raw(meta.ggml_type).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "draft GGUF tensor {:?} uses unsupported ggml_type {}",
+                meta.name, meta.ggml_type
+            ))
+        })?;
+        let mut shape = meta.dims_ggml.clone();
+        shape.reverse();
+        let ncols = *shape.last().unwrap_or(&1);
+        let nrows: usize = shape[..shape.len().saturating_sub(1)]
+            .iter()
+            .copied()
+            .product::<usize>()
+            .max(1);
+        let row_bytes = gtype.row_bytes(ncols)?;
+        let data_bytes = nrows * row_bytes;
+        let mut raw = vec![0u8; data_bytes];
+        r.seek(SeekFrom::Start(header.data_base + meta.offset))
+            .map_err(Error::Io)?;
+        r.read_exact(&mut raw).map_err(Error::Io)?;
+
+        let canonical_key =
+            canonicalize_qwen_tensor_key(&meta.name, target_cfg.post_block_norms);
+
+        if let Some(prefix) = canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
+            && shape.len() == 3
+            && shape[1].is_multiple_of(2)
+        {
+            let n_exp = shape[0];
+            let inter = shape[1] / 2;
+            let cols = shape[2];
+            let half_exp_bytes = inter * row_bytes;
+            let full_exp_bytes = shape[1] * row_bytes;
+            let mut gate_raw = vec![0u8; n_exp * half_exp_bytes];
+            let mut up_raw = vec![0u8; n_exp * half_exp_bytes];
+            for e in 0..n_exp {
+                let src_base = e * full_exp_bytes;
+                let dst_base = e * half_exp_bytes;
+                gate_raw[dst_base..dst_base + half_exp_bytes]
+                    .copy_from_slice(&raw[src_base..src_base + half_exp_bytes]);
+                up_raw[dst_base..dst_base + half_exp_bytes]
+                    .copy_from_slice(&raw[src_base + half_exp_bytes..src_base + full_exp_bytes]);
+            }
+            let half_shape = vec![n_exp, inter, cols];
+            let gate_key = format!("{prefix}.mlp.experts.gate_proj.weight");
+            let up_key = format!("{prefix}.mlp.experts.up_proj.weight");
+            if gtype.is_mmvq_mmq_weight() {
+                bank.register_ggml_raw(ctx, gate_key, half_shape.clone(), gtype, &gate_raw)?;
+                bank.register_ggml_raw(ctx, up_key, half_shape, gtype, &up_raw)?;
+            } else {
+                let dt = ggml_type_to_plain_dtype(gtype)?;
+                for (k, bytes) in [(gate_key, gate_raw), (up_key, up_raw)] {
+                    let mut dev = ctx.alloc_persistent(half_shape.as_slice(), dt)?;
+                    let host = Tensor::from_host_bytes(bytes, half_shape.as_slice(), dt)?;
+                    copy_into(ctx, &host, &mut dev)?;
+                    bank.register_plain_tensor(k, half_shape.clone(), dev)?;
+                }
+            }
+            continue;
+        }
+
+        if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && shape.len() == 1 {
+            shape = vec![1, shape[0]];
+        } else if (canonical_key.ends_with(".linear_attn.conv1d.weight")
+            || canonical_key.ends_with(".ple.conv1d.weight"))
+            && shape.len() == 3
+            && shape[1] == 1
+        {
+            shape = vec![shape[0], shape[2]];
+        } else if shape.len() == 2
+            && (canonical_key.ends_with(".hc_attn.norm.weight")
+                || canonical_key.ends_with(".hc_ffn.norm.weight")
+                || canonical_key == "model.output_hc.norm.weight"
+                || canonical_key.ends_with(".nextn.hc_head_norm.weight")
+                || canonical_key.ends_with(".ple.norm_key.weight")
+                || canonical_key.ends_with(".ple.norm_query.weight")
+                || canonical_key.ends_with(".ple.norm_conv.weight"))
+        {
+            shape = vec![shape[0] * shape[1]];
+        }
+
+        if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
+            bank.register_ggml_raw(ctx, canonical_key, shape, gtype, &raw)?;
+        } else {
+            let dt = ggml_type_to_plain_dtype(gtype)?;
+            let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
+            let host = Tensor::from_host_bytes(raw, shape.as_slice(), dt)?;
+            copy_into(ctx, &host, &mut dev)?;
+            bank.register_plain_tensor(canonical_key, shape, dev)?;
+        }
+    }
+
+    Ok(Arc::new(bank))
 }
 
 // ============================================================================
@@ -1207,6 +1400,8 @@ fn json_value_to_gguf_value(val: &serde_json::Value) -> GgufValue {
                         .filter_map(|v| v.as_i64().and_then(|x| i32::try_from(x).ok()))
                         .collect(),
                 )
+            } else if arr.iter().all(|v| v.as_u64().is_some()) {
+                GgufValue::U64Array(arr.iter().filter_map(|v| v.as_u64()).collect())
             } else if arr.iter().all(|v| v.as_f64().is_some()) {
                 GgufValue::F32Array(
                     arr.iter()
@@ -1468,7 +1663,8 @@ fn load_from_cozytensors_checkpoint_with_options(
     bank.tie_lm_head_to_embed_tokens_if_missing();
 
     let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
-    let model = QwenLmModel::load(cfg, &loader)?;
+    let mut model = QwenLmModel::load(cfg, &loader)?;
+    model.ple_scale = bank.ple_scale();
     let _ = bank.fuse_qkv_projections(ctx, &model.config)?;
     Ok(LoadedGguf {
         model,
@@ -1943,10 +2139,14 @@ impl GraphVerification {
 }
 
 fn decoder_for(
-    model: &QwenLmModel, bank: Option<&GgmlWeightBank>, synthetic: bool,
-    steps: usize, regime: MemoryRegime,
+    model: &QwenLmModel,
+    bank: Option<&GgmlWeightBank>,
+    draft_bank: Option<Arc<GgmlWeightBank>>,
+    synthetic: bool,
+    steps: usize,
+    regime: MemoryRegime,
 ) -> Result<MtpSpeculativeDecoder> {
-    let decoder = MtpSpeculativeDecoder::new(model, bank, steps, regime)?;
+    let decoder = MtpSpeculativeDecoder::new_with_draft(model, bank, draft_bank, steps, regime)?;
     if steps > 0 && synthetic && decoder.disabled_reason() == Some(MtpDisableReason::NoMtpWeightsInCheckpoint) {
         return MtpSpeculativeDecoder::with_synthetic_carry_fallback(steps, regime);
     }
@@ -1989,6 +2189,10 @@ fn verify_graph(
     let mut graph = QwenDecodeSession::new(
         ctx, model, "verify-graph", 102, mode, kv_dtype, capacity, grammar, true,
     )?;
+    if decoder.is_enabled() {
+        eager.warm_nextn_with_draft(model, bank, decoder.draft_bank())?;
+        graph.warm_nextn_with_draft(model, bank, decoder.draft_bank())?;
+    }
     let engine = Arc::clone(ctx.engine());
     let prefill_ctx = begin_prefill_ctx(&engine, ctx)?;
     let mut left = eager.prefill_prompt(&prefill_ctx, model, bank, prompt)?;
@@ -2061,6 +2265,11 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
     let bank_ref = bundle.ggml_bank.as_ref();
+    let draft_bank = args
+        .draft_model
+        .as_deref()
+        .map(|p| load_draft_gguf_bank(&ctx, p, &bundle.model.config))
+        .transpose()?;
     let grammar = args.json_schema.then(|| json_grammar(&bundle)).transpose()?;
 
     // Resolve MemoryRegime (`StreamedExperts` if VRAM cap triggered expert offloading, else `HostPle`
@@ -2103,7 +2312,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
 
     // Only the bounded streaming regime may disable MTP for a real model.
     let mut mtp_decoder = decoder_for(
-        &bundle.model, bank_ref, bundle.is_synthetic, args.mtp_draft, memory_regime,
+        &bundle.model, bank_ref, draft_bank.clone(), bundle.is_synthetic, args.mtp_draft, memory_regime,
     )?;
 
     // An untimed, disposable session exercises the same model, sampling and grammar.
@@ -2137,7 +2346,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         &ctx, &bundle.model, "bench-main", 1, mode, args.kv_dtype, max_seq_len,
         grammar.clone(), args.graph && streamed_runtime.is_none(),
     )?;
-    session.warm_nextn(&bundle.model, bank_ref)?;
+    session.warm_nextn_with_draft(&bundle.model, bank_ref, draft_bank.as_deref())?;
     engine.sync_compute()?;
     let session_init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
     let params = SamplingParams::default();
@@ -2340,7 +2549,7 @@ fn measure_context_decode_gate(
         ctx, model, "qualify-ctx", 303, decoder.recommended_step_mode(), args.kv_dtype,
         capacity, None, true,
     )?;
-    sess.warm_nextn(model, bank)?;
+    sess.warm_nextn_with_draft(model, bank, decoder.draft_bank())?;
     let params = SamplingParams::greedy();
     let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
     // Warm KV/decode buffers and CUDA graphs ONCE per context length using a short prefix, then
@@ -2463,12 +2672,19 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
     let swap_ms = swap.map(|t| t.elapsed().as_secs_f64() * 1000.0);
     let load_peak_vram_mib = VramSamples::finish(samples, &engine)?;
     let bank_ref = bundle.ggml_bank.as_ref();
+    let draft_bank = args
+        .draft_model
+        .as_deref()
+        .map(|p| load_draft_gguf_bank(&ctx, p, &bundle.model.config))
+        .transpose()?;
     let seed = bundle.tokenizer.tokenize("The quick brown fox jumps over the lazy dog in Rust.", 128)?.input_ids;
     if seed.is_empty() || seed.iter().any(|&x| x as usize >= bundle.model.config.vocab_size) {
         return Err(Error::Config("invalid qualification prompt tokens".into()));
     }
     let base_regime = bank_ref.map_or(MemoryRegime::Resident, GgmlWeightBank::memory_regime);
-    let mut mtp_dec = decoder_for(&bundle.model, bank_ref, bundle.is_synthetic, args.mtp_steps, base_regime)?;
+    let mut mtp_dec = decoder_for(
+        &bundle.model, bank_ref, draft_bank.clone(), bundle.is_synthetic, args.mtp_steps, base_regime,
+    )?;
     let mut measure = |len| measure_context_decode_gate(
         &engine, &mut ctx, &bundle.model, bank_ref, &seed, len, args, &mut mtp_dec, bundle.qwen_tokenizer.as_ref(),
     );
@@ -2820,9 +3036,11 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
         memory_regime: base_regime,
         execution_impl: qwen_lm::selector::ExecutionImpl {
             mode: mtp_dec.recommended_step_mode(), kv_dtype: args.kv_dtype,
-            checkpoint_has_mtp: bundle.model.config.mtp.is_some() || bank_ref.is_some_and(|bank| {
-                bank.keys().any(|k| k.split('.').any(|name| matches!(name, "mtp" | "nextn")))
-            }),
+            checkpoint_has_mtp: draft_bank.is_some()
+                || bundle.model.config.mtp.is_some()
+                || bank_ref.is_some_and(|bank| {
+                    bank.keys().any(|k| k.split('.').any(|name| matches!(name, "mtp" | "nextn")))
+                }),
         },
     };
     let cap = budget.map(|gib| gib * 1024.0)
@@ -3095,6 +3313,7 @@ mod tests {
             cmd,
             Command::Decode(DecodeArgs {
                 model: "/models/qwen3-8b".to_owned(),
+                draft_model: None,
                 prompt: "Explain CUDA graphs".to_owned(),
                 max_tokens: 64,
                 warmup: 8,
@@ -3147,6 +3366,7 @@ mod tests {
             q,
             Command::Qualify(QualifyArgs {
                 model: "synthetic:qwen4exp".to_owned(),
+                draft_model: None,
                 max_tokens: 16,
                 warmup: 2,
                 ctx_short: 16,
@@ -3272,6 +3492,7 @@ mod tests {
         // End-to-end synthetic CPU smoke of BOTH `run_decode` and `run_te_parity` + JSON schema!
         let decode_rep = run_decode(&DecodeArgs {
             model: "synthetic:qwen3".to_owned(),
+            draft_model: None,
             prompt: "hello bench".to_owned(),
             max_tokens: 4,
             warmup: 2,
@@ -3539,7 +3760,7 @@ mod tests {
         let engine = Engine::cpu(SmArch::Sm120);
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
         let loaded = load_from_gguf(&ctx, &path).expect("load_from_gguf");
-        assert!(decoder_for(&loaded.model, Some(&loaded.bank), false, 1, MemoryRegime::Resident).is_err());
+        assert!(decoder_for(&loaded.model, Some(&loaded.bank), None, false, 1, MemoryRegime::Resident).is_err());
         let _ = fs::remove_file(&path);
 
         assert!(!loaded.model.config.has_lm_head);
@@ -3738,6 +3959,7 @@ mod tests {
     fn qualify_end_to_end_synthetic_qwen4exp_all_gates_json() {
         let rep = run_qualify(&QualifyArgs {
             model: "synthetic:qwen4exp".to_owned(),
+            draft_model: None,
             max_tokens: 4,
             warmup: 1,
             ctx_short: 8,
@@ -3916,5 +4138,32 @@ mod tests {
                 assert!(json.get("ttft_ms").is_some() && json.get("session_init_ms").is_some());
             }
         }
+    }
+
+    #[test]
+    fn cli_parse_draft_model_and_u64_prime_json_gguf_value() {
+        let Command::Decode(d) = parse_args(&s(&[
+            "decode", "--model", "/m/target.gguf", "--draft-model", "/m/mtp-q4km.gguf",
+        ])).unwrap() else { panic!("expected Decode") };
+        assert_eq!(d.draft_model, Some(PathBuf::from("/m/mtp-q4km.gguf")));
+        assert_eq!(d.mtp_draft, 1, "--draft-model without --mtp-steps should default mtp_draft=1");
+
+        let Command::Decode(d0) = parse_args(&s(&[
+            "decode", "--model", "/m/target.gguf", "--mtp-model", "/m/mtp.gguf", "--mtp-steps", "0",
+        ])).unwrap() else { panic!("expected Decode") };
+        assert_eq!(d0.draft_model, Some(PathBuf::from("/m/mtp.gguf")));
+        assert_eq!(d0.mtp_draft, 0, "explicit --mtp-steps 0 must be honored");
+
+        let Command::Qualify(q) = parse_args(&s(&[
+            "qualify", "--model", "/m/target.gguf", "--mtp-model", "/m/mtp.gguf", "--mtp-steps", "2",
+        ])).unwrap() else { panic!("expected Qualify") };
+        assert_eq!(q.draft_model, Some(PathBuf::from("/m/mtp.gguf")));
+        assert_eq!(q.mtp_steps, 2);
+
+        let primes = serde_json::json!([1_000_000_007u64, 35_184_372_088_777u64, 17_592_186_044_423u64]);
+        assert_eq!(
+            json_value_to_gguf_value(&primes),
+            GgufValue::U64Array(vec![1_000_000_007, 35_184_372_088_777, 17_592_186_044_423])
+        );
     }
 }
