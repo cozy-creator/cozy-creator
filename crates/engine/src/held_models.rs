@@ -12,7 +12,8 @@ use std::{
     sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}},
     time::SystemTime,
 };
-use tensorfs::format::{newest_first, Model, ObjectRef, TABLE_INDEX_PATH};
+use tensorfs::format::{newest_first, Header, Model, ObjectRef, Tree, TABLE_INDEX_PATH};
+use tensorfs::store::ReadOnlyStore;
 
 #[derive(Clone, Default, PartialEq, Debug)]
 pub(crate) struct Listing {
@@ -141,22 +142,23 @@ pub(crate) fn listing(root: &Path, drive: Option<&Arc<Machine>>) -> Listing {
         return Listing::default();
     }
     let changed = CHANGED.load(Ordering::Acquire);
-    let read = Store::open(root).map_err(storage::io_error).and_then(|store| Ok((seen(&store)?, store)));
-    let (seen, store) = match read {
+    let read = ReadOnlyStore::open(root).map_err(storage::io_error).and_then(|ro| Ok((seen(&ro)?, ro)));
+    let (seen, ro) = match read {
         Ok(read) => read,
         Err(error) => {
             tracing::warn!("held models unreadable: {error}");
             return Listing::default();
         }
     };
-    let stamp = Stamp { free: moved(root), changed, evicted: store.evicted_at() };
+    let evicted = std::fs::metadata(ro.root().join("uses").join(".evicted")).and_then(|m| m.modified()).ok();
+    let stamp = Stamp { free: moved(root), changed, evicted };
     let mut last = LAST.lock().unwrap();
     if let Some((at, was, then, listing)) = last.as_ref() {
         if at == root && *was == seen && *then == stamp {
             return listing.clone();
         }
     }
-    let listing = list(&store, &seen, drive).unwrap_or_else(|error| {
+    let listing = list(&ro, &seen, drive).unwrap_or_else(|error| {
         tracing::warn!("held models unreadable: {error}");
         Listing::default()
     });
@@ -164,19 +166,24 @@ pub(crate) fn listing(root: &Path, drive: Option<&Arc<Machine>>) -> Listing {
     listing
 }
 
-fn seen(store: &Store) -> std::io::Result<Seen> {
+fn ro_holds(ro: &ReadOnlyStore, obj: &ObjectRef) -> bool {
+    ro.inner().blob_path(&obj.sha256).ok().is_some_and(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == obj.length))
+}
+
+fn seen(ro: &ReadOnlyStore) -> std::io::Result<Seen> {
     let mut seen = Seen::new();
-    for model in store.refs_best_effort().map_err(storage::io_error)? {
+    let Ok(orgs) = std::fs::read_dir(ro.root().join("refs")) else { return Ok(seen) };
+    for path in orgs.flatten().map(|e| e.path()).filter(|p| p.is_dir())
+        .flat_map(|org| std::fs::read_dir(org).into_iter().flatten().flatten().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+    {
+        let Some(model) = std::fs::read(&path).ok().and_then(|b| Model::from_json(&b).ok()) else { continue };
         for (release, lane, reference) in entries(&model) {
-            // Read off disk, as a reader does: no lock of the store's (cl-1202).
-            let read = store.path(reference).map_err(storage::io_error).and_then(std::fs::read);
-            let Some(tree) = read.ok().and_then(|bytes| tensorfs::format::Tree::from_json(&bytes).ok()) else {
-                continue;
-            };
+            let read = ro.inner().blob_path(&reference.sha256).map_err(|e| storage::io_error(e.into())).and_then(std::fs::read);
+            let Some(tree) = read.ok().and_then(|bytes| Tree::from_json(&bytes).ok()) else { continue };
             let Ok((_, header)) = tree.header() else { continue };
-            if store.holds(header) {
-                let lane = lane.unwrap_or(&tree.lane);
-                seen.push((model.name.clone(), release.into(), lane.into(), header.clone(), reference.clone()));
+            if ro_holds(ro, header) {
+                seen.push((model.name.clone(), release.into(), lane.unwrap_or(&tree.lane).into(), header.clone(), reference.clone()));
             }
         }
     }
@@ -184,30 +191,28 @@ fn seen(store: &Store) -> std::io::Result<Seen> {
     Ok(seen)
 }
 
-fn list(store: &Store, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
+fn list(ro: &ReadOnlyStore, seen: &Seen, drive: Option<&Arc<Machine>>) -> std::io::Result<Listing> {
     let mut closures: BTreeMap<&str, Vec<ObjectRef>> = BTreeMap::new();
     let mut holders: HashMap<ObjectRef, usize> = HashMap::new();
     let mut models: Vec<v1::Model> = vec![];
     for (model, release, lane, header, tree) in seen {
-        let closure = store.closure(header).map_err(storage::io_error)?;
+        let parsed = ro.inner().blob_path(&header.sha256).map_err(|e| storage::io_error(e.into()))
+            .and_then(std::fs::read).ok().and_then(|b| Header::from_cbor(&b).ok());
+        let mut closure: Vec<ObjectRef> = std::iter::once(header.clone()).chain(parsed.iter().flat_map(|h| h.objects().cloned())).collect();
+        closure.sort(); closure.dedup();
         let bytes = closure.iter().map(|o| o.length).sum();
-        let (held, absent): (Vec<ObjectRef>, Vec<ObjectRef>) = closure.into_iter().partition(|o| store.holds(o));
+        let (held, absent): (Vec<ObjectRef>, Vec<ObjectRef>) = closure.into_iter().partition(|o| ro_holds(ro, o));
         let (complete, held_bytes) = (absent.is_empty(), held.iter().map(|o| o.length).sum());
         let drive_bytes = drive.filter(|_| !complete).map_or(0, |drive| drive.near(&absent));
         let entry = closures.entry(model).or_default();
-        for object in held {
-            if !entry.contains(&object) {
-                entry.push(object);
-            }
-        }
+        for object in held { if !entry.contains(&object) { entry.push(object); } }
         if models.last().is_none_or(|m| m.model != *model) {
             models.push(v1::Model { model: model.clone(), ..Default::default() });
         }
-        // Its header read off disk: a listing is Status's, and a reader opens no checkpoint (cl-1202).
-        let (precision, role) = storage::structure(store, &header.sha256).map(|(_, parsed)| (
-            crate::precision::Profile::of(&parsed).family,
-            parsed.model_role().to_owned(),
-        )).unwrap_or_else(|_| (String::new(), "unknown".into()));
+        let (precision, role) = parsed.as_ref().map_or_else(
+            || (String::new(), "unknown".into()),
+            |p| (crate::precision::Profile::of(p).family, p.model_role().to_owned()),
+        );
         models.last_mut().expect("pushed").checkpoints.push(v1::Checkpoint {
             release: release.clone(),
             lane: lane.clone(),

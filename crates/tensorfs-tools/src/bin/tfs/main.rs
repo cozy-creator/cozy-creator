@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value as Json};
 use tensorfs::{Failure, Kind, Result};
 use tensorfs::failure::fail;
 use tensorfs::format::{Body, ClassRef, ObjectRef, Tree};
-use tensorfs::store::Store;
+use tensorfs::store::{ReadOnlyStore, Store, StoreWriter};
 use tensorfs::{fetch, Checkpoint, Client, Config, Download, Open, Ref, Selection};
 use tensorfs_tools::{
     conform as tools_conform, convert_to_cozytensors, export, import, materialize_checkpoint,
@@ -272,6 +272,7 @@ async fn run(args: &Args) -> Done {
     let client = Client::new(config)?;
     match pos.as_slice() {
         ["import", sources @ ..] if !sources.is_empty() => {
+            let writer = StoreWriter::open_exclusive(&root)?;
             let sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
             let quiet = args.on("json");
             let last = Mutex::new((String::new(), Instant::now()));
@@ -291,7 +292,7 @@ async fn run(args: &Args) -> Done {
             let ck = convert_to_cozytensors(&client, &sources, &options).await?;
             if let Some(name) = args.get("name") {
                 let tree = ck.tree().expect("a conversion names its tree").clone();
-                name_locally(&root, &Store::open(&root)?, name, &tree).await?;
+                name_locally(&root, writer.store(), name, &tree).await?;
             }
             let format = import::SourceFormat::read(ck.metadata()).map(|f| f.to_string()).unwrap_or_default();
             Ok(Some((Json::Object(identity(&ck)), format!("converted sha256:{} ({format})", ck.id().sha256))))
@@ -319,7 +320,7 @@ async fn run(args: &Args) -> Done {
                     materialize_checkpoint(&ck, dir, Format::Safetensors, decode).await?;
                     listing(dir)?
                 }
-                (false, true, false) => export::gguf(&Store::open(&root)?.checkpoint(ck.id())?, dir)?,
+                (false, true, false) => export::gguf(&ReadOnlyStore::open(&root)?.checkpoint(ck.id())?, dir)?,
                 (false, false, false) => {
                     materialize_checkpoint(&ck, dir, Format::Cozytensors, false).await?;
                     listing(dir)?
@@ -332,14 +333,24 @@ async fn run(args: &Args) -> Done {
             Ok(Some((Json::Object(doc), human)))
         }
         ["inspect", reference] => inspect(&open(&client, args, reference).await?),
-        ["repack", src_ref, dst_ref] => repack::run(&client, args, src_ref, dst_ref).await,
+        ["repack", src_ref, dst_ref] => {
+            let _writer = StoreWriter::open_exclusive(&root)?;
+            repack::run(&client, args, src_ref, dst_ref).await
+        }
         ["table", "list", reference] => table::list(&client, args, reference).await,
         ["table", "verify", target] => table::verify(&client, args, target).await,
         ["table", "inspect-savings", target] => table::inspect_savings(&client, args, target).await,
         ["table", "extract", src_ref] => table::extract(&client, args, src_ref).await,
         ["table", "attach", repo_dir] => table::attach_dir(args, repo_dir),
         ["table", "attach", src_ref, dst_ref] => table::attach(&client, &root, args, src_ref, dst_ref).await,
-        ["quantize", _] => quantize::run(&client, &root, args).await,
+        ["quantize", _] => {
+            let _writer = if args.get("dest").is_none() || args.get("name").is_some() {
+                Some(StoreWriter::open_exclusive(&root)?)
+            } else {
+                None
+            };
+            quantize::run(&client, &root, args).await
+        }
         ["verify", reference] => {
             let ck = open(&client, args, reference).await?;
             let report = ck.verify(&Selection::All)?;
@@ -369,14 +380,14 @@ async fn run(args: &Args) -> Done {
             Ok(Some((doc, human)))
         }
         ["dev", "ckpt"] => {
-            let store = Store::open(&root)?;
+            let mut writer = StoreWriter::open_exclusive(&root)?;
             let plain = args.on("plain");
             let scale = args.number("scale", 1)?.max(1);
-            let header = dev::ckpt(&store, args.number("blocks", 12)?, scale, plain, !args.on("no-configs"))?;
-            let tree = store.put_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
+            let header = dev::ckpt(writer.store(), args.number("blocks", 12)?, scale, plain, !args.on("no-configs"))?;
+            let tree = writer.publish_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
             let name = args.get("name").unwrap_or("local/ckpt");
-            let commit = name_locally(&root, &store, name, &tree).await?;
-            let objects = store.closure(&tree)?;
+            let commit = name_locally(&root, writer.store(), name, &tree).await?;
+            let objects = writer.store().closure(&tree)?;
             let doc = json!({"header": object(&header), "tree": object(&tree), "commit": object(&commit), "name": name, "objects": objects.iter().map(object).collect::<Vec<_>>()});
             Ok(Some((doc, format!("wrote {name}: sha256:{} ({} objects)", header.sha256, objects.len()))))
         }

@@ -1151,12 +1151,8 @@ fn resolve_vault_object_sources(
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    let store = tensorfs::store::Store::open(area.join("objects")).ok()?;
-    let single = tensorfs::format::ObjectRef {
-        sha256: hex.to_owned(),
-        length,
-    };
-    if let Ok(path) = store.path(&single)
+    let store = tensorfs::store::ReadOnlyStore::open(area.join("objects")).ok()?;
+    if let Ok(path) = store.inner().blob_path(hex)
         && path.is_file()
     {
         return Some(vec![(path, length)]);
@@ -1170,11 +1166,7 @@ fn resolve_vault_object_sources(
     let mut total = 0u64;
     let mut sources = Vec::with_capacity(entries.len());
     for entry in entries {
-        let obj = tensorfs::format::ObjectRef {
-            sha256: entry.sha256,
-            length: entry.length,
-        };
-        let path = store.path(&obj).ok()?;
+        let path = store.inner().blob_path(&entry.sha256).ok()?;
         if !path.is_file() {
             return None;
         }

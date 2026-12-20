@@ -139,7 +139,12 @@ fn machine_runtime() -> io::Result<&'static tokio::runtime::Runtime> {
 /// The state root's one owner: its lock held while the process lives, and the TensorFS store it
 /// serves (which may live outside `root`), claimed for this machine alone. An earlier service that
 /// can't exit (`stuck`) may still hold them: it runs no code again, and this one takes them over.
-pub(crate) fn own(root: &std::path::Path, store: &std::path::Path, stuck: Option<&str>) -> io::Result<((std::fs::File, std::fs::File), Arc<Store>)> {
+pub(crate) fn own(
+    root: &std::path::Path,
+    store: &std::path::Path,
+    zero_trace: bool,
+    stuck: Option<&str>,
+) -> io::Result<(std::fs::File, crate::storage::SharedStoreWriter, Arc<Store>)> {
     std::fs::create_dir_all(root)?;
     let lock = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false)
         .open(root.join("owner.lock"))?;
@@ -149,10 +154,8 @@ pub(crate) fn own(root: &std::path::Path, store: &std::path::Path, stuck: Option
         (Err(_), None) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, "state already has a machine owner")),
     }
     platform::durable::set_mode(root, 0o700)?;
-    let store = crate::storage::open(store)?;
-    // The store is this machine's alone, whatever path another machine names it by.
-    let claim = crate::storage::claim(store.root(), stuck)?;
-    Ok(((lock, claim), store))
+    let (writer, store) = crate::storage::open_writer(store, zero_trace, stuck)?;
+    Ok((lock, writer, store))
 }
 
 /// `cozy machine probe-gpus`: a process of its own opening the GPUs for the machine
@@ -247,7 +250,8 @@ fn run_machine(
     if rental {
         crate::storage::normalize_rental_store_format(&layout.store)?;
     }
-    let (_owned, store) = own(&engine, &layout.store, holder.as_deref())?;
+    let zero_trace = !lifecycle.is_local();
+    let (_owner_lock, store_writer, store) = own(&engine, &layout.store, zero_trace, holder.as_deref())?;
     if holder.is_some() {
         crate::storage::take_over_locks(store.root(), &generations);
     }
@@ -262,7 +266,6 @@ fn run_machine(
     }
     // A tool that composes holds a CPU slot while it computes, and every run's output work takes one: one slot for every four cores.
     let cpu_slots = std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 4).max(1));
-    let zero_trace = !lifecycle.is_local();
     let service = crate::service::Service::open_with_options(
         &engine,
         &generations,
@@ -272,6 +275,7 @@ fn run_machine(
         encrypt_objects,
         true,
     )?;
+    service.configure_store_writer(store_writer.clone());
     let sealed_boot = service.engine.sealed_vault().is_some();
     if !sealed_boot {
         crate::objects::restore(&service.engine)?;
@@ -443,6 +447,7 @@ fn run_machine(
             config,
             store,
         )?)?;
+        service.complete_store_reconciliation()?;
         if let Some(pool) = service.pool() {
             if !gpus.is_empty() && broken.is_none() {
                 if let Some(healer) = crate::machine::local_sidecars::SidecarHealer::new(

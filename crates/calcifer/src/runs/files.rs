@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, Weak,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -30,10 +30,18 @@ use api::{
 use tensorfs::{
     err::Code,
     format::ObjectRef,
-    store::{Partial, Store},
+    store::{Partial, ReadOnlyStore, Store, StoreWriter},
 };
 
 use crate::api::{Api, Refusal};
+
+static SHARED_WRITER: LazyLock<Mutex<Option<engine::in_process::SharedStoreWriter>>> = LazyLock::new(Mutex::default);
+pub(crate) fn attach_shared_writer(writer: engine::in_process::SharedStoreWriter) { *SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()) = Some(writer); }
+pub(crate) fn detach_shared_writer(writer: &engine::in_process::SharedStoreWriter) {
+    let mut slot = SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, writer)) { *slot = None; }
+}
+fn shared_writer() -> Option<engine::in_process::SharedStoreWriter> { SHARED_WRITER.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
 #[derive(serde::Deserialize)]
 pub(crate) struct UploadScope { project: Option<String> }
@@ -53,7 +61,7 @@ pub(crate) fn release_private(root: &Path) -> Result<(), Error> {
 }
 
 fn scoped(api: &Arc<Api>, scope: &UploadScope) -> Result<Arc<Store>, Refusal> {
-    let Some(project) = &scope.project else { return Ok(store().map_err(Refusal)?.clone()) };
+    let Some(project) = &scope.project else { return store().map_err(Refusal) };
     let root = crate::project::private_upload_root(api, project).map_err(Refusal)?.ok_or_else(|| Refusal(Error::new(Kind::Conflict,"project_storage_required","The project's storage isn't available right now.")))?;
     private_store(&root).map_err(Refusal)
 }
@@ -91,17 +99,13 @@ type Ranges = Vec<(u64, u64)>;
 static UPLOADS: LazyLock<Mutex<HashMap<(PathBuf, Digest), Begun>>> = LazyLock::new(Mutex::default);
 type Begun = (u64, Weak<Upload>);
 
-/// This computer's TensorFS store (`TENSORFS_HOME`, else `~/.cache/tensorfs`), its owner's alone to read.
-pub(crate) fn store() -> Result<&'static Arc<Store>, Error> {
-    static STORE: OnceLock<Arc<Store>> = OnceLock::new();
-    if let Some(store) = STORE.get() {
-        return Ok(store);
-    }
+/// This computer's TensorFS store, routed through the shared Engine [`StoreWriter`] when active.
+pub(crate) fn store() -> Result<Arc<Store>, Error> {
+    if let Some(w) = shared_writer() { return Ok(Arc::new(w.lock().unwrap_or_else(|e| e.into_inner()).store().clone())); }
     let unusable = |why: String| Error::new(Kind::Unavailable, "file_store_unusable", format!("Cozy can't use this computer's file store: {why}."));
-    let root = tensorfs::home::resolve(None).map_err(|e| unusable(e.to_string()))?;
-    let store = Arc::new(Store::open(root).map_err(|e| unusable(e.to_string()))?);
-    let _ = platform::durable::set_mode(store.root(), 0o700);
-    Ok(STORE.get_or_init(|| store))
+    let w = StoreWriter::open_exclusive(tensorfs::home::resolve(None).map_err(|e| unusable(e.to_string()))?).map_err(|e| unusable(e.to_string()))?;
+    let _ = platform::durable::set_mode(w.root(), 0o700);
+    Ok(Arc::new(w.store().clone()))
 }
 
 fn object(digest: &Digest, length: u64) -> ObjectRef {
@@ -112,6 +116,7 @@ fn refused(refusal: tensorfs::err::Refusal) -> Refusal {
     let (kind, code) = match refusal.code {
         Code::OBJECT_ID_MISMATCH => (Kind::Validation, "file_digest_mismatch"),
         Code::CAPACITY_EXHAUSTED => (Kind::Capacity, "disk_full"),
+        Code::STORE_BUSY => (Kind::Unavailable, "store_busy"),
         _ => (Kind::Internal, "file_unwritable"),
     };
     Refusal(Error::new(kind, code, refusal.detail))
@@ -176,18 +181,26 @@ fn whole(length: u64) -> Ranges {
     }
 }
 
-/// The file Calcifer holds under `digest`, if whole. Finding it is a use.
 pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
-    held_in(store().ok()?.as_ref(), digest)
+    if let Some(w) = shared_writer() { return held_in(w.lock().unwrap_or_else(|e| e.into_inner()).store(), digest); }
+    if let Ok(s) = store() { return held_in(&s, digest); }
+    let ro = ReadOnlyStore::open(tensorfs::home::resolve(None).ok()?).ok()?;
+    let path = ro.inner().blob_path(&hex::encode(digest.bytes())).ok()?;
+    path.is_file().then_some(path)
 }
 
-/// `bytes` as a file Calcifer holds.
 pub(crate) fn hold(bytes: &[u8]) -> Result<Digest, Error> {
     let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
-    let store = store()?;
-    let object = store.put_bytes(bytes).map_err(unwritable)?;
-    store.used(&object.sha256, [&object]).map_err(unwritable)?;
-    Ok(Digest::of(bytes))
+    let put = |w: &mut StoreWriter| -> Result<Digest, Error> {
+        let obj = w.put_bytes(bytes).map_err(unwritable)?;
+        w.used(&obj.sha256, [&obj]).map_err(unwritable)?;
+        Ok(Digest::of(bytes))
+    };
+    if let Some(w) = shared_writer() { return put(&mut w.lock().unwrap_or_else(|e| e.into_inner())); }
+    let root = tensorfs::home::resolve(None).map_err(|e| Error::new(Kind::Unavailable, "file_store_unusable", e.to_string()))?;
+    let mut w = StoreWriter::open_exclusive(&root).map_err(unwritable)?;
+    let _ = platform::durable::set_mode(w.root(), 0o700);
+    put(&mut w)
 }
 
 /// `bytes` as a file the runs of `project` read, held where its uploads are (`project_put`): a Responses request's pictures and videos
@@ -260,7 +273,7 @@ pub(crate) async fn project_put(State(api): State<Arc<Api>>, Query(scope): Query
 }
 
 pub(crate) async fn put(UrlPath(name): UrlPath<String>, headers: HeaderMap, body: Body) -> Result<Response, Refusal> {
-    put_in(store().map_err(Refusal)?.clone(), name, headers, body, None).await
+    put_in(store().map_err(Refusal)?, name, headers, body, None).await
 }
 
 /// A project upload's hold on its project's gate: let go while a lock waits for the project, and asked for again, so a long body never
@@ -390,7 +403,7 @@ pub(crate) async fn project_head(State(api): State<Arc<Api>>, Query(scope): Quer
 }
 
 pub(crate) async fn head(UrlPath(name): UrlPath<String>) -> Result<Response, Refusal> {
-    head_in(store().map_err(Refusal)?.clone(), name).await
+    head_in(store().map_err(Refusal)?, name).await
 }
 
 async fn head_in(storage: Arc<Store>, name: String) -> Result<Response, Refusal> {
@@ -415,7 +428,7 @@ async fn head_in(storage: Arc<Store>, name: String) -> Result<Response, Refusal>
 /// What Calcifer holds of each file a [`HeldRequest`] names, in the order asked: its byte ranges, `[0, length)` once it's held whole.
 /// An answer whatever is held, so a page asks before each file it sends with nothing in its console. Asking is a use, as a `HEAD` is.
 pub(crate) async fn held_files(Json(ask): Json<HeldRequest>) -> Result<Json<HeldAnswer>, Refusal> {
-    held_all(store().map_err(Refusal)?.clone(), ask).await
+    held_all(store().map_err(Refusal)?, ask).await
 }
 
 /// As [`held_files`], of a project's own content store.

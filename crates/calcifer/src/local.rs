@@ -327,6 +327,9 @@ impl Local {
                 .map(|slot| slot.host.clone())
         };
         if let Some(host) = stale {
+            if let Some(writer) = host.store_writer() {
+                crate::runs::files::detach_shared_writer(&writer);
+            }
             let stopping = host.clone();
             let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
@@ -377,6 +380,9 @@ impl Local {
         );
         let endpoint = endpoint_of_host(&host);
         let machine = host.machine();
+        if let Some(writer) = host.store_writer() {
+            crate::runs::files::attach_shared_writer(writer);
+        }
         *self.hosted.lock().unwrap_or_else(|e| e.into_inner()) = Some(HostSlot { generation, host });
         drop(_booting);
         Ok(StartedLocal::InProcess { endpoint, machine })
@@ -400,6 +406,9 @@ impl Local {
             }
         };
         if let Some(host) = host {
+            if let Some(writer) = host.store_writer() {
+                crate::runs::files::detach_shared_writer(&writer);
+            }
             let stopping = host.clone();
             let _ = tokio::task::spawn_blocking(move || stopping.shutdown()).await;
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
@@ -418,6 +427,9 @@ impl Local {
             hosted.as_ref().map(|slot| slot.host.clone())
         };
         if let Some(host) = host {
+            if let Some(writer) = host.store_writer() {
+                crate::runs::files::detach_shared_writer(&writer);
+            }
             host.shutdown();
             let mut hosted = self.hosted.lock().unwrap_or_else(|e| e.into_inner());
             if hosted.as_ref().is_some_and(|slot| Arc::ptr_eq(&slot.host, &host)) {

@@ -143,6 +143,7 @@ impl Store {
         if !self.cache {
             return Err(invalid(self.root(), "local removal requires a cache store"));
         }
+        self.ensure_not_reconciling()?;
         let _fence = super::retention::exclusive(self)?;
         let mut collections = self.collections.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _refs = self.lock("refs")?;
@@ -160,6 +161,7 @@ impl Store {
         // Read every keeper before changing metadata: an unreadable retention source fails
         // closed. Cached refs count here too, even though ordinary pressure GC may evict them.
         let mut keep: BTreeSet<String> = self.holders_except(Some(&model.name), true)?.into_keys().collect();
+        keep.extend(self.leased_digests());
         let mut other_models = BTreeSet::new();
         for other in self.refs()?.into_iter().filter(|other| !other.name.eq_ignore_ascii_case(&model.name)) {
             for object in other.roots() {
@@ -221,6 +223,7 @@ impl Store {
                 "custody retirement requires a cache store",
             ));
         }
+        self.ensure_not_reconciling()?;
         let _fence = super::retention::exclusive(self)?;
         let mut collections = self
             .collections
@@ -238,6 +241,7 @@ impl Store {
             return Err(invalid(self.root(), "owned use has an invalid digest"));
         }
         let mut keep = self.holders()?.into_keys().collect::<BTreeSet<_>>();
+        keep.extend(self.leased_digests());
         // Cached refs are independent registrations too; pressure GC's TTL does not confer
         // permission to erase them as part of another project's migration.
         for model in self.refs()? {
@@ -430,6 +434,7 @@ impl Store {
     /// As `collect_locked`, of the checkpoints only a guess brought (`Store::guess`) alone, least recently used first, as far
     /// as `need` asks: they go whether or not they free it all.
     pub(super) fn collect_guessed(&self, need: u64) -> Result<Collected> {
+        self.ensure_not_reconciling()?;
         // With none, as on any store no guess has reached, there is nothing to walk for.
         if self.guesses().is_empty() {
             return Ok(Collected::default());
@@ -438,10 +443,12 @@ impl Store {
     }
 
     fn collect(&self, need: u64, older_than: Duration, guessed_only: bool) -> Result<Collected> {
+        self.ensure_not_reconciling()?;
         let now = SystemTime::now();
         let cutoff = now.checked_sub(self.grace).unwrap_or(SystemTime::UNIX_EPOCH);
         self.restore_trash()?;
         let mut marked = self.roots()?;
+        marked.extend(self.leased_digests());
         let mut uses = self.uses(&marked, true)?;
         let objects = self.objects()?;
         let (dropped, evicted, lanes) =
@@ -646,6 +653,7 @@ impl Store {
     /// lock: a fetch that finds one gone asks for it again. Unlinks each `.held` journal before
     /// its corresponding `partial-<sha256>` data file so a fresh partial never sees a stale journal.
     pub(super) fn drop_partials(&self) -> Result<()> {
+        self.ensure_not_reconciling()?;
         let mut journals = Vec::new();
         let mut data = Vec::new();
         for entry in list(&self.root.join("tmp"))? {
@@ -687,6 +695,31 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize)> {
+        self.ensure_not_reconciling()?;
+        let (mut swept_partials, mut swept_staging) = (0, 0);
+        for entry in list(&self.root.join("tmp"))? {
+            let Some(name) = entry.file_name().and_then(|n| n.to_str()) else { continue };
+            if let Some(rest) = name.strip_prefix("partial-") {
+                let sha = rest.strip_suffix(".held").unwrap_or(rest);
+                if live_partials.contains(sha) || rest.ends_with(".held") { continue; }
+                let Claim::Held(held) = try_exclusive(&entry)? else { continue };
+                let jpath = super::journal_path(&entry);
+                match try_exclusive(&jpath)? { Claim::Busy => continue, Claim::Held(hj) => remove_locked(&jpath, hj), Claim::Missing => {} }
+                remove_locked(&entry, held);
+                swept_partials += 1;
+            } else if (name.starts_with("put-") || name.starts_with("record-"))
+                && fs::symlink_metadata(&entry).is_ok_and(|m| m.is_file())
+            {
+                if let Claim::Held(held) = try_exclusive(&entry)? {
+                    remove_locked(&entry, held);
+                    swept_staging += 1;
+                }
+            }
+        }
+        Ok((swept_partials, swept_staging))
     }
 
     /// Removes the temps of puts and commits that died before the grace. Cut fetches' partials

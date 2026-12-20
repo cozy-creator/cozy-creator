@@ -13,7 +13,7 @@ use tensorfs::format::{
     check_file, config_json, label, tensor_key_matches_pattern, Config as ComponentConfig,
     ObjectRef, TableEntry, TableIndex, Tree, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
-use tensorfs::store::Store;
+use tensorfs::store::StoreWriter;
 use tensorfs::{Client, Download, Failure, Kind, Ref, Result, Selection};
 use tensorfs_tools::export_safetensors_selected;
 use tensorfs_tools::tables::{
@@ -497,14 +497,14 @@ pub(crate) async fn attach(
         schedule_fingerprint,
     };
 
-    let store = Store::open(root)?;
+    let mut writer = StoreWriter::open_exclusive(root)?;
     let mut repo_files: BTreeMap<String, ObjectRef> = src.repo_files().clone();
-    let table_obj = store.put_bytes(&table_bytes)?;
+    let table_obj = writer.put_bytes(&table_bytes)?;
     repo_files.insert(table_repo_path.clone(), table_obj.clone());
     index.set_digest(table_repo_path.as_str(), table_obj.sha256.as_str());
     let meta_obj = match (meta_repo_path.as_ref(), meta_bytes.as_ref()) {
         (Some(path), Some(bytes)) => {
-            let obj = store.put_bytes(bytes)?;
+            let obj = writer.put_bytes(bytes)?;
             repo_files.insert(path.clone(), obj.clone());
             index.set_digest(path.as_str(), obj.sha256.as_str());
             Some(obj)
@@ -514,12 +514,12 @@ pub(crate) async fn attach(
     index.tables.insert(table_id.to_owned(), entry.clone());
     // Canonical sorted-key JSON with SHA-256 digests recorded.
     let index_bytes = index.to_bytes()?;
-    let index_obj = store.put_bytes(&index_bytes)?;
+    let index_obj = writer.put_bytes(&index_bytes)?;
     repo_files.insert(TABLE_INDEX_PATH.to_owned(), index_obj.clone());
 
     // Build a new Tree referencing the exact same untouched `model.cozytensors` header.
     let tree_doc = Tree::of(&lane, src.id().clone(), &repo_files)?;
-    let tree_ref = store.put_tree(&tree_doc)?;
+    let tree_ref = writer.publish_tree(&tree_doc)?;
     let commit = client.publish_tree(&target, &tree_ref).await?;
 
     let doc = json!({
