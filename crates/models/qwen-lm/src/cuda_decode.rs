@@ -4407,7 +4407,6 @@ fn record_cuda_whole_token_decode_graph_inner(
                         prof.as_deref_mut().map(|p| &mut p.ffn_gate_up_swiglu_us),
                         || {
                             if use_cuda_ggml
-                                && m == 1
                                 && dense.gate_proj.bias.is_none()
                                 && dense.up_proj.bias.is_none()
                                 && let Some((gate_u8, gate_type, _)) =
@@ -4428,16 +4427,17 @@ fn record_cuda_whole_token_decode_graph_inner(
                                     glu_op,
                                     glu_limit: 0.0,
                                 };
-                                decode_linear_proj_into(
-                                    s,
-                                    Some(bank),
-                                    &up_key,
-                                    &dense.up_proj,
-                                    &bufs.d_norm,
-                                    &bufs.d_act_q8_1,
-                                    &mut act,
-                                    Some(fusion),
-                                )?;
+                                // Match the single-token fused GLU arithmetic for every
+                                // candidate. The ggml dense fusion accepts one column per call.
+                                let stride = GgmlType::q8_1_row_bytes(d);
+                                for i in 0..m {
+                                    let x = bufs.d_act_q8_1.narrow(0, i * stride, stride)?;
+                                    let mut row = act.narrow(0, i, 1)?;
+                                    decode_linear_proj_into(
+                                        s, Some(bank), &up_key, &dense.up_proj,
+                                        &bufs.d_norm.narrow(0, i, 1)?, &x, &mut row, Some(fusion),
+                                    )?;
+                                }
                             } else {
                                 let mut gate = s.alloc([m, inter], DType::F32)?;
                                 let mut up = s.alloc([m, inter], DType::F32)?;
