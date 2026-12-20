@@ -5,11 +5,11 @@
 //! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime`, `sdxl`, or `qwen-image-2`
 //!   dependencies.
 //! - Every declared entrypoint (`generate`, `generate_turbo`, `image`, `upscale`) parses a
-//!   typed `#[derive(ModelInputs)]` contract flattening `cozy_model_catalog::models::flux_2::*`.
+//!   typed `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::flux_2::*`.
 //! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool`, `StepGraph`,
 //!   `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`), Gaussian `strassen::noise::Noise`,
 //!   `strassen_components::vae::Flux2Vae` (`SharedFlux2VaeHandle`), and `strassen_media`
-//!   (`EditFrame`, `preserve_unchanged_rgba8_masked`, `encode_image_rgba`).
+//!   (`EditFrame`, `preserve_unchanged_rgba8_masked`, `emit_rgba8_image`).
 //! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
 //!   `image`) whenever `ctx.tap_enabled()` is active.
 
@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::flux_2::{
+    GenerateInputFields, GenerateTurboInputFields, ImageInputFields, UpscaleInputFields,
     GenerateInput, GenerateTurboInput, ImageInput, SPEC as FLUX2_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
@@ -39,12 +40,9 @@ use strassen::graph::StepGraph;
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::{FlowScheduleKind, build_schedule, f32_to_bf16_bits};
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::fixture::f32_to_bf16_bytes;
-use strassen_components::media::encode_image_rgba;
 use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     Flux2Vae, SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
@@ -58,8 +56,9 @@ use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgba8_masked,
 };
 use strassen_media::fit::SizeRule;
-use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb};
+use strassen_model::prepare::take_wire_field;
 use strassen_model::{
+    DeferredStagedMedia, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, BoundReferenceRecord, DenoiseConfig, DenoiseLoop,
     DenoiseStepOutput, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result, RunCtx, SlotPool, TextEncodeRequest, WeightSlots,
@@ -87,50 +86,9 @@ pub const FLUX2_DEV_SYSTEM_MESSAGE: &str = "You are an AI that reasons about ima
 /// Seed XOR salt matching legacy FLUX.2 latent noise derivation.
 const FLUX2_NOISE_SEED_SALT: u64 = 0x464c_5558_3200_0001;
 
-// ============================================================================
-// Typed Wire Input Contracts (flattening cozy-model-catalog::models::flux_2)
-// ============================================================================
-
-/// Temporary wire shim for `flux-2/generate` (flattens catalog [`GenerateInput`]).
-// TODO(catalog-only): delete once `crates/cozy-runtime/src/{plugin_host,server}.rs` tests stop
-// passing `width`/`height` (`plugin_host.rs:3301`, `server.rs:11090,11101,11765,11803,11807,16766,16820,17003`),
-// `turbo` (`plugin_host.rs:3355`, `server.rs:11678,11723,11827,11853`), `num_images` (`server.rs:11090,11101`),
-// and `image` (`server.rs:16766,16820`).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`)."
-)]
-pub struct Flux2GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    pub turbo: Option<bool>,
-    pub image: Option<Value>,
-}
-
-/// Temporary wire shim for `flux-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs` tests stop passing
-// `width`/`height`/`steps` (`server.rs:10987,16474,16527`) and `turbo`/`guidance_scale` (`server.rs:11713`).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`)."
-)]
-pub struct Flux2GenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub turbo: Option<bool>,
-}
+// Keep the public type names tied to the catalog contracts.
+pub type Flux2GenerateInputs = GenerateInput;
+pub type Flux2GenerateTurboInputs = GenerateTurboInput;
 
 // ============================================================================
 // FLUX.2 Recipe, Sampling & Text-Encode Helpers
@@ -281,36 +239,8 @@ pub fn flux2_text_encode_request(
 // ============================================================================
 
 #[derive(Debug, Clone)]
-enum PreparedReferenceMedia {
-    Staged(StagedMedia),
-    /// Unstageable raw reference (e.g., raw worker filesystem path like `/etc/passwd`)
-    /// deferred from `prepare` so `resolve_staged_prepared` emits the canonical `cr-359`
-    /// `UnresolvedStagedMedia` (`input_not_staged`) refusal at `Invoke` time without ever
-    /// resolving or touching the host filesystem.
-    Unstageable { field: String, raw: String },
-}
-
-impl PreparedReferenceMedia {
-    fn resolve(&mut self, fallback_field: &str, staged: &StagedInputs) -> Result<()> {
-        match self {
-            Self::Staged(media) => {
-                media.resolve(fallback_field, MediaKind::Image, staged)?;
-                Ok(())
-            }
-            Self::Unstageable { field, raw } => Err(ModelError::Schema(
-                SchemaError::UnresolvedStagedMedia {
-                    field: field.clone(),
-                    id: raw.clone(),
-                    expected_kind: MediaKind::Image,
-                },
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
 struct PreparedReference {
-    media: PreparedReferenceMedia,
+    media: DeferredStagedMedia,
     is_edit: bool,
 }
 
@@ -362,40 +292,6 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_wire_reference_media(field: &str, value: Value) -> Result<PreparedReferenceMedia> {
-    match StagedMedia::from_wire_value(field, value) {
-        Ok(media) => Ok(PreparedReferenceMedia::Staged(media)),
-        Err(SchemaError::InvalidStagedMediaRef {
-            field: err_field,
-            value: raw,
-            reason,
-        }) => {
-            // Empty/whitespace strings, control characters, and inline `data:` URIs fail
-            // immediately at `PrepareRequest`; raw host paths / traversal paths / file URIs
-            // are captured as `Unstageable` so `Invoke` refuses them with `input_not_staged`
-            // (`cr-359`) without ever consulting the filesystem.
-            let lower = raw.to_ascii_lowercase();
-            let is_malformed_immediate = raw.is_empty()
-                || raw.trim() != raw
-                || raw.bytes().any(|b| b == 0 || b.is_ascii_control())
-                || lower.starts_with("data:");
-            if is_malformed_immediate {
-                Err(ModelError::Schema(SchemaError::InvalidStagedMediaRef {
-                    field: err_field,
-                    value: raw,
-                    reason,
-                }))
-            } else {
-                Ok(PreparedReferenceMedia::Unstageable {
-                    field: err_field,
-                    raw,
-                })
-            }
-        }
-        Err(other) => Err(ModelError::Schema(other)),
-    }
-}
-
 fn parse_direct_reference_values(
     field_prefix: &str,
     single: bool,
@@ -430,11 +326,11 @@ fn parse_direct_reference_values(
                     parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
                 let _ = obj.remove("key");
                 let _ = obj.remove("name");
-                let media = parse_wire_reference_media(&field, Value::Object(obj))?;
+                let media = DeferredStagedMedia::from_wire_value(&field, Value::Object(obj))?;
                 (is_edit, media)
             }
             other => {
-                let media = parse_wire_reference_media(&field, other)?;
+                let media = DeferredStagedMedia::from_wire_value(&field, other)?;
                 (false, media)
             }
         };
@@ -472,7 +368,7 @@ fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedR
             edit_idx = Some(out.len());
         }
         out.push(PreparedReference {
-            media: PreparedReferenceMedia::Staged(pref.media),
+            media: DeferredStagedMedia::Staged(pref.media),
             is_edit,
         });
     }
@@ -546,26 +442,32 @@ fn resolve_flux2_canvas_dimensions(
     Ok((params_w, params_h))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn normalize_flux2_request(
-    entrypoint: &str,
-    prompt_input: PromptInput,
-    aspect_ratio: Option<AspectRatio>,
-    megapixels: Option<f64>,
+#[derive(Default)]
+struct RenderOptions {
     width_opt: Option<u32>,
     height_opt: Option<u32>,
-    seed_opt: Option<u64>,
-    steps_opt: Option<i64>,
-    guidance_opt: Option<f64>,
     explicit_turbo_opt: Option<bool>,
     num_images: u32,
     denoise_opt: Option<f64>,
     upscale: bool,
-    edit_frame_raw: Option<CatalogEditFrame>,
     image_field: Option<Value>,
     upscale_image: Option<StagedMedia>,
+}
+
+fn normalize_flux2_request(
+    entrypoint: &str,
+    fields: GenerateInputFields,
+    options: RenderOptions,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
+    let GenerateInputFields {
+        prompt: prompt_input, aspect_ratio, megapixels, seed: seed_opt, steps: steps_opt,
+        guidance: guidance_opt, edit_frame: edit_frame_raw,
+    } = fields;
+    let RenderOptions {
+        width_opt, height_opt, explicit_turbo_opt, num_images, denoise_opt, upscale,
+        image_field, upscale_image,
+    } = options;
     if meta.single_image_output && num_images > 1 {
         return Err(ModelError::InvalidInput(format!(
             "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
@@ -583,7 +485,7 @@ fn normalize_flux2_request(
     let mut references = Vec::new();
     if let Some(media) = upscale_image {
         references.push(PreparedReference {
-            media: PreparedReferenceMedia::Staged(media),
+            media: DeferredStagedMedia::Staged(media),
             is_edit: false,
         });
     }
@@ -850,156 +752,6 @@ fn build_prepared_invocation(
     }
 }
 
-fn consume_generate_inputs(
-    inputs: Flux2GenerateInputs,
-    explicit_turbo_opt: Option<bool>,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux2Request> {
-    let Flux2GenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        image,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::flux_2::GenerateInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        guidance,
-        steps,
-        edit_frame,
-    } = catalog.into_fields();
-    normalize_flux2_request(
-        "generate",
-        prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        explicit_turbo_opt.or(turbo),
-        num_images,
-        None,
-        false,
-        edit_frame,
-        image,
-        None,
-        meta,
-    )
-}
-
-fn consume_generate_turbo_inputs(
-    inputs: Flux2GenerateTurboInputs,
-    explicit_turbo_opt: Option<bool>,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux2Request> {
-    let Flux2GenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        steps,
-        guidance,
-        turbo,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::flux_2::GenerateTurboInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        edit_frame,
-    } = catalog.into_fields();
-    normalize_flux2_request(
-        "generate_turbo",
-        prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        explicit_turbo_opt.or(turbo),
-        1,
-        None,
-        false,
-        edit_frame,
-        None,
-        None,
-        meta,
-    )
-}
-
-fn consume_image_inputs(
-    inputs: ImageInput,
-    explicit_turbo_opt: Option<bool>,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux2Request> {
-    let cozy_model_catalog::models::flux_2::ImageInputFields {
-        instructions,
-        turbo,
-        aspect_ratio,
-        megapixels,
-        seed,
-        edit_frame,
-    } = inputs.into_fields();
-    normalize_flux2_request(
-        "image",
-        instructions,
-        aspect_ratio,
-        Some(megapixels as f64),
-        None,
-        None,
-        seed,
-        None,
-        None,
-        explicit_turbo_opt.or(Some(turbo)),
-        1,
-        None,
-        false,
-        edit_frame,
-        None,
-        None,
-        meta,
-    )
-}
-
-fn consume_upscale_inputs(
-    inputs: UpscaleInput,
-    explicit_turbo_opt: Option<bool>,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux2Request> {
-    let cozy_model_catalog::models::flux_2::UpscaleInputFields {
-        image,
-        megapixels,
-        denoise,
-        seed,
-    } = inputs.into_fields();
-    normalize_flux2_request(
-        "upscale",
-        PromptInput::default(),
-        None,
-        Some(megapixels as f64),
-        None,
-        None,
-        seed,
-        None,
-        None,
-        explicit_turbo_opt,
-        1,
-        Some(denoise),
-        true,
-        None,
-        None,
-        Some(image),
-        meta,
-    )
-}
-
 // ============================================================================
 // Resident Warm Session (`Flux2Session: ModelSession`)
 // ============================================================================
@@ -1056,6 +808,16 @@ impl Flux2Session {
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
+    }
+}
+
+impl VmmDenoiseSession for Flux2Session {
+    fn suspend_vmm_plans(&mut self) {
+        self.transformer.suspend_vmm_plans();
+    }
+
+    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
+        self.transformer.resume_vmm_plans(loras, allow)
     }
 }
 
@@ -1214,16 +976,6 @@ impl Flux2Plugin {
         )?)
     }
 
-    fn require_session_mut<'a>(ctx: &'a mut RunCtx<'_>) -> Result<&'a mut Flux2Session> {
-        ctx.session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-            .ok_or_else(|| {
-                ModelError::Execution(
-                    "FLUX.2 requires a resident Flux2Session attached to RunCtx".into(),
-                )
-            })
-    }
-
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -1315,7 +1067,7 @@ impl Flux2Plugin {
         }) || ctx.weights().has_slot("turbo_lora");
 
         let (model_cfg, effective_variant_name, dit_dominant_lane, session_loras, use_graphs) = {
-            let sess = Self::require_session_mut(ctx)?;
+            let sess = ctx.session_as_mut::<Flux2Session>()?;
             let cfg = sess.transformer.config.clone();
             let vname = if cfg.variant == Flux2Variant::Custom {
                 req.variant_name.clone()
@@ -1433,7 +1185,7 @@ impl Flux2Plugin {
             || ctx.weights().has_slot("model")
         {
             let weights_clone = ctx.weights().clone();
-            let sess = Self::require_session_mut(ctx)?;
+            let sess = ctx.session_as_mut::<Flux2Session>()?;
             Some(Self::resolve_vae_handle(
                 &mut sess.shared_vae,
                 &weights_clone,
@@ -1624,28 +1376,10 @@ impl Flux2Plugin {
                 denoiser.run(
                     ctx,
                     &schedule,
-                    |c| {
-                        let eng = Arc::clone(c.engine());
-                        eng.sync_compute()?;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-                        {
-                            sess.transformer.suspend_vmm_plans();
-                        }
-                        Ok(eng.reclaim_own_vmm_weights() as u64)
-                    },
-                    |c| {
-                        let allow_plan_activate = !use_graphs || last_step_completed.get() >= 1;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-                        {
-                            sess.transformer
-                                .resume_vmm_plans(&loras_for_resume, allow_plan_activate)?;
-                        }
-                        Ok(())
-                    },
+                    Flux2Session::suspend,
+                    |c| Flux2Session::resume(
+                        c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1,
+                    ),
                     |c, slots, step| {
                         let t_now = step.sigma_now as f32;
                         let dt = (step.sigma_next - step.sigma_now) as f32;
@@ -1717,22 +1451,13 @@ impl Flux2Plugin {
 
         // Always return fixed-VA `SlotPool` to `Flux2Session`!
         let reclaimed_slots = denoiser.into_slots();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<Flux2Session>())
-        {
-            sess.slots = reclaimed_slots;
-        }
+        ctx.session_as_mut::<Flux2Session>()?.slots = reclaimed_slots;
         batch_result?;
 
         // 8. Decode every denoised latent through `Flux2Vae`, apply masked edit preservation when
         //    outpainting, encode lossless WebP/PNG, and emit!
         Self::trim_dit_for_vae_if_tight(&dit_engine);
         let tile_cfg = VaeTileConfig::full();
-        let media_fmt = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
 
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());
         let mut final_out_dims = (eff_w, eff_h);
@@ -1793,32 +1518,11 @@ impl Flux2Plugin {
                 rgba8 = preserved;
             }
 
-            if idx == 0 && ctx.tap_enabled() {
-                let img_f32: Vec<f32> = rgba8.iter().map(|&b| f32::from(b) / 255.0).collect();
-                ctx.tap_f32(
-                    "image",
-                    None,
-                    vec![out_h as usize, out_w as usize, 4],
-                    &img_f32,
-                );
-                let mut rgb8 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-                for px in rgba8.as_chunks::<4>().0 {
-                    rgb8.extend_from_slice(&px[..3]);
-                }
-                ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-            }
-
-            let encoded_bytes = encode_image_rgba(&rgba8, out_w, out_h, media_fmt)
-                .map_err(|e| ModelError::Execution(format!("FLUX.2 image encode failed: {e}")))?;
             ctx.set_stage("decoding");
             ctx.progress(idx + 1, num_images as usize);
-            let artifact = ctx.emit_image(
-                encoded_bytes,
-                req.output_format,
-                out_w,
-                out_h,
-                Some(img_seed),
-                Some(effective_prompt.clone()),
+            let artifact = emit_rgba8_image(
+                ctx, &rgba8, out_w, out_h, req.output_format, Some(img_seed),
+                Some(effective_prompt.clone()), false,
             )?;
             artifacts.push(artifact);
         }
@@ -1860,10 +1564,10 @@ fn synthetic_latent_preview_rgb(latent_f32: &[f32], width: u32, height: u32) -> 
     rgb
 }
 
-fn decode_staged_image_rgb(media: &PreparedReferenceMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+fn decode_staged_image_rgb(media: &DeferredStagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
     let media = match media {
-        PreparedReferenceMedia::Staged(media) => media,
-        PreparedReferenceMedia::Unstageable { field, raw } => {
+        DeferredStagedMedia::Staged(media) => media,
+        DeferredStagedMedia::Unstageable { field, raw } => {
             return Err(ModelError::Schema(SchemaError::UnresolvedStagedMedia {
                 field: field.clone(),
                 id: raw.clone(),
@@ -1871,43 +1575,14 @@ fn decode_staged_image_rgb(media: &PreparedReferenceMedia) -> Result<(u32, u32, 
             }));
         }
     };
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
+    strassen_model::decode_staged_image_rgb(media)
 }
 
 impl ModelPlugin for Flux2Plugin {
-    type Inputs = Flux2GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &FLUX2_SPEC
-    }
-
-    fn wire_fields_for_entrypoint(
-        &self,
-        entrypoint: &str,
-    ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
-        match entrypoint {
-            "" | "generate" => Some(Flux2GenerateInputs::FIELDS),
-            "generate_turbo" => Some(Flux2GenerateTurboInputs::FIELDS),
-            "image" => Some(ImageInput::FIELDS),
-            "upscale" => Some(UpscaleInput::FIELDS),
-            _ => None,
-        }
     }
 
     fn load_session(
@@ -1934,13 +1609,8 @@ impl ModelPlugin for Flux2Plugin {
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
                     .unwrap_or_else(QuantPolicy::auto);
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(ckpt),
-                    comp_name,
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                let loader = strassen_model::open_component_loader(&engine, ckpt, comp_name, quant_policy)?
+                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
                 Flux2Transformer::load(dit_cfg, &loader)?
             }
             #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -1982,38 +1652,72 @@ impl ModelPlugin for Flux2Plugin {
         } else {
             entrypoint
         };
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
-        let explicit_turbo_opt = normalized_payload
-            .as_object()
-            .and_then(|obj| obj.get("turbo"))
-            .and_then(Value::as_bool);
-
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
-
-        let normalized = match ep {
+        let mut normalized_payload = self.normalize_request(ep, payload)?;
+        let (fields, options) = match ep {
             "generate" => {
-                let inputs = Flux2GenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(inputs, explicit_turbo_opt, meta)?
+                let width = take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
+                let height = take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
+                let provided = normalized_payload.get("num_images").or_else(|| normalized_payload.get("batch_size")).is_some();
+                let num_images = take_wire_field::<u32>(&mut normalized_payload, "generate", "num_images", &["batch_size"])?;
+                if provided && num_images.is_none() {
+                    return Err(cozy_plugin_spec::SchemaError::InvalidType {
+                        field: "num_images".into(), message: "expected a count".into(),
+                    }.into());
+                }
+                let num_images = num_images.unwrap_or(1);
+                if !(1..=16).contains(&num_images) {
+                    return Err(cozy_plugin_spec::SchemaError::OutOfRangeI64 {
+                        field: "num_images".into(), value: num_images.into(), min: 1, max: 16,
+                    }.into());
+                }
+                let turbo = take_wire_field(&mut normalized_payload, "generate", "turbo", &[])?;
+                let image = take_wire_field(&mut normalized_payload, "generate", "image", &[])?;
+                (GenerateInput::from_wire_value(normalized_payload)?.into_fields(), RenderOptions {
+                    width_opt: width, height_opt: height, explicit_turbo_opt: turbo, num_images,
+                    image_field: image,
+                    ..Default::default()
+                })
             }
             "generate_turbo" => {
-                let inputs = Flux2GenerateTurboInputs::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(inputs, explicit_turbo_opt, meta)?
+                let width = take_wire_field(&mut normalized_payload, "generate_turbo", "width", &[])?;
+                let height = take_wire_field(&mut normalized_payload, "generate_turbo", "height", &[])?;
+                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"])?;
+                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &["guidance_scale"])?;
+                let turbo = take_wire_field(&mut normalized_payload, "generate_turbo", "turbo", &[])?;
+                let GenerateTurboInputFields {
+                    prompt, aspect_ratio, megapixels, seed, edit_frame,
+                } = GenerateTurboInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, edit_frame,
+                }, RenderOptions {
+                    width_opt: width, height_opt: height, explicit_turbo_opt: turbo,
+                    ..Default::default()
+                })
             }
             "image" => {
-                let inputs = ImageInput::from_wire_value(normalized_payload)?;
-                consume_image_inputs(inputs, explicit_turbo_opt, meta)?
+                let ImageInputFields {
+                    instructions, turbo, aspect_ratio, megapixels, seed, edit_frame,
+                } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    seed, steps: None, guidance: None, edit_frame,
+                }, RenderOptions {
+                    explicit_turbo_opt: Some(turbo),
+                    ..Default::default()
+                })
             }
             "upscale" => {
-                let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(inputs, explicit_turbo_opt, meta)?
+                let UpscaleInputFields {
+                    image, megapixels, denoise, seed,
+                } = UpscaleInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: PromptInput::default(), aspect_ratio: None,
+                    megapixels: Some(megapixels as f64), seed, steps: None, guidance: None,
+                    edit_frame: None,
+                }, RenderOptions {
+                    denoise_opt: Some(denoise), upscale: true, upscale_image: Some(image),
+                    ..Default::default()
+                })
             }
             other => {
                 return Err(ModelError::InvalidInput(format!(
@@ -2022,6 +1726,7 @@ impl ModelPlugin for Flux2Plugin {
                 )));
             }
         };
+        let normalized = normalize_flux2_request(ep, fields, options, meta)?;
 
         Ok(build_prepared_invocation(normalized, meta))
     }
@@ -2031,12 +1736,7 @@ impl ModelPlugin for Flux2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedFlux2Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput("FLUX.2 received mismatched prepared request type".into())
-            })?;
+        let req = prepared.request_mut::<NormalizedFlux2Request>()?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media.resolve(&format!("references[{i}]"), staged)?;
         }
@@ -2054,18 +1754,13 @@ impl ModelPlugin for Flux2Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedFlux2Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput("FLUX.2 received mismatched prepared request type".into())
-            })?;
+        let req = prepared.into_request::<NormalizedFlux2Request>()?;
         self.execute_normalized(ctx, req)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, None, &meta)?;
+        let mut req = normalize_flux2_request("generate", inputs.into_fields(), RenderOptions::default(), &meta)?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media
                 .resolve(&format!("references[{i}]"), ctx.staged_inputs())?;

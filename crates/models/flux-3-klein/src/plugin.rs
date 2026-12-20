@@ -1,7 +1,7 @@
 //! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for FLUX.3 Image Klein
 //! (`_/flux.3-klein`, `cr-406` Pilot A).
 //!
-//! Single-source-of-truth schema flattened directly from
+//! Single-source-of-truth schema imported directly from
 //! [`cozy_model_catalog::models::flux_3_klein`], compiled under `#![deny(unused_variables)]` and
 //! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
 //! be consumed.
@@ -33,17 +33,16 @@ use strassen::graph::StepGraph;
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
-#[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::media::{ImageOutputFormat, encode_image_rgba};
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeTileConfig};
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
+use strassen_model::prepare::take_wire_field;
 use strassen_model::{
+    decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput,
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     SlotPool, TapSample, TextEncodeRequest, WeightSlots,
@@ -69,23 +68,9 @@ use crate::model::{
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-// ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Temporary wire shim for `flux.3-klein/generate` (flattens catalog [`GenerateInput`]).
-// TODO(catalog-only): delete once `crates/cozy-runtime/src/plugin_host.rs:3146` stops passing `width`/`height`.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures."
-)]
-pub struct Flux3GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-}
+// Keep the public type names tied to the catalog contracts.
+pub type Flux3GenerateInputs = GenerateInput;
+pub type Flux3GenerateInputsFields = GenerateInputFields;
 
 // ============================================================================
 // Normalized Internal Request & Qwen3-VL Text Encode Builder
@@ -263,27 +248,29 @@ fn parse_aspect_pair_u32(aspect: Option<&AspectRatio>) -> (u32, u32) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finalize_normalized_request(
-    entrypoint: &str,
-    prompt_input: PromptInput,
+#[derive(Default)]
+struct RenderOptions {
     init_image: Option<StagedMedia>,
-    boxes: BTreeMap<String, Vec<f64>>,
-    raw_regions: Option<Vec<Value>>,
-    prompt_drafting: bool,
-    aspect_ratio: Option<AspectRatio>,
-    megapixels: Option<f64>,
     width_opt: Option<u32>,
     height_opt: Option<u32>,
-    steps_opt: Option<i64>,
-    guidance_opt: Option<f64>,
-    negative_prompt: Option<String>,
-    seed_opt: Option<u64>,
     turbo: bool,
     upscale: bool,
     denoise_opt: Option<f64>,
+}
+
+fn finalize_normalized_request(
+    entrypoint: &str,
+    fields: GenerateInputFields,
+    options: RenderOptions,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux3Request> {
+    let GenerateInputFields {
+        prompt: prompt_input, aspect_ratio, megapixels, seed: seed_opt, steps: steps_opt,
+        guidance: guidance_opt, boxes, regions: raw_regions, prompt_drafting, negative_prompt,
+    } = fields;
+    let RenderOptions {
+        init_image, width_opt, height_opt, turbo, upscale, denoise_opt,
+    } = options;
     let (prompt_text, mut references) = parse_prompt_references(prompt_input)?;
     apply_boxes_map(boxes, &mut references)?;
     let has_edit_target = !upscale && references.first().is_some_and(|r| r.is_edit);
@@ -485,153 +472,6 @@ fn build_prepared_invocation(
     }
 }
 
-fn consume_generate_inputs(
-    inputs: Flux3GenerateInputs,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux3Request> {
-    let Flux3GenerateInputsFields {
-        catalog,
-        width,
-        height,
-    } = inputs.into_fields();
-    let GenerateInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        boxes,
-        steps,
-        regions,
-        prompt_drafting,
-        guidance,
-        negative_prompt,
-    } = catalog.into_fields();
-    finalize_normalized_request(
-        "generate",
-        prompt,
-        None,
-        boxes,
-        regions,
-        prompt_drafting,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        steps,
-        guidance,
-        negative_prompt,
-        seed,
-        false,
-        false,
-        None,
-        meta,
-    )
-}
-
-fn consume_generate_turbo_inputs(
-    inputs: GenerateTurboInput,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux3Request> {
-    let GenerateTurboInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        boxes,
-        steps,
-        regions,
-        prompt_drafting,
-    } = inputs.into_fields();
-    finalize_normalized_request(
-        "generate_turbo",
-        prompt,
-        None,
-        boxes,
-        regions,
-        prompt_drafting,
-        aspect_ratio,
-        megapixels,
-        None,
-        None,
-        steps,
-        None,
-        None,
-        seed,
-        true,
-        false,
-        None,
-        meta,
-    )
-}
-
-fn consume_image_inputs(
-    inputs: ImageInput,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux3Request> {
-    let ImageInputFields {
-        instructions,
-        turbo,
-        aspect_ratio,
-        megapixels,
-        seed,
-        boxes,
-        regions,
-        prompt_drafting,
-    } = inputs.into_fields();
-    finalize_normalized_request(
-        "image",
-        instructions,
-        None,
-        boxes,
-        regions,
-        prompt_drafting,
-        aspect_ratio,
-        Some(megapixels as f64),
-        None,
-        None,
-        None,
-        None,
-        None,
-        seed,
-        turbo,
-        false,
-        None,
-        meta,
-    )
-}
-
-fn consume_upscale_inputs(
-    inputs: UpscaleInput,
-    meta: &PrepareMeta,
-) -> Result<NormalizedFlux3Request> {
-    let UpscaleInputFields {
-        image,
-        megapixels,
-        denoise,
-        seed,
-    } = inputs.into_fields();
-    finalize_normalized_request(
-        "upscale",
-        PromptInput::default(),
-        Some(image),
-        BTreeMap::new(),
-        None,
-        true,
-        None,
-        Some(megapixels as f64),
-        None,
-        None,
-        None,
-        None,
-        None,
-        seed,
-        true,
-        true,
-        Some(denoise),
-        meta,
-    )
-}
-
 // ============================================================================
 // Warm ModelSession (Resident DiT + SlotPool + Shared Flux2Vae)
 // ============================================================================
@@ -755,6 +595,16 @@ impl Flux3KleinSession {
     }
 }
 
+impl VmmDenoiseSession for Flux3KleinSession {
+    fn suspend_vmm_plans(&mut self) {
+        self.transformer.suspend_vmm_plans();
+    }
+
+    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
+        self.transformer.resume_vmm_plans(loras, allow)
+    }
+}
+
 impl ModelSession for Flux3KleinSession {
     fn engines(&self) -> Vec<Arc<Engine>> {
         let mut out = vec![Arc::clone(&self.engine)];
@@ -855,19 +705,9 @@ impl Flux3KleinPlugin {
         req: NormalizedFlux3Request,
     ) -> Result<ModelOutput> {
         // Ensure a Flux3KleinSession is active on `ctx` (warm host session or cold local fallback).
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-
         let (dit_cfg, dit_dominant_lane, vae, vae_engine, lora_epoch, instance_id, session_loras) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a Flux3KleinSession".into())
-                })?;
+            let sess = ctx.ensure_session::<Flux3KleinSession>(self)?;
             let (vae, vae_engine) = sess.ensure_vae(&weights)?;
             (
                 sess.transformer.config.clone(),
@@ -1164,10 +1004,6 @@ impl Flux3KleinPlugin {
         };
 
         let tile_config = VaeTileConfig::for_vram(engine.vram_budget_bytes());
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
         let use_condition_cache = !dit_cfg.flow_map;
         let num_images = req.num_images.max(1);
         let mut artifacts = Vec::with_capacity(num_images as usize);
@@ -1240,28 +1076,10 @@ impl Flux3KleinPlugin {
                 denoiser.run(
                     ctx,
                     &schedule,
-                    |c| {
-                        let eng = Arc::clone(c.engine());
-                        eng.sync_compute()?;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
-                        {
-                            sess.transformer.suspend_vmm_plans();
-                        }
-                        Ok(eng.reclaim_own_vmm_weights() as u64)
-                    },
-                    |c| {
-                        let allow_plan_activate = !use_graphs || last_step_completed.get() >= 1;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
-                        {
-                            sess.transformer
-                                .resume_vmm_plans(&loras_for_resume, allow_plan_activate)?;
-                        }
-                        Ok(())
-                    },
+                    Flux3KleinSession::suspend,
+                    |c| Flux3KleinSession::resume(
+                        c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1,
+                    ),
                     |c, slots, step| {
                         let capture_v0 = step.step_index == 0 && c.tap_enabled();
                         let vel_opt = {
@@ -1359,33 +1177,11 @@ impl Flux3KleinPlugin {
                 };
                 final_out_dims = (out_w, out_h);
 
-                if ctx.tap_enabled() {
-                    let img_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-                    ctx.tap_f32(
-                        "image",
-                        None,
-                        vec![out_h as usize, out_w as usize, 4],
-                        &img_f32,
-                    );
-                    let mut rgb8 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-                    for px in rgba.as_chunks::<4>().0 {
-                        rgb8.extend_from_slice(&px[..3]);
-                    }
-                    ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-                }
-
-                let encoded = encode_image_rgba(&rgba, out_w, out_h, media_format)
-                    .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
                 ctx.set_stage("decoding");
                 ctx.progress((img_idx as usize) + 1, num_images as usize);
-
-                let artifact = ctx.emit_image(
-                    encoded,
-                    req.output_format,
-                    out_w,
-                    out_h,
-                    Some(img_seed),
-                    Some(effective_prompt.clone()),
+                let artifact = emit_rgba8_image(
+                    ctx, &rgba, out_w, out_h, req.output_format, Some(img_seed),
+                    Some(effective_prompt.clone()), false,
                 )?;
                 artifacts.push(artifact);
             }
@@ -1394,12 +1190,7 @@ impl Flux3KleinPlugin {
 
         // Always return fixed-VA `SlotPool` to the warm session so warm runs reuse VAs on Step 0.
         let reclaimed_slots = denoiser.into_slots();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<Flux3KleinSession>())
-        {
-            sess.slots = reclaimed_slots;
-        }
+        ctx.session_as_mut::<Flux3KleinSession>()?.slots = reclaimed_slots;
         batch_result?;
 
         let meta_mut = ctx.run_meta_mut();
@@ -1425,23 +1216,10 @@ impl Flux3KleinPlugin {
 }
 
 impl ModelPlugin for Flux3KleinPlugin {
-    type Inputs = Flux3GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &FLUX3_KLEIN_SPEC
-    }
-
-    fn wire_fields_for_entrypoint(
-        &self,
-        entrypoint: &str,
-    ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
-        match entrypoint {
-            "" | "generate" => Some(Flux3GenerateInputs::FIELDS),
-            "generate_turbo" => Some(GenerateTurboInput::FIELDS),
-            "image" => Some(ImageInput::FIELDS),
-            "upscale" => Some(UpscaleInput::FIELDS),
-            _ => None,
-        }
     }
 
     fn load_session(
@@ -1460,13 +1238,8 @@ impl ModelPlugin for Flux3KleinPlugin {
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
                     .unwrap_or_else(QuantPolicy::auto);
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(ckpt),
-                    "transformer",
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                let loader = strassen_model::open_component_loader(&engine, ckpt, "transformer", quant_policy)?
+                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
                 Flux3Transformer2DModel::load(dit_cfg, &loader)?
             }
             #[cfg(not(feature = "cuda"))]
@@ -1504,11 +1277,6 @@ impl ModelPlugin for Flux3KleinPlugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
         let ep_name = match entrypoint {
             "" | "generate" => "generate",
             "generate_turbo" => "generate_turbo",
@@ -1521,31 +1289,61 @@ impl ModelPlugin for Flux3KleinPlugin {
                 )));
             }
         };
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep_name), k)?;
-            }
-        }
-
-        let req = match ep_name {
+        let mut normalized_payload = self.normalize_request(ep_name, payload)?;
+        let (fields, options) = match ep_name {
             "generate" => {
-                let parsed = Flux3GenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(parsed, meta)?
+                let width = take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
+                let height = take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
+                (GenerateInput::from_wire_value(normalized_payload)?.into_fields(), RenderOptions {
+                    width_opt: width, height_opt: height,
+                    ..Default::default()
+                })
             }
             "generate_turbo" => {
-                let parsed = GenerateTurboInput::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(parsed, meta)?
+                let GenerateTurboInputFields {
+                    prompt, aspect_ratio, megapixels, seed, boxes, steps, regions,
+                    prompt_drafting,
+                } = GenerateTurboInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance: None, boxes,
+                    regions, prompt_drafting, negative_prompt: None,
+                }, RenderOptions {
+                    turbo: true,
+                    ..Default::default()
+                })
             }
             "image" => {
-                let parsed = ImageInput::from_wire_value(normalized_payload)?;
-                consume_image_inputs(parsed, meta)?
+                let ImageInputFields {
+                    instructions, turbo, aspect_ratio, megapixels, seed, boxes, regions,
+                    prompt_drafting,
+                } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    seed, steps: None, guidance: None, boxes, regions, prompt_drafting,
+                    negative_prompt: None,
+                }, RenderOptions {
+                    turbo,
+                    ..Default::default()
+                })
             }
             "upscale" => {
-                let parsed = UpscaleInput::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(parsed, meta)?
+                let UpscaleInputFields {
+                    image, megapixels, denoise, seed,
+                } = UpscaleInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: PromptInput::default(), aspect_ratio: None,
+                    megapixels: Some(megapixels as f64), seed, steps: None, guidance: None,
+                    boxes: BTreeMap::new(), regions: None, prompt_drafting: true,
+                    negative_prompt: None,
+                }, RenderOptions {
+                    init_image: Some(image), turbo: true, upscale: true,
+                    denoise_opt: Some(denoise),
+                    ..Default::default()
+                })
             }
             _ => unreachable!(),
         };
+        let req = finalize_normalized_request(ep_name, fields, options, meta)?;
         Ok(build_prepared_invocation(req, meta))
     }
 
@@ -1554,14 +1352,7 @@ impl ModelPlugin for Flux3KleinPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedFlux3Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "FLUX.3 Klein received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedFlux3Request>()?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media
                 .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
@@ -1605,20 +1396,13 @@ impl ModelPlugin for Flux3KleinPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedFlux3Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "FLUX.3 Klein received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.into_request::<NormalizedFlux3Request>()?;
         self.execute_normalized(ctx, req)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, &meta)?;
+        let mut req = finalize_normalized_request("generate", inputs.into_fields(), RenderOptions::default(), &meta)?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media.resolve(
                 &format!("references[{i}]"),
@@ -1648,25 +1432,6 @@ fn validate_text_embed_shape(
         )));
     }
     Ok((shape[0], shape[1]))
-}
-
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = strassen_media::image::decode_image_file_rgb(path)
-        .map_err(|e| ModelError::Execution(format!("decode staged image {}: {e}", path.display())))?;
-    Ok((w, h, rgb, digest))
 }
 
 fn bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
