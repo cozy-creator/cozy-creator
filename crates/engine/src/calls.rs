@@ -20,7 +20,10 @@ use std::{
     fs::{self, File},
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, Weak},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, Weak,
+    },
 };
 
 pub(crate) struct Calls {
@@ -32,6 +35,8 @@ pub(crate) struct Calls {
     machine: Arc<crate::origin::Machine>,
     /// Each live call's fetches, by scope-qualified run key: its cancel ends them at once.
     fetches: Mutex<HashMap<RunKey, Vec<Weak<crate::access::Fetch>>>>,
+    stopped: Arc<AtomicBool>,
+    nudge_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 /// A running attempt that calls: its signer, spool, callables and calls.
@@ -155,19 +160,35 @@ impl Calls {
         machine: Arc<crate::origin::Machine>,
         runs: Option<&Arc<Runs>>,
     ) -> io::Result<Arc<Self>> {
+        let stopped = Arc::new(AtomicBool::new(false));
         let calls = Arc::new(Self {
             service: Arc::downgrade(service),
             runs: runs.map_or_else(Weak::new, Arc::downgrade),
             parents: Mutex::new(HashMap::new()),
             machine,
             fetches: Mutex::default(),
+            stopped: Arc::clone(&stopped),
+            nudge_thread: Mutex::new(None),
         });
         let (watching, engine) = (Arc::downgrade(&calls), service.engine.clone());
-        std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("call-nudges".into())
-            .spawn(move || nudge(watching, engine))?;
+            .spawn(move || nudge(watching, engine, stopped))?;
+        *calls.nudge_thread.lock().unwrap() = Some(handle);
         service.configure_calls(calls.clone());
         Ok(calls)
+    }
+
+    /// Stops and joins the background `call-nudges` thread so its strong `Arc<Engine>` (and
+    /// transitively `Arc<Store>` / `OwnerLock`) is dropped before shutdown returns.
+    pub(crate) fn stop(&self, engine: &Engine) {
+        self.stopped.store(true, Ordering::Release);
+        engine.notify_observed();
+        if let Some(handle) = self.nudge_thread.lock().unwrap().take() {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 
     fn run_key(&self, id: &str) -> RunKey {
@@ -1132,16 +1153,19 @@ fn child_intent(module: &str, export: &str, input: &Value) -> String {
 
 
 /// One byte to every calling attempt's nudge socket each time anything moved: its calls re-poll.
-fn nudge(calls: Weak<Calls>, engine: Arc<Engine>) {
+fn nudge(calls: Weak<Calls>, engine: Arc<Engine>, stopped: Arc<AtomicBool>) {
     let mut seen = engine.observed_epoch();
     loop {
+        if stopped.load(Ordering::Acquire) {
+            return;
+        }
         seen = engine.wait_observed(seen, None);
+        if stopped.load(Ordering::Acquire) || seen == u64::MAX {
+            return;
+        }
         let Some(calls) = calls.upgrade() else {
             return;
         };
-        if seen == u64::MAX {
-            return;
-        }
         for parent in calls.parents.lock().unwrap().values() {
             let calls = parent.calls.lock().unwrap();
             if let (Some(mut watcher), false) = (calls.watcher.as_ref(), calls.by_index.is_empty())

@@ -224,8 +224,9 @@ pub struct Store {
     reclaim: Arc<OnceLock<Reclaim>>,
     /// Shared boot-reconciliation gate, durable worker leases, and in-process holds.
     leases: Arc<Mutex<writer::LeaseGate>>,
-    /// Held only by deprecated `Store::open` callers so `owner.lock` stays enforced until drop.
-    _owner_lock: Option<Arc<writer::OwnerLock>>,
+    /// Shared OS exclusive `owner.lock` guard held by this writable store and every clone until
+    /// the last writable handle (`StoreWriter`, `Store`, `Admission`, `Partial`) drops.
+    _owner_lock: Arc<writer::OwnerLock>,
 }
 
 struct LegacyShared {
@@ -269,7 +270,7 @@ impl Store {
                 shared.active.upgrade(),
                 shared.leases.upgrade(),
             ) {
-                return Self::open_initialized(real, gc, refs, uses, active, leases, Some(owner));
+                return Self::open_initialized(real, gc, refs, uses, active, leases, owner);
             }
         }
         let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
@@ -285,7 +286,7 @@ impl Store {
             Arc::clone(&uses),
             Arc::clone(&active),
             Arc::clone(&leases),
-            Some(Arc::clone(&owner)),
+            Arc::clone(&owner),
         )?;
         table.insert(real, LegacyShared {
             owner_lock: Arc::downgrade(&owner),
@@ -298,7 +299,11 @@ impl Store {
         Ok(store)
     }
 
-    pub(crate) fn open_with_gate(root: impl Into<PathBuf>, leases: Arc<Mutex<writer::LeaseGate>>) -> Result<Store> {
+    pub(crate) fn open_with_gate(
+        root: impl Into<PathBuf>,
+        leases: Arc<Mutex<writer::LeaseGate>>,
+        owner_lock: Arc<writer::OwnerLock>,
+    ) -> Result<Store> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
@@ -309,7 +314,7 @@ impl Store {
             Arc::new(Mutex::new(())),
             Arc::new(Mutex::new(ActiveOps::default())),
             leases,
-            None,
+            owner_lock,
         )
     }
 
@@ -320,7 +325,7 @@ impl Store {
         uses_lock: Arc<Mutex<()>>,
         active: Arc<Mutex<ActiveOps>>,
         leases: Arc<Mutex<writer::LeaseGate>>,
-        _owner_lock: Option<Arc<writer::OwnerLock>>,
+        _owner_lock: Arc<writer::OwnerLock>,
     ) -> Result<Store> {
         let record = root.join("format");
         match fs::read(&record) {

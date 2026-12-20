@@ -22,6 +22,9 @@ use tensorfs::store::{StoreWriter, StoreWriterOptions};
 /// Single daemon-owned TensorFS store writer handle (`!Clone` [`StoreWriter`] wrapped once at boot).
 pub(crate) type SharedStoreWriter = Arc<Mutex<StoreWriter>>;
 
+/// Opens the daemon's exclusive [`StoreWriter`] and a cloned writable [`Store`] sharing the same
+/// `Arc<OwnerLock>` so `<root>/owner.lock` stays exclusively held until both the writer and every
+/// cloned `Store` handle drop. `over` is diagnostic context only and never bypasses `owner.lock`.
 pub(crate) fn open_writer(root: &Path, zero_trace: bool, over: Option<&str>) -> io::Result<(SharedStoreWriter, Arc<Store>)> {
     let writer = StoreWriter::open_with_options(root, StoreWriterOptions {
         zero_trace, take_over_holder: over.map(str::to_owned), ..Default::default()

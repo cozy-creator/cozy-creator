@@ -287,10 +287,20 @@ impl Service {
         let live = self.pool().map(|p| p.active_worker_leases()).unwrap_or_default();
         let rep = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
             .complete_reconciliation(&live, &BTreeSet::new()).map_err(crate::storage::io_error)?;
-        if !rep.released_leases.is_empty() || !rep.retained_leases.is_empty() || rep.swept_orphan_partials > 0 || rep.swept_orphan_staging > 0 {
-            tracing::info!(retained = rep.retained_leases.len(), released = rep.released_leases.len(),
-                swept_partials = rep.swept_orphan_partials, swept_staging = rep.swept_orphan_staging,
-                "tensorfs: completed boot lease reconciliation -> Active");
+        if !rep.released_leases.is_empty()
+            || !rep.retained_leases.is_empty()
+            || rep.preserved_resumable_partials > 0
+            || rep.swept_orphan_partials > 0
+            || rep.swept_orphan_staging > 0
+        {
+            tracing::info!(
+                retained = rep.retained_leases.len(),
+                released = rep.released_leases.len(),
+                preserved_partials = rep.preserved_resumable_partials,
+                swept_partials = rep.swept_orphan_partials,
+                swept_staging = rep.swept_orphan_staging,
+                "tensorfs: completed boot lease reconciliation -> Active"
+            );
         }
         Ok(())
     }
@@ -453,6 +463,9 @@ impl Service {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
             }
+        }
+        if let Some(calls) = self.calls.lock().unwrap().take() {
+            calls.stop(&self.engine);
         }
         self.engine.flush_and_lock_sealed();
         self.store_writer.lock().unwrap().take();
