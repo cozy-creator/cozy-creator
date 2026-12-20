@@ -1416,4 +1416,45 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             "UPSTREAM-PINS.toml [pins.llama_cpp].tag must stay locked to crates/llm/llama.pin"
         );
     }
+
+    #[test]
+    fn tma_gemm_kernels_have_zero_device_param_rings_or_host_sync() {
+        let csrc_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("csrc");
+        let files = [
+            "custom/gemm_fp8_gated_residual_tma.cu",
+            "adapted/gemm_fp8_tma.cu",
+            "adapted/gemm_fp8_tma_windows.cu",
+            "custom/gemm_nvfp4_tcgen05.cu",
+        ];
+        let forbidden = [
+            "param_ring",
+            "g_evt_sm120_param_ring",
+            "g_win_fp8_param_ring",
+            "g_nvfp4_sm100_param_ring",
+            "cudaDeviceSynchronize",
+            "cudaStreamSynchronize",
+            "cudaGetSymbolAddress",
+            "cudaEventCreateWithFlags",
+            "cudaEventRecord",
+        ];
+        for rel in files {
+            let path = csrc_dir.join(rel);
+            let src = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+            for pat in forbidden {
+                assert!(
+                    !src.contains(pat),
+                    "{rel} must not contain `{pat}` (breaks CUDA Graph capture/replay)"
+                );
+            }
+            for (idx, line) in src.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains("__device__ alignas("),
+                    "{rel}:{} declares a mutable __device__ global array (breaks CUDA Graph replay)",
+                    idx + 1
+                );
+            }
+        }
+    }
 }

@@ -3142,6 +3142,8 @@ args = [
     ["k", "c_int"],
     ["sms", "c_int"],
     ["config", "c_int"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
     ["stream", "CuStream"],
 ]
 

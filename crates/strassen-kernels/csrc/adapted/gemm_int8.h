@@ -68,7 +68,7 @@ using Gemm = cudaError_t(const int8_t* q, const int8_t* w, const float* scales,
 using Fp8Gemm = cudaError_t(const void* q, const void* w, const float* scales,
                             const float* w_scale, const void* bias, void* out, int64_t ldo,
                             bool out_half, int M, int N, int K, int sms, int config,
-                            cudaStream_t stream);
+                            void* workspace, size_t workspace_bytes, cudaStream_t stream);
 
 // The w4a8 linear's GEMM (`w4a8.convrot`, group 16, rotation 256): `w` [N, K/2] 4-bit
 // codes (even k in the low nibble), `s` [N, K/16] E4M3 group scales, `codebook` 16 floats or null

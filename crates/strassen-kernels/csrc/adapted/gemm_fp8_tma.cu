@@ -66,7 +66,12 @@ int choose(int, int, int, int) { return 0; }
 
 cudaError_t fp8_gemm(const void* q, const void* w, const float* scales, const float* w_scale,
                      const void* bias, void* out, int64_t ldo, bool out_half, int M, int N, int K,
-                     int sms, int config, cudaStream_t stream) {
+                     int sms, int config, void* workspace, size_t workspace_bytes,
+                     cudaStream_t stream) {
+    // On Linux (`!_MSC_VER`), `cutlass::device_kernel<Kernel>` passes `Kernel::Params` directly
+    // by value as `__grid_constant__`, requiring zero workspace staging.
+    (void)workspace;
+    (void)workspace_bytes;
     return launch(kConfigs<cutlass::bfloat16_t>, kConfigs<cutlass::half_t>,
                   config < 0 ? choose(M, N, K, sms) : config, out_half, q, w, scales, w_scale,
                   bias, out, ldo, M, N, K, sms, stream);
@@ -90,9 +95,12 @@ STRASSEN_EXPORT int gemm_fp8_tma(
     int k,
     int sms,
     int config,
+    void* workspace,
+    size_t workspace_bytes,
     cudaStream_t stream) {
     return static_cast<int>(cozy_int8::COZY_FAMILY::fp8_gemm(
-        q, w, scales, w_scale, bias, out, ldo, out_half, m, n, k, sms, config, stream));
+        q, w, scales, w_scale, bias, out, ldo, out_half, m, n, k, sms, config, workspace,
+        workspace_bytes, stream));
 }
 
 }  // extern "C"

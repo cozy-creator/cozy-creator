@@ -1619,6 +1619,7 @@ pub mod gpu {
                     k_i32,
                     sms,
                     config,
+                    workspace,
                     stream,
                 )?;
                 match fallback {
@@ -1673,6 +1674,7 @@ pub mod gpu {
             k_i32,
             sms,
             config,
+            workspace,
             stream,
         )?;
         match family {
