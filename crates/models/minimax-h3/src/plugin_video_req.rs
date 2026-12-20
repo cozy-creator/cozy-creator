@@ -409,13 +409,52 @@ fn extract_prompt_value_text(
     }
 }
 
+const H3_RETIRED_FIELDS: &[(&str, &str)] = &[
+    (
+        "instructions",
+        "The `instructions` field is retired; use `prompt` instead.",
+    ),
+    (
+        "summary",
+        "The `summary` field is retired; use `prompt` instead.",
+    ),
+    (
+        "beats",
+        "The `beats` field is retired; use `prompt` and `duration_s` instead.",
+    ),
+    (
+        "soundscape",
+        "The `soundscape` field is retired; describe audio in `prompt` instead.",
+    ),
+    (
+        "music",
+        "The `music` field is retired; describe music in `prompt` instead.",
+    ),
+];
+
+fn reject_retired_h3_fields(
+    obj: &serde_json::Map<String, Value>,
+) -> std::result::Result<(), String> {
+    for retired in ["guidance_scale", "negative_prompt"] {
+        if obj.contains_key(retired) {
+            return Err(format!(
+                "minimax-h3 is guidance-distilled and does not support retired field `{retired}`"
+            ));
+        }
+    }
+    for &(field, reason) in H3_RETIRED_FIELDS {
+        if obj.contains_key(field) {
+            return Err(reason.to_owned());
+        }
+    }
+    Ok(())
+}
+
 fn extract_prompt_text_only(
     obj: &serde_json::Map<String, Value>,
 ) -> std::result::Result<String, String> {
     if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
         extract_prompt_value_text(v, "prompt")
-    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
-        extract_prompt_value_text(v, "instructions")
     } else {
         Ok(String::new())
     }
@@ -1090,23 +1129,8 @@ impl MinimaxH3Request {
             _ => return Err("minimax-h3 request payload must be a JSON object".into()),
         };
 
-        let mut prompt = extract_prompt_text_only(obj)?;
-        let mut story_base_text = prompt.clone();
-        let mut beats_duration_s: Option<u32> = None;
-        let mut used_beats_schema = false;
-
-        let extract_text_field = |val: &Value| -> String {
-            match val {
-                Value::String(s) => s.trim().to_owned(),
-                Value::Object(m) => m
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned(),
-                _ => String::new(),
-            }
-        };
+        reject_retired_h3_fields(obj)?;
+        let prompt = extract_prompt_text_only(obj)?;
 
         let ref_kind_tag = |k: RefKind| -> u8 {
             match k {
@@ -1139,202 +1163,62 @@ impl MinimaxH3Request {
         let mut embedded_ref_entries: Vec<ParsedStoryRef> = Vec::new();
         let mut embedded_dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
         let mut anon_counts: [usize; 3] = [0; 3];
-        let mut collect_prompt_refs =
-            |val: &Value, prefix: &str| -> std::result::Result<(), String> {
-                let Some(refs_val) = val.as_object().and_then(|m| m.get("references")) else {
-                    return Ok(());
-                };
-                match refs_val {
-                    Value::Array(refs) => {
-                        for (idx, item) in refs.iter().enumerate() {
-                            let Some(rmap) = item.as_object() else {
-                                continue;
-                            };
-                            let field_key = format!("{prefix}.references.{idx}.file");
-                            let parsed = parse_story_reference_entry(
-                                item,
-                                rmap,
-                                None,
-                                Some(&field_key),
-                                staged_inputs,
-                                &mut anon_counts,
-                            )?;
-                            let dedup_key = (
-                                h3_story::name_key(&parsed.story.name),
-                                ref_kind_tag(parsed.input.kind),
-                                embedded_dedup_source(rmap, &parsed),
-                            );
-                            if embedded_dedup.insert(dedup_key) {
-                                embedded_ref_entries.push(parsed);
-                            }
-                        }
-                    }
-                    Value::Object(refs_map) => {
-                        for (key, item) in refs_map {
-                            let Some(rmap) = item.as_object() else {
-                                continue;
-                            };
-                            let field_key = format!("{prefix}.references.{key}.file");
-                            let parsed = parse_story_reference_entry(
-                                item,
-                                rmap,
-                                Some(key.as_str()),
-                                Some(&field_key),
-                                staged_inputs,
-                                &mut anon_counts,
-                            )?;
-                            let dedup_key = (
-                                h3_story::name_key(&parsed.story.name),
-                                ref_kind_tag(parsed.input.kind),
-                                embedded_dedup_source(rmap, &parsed),
-                            );
-                            if embedded_dedup.insert(dedup_key) {
-                                embedded_ref_entries.push(parsed);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            };
-
-        for field in ["prompt", "instructions", "summary"] {
-            if let Some(value) = obj.get(field) {
-                collect_prompt_refs(value, field)?;
-            }
-        }
-        if let Some(beats) = obj.get("beats").and_then(Value::as_array) {
-            for (idx, beat) in beats.iter().enumerate() {
-                if let Some(desc) = beat.get("description") {
-                    collect_prompt_refs(desc, &format!("beats.{idx}.description"))?;
-                }
-            }
-        }
-        for field in ["soundscape", "music"] {
-            if let Some(value) = obj.get(field) {
-                collect_prompt_refs(value, field)?;
-            }
-        }
-        drop(collect_prompt_refs);
-        let bound_count = embedded_ref_entries.len();
-
-        let soundscape_txt = match obj.get("soundscape") {
-            Some(v) if !v.is_null() => extract_text_field(v),
-            _ => String::new(),
-        };
-        let music_txt = match obj.get("music") {
-            Some(v) if !v.is_null() => extract_text_field(v),
-            _ => String::new(),
-        };
-
-        if prompt.trim().is_empty()
-            && (obj.get("beats").is_some()
-                || obj.get("summary").is_some()
-                || obj.get("soundscape").is_some()
-                || obj.get("music").is_some())
+        if let Some(value) = obj.get("prompt")
+            && let Some(refs_val) = value.as_object().and_then(|m| m.get("references"))
         {
-            used_beats_schema = true;
-            let summary_txt = match obj.get("summary") {
-                Some(v) if !v.is_null() => extract_text_field(v),
-                _ => String::new(),
-            };
-
-            let mut beat_lines: Vec<String> = Vec::new();
-            let mut total_dur_s: u32 = 0;
-            let mut raw_single_beat: Option<String> = None;
-            if let Some(beats) = obj.get("beats").and_then(Value::as_array) {
-                for beat in beats {
-                    let Some(bmap) = beat.as_object() else {
-                        continue;
-                    };
-                    let dur_s = bmap
-                        .get("duration")
-                        .and_then(|v| {
-                            v.as_u64().or_else(|| {
-                                v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64)
-                            })
-                        })
-                        .and_then(|n| u32::try_from(n).ok())
-                        .filter(|&d| d > 0)
-                        .unwrap_or(15);
-                    if let Some(desc) = bmap.get("description") {
-                        let txt = extract_text_field(desc);
-                        if !txt.is_empty() {
-                            if beats.len() == 1 && summary_txt.is_empty() {
-                                raw_single_beat = Some(txt.clone());
-                            }
-                            let prefix = if beat_lines.is_empty() && !txt.starts_with("[Shot ") {
-                                "[Shot 1] "
-                            } else {
-                                ""
-                            };
-                            if total_dur_s > 0 {
-                                let mins = total_dur_s / 60;
-                                let secs = total_dur_s % 60;
-                                beat_lines
-                                    .push(format!("{prefix}At {mins:02}:{secs:02}.000, {txt}"));
-                            } else {
-                                beat_lines.push(format!("{prefix}{txt}"));
-                            }
+            match refs_val {
+                Value::Array(refs) => {
+                    for (idx, item) in refs.iter().enumerate() {
+                        let Some(rmap) = item.as_object() else {
+                            continue;
+                        };
+                        let field_key = format!("prompt.references.{idx}.file");
+                        let parsed = parse_story_reference_entry(
+                            item,
+                            rmap,
+                            None,
+                            Some(&field_key),
+                            staged_inputs,
+                            &mut anon_counts,
+                        )?;
+                        let dedup_key = (
+                            h3_story::name_key(&parsed.story.name),
+                            ref_kind_tag(parsed.input.kind),
+                            embedded_dedup_source(rmap, &parsed),
+                        );
+                        if embedded_dedup.insert(dedup_key) {
+                            embedded_ref_entries.push(parsed);
                         }
                     }
-                    total_dur_s = total_dur_s.saturating_add(dur_s);
                 }
-            }
-            if total_dur_s > H3_MAX_DURATION_S {
-                return Err(format!(
-                    "minimax-h3 single-pass generation supports at most {H3_MAX_DURATION_S} s \
-                     ({H3_MAX_FRAMES} frames), got {total_dur_s} s across beats; \
-                     chain shots longer than {H3_MAX_DURATION_S} s with `pickup`"
-                ));
-            }
-            if total_dur_s > 0 {
-                beats_duration_s = Some(total_dur_s);
-            }
-
-            let raw_body = if let Some(single) = raw_single_beat {
-                single
-            } else {
-                let mut sections = Vec::new();
-                if !summary_txt.is_empty() {
-                    if h3_story::starts_with_section_header(&summary_txt) {
-                        sections.push(summary_txt.trim().to_owned());
-                    } else {
-                        sections.push(format!("summary:\n{summary_txt}"));
+                Value::Object(refs_map) => {
+                    for (key, item) in refs_map {
+                        let Some(rmap) = item.as_object() else {
+                            continue;
+                        };
+                        let field_key = format!("prompt.references.{key}.file");
+                        let parsed = parse_story_reference_entry(
+                            item,
+                            rmap,
+                            Some(key.as_str()),
+                            Some(&field_key),
+                            staged_inputs,
+                            &mut anon_counts,
+                        )?;
+                        let dedup_key = (
+                            h3_story::name_key(&parsed.story.name),
+                            ref_kind_tag(parsed.input.kind),
+                            embedded_dedup_source(rmap, &parsed),
+                        );
+                        if embedded_dedup.insert(dedup_key) {
+                            embedded_ref_entries.push(parsed);
+                        }
                     }
                 }
-                if !beat_lines.is_empty() {
-                    let beats_joined = beat_lines.join("\n");
-                    if let Some(first) = sections.first_mut()
-                        && let Some(merged) = h3_story::append_to_explicit_section(
-                            first,
-                            "detailed_description",
-                            &beats_joined,
-                        )
-                    {
-                        *first = merged;
-                    } else {
-                        sections.push(format!("detailed_description:\n{beats_joined}"));
-                    }
-                }
-                sections.join("\n\n")
-            };
-            story_base_text = raw_body.clone();
-            if !raw_body.is_empty() {
-                let mut body = raw_body;
-                let lower = body.to_ascii_lowercase();
-                if !soundscape_txt.is_empty()
-                    && !lower.contains("audio:")
-                    && !lower.contains("overall_soundscape:")
-                {
-                    body.push_str(&format!("\n\naudio: {soundscape_txt}"));
-                }
-                if !music_txt.is_empty() && !lower.contains("non_diegetic_music") {
-                    body.push_str(&format!("\n\nnon_diegetic_music: {music_txt}"));
-                }
-                prompt = body;
+                _ => {}
             }
         }
+        let bound_count = embedded_ref_entries.len();
 
         let is_edit_entrypoint = entrypoint.eq_ignore_ascii_case("edit")
             || entrypoint.to_ascii_lowercase().starts_with("edit_");
@@ -1659,8 +1543,8 @@ impl MinimaxH3Request {
             }
 
             let opts = SegmentCallOptions {
-                soundscape: soundscape_txt.clone(),
-                music: music_txt.clone(),
+                soundscape: String::new(),
+                music: String::new(),
                 index: 0,
                 forced,
                 retained: BTreeMap::new(),
@@ -1668,7 +1552,7 @@ impl MinimaxH3Request {
                 keyframes: first_frame.is_some() || last_frame.is_some(),
                 continues: continuation.is_some() || pickup.is_some(),
             };
-            let call = h3_story::segment_call(&story_base_text, &story_refs, &opts);
+            let call = h3_story::segment_call(&prompt, &story_refs, &opts);
             warnings.extend(call.warnings);
 
             for (idx, bound) in story_refs.iter().take(bound_count).enumerate() {
@@ -1717,13 +1601,11 @@ impl MinimaxH3Request {
             (final_refs, enc)
         } else {
             let is_fl2va = continuation.is_none() && pickup.is_none();
-            let base = if used_beats_schema
-                || !soundscape_txt.is_empty()
-                || !music_txt.is_empty()
-            {
-                h3_story::fl2va_text(&story_base_text, &soundscape_txt, &music_txt)
+            let base = if is_fl2va {
+                h3_story::fl2va_text(&prompt, "", "")
             } else {
-                h3_story::encoder_prompt(is_fl2va, &prompt)
+                let normalized = h3_story::normalize_prompt_headers(&prompt);
+                h3_story::encoder_prompt(false, &normalized)
             };
             (Vec::new(), base)
         };
@@ -1837,6 +1719,10 @@ impl MinimaxH3Request {
             .get("num_frames")
             .or_else(|| obj.get("frames"))
             .filter(|v| !v.is_null());
+        let explicit_duration = obj
+            .get("duration_s")
+            .or_else(|| obj.get("duration"))
+            .filter(|v| !v.is_null());
         let (duration_s, num_frames) = if let Some(fv) = explicit_frames {
             let raw_f = fv
                 .as_u64()
@@ -1861,11 +1747,7 @@ impl MinimaxH3Request {
             };
             let dur = bounded.div_ceil(H3_FPS).max(1);
             (dur, bounded)
-        } else if let Some(v) = obj
-            .get("duration_s")
-            .or_else(|| obj.get("duration"))
-            .filter(|v| !v.is_null())
-        {
+        } else if let Some(v) = explicit_duration {
             let d = v
                 .as_u64()
                 .or_else(|| v.as_f64().filter(|f| *f > 0.0).map(|f| f.round() as u64))
@@ -1882,18 +1764,6 @@ impl MinimaxH3Request {
                 warnings.push(format!(
                     "requested duration {d} s is below MiniMax-H3's trained {H3_MIN_DURATION_S} s \
                      minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
-                ));
-                H3_MIN_FRAMES
-            } else {
-                aligned
-            };
-            (d, bounded)
-        } else if let Some(d) = beats_duration_s {
-            let aligned = frames_for_duration(d).map_err(|e| e.to_string())?;
-            let bounded = if aligned < H3_MIN_FRAMES {
-                warnings.push(format!(
-                    "requested beats duration {d} s is below MiniMax-H3's trained \
-                     {H3_MIN_DURATION_S} s minimum ({H3_MIN_FRAMES} frames); sampling {H3_MIN_FRAMES} frames"
                 ));
                 H3_MIN_FRAMES
             } else {
@@ -1917,6 +1787,11 @@ impl MinimaxH3Request {
             let bounded = est.max(H3_MIN_FRAMES);
             let dur = bounded.div_ceil(H3_FPS).max(1);
             (dur, bounded)
+        } else if is_plate_edit {
+            // Preserve the full input plate duration up to MiniMax-H3's 15 s ceiling when the
+            // caller omits `duration_s` / `num_frames`; `plugin_video_exec` trims to the decoded
+            // plate length so >5 s plates are never silently truncated to 5 s.
+            (H3_MAX_DURATION_S, H3_MAX_FRAMES)
         } else {
             let dur = H3_DEFAULT_DURATION_S;
             let aligned = frames_for_duration(dur).map_err(|e| e.to_string())?;
@@ -2388,6 +2263,8 @@ impl MinimaxH3UpscaleRequest {
             _ => return Err("minimax-h3/upscale request payload must be a JSON object".into()),
         };
 
+        reject_retired_h3_fields(obj)?;
+
         let video_val = obj
             .get("video")
             .or_else(|| obj.get("source_video"))
@@ -2429,7 +2306,7 @@ impl MinimaxH3UpscaleRequest {
             .transpose()?;
         let latents = top_latents.or(shot_latents);
 
-        for field in [Some(payload), obj.get("prompt"), obj.get("instructions")]
+        for field in [Some(payload), obj.get("prompt")]
             .into_iter()
             .flatten()
         {
@@ -2654,7 +2531,7 @@ pub fn resolve_orbit_subject_canvas(subject_w: u32, subject_h: u32) -> CanvasSiz
 pub struct OrbitRequest {
     pub subject: MediaSource,
     pub subject_mention: String,
-    pub instructions: String,
+    pub prompt: String,
     pub loop_mode: OrbitLoopMode,
     pub width: u32,
     pub height: u32,
@@ -2669,13 +2546,10 @@ fn extract_first_prompt_image_ref(
     obj: &serde_json::Map<String, Value>,
     staged: &StagedInputs,
 ) -> std::result::Result<Option<(String, MediaSource)>, String> {
-    let (prefix, val) = if let Some(v) = obj.get("prompt").filter(|v| !v.is_null()) {
-        ("prompt", v)
-    } else if let Some(v) = obj.get("instructions").filter(|v| !v.is_null()) {
-        ("instructions", v)
-    } else {
+    let Some(val) = obj.get("prompt").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
+    let prefix = "prompt";
     let Some(refs_val) = val
         .as_object()
         .and_then(|m| m.get("references"))
@@ -2785,7 +2659,8 @@ impl OrbitRequest {
             .as_object()
             .ok_or_else(|| "orbit request payload must be a JSON object".to_owned())?;
 
-        let instructions = extract_prompt_text_only(obj)?;
+        reject_retired_h3_fields(obj)?;
+        let prompt = extract_prompt_text_only(obj)?;
         let (subject, default_mention) = if let Some(subject_val) = obj
             .get("subject")
             .or_else(|| obj.get("image"))
@@ -2802,7 +2677,7 @@ impl OrbitRequest {
             (ref_src, Some(ref_key))
         } else {
             return Err(
-                "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `instructions.references`)"
+                "orbit requires a subject image (`subject`, `image`, `first_frame`, `reference`, or `prompt.references`)"
                     .to_owned(),
             );
         };
@@ -2901,7 +2776,7 @@ impl OrbitRequest {
         Ok(Self {
             subject,
             subject_mention,
-            instructions,
+            prompt,
             loop_mode,
             width,
             height,
@@ -2961,7 +2836,7 @@ pub fn prepare_orbit_plan(
     let (sw, sh, srgb) = decode_image(&req.subject)?;
     let plan = plan_orbit_turn(
         &req.subject_mention,
-        &req.instructions,
+        &req.prompt,
         &srgb,
         sw as usize,
         sh as usize,
@@ -3106,16 +2981,6 @@ pub fn make_text_encode_video_clip(
 struct MinimaxH3WireRequest {
     #[serde(default)]
     prompt: Option<Value>,
-    #[serde(default)]
-    instructions: Option<Value>,
-    #[serde(default)]
-    summary: Option<Value>,
-    #[serde(default)]
-    beats: Option<Value>,
-    #[serde(default)]
-    soundscape: Option<Value>,
-    #[serde(default)]
-    music: Option<Value>,
     #[serde(default)]
     plate: Option<Value>,
     #[serde(default)]
@@ -3277,8 +3142,6 @@ struct MinimaxH3UpscaleWireRequest {
     #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
-    instructions: Option<Value>,
-    #[serde(default)]
     to: Option<Value>,
     #[serde(default)]
     resolution: Option<Value>,
@@ -3302,8 +3165,6 @@ struct MinimaxH3UpscaleWireRequest {
 #[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct OrbitWireRequest {
-    #[serde(default)]
-    instructions: Option<Value>,
     #[serde(default)]
     prompt: Option<Value>,
     #[serde(default)]
@@ -3351,13 +3212,7 @@ pub fn parse_minimax_h3_wire_request(
     };
 
     if let Some(obj) = normalized.as_object() {
-        for retired in ["guidance_scale", "negative_prompt"] {
-            if obj.contains_key(retired) {
-                return Err(format!(
-                    "minimax-h3 is guidance-distilled and does not support retired field `{retired}`"
-                ));
-            }
-        }
+        reject_retired_h3_fields(obj)?;
     }
 
     if is_orbit_request(application, entrypoint, &normalized) {
@@ -3410,11 +3265,6 @@ const fn wf(name: &'static str) -> InputFieldSpec {
 
 pub const MINIMAX_H3_COMMON_WIRE_FIELDS: &[InputFieldSpec] = &[
     wf("prompt"),
-    wf("instructions"),
-    wf("summary"),
-    wf("beats"),
-    wf("soundscape"),
-    wf("music"),
     wf("plate"),
     wf("edit"),
     wf("edit_mode"),
@@ -3526,7 +3376,6 @@ pub const MINIMAX_H3_UPSCALE_WIRE_FIELDS: &[InputFieldSpec] = &[
     wf("latents"),
     wf("input_latents"),
     wf("prompt"),
-    wf("instructions"),
     wf("to"),
     wf("resolution"),
     wf("strength"),
@@ -3539,7 +3388,6 @@ pub const MINIMAX_H3_UPSCALE_WIRE_FIELDS: &[InputFieldSpec] = &[
 ];
 
 pub const MINIMAX_H3_ORBIT_WIRE_FIELDS: &[InputFieldSpec] = &[
-    wf("instructions"),
     wf("prompt"),
     wf("subject"),
     wf("image"),

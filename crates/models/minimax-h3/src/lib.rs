@@ -145,7 +145,8 @@ pub use runner::{H3BlockProgress, H3ProgressCallback};
 pub use story::{
     KEEP_LOOK_RETENTION, STORY_SECTIONS, STORY_TASKS, SegmentCall, SegmentCallOptions,
     StoryReference, StoryReferenceKind, description_span, encoder_prompt, expand_voices,
-    fl2va_text, name_key, named_in, own_retention, segment_call, unique_names, without_sections,
+    fl2va_text, name_key, named_in, normalize_prompt_headers, own_retention, segment_call,
+    unique_names, without_sections,
 };
 
 use std::collections::BTreeMap;

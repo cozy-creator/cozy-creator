@@ -2614,7 +2614,6 @@ pub fn execute_minimax_h3_on_session(
                 let effective_num_frames = if let Some(ref rexec) = retake_exec {
                     rexec.sample_frames
                 } else if let Some(ref g) = decoded_guide
-                    && (eff_req.plate.is_some() || eff_req.has_ref_anchor)
                     && g.num_frames > 0
                 {
                     let plate_aligned = align_num_frames(g.num_frames as u32)

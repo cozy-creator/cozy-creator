@@ -1463,24 +1463,16 @@ impl ModelRequest for Ltx25RetakeRequest {
     const TARGET: &'static str = "ltx-2.5/retake";
 }
 
-/// Structured field payload for `MinimaxH3EditBeatsItem`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MinimaxH3EditBeatsItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<PromptInput>,
-}
-
-/// Request payload for `minimax-h3/edit`: A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture.
+/// Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3EditRequest {
     pub plate: MediaInput,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<PromptInput>,
-    pub beats: Vec<MinimaxH3EditBeatsItem>,
+    pub prompt: Option<PromptInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turbo: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1521,15 +1513,6 @@ impl ModelRequest for MinimaxH3Fl2vaSegmentRequest {
     const TARGET: &'static str = "minimax-h3/fl2va_segment";
 }
 
-/// Structured field payload for `MinimaxH3GenerateBeatsItem`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct MinimaxH3GenerateBeatsItem {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub duration: Option<i64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<PromptInput>,
-}
-
 /// Structured field payload for `MinimaxH3GeneratePickupTake`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GeneratePickupTake {
@@ -1548,16 +1531,13 @@ pub struct MinimaxH3GeneratePickup {
     pub beats_from: Option<f64>,
 }
 
-/// Request payload for `minimax-h3/generate`: One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
+/// Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MinimaxH3GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<PromptInput>,
-    pub beats: Vec<MinimaxH3GenerateBeatsItem>,
+    pub prompt: Option<PromptInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub soundscape: Option<PromptInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub music: Option<PromptInput>,
+    pub duration_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub aspect_ratio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
