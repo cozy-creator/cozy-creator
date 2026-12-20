@@ -3300,6 +3300,22 @@ impl ExecutorServer {
             &req.payload.0,
         ) {
             Ok(parsed) => {
+                if !matches!(parsed, PreparedRequest::EncodeHiddenStates(_))
+                    && self
+                        .constructions
+                        .get(&req.construction)
+                        .is_some_and(|c| is_encode_only_gemma4_unified(&c.checkpoint))
+                {
+                    return json!({
+                        "reply": "prepare_request",
+                        "ok": false,
+                        "request_id": req.request_id,
+                        "code": "encode_only_checkpoint",
+                        "detail": "this Gemma-4 unified checkpoint (model_type=\"gemma4_unified\", LTX-2.5 diffusion-finetuned text encoder) is encode-only and cannot generate text; use a generative Gemma-4 instruct checkpoint such as google/gemma-4-e2b-it@0.2.0 for prompt enhancement",
+                        "terminal": "refused",
+                        "origin": "request",
+                    });
+                }
                 let features = match &parsed {
                     PreparedRequest::Generate(gen_req) => {
                         let visual_count = gen_req
@@ -4901,6 +4917,26 @@ fn invoke_failure(
             "code": code,
             "message": message.into(),
         },
+    })
+}
+
+/// Returns `true` when `checkpoint` is an encode-only diffusion-finetuned Gemma-4 unified text
+/// encoder (e.g. `igorls/gemma-4-12b-it-heretic-v1-ltx-2.5`, `model_type = "gemma4_unified"`,
+/// `gemma_version = "gemma4-12b-ltx-v1"`). Upstream `Lightricks/LTX-2` fine-tuned its decoder
+/// layers exclusively for video diffusion conditioning, destroying autoregressive LM generation;
+/// only hidden-state extraction is valid on it.
+pub(crate) fn is_encode_only_gemma4_unified(checkpoint: &Checkpoint) -> bool {
+    checkpoint.components().iter().any(|comp| {
+        let model_type = comp.config.get("model_type").and_then(Value::as_str);
+        let text_model_type = comp
+            .config
+            .get("text_config")
+            .and_then(|v| v.get("model_type"))
+            .and_then(Value::as_str);
+        let gemma_version = comp.config.get("gemma_version").and_then(Value::as_str);
+        matches!(model_type, Some("gemma4_unified"))
+            || matches!(text_model_type, Some("gemma4_unified_text"))
+            || gemma_version.is_some_and(|v| v.to_ascii_lowercase().contains("ltx"))
     })
 }
 
@@ -9786,6 +9822,106 @@ mod tests {
             );
             assert_eq!(server.resident_weight_count(), 0);
             assert_eq!(server.resident_vram_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn encode_only_gemma4_unified_refuses_text_generation_but_allows_hidden_states() {
+        use tensorfs::format::{ClassRef, Component, Config, Header};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(dir.path()).expect("open store");
+
+        let make_ck = |comp_name: &str, cfg: Config| -> Checkpoint {
+            let header = Header::new(
+                Vec::new(),
+                None,
+                vec![Component {
+                    name: comp_name.into(),
+                    class: ClassRef::new("transformers", "5", "Gemma4ForConditionalGeneration"),
+                    config: cfg,
+                    tensors: Vec::new(),
+                    assets: BTreeMap::new(),
+                    config_file: None,
+                }],
+                BTreeMap::new(),
+            )
+            .expect("header");
+            let href = store
+                .put_bytes(&header.to_cbor().expect("cbor"))
+                .expect("put header");
+            store.checkpoint(&href).expect("checkpoint")
+        };
+
+        let mut unified_cfg = Config::new();
+        unified_cfg.insert("model_type".into(), json!("gemma4_unified"));
+        unified_cfg.insert("gemma_version".into(), json!("gemma4-12b-ltx-v1"));
+        unified_cfg.insert(
+            "text_config".into(),
+            json!({ "model_type": "gemma4_unified_text" }),
+        );
+        let unified_ck = make_ck("text_encoder", unified_cfg);
+        assert!(is_encode_only_gemma4_unified(&unified_ck));
+
+        let mut e2b_cfg = Config::new();
+        e2b_cfg.insert("model_type".into(), json!("gemma4"));
+        e2b_cfg.insert("text_config".into(), json!({ "model_type": "gemma4_text" }));
+        let e2b_ck = make_ck("model", e2b_cfg);
+        assert!(!is_encode_only_gemma4_unified(&e2b_ck));
+
+        #[cfg(not(feature = "llama"))]
+        {
+            let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
+            server.constructions.insert(
+                "c-ltx-te".into(),
+                LoadedConstruction {
+                    snapshot: "snap-unified".into(),
+                    lora_snapshots: Vec::new(),
+                    weights_fingerprint: "fp-unified".into(),
+                    application: "qwen3_5:app".into(),
+                    store_root: dir.path().to_path_buf(),
+                    checkpoint: unified_ck,
+                    plan: GgufMetadataPlan {
+                        version: 3,
+                        kv: Vec::new(),
+                        tensors: Vec::new(),
+                        tensor_index: BTreeMap::new(),
+                        unbakeable_lora_targets: Vec::new(),
+                    },
+                    weight_bytes: 0,
+                    mmproj_path: None,
+                    mmproj_attached: Arc::new(AtomicBool::new(false)),
+                },
+            );
+
+            let ask_reply = server.on_prepare(PrepareRequest {
+                request_id: "req-ask".into(),
+                construction: "c-ltx-te".into(),
+                entrypoint: "ask".into(),
+                payload: ExecJson(json!({ "prompt": "Sunlit ocean waves" })),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+                project_scope: None,
+            });
+            assert_eq!(ask_reply["ok"], false);
+            assert_eq!(ask_reply["code"], "encode_only_checkpoint");
+
+            let hs_reply = server.on_prepare(PrepareRequest {
+                request_id: "req-hs".into(),
+                construction: "c-ltx-te".into(),
+                entrypoint: "encode_hidden_states".into(),
+                payload: ExecJson(json!({
+                    "prompt": "Sunlit ocean waves",
+                    "gemma4_all_layers": 48,
+                    "dtype": "bf16"
+                })),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+                project_scope: None,
+            });
+            assert_eq!(hs_reply["ok"], true);
         }
     }
 }

@@ -55,6 +55,21 @@ const LLAMA_TOKEN_TYPE_CONTROL: i32 = 3;
 const LLAMA_TOKEN_TYPE_USER_DEFINED: i32 = 4;
 /// `LLAMA_TOKEN_TYPE_UNUSED` (`include/llama.h`).
 const LLAMA_TOKEN_TYPE_UNUSED: i32 = 5;
+/// `LLAMA_TOKEN_TYPE_BYTE` (`include/llama.h`).
+const LLAMA_TOKEN_TYPE_BYTE: i32 = 6;
+
+/// Returns `true` when `token` is a SentencePiece / Gemma-4 byte-fallback token (`<0x00>`..`<0xFF>`),
+/// matching `llama.cpp`'s `LlamaHfVocab::get_token_type` (`^<0x[0-9A-Fa-f]{2}>$`).
+fn is_byte_fallback_token(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 6
+        && b[0] == b'<'
+        && b[1] == b'0'
+        && b[2] == b'x'
+        && b[3].is_ascii_hexdigit()
+        && b[4].is_ascii_hexdigit()
+        && b[5] == b'>'
+}
 
 /// Default Qwen2.5-VL M-RoPE section widths padded to 4 axes (`[T, H, W, 0]`).
 const QWEN25VL_DEFAULT_MROPE_SECTIONS: [i32; 4] = [16, 24, 24, 0];
@@ -183,7 +198,9 @@ fn match_arch_tag(tag: &str) -> Option<HfArch> {
         | "Gemma4TextModel"
         | "Gemma4Model"
         | "gemma4"
-        | "gemma4_text" => Some(HfArch::Gemma4),
+        | "gemma4_text"
+        | "gemma4_unified"
+        | "gemma4_unified_text" => Some(HfArch::Gemma4),
         _ => None,
     }
 }
@@ -1262,6 +1279,8 @@ fn synthesize_tokenizer_kvs(
                 || VISIBLE_REASONING_TOKENS.contains(&raw_tok.as_str())
             {
                 LLAMA_TOKEN_TYPE_USER_DEFINED
+            } else if arch == HfArch::Gemma4 && is_byte_fallback_token(raw_tok) {
+                LLAMA_TOKEN_TYPE_BYTE
             } else if let Some(&is_special) = parsed.added_tokens.get(&i) {
                 if is_special {
                     LLAMA_TOKEN_TYPE_CONTROL
@@ -4119,6 +4138,177 @@ mod tests {
         assert!(plan.tensor("mtp.layers.5.self_attn.q_proj.weight").is_none());
         assert!(plan.tensor("model.mtp.fc.weight").is_none());
         assert!(plan.tensor("v.blk.0.attn_qkv.weight").is_none());
+    }
+
+    #[test]
+    fn synthesizes_gemma4_e2b_ple_double_wide_mlp_audio_skip_and_byte_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let mut chunk = Vec::new();
+        let mut tensors = Vec::new();
+
+        // Gemma-4-E2B-it layout: 3 layers (layer 0 SWA, layer 1 full, layer 2 SWA shared-KV with
+        // double-wide MLP), Per-Layer Embeddings (`hidden_size_per_layer_input = 8`), plus 0D
+        // audio/vision clamp tensors that must be excluded without failing shape validation.
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens.weight", vec![10, 32], 0.25);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.embed_tokens_per_layer.weight", vec![10, 24], 0.125);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.per_layer_model_projection.weight", vec![24, 32], 0.125);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.per_layer_projection_norm.weight", vec![8], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.language_model.norm.weight", vec![32], 1.0);
+        for (i, ff) in [(0usize, 64u64), (1usize, 64u64), (2usize, 128u64)] {
+            let p = format!("model.language_model.layers.{i}");
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.input_layernorm.weight"), vec![32], 1.0);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.mlp.gate_proj.weight"), vec![ff, 32], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.per_layer_input_gate.weight"), vec![8, 32], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.per_layer_projection.weight"), vec![32, 8], 0.1);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.post_per_layer_input_norm.weight"), vec![32], 1.0);
+            push_plain_bf16(&mut chunk, &mut tensors, &format!("{p}.layer_scalar"), vec![1], 1.0);
+        }
+        // Multimodal audio/vision tower tensors including 0D scalar clamp tensors (present in E2B).
+        push_plain_bf16(&mut chunk, &mut tensors, "model.audio_tower.layers.11.feed_forward1.ffw_layer_1.input_max", vec![], 1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.audio_tower.layers.0.self_attn.q_proj.weight", vec![16, 16], 0.5);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.vision_tower.encoder.layers.0.mlp.down_proj.input_min", vec![], -1.0);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.embed_audio.embedding_projection.weight", vec![32, 16], 0.5);
+        push_plain_bf16(&mut chunk, &mut tensors, "model.embed_vision.embedding_projection.weight", vec![32, 16], 0.5);
+        let chunk_ref = store.put_bytes(&chunk).unwrap();
+
+        let tok_json = serde_json::to_vec(&json!({
+            "model": {
+                "type": "BPE",
+                "byte_fallback": true,
+                "vocab": {
+                    "<pad>": 0,
+                    "<eos>": 1,
+                    "<bos>": 2,
+                    "<0x0A>": 3,
+                    "<0xFF>": 4,
+                    "<|channel>": 5,
+                    "<channel|>": 6,
+                    "<turn|>": 7,
+                    "▁hello": 8
+                },
+                "merges": []
+            },
+            "added_tokens": [
+                { "id": 0, "content": "<pad>", "special": true },
+                { "id": 1, "content": "<eos>", "special": true },
+                { "id": 2, "content": "<bos>", "special": true },
+                { "id": 5, "content": "<|channel>", "special": true },
+                { "id": 6, "content": "<channel|>", "special": true },
+                { "id": 7, "content": "<turn|>", "special": true }
+            ]
+        }))
+        .unwrap();
+        let mut assets = BTreeMap::new();
+        assets.insert("tokenizer.json".into(), store.put_bytes(&tok_json).unwrap());
+
+        let mut config = Config::new();
+        config.insert("architectures".into(), json!(["Gemma4ForConditionalGeneration"]));
+        config.insert("model_type".into(), json!("gemma4"));
+        config.insert(
+            "text_config".into(),
+            json!({
+                "model_type": "gemma4_text",
+                "hidden_size": 32,
+                "hidden_size_per_layer_input": 8,
+                "intermediate_size": 64,
+                "max_position_embeddings": 131072,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
+                "num_global_key_value_heads": null,
+                "head_dim": 8,
+                "global_head_dim": 16,
+                "num_hidden_layers": 3,
+                "num_kv_shared_layers": 1,
+                "use_double_wide_mlp": true,
+                "sliding_window": 512,
+                "final_logit_softcapping": 30.0,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 10,
+                "layer_types": ["sliding_attention", "full_attention", "sliding_attention"],
+                "rope_parameters": {
+                    "full_attention": {
+                        "rope_type": "proportional",
+                        "partial_rotary_factor": 0.25,
+                        "rope_theta": 1000000.0
+                    },
+                    "sliding_attention": {
+                        "rope_theta": 10000.0,
+                        "rope_type": "default"
+                    }
+                }
+            }),
+        );
+        let header = Header::new(
+            vec![chunk_ref],
+            None,
+            vec![Component {
+                name: "model".into(),
+                class: ClassRef::new("transformers", "5.5.0.dev0", "Gemma4ForConditionalGeneration"),
+                config,
+                tensors,
+                assets,
+                config_file: None,
+            }],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let ck = store
+            .checkpoint(&store.put_bytes(&header.to_cbor().unwrap()).unwrap())
+            .unwrap();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model"))
+            .expect("gemma4-e2b-it plan with PLE + audio_tower skip");
+
+        // Audio and vision tower tensors (including 0D scalars) must be excluded cleanly.
+        assert!(plan.tensor("model.audio_tower.layers.11.feed_forward1.ffw_layer_1.input_max").is_none());
+        assert!(plan.tensor("model.audio_tower.layers.0.self_attn.q_proj.weight").is_none());
+        assert!(plan.tensor("model.vision_tower.encoder.layers.0.mlp.down_proj.input_min").is_none());
+
+        // All 6 Gemma-4 PLE tensors must map to their exact `llama.cpp` `gemma4.cpp` names & shapes.
+        assert_eq!(plan.tensor("per_layer_token_embd.weight").expect("ple tok").ne, vec![24, 10]);
+        assert_eq!(plan.tensor("per_layer_model_proj.weight").expect("ple proj").ne, vec![32, 24]);
+        let ple_norm = plan.tensor("per_layer_proj_norm.weight").expect("ple proj norm");
+        assert_eq!(ple_norm.ne, vec![8]);
+        assert_eq!(ple_norm.ggml_type_name, "f32");
+        assert_eq!(plan.tensor("blk.0.inp_gate.weight").expect("inp_gate").ne, vec![32, 8]);
+        assert_eq!(plan.tensor("blk.0.proj.weight").expect("proj").ne, vec![8, 32]);
+        let post_norm = plan.tensor("blk.0.post_norm.weight").expect("post_norm");
+        assert_eq!(post_norm.ne, vec![32]);
+        assert_eq!(post_norm.ggml_type_name, "f32");
+
+        // Double-wide MLP on shared-KV layer + scalar head_count_kv + PLE hparam KVs.
+        assert_eq!(
+            kv_get(&plan, "gemma4.feed_forward_length"),
+            &GgufValue::Array {
+                elem_type: GgufScalarType::Uint32,
+                values: vec![
+                    GgufValue::Uint32(64),
+                    GgufValue::Uint32(64),
+                    GgufValue::Uint32(128),
+                ],
+            }
+        );
+        assert_eq!(kv_get(&plan, "gemma4.attention.head_count_kv"), &GgufValue::Uint32(1));
+        assert_eq!(kv_get(&plan, "gemma4.attention.shared_kv_layers"), &GgufValue::Uint32(1));
+        assert_eq!(kv_get(&plan, "gemma4.embedding_length_per_layer_input"), &GgufValue::Uint32(8));
+
+        // Byte-fallback tokens `<0xXX>` must be `LLAMA_TOKEN_TYPE_BYTE` (6), visible channel tags
+        // `USER_DEFINED` (4), turn delimiter `CONTROL` (3), normal word `NORMAL` (1).
+        match kv_get(&plan, "tokenizer.ggml.token_type") {
+            GgufValue::Array {
+                elem_type: GgufScalarType::Int32,
+                values,
+            } => {
+                assert_eq!(values[3], GgufValue::Int32(LLAMA_TOKEN_TYPE_BYTE));
+                assert_eq!(values[4], GgufValue::Int32(LLAMA_TOKEN_TYPE_BYTE));
+                assert_eq!(values[5], GgufValue::Int32(LLAMA_TOKEN_TYPE_USER_DEFINED));
+                assert_eq!(values[6], GgufValue::Int32(LLAMA_TOKEN_TYPE_USER_DEFINED));
+                assert_eq!(values[7], GgufValue::Int32(LLAMA_TOKEN_TYPE_CONTROL));
+                assert_eq!(values[8], GgufValue::Int32(LLAMA_TOKEN_TYPE_NORMAL));
+                assert_eq!(values[9], GgufValue::Int32(LLAMA_TOKEN_TYPE_UNUSED));
+            }
+            other => panic!("unexpected token_type KV: {other:?}"),
+        }
     }
 }
 

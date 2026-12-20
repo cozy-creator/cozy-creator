@@ -669,7 +669,7 @@ pub(crate) fn write_gguf_string(s: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(s.as_bytes());
 }
 
-/// Returns `true` when `key` belongs strictly to a multimodal vision encoder / projector
+/// Returns `true` when `key` belongs strictly to a multimodal vision/audio encoder or projector
 /// (handled by [`crate::mmproj`] / `libmtmd`, never required by `llama_model`'s text graph).
 pub(crate) fn is_vision_only_tensor_key(key: &str) -> bool {
     key.starts_with("model.visual.")
@@ -678,6 +678,10 @@ pub(crate) fn is_vision_only_tensor_key(key: &str) -> bool {
         || key.starts_with("vision_tower.")
         || key.starts_with("model.vision_model.")
         || key.starts_with("vision_model.")
+        || key.starts_with("model.audio_tower.")
+        || key.starts_with("audio_tower.")
+        || key.starts_with("model.audio_model.")
+        || key.starts_with("audio_model.")
         || key.starts_with("model.multi_modal_projector.")
         || key.starts_with("multi_modal_projector.")
         || key.starts_with("model.embed_vision.")
