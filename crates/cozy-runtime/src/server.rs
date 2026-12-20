@@ -12585,13 +12585,9 @@ mod tests {
     #[test]
     fn embedded_builtin_manifests_match_every_strassen_plugin_family_one_to_one() {
         // Exhaustively verify two-way parity between built-in Strassen `ModelPlugin`s registered in
-        // `PluginRegistry` and embedded `api::builtins` manifests (excluding `_/steppe-h3-video`,
-        // which is an internal latent-upscaler helper plugin embedded inside `minimax-h3`/`hy-nomas`).
+        // `PluginRegistry` and embedded `api::builtins` manifests.
         let reg = crate::plugin_host::PluginRegistry::default_builtin();
         for spec in reg.specs() {
-            if spec.id == "_/steppe-h3-video" {
-                continue;
-            }
             let expected_slug = spec.family;
             let matches: Vec<_> = api::builtins::all()
                 .iter()
@@ -14033,6 +14029,7 @@ mod tests {
     fn enforce_host_ram_budget_excluding_protects_incoming_runner_and_prewarm_slabs() {
         use crate::warm_cache::WarmRunnerKey;
 
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("flux2-exclude.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();
@@ -14162,6 +14159,7 @@ mod tests {
     fn enforce_host_ram_budget_subtracts_freed_pinned_and_preserves_warm_runners() {
         use crate::warm_cache::WarmRunnerKey;
 
+        let _budget_guard = crate::worker_state::lock_global_pinned_host_budget_for_test();
         let dir = tempfile::tempdir().unwrap();
         let header_path = dir.path().join("flux2-pinned-trim.cozytensors");
         fs::write(&header_path, build_synthetic_flux2_header_cbor()).unwrap();

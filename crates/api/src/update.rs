@@ -295,7 +295,8 @@ pub async fn install(
     let new = unpack(release, archive, binary).map_err(|e| unwritable(binary, "unpack the update next to", e))?;
     drop(part);
     let version = &release.version;
-    let runs = std::process::Command::new(&new).arg("--version").output().map_err(|e| local("run the new binary", e))?;
+    let runs = run_staged_command(std::process::Command::new(&new).arg("--version"))
+        .map_err(|e| local("run the new binary", e))?;
     if !runs.status.success() || String::from_utf8_lossy(&runs.stdout).trim() != format!("cozy {version}") {
         return Err(Error::new(
             Kind::Validation,
@@ -530,9 +531,7 @@ where
     let new = stage_binary(downloaded, binary)
         .map_err(|e| unwritable(binary, "stage the update next to", e))?;
     let version = &release.version;
-    let runs = std::process::Command::new(&new)
-        .arg("--version")
-        .output()
+    let runs = run_staged_command(std::process::Command::new(&new).arg("--version"))
         .map_err(|e| local("run the new binary", e))?;
     if !runs.status.success()
         || String::from_utf8_lossy(&runs.stdout).trim() != format!("cozy {version}")
@@ -623,10 +622,11 @@ where
         return Ok(StagedKernels::empty());
     }
 
-    let pins_out = std::process::Command::new(candidate_binary)
+    let mut pins_cmd = std::process::Command::new(candidate_binary);
+    pins_cmd
         .args(["__cozy_runtime", "--print-kernel-pins"])
-        .stdin(std::process::Stdio::null())
-        .output()
+        .stdin(std::process::Stdio::null());
+    let pins_out = run_staged_command(&mut pins_cmd)
         .map_err(|e| local("query kernel pins from the new cozy binary", e))?;
     if !pins_out.status.success() {
         let stderr = String::from_utf8_lossy(&pins_out.stderr);
@@ -1241,8 +1241,7 @@ fn validate_pinned_kernel_file(
             cmd.env(var, joined);
         }
     }
-    let out = cmd
-        .output()
+    let out = run_staged_command(&mut cmd)
         .map_err(|e| local("probe staged kernel sidecar ABI", e))?;
     if !out.status.success() {
         return Err(Error::new(
@@ -1305,6 +1304,26 @@ fn part_file(folder: &Path, sha256: &str) -> io::Result<tempfile::TempPath> {
         .suffix(".part")
         .tempfile_in(folder)?
         .into_temp_path())
+}
+
+/// Executes a freshly staged binary, retrying transient Linux `ETXTBSY` (`ExecutableFileBusy`)
+/// caused by a concurrent thread forking a subprocess before `O_CLOEXEC` closes the staging fd.
+fn run_staged_command(cmd: &mut std::process::Command) -> io::Result<std::process::Output> {
+    const MAX_ETXTBSY_RETRIES: usize = 20;
+    const ETXTBSY_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(5);
+    for attempt in 0..=MAX_ETXTBSY_RETRIES {
+        match cmd.output() {
+            Ok(out) => return Ok(out),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt < MAX_ETXTBSY_RETRIES =>
+            {
+                std::thread::sleep(ETXTBSY_RETRY_BACKOFF);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
 }
 
 fn local(op: &str, error: io::Error) -> Error {
