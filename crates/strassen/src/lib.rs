@@ -86,7 +86,7 @@ pub mod scheduler {
     }
 }
 pub mod toolkit;
-pub use toolkit::{diffusion, graph_cache, noise, plan};
+pub use toolkit::{diffusion, graph_cache, noise, plan, quant_cache};
 pub use v1::{
     adapter, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor, weights,
     yield_gate,

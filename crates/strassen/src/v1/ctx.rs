@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
 use crate::toolkit::plan::{DynamicBound, StepVerificationReport, StepVerifier, VerificationFailure};
+use crate::toolkit::quant_cache::QuantActCache;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
     Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
@@ -146,6 +147,10 @@ struct ScratchState {
     frozen: bool,
     step_index: u64,
     next_epoch: u64,
+    reset_epoch: u64,
+    next_write_version: u64,
+    base_write_version: u64,
+    write_spans: Vec<(usize, usize, u64)>,
     alloc_count: u64,
     scope_entries: u64,
     frames: Vec<ScopeFrame>,
@@ -157,6 +162,7 @@ struct ScratchState {
 pub(crate) struct ScratchEpochTracker {
     arena_id: u64,
     base_device_ptr: AtomicU64,
+    quant_act_cache: QuantActCache,
     state: Mutex<ScratchState>,
 }
 
@@ -169,6 +175,26 @@ impl ScratchEpochTracker {
     #[inline]
     pub(crate) fn base_device_ptr(&self) -> u64 {
         self.base_device_ptr.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn write_version_for_range(&self, start: usize, end: usize) -> u64 {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.write_spans.iter().filter(|&&(s, e, _)| s < end && start < e).map(|&(_, _, v)| v).fold(st.base_write_version, u64::max)
+    }
+
+    pub(crate) fn bump_write_version_range(&self, start: usize, end: usize) -> u64 {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.next_write_version += 1;
+        let ver = st.next_write_version;
+        if let Some(slot) = st.write_spans.iter_mut().find(|(s, e, _)| *s == start && *e == end) {
+            slot.2 = ver;
+        } else if st.write_spans.len() >= 256 {
+            st.base_write_version = ver;
+            st.write_spans.clear();
+        } else {
+            st.write_spans.push((start, end, ver));
+        }
+        ver
     }
 }
 
@@ -203,6 +229,10 @@ impl ScratchArena {
             frozen: false,
             step_index: 0,
             next_epoch: 2,
+            reset_epoch: 0,
+            next_write_version: 0,
+            base_write_version: 0,
+            write_spans: Vec::new(),
             alloc_count: 0,
             scope_entries: 0,
             frames: vec![ScopeFrame {
@@ -214,6 +244,7 @@ impl ScratchArena {
             inner: Arc::new(ScratchEpochTracker {
                 arena_id,
                 base_device_ptr: AtomicU64::new(0),
+                quant_act_cache: QuantActCache::new(),
                 state: Mutex::new(state),
             }),
         }
@@ -241,21 +272,35 @@ impl ScratchArena {
         self.set_base_device_ptr(ptr);
     }
 
-    /// Reset the bump cursor to `0` for the next denoising step, invalidating all scratch
-    /// epochs from the previous step while preserving capacity and high-water statistics.
-    pub fn begin_step(&self) -> u64 {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.step_index += 1;
-        st.cursor = 0;
-        let root_epoch = st.next_epoch;
-        st.next_epoch += 1;
-        st.frames.clear();
-        st.frames.push(ScopeFrame {
-            epoch: root_epoch,
-            mark_bytes: 0,
-        });
-        st.step_index
+    fn reset_state(&self, advance_step: bool) -> u64 {
+        let out = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if advance_step { st.step_index += 1; }
+            st.cursor = 0;
+            st.reset_epoch += 1;
+            st.write_spans.clear();
+            st.base_write_version = st.next_write_version;
+            let root_epoch = st.next_epoch;
+            st.next_epoch += 1;
+            st.frames.clear();
+            st.frames.push(ScopeFrame { epoch: root_epoch, mark_bytes: 0 });
+            if advance_step { st.step_index } else { st.reset_epoch }
+        };
+        self.inner.quant_act_cache.clear();
+        out
     }
+
+    /// Reset bump cursor to `0` for the next denoising step, invalidating prior epochs & `QuantActCache`.
+    pub fn begin_step(&self) -> u64 { self.reset_state(true) }
+
+    /// Reset bump cursor to `0`, invalidate prior epochs, and clear `QuantActCache` without advancing `step_index`.
+    pub fn reset_scratch(&self) -> u64 { self.reset_state(false) }
+
+    #[inline]
+    pub(crate) fn quant_act_cache(&self) -> &QuantActCache { &self.inner.quant_act_cache }
+    pub fn current_epoch(&self) -> u64 { self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).frames.last().map_or(0, |f| f.epoch) }
+    pub fn has_active_scope(&self) -> bool { self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).frames.len() > 1 }
+    pub fn reset_epoch(&self) -> u64 { self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).reset_epoch }
 
     /// Bump-allocate `byte_len` bytes aligned to [`SCRATCH_ALIGN`].
     ///
@@ -441,11 +486,21 @@ impl Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = st.frames.iter().rposition(|f| f.epoch == self.epoch) {
-            let mark = st.frames[pos].mark_bytes;
-            st.frames.truncate(pos);
-            st.cursor = mark;
+        let rewound = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.frames.iter().rposition(|f| f.epoch == self.epoch) {
+                let mark = st.frames[pos].mark_bytes;
+                st.frames.truncate(pos);
+                st.cursor = mark;
+                st.reset_epoch += 1;
+                st.write_spans.retain(|&(s, _, _)| s < mark);
+                true
+            } else {
+                false
+            }
+        };
+        if rewound {
+            self.inner.quant_act_cache.invalidate_scratch_epoch(self.epoch);
         }
     }
 }
@@ -753,6 +808,20 @@ impl StepCtx {
         step
     }
 
+    /// Reset scratch bump cursor to `0`, invalidate all prior scratch epochs, and clear
+    /// [`QuantActCache`] cleanly without incrementing `step_index`.
+    pub fn reset_scratch(&self) -> u64 {
+        let epoch = self.scratch.reset_scratch();
+        self.record_timeline_event("reset_scratch", None);
+        epoch
+    }
+
+    /// Write-versioned quantized activation cache scoped to this [`StepCtx`].
+    #[inline]
+    pub fn quant_act_cache(&self) -> &QuantActCache {
+        self.scratch.quant_act_cache()
+    }
+
     /// Fence any pending GPU work on this context's compute stream and release idle
     /// `ScratchUseGuard` leases and auto-pinned weight regions while preserving the fixed-VA
     /// scratch reservation.
@@ -910,6 +979,9 @@ impl StepCtx {
     }
     #[inline]
     pub(crate) fn enter_verified_op<'a>(&'a self, op_name: &str, outputs: &[&Tensor]) -> VerifiedOpGuard<'a> {
+        for t in outputs {
+            t.bump_write_version();
+        }
         if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
         let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
         let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
@@ -930,6 +1002,9 @@ impl StepCtx {
     #[cfg(feature = "cuda")]
     #[inline]
     pub(crate) fn record_verified_op(&self, op_name: &str, outputs: &[&Tensor]) {
+        for t in outputs {
+            t.bump_write_version();
+        }
         if !self.verifier_active.load(Ordering::Relaxed) || self.verifier_op_depth.load(Ordering::Acquire) != 0 { return; }
         let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
         let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
@@ -1096,28 +1171,18 @@ impl StepCtx {
                             return Err(err);
                         }
                     };
-                    let next_slot = match cuda.graph_slot_for(
-                        (st.slot_namespace, st.block_id, st.phase_id, st.next_seg_idx),
+                    let protected: Vec<usize> = st.slot_leases.iter().map(|l| l.slot_idx).collect();
+                    let next_lease = match cuda.graph_slot_for(
+                        (st.slot_namespace, st.block_id, st.phase_id, st.next_seg_idx, st.structural_fp),
                         &st.owner,
+                        &protected,
                     ) {
-                        Ok(s) => s,
-                        Err(err) => {
-                            self.capturing.store(false, Ordering::Release);
-                            st.failed = true;
-                            return Err(err);
-                        }
+                        Ok(l) => l,
+                        Err(err) => { self.capturing.store(false, Ordering::Release); st.failed = true; return Err(err); }
                     };
-                    match cuda.begin_capture_segment(next_slot) {
-                        Ok(guard) => {
-                            st.varena_guard = guard;
-                            st.current_slot = Some(next_slot);
-                            st.segment_open = true;
-                        }
-                        Err(seg_err) => {
-                            self.capturing.store(false, Ordering::Release);
-                            st.failed = true;
-                            return Err(seg_err.into_error());
-                        }
+                    match cuda.begin_capture_segment(next_lease.slot_idx) {
+                        Ok(guard) => { st.varena_guard = guard; st.slot_leases.push(next_lease); st.current_slot = Some(next_lease.slot_idx); st.segment_open = true; }
+                        Err(seg_err) => { self.capturing.store(false, Ordering::Release); st.failed = true; return Err(seg_err.into_error()); }
                     }
                 } else {
                     st.current_slot = None;
@@ -1431,7 +1496,9 @@ impl StepCtx {
             )));
         }
         self.record_host_transfer();
-        self.engine.upload_into_tensor_bytes(dst, data)
+        self.engine.upload_into_tensor_bytes(dst, data)?;
+        dst.bump_write_version();
+        Ok(())
     }
 
     /// Update an existing persistent FP32 tensor in-place from an `f32` slice (preserving its VA
@@ -1457,7 +1524,9 @@ impl StepCtx {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.record_host_transfer();
-        self.engine.upload_into_persistent(dst, &bytes)
+        self.engine.upload_into_persistent(dst, &bytes)?;
+        dst.bump_write_version();
+        Ok(())
     }
 
     /// Update an existing persistent BF16 tensor in-place from an `f32` slice; rejected loudly
@@ -1481,7 +1550,9 @@ impl StepCtx {
         self.reject_if_capturing("upload_bytes_into")?;
         dst.validate_live()?;
         self.record_host_transfer();
-        self.engine.upload_into_tensor_bytes(dst, data)
+        self.engine.upload_into_tensor_bytes(dst, data)?;
+        dst.bump_write_version();
+        Ok(())
     }
 
     /// Download a tensor's contiguous bytes from GPU or CPU storage; rejected loudly while CUDA

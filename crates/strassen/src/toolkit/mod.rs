@@ -11,6 +11,8 @@
 //!   declared [`plan::DynamicBound`]s -> [`plan::DevicePrepPlan`].
 //! - [`graph_cache`]: Complete structural [`graph_cache::GraphKey`] and bounded-LRU RAII
 //!   [`graph_cache::GraphCache`] (`cr-416`) whose owner handles immediately release slots on drop.
+//! - [`quant_cache`]: Write-versioned 8-slot inline [`quant_cache::QuantActCache`] (`cr-416`)
+//!   wired live into `StepCtx` and `Linear` for shared quantized activations.
 
 #![forbid(unsafe_code)]
 
@@ -18,3 +20,4 @@ pub mod diffusion;
 pub mod graph_cache;
 pub mod noise;
 pub mod plan;
+pub mod quant_cache;

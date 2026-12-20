@@ -13,9 +13,13 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
+use crate::toolkit::graph_cache::{GraphKey as StructuralGraphKey, quant_policy_hash};
 use crate::v1::ctx::{ScratchArena, StepCtx};
-use crate::v1::engine::Engine;
+use crate::v1::engine::{Engine, GraphSlotLease};
 use crate::{Error, Result};
+
+/// Default bounded-LRU entry cap for [`StepGraph`] when not overridden via [`StepGraph::with_capacity`].
+pub const DEFAULT_STEP_GRAPH_MAX_ENTRIES: usize = 1024;
 
 /// Unique capture key for one per-block (or sub-phase) CUDA graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -87,6 +91,8 @@ pub struct GraphStats {
     pub invalidations: u64,
     #[serde(default)]
     pub capture_fallbacks: u64,
+    #[serde(default)]
+    pub lru_evictions: u64,
 }
 
 /// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
@@ -141,8 +147,11 @@ pub(crate) struct ActiveCaptureState {
     pub(crate) owner: Weak<()>,
     pub(crate) block_id: usize,
     pub(crate) phase_id: u16,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) structural_fp: u64,
     pub(crate) next_seg_idx: u16,
     pub(crate) current_slot: Option<usize>,
+    pub(crate) slot_leases: Vec<GraphSlotLease>,
     pub(crate) segment_open: bool,
     pub(crate) failed: bool,
     pub(crate) segments: Vec<GraphSegment>,
@@ -198,16 +207,48 @@ impl Drop for ReplayFreezeGuard {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CtxStructuralSig {
+    scratch_gen: u64, scratch_arena_id: u64, scratch_base_ptr: u64,
+    lora_epoch: u64, quant_policy_hash: u64, comm_gen: u64, ordered_physical_ranks: Vec<u32>,
+}
+
+impl CtxStructuralSig {
+    fn from_ctx(ctx: &StepCtx) -> Self {
+        let (comm_gen, ordered_physical_ranks) = ctx.dist().map_or((0, vec![0]), |pg| (pg.comm_generation(), pg.ordered_physical_ranks().to_vec()));
+        Self {
+            scratch_gen: ctx.engine().graph_scratch_generation(),
+            scratch_arena_id: ctx.scratch().arena_id(),
+            scratch_base_ptr: ctx.sync_scratch_base_device_ptr(),
+            lora_epoch: ctx.loras().fingerprint(),
+            quant_policy_hash: quant_policy_hash(ctx.quant_policy()),
+            comm_gen, ordered_physical_ranks,
+        }
+    }
+    fn fingerprint(&self) -> u64 {
+        let mix = |mut h: u64, b: &[u8]| { for &x in b { h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3); } h };
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for v in [self.scratch_gen, self.scratch_arena_id, self.scratch_base_ptr, self.lora_epoch, self.quant_policy_hash, self.comm_gen, self.ordered_physical_ranks.len() as u64] {
+            h = mix(h, &v.to_le_bytes());
+        }
+        for &r in &self.ordered_physical_ranks { h = mix(h, &r.to_le_bytes()); }
+        h
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StepGraphSlot { BlockPhase(usize, u16), Structural(Box<StructuralGraphKey>) }
+
 #[derive(Debug, Clone)]
 struct GraphEntry {
     geometry_hash: u64,
-    scratch_gen: u64,
-    scratch_arena_id: u64,
-    scratch_base_ptr: u64,
+    ctx_sig: CtxStructuralSig,
     state: GraphState,
     cursor_start: usize,
     cursor_end: usize,
     replays: u64,
+    last_used_tick: u64,
+    slot_leases: Vec<GraphSlotLease>,
     segments: Vec<GraphSegment>,
     segment_cursors: Vec<usize>,
     captured_ops: crate::v1::telemetry::CapturedKernelOps,
@@ -227,13 +268,14 @@ struct CaptureGuard {
 }
 
 impl CaptureGuard {
-    #[cfg_attr(test, allow(clippy::too_many_arguments))]
+    #[allow(clippy::too_many_arguments)]
     fn enter(
         ctx: &StepCtx,
         slot_namespace: u16,
         owner: Weak<()>,
         block_id: usize,
         phase_id: u16,
+        structural_fp: u64,
         #[cfg(test)] fail_begin_for_test: Option<(String, bool)>,
         #[cfg(test)] fail_finish_for_test: Option<(String, bool)>,
         #[cfg(test)] fail_no_graph_seg_for_test: Option<(String, bool)>,
@@ -264,17 +306,21 @@ impl CaptureGuard {
         }
 
         #[cfg(feature = "cuda")]
-        let (current_slot, varena_guard) = if engine.is_cuda() {
+        let (current_slot, slot_leases, varena_guard) = if engine.is_cuda() {
             let begin_res = (|| -> std::result::Result<_, CaptureSegmentError> {
                 let cuda = engine.cuda_inner().map_err(CaptureSegmentError::Fatal)?;
-                let slot = cuda
-                    .graph_slot_for((slot_namespace, block_id, phase_id, 0), &owner)
+                let lease = cuda
+                    .graph_slot_for(
+                        (slot_namespace, block_id, phase_id, 0, structural_fp),
+                        &owner,
+                        &[],
+                    )
                     .map_err(CaptureSegmentError::Fatal)?;
-                let guard = cuda.begin_capture_segment(slot)?;
-                Ok((slot, guard))
+                let guard = cuda.begin_capture_segment(lease.slot_idx)?;
+                Ok((lease, guard))
             })();
             match begin_res {
-                Ok((slot, guard)) => (Some(slot), guard),
+                Ok((lease, guard)) => (Some(lease.slot_idx), vec![lease], guard),
                 Err(err) => {
                     capturing.store(false, Ordering::Release);
                     scratch.unfreeze();
@@ -282,10 +328,10 @@ impl CaptureGuard {
                 }
             }
         } else {
-            (None, None)
+            (None, Vec::new(), None)
         };
         #[cfg(not(feature = "cuda"))]
-        let current_slot: Option<usize> = None;
+        let (current_slot, slot_leases): (Option<usize>, Vec<GraphSlotLease>) = (None, Vec::new());
 
         {
             let mut slot = active_capture.lock().unwrap_or_else(|e| e.into_inner());
@@ -294,8 +340,10 @@ impl CaptureGuard {
                 owner,
                 block_id,
                 phase_id,
+                structural_fp,
                 next_seg_idx: 0,
                 current_slot,
+                slot_leases,
                 segment_open: true,
                 failed: false,
                 segments: Vec::new(),
@@ -356,7 +404,7 @@ impl CaptureGuard {
         mut self,
         cursor_start: usize,
         cursor_end: usize,
-    ) -> std::result::Result<(Vec<GraphSegment>, Vec<usize>), CaptureSegmentError> {
+    ) -> std::result::Result<(Vec<GraphSegment>, Vec<usize>, Vec<GraphSlotLease>), CaptureSegmentError> {
         let state = {
             let mut slot = self.active_capture.lock().unwrap_or_else(|e| e.into_inner());
             slot.take()
@@ -453,7 +501,7 @@ impl CaptureGuard {
                     Ok(()) => {
                         st.segments.push(GraphSegment::Graph(Some(slot_idx)));
                         st.segment_cursors.push(cursor_end);
-                        return Ok((st.segments, st.segment_cursors));
+                        return Ok((st.segments, st.segment_cursors, st.slot_leases));
                     }
                     Err(CaptureSegmentError::RecoverableCapture(err)) if !had_prior_segments => {
                         return Err(CaptureSegmentError::RecoverableCapture(err));
@@ -471,7 +519,7 @@ impl CaptureGuard {
         self.finished = true;
         self.capturing.store(false, Ordering::Release);
         self.scratch.unfreeze();
-        Ok((st.segments, st.segment_cursors))
+        Ok((st.segments, st.segment_cursors, st.slot_leases))
     }
 }
 
@@ -502,13 +550,15 @@ impl Drop for CaptureGuard {
     }
 }
 
-/// Safe, zero-unsafe per-block capture/replay coordinator.
+/// Safe, zero-unsafe bounded-LRU per-block / structural capture/replay coordinator.
 #[derive(Debug, Clone)]
 pub struct StepGraph {
     enabled: bool,
     slot_namespace: u16,
+    max_entries: usize,
+    lru_tick: u64,
     owner: Arc<()>,
-    entries: HashMap<(usize, u16), GraphEntry>,
+    entries: HashMap<StepGraphSlot, GraphEntry>,
     stats: GraphStats,
     #[cfg(test)]
     fail_next_begin_capture_for_test: Option<(String, bool)>,
@@ -527,104 +577,48 @@ impl Default for StepGraph {
 impl StepGraph {
     /// Construct a new `StepGraph` (`enabled = false` bypasses capture/replay cleanly).
     pub fn new(enabled: bool) -> Self {
-        Self::with_slot_namespace(enabled, 0)
+        Self::with_slot_namespace_and_capacity(enabled, 0, DEFAULT_STEP_GRAPH_MAX_ENTRIES)
     }
 
-    /// Construct a new `StepGraph` in an explicit engine-level slot namespace so multiple
-    /// live `StepGraph` instances can coexist on the same `Engine` without colliding on
-    /// `(block_id, phase_id, seg_idx)`.
-    pub fn with_slot_namespace(enabled: bool, slot_namespace: u16) -> Self {
+    pub fn with_capacity(enabled: bool, max_entries: usize) -> Self { Self::with_slot_namespace_and_capacity(enabled, 0, max_entries) }
+    pub fn with_slot_namespace(enabled: bool, slot_namespace: u16) -> Self { Self::with_slot_namespace_and_capacity(enabled, slot_namespace, DEFAULT_STEP_GRAPH_MAX_ENTRIES) }
+    pub fn with_slot_namespace_and_capacity(enabled: bool, slot_namespace: u16, max_entries: usize) -> Self {
         Self {
             enabled,
             slot_namespace,
+            max_entries: max_entries.max(1),
+            lru_tick: 0,
             owner: Arc::new(()),
             entries: HashMap::new(),
             stats: GraphStats::default(),
-            #[cfg(test)]
-            fail_next_begin_capture_for_test: None,
-            #[cfg(test)]
-            fail_next_capture_finish_for_test: None,
-            #[cfg(test)]
-            fail_next_no_graph_seg_for_test: None,
+            #[cfg(test)] fail_next_begin_capture_for_test: None,
+            #[cfg(test)] fail_next_capture_finish_for_test: None,
+            #[cfg(test)] fail_next_no_graph_seg_for_test: None,
         }
     }
-
-    /// Engine-level slot namespace assigned to this `StepGraph`.
-    #[inline]
-    pub fn slot_namespace(&self) -> u16 {
-        self.slot_namespace
-    }
+    #[inline] pub fn slot_namespace(&self) -> u16 { self.slot_namespace }
+    #[inline] pub fn max_entries(&self) -> usize { self.max_entries }
 
     #[cfg(test)]
-    pub(crate) fn resolve_slot_for_test(
-        &self,
-        table: &mut crate::v1::engine::GraphSlotTable,
-        block_id: usize,
-        phase_id: u16,
-        seg_idx: u16,
-    ) -> Result<usize> {
+    pub(crate) fn resolve_slot_for_test(&self, table: &mut crate::v1::engine::GraphSlotTable, b: usize, p: u16, s: u16) -> Result<usize> {
+        self.resolve_structural_slot_for_test(table, b, p, s, 0).map(|(l, _)| l.slot_idx)
+    }
+    #[cfg(test)]
+    pub(crate) fn resolve_structural_slot_for_test(&self, table: &mut crate::v1::engine::GraphSlotTable, b: usize, p: u16, s: u16, fp: u64) -> Result<(GraphSlotLease, Vec<usize>)> {
         let owner = Arc::downgrade(&self.owner);
-        table.resolve((self.slot_namespace, block_id, phase_id, seg_idx), &owner)
+        table.resolve_with_evictions((self.slot_namespace, b, p, s, fp), &owner, &[])
     }
 
-    #[inline]
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
-    /// Number of currently tracked `(block_id, phase_id)` graph slots.
-    #[inline]
-    pub fn entry_count(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Current lifecycle state for `(block_id, phase_id)`, if any.
-    pub fn state_of(&self, block_id: usize, phase_id: u16) -> Option<GraphState> {
-        self.entries.get(&(block_id, phase_id)).map(|e| e.state)
-    }
-
-    /// Active geometry hash for `(block_id, phase_id)`, if any.
-    pub fn geometry_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.geometry_hash)
-    }
-
-    /// Active engine `graph_scratch_generation` recorded for `(block_id, phase_id)`, if any.
-    pub fn scratch_gen_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.scratch_gen)
-    }
-
-    /// Active [`ScratchArena::arena_id`] recorded for `(block_id, phase_id)`, if any.
-    pub fn scratch_arena_id_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.scratch_arena_id)
-    }
-
-    /// Active [`ScratchArena::base_device_ptr`] recorded for `(block_id, phase_id)`, if any.
-    pub fn scratch_base_ptr_of(&self, block_id: usize, phase_id: u16) -> Option<u64> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.scratch_base_ptr)
-    }
-
-    /// Number of captured replay segments (`Graph` + `Eager`) recorded for `(block_id, phase_id)`.
-    pub fn segment_count(&self, block_id: usize, phase_id: u16) -> Option<usize> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.segments.len())
-    }
-
-    /// Whether the captured entry for `(block_id, phase_id)` contains any `no_graph` eager
-    /// break segments (`false` means 100% monolithic single-`CUgraphExec` capture!).
-    pub fn has_eager_segments(&self, block_id: usize, phase_id: u16) -> Option<bool> {
-        self.entries
-            .get(&(block_id, phase_id))
-            .map(|e| e.has_eager_segments)
-    }
+    #[inline] pub fn is_enabled(&self) -> bool { self.enabled }
+    #[inline] pub fn entry_count(&self) -> usize { self.entries.len() }
+    pub fn state_of(&self, b: usize, p: u16) -> Option<GraphState> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.state) }
+    pub fn state_of_structural(&self, key: &StructuralGraphKey) -> Option<GraphState> { self.entries.get(&StepGraphSlot::Structural(Box::new(key.clone()))).map(|e| e.state) }
+    pub fn geometry_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.geometry_hash) }
+    pub fn scratch_gen_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_gen) }
+    pub fn scratch_arena_id_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_arena_id) }
+    pub fn scratch_base_ptr_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_base_ptr) }
+    pub fn segment_count(&self, b: usize, p: u16) -> Option<usize> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.segments.len()) }
+    pub fn has_eager_segments(&self, b: usize, p: u16) -> Option<bool> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.has_eager_segments) }
 
     /// Maximum segment count across all currently captured entries (`1` for pure monolithic graphs).
     pub fn max_captured_segments(&self) -> usize {
@@ -662,6 +656,27 @@ impl StepGraph {
             engine.destroy_graph_slots(&slots);
         }
     }
+
+    /// Evict least-recently-used entries down to `target_entries`, destroying their GPU slots.
+    pub fn trim(&mut self, engine: &Engine, target_entries: usize) -> usize {
+        let mut evicted = 0;
+        while self.entries.len() > target_entries {
+            let Some(k) = self.entries.iter().min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| k.clone()) else { break };
+            if let Some(victim) = self.entries.remove(&k) {
+                Self::destroy_entry_graph_slots(engine, &victim);
+                self.stats.lru_evictions += 1;
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn evict_lru_for_insert(&mut self, engine: &Engine) {
+        if self.entries.len() >= self.max_entries { self.trim(engine, self.max_entries.saturating_sub(1)); }
+    }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 { self.lru_tick = self.lru_tick.wrapping_add(1); self.lru_tick }
 
     /// Destroy all captured CUDA graph slots on `engine` and invalidate every entry cleanly so
     /// GPU graph slots never leak across warm-session resets or LoRA hot-swaps.
@@ -751,12 +766,17 @@ impl StepGraph {
     /// - On third and subsequent calls for the same geometry, validates deterministic scratch
     ///   cursor alignment and replays directly without re-recording `record`.
     /// - If `geometry_hash` changes, automatically invalidates the stale entry and re-warms.
-    pub fn run(
-        &mut self,
-        ctx: &mut StepCtx,
-        key: GraphKey,
-        mut record: impl FnMut(&mut StepCtx) -> Result<()>,
-    ) -> Result<GraphRunOutcome> {
+    pub fn run(&mut self, ctx: &mut StepCtx, key: GraphKey, record: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
+        self.run_slot(ctx, StepGraphSlot::BlockPhase(key.block_id, key.phase_id), key.block_id, key.phase_id, key.geometry_hash, record)
+    }
+
+    /// Execute one block/phase keyed by structural [`StructuralGraphKey`] under bounded-LRU eviction.
+    pub fn run_structural(&mut self, ctx: &mut StepCtx, key: StructuralGraphKey, record: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
+        let (block_id, phase_id, fp) = (key.block_idx, key.phase, key.fingerprint());
+        self.run_slot(ctx, StepGraphSlot::Structural(Box::new(key)), block_id, phase_id, fp, record)
+    }
+
+    fn run_slot(&mut self, ctx: &mut StepCtx, slot: StepGraphSlot, block_id: usize, phase_id: u16, geometry_hash: u64, mut record: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
         if !self.enabled || ctx.engine().is_metal() {
@@ -766,15 +786,10 @@ impl StepGraph {
             return Ok(GraphRunOutcome::Eager);
         }
 
-        let slot = (key.block_id, key.phase_id);
-        let current_scratch_gen = ctx.engine().graph_scratch_generation();
-        let cur_arena_id = ctx.scratch().arena_id();
-        let cur_base_ptr = ctx.sync_scratch_base_device_ptr();
+        let ctx_sig = CtxStructuralSig::from_ctx(ctx);
+        let structural_fp = geometry_hash ^ ctx_sig.fingerprint();
         let invalidated = self.entries.get(&slot).is_some_and(|e| {
-            e.geometry_hash != key.geometry_hash
-                || e.scratch_gen != current_scratch_gen
-                || e.scratch_arena_id != cur_arena_id
-                || e.scratch_base_ptr != cur_base_ptr
+            e.geometry_hash != geometry_hash || e.ctx_sig != ctx_sig || !e.slot_leases.iter().all(|&l| ctx.engine().is_graph_slot_live(l))
         });
         if invalidated {
             if let Some(evicted) = self.entries.remove(&slot) {
@@ -784,6 +799,7 @@ impl StepGraph {
             crate::v1::telemetry::inc_graph_invalidation(1);
         }
 
+        let fallback_key = GraphKey::new(block_id, phase_id, geometry_hash);
         let state = self.entries.get(&slot).map(|e| e.state);
         match state {
             None => {
@@ -791,20 +807,20 @@ impl StepGraph {
                 let cursor_start = ctx.scratch().cursor();
                 record(ctx)?;
                 let cursor_end = ctx.scratch().cursor();
-                let scratch_gen = ctx.engine().graph_scratch_generation();
-                let scratch_arena_id = ctx.scratch().arena_id();
-                let scratch_base_ptr = ctx.sync_scratch_base_device_ptr();
+                let post_sig = CtxStructuralSig::from_ctx(ctx);
+                self.evict_lru_for_insert(ctx.engine());
+                let tick = self.next_tick();
                 self.entries.insert(
                     slot,
                     GraphEntry {
-                        geometry_hash: key.geometry_hash,
-                        scratch_gen,
-                        scratch_arena_id,
-                        scratch_base_ptr,
+                        geometry_hash,
+                        ctx_sig: post_sig,
                         state: GraphState::WarmedUp,
                         cursor_start,
                         cursor_end,
                         replays: 0,
+                        last_used_tick: tick,
+                        slot_leases: Vec::new(),
                         segments: Vec::new(),
                         segment_cursors: Vec::new(),
                         captured_ops: crate::v1::telemetry::CapturedKernelOps::default(),
@@ -830,8 +846,9 @@ impl StepGraph {
                     ctx,
                     self.slot_namespace,
                     Arc::downgrade(&self.owner),
-                    key.block_id,
-                    key.phase_id,
+                    block_id,
+                    phase_id,
+                    structural_fp,
                     #[cfg(test)]
                     fail_begin_for_test,
                     #[cfg(test)]
@@ -843,7 +860,7 @@ impl StepGraph {
                     Err(CaptureSegmentError::RecoverableCapture(err)) => {
                         return self.fallback_to_eager_after_capture_failure(
                             ctx,
-                            key,
+                            fallback_key,
                             "begin_capture",
                             &err,
                             &mut record,
@@ -860,7 +877,7 @@ impl StepGraph {
                     {
                         return self.fallback_to_eager_after_capture_failure(
                             ctx,
-                            key,
+                            fallback_key,
                             "no_graph_segment_0",
                             &cap_err,
                             &mut record,
@@ -871,29 +888,30 @@ impl StepGraph {
                 let snap_after_capture = crate::v1::telemetry::snapshot_current();
 
                 let cursor_end = ctx.scratch().cursor();
-                let (segments, segment_cursors) = match guard.finish(cursor_start, cursor_end) {
-                    Ok(res) => res,
-                    Err(CaptureSegmentError::RecoverableCapture(err)) => {
-                        return self.fallback_to_eager_after_capture_failure(
-                            ctx,
-                            key,
-                            "end_or_instantiate",
-                            &err,
-                            &mut record,
-                        );
-                    }
-                    Err(CaptureSegmentError::Fatal(err)) => return Err(err),
-                };
-                let post_scratch_gen = ctx.engine().graph_scratch_generation();
-                let post_base_ptr = ctx.sync_scratch_base_device_ptr();
+                let (segments, segment_cursors, slot_leases) =
+                    match guard.finish(cursor_start, cursor_end) {
+                        Ok(res) => res,
+                        Err(CaptureSegmentError::RecoverableCapture(err)) => {
+                            return self.fallback_to_eager_after_capture_failure(
+                                ctx,
+                                fallback_key,
+                                "end_or_instantiate",
+                                &err,
+                                &mut record,
+                            );
+                        }
+                        Err(CaptureSegmentError::Fatal(err)) => return Err(err),
+                    };
+                let post_sig = CtxStructuralSig::from_ctx(ctx);
+                let tick = self.next_tick();
                 let entry = self
                     .entries
                     .get_mut(&slot)
                     .expect("warmed-up StepGraph entry present after capture");
-                if post_scratch_gen != current_scratch_gen || post_base_ptr != cur_base_ptr {
-                    // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch mid-capture,
-                    // so earlier captured segments may have baked now-freed VAs. Destroy their
-                    // GPU graph slots, stay WarmedUp, and recapture cleanly on the next step.
+                if post_sig != ctx_sig {
+                    // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch or mutated
+                    // policies mid-capture, so earlier captured segments may have baked stale VAs.
+                    // Destroy their GPU graph slots, stay WarmedUp, and recapture on the next step.
                     let stale_slots: Vec<usize> = segments
                         .iter()
                         .filter_map(|seg| match seg {
@@ -904,12 +922,12 @@ impl StepGraph {
                     if !stale_slots.is_empty() {
                         ctx.engine().destroy_graph_slots(&stale_slots);
                     }
-                    entry.scratch_gen = post_scratch_gen;
-                    entry.scratch_arena_id = cur_arena_id;
-                    entry.scratch_base_ptr = post_base_ptr;
+                    entry.ctx_sig = post_sig;
                     entry.state = GraphState::WarmedUp;
                     entry.cursor_start = cursor_start;
                     entry.cursor_end = cursor_end;
+                    entry.last_used_tick = tick;
+                    entry.slot_leases.clear();
                     entry.segments.clear();
                     entry.segment_cursors.clear();
                     self.stats.invalidations += 1;
@@ -919,12 +937,12 @@ impl StepGraph {
                 let has_eager_segments = segments
                     .iter()
                     .any(|seg| matches!(seg, GraphSegment::Eager(_)));
-                entry.scratch_gen = post_scratch_gen;
-                entry.scratch_arena_id = cur_arena_id;
-                entry.scratch_base_ptr = post_base_ptr;
+                entry.ctx_sig = post_sig;
                 entry.state = GraphState::Captured;
                 entry.cursor_start = cursor_start;
                 entry.cursor_end = cursor_end;
+                entry.last_used_tick = tick;
+                entry.slot_leases = slot_leases;
                 entry.segments = segments;
                 entry.segment_cursors = segment_cursors;
                 entry.captured_ops = crate::v1::telemetry::CapturedKernelOps::from_delta(
@@ -940,6 +958,7 @@ impl StepGraph {
             Some(GraphState::Captured) => {
                 // Step 2+: Replay directly (graph segments + interleaved eager thunks in exact order);
                 // verify deterministic scratch cursor alignment!
+                let tick = self.next_tick();
                 let entry = self
                     .entries
                     .get_mut(&slot)
@@ -948,13 +967,13 @@ impl StepGraph {
                 if cursor_now != entry.cursor_start {
                     return Err(Error::Schedule(format!(
                         "StepGraph replay for block {} phase {} observed scratch cursor {cursor_now} B != captured {} B (non-deterministic bump offset)",
-                        key.block_id, key.phase_id, entry.cursor_start
+                        block_id, phase_id, entry.cursor_start
                     )));
                 }
                 if entry.cursor_end != entry.cursor_start {
                     return Err(Error::Schedule(format!(
                         "StepGraph replay for block {} phase {} cannot replay an un-scoped graph that left scratch cursor at {} B != start {} B",
-                        key.block_id, key.phase_id, entry.cursor_end, entry.cursor_start
+                        block_id, phase_id, entry.cursor_end, entry.cursor_start
                     )));
                 }
                 for (seg, &seg_cursor) in entry.segments.iter().zip(entry.segment_cursors.iter()) {
@@ -982,7 +1001,7 @@ impl StepGraph {
                             if after != expected_cursor {
                                 return Err(Error::Schedule(format!(
                                     "StepGraph replay eager segment for block {} phase {} leaked scratch cursor {after} B != {expected_cursor} B",
-                                    key.block_id, key.phase_id
+                                    block_id, phase_id
                                 )));
                             }
                         }
@@ -991,6 +1010,7 @@ impl StepGraph {
                 if !entry.has_eager_segments {
                     entry.captured_ops.credit_replay();
                 }
+                entry.last_used_tick = tick;
                 entry.replays += 1;
                 self.stats.replays += 1;
                 crate::v1::telemetry::inc_graph_replay();
@@ -2364,5 +2384,89 @@ mod tests {
             GraphRunOutcome::Replayed
         );
         assert_eq!(record_calls, 6);
+    }
+
+    #[test]
+    fn bounded_lru_graph_slot_table_recycles_discarded_and_evicts_lru_owners() {
+        use crate::v1::engine::GraphSlotTable;
+        let mut table = GraphSlotTable::new(2);
+        {
+            let (o1, o2) = (StepGraph::with_slot_namespace(true, 10), StepGraph::with_slot_namespace(true, 11));
+            let (l1, e1) = o1.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 1).unwrap();
+            let (l2, e2) = o2.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 2).unwrap();
+            assert_eq!((l1.slot_idx, l2.slot_idx, e1.len(), e2.len(), table.active_slots(), table.free_slots()), (0, 1, 0, 0, 2, 0));
+        }
+        // (a1) Discarded owners in 2-slot table reclaim dead slots cleanly (fixes Codex P0 exhaustion bug).
+        let o3 = StepGraph::with_slot_namespace(true, 12);
+        let (l3, evicted_dead) = o3.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 3).unwrap();
+        assert_eq!((evicted_dead, l3.slot_idx, table.dead_reclaimed(), table.active_slots(), table.free_slots()), (vec![0, 1], 0, 2, 1, 1));
+        // (a2) 3 live owners in 2-slot table evict LRU owner and invalidate its lease.
+        let (o4, o5) = (StepGraph::with_slot_namespace(true, 13), StepGraph::with_slot_namespace(true, 14));
+        let (l4, _) = o4.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 4).unwrap();
+        table.touch(l4.slot_idx);
+        let (l5, evicted_lru) = o5.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 5).unwrap();
+        assert_eq!((evicted_lru, l5.slot_idx, table.lru_evictions()), (vec![l3.slot_idx], l3.slot_idx, 1));
+        assert!(!table.is_lease_live(l3) && table.is_lease_live(l4) && table.is_lease_live(l5));
+        // (c) Release, trim, and clear free physical slots cleanly.
+        assert_eq!(table.release_slots(&[l4.slot_idx]), 1);
+        assert_eq!((!table.is_lease_live(l4), table.trim_to(0), table.active_slots(), table.free_slots()), (true, vec![l5.slot_idx], 0, 2));
+        table.clear();
+        assert!(table.is_empty());
+    }
+
+    #[test]
+    fn step_graph_bounded_lru_structural_key_recaptures_on_mutations_and_trims() {
+        use crate::toolkit::graph_cache::{GraphCache, TensorSig};
+        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, QuantPolicy};
+        let mut ctx = StepCtx::new(64 * 1024);
+        let mut graph = StepGraph::with_capacity(true, 2);
+        let mk = |shape: &[usize], dt: DType, comm: u64, ranks: Vec<u32>, lora: u64, qp: &QuantPolicy| {
+            StructuralGraphKey::builder(0, 0).model_instance_id(7).comm(comm, ranks).lora_epoch(lora).quant_policy(qp)
+                .push_io_sig(TensorSig::from_contiguous(shape, dt, 0).unwrap()).build()
+        };
+        let (qp_auto, qp_fp8) = (QuantPolicy::auto(), QuantPolicy::force_fp8());
+        let (k0, k1, k2) = (mk(&[1, 64, 128], DType::Bf16, 1, vec![0, 1], 1, &qp_auto), mk(&[1, 128, 128], DType::Bf16, 1, vec![0, 1], 1, &qp_auto), mk(&[1, 256, 128], DType::Bf16, 1, vec![0, 1], 1, &qp_auto));
+        for k in [&k0, &k1] {
+            for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured] {
+                ctx.begin_step();
+                assert_eq!(graph.run_structural(&mut ctx, k.clone(), |_| Ok(())).unwrap(), exp);
+            }
+        }
+        ctx.begin_step();
+        assert_eq!(graph.run_structural(&mut ctx, k1.clone(), |_| panic!("must replay")).unwrap(), GraphRunOutcome::Replayed);
+        ctx.begin_step();
+        assert_eq!(graph.run_structural(&mut ctx, k2.clone(), |_| Ok(())).unwrap(), GraphRunOutcome::Warmup);
+        assert_eq!((graph.entry_count(), graph.stats().lru_evictions, graph.state_of_structural(&k0), graph.state_of_structural(&k1)), (2, 1, None, Some(GraphState::Captured)));
+
+        // Mutating shape, dtype, comm_gen, ordered_physical_ranks, lora_epoch, or quant_policy forces miss/recapture.
+        let mut g = StepGraph::with_capacity(true, 16);
+        for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured, GraphRunOutcome::Replayed] {
+            ctx.begin_step();
+            assert_eq!(g.run_structural(&mut ctx, k0.clone(), |_| Ok(())).unwrap(), exp);
+        }
+        for mutated in [
+            mk(&[1, 96, 128], DType::Bf16, 1, vec![0, 1], 1, &qp_auto),
+            mk(&[1, 64, 128], DType::Fp16, 1, vec![0, 1], 1, &qp_auto),
+            mk(&[1, 64, 128], DType::Bf16, 2, vec![0, 1], 1, &qp_auto),
+            mk(&[1, 64, 128], DType::Bf16, 1, vec![1, 0], 1, &qp_auto),
+            mk(&[1, 64, 128], DType::Bf16, 1, vec![0, 1], 2, &qp_auto),
+            mk(&[1, 64, 128], DType::Bf16, 1, vec![0, 1], 1, &qp_fp8),
+        ] {
+            ctx.begin_step();
+            assert_eq!(g.run_structural(&mut ctx, mutated, |_| Ok(())).unwrap(), GraphRunOutcome::Warmup);
+        }
+        let d = LoraLayerDelta::new("q", 4, 4, 1, 1.0, vec![0.1; 4], vec![0.1; 4], None, LoraFormat::StandardLora).unwrap();
+        ctx.set_loras(Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("a", LoraFormat::StandardLora, 1.0, vec![d]))));
+        ctx.begin_step();
+        assert_eq!(g.run_structural(&mut ctx, k0.clone(), |_| Ok(())).unwrap(), GraphRunOutcome::Warmup);
+
+        // Trim & clear release entries/slots cleanly.
+        assert!(g.trim(ctx.engine(), 2) >= 4 && g.entry_count() == 2);
+        g.clear_and_destroy(ctx.engine());
+        assert_eq!(g.entry_count(), 0);
+        let cache: GraphCache<usize> = GraphCache::new(3);
+        let owner = cache.create_owner();
+        for k in [k0, k1, k2] { owner.get_or_capture(k, |s| Ok((s, s)), |s, _| Ok(s)).unwrap(); }
+        assert_eq!((cache.trim(1), cache.stats().active_slots, cache.stats().free_slots), (2, 1, 2));
     }
 }

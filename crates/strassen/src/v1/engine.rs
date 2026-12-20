@@ -694,60 +694,132 @@ impl EngineConfig {
 type CpuWeightMap = HashMap<(String, String), Arc<Vec<u8>>>;
 type CpuWeightSeedMap = HashMap<(String, String), (u64, DimVec)>;
 
-/// Engine-level CUDA graph slot key `(slot_namespace, block_id, phase_id, seg_idx)`.
-pub(crate) type GraphSlotKey = (u16, usize, u16, u16);
+/// Structural engine-level CUDA graph slot key `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`.
+pub(crate) type GraphSlotKey = (u16, usize, u16, u16, u64);
 
-/// Tracks dense `CUgraphExec` slot assignments with live-owner collision detection and
-/// automatic slot reuse once a prior owning [`crate::v1::graph::StepGraph`] is dropped.
+/// Generation-stamped lease of one physical `CUgraphExec` slot in [`GraphSlotTable`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GraphSlotLease { pub(crate) slot_idx: usize, pub(crate) slot_gen: u64 }
+
+#[derive(Debug)]
+struct GraphSlotEntry { slot_idx: usize, slot_gen: u64, owner: Weak<()>, last_used_tick: u64 }
+
+/// Bounded-LRU `CUgraphExec` slot table with O(1) free-list recycling, dead-owner reclamation,
+/// generation-stamped leases, and live-owner collision detection (`cr-416`).
 #[derive(Debug)]
 pub(crate) struct GraphSlotTable {
-    slots: HashMap<GraphSlotKey, (usize, Weak<()>)>,
-    next_slot: usize,
-    max_slots: usize,
+    capacity: usize, tick: u64, next_gen: u64,
+    free_slots: Vec<usize>, slot_gens: Vec<u64>, entries: HashMap<GraphSlotKey, GraphSlotEntry>,
+    lru_evictions: u64, dead_reclaimed: u64,
 }
 
+#[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
 impl GraphSlotTable {
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
     pub(crate) fn new(max_slots: usize) -> Self {
-        Self {
-            slots: HashMap::new(),
-            next_slot: 0,
-            max_slots,
-        }
+        let cap = max_slots.max(1);
+        Self { capacity: cap, tick: 0, next_gen: 1, free_slots: (0..cap).rev().collect(), slot_gens: vec![0; cap], entries: HashMap::with_capacity(cap), lru_evictions: 0, dead_reclaimed: 0 }
     }
 
-    #[cfg_attr(not(any(feature = "cuda", test)), allow(dead_code))]
-    pub(crate) fn resolve(&mut self, key: GraphSlotKey, caller_owner: &Weak<()>) -> Result<usize> {
-        let (slot_namespace, block_id, phase_id, seg_idx) = key;
-        if let Some((slot_idx, existing_owner)) = self.slots.get_mut(&key) {
-            if existing_owner.upgrade().is_some() {
-                if !Weak::ptr_eq(existing_owner, caller_owner) {
+    #[inline]
+    fn alloc_gen(&mut self, slot_idx: usize) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        self.slot_gens[slot_idx] = g;
+        g
+    }
+
+    fn reclaim_dead_owners(&mut self) -> Vec<usize> {
+        let dead: Vec<GraphSlotKey> = self.entries.iter().filter(|(_, e)| e.owner.upgrade().is_none()).map(|(k, _)| *k).collect();
+        let mut reclaimed = Vec::with_capacity(dead.len());
+        for k in dead {
+            if let Some(e) = self.entries.remove(&k) { self.alloc_gen(e.slot_idx); self.dead_reclaimed += 1; reclaimed.push(e.slot_idx); }
+        }
+        reclaimed.sort_unstable();
+        for &slot in reclaimed.iter().rev() { if !self.free_slots.contains(&slot) { self.free_slots.push(slot); } }
+        reclaimed
+    }
+
+    /// Resolve or allocate a bounded-LRU slot lease for `key`, returning `(lease, evicted_slots)`
+    /// whose `CUgraphExec` handles must be destroyed (`cuGraphExecDestroy`) before reuse.
+    pub(crate) fn resolve_with_evictions(&mut self, key: GraphSlotKey, caller_owner: &Weak<()>, protected_slots: &[usize]) -> Result<(GraphSlotLease, Vec<usize>)> {
+        let (ns, block_id, phase_id, seg_idx, _) = key;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            if existing.owner.upgrade().is_some() {
+                if !Weak::ptr_eq(&existing.owner, caller_owner) {
                     return Err(Error::Schedule(format!(
-                        "StepGraph slot collision: two live StepGraph instances share (slot_namespace={slot_namespace}, block_id={block_id}, phase_id={phase_id}, seg_idx={seg_idx}); share one StepGraph or assign distinct StepGraph::with_slot_namespace(...) values"
+                        "StepGraph slot collision: two live StepGraph instances share (slot_namespace={ns}, block_id={block_id}, phase_id={phase_id}, seg_idx={seg_idx}); share one StepGraph or assign distinct StepGraph::with_slot_namespace(...) values"
                     )));
                 }
-                return Ok(*slot_idx);
+                self.tick = self.tick.wrapping_add(1);
+                existing.last_used_tick = self.tick;
+                return Ok((GraphSlotLease { slot_idx: existing.slot_idx, slot_gen: existing.slot_gen }, Vec::new()));
             }
-            *existing_owner = Weak::clone(caller_owner);
-            return Ok(*slot_idx);
+            let slot_idx = existing.slot_idx;
+            let slot_gen = self.next_gen;
+            self.next_gen = self.next_gen.wrapping_add(1).max(1);
+            self.slot_gens[slot_idx] = slot_gen;
+            self.tick = self.tick.wrapping_add(1);
+            self.dead_reclaimed += 1;
+            *existing = GraphSlotEntry { slot_idx, slot_gen, owner: Weak::clone(caller_owner), last_used_tick: self.tick };
+            return Ok((GraphSlotLease { slot_idx, slot_gen }, vec![slot_idx]));
         }
-        if self.next_slot >= self.max_slots {
-            return Err(Error::Schedule(format!(
-                "StepGraph exceeded Engine max_graph_slots ({}); increase EngineConfig::max_graph_slots",
-                self.max_slots
-            )));
-        }
-        let slot_idx = self.next_slot;
-        self.next_slot += 1;
-        self.slots
-            .insert(key, (slot_idx, Weak::clone(caller_owner)));
-        Ok(slot_idx)
+
+        let mut evicted = if self.free_slots.is_empty() { self.reclaim_dead_owners() } else { Vec::new() };
+        let slot_idx = if let Some(slot) = self.free_slots.pop() { slot } else {
+            let lru_key = self.entries.iter().filter(|(_, e)| !protected_slots.contains(&e.slot_idx))
+                .min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| *k)
+                .ok_or_else(|| Error::Schedule(format!("StepGraph exceeded Engine max_graph_slots ({}) with all slots pinned", self.capacity)))?;
+            let victim = self.entries.remove(&lru_key).expect("lru victim");
+            self.lru_evictions += 1;
+            evicted.push(victim.slot_idx);
+            victim.slot_idx
+        };
+        let slot_gen = self.alloc_gen(slot_idx);
+        self.tick = self.tick.wrapping_add(1);
+        self.entries.insert(key, GraphSlotEntry { slot_idx, slot_gen, owner: Weak::clone(caller_owner), last_used_tick: self.tick });
+        Ok((GraphSlotLease { slot_idx, slot_gen }, evicted))
     }
 
-    #[cfg(feature = "cuda")]
+    pub(crate) fn touch(&mut self, slot_idx: usize) {
+        if let Some(e) = self.entries.values_mut().find(|e| e.slot_idx == slot_idx) { self.tick = self.tick.wrapping_add(1); e.last_used_tick = self.tick; }
+    }
+    #[inline] pub(crate) fn is_lease_live(&self, lease: GraphSlotLease) -> bool { self.slot_gens.get(lease.slot_idx).copied() == Some(lease.slot_gen) }
+
+    pub(crate) fn release_slots(&mut self, slots: &[usize]) -> usize {
+        let mut released = 0;
+        for &slot_idx in slots {
+            if slot_idx >= self.capacity { continue; }
+            if let Some(k) = self.entries.iter().find(|(_, e)| e.slot_idx == slot_idx).map(|(k, _)| *k) { self.entries.remove(&k); }
+            self.alloc_gen(slot_idx);
+            if !self.free_slots.contains(&slot_idx) { self.free_slots.push(slot_idx); released += 1; }
+        }
+        released
+    }
+
+    pub(crate) fn trim_to(&mut self, target_active: usize) -> Vec<usize> {
+        let mut evicted = self.reclaim_dead_owners();
+        while self.entries.len() > target_active {
+            let Some(k) = self.entries.iter().min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| *k) else { break };
+            if let Some(v) = self.entries.remove(&k) {
+                self.alloc_gen(v.slot_idx);
+                self.lru_evictions += 1;
+                if !self.free_slots.contains(&v.slot_idx) { self.free_slots.push(v.slot_idx); }
+                evicted.push(v.slot_idx);
+            }
+        }
+        evicted
+    }
+
+    #[inline] pub(crate) fn is_empty(&self) -> bool { self.entries.is_empty() }
+    #[cfg(test)] pub(crate) fn active_slots(&self) -> usize { self.entries.len() }
+    #[cfg(test)] pub(crate) fn free_slots(&self) -> usize { self.free_slots.len() }
+    #[cfg(test)] pub(crate) fn lru_evictions(&self) -> u64 { self.lru_evictions }
+    #[cfg(test)] pub(crate) fn dead_reclaimed(&self) -> u64 { self.dead_reclaimed }
+
     pub(crate) fn clear(&mut self) {
-        self.slots.clear();
-        self.next_slot = 0;
+        self.entries.clear();
+        for slot in 0..self.capacity { self.alloc_gen(slot); }
+        self.free_slots = (0..self.capacity).rev().collect();
     }
 }
 
@@ -2879,16 +2951,38 @@ impl Engine {
         false
     }
 
-    /// Destroy specific instantiated `CUgraphExec` slots owned by a falling-back [`StepGraph`]
-    /// and trim the device CUDA Graph memory pool so eager fallback never leaks captured graphs.
+    /// Destroy specific instantiated `CUgraphExec` slots and recycle them back to [`GraphSlotTable`].
     pub(crate) fn destroy_graph_slots(&self, #[allow(unused_variables)] slots: &[usize]) {
         #[cfg(feature = "cuda")]
-        if !slots.is_empty()
-            && let EngineBackend::Cuda(cuda) = &self.backend
-            && let Ok(mut rt) = cuda.runtime.lock()
-        {
-            rt.destroy_block_graph_slots(slots);
+        if !slots.is_empty() && let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ = cuda.sync_compute_stream();
+            if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(slots); }
+            cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).release_slots(slots);
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_graph_slot_live(&self, #[allow(unused_variables)] lease: GraphSlotLease) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).is_lease_live(lease);
+        }
+        true
+    }
+
+    /// Trim LRU / dead-owner CUDA graph slots down to `target_active`, tearing down evicted executables.
+    pub fn trim_graph_slots(&self, #[allow(unused_variables)] target_active: usize) -> usize {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let evicted = cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).trim_to(target_active);
+            if !evicted.is_empty() {
+                let _ = cuda.sync_compute_stream();
+                if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(&evicted); }
+                let _ = cuda.driver.device_graph_mem_trim(cuda.device);
+            }
+            return evicted.len();
+        }
+        0
     }
 
     /// Exact live ephemeral GPU bytes currently mapped/allocated on this engine across
@@ -5767,7 +5861,7 @@ impl CudaEngineInner {
         drop(drained);
         let had_graphs = {
             let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-            let had = !slots.slots.is_empty();
+            let had = !slots.is_empty();
             if had || dropped > 0 {
                 slots.clear();
             }
@@ -6552,16 +6646,25 @@ impl CudaEngineInner {
         )))
     }
 
-    /// Assign or retrieve a dense `CUgraphExec` slot index for
-    /// `(slot_namespace, block_id, phase_id, seg_idx)`, refusing collisions between two live
-    /// `StepGraph` instances while cleanly reusing slots after a prior owner is dropped.
+    /// Assign or retrieve a bounded-LRU `CUgraphExec` slot lease for
+    /// `(slot_namespace, block_id, phase_id, seg_idx, structural_fp)`, tearing down any
+    /// dead-owner or LRU-evicted `CUgraphExec` handles cleanly on GPU before reuse.
     pub(crate) fn graph_slot_for(
         &self,
         key: GraphSlotKey,
         caller_owner: &Weak<()>,
-    ) -> Result<usize> {
-        let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-        slots.resolve(key, caller_owner)
+        protected_slots: &[usize],
+    ) -> Result<GraphSlotLease> {
+        let (lease, evicted) = {
+            let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
+            slots.resolve_with_evictions(key, caller_owner, protected_slots)?
+        };
+        if !evicted.is_empty() {
+            self.sync_compute_stream()?;
+            let mut rt = self.runtime.lock().unwrap_or_else(|e| e.into_inner());
+            rt.destroy_block_graph_slots(&evicted);
+        }
+        Ok(lease)
     }
 
     /// Begin capturing a graph segment into `slot` without retaining `self.runtime`'s mutex across
@@ -6684,7 +6787,9 @@ impl CudaEngineInner {
         let rt = self.runtime.try_lock().map_err(|_| {
             Error::Schedule("cannot launch CUDA graph while capture holds runtime lock".into())
         })?;
-        rt.launch_block_graph(slot)
+        rt.launch_block_graph(slot)?;
+        self.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).touch(slot);
+        Ok(())
     }
 }
 

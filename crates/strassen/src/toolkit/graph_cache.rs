@@ -13,11 +13,12 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
-use std::hash::Hash;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
+use crate::v1::adapter::QuantPolicy;
 use crate::v1::tensor::{DType, DimVec, Tensor};
 use crate::{Error, Result};
 
@@ -31,6 +32,19 @@ fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
         h = h.wrapping_mul(FNV_PRIME);
     }
     h
+}
+
+pub fn quant_policy_hash(policy: &QuantPolicy) -> u64 {
+    struct FnvHasher(u64);
+    impl Hasher for FnvHasher {
+        fn finish(&self) -> u64 { self.0 }
+        fn write(&mut self, bytes: &[u8]) { self.0 = fnv_mix(self.0, bytes); }
+    }
+    let mut h = FnvHasher(FNV_OFFSET);
+    policy.preference.hash(&mut h);
+    policy.layer_overrides.len().hash(&mut h);
+    for (k, l) in &policy.layer_overrides { k.hash(&mut h); l.hash(&mut h); }
+    h.finish()
 }
 
 /// Exact structural + storage-VA signature of one input or output tensor captured inside a graph.
@@ -130,6 +144,8 @@ pub struct GraphKey {
     pub lora_epoch: u64,
     pub scratch_gen: u64,
     pub attention_policy_hash: u64,
+    #[serde(default)]
+    pub quant_policy_hash: u64,
     pub comm_gen: u64,
     pub ordered_physical_ranks: Vec<u32>,
     pub io_sigs: Vec<TensorSig>,
@@ -155,6 +171,7 @@ impl GraphKey {
         h = fnv_mix(h, &self.lora_epoch.to_le_bytes());
         h = fnv_mix(h, &self.scratch_gen.to_le_bytes());
         h = fnv_mix(h, &self.attention_policy_hash.to_le_bytes());
+        h = fnv_mix(h, &self.quant_policy_hash.to_le_bytes());
         h = fnv_mix(h, &self.comm_gen.to_le_bytes());
         h = fnv_mix(h, &(self.ordered_physical_ranks.len() as u64).to_le_bytes());
         for &r in &self.ordered_physical_ranks {
@@ -197,6 +214,7 @@ impl GraphKeyBuilder {
                 lora_epoch: 0,
                 scratch_gen: 0,
                 attention_policy_hash: 0,
+                quant_policy_hash: 0,
                 comm_gen: 0,
                 ordered_physical_ranks: vec![0],
                 io_sigs: Vec::new(),
@@ -249,6 +267,9 @@ impl GraphKeyBuilder {
         self.key.attention_policy_hash = hash;
         self
     }
+
+    pub fn quant_policy_hash(mut self, hash: u64) -> Self { self.key.quant_policy_hash = hash; self }
+    pub fn quant_policy(mut self, policy: &QuantPolicy) -> Self { self.key.quant_policy_hash = quant_policy_hash(policy); self }
 
     pub fn comm(mut self, comm_gen: u64, ordered_physical_ranks: Vec<u32>) -> Self {
         self.key.comm_gen = comm_gen;
@@ -446,6 +467,17 @@ impl<E> GraphCache<E> {
             owner_drops_freed: inner.owner_drops_freed,
             total_retired: inner.total_retired,
         }
+    }
+
+    /// Evict least-recently-used entries down to `target_active`, firing retire hooks & freeing slots.
+    pub fn trim(&self, target_active: usize) -> usize {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = 0;
+        while inner.entries.len() > target_active {
+            let Some(k) = inner.entries.iter().min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| k.clone()) else { break };
+            if let Some(entry) = inner.entries.remove(&k) { inner.lru_evictions += 1; inner.retire_entry(entry); evicted += 1; }
+        }
+        evicted
     }
 
     /// Explicitly retire all cached entries across all owners.
