@@ -49,28 +49,36 @@ export interface CopyPromptButtonProps {
 
 /** Compact icon-only button that copies prompt text to the clipboard with brief checkmark feedback. */
 export function CopyPromptButton({ text, label = "prompt", className = "" }: CopyPromptButtonProps) {
-  const [copied, setCopied] = useState(false)
+  // Derive `copied` from the copied text snapshot rather than resetting a boolean in `useEffect([text])`:
+  // calling `setState` in a passive effect on every keystroke queues a `DefaultLane` update during
+  // `SyncLane` `useSyncExternalStore` commits, hitting React's 50-update depth limit under rapid typing.
+  const [copiedText, setCopiedText] = useState<string | null>(null)
   const timerRef = useRef<number | undefined>(undefined)
+  const mountedRef = useRef(true)
 
   useEffect(() => {
+    mountedRef.current = true
     return () => {
-      if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
+      mountedRef.current = false
+      if (timerRef.current !== undefined) {
+        window.clearTimeout(timerRef.current)
+        timerRef.current = undefined
+      }
     }
   }, [])
 
-  useEffect(() => {
-    setCopied(false)
-  }, [text])
+  const copied = copiedText !== null && copiedText === text
 
   const onCopy = async (event: React.MouseEvent<HTMLButtonElement>) => {
     event.stopPropagation()
-    const ok = await writeClipboardText(text)
-    if (!ok) return
-    setCopied(true)
+    const snapshot = text
+    const ok = await writeClipboardText(snapshot)
+    if (!ok || !mountedRef.current) return
+    setCopiedText(snapshot)
     if (timerRef.current !== undefined) window.clearTimeout(timerRef.current)
     timerRef.current = window.setTimeout(() => {
       timerRef.current = undefined
-      setCopied(false)
+      setCopiedText(null)
     }, 1500)
   }
 
