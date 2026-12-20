@@ -78,6 +78,14 @@ impl PreparedInvocation {
     }
 }
 
+pub fn positive_steps(steps: Option<i64>, default: usize) -> Result<usize> {
+    match steps {
+        None => Ok(default),
+        Some(s) if s > 0 => Ok(s as usize),
+        Some(s) => Err(ModelError::InvalidInput(format!("`steps` must be >= 1, got {s}"))),
+    }
+}
+
 fn mismatch(ep: &str) -> ModelError {
     ModelError::InvalidInput(format!("mismatched prepared request type for `{ep}`"))
 }

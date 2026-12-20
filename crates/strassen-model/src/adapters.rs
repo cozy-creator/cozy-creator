@@ -102,9 +102,40 @@ pub fn load_peft_lora_from_checkpoint(
     strength: f32,
     normalize_target: impl Fn(&str) -> String,
 ) -> Result<Option<LoraAdapter>> {
+    load_peft(name, ck, strength, normalize_target, None)
+}
+
+/// Some ordered overlays use the first checkpoint-wide lora_alpha, even if
+/// the matrices are in later components. Scalar tensors override that value.
+/// Preserve their last-wins ordering and allow additional non-LoRA tensors.
+pub fn load_peft_overlay(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+    normalize_target: impl Fn(&str) -> String,
+    label: &str,
+) -> Result<Option<LoraAdapter>> {
+    load_peft(name, ck, strength, normalize_target, Some(label))
+}
+
+fn load_peft(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+    normalize_target: impl Fn(&str) -> String,
+    overlay: Option<&str>,
+) -> Result<Option<LoraAdapter>> {
     if !strength.is_finite() {
         return Err(Error::Weights("non-finite LoRA strength".into()));
     }
+    let shared_alpha = overlay.and_then(|_| {
+        ck.components().iter().find_map(|comp| {
+            comp.config
+                .get("lora_alpha")
+                .and_then(|v| v.as_f64())
+                .map(|a| a as f32)
+        })
+    });
     let mut pairs = BTreeMap::<String, Pair>::new();
     for comp in ck.components() {
         for tensor in &comp.tensors {
@@ -113,20 +144,30 @@ pub fn load_peft_lora_from_checkpoint(
             };
             let target = normalize_target(&key.target_module);
             let pair = pairs.entry(target.clone()).or_default();
-            let module_alpha = comp
-                .config
-                .get("modules")
-                .and_then(|mods| mods.get(&target))
-                .and_then(|cfg| cfg.get("alpha"));
-            pair.config_alpha = module_alpha
-                .or_else(|| comp.config.get("lora_alpha"))
-                .and_then(|v| v.as_f64())
-                .map(|a| a as f32)
-                .or(pair.config_alpha);
-            let data = ck
-                .read(&comp.name, &tensor.key)
-                .map_err(|e| Error::Weights(format!("read {name} {}: {e}", tensor.key)))?;
-            let vals = floats(tensor.dtype.name(), &data)?;
+            pair.config_alpha = if overlay.is_some() {
+                shared_alpha
+            } else {
+                comp.config
+                    .get("modules")
+                    .and_then(|mods| mods.get(&target))
+                    .and_then(|cfg| cfg.get("alpha"))
+                    .or_else(|| comp.config.get("lora_alpha"))
+                    .and_then(|v| v.as_f64())
+                    .map(|a| a as f32)
+                    .or(pair.config_alpha)
+            };
+            let data = ck.read(&comp.name, &tensor.key).map_err(|e| {
+                strassen::weights::describe_checkpoint_read_error(
+                    ck,
+                    &comp.name,
+                    Some(&format!("{} {name}", overlay.unwrap_or("LoRA"))),
+                    Some(&tensor.key),
+                    None,
+                    e,
+                )
+            })?;
+            let vals = floats(tensor.dtype.name(), &data)
+                .map_err(|e| Error::Weights(format!("decode {name} {}: {e}", tensor.key)))?;
             let invalid = || {
                 Error::Weights(format!(
                     "duplicate or unsupported PEFT tensor {}",
@@ -134,15 +175,18 @@ pub fn load_peft_lora_from_checkpoint(
                 ))
             };
             match key.role {
-                LoraTensorRole::Down if pair.down.is_none() => {
+                LoraTensorRole::Down if overlay.is_some() || pair.down.is_none() => {
                     pair.down = Some((tensor.shape.clone(), vals))
                 }
-                LoraTensorRole::Up if pair.up.is_none() => {
+                LoraTensorRole::Up if overlay.is_some() || pair.up.is_none() => {
                     pair.up = Some((tensor.shape.clone(), vals))
                 }
-                LoraTensorRole::Alpha if vals.len() == 1 && pair.alpha.is_none() => {
+                LoraTensorRole::Alpha
+                    if vals.len() == 1 && (overlay.is_some() || pair.alpha.is_none()) =>
+                {
                     pair.alpha = Some(vals[0])
                 }
+                _ if overlay.is_some() => {}
                 _ => return Err(invalid()),
             }
         }
@@ -248,6 +292,11 @@ mod tests {
             .unwrap();
         let set = strassen::adapter::LoraSet::empty().with_adapter(lora);
         assert_eq!(set.deltas_for("linear")[0].effective_scale, -6.);
+        let overlay = load_peft_overlay("linear", &ck, -0.5, str::to_owned, "test")
+            .unwrap()
+            .unwrap();
+        let set = strassen::adapter::LoraSet::empty().with_adapter(overlay);
+        assert_eq!(set.deltas_for("linear")[0].effective_scale, -3.);
         let mut weights = crate::WeightSlots::new();
         let tok = Arc::new(
             strassen::internal::tokenizer::Tokenizer::from_whitespace_vocab(&["required"]),
