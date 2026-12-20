@@ -5,6 +5,7 @@
 pub mod core;
 pub mod event_log;
 pub mod host_budget;
+pub(crate) mod leases;
 pub mod preempt;
 pub(crate) mod shell;
 pub mod types;

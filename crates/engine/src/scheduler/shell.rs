@@ -26,6 +26,7 @@ use platform::ipc::LocalStream;
 use super::core::Core;
 use super::event_log::{ReplayReport, SchedulerEventLog};
 use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
+use super::leases::{WorkerLeaseOwner, WorkerLeaseTable};
 use super::preempt::PreemptPhase;
 use super::types::{
     Command as CoreCommand, Event as CoreEvent, GpuDeviceInfo, GpuState, GpuStatusOverlay,
@@ -34,7 +35,10 @@ use super::types::{
 use crate::device_executor::{self, DeviceExecutor};
 use crate::sealed_vault::{RootKey, RunKey};
 use crate::seam;
+use crate::storage::SharedStoreWriter;
 use executor_api::{JobId, PhysicalGpuId};
+
+type PendingUnloadConfirm = (WorkerLeaseOwner, Vec<String>, Option<mpsc::Receiver<io::Result<Frame>>>);
 
 /// Lock-free per-GPU occupancy snapshot exported by the reactor for status and quoting.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -79,6 +83,10 @@ pub(crate) struct GangInvokePayload {
     pub(crate) construction: String,
     pub(crate) start_template: Start,
     pub(crate) load_template: Option<Load>,
+    /// Normalized CAS digests required while `construction` stays loaded on a worker incarnation.
+    pub(crate) load_lease_digests: BTreeSet<String>,
+    /// Extra invocation-only CAS digests (e.g. `plan.sources`) not covered by `load_lease_digests`.
+    pub(crate) invoke_extra_digests: BTreeSet<String>,
     pub(crate) prepare: PrepareRequest,
     pub(crate) invoke_template: Invoke,
     pub(crate) slab_lease: Option<SharedSlabLease>,
@@ -143,6 +151,7 @@ pub(crate) struct GangGrant {
     pub(crate) yield_flag: Arc<AtomicBool>,
     ranks: Vec<DispatchedRank>,
     inbox: mpsc::Sender<InboxMsg>,
+    leases: Arc<WorkerLeaseTable>,
     finished: bool,
 }
 
@@ -176,15 +185,17 @@ impl GangGrant {
         self.ranks.first().map(|r| &r.hello)
     }
 
+    pub(crate) fn rank_identities(&self) -> Vec<(PhysicalGpuId, u64, Option<u32>)> {
+        self.ranks.iter().map(|r| (r.client.gpu.clone(), r.client.incarnation, r.pid)).collect()
+    }
+
     /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` concurrently across all `W` permanent
     /// gang workers, returning rank-0's `Frame` and automatically notifying `Core::JobFinished`.
     pub(crate) fn execute_gang(mut self, payload: GangInvokePayload) -> io::Result<Frame> {
         self.finished = true;
-        let ranks = std::mem::take(&mut self.ranks);
-        let (tx, rx) = mpsc::channel();
-        execute_gang_job(self.job_id, ranks, payload, tx, self.inbox.clone());
-        rx.recv()
-            .unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))
+        let (ranks, (tx, rx)) = (std::mem::take(&mut self.ranks), mpsc::channel());
+        execute_gang_job(self.job_id, ranks, payload, tx, self.inbox.clone(), Arc::clone(&self.leases));
+        rx.recv().unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))
     }
 
     /// Release an exclusive-lease grant cleanly with explicit `(ok, detail)`.
@@ -323,7 +334,7 @@ impl WorkerClient {
         platform::shm::send_slab_fd(&guard, slab).map_err(io::Error::from)
     }
 
-    fn rpc(&self, cmd: &WireCommand, callbacks: Option<RankCallbacks>) -> io::Result<Frame> {
+    fn start_rpc(&self, cmd: &WireCommand, callbacks: Option<RankCallbacks>) -> io::Result<(Option<String>, &'static str, mpsc::Receiver<io::Result<Frame>>)> {
         if !self.alive.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, format!("worker {} (incarnation {}) exited", self.gpu, self.incarnation)));
         }
@@ -336,6 +347,11 @@ impl WorkerClient {
             if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
             return Err(err);
         }
+        Ok((req_id, expected_reply, rx))
+    }
+
+    fn rpc(&self, cmd: &WireCommand, callbacks: Option<RankCallbacks>) -> io::Result<Frame> {
+        let (req_id, expected_reply, rx) = self.start_rpc(cmd, callbacks)?;
         let res = rx.recv().unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::UnexpectedEof, format!("worker {} closed before replying to `{}`", self.gpu, expected_reply))));
         if let Some(id) = &req_id { self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).remove(id); }
         res
@@ -444,14 +460,14 @@ enum InboxMsg {
     ReleaseConstructions {
         pid: u32,
         constructions: Vec<String>,
-        reply: mpsc::Sender<bool>,
+        reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
     ActiveWorkerLine {
         gpu: PhysicalGpuId,
         reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
     },
     EvictIdle {
-        reply: mpsc::Sender<u32>,
+        reply: mpsc::Sender<Vec<PendingUnloadConfirm>>,
     },
     RetireIdleWorkers {
         reply: mpsc::Sender<()>,
@@ -498,6 +514,7 @@ pub(crate) struct NodeScheduler {
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
     shared_pool: SharedHostWeightPool,
+    leases: Arc<WorkerLeaseTable>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -514,6 +531,15 @@ impl NodeScheduler {
     pub(crate) fn boot_with_wal(
         gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget: Arc<HostRamBudget>,
         spawner: Arc<dyn WorkerSpawner>, wal_path: Option<PathBuf>, zero_trace: bool,
+    ) -> io::Result<Arc<Self>> {
+        Self::boot_with_leases(gpus, topology, host_budget, spawner, wal_path, zero_trace, Arc::new(WorkerLeaseTable::default()))
+    }
+
+    /// Boot `NodeScheduler` sharing a daemon-wide [`WorkerLeaseTable`] with [`crate::gpu_service::Pool`].
+    pub(crate) fn boot_with_leases(
+        gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget: Arc<HostRamBudget>,
+        spawner: Arc<dyn WorkerSpawner>, wal_path: Option<PathBuf>, zero_trace: bool,
+        leases: Arc<WorkerLeaseTable>,
     ) -> io::Result<Arc<Self>> {
         let wal = SchedulerEventLog::open(wal_path.as_deref(), zero_trace)?;
         let limit = host_budget.total_budget_bytes();
@@ -543,6 +569,7 @@ impl NodeScheduler {
             yield_flags: BTreeMap::new(),
             comm_meta: BTreeMap::new(),
             slab_leases: BTreeMap::new(),
+            leases: Arc::clone(&leases),
             overlays: Arc::clone(&overlays),
             occupancy: Arc::clone(&occupancy),
             wake: Arc::clone(&wake),
@@ -566,12 +593,18 @@ impl NodeScheduler {
             occupancy,
             host_budget,
             shared_pool,
+            leases,
             wake,
             preemption_hook,
             stopped,
             reactor_thread: Mutex::new(Some(handle)),
         }))
     }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_store_writer(&self, writer: SharedStoreWriter) { self.leases.set_store_writer(writer); }
+    #[cfg(test)]
+    pub(crate) fn worker_leases(&self) -> &Arc<WorkerLeaseTable> { &self.leases }
 
     pub(crate) fn set_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
         *self.wake.write().unwrap_or_else(|e| e.into_inner()) = Some(cb);
@@ -671,20 +704,26 @@ impl NodeScheduler {
         let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
     }
 
+    fn confirm_unloads(&self, pending: Vec<PendingUnloadConfirm>) -> u32 {
+        pending.into_iter().filter(|(owner, lease_ids, hello_rx)| match hello_rx {
+            Some(rx) => match rx.recv() {
+                Ok(Ok(frame)) if frame.ok => {
+                    let _ = self.leases.reconcile_unloading_from_hello(owner, &frame.hello.active_leases);
+                    lease_ids.iter().all(|id| !frame.hello.active_leases.iter().any(|a| a == id))
+                }
+                _ => false,
+            },
+            // Busy worker: Release + FIFO Hello were enqueued; `handle_worker_frame` confirms & releases once processed.
+            None => true,
+        }).count() as u32
+    }
+
     pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
         let (reply, rx) = mpsc::channel();
-        if self
-            .inbox
-            .send(InboxMsg::ReleaseConstructions {
-                pid,
-                constructions: constructions.to_vec(),
-                reply,
-            })
-            .is_err()
-        {
+        if self.inbox.send(InboxMsg::ReleaseConstructions { pid, constructions: constructions.to_vec(), reply }).is_err() {
             return false;
         }
-        rx.recv().unwrap_or(false)
+        rx.recv().map_or(false, |pending| self.confirm_unloads(pending) > 0)
     }
 
     pub(crate) fn active_worker_line(
@@ -703,10 +742,8 @@ impl NodeScheduler {
 
     pub(crate) fn evict_idle_workers(&self) -> u32 {
         let (reply, rx) = mpsc::channel();
-        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() {
-            return 0;
-        }
-        rx.recv().unwrap_or(0)
+        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() { return 0; }
+        rx.recv().map_or(0, |pending| self.confirm_unloads(pending))
     }
 
     /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
@@ -788,6 +825,7 @@ struct Reactor {
     yield_flags: BTreeMap<JobId, Arc<AtomicBool>>,
     comm_meta: BTreeMap<(u64, u64), CommMeta>,
     slab_leases: BTreeMap<String, SharedSlabLease>,
+    leases: Arc<WorkerLeaseTable>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
@@ -800,6 +838,20 @@ struct Reactor {
 impl Reactor {
     fn now_tick(&self) -> Tick {
         Tick(self.boot_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
+        let c = w.client.as_ref()?;
+        if constructions.is_empty() || c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() {
+            return None;
+        }
+        let mut loaded = c.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        for name in constructions { loaded.remove(name); }
+        drop(loaded);
+        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
+        let lease_ids = self.leases.begin_unload(&owner, constructions);
+        let rx = c.start_rpc(&WireCommand::Hello, None).ok().map(|(_, _, rx)| rx)?;
+        Some((owner, lease_ids, wait_confirm.then_some(rx)))
     }
 
     fn run(mut self, rx: mpsc::Receiver<InboxMsg>) {
@@ -887,10 +939,23 @@ impl Reactor {
                             }
                             w.terminate();
                         }
+                        self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                            gpu: gpu.clone(),
+                            incarnation,
+                        });
                         self.apply_event(CoreEvent::WorkerExited {
                             gpu,
                             worker_incarnation: incarnation,
                             reason,
+                        });
+                    } else if self
+                        .workers
+                        .get(&gpu)
+                        .is_none_or(|w| w.incarnation > incarnation)
+                    {
+                        self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                            gpu,
+                            incarnation,
                         });
                     }
                 }
@@ -923,30 +988,15 @@ impl Reactor {
                         }
                     }
                 }
-                InboxMsg::ReleaseConstructions {
-                    pid,
-                    constructions,
-                    reply,
-                } => {
-                    let mut sent = false;
-                    let cmd = WireCommand::Release(Release {
-                        constructions: constructions.clone(),
-                    });
-                    for w in self.workers.values() {
-                        if w.pid == Some(pid) {
-                            if let Some(c) = &w.client {
-                                if c.send_wire(&cmd).is_ok() {
-                                    let mut loaded =
-                                        c.loaded.lock().unwrap_or_else(|e| e.into_inner());
-                                    for name in &constructions {
-                                        loaded.remove(name);
-                                    }
-                                    sent = true;
-                                }
-                            }
-                        }
-                    }
-                    let _ = reply.send(sent);
+                InboxMsg::ReleaseConstructions { pid, constructions, reply } => {
+                    let pending: Vec<_> = self.workers.iter()
+                        .filter(|(_, w)| w.pid == Some(pid))
+                        .filter_map(|(gpu, w)| {
+                            let idle = matches!(self.core.gpu_state(gpu), Some(GpuState::Healthy { .. }));
+                            self.begin_worker_unload(gpu, w, &constructions, idle)
+                        })
+                        .collect();
+                    let _ = reply.send(pending);
                 }
                 InboxMsg::ActiveWorkerLine { gpu, reply } => {
                     let line = self
@@ -979,6 +1029,10 @@ impl Reactor {
                         if let Some(w) = self.workers.remove(&gpu) {
                             w.terminate();
                         }
+                        self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                            gpu: gpu.clone(),
+                            incarnation: inc,
+                        });
                         self.apply_event(CoreEvent::WorkerExited {
                             gpu,
                             worker_incarnation: inc,
@@ -988,36 +1042,22 @@ impl Reactor {
                     let _ = reply.send(());
                 }
                 InboxMsg::EvictIdle { reply } => {
-                    let mut evicted = 0u32;
-                    let idle_gpus: Vec<PhysicalGpuId> = self
-                        .workers
-                        .keys()
+                    let idle_gpus: Vec<PhysicalGpuId> = self.workers.keys()
                         .filter(|g| matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. })))
-                        .cloned()
-                        .collect();
+                        .cloned().collect();
+                    let mut pending = Vec::new();
                     for g in idle_gpus {
-                        if let Some(w) = self.workers.get(&g) {
-                            if let Some(c) = &w.client {
-                                let loaded: Vec<String> = c
-                                    .loaded
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .iter()
-                                    .cloned()
-                                    .collect();
-                                if !loaded.is_empty()
-                                    && c.send_wire(&WireCommand::Release(Release {
-                                        constructions: loaded,
-                                    }))
-                                    .is_ok()
-                                {
-                                    c.loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                                    evicted += 1;
-                                }
-                            }
+                        let Some(w) = self.workers.get(&g) else { continue };
+                        let Some(c) = &w.client else { continue };
+                        let owner = WorkerLeaseOwner::Permanent { gpu: g.clone(), incarnation: w.incarnation };
+                        let mut set: BTreeSet<String> = c.loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
+                        set.extend(self.leases.resident_constructions(&owner));
+                        let loaded: Vec<String> = set.into_iter().collect();
+                        if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
+                            pending.push(confirm);
                         }
                     }
-                    let _ = reply.send(evicted);
+                    let _ = reply.send(pending);
                 }
                 InboxMsg::KillAllNonblocking { reply } => {
                     let mut killed = 0usize;
@@ -1077,8 +1117,13 @@ impl Reactor {
             }
         }
         let workers = std::mem::take(&mut self.workers);
-        for (_, w) in workers {
+        for (gpu, w) in workers {
+            let inc = w.incarnation;
             w.terminate();
+            self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                gpu,
+                incarnation: inc,
+            });
         }
         for t in self.spawn_threads.drain(..) {
             let _ = t.join();
@@ -1086,6 +1131,7 @@ impl Reactor {
         for t in self.job_threads.drain(..) {
             let _ = t.join();
         }
+        self.leases.release_all();
     }
 
     fn prune_finished_threads(&mut self) {
@@ -1615,6 +1661,10 @@ impl Reactor {
                     if let Some(ex) = spawned.executor {
                         let _ = ex.terminate();
                     }
+                    self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                        gpu: gpu.clone(),
+                        incarnation,
+                    });
                     self.apply_event(CoreEvent::GpuFault { gpu, reason });
                     return;
                 }
@@ -1635,6 +1685,7 @@ impl Reactor {
                     spawned.read_stream,
                     client.clone(),
                     self.inbox_tx.clone(),
+                    Arc::clone(&self.leases),
                 );
                 let exit_thread = spawned.exact.and_then(|exact| {
                     let (g, tx, c) = (gpu.clone(), self.inbox_tx.clone(), client.clone());
@@ -1670,8 +1721,14 @@ impl Reactor {
                     },
                 );
                 if let Some(old) = old {
+                    let old_inc = old.incarnation;
                     old.terminate();
+                    self.leases.release_owner(&WorkerLeaseOwner::Permanent {
+                        gpu: gpu.clone(),
+                        incarnation: old_inc,
+                    });
                 }
+                self.leases.register_permanent_owner(&gpu, incarnation);
                 self.apply_event(CoreEvent::WorkerRegistered {
                     gpu,
                     worker_incarnation: incarnation,
@@ -1846,6 +1903,7 @@ impl Reactor {
                     yield_flag,
                     ranks,
                     inbox: self.inbox_tx.clone(),
+                    leases: Arc::clone(&self.leases),
                     finished: false,
                 }));
             }
@@ -1867,9 +1925,10 @@ impl Reactor {
                     return;
                 }
                 let inbox = self.inbox_tx.clone();
+                let leases = Arc::clone(&self.leases);
                 if let Ok(handle) = std::thread::Builder::new()
                     .name(format!("gang-job-{}", job_id.0))
-                    .spawn(move || execute_gang_job(job_id, ranks, *payload, reply, inbox))
+                    .spawn(move || execute_gang_job(job_id, ranks, *payload, reply, inbox, leases))
                 {
                     self.job_threads.push(handle);
                 }
@@ -1911,6 +1970,7 @@ fn execute_gang_job(
     payload: GangInvokePayload,
     reply_tx: mpsc::Sender<io::Result<Frame>>,
     inbox: mpsc::Sender<InboxMsg>,
+    leases: Arc<WorkerLeaseTable>,
 ) {
     let aborted = AtomicBool::new(false);
     let results: Vec<(u32, io::Result<Frame>)> = std::thread::scope(|scope| {
@@ -1921,8 +1981,9 @@ fn execute_gang_job(
                 let payload_ref = &payload;
                 let aborted_ref = &aborted;
                 let inbox_ref = &inbox;
+                let leases_ref = &leases;
                 scope.spawn(move || {
-                    let res = run_single_rank(r, payload_ref, inbox_ref);
+                    let res = run_single_rank(r, payload_ref, inbox_ref, leases_ref);
                     let failed = match &res {
                         Err(e) => Some(e.to_string()),
                         Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
@@ -2050,7 +2111,16 @@ fn execute_gang_job(
     let _ = reply_tx.send(final_res);
 }
 
-fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc::Sender<InboxMsg>) -> io::Result<Frame> {
+fn run_single_rank(
+    r: &DispatchedRank,
+    payload: &GangInvokePayload,
+    inbox: &mpsc::Sender<InboxMsg>,
+    leases: &Arc<WorkerLeaseTable>,
+) -> io::Result<Frame> {
+    let owner = WorkerLeaseOwner::Permanent {
+        gpu: r.client.gpu.clone(),
+        incarnation: r.client.incarnation,
+    };
     let mut last_reply = Frame {
         reply: "load".into(),
         ok: true,
@@ -2077,6 +2147,7 @@ fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc
         r.client.started.store(true, Ordering::Release);
         last_reply = reply;
     }
+    let mut resident_lease_id: Option<String> = None;
     if let Some(ref load_tpl) = payload.load_template {
         let already = r
             .client
@@ -2084,21 +2155,24 @@ fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&payload.construction);
-        if !already {
+        if already {
+            resident_lease_id = leases.ensure_warm_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
+        } else {
+            let attempt = leases.prepare_load_lease(&owner, r.pid, &payload.construction, &payload.load_lease_digests)?;
             let mut load = load_tpl.clone();
             load.devices = "0".into();
+            load.store_leases = attempt.lease_ids();
             let reply = r.client.rpc(&WireCommand::Load(Box::new(load)), None)?;
-            if !reply.ok {
-                return Err(io::Error::other(format!(
-                    "rank {} load failed: {} {}",
-                    r.rank, reply.code, reply.detail
-                )));
+            let load_poisoned = !reply.quiescent || !reply.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&reply);
+            if !reply.ok || load_poisoned {
+                if load_poisoned {
+                    let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
+                    let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
+                }
+                return Err(io::Error::other(format!("rank {} load failed: {} {}", r.rank, reply.code, reply.detail)));
             }
-            r.client
-                .loaded
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(payload.construction.clone());
+            r.client.loaded.lock().unwrap_or_else(|e| e.into_inner()).insert(payload.construction.clone());
+            resident_lease_id = attempt.commit();
             last_reply = reply;
         }
     }
@@ -2127,6 +2201,8 @@ fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc
         }
         return Ok(prep);
     }
+    let extra_digests = leases.uncovered_digests(&owner, &payload.construction, &payload.invoke_extra_digests);
+    let invoke_extra_guard = leases.acquire_scoped_lease(&owner, r.pid, &format!("invoke-{}", payload.request_id), &extra_digests)?;
     let mut invoke = payload.invoke_template.clone();
     invoke.target_devices = vec![0];
     invoke.gpus = r.ordered_physical_ranks.clone();
@@ -2136,10 +2212,9 @@ fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc
     invoke.attempt_id = Some(r.attempt_id);
     invoke.scope_id = Some(r.scope_id);
     invoke.worker_incarnation = r.client.incarnation;
-    if r.vram_budget_bytes > 0 {
-        invoke.vram_budget = Some(r.vram_budget_bytes);
-    }
+    if r.vram_budget_bytes > 0 { invoke.vram_budget = Some(r.vram_budget_bytes); }
     invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
+    invoke.store_leases = resident_lease_id.into_iter().chain(invoke_extra_guard.lease_ids()).collect();
 
     let cbs = Some(RankCallbacks {
         rank: r.rank,
@@ -2147,7 +2222,9 @@ fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc
         on_progress: (r.rank == 0).then(|| payload.on_progress.clone()).flatten(),
         on_request: payload.on_request.clone(),
     });
-    let reply = r.client.rpc(&WireCommand::Invoke(Box::new(invoke)), cbs)?;
+    let reply = r.client.rpc(&WireCommand::Invoke(Box::new(invoke)), cbs);
+    drop(invoke_extra_guard);
+    let reply = reply?;
     if !reply.quiescent
         || !reply.poisoned.is_empty()
         || crate::gpu_service::is_reply_cuda_poisoned(&reply)
@@ -2171,6 +2248,7 @@ fn spawn_worker_reader(
     mut stream: LocalStream,
     client: WorkerClient,
     inbox: mpsc::Sender<InboxMsg>,
+    leases: Arc<WorkerLeaseTable>,
 ) -> Option<JoinHandle<()>> {
     std::thread::Builder::new()
         .name(format!("worker-rx-{gpu}"))
@@ -2182,7 +2260,7 @@ fn spawn_worker_reader(
                         let Ok(frame) = device_executor::decode_wire_frame(&bytes) else {
                             continue;
                         };
-                        handle_worker_frame(&gpu, incarnation, &mut stream, &client, &inbox, frame);
+                        handle_worker_frame(&gpu, incarnation, &mut stream, &client, &inbox, &leases, frame);
                     }
                     Ok(None) => break "worker closed IPC stream (EOF)".to_owned(),
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -2205,6 +2283,7 @@ fn handle_worker_frame(
     stream: &mut LocalStream,
     client: &WorkerClient,
     inbox: &mpsc::Sender<InboxMsg>,
+    leases: &WorkerLeaseTable,
     frame: Frame,
 ) {
     match frame.event {
@@ -2419,6 +2498,9 @@ fn handle_worker_frame(
     }
 
     // Command reply frames (`event: None`).
+    if frame.ok && frame.reply == "hello" {
+        let _ = leases.reconcile_unloading_from_hello(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation }, &frame.hello.active_leases);
+    }
     if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
         let _ = inbox.send(InboxMsg::NcclRefused {
             gpu: gpu.clone(),
@@ -2508,9 +2590,15 @@ mod tests {
         aborts: Arc<Mutex<Vec<(PhysicalGpuId, u64, u64)>>>,
         inits_seen: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
         invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
+        loads_seen: Arc<Mutex<Vec<(PhysicalGpuId, u64, String, Vec<String>)>>>,
+        invoke_leases_seen: Arc<Mutex<Vec<(PhysicalGpuId, String, Vec<String>)>>>,
         preempt_cmds: Arc<Mutex<Vec<(PhysicalGpuId, &'static str, bool, u64)>>>,
         behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
+        refuse_next_load: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         refuse_next_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        fail_next_invoke_poisoned: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         peer_streams: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Arc<Mutex<LocalStream>>>>>,
     }
 
@@ -2522,9 +2610,15 @@ mod tests {
                 aborts: Arc::new(Mutex::new(Vec::new())),
                 inits_seen: Arc::new(Mutex::new(BTreeMap::new())),
                 invokes_seen: Arc::new(Mutex::new(Vec::new())),
+                loads_seen: Arc::new(Mutex::new(Vec::new())),
+                invoke_leases_seen: Arc::new(Mutex::new(Vec::new())),
                 preempt_cmds: Arc::new(Mutex::new(Vec::new())),
                 behaviors: Mutex::new(BTreeMap::new()),
+                refuse_next_load: Arc::new(Mutex::new(BTreeSet::new())),
                 refuse_next_prepare: Arc::new(Mutex::new(BTreeSet::new())),
+                fail_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
+                fail_next_invoke_poisoned: Arc::new(Mutex::new(BTreeSet::new())),
+                ignore_release: Arc::new(Mutex::new(BTreeSet::new())),
                 peer_streams: Arc::new(Mutex::new(BTreeMap::new())),
             })
         }
@@ -2621,16 +2715,40 @@ mod tests {
             let live_comms = Arc::new(Mutex::new(BTreeSet::<u64>::new()));
 
             // Serial worker command thread (models `cozy-runtime/server.rs:10548-10553`).
-            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd, refuse_cmd) = (
-                g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen), Arc::clone(&invokes_seen),
-                Arc::clone(&gate), Arc::clone(&live_comms), Arc::clone(&self.refuse_next_prepare),
+            let (g_cmd, pw_cmd, inits_cmd, invokes_cmd, gate_cmd, live_cmd) = (
+                g_clone.clone(), Arc::clone(&peer_write), Arc::clone(&inits_seen),
+                Arc::clone(&invokes_seen), Arc::clone(&gate), Arc::clone(&live_comms),
+            );
+            let (loads_cmd, inv_leases_cmd, refuse_load_cmd, refuse_cmd, fail_inv_q_cmd, fail_inv_p_cmd, ignore_rel_cmd) = (
+                Arc::clone(&self.loads_seen), Arc::clone(&self.invoke_leases_seen), Arc::clone(&self.refuse_next_load),
+                Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
+                Arc::clone(&self.fail_next_invoke_poisoned), Arc::clone(&self.ignore_release),
             );
             std::thread::spawn(move || {
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
+                let mut worker_leases: BTreeMap<String, Vec<String>> = BTreeMap::new();
                 while let Ok(cmd) = cmd_rx.recv() {
                     let reply: Option<Frame> = match cmd {
+                        WireCommand::Hello => {
+                            let active_leases: Vec<String> = worker_leases.values().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
+                            Some(Frame { reply: "hello".into(), ok: true, quiescent: true, hello: Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, active_leases, ..Hello::default() }, ..Frame::default() })
+                        }
                         WireCommand::Start(_) => Some(Frame { reply: "start".into(), ok: true, quiescent: true, ..Frame::default() }),
-                        WireCommand::Load(_) => Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() }),
+                        WireCommand::Load(load) => {
+                            loads_cmd.lock().unwrap().push((g_cmd.clone(), incarnation, load.construction.clone(), load.store_leases.clone()));
+                            if refuse_load_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "injected_load_refusal".into(), ..Frame::default() })
+                            } else {
+                                worker_leases.insert(load.construction, load.store_leases);
+                                Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                            }
+                        }
+                        WireCommand::Release(rel) => {
+                            if !ignore_rel_cmd.lock().unwrap().contains(&g_cmd) {
+                                for name in &rel.constructions { worker_leases.remove(name); }
+                            }
+                            None
+                        }
                         WireCommand::PrepareRequest(p) => {
                             if refuse_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "prepare_refused".into(), detail: "injected_rank_prepare_refusal".into(), ..Frame::default() })
@@ -2658,19 +2776,26 @@ mod tests {
                         WireCommand::Invoke(inv) => {
                             let (rank, ws) = inv.nccl_bootstrap.as_ref().map_or((0, 1), |b| (b.rank, b.world_size));
                             invokes_cmd.lock().unwrap().push((g_cmd.clone(), rank, ws, inv.nccl_bootstrap.clone()));
+                            inv_leases_cmd.lock().unwrap().push((g_cmd.clone(), inv.request_id.clone(), inv.store_leases.clone()));
                             if kill_rank1 && rank == 1 { let _ = pw_cmd.lock().unwrap().shutdown(std::net::Shutdown::Both); break; }
-                            let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| ws > 1 && serial_loop) {
-                                *gate_cmd.0.lock().unwrap() = (false, false);
-                                let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
-                                let mut st = gate_cmd.0.lock().unwrap();
-                                while !st.0 && !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
-                                if st.1 { (false, "canceled") } else { (true, "succeeded") }
+                            if fail_inv_p_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: false, quiescent: false, poisoned: "injected_cuda_poison".into(), code: "cuda_context_poisoned".into(), detail: "injected_cuda_poison".into(), ..Frame::default() })
+                            } else if fail_inv_q_cmd.lock().unwrap().remove(&g_cmd) {
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok: true, quiescent: true, outcome: Some(Outcome { terminal: "failed".into(), origin: "runtime".into(), code: "runtime_error".into(), message: "injected_invoke_failure".into(), traceback: String::new() }), ..Frame::default() })
                             } else {
-                                if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
-                                (true, "succeeded")
-                            };
-                            let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
-                            Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                                let (ok, term) = if let Some(step) = hold_preempt_step.filter(|_| ws > 1 && serial_loop) {
+                                    *gate_cmd.0.lock().unwrap() = (false, false);
+                                    let _ = send_frame(&Frame { event: Some(WireEvent::Progress), request_id: inv.request_id.clone(), phase: Some(executor_api::StagePhase::Denoise), step_ms: Some(400.0), position: Some(step), total: Some(20), ..Frame::default() });
+                                    let mut st = gate_cmd.0.lock().unwrap();
+                                    while !st.0 && !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
+                                    if st.1 { (false, "canceled") } else { (true, "succeeded") }
+                                } else {
+                                    if hold_ms > 0 { std::thread::sleep(Duration::from_millis(hold_ms)); }
+                                    (true, "succeeded")
+                                };
+                                let result_ref = (ok && rank == 0).then(|| ResultRef { digest: format!("sha256:rank0-{}", inv.request_id), length: 42 });
+                                Some(Frame { reply: "invoke".into(), request_id: inv.request_id, ok, quiescent: true, outcome: Some(Outcome { terminal: term.into(), origin: String::new(), code: String::new(), message: String::new(), traceback: String::new() }), result_ref, resident_models: invoke_resident_models.clone(), ..Frame::default() })
+                            }
                         }
                         _ => None,
                     };
@@ -2717,7 +2842,6 @@ mod tests {
                             gate.1.notify_all();
                             None
                         }
-                        WireCommand::Release(_) => None,
                         other => {
                             if cmd_tx.send(other).is_err() { break; }
                             None
@@ -2757,6 +2881,8 @@ mod tests {
                 attention_pin: String::new(),
                 store_leases: vec![],
             }),
+            load_lease_digests: BTreeSet::new(),
+            invoke_extra_digests: BTreeSet::new(),
             load_only: false,
             prepare: PrepareRequest {
                 request_id: req_id.into(),
@@ -3436,5 +3562,211 @@ mod tests {
         assert!(zt_rep.hash_matches && zt_rep.events_replayed > 0);
         assert!(std::fs::read_dir(zt_dir.path()).unwrap().next().is_none(), "zero_trace must create zero files");
         zt_sched.stop();
+    }
+
+    fn make_leased_payload(
+        req_id: &str, model: &str, load_digests: BTreeSet<String>, invoke_extra: BTreeSet<String>, load_only: bool,
+    ) -> Box<GangInvokePayload> {
+        let mut p = make_gang_payload(req_id, model);
+        p.load_lease_digests = load_digests;
+        p.invoke_extra_digests = invoke_extra;
+        p.load_only = load_only;
+        p
+    }
+
+    fn submit_c2_job(
+        sched: &NodeScheduler, id: u64, width: u32, pref: Vec<PhysicalGpuId>,
+        payload: Box<GangInvokePayload>, via_grant: bool,
+    ) -> io::Result<Frame> {
+        let spec = JobSpec {
+            id: JobId(id), priority: JobPriority::Normal, model_key: payload.construction.clone(),
+            allowed_widths: vec![width], is_gang_capable: width > 1, preferred_gpus: pref,
+            per_rank_vram_bytes: 4 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default()
+        };
+        let meta = JobMeta { request_id: payload.request_id.clone(), ..Default::default() };
+        if via_grant {
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(spec, meta, JobAction::OnDispatch(Box::new(move |r| { let _ = tx.send(r); })));
+            rx.recv_timeout(Duration::from_secs(30)).expect("dispatch").expect("grant").execute_gang(*payload)
+        } else {
+            let (tx, rx) = mpsc::channel();
+            sched.submit_job(spec, meta, JobAction::GangInvoke { payload, reply: tx });
+            rx.recv_timeout(Duration::from_secs(30)).expect("reply")
+        }
+    }
+
+    #[test]
+    fn c2_prewarm_success_refusal_and_100_warm_hits_stay_bounded_at_one_lease() {
+        use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob_a = writer.lock().unwrap().put_bytes(&vec![0xA1u8; 4096]).expect("put a");
+        let blob_b = writer.lock().unwrap().put_bytes(&vec![0xB2u8; 8192]).expect("put b");
+        let blob_extra = writer.lock().unwrap().put_bytes(&vec![0xE3u8; 2048]).expect("put extra");
+        let model_digests = BTreeSet::from([blob_a.sha256.clone(), blob_b.sha256.clone()]);
+        let expected_bytes = 4096 + 8192;
+
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }], PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+
+        // 1. Prewarm refusal -> 0 stranded lease IDs, 0 protected bytes.
+        spawner.refuse_next_load.lock().unwrap().insert(gpu_id(0));
+        assert!(submit_c2_job(&sched, 1, 1, vec![], make_leased_payload("prewarm-refuse", "c-flux", model_digests.clone(), BTreeSet::new(), true), true).is_err());
+        assert_eq!(lease_counts(&writer), (0, 0));
+
+        // 2. Prewarm success -> 1 bounded lease covering exact digests & bytes; repeat prewarm skips Load.
+        assert!(submit_c2_job(&sched, 2, 1, vec![], make_leased_payload("prewarm-ok", "c-flux", model_digests.clone(), BTreeSet::new(), true), true).expect("prewarm ok").ok);
+        let (ids, bytes) = lease_snapshot(&writer);
+        assert_eq!((ids.len(), bytes), (1, expected_bytes));
+        let prewarm_id = ids.iter().next().unwrap().clone();
+        assert_eq!(writer.lock().unwrap().leased_digests(), model_digests);
+        assert!(submit_c2_job(&sched, 3, 1, vec![], make_leased_payload("prewarm-warm", "c-flux", model_digests.clone(), BTreeSet::new(), true), true).expect("repeat ok").ok);
+        assert_eq!(lease_snapshot(&writer), (BTreeSet::from([prewarm_id.clone()]), expected_bytes));
+        assert_eq!(spawner.loads_seen.lock().unwrap().len(), 2);
+
+        // 3. 100 consecutive warm hits reuse exact same single lease ID (0 new Loads, 0 new leases).
+        for i in 0..100u64 {
+            assert!(submit_c2_job(&sched, 10 + i, 1, vec![], make_leased_payload(&format!("warm-{i}"), "c-flux", model_digests.clone(), BTreeSet::new(), false), true).expect("warm ok").ok);
+            assert_eq!(lease_snapshot(&writer), (BTreeSet::from([prewarm_id.clone()]), expected_bytes), "hit {i} leaked lease");
+        }
+        assert_eq!(spawner.loads_seen.lock().unwrap().len(), 2);
+        let inv_leases = spawner.invoke_leases_seen.lock().unwrap().clone();
+        assert_eq!(inv_leases.len(), 100);
+        assert!(inv_leases.iter().all(|(_, _, v)| v == &vec![prewarm_id.clone()]));
+
+        // Extra invoke-only source blob is leased during Invoke only and dropped immediately after.
+        assert!(submit_c2_job(&sched, 200, 1, vec![], make_leased_payload("warm-extra", "c-flux", model_digests.clone(), BTreeSet::from([blob_extra.sha256.clone()]), false), true).expect("extra ok").ok);
+        assert_eq!(spawner.invoke_leases_seen.lock().unwrap().last().unwrap().2.len(), 2);
+        assert_eq!(lease_snapshot(&writer), (BTreeSet::from([prewarm_id]), expected_bytes));
+        assert_eq!(writer.lock().unwrap().gc(u64::MAX, Duration::ZERO).expect("gc").bytes, 2048);
+        assert_eq!(writer.lock().unwrap().disk_budget().expect("budget").model_bytes, expected_bytes);
+        sched.stop();
+        assert_eq!(lease_counts(&writer), (0, 0));
+    }
+
+    #[test]
+    fn c2_distinguishes_failed_load_from_failed_invocation_and_refusal() {
+        use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob_a = writer.lock().unwrap().put_bytes(&vec![0x33u8; 4096]).expect("put a");
+        let blob_extra = writer.lock().unwrap().put_bytes(&vec![0x44u8; 1024]).expect("put extra");
+        let digests = BTreeSet::from([blob_a.sha256.clone()]);
+
+        let spawner = MockSpawner::new();
+        let sched = NodeScheduler::boot(vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }], PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+
+        // A: Load refusal -> 0 leases, 0 protected bytes.
+        spawner.refuse_next_load.lock().unwrap().insert(gpu_id(0));
+        assert!(submit_c2_job(&sched, 1, 1, vec![], make_leased_payload("load-ref", "c-qwen", digests.clone(), BTreeSet::new(), false), false).is_err());
+        assert_eq!(lease_counts(&writer), (0, 0));
+
+        // B: Load succeeds, PrepareRequest refuses (worker live & quiescent) -> keeps 1 bounded lease reused on next hit.
+        spawner.refuse_next_prepare.lock().unwrap().insert(gpu_id(0));
+        let prep = submit_c2_job(&sched, 2, 1, vec![], make_leased_payload("prep-ref", "c-qwen", digests.clone(), BTreeSet::new(), false), false).expect("prep frame");
+        assert!(!prep.ok && prep.reply == "prepare_request");
+        let (ids_prep, bytes_prep) = lease_snapshot(&writer);
+        assert_eq!((ids_prep.len(), bytes_prep), (1, 4096));
+        assert!(submit_c2_job(&sched, 3, 1, vec![], make_leased_payload("warm-ok", "c-qwen", digests.clone(), BTreeSet::new(), false), false).expect("warm ok").ok);
+        assert_eq!(lease_snapshot(&writer), (ids_prep, 4096));
+
+        // C: Evict -> cold Load succeeds, quiescent Invoke fails -> scoped extra drops, resident lease stays 1.
+        assert_eq!(sched.evict_idle_workers(), 1);
+        assert_eq!(lease_counts(&writer), (0, 0));
+        spawner.fail_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        let inv_fail = submit_c2_job(&sched, 4, 1, vec![], make_leased_payload("inv-fail", "c-qwen", digests.clone(), BTreeSet::from([blob_extra.sha256.clone()]), false), false).expect("fail frame");
+        assert_eq!(inv_fail.outcome.as_ref().map(|o| o.terminal.as_str()), Some("failed"));
+        assert_eq!(lease_counts(&writer), (1, 4096));
+
+        // D: Unsettled/CUDA-poisoned Invoke kills worker -> respawn at inc 2 with 0 leases & 0 protected bytes.
+        spawner.fail_next_invoke_poisoned.lock().unwrap().insert(gpu_id(0));
+        let poison = submit_c2_job(&sched, 5, 1, vec![], make_leased_payload("inv-poison", "c-qwen", digests, BTreeSet::new(), false), false).expect("poison frame");
+        assert!(!poison.quiescent);
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
+        assert_eq!(lease_counts(&writer), (0, 0));
+        sched.stop();
+    }
+
+    #[test]
+    fn c2_partial_gang_failure_eviction_unconfirmed_unload_and_restart_incarnation_bump() {
+        use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let blob_a = writer.lock().unwrap().put_bytes(&vec![0x55u8; 4096]).expect("put a");
+        let blob_b = writer.lock().unwrap().put_bytes(&vec![0x66u8; 8192]).expect("put b");
+        let digests_a = BTreeSet::from([blob_a.sha256.clone()]);
+        let digests_b = BTreeSet::from([blob_b.sha256.clone()]);
+        let digests_ab = BTreeSet::from([blob_a.sha256.clone(), blob_b.sha256.clone()]);
+
+        let spawner = MockSpawner::new();
+        let gpus = vec![
+            GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB },
+            GpuDeviceInfo { gpu: gpu_id(1), ordinal: 1, total_vram_bytes: 80 * GIB },
+        ];
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, Arc::new(HostRamBudget::new(128 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().iter().all(|o| !o.out_of_service)));
+        let gang = vec![gpu_id(0), gpu_id(1)];
+
+        // 1. Partial gang failure: rank 0 succeeds Load, rank 1 fails Load -> rank 1 released immediately, rank 0 keeps 1 bounded lease.
+        spawner.refuse_next_load.lock().unwrap().insert(gpu_id(1));
+        assert!(submit_c2_job(&sched, 1, 2, gang.clone(), make_leased_payload("partial", "h3", digests_ab.clone(), BTreeSet::new(), true), false).is_err());
+        let o0 = WorkerLeaseOwner::Permanent { gpu: gpu_id(0), incarnation: 1 };
+        let o1 = WorkerLeaseOwner::Permanent { gpu: gpu_id(1), incarnation: 1 };
+        assert_eq!((sched.worker_leases().owner_lease_ids(&o0).len(), sched.worker_leases().owner_lease_ids(&o1).len()), (1, 0));
+        let r0_id = sched.worker_leases().owner_lease_ids(&o0).into_iter().next().unwrap();
+        assert_eq!(lease_snapshot(&writer), (BTreeSet::from([r0_id.clone()]), 12288));
+
+        // 2. Retry succeeds -> rank 0 reuses r0_id, rank 1 binds 1 lease (total 2); 10 warm gang hits stay exact.
+        assert!(submit_c2_job(&sched, 2, 2, gang.clone(), make_leased_payload("retry", "h3", digests_ab.clone(), BTreeSet::new(), false), false).expect("retry ok").ok);
+        let (both_ids, _) = lease_snapshot(&writer);
+        assert_eq!(both_ids.len(), 2);
+        assert!(both_ids.contains(&r0_id));
+        let loads_before = spawner.loads_seen.lock().unwrap().len();
+        for i in 0..10u64 {
+            assert!(submit_c2_job(&sched, 10 + i, 2, gang.clone(), make_leased_payload(&format!("gw-{i}"), "h3", digests_ab.clone(), BTreeSet::new(), false), false).expect("warm").ok);
+            assert_eq!(lease_snapshot(&writer), (both_ids.clone(), 12288));
+        }
+        assert_eq!(spawner.loads_seen.lock().unwrap().len(), loads_before);
+
+        // 3. Confirmed eviction unloads both ranks -> 0 IDs, 0 protected bytes.
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        assert_eq!(sched.evict_idle_workers(), 2);
+        assert_eq!(lease_counts(&writer), (0, 0));
+
+        // 4. Selective `release_constructions`, unconfirmed unload safety, crash EOF, and `retire_idle_workers` restart!
+        assert!(submit_c2_job(&sched, 30, 1, vec![gpu_id(0)], make_leased_payload("l-a0", "model-a", digests_a.clone(), BTreeSet::new(), true), false).expect("a0").ok);
+        assert!(submit_c2_job(&sched, 31, 1, vec![gpu_id(0)], make_leased_payload("l-b0", "model-b", digests_b.clone(), BTreeSet::new(), true), false).expect("b0").ok);
+        assert!(submit_c2_job(&sched, 32, 1, vec![gpu_id(1)], make_leased_payload("l-a1", "model-a", digests_a.clone(), BTreeSet::new(), true), false).expect("a1").ok);
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().iter().all(|o| !o.busy)));
+        assert_eq!(lease_counts(&writer), (3, 12288));
+
+        let gpu0_pid = sched.gpu_occupancy()[0].worker_pid.expect("gpu0 pid");
+        assert!(sched.release_constructions(gpu0_pid, &["model-b".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096));
+        assert_eq!(writer.lock().unwrap().gc(u64::MAX, Duration::ZERO).expect("gc b").bytes, 8192);
+
+        // Worker ignoring Release keeps its lease protected until worker exits/restarts.
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert!(!sched.release_constructions(gpu0_pid, &["model-a".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096));
+        spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+
+        // Crash GPU-0 (inc 1) via EOF -> respawns inc 2, releases ONLY GPU-0's lease (GPU-1 stays).
+        let _ = spawner.peer_streams.lock().unwrap().get(&(gpu_id(0), 1)).unwrap().lock().unwrap().shutdown(std::net::Shutdown::Both);
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
+        assert_eq!(lease_counts(&writer), (1, 4096));
+
+        // Retire idle workers -> GPU-1 restarts at inc 2 -> 0 IDs, 0 protected bytes, GC reclaims 100%!
+        sched.retire_idle_workers();
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().get(1).is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)));
+        assert_eq!(lease_counts(&writer), (0, 0));
+        assert_eq!(writer.lock().unwrap().gc(u64::MAX, Duration::ZERO).expect("gc a").bytes, 4096);
+        assert_eq!(writer.lock().unwrap().disk_budget().expect("budget").model_bytes, 0);
+        sched.stop();
     }
 }
