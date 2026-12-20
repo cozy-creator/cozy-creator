@@ -20,7 +20,7 @@ use cozy_model_catalog::models::face_identity::{
     SPEC as FACE_IDENTITY_SPEC, SwapFaceInput, SwapFaceInputFields,
 };
 use cozy_plugin_spec::{
-    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, StagedInputs,
+    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs,
     StagedMedia,
 };
 use face_detailer::{
@@ -41,7 +41,7 @@ use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb, encode_image_rgb};
+use strassen_media::image::decode_image_file_rgb;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
@@ -1242,34 +1242,19 @@ impl FaceIdentityPlugin {
             ctx.set_stage(req.entrypoint.stage_label());
             ctx.progress(1, 1);
 
-            let mut artifacts = Vec::with_capacity(aug.extracted_crops.len());
-            let mut source_ref_indices = Vec::with_capacity(aug.extracted_crops.len());
-            let mut per_image_meta = Vec::with_capacity(aug.extracted_crops.len());
-            for crop in &aug.extracted_crops {
-                let w = crop.crop.image.width as u32;
-                let h = crop.crop.image.height as u32;
-                let bytes =
-                    encode_image_rgb(&crop.crop.image.data, w, h, ImageOutputFormat::Webp)
-                        .map_err(|e| {
-                            ModelError::Execution(format!("face-identity crop encode failed: {e}"))
-                        })?;
-                let art = ctx.emit_image(bytes, ImageFormat::Webp, w, h, None, None)?;
-                artifacts.push(OutputArtifact::Image(art));
+            let count = aug.extracted_crops.len();
+            let mut source_ref_indices = Vec::with_capacity(count);
+            let images = aug.extracted_crops.iter().map(|crop| {
                 source_ref_indices.push(crop.source_ref_index);
-                let mut item_meta = BTreeMap::new();
-                item_meta.insert("source_ref_index".into(), json!(crop.source_ref_index));
-                per_image_meta.push(item_meta);
-            }
-
-            let count = artifacts.len();
+                let tag = ("source_ref_index".into(), json!(crop.source_ref_index));
+                (&crop.crop.image, BTreeMap::from([tag]))
+            });
+            let output = strassen_model::output::emit_rgb8_collection(ctx, images, ImageFormat::Webp)?;
             if ctx.tap_enabled() {
                 ctx.tap_f32("faces.extracted", None, vec![1], &[count as f32]);
             }
 
             let meta = ctx.run_meta_mut();
-            meta.format = ImageFormat::Webp;
-            meta.image_collection_result = true;
-            meta.per_image_meta = per_image_meta;
             meta.peak_vram_bytes = peak_vram_bytes;
             meta.extra_doc_fields
                 .insert("entrypoint".into(), json!(req.entrypoint.as_str()));
@@ -1282,7 +1267,7 @@ impl FaceIdentityPlugin {
             meta.extra_doc_fields
                 .insert("source_ref_indices".into(), json!(source_ref_indices));
 
-            return Ok(ModelOutput::Multi { artifacts });
+            return Ok(output);
         }
 
         let Some(image_src) = req.image.as_ref() else {

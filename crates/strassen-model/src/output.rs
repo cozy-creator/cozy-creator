@@ -224,6 +224,40 @@ pub fn finalize_video_output(
     Ok(ModelOutput::Video(artifact))
 }
 
+/// Emit an ordered set of RGB crops with one metadata record per artifact.
+/// Empty collections are valid. The plugin records its collection-level taps.
+pub fn emit_rgb8_collection<'a>(
+    ctx: &mut RunCtx<'_>,
+    images: impl IntoIterator<
+        Item = (
+            &'a image::RgbImage,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        ),
+    >,
+    format: ImageFormat,
+) -> Result<ModelOutput> {
+    let codec = format_for(format)?;
+    let mut artifacts = Vec::new();
+    let mut tags = Vec::new();
+    for (frame, tag) in images {
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let size_error = |_| ModelError::InvalidInput("image dimensions overflow".into());
+        let w = u32::try_from(frame.width).map_err(size_error)?;
+        let h = u32::try_from(frame.height).map_err(size_error)?;
+        let bytes = image::encode_image_rgb(&frame.data, w, h, codec)?;
+        let image = ctx.emit_image(bytes, format, w, h, None, None)?;
+        artifacts.push(cozy_plugin_spec::OutputArtifact::Image(image));
+        tags.push(tag);
+    }
+    let meta = ctx.run_meta_mut();
+    meta.format = format;
+    meta.image_collection_result = true;
+    meta.per_image_meta = tags;
+    Ok(ModelOutput::Multi { artifacts })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,5 +349,22 @@ mod tests {
         let probe = Mp4Reader::probe(&path).unwrap();
         assert_eq!((probe.fps_num, probe.fps_den), (30000, 1001));
         assert_eq!((v.frame_count, v.fps, v.has_audio), (4, probe.fps(), false));
+    }
+    #[test]
+    fn catalog_wire_collection_preserves_order_and_empty_result() {
+        use std::collections::BTreeMap;
+        let mut harness = crate::LocalRunHarness::new().with_taps_enabled();
+        let mut ctx = harness.ctx().unwrap();
+        let empty = emit_rgb8_collection(&mut ctx, [], ImageFormat::Png).unwrap();
+        assert!(matches!(empty, ModelOutput::Multi { artifacts } if artifacts.is_empty()));
+        let img = image::RgbImage::new(1, 1, vec![10, 20, 30]).unwrap();
+        let images = [42, 7].map(|id| (&img, BTreeMap::from([("source".into(), id.into())])));
+        let batch = emit_rgb8_collection(&mut ctx, images, ImageFormat::Png).unwrap();
+        assert!(matches!(batch, ModelOutput::Multi { artifacts } if artifacts.len()==2));
+        assert!(ctx.run_meta().image_collection_result);
+        assert_eq!(ctx.run_meta().per_image_meta[0]["source"], 42);
+        assert_eq!(ctx.run_meta().per_image_meta[1]["source"], 7);
+        assert_eq!(ctx.emitted_images().len(), 2);
+        assert!(ctx.tap_recorder().samples().is_empty());
     }
 }
