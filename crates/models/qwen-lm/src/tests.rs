@@ -4314,130 +4314,121 @@ fn cr417_cr421_mtp_speculative_decoder_weights_disable_rules_and_bit_exact_parit
 }
 
 #[test]
-fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
-    use crate::moe_stream::MemoryRegime;
-    use crate::selector::{
-        D3QualificationProof, GpuVramClass, LlmBackendChoice, LlmModelFamily, NativeLlmSelector,
-        TargetPlatform,
-    };
-
-    let mut sel = NativeLlmSelector::d3_default();
-
-    // 1. Qwen3 dense CUDA >= 12 GiB defaults to NativeStrassen.
-    for gpu in [
-        GpuVramClass::Mid12To16GiB,
-        GpuVramClass::High24GiB,
-        GpuVramClass::Blackwell32GiBPlus,
-    ] {
-        let d = sel.select(LlmModelFamily::Qwen3Dense, gpu, TargetPlatform::LinuxCuda);
-        assert_eq!(d.backend, LlmBackendChoice::NativeStrassen);
-        assert!(d.meets_d3_gate);
+fn d3_defaults_require_proof() {
+    let selector = crate::NativeLlmSelector::default();
+    assert!(selector.cells().is_empty());
+    for os in [crate::TargetPlatform::LinuxCuda, crate::TargetPlatform::WindowsCuda] {
+        for arch in ["Sm89", "Sm90", "Sm120"] {
+            let key = crate::QualificationKey { os, gpu_arch: arch.into(), ..d3_key() };
+            let d = selector.select(&key);
+            assert_eq!(d.backend, crate::LlmBackendChoice::CozyLlamaFallback);
+            assert!(!d.meets_d3_gate);
+        }
     }
+}
 
-    // 2. Qwen4-35B-A3B, 27B small-card, and Apple Metal MUST default to CozyLlamaFallback!
-    let q4_5090 = sel.select(
-        LlmModelFamily::Qwen4Moe35BA3B,
-        GpuVramClass::Blackwell32GiBPlus,
-        TargetPlatform::LinuxCuda,
-    );
-    assert_eq!(q4_5090.backend, LlmBackendChoice::CozyLlamaFallback);
-    assert_eq!(q4_5090.memory_regime, MemoryRegime::HostPle);
-    assert_eq!(q4_5090.llama_cpp_baseline_tok_s, Some(181.71));
+fn d3_key() -> crate::QualificationKey {
+    crate::QualificationKey {
+        model_revision: "Qwen3-8B@rev1".into(),
+        weight_encoding: "q8_0".into(),
+        gpu_arch: "Sm120".into(),
+        os: crate::TargetPlatform::LinuxCuda,
+        memory_regime: crate::MemoryRegime::Resident,
+        execution_impl: crate::selector::ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 1 }, kv_dtype: crate::KvDType::F16, checkpoint_has_mtp: true },
+    }
+}
 
-    let q4_6gib = sel.select(
-        LlmModelFamily::Qwen4Moe35BA3B,
-        GpuVramClass::Small6To8GiB,
-        TargetPlatform::LinuxCuda,
-    );
-    assert_eq!(q4_6gib.backend, LlmBackendChoice::CozyLlamaFallback);
-    assert_eq!(q4_6gib.memory_regime, MemoryRegime::StreamedExperts);
-    assert!(!q4_6gib.mtp_allowed);
-
-    let q35_small = sel.select(
-        LlmModelFamily::Qwen35Dense,
-        GpuVramClass::Small6To8GiB,
-        TargetPlatform::LinuxCuda,
-    );
-    assert_eq!(q35_small.backend, LlmBackendChoice::CozyLlamaFallback);
-
-    let metal = sel.select(
-        LlmModelFamily::Qwen3Dense,
-        GpuVramClass::AppleUnifiedMemory,
-        TargetPlatform::MacOsMetal,
-    );
-    assert_eq!(metal.backend, LlmBackendChoice::CozyLlamaFallback);
-
-    // 3. Reject sub-baseline proof (< 181.71 tok/s) or incomplete parity proof!
-    let sub_baseline = D3QualificationProof {
-        measured_native_tok_s: 175.0,
-        measured_llama_cpp_mtp_tok_s: 181.71,
-        graph_max_abs_diff: 0.0,
-        graph_segments: 1,
-        mtp_greedy_parity_verified: true,
-        boundary_parity_verified: true,
-        json_grammar_verified: true,
-        vram_cap_verified: true,
-        measured_commit_sha: "abc1234".into(),
+#[test]
+fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
+    use crate::selector::*;
+    let mut selector = NativeLlmSelector::default();
+    let key = d3_key();
+    let stock = |prompt_tokens| StockContext {
+        prompt_tokens, generated_tokens: 129,
+        prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
+        decode_tok_s: 175.0, ttft_ms: 85.0, peak_vram_mib: 5120.0,
     };
-    assert!(
-        sel.record_qualification_proof(
-            LlmModelFamily::Qwen4Moe35BA3B,
-            GpuVramClass::Blackwell32GiBPlus,
-            TargetPlatform::LinuxCuda,
-            sub_baseline,
-        )
-        .is_err()
-    );
-
-    let missing_mtp_parity = D3QualificationProof {
-        measured_native_tok_s: 195.0,
-        measured_llama_cpp_mtp_tok_s: 181.71,
-        graph_max_abs_diff: 0.0,
-        graph_segments: 1,
-        mtp_greedy_parity_verified: false,
-        boundary_parity_verified: true,
-        json_grammar_verified: true,
-        vram_cap_verified: true,
-        measured_commit_sha: "abc1234".into(),
+    let context = |prompt_tokens| ContextProof {
+        generated_tokens: 129, prompt_ids_sha256: "a".repeat(64), generated_ids_sha256: "b".repeat(64),
+        prompt_tokens, decode_tok_s: 175.0, prefill_tok_s: 320.0, ttft_ms: 85.0,
+        peak_vram_mib: 5120.0, graph_segments: 1, graph_has_eager_segments: false,
+        graph_max_abs_diff: 0.0, graph_mean_abs_diff: 0.0,
+        graph_replays_by_width: [(2, 2)].into(), timed_replays_by_width: [(2, 1)].into(),
     };
-    assert!(
-        sel.record_qualification_proof(
-            LlmModelFamily::Qwen4Moe35BA3B,
-            GpuVramClass::Blackwell32GiBPlus,
-            TargetPlatform::LinuxCuda,
-            missing_mtp_parity,
-        )
-        .is_err()
-    );
-
-    // 4. Promote ONLY when full D3 proof >= 181.71 tok/s + all gates pass!
-    let passing = D3QualificationProof {
-        measured_native_tok_s: 192.4,
-        measured_llama_cpp_mtp_tok_s: 181.71,
-        graph_max_abs_diff: 0.0,
-        graph_segments: 1,
-        mtp_greedy_parity_verified: true,
-        boundary_parity_verified: true,
-        json_grammar_verified: true,
-        vram_cap_verified: true,
-        measured_commit_sha: "deadbeef01".into(),
+    let proof = D3QualificationProof {
+        baseline: StockBaseline {
+            key: key.clone(),
+            llama_commit: "6790357d4f99d81e3ead72b4e7f64e33467d6066".into(),
+            mtp_enabled: true, ctx_1k: stock(1024), ctx_16k: stock(16384),
+        },
+        ctx_1k: context(1024), ctx_16k: context(16384), verify_width: 2,
+        mtp_greedy_parity_verified: true, boundary_parity_verified: true,
+        json_grammar_verified: true, vram_cap_verified: true,
+        measured_commit_sha: "a".repeat(40),
     };
-    let promoted = sel
-        .record_qualification_proof(
-            LlmModelFamily::Qwen4Moe35BA3B,
-            GpuVramClass::Blackwell32GiBPlus,
-            TargetPlatform::LinuxCuda,
-            passing,
-        )
-        .unwrap();
-    assert_eq!(promoted, LlmBackendChoice::NativeStrassen);
-    assert_eq!(
-        sel.select(
-            LlmModelFamily::Qwen4Moe35BA3B,
-            GpuVramClass::Blackwell32GiBPlus,
-            TargetPlatform::LinuxCuda,
-        )
-        .backend,
-        LlmBackendChoice::NativeStrassen
-    );
+    let mut bad = proof.clone();
+    bad.ctx_16k.decode_tok_s = 159.0;
+    assert!(selector.record_qualification_proof(&key, bad).is_err());
+    let mut bad = proof.clone();
+    bad.ctx_1k.graph_replays_by_width.insert(1, 0);
+    assert!(!bad.meets_d3_cutover_gate());
+    let mut bad = proof.clone();
+    bad.mtp_greedy_parity_verified = false;
+    assert!(!bad.meets_d3_cutover_gate());
+    let mut bad = proof.clone();
+    bad.ctx_1k.graph_mean_abs_diff = f64::NAN;
+    assert!(!bad.meets_d3_cutover_gate());
+    let mut bad = proof.clone();
+    bad.measured_commit_sha = "qualify:Qwen3-8B".into();
+    assert!(!bad.meets_d3_cutover_gate());
+    let mut rates_only = serde_json::to_value(&proof.baseline).unwrap();
+    rates_only["ctx_1k"].as_object_mut().unwrap().remove("ttft_ms");
+    assert!(serde_json::from_value::<StockBaseline>(rates_only).is_err());
+    let cases: &[fn(&mut D3QualificationProof)] = &[
+        |p| p.baseline.ctx_1k.ttft_ms -= 1.0,
+        |p| p.baseline.ctx_16k.peak_vram_mib -= 1.0,
+        |p| p.baseline.ctx_16k.ttft_ms = f64::INFINITY,
+        |p| p.baseline.ctx_1k.generated_tokens -= 1,
+        |p| p.baseline.ctx_16k.prompt_ids_sha256 = "c".repeat(64),
+        |p| p.baseline.ctx_1k.generated_ids_sha256 = "f".repeat(64),
+        |p| p.baseline.mtp_enabled = false,
+        |p| p.baseline.key.execution_impl.mode = crate::DecodeStepMode::SingleStepOverlap,
+    ];
+    for change in cases {
+        let mut rejected = proof.clone();
+        change(&mut rejected);
+        assert!(!rejected.meets_d3_cutover_gate());
+    }
+    assert_eq!(selector.record_qualification_proof(&key, proof.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
+    assert!(selector.select(&key).meets_d3_gate);
+    let mut dense = proof.clone();
+    dense.baseline.mtp_enabled = false;
+    dense.baseline.key.execution_impl.mode = crate::DecodeStepMode::SingleStepOverlap;
+    dense.verify_width = 1;
+    dense.mtp_greedy_parity_verified = false;
+    for ctx in [&mut dense.ctx_1k, &mut dense.ctx_16k] {
+        ctx.graph_replays_by_width = [(1, 2)].into();
+        ctx.timed_replays_by_width = [(1, 1)].into();
+    }
+    assert!(!dense.meets_d3_cutover_gate(), "turning off an available head must not qualify");
+    dense.baseline.key.execution_impl.checkpoint_has_mtp = false;
+    assert!(dense.meets_d3_cutover_gate(), "no-head dense model must be eligible");
+    let dense_key = dense.baseline.key.clone();
+    selector.record_qualification_proof(&dense_key, dense.clone()).unwrap();
+    assert!(selector.select(&dense_key).meets_d3_gate);
+    dense.baseline.mtp_enabled = true;
+    assert!(!dense.meets_d3_cutover_gate());
+    for different in [
+        QualificationKey { model_revision: "Qwen3-8B@rev2".into(), ..key.clone() },
+        QualificationKey { weight_encoding: "q4_k_m".into(), ..key.clone() },
+        QualificationKey { gpu_arch: "Sm90".into(), ..key.clone() },
+        QualificationKey { os: TargetPlatform::WindowsCuda, ..key.clone() },
+        QualificationKey { memory_regime: crate::MemoryRegime::HostPle, ..key.clone() },
+        QualificationKey { execution_impl: ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 2 }, ..key.execution_impl }, ..key.clone() },
+    ] {
+        assert!(selector.record_qualification_proof(&different, proof.clone()).is_err());
+        let d = selector.select(&different);
+        assert_eq!(d.backend, LlmBackendChoice::CozyLlamaFallback);
+        assert!(!d.meets_d3_gate);
+    }
 }
