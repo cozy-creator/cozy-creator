@@ -1061,7 +1061,7 @@ mod tests {
                     gpus: Vec::new(),
                     group_generation: 0,
                     vram_budget: None,
-                    host_ram_credit_bytes: 0,
+                    host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
                 })),
             )

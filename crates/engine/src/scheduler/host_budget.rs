@@ -5,10 +5,128 @@
 //! `varena::PinnedHostBudget`) under a single mutex with zero SQLite or CUDA state.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use executor_api::{JobId, ScopeId};
+
+/// RAII handle owning a single host-RAM reservation (`JobId`) in [`HostRamBudget`].
+///
+/// Automatically releases its reserved bytes on drop (completion, cancellation,
+/// admission refusal, session eviction, or worker EOF/crash).
+#[derive(Debug)]
+pub struct HostRamGrant {
+    budget: Arc<HostRamBudget>,
+    job_id: JobId,
+    granted_bytes: u64,
+    active: bool,
+}
+
+impl HostRamGrant {
+    /// Machine-global [`JobId`] backing this reservation in [`HostRamBudget`].
+    pub fn job_id(&self) -> JobId {
+        self.job_id
+    }
+
+    /// Exact non-overlapping host-RAM bytes currently reserved by this grant (`0..=total_budget`).
+    pub fn granted_bytes(&self) -> u64 {
+        if self.active { self.granted_bytes } else { 0 }
+    }
+
+    /// Atomically resize this grant up to `desired_bytes`, bounded by remaining budget.
+    pub fn resize_up_to(&mut self, desired_bytes: u64) -> u64 {
+        self.resize_up_to_or_force_sole(desired_bytes, false)
+    }
+
+    /// Atomically resize this grant up to `desired_bytes` (or force-reserve when
+    /// `allow_force_if_sole` is true and no other active/retained reservations exist).
+    pub(crate) fn resize_up_to_or_force_sole(
+        &mut self,
+        desired_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> u64 {
+        if !self.active {
+            self.job_id = self.budget.alloc_job_id();
+            self.active = true;
+        }
+        let granted = self.budget.reserve_up_to_or_force_sole(
+            self.job_id,
+            desired_bytes,
+            allow_force_if_sole,
+        );
+        self.granted_bytes = granted;
+        granted
+    }
+
+    /// Atomically absorb `donor` (e.g. a reused idle session's retained lease or a retired
+    /// sibling LLM's lease) into `self` under one [`HostRamBudget`] lock and resize to
+    /// `target_bytes`, eliminating both double-charging and TOCTOU release windows.
+    pub(crate) fn absorb(
+        &mut self,
+        mut donor: HostRamGrant,
+        target_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> u64 {
+        if !self.active {
+            self.job_id = self.budget.alloc_job_id();
+            self.active = true;
+        }
+        let donor_id = if donor.active && Arc::ptr_eq(&self.budget, &donor.budget) {
+            donor.active = false;
+            donor.granted_bytes = 0;
+            Some(donor.job_id)
+        } else {
+            drop(donor);
+            None
+        };
+        let granted = self.budget.absorb_and_resize(
+            donor_id,
+            self.job_id,
+            target_bytes,
+            allow_force_if_sole,
+        );
+        self.granted_bytes = granted;
+        granted
+    }
+
+    /// Atomically hand off `retained_bytes` from this active grant into a new retained-cache
+    /// [`HostRamGrant`], releasing any excess active bytes immediately with zero gap.
+    /// Returns `None` when `retained_bytes == 0` (releasing the entire active grant).
+    pub(crate) fn split_retained(
+        &mut self,
+        retained_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> Option<HostRamGrant> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        self.granted_bytes = 0;
+        if retained_bytes == 0 {
+            self.budget.release(self.job_id);
+            return None;
+        }
+        let (new_id, granted) =
+            self.budget
+                .transfer_to_new_id(self.job_id, retained_bytes, allow_force_if_sole)?;
+        Some(HostRamGrant {
+            budget: Arc::clone(&self.budget),
+            job_id: new_id,
+            granted_bytes: granted,
+            active: true,
+        })
+    }
+}
+
+impl Drop for HostRamGrant {
+    fn drop(&mut self) {
+        if self.active {
+            self.budget.release(self.job_id);
+            self.active = false;
+            self.granted_bytes = 0;
+        }
+    }
+}
 
 struct BudgetState {
     total_budget_bytes: u64,
@@ -18,9 +136,19 @@ struct BudgetState {
 }
 
 /// Node-wide host-RAM credit ledger shared across GPU lanes.
+#[derive(Debug)]
 pub struct HostRamBudget {
     next_job_id: AtomicU64,
     state: Mutex<BudgetState>,
+}
+
+impl std::fmt::Debug for BudgetState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BudgetState")
+            .field("total_budget_bytes", &self.total_budget_bytes)
+            .field("active_leases", &self.reserved_by_job.len())
+            .finish()
+    }
 }
 
 impl HostRamBudget {
@@ -107,6 +235,145 @@ impl HostRamBudget {
     pub fn force_reserve(&self, job_id: JobId, bytes: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.reserved_by_job.insert(job_id, bytes);
+    }
+
+    /// Currently reserved bytes for `job_id` (0 if absent).
+    pub fn reserved_bytes_for(&self, job_id: JobId) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved_by_job
+            .get(&job_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Atomically reserve up to `desired_bytes` for `job_id` from remaining node budget,
+    /// returning the exact granted bytes (`0..=available`).
+    ///
+    /// Guarantees the sum of all reservations never exceeds `total_budget_bytes` across
+    /// concurrent Strassen and LLM workers.
+    pub fn reserve_up_to(&self, job_id: JobId, desired_bytes: u64) -> u64 {
+        self.reserve_up_to_or_force_sole(job_id, desired_bytes, false)
+    }
+
+    pub(crate) fn reserve_up_to_or_force_sole(
+        &self,
+        job_id: JobId,
+        desired_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let other_reserved = state
+            .reserved_by_job
+            .iter()
+            .filter(|&(&id, _)| id != job_id)
+            .map(|(_, &b)| b)
+            .fold(0u64, u64::saturating_add);
+        let available = state.total_budget_bytes.saturating_sub(other_reserved);
+        let granted = if allow_force_if_sole && other_reserved == 0 && desired_bytes > available {
+            desired_bytes
+        } else {
+            desired_bytes.min(available)
+        };
+        state.reserved_by_job.insert(job_id, granted);
+        granted
+    }
+
+    /// Atomically allocate a [`JobId`] and carve up to `desired_bytes` into an RAII [`HostRamGrant`].
+    pub fn grant_up_to(self: &Arc<Self>, desired_bytes: u64) -> HostRamGrant {
+        let job_id = self.alloc_job_id();
+        let granted_bytes = self.reserve_up_to(job_id, desired_bytes);
+        HostRamGrant {
+            budget: Arc::clone(self),
+            job_id,
+            granted_bytes,
+            active: true,
+        }
+    }
+
+    /// Atomically allocate a [`JobId`] and reserve exactly `bytes` into an RAII [`HostRamGrant`]
+    /// if `bytes` fits within remaining budget (or if `allow_force_if_sole` is true and zero
+    /// other reservations exist). Returns `None` without modifying the ledger when insufficient.
+    pub fn try_grant_exact(
+        self: &Arc<Self>,
+        bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> Option<HostRamGrant> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let other_reserved = state
+            .reserved_by_job
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let available = state.total_budget_bytes.saturating_sub(other_reserved);
+        if bytes > available && !(allow_force_if_sole && other_reserved == 0) {
+            return None;
+        }
+        let job_id = self.alloc_job_id();
+        state.reserved_by_job.insert(job_id, bytes);
+        Some(HostRamGrant {
+            budget: Arc::clone(self),
+            job_id,
+            granted_bytes: bytes,
+            active: true,
+        })
+    }
+
+    pub(crate) fn absorb_and_resize(
+        &self,
+        donor_job_id: Option<JobId>,
+        receiver_job_id: JobId,
+        target_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(donor_id) = donor_job_id {
+            if donor_id != receiver_job_id {
+                state.reserved_by_job.remove(&donor_id);
+            }
+        }
+        let other_reserved = state
+            .reserved_by_job
+            .iter()
+            .filter(|&(&id, _)| id != receiver_job_id)
+            .map(|(_, &b)| b)
+            .fold(0u64, u64::saturating_add);
+        let available = state.total_budget_bytes.saturating_sub(other_reserved);
+        let granted = if allow_force_if_sole && other_reserved == 0 && target_bytes > available {
+            target_bytes
+        } else {
+            target_bytes.min(available)
+        };
+        state.reserved_by_job.insert(receiver_job_id, granted);
+        granted
+    }
+
+    pub(crate) fn transfer_to_new_id(
+        &self,
+        from_job_id: JobId,
+        new_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> Option<(JobId, u64)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.reserved_by_job.remove(&from_job_id);
+        let other_reserved = state
+            .reserved_by_job
+            .values()
+            .copied()
+            .fold(0u64, u64::saturating_add);
+        let available = state.total_budget_bytes.saturating_sub(other_reserved);
+        let granted = if allow_force_if_sole && other_reserved == 0 && new_bytes > available {
+            new_bytes
+        } else {
+            new_bytes.min(available)
+        };
+        if granted == 0 {
+            return None;
+        }
+        let to_job_id = self.alloc_job_id();
+        state.reserved_by_job.insert(to_job_id, granted);
+        Some((to_job_id, granted))
     }
 
     /// Release `job_id`'s host-RAM reservation, returning the previously reserved byte count.
@@ -221,5 +488,101 @@ mod tests {
         budget.set_budget_bytes(64 * GIB);
         assert_eq!(budget.total_budget_bytes(), 64 * GIB);
         assert_eq!(budget.available_bytes(), 44 * GIB);
+    }
+
+    #[test]
+    fn reserve_up_to_and_raii_grants_never_exceed_budget_across_overlapping_workers() {
+        let budget = Arc::new(HostRamBudget::new(48 * GIB));
+
+        // Two overlapping Strassen workers each desire 20 GiB -> both receive disjoint slices.
+        let g1 = budget.grant_up_to(20 * GIB);
+        let g2 = budget.grant_up_to(20 * GIB);
+        assert_eq!(g1.granted_bytes(), 20 * GIB);
+        assert_eq!(g2.granted_bytes(), 20 * GIB);
+        assert_eq!(budget.reserved_bytes(), 40 * GIB);
+        assert_eq!(budget.available_bytes(), 8 * GIB);
+
+        // A third LLM consumes the remaining 8 GiB balance exactly.
+        let llm = budget
+            .try_grant_exact(8 * GIB, false)
+            .expect("8 GiB LLM must fit in remaining balance");
+        assert_eq!(llm.granted_bytes(), 8 * GIB);
+        assert_eq!(budget.reserved_bytes(), 48 * GIB);
+        assert_eq!(budget.available_bytes(), 0);
+
+        // A fourth concurrent Strassen worker receives an explicit 0-byte grant, never overlapping.
+        let g4 = budget.grant_up_to(16 * GIB);
+        assert_eq!(g4.granted_bytes(), 0);
+        assert_eq!(budget.reserved_bytes(), 48 * GIB);
+        assert!(
+            g1.granted_bytes() + g2.granted_bytes() + llm.granted_bytes() + g4.granted_bytes()
+                <= budget.total_budget_bytes()
+        );
+
+        // Dropping grants on completion/cancel/loss restores budget immediately.
+        drop(g4);
+        drop(llm);
+        assert_eq!(budget.reserved_bytes(), 40 * GIB);
+        assert_eq!(budget.available_bytes(), 8 * GIB);
+        drop(g1);
+        drop(g2);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.available_bytes(), 48 * GIB);
+    }
+
+    #[test]
+    fn concurrent_grant_up_to_threads_never_overcommit_budget() {
+        let budget = Arc::new(HostRamBudget::new(48 * GIB));
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let budget = Arc::clone(&budget);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let grant = budget.grant_up_to(12 * GIB);
+                    let granted = grant.granted_bytes();
+                    assert!(budget.reserved_bytes() <= budget.total_budget_bytes());
+                    barrier.wait();
+                    granted
+                })
+            })
+            .collect();
+        let total_granted: u64 = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_granted, 48 * GIB);
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.available_bytes(), 48 * GIB);
+    }
+
+    #[test]
+    fn absorb_and_split_retained_preserve_ceiling_without_double_charge_or_gap() {
+        let budget = Arc::new(HostRamBudget::new(48 * GIB));
+
+        // Active 24 GiB grant transitions to a 12 GiB retained idle cache cleanly.
+        let mut active = budget.grant_up_to(24 * GIB);
+        assert_eq!(budget.reserved_bytes(), 24 * GIB);
+        let retained = active
+            .split_retained(12 * GIB, false)
+            .expect("retained cache lease");
+        assert_eq!(active.granted_bytes(), 0);
+        assert_eq!(retained.granted_bytes(), 12 * GIB);
+        assert_eq!(budget.reserved_bytes(), 12 * GIB);
+        assert_eq!(budget.available_bytes(), 36 * GIB);
+        drop(active);
+        assert_eq!(budget.reserved_bytes(), 12 * GIB);
+
+        // Next job on same lane reserves only the 12 GiB delta, then atomically absorbs retained.
+        let mut next = budget.grant_up_to(12 * GIB);
+        assert_eq!(budget.reserved_bytes(), 24 * GIB);
+        let merged = next.absorb(retained, 24 * GIB, false);
+        assert_eq!(merged, 24 * GIB);
+        assert_eq!(next.granted_bytes(), 24 * GIB);
+        assert_eq!(budget.reserved_bytes(), 24 * GIB);
+        assert_eq!(budget.available_bytes(), 24 * GIB);
+
+        // Splitting with 0 retained releases the entire grant cleanly.
+        assert!(next.split_retained(0, false).is_none());
+        assert_eq!(budget.reserved_bytes(), 0);
+        assert_eq!(budget.available_bytes(), 48 * GIB);
     }
 }

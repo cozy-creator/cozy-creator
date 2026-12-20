@@ -119,7 +119,9 @@ pub struct WorkerState {
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache,
     nccl_comms: Mutex<BTreeMap<u64, CachedGangComm>>,
-    host_ram_credit_bytes: AtomicU64,
+    /// Explicit scheduler-issued host-RAM credit (`None` = absent/legacy no-override;
+    /// `Some(0)` = explicit zero-byte ceiling).
+    host_ram_credit_bytes: Mutex<Option<u64>>,
     poisoned_devices: Mutex<BTreeMap<i32, String>>,
     process_poisoned: Mutex<Option<String>>,
     touched_projects: Mutex<BTreeSet<String>>,
@@ -154,7 +156,7 @@ impl WorkerState {
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache::default(),
             nccl_comms: Mutex::new(BTreeMap::new()),
-            host_ram_credit_bytes: AtomicU64::new(0),
+            host_ram_credit_bytes: Mutex::new(None),
             poisoned_devices: Mutex::new(BTreeMap::new()),
             process_poisoned: Mutex::new(None),
             touched_projects: Mutex::new(BTreeSet::new()),
@@ -268,17 +270,23 @@ impl WorkerState {
         bytes: u64,
         physical_ceiling_bytes: usize,
     ) {
-        self.host_ram_credit_bytes.store(bytes, Ordering::Release);
-        if bytes > 0 {
-            let clamped = Self::clamp_host_ram_credit_bytes(bytes, physical_ceiling_bytes);
-            varena::global_pinned_host_budget().set_limit_bytes(clamped);
-            self.vram_authority
-                .set_host_ram_budget_bytes(clamped as u64);
-        }
+        *self
+            .host_ram_credit_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(bytes);
+        // Honor EVERY explicit scheduler grant — including `0` — so a warm worker receiving
+        // `Some(0)` drops its previous host-RAM ceiling immediately instead of retaining it (`S2`).
+        let clamped = Self::clamp_host_ram_credit_bytes(bytes, physical_ceiling_bytes);
+        varena::global_pinned_host_budget().set_limit_bytes(clamped);
+        self.vram_authority
+            .set_host_ram_budget_bytes(clamped as u64);
     }
 
-    pub fn host_ram_credit_bytes(&self) -> u64 {
-        self.host_ram_credit_bytes.load(Ordering::Acquire)
+    pub fn host_ram_credit_bytes(&self) -> Option<u64> {
+        *self
+            .host_ram_credit_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn vram_authority(&self) -> Arc<GpuMemoryAuthority> {
@@ -651,10 +659,11 @@ mod tests {
         let _guard = lock_global_pinned_host_budget_for_test();
         let state = WorkerState::new(&[0]);
         let mib = 1024 * 1024;
+        assert_eq!(state.host_ram_credit_bytes(), None);
 
         // Credit below physical ceiling updates WorkerState, authority, and global pinned budget.
         state.set_host_ram_credit_bytes_with_ceiling((16 * mib) as u64, 64 * mib);
-        assert_eq!(state.host_ram_credit_bytes(), (16 * mib) as u64);
+        assert_eq!(state.host_ram_credit_bytes(), Some((16 * mib) as u64));
         assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 16 * mib);
         assert_eq!(state.vram_authority().host_ram_budget_bytes(), (16 * mib) as u64);
         assert!(varena::global_pinned_host_budget().try_reserve(16 * mib + 1).is_none());
@@ -662,8 +671,15 @@ mod tests {
 
         // Oversized credit clamps to the physical ceiling.
         state.set_host_ram_credit_bytes_with_ceiling((128 * mib) as u64, 64 * mib);
-        assert_eq!(state.host_ram_credit_bytes(), (128 * mib) as u64);
+        assert_eq!(state.host_ram_credit_bytes(), Some((128 * mib) as u64));
         assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 64 * mib);
+
+        // Explicit zero credit on a warm worker MUST drop the previous ceiling to 0 immediately (`S2`).
+        state.set_host_ram_credit_bytes_with_ceiling(0, 64 * mib);
+        assert_eq!(state.host_ram_credit_bytes(), Some(0));
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 0);
+        assert_eq!(state.vram_authority().host_ram_budget_bytes(), 0);
+        assert!(varena::global_pinned_host_budget().try_reserve(1).is_none());
 
         // Live path clamps against live host physical ceiling regardless of container RAM limit.
         let live_cap =
@@ -673,6 +689,10 @@ mod tests {
             varena::global_pinned_host_budget().limit_bytes(),
             WorkerState::clamp_host_ram_credit_bytes((16 * mib) as u64, live_cap)
         );
+        state.set_host_ram_credit_bytes(0);
+        assert_eq!(state.host_ram_credit_bytes(), Some(0));
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 0);
+        assert_eq!(state.vram_authority().host_ram_budget_bytes(), 0);
     }
 
     #[cfg(not(all(feature = "cuda", target_os = "linux")))]

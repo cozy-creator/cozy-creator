@@ -5875,12 +5875,14 @@ impl ExecutorSession {
             self.worker_state
                 .set_worker_incarnation(invoke.worker_incarnation);
         }
-        if invoke.host_ram_credit_bytes > 0 {
-            self.worker_state
-                .set_host_ram_credit_bytes(invoke.host_ram_credit_bytes);
+        if let Some(credit_bytes) = invoke.host_ram_credit_bytes {
+            self.worker_state.set_host_ram_credit_bytes(credit_bytes);
             self.vram_authority
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
-            self.enforce_host_ram_budget_excluding(Some(&invoke.construction));
+            // Explicit zero credit trims ALL retained host-RAM runners (including incoming)
+            // so a warm worker cannot keep a prior non-zero host ceiling under zero grant (`S2`).
+            let exclude = (credit_bytes > 0).then_some(invoke.construction.as_str());
+            self.enforce_host_ram_budget_excluding(exclude);
         }
         if let Some(ref boot) = invoke.nccl_bootstrap {
             if !self.worker_state.has_nccl_comm(boot.comm_generation) {
@@ -7799,26 +7801,34 @@ fn effective_post_te_headroom_bytes(
 }
 
 /// Host-RAM warm-runner budget: uses `Engine::NodeScheduler`'s dynamic `credit` (clamped to
-/// the physical host ceiling and live headroom) when non-zero instead of a hardcoded 50% cap.
+/// the physical host ceiling and live headroom) whenever `Some(...)` — including explicit
+/// `Some(0)` — and falls back to the legacy default only when `credit` is `None`.
 fn compute_effective_host_ram_budget_bytes(
     explicit: Option<u64>,
-    credit: u64,
+    credit: Option<u64>,
     host_total: i64,
     host_room: i64,
     retained_now: u64,
 ) -> u64 {
     if let Some(explicit) = explicit {
-        return if credit > 0 { explicit.min(credit) } else { explicit };
+        return match credit {
+            Some(credit) => explicit.min(credit),
+            None => explicit,
+        };
+    }
+    if matches!(credit, Some(0)) {
+        return 0;
     }
     if host_total <= 0 || host_room <= 0 {
         return 0;
     }
     let room_plus_retained = (host_room as u64).saturating_add(retained_now);
-    let cap = if credit > 0 {
-        let phys_cap = varena::compute_host_cache_limit_bytes(u64::try_from(host_total).ok(), None) as u64;
-        credit.min(phys_cap)
-    } else {
-        (host_total / 2).max(0) as u64
+    let cap = match credit {
+        Some(credit) => {
+            let phys_cap = varena::compute_host_cache_limit_bytes(u64::try_from(host_total).ok(), None) as u64;
+            credit.min(phys_cap)
+        }
+        None => (host_total / 2).max(0) as u64,
     };
     cap.min(room_plus_retained)
 }
@@ -9684,8 +9694,14 @@ impl ActiveYieldRegistry {
         {
             return;
         }
-        if cmd.host_ram_credit_bytes > 0 {
-            worker_state.set_host_ram_credit_bytes(cmd.host_ram_credit_bytes);
+        if let Some(credit_bytes) = cmd.host_ram_credit_bytes {
+            worker_state.set_host_ram_credit_bytes(credit_bytes);
+            if credit_bytes == 0 {
+                let _ = strassen::internal::weights::evict_pinned_host_slabs_to_fit_excluding_any(
+                    usize::MAX,
+                    &[],
+                );
+            }
         }
         let Some(gate) = self.gate_for(&cmd.request_id) else {
             Self::emit_frame(
@@ -10924,7 +10940,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         }))
     }
@@ -11483,7 +11499,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         }))
     }
@@ -13293,7 +13309,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
@@ -13789,7 +13805,7 @@ mod tests {
                 gpus: Vec::new(),
                 group_generation: 0,
                 vram_budget: None,
-                host_ram_credit_bytes: 0,
+                host_ram_credit_bytes: None,
                 nccl_bootstrap: None,
             })))
             .unwrap();
@@ -14319,11 +14335,17 @@ mod tests {
         let gib = 1024u64 * 1024 * 1024;
         let (total, room) = ((128 * gib) as i64, (100 * gib) as i64);
         let phys_cap = varena::compute_host_cache_limit_bytes(Some(128 * gib), None) as u64;
-        assert_eq!(compute_effective_host_ram_budget_bytes(None, 0, total, room, 0), 64 * gib);
-        assert_eq!(compute_effective_host_ram_budget_bytes(None, 16 * gib, total, room, 0), 16 * gib);
-        assert_eq!(compute_effective_host_ram_budget_bytes(None, 80 * gib, total, room, 0), 80 * gib);
-        assert_eq!(compute_effective_host_ram_budget_bytes(None, 200 * gib, total, room, 0), phys_cap);
-        assert_eq!(compute_effective_host_ram_budget_bytes(Some(32 * gib), 16 * gib, total, room, 0), 16 * gib);
+        // Absent legacy credit (`None`) uses default 50% / explicit cap.
+        assert_eq!(compute_effective_host_ram_budget_bytes(None, None, total, room, 0), 64 * gib);
+        assert_eq!(compute_effective_host_ram_budget_bytes(Some(32 * gib), None, total, room, 0), 32 * gib);
+        // Explicit zero credit (`Some(0)`) enforces a 0-byte ceiling even with explicit config!
+        assert_eq!(compute_effective_host_ram_budget_bytes(None, Some(0), total, room, 0), 0);
+        assert_eq!(compute_effective_host_ram_budget_bytes(Some(32 * gib), Some(0), total, room, 0), 0);
+        // Positive credit clamps against physical cap and explicit cap.
+        assert_eq!(compute_effective_host_ram_budget_bytes(None, Some(16 * gib), total, room, 0), 16 * gib);
+        assert_eq!(compute_effective_host_ram_budget_bytes(None, Some(80 * gib), total, room, 0), 80 * gib);
+        assert_eq!(compute_effective_host_ram_budget_bytes(None, Some(200 * gib), total, room, 0), phys_cap);
+        assert_eq!(compute_effective_host_ram_budget_bytes(Some(32 * gib), Some(16 * gib), total, room, 0), 16 * gib);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -14377,24 +14399,88 @@ mod tests {
         let invoke_cmd = match sample_invoke_command("req-credit", &dir.path().join("spool")) {
             Command::Invoke(mut inv) => {
                 inv.construction = "incoming".into();
-                inv.host_ram_credit_bytes = credit;
+                inv.host_ram_credit_bytes = Some(credit);
                 Command::Invoke(inv)
             }
             _ => unreachable!(),
         };
         assert!(session.handle_command(invoke_cmd).unwrap().ok);
-        assert_eq!(session.worker_state.host_ram_credit_bytes(), credit);
+        assert_eq!(session.worker_state.host_ram_credit_bytes(), Some(credit));
         assert_eq!(varena::global_pinned_host_budget().limit_bytes(), expected_pinned);
         assert!(varena::global_pinned_host_budget().try_reserve(expected_pinned + 1).is_none());
         assert_eq!(session.constructions["incoming"].warm_runner.residency(), Some(WarmResidency::HostRam));
         assert_eq!(session.constructions["sibling"].warm_runner.residency(), None);
 
         // Re-insert sibling and confirm `enforce_host_ram_budget_excluding` honors `one_size` credit.
-        session.constructions["sibling"].warm_runner.insert(key, ());
+        session.constructions["sibling"].warm_runner.insert(key.clone(), ());
         session.constructions["sibling"].demote_warm_runner_to_ram(false);
         session.worker_state.set_host_ram_credit_bytes(one_size);
         assert_eq!(session.enforce_host_ram_budget_excluding(Some("incoming")), 1);
         assert_eq!(session.constructions["sibling"].warm_runner.residency(), None);
+
+        // Warm worker reuse with explicit `Some(0)` credit MUST drop its previous ceiling to 0
+        // and evict ALL warm host-RAM runners immediately (`S2`).
+        session.constructions["sibling"].warm_runner.insert(key.clone(), ());
+        session.constructions["sibling"].demote_warm_runner_to_ram(false);
+        session.worker_state.set_host_ram_credit_bytes(credit);
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), expected_pinned);
+        assert!(
+            session
+                .handle_command(make_test_prepare(
+                    "req-credit-zero",
+                    "incoming",
+                    "generate_turbo",
+                    json!({"prompt": "cat"}),
+                ))
+                .unwrap()
+                .ok
+        );
+        let zero_invoke_cmd = match sample_invoke_command("req-credit-zero", &dir.path().join("spool")) {
+            Command::Invoke(mut inv) => {
+                inv.construction = "incoming".into();
+                inv.host_ram_credit_bytes = Some(0);
+                Command::Invoke(inv)
+            }
+            _ => unreachable!(),
+        };
+        assert!(session.handle_command(zero_invoke_cmd).unwrap().ok);
+        assert_eq!(session.worker_state.host_ram_credit_bytes(), Some(0));
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), 0);
+        assert_eq!(session.vram_authority.host_ram_budget_bytes(), 0);
+        assert!(varena::global_pinned_host_budget().try_reserve(1).is_none());
+        assert_eq!(session.constructions["incoming"].warm_runner.residency(), None);
+        assert_eq!(session.constructions["sibling"].warm_runner.residency(), None);
+
+        // Absent legacy credit (`None`) leaves the current ceiling untouched (no-override default).
+        session.worker_state.set_host_ram_credit_bytes(credit);
+        session.constructions["incoming"].warm_runner.insert(key, ());
+        session.constructions["incoming"].demote_warm_runner_to_ram(false);
+        assert!(
+            session
+                .handle_command(make_test_prepare(
+                    "req-credit-legacy",
+                    "incoming",
+                    "generate_turbo",
+                    json!({"prompt": "cat"}),
+                ))
+                .unwrap()
+                .ok
+        );
+        let legacy_invoke_cmd = match sample_invoke_command("req-credit-legacy", &dir.path().join("spool")) {
+            Command::Invoke(mut inv) => {
+                inv.construction = "incoming".into();
+                inv.host_ram_credit_bytes = None;
+                Command::Invoke(inv)
+            }
+            _ => unreachable!(),
+        };
+        assert!(session.handle_command(legacy_invoke_cmd).unwrap().ok);
+        assert_eq!(session.worker_state.host_ram_credit_bytes(), Some(credit));
+        assert_eq!(varena::global_pinned_host_budget().limit_bytes(), expected_pinned);
+        assert_eq!(
+            session.constructions["incoming"].warm_runner.residency(),
+            Some(WarmResidency::HostRam)
+        );
     }
 
     #[test]
@@ -14560,7 +14646,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         };
 
@@ -14877,7 +14963,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         };
 
@@ -15219,7 +15305,7 @@ mod tests {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         };
 
