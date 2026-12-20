@@ -45,7 +45,7 @@ used_by = [
 ]
 
 # MUST stay bit-for-bit identical to `crates/llm/llama.pin` (enforced by CMakeLists.txt,
-# `_build-kernels.yaml`, and `strassen-kernels` unit tests; `cr-401` M2A).
+# `scripts/build_metallib.sh`, `_build-kernels.yaml`, and `strassen-kernels` unit tests; `cr-401`).
 [pins.llama_cpp]
 repo = "https://github.com/ggml-org/llama.cpp"
 tag = "b13235"
@@ -59,4 +59,7 @@ used_by = [
     "csrc/shims/ggml/fattn_vec_launcher.cuh",
     "csrc/shims/ggml/gdn_ssm_inst.cu",
     "csrc/shims/ggml/moe_rope_inst.cu",
+    "csrc/metal/ggml_bridge.metal",
+    "csrc/metal/ggml_metal_abi_check.cpp",
+    "scripts/build_metallib.sh",
 ]

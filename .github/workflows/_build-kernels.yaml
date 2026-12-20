@@ -797,6 +797,23 @@ jobs:
           ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
+      - name: Cache pinned ggml-org llama.cpp repository
+        id: llama-cpp-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: third_party/llama.cpp
+          key: kernel-llama-cpp-macos-${{ needs.plan.outputs.llama_cpp_ref }}
+
+      - name: Checkout pinned ggml-org llama.cpp (locked to crates/llm/llama.pin)
+        if: ${{ steps.llama-cpp-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ needs.plan.outputs.llama_cpp_ref }}
+          path: third_party/llama.cpp
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Build Apple Silicon Metal shader library
         shell: bash
         env:
@@ -807,7 +824,9 @@ jobs:
           mkdir -p dist
           local_name="strassen_kernels_apple.metallib"
           asset_name="strassen_kernels_apple-macos-aarch64-${HASH12}.metallib"
-          bash ./crates/strassen-kernels/scripts/build_metallib.sh "dist/${asset_name}"
+          bash ./crates/strassen-kernels/scripts/build_metallib.sh \
+            --llama-cpp-dir "$PWD/third_party/llama.cpp" \
+            "dist/${asset_name}"
           chmod 0644 "dist/${asset_name}"
           metallib_magic="$(head -c 4 "dist/${asset_name}" || true)"
           if [ "$metallib_magic" != "MTLB" ]; then
