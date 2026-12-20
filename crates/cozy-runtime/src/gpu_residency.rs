@@ -13,7 +13,37 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
+use strassen::plan::{
+    AdmissionError, AdmissionReservation, DevicePrepPlan, DeviceRankCapacity, DryRunTape,
+    WorkspaceResolver,
+};
+
 use crate::llm_client::LlmMemorySnapshot;
+
+/// Lazily query the physical GPU UUID (`"GPU-..."` / `"MIG-..."`) for CUDA ordinal `gpu_id` via
+/// `cuDeviceGetUuid` without retaining any primary context (matching `varena/src/backend.rs`).
+pub fn query_physical_gpu_uuid(gpu_id: i32) -> Option<String> {
+    if gpu_id < 0 { return None; }
+    #[cfg(feature = "cuda")]
+    {
+        use std::sync::OnceLock;
+        static UUID_CACHE: OnceLock<Mutex<BTreeMap<i32, Option<String>>>> = OnceLock::new();
+        let cache = UUID_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&gpu_id) {
+            return cached.clone();
+        }
+        let uuid = strassen::internal::cuda_ffi::CudaDriver::load()
+            .ok()
+            .and_then(|drv| drv.device_get(gpu_id).ok().and_then(|d| drv.device_uuid(d).ok()))
+            .filter(|u| is_hardware_gpu_uuid(u));
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(gpu_id, uuid.clone());
+        uuid
+    }
+    #[cfg(not(feature = "cuda"))]
+    { None }
+}
+
+fn is_hardware_gpu_uuid(uuid: &str) -> bool { uuid.starts_with("GPU-") || uuid.starts_with("MIG-") }
 
 /// Fallback physical driver/runtime reserve (`384 MiB`, matching
 /// `varena::FALLBACK_PHYSICAL_RESERVE_BYTES`) used only before `varena::GpuMemoryManager` has
@@ -87,6 +117,9 @@ pub(crate) fn reconcile_varena_external_llm_charge(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GpuResidencySnapshot {
     pub gpu_id: i32,
+    /// Physical hardware UUID (`"GPU-..."` / `"MIG-..."`) when known, distinguishing physical
+    /// devices from remapped local ordinals under `CUDA_VISIBLE_DEVICES`.
+    pub gpu_uuid: Option<String>,
     pub total_vram_bytes: u64,
     pub software_cap_bytes: Option<u64>,
     pub effective_capacity_bytes: u64,
@@ -101,6 +134,149 @@ pub struct GpuResidencySnapshot {
     pub host_ram_models_bytes: u64,
     pub gpu_model_count: usize,
     pub host_ram_model_count: usize,
+}
+
+/// Structured runtime admission refusal wrapping [`AdmissionError`] with GPU ordinal/UUID identity (`cr-415`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceAdmissionError {
+    pub kind: AdmissionError,
+    pub gpu_id: Option<i32>,
+    pub gpu_uuid: Option<String>,
+}
+
+impl DeviceAdmissionError {
+    #[inline]
+    pub fn is_retryable(&self) -> bool { matches!(self.kind, AdmissionError::DeviceBusy { .. }) }
+
+    #[inline]
+    pub fn error_code(&self) -> &'static str {
+        match &self.kind {
+            AdmissionError::UnknownDeviceCapacity { .. } => "unknown_device_capacity",
+            AdmissionError::ZeroUsableCapacity { .. } => "zero_usable_capacity",
+            AdmissionError::UnresolvedUnknowns { .. } => "unresolved_plan_unknowns",
+            AdmissionError::RankCountMismatch { .. } => "rank_count_mismatch",
+            AdmissionError::DeviceBusy { .. } => "device_busy",
+            AdmissionError::ImpossibleRequest { .. } => "device_out_of_memory",
+        }
+    }
+
+    #[inline]
+    pub fn shortfall_bytes(&self) -> u64 {
+        match &self.kind {
+            AdmissionError::DeviceBusy { required_bytes, usable_bytes, .. } => required_bytes.saturating_sub(*usable_bytes),
+            AdmissionError::ImpossibleRequest { required_bytes, total_bytes, .. } => required_bytes.saturating_sub(*total_bytes),
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub fn rank(&self) -> Option<usize> {
+        match &self.kind {
+            AdmissionError::UnknownDeviceCapacity { rank } | AdmissionError::ZeroUsableCapacity { rank, .. }
+            | AdmissionError::DeviceBusy { rank, .. } | AdmissionError::ImpossibleRequest { rank, .. } => Some(*rank),
+            AdmissionError::UnresolvedUnknowns { .. } | AdmissionError::RankCountMismatch { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for DeviceAdmissionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (self.gpu_id, self.gpu_uuid.as_deref()) {
+            (Some(id), Some(uuid)) => write!(f, "{} (gpu={id}, uuid={uuid})", self.kind),
+            (Some(id), None) => write!(f, "{} (gpu={id})", self.kind),
+            (None, Some(uuid)) => write!(f, "{} (uuid={uuid})", self.kind),
+            (None, None) => write!(f, "{}", self.kind),
+        }
+    }
+}
+
+impl std::error::Error for DeviceAdmissionError {}
+
+/// Explicit model weight/block footprint inputs for [`varena::select_regime`] (zero subtraction).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegimeWeightProfile {
+    pub total_weight_bytes: u64,
+    pub pinned_weight_bytes: u64,
+    pub max_block_bytes: u64,
+    pub tiled_activation_bytes: u64,
+}
+
+impl RegimeWeightProfile {
+    pub fn to_regime_input(self, usable_vram_bytes: u64, peak_activation_bytes: u64) -> varena::RegimeInput {
+        let sat = |b: u64| usize::try_from(b).unwrap_or(usize::MAX);
+        let tiled = if self.tiled_activation_bytes > 0 { self.tiled_activation_bytes.min(peak_activation_bytes) } else { peak_activation_bytes };
+        varena::RegimeInput {
+            usable_vram_bytes: sat(usable_vram_bytes),
+            total_weight_bytes: sat(self.total_weight_bytes),
+            pinned_weight_bytes: sat(self.pinned_weight_bytes),
+            max_block_bytes: sat(self.max_block_bytes),
+            peak_activation_bytes: sat(peak_activation_bytes),
+            tiled_activation_bytes: sat(tiled),
+        }
+    }
+}
+
+/// Output of [`prepare_and_admit_tape`] (`DevicePrepPlan::prepare` -> `check_admission` -> `select_regime`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TapeAdmissionOutcome {
+    pub plan: DevicePrepPlan,
+    pub reservation: AdmissionReservation,
+    pub regime_per_rank: Vec<varena::RegimeDecision>,
+}
+
+/// Validate `plan` via [`DevicePrepPlan::check_admission`] into [`DeviceAdmissionError`].
+pub fn admit_device_prep_plan(
+    plan: &DevicePrepPlan,
+    capacities: &[DeviceRankCapacity],
+) -> std::result::Result<AdmissionReservation, DeviceAdmissionError> {
+    admit_device_prep_plan_with_devices(plan, capacities, &[])
+}
+
+/// Same as [`admit_device_prep_plan`], attaching `(gpu_id, gpu_uuid)` identity to rank errors.
+pub fn admit_device_prep_plan_with_devices(
+    plan: &DevicePrepPlan,
+    capacities: &[DeviceRankCapacity],
+    device_meta: &[(i32, Option<String>)],
+) -> std::result::Result<AdmissionReservation, DeviceAdmissionError> {
+    plan.check_admission(capacities).map_err(|kind| {
+        let mut err = DeviceAdmissionError { kind, gpu_id: None, gpu_uuid: None };
+        if let Some(rank) = err.rank() && let Some((id, uuid)) = device_meta.get(rank) {
+            (err.gpu_id, err.gpu_uuid) = (Some(*id), uuid.clone());
+        }
+        err
+    })
+}
+
+/// Admit `plan` with one bounded reclaim-and-retry pass strictly on [`AdmissionError::DeviceBusy`].
+pub fn admit_plan_with_reclaim_retry(
+    plan: &DevicePrepPlan,
+    mut query_capacities: impl FnMut() -> Vec<DeviceRankCapacity>,
+    mut reclaim_on_busy: impl FnMut(&DeviceAdmissionError),
+) -> std::result::Result<AdmissionReservation, DeviceAdmissionError> {
+    match admit_device_prep_plan(plan, &query_capacities()) {
+        Ok(res) => Ok(res),
+        Err(err) if err.is_retryable() => {
+            reclaim_on_busy(&err);
+            admit_device_prep_plan(plan, &query_capacities())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Live Stage-2 pipeline: `DevicePrepPlan::prepare` -> `admit_device_prep_plan` -> `varena::select_regime`.
+pub fn prepare_and_admit_tape(
+    tape: &DryRunTape,
+    resolver: &dyn WorkspaceResolver,
+    capacities: &[DeviceRankCapacity],
+    profile: RegimeWeightProfile,
+) -> std::result::Result<TapeAdmissionOutcome, DeviceAdmissionError> {
+    let plan = DevicePrepPlan::prepare(tape, resolver, capacities.len().max(1));
+    let reservation = admit_device_prep_plan(&plan, capacities)?;
+    let regime_per_rank = capacities.iter().enumerate().map(|(r, cap)| {
+        let peak = plan.per_rank_total_bytes.get(r).copied().unwrap_or(plan.max_rank_peak_bytes());
+        varena::select_regime(profile.to_regime_input(cap.usable_bytes.unwrap_or(0), peak.saturating_sub(plan.persistent_state_bytes)))
+    }).collect();
+    Ok(TapeAdmissionOutcome { plan, reservation, regime_per_rank })
 }
 
 /// Error returned when a multi-GPU gang floor reservation cannot fit on a target GPU.
@@ -134,6 +310,7 @@ struct ActiveReservation {
 }
 
 struct DeviceResidencyState {
+    gpu_uuid: Option<String>,
     total_vram_bytes: u64,
     software_cap_bytes: Option<u64>,
     driver_overhead_bytes: u64,
@@ -144,6 +321,15 @@ struct DeviceResidencyState {
 }
 
 impl DeviceResidencyState {
+    fn non_evictable_bytes(&self, snap: &GpuResidencySnapshot, protected: &BTreeSet<String>) -> u64 {
+        let pinned_models = self.models.values()
+            .filter(|m| m.residency == ModelResidencyTier::Gpu && m.active_leases > 0 && !protected.contains(&m.name))
+            .fold(0u64, |acc, m| acc.saturating_add(m.weight_vram_bytes));
+        snap.reserved_vram_bytes
+            .saturating_add(pinned_models)
+            .saturating_add(if self.llm.in_flight { self.llm.vram_bytes } else { 0 })
+    }
+
     fn effective_capacity_bytes(&self) -> u64 {
         match self.software_cap_bytes.filter(|&cap| cap > 0) {
             Some(cap) if self.total_vram_bytes > 0 => self.total_vram_bytes.min(cap),
@@ -231,6 +417,7 @@ impl DeviceResidencyState {
             usable_capacity_bytes.saturating_sub(accounted_used_vram_bytes);
         GpuResidencySnapshot {
             gpu_id,
+            gpu_uuid: self.gpu_uuid.clone(),
             total_vram_bytes: self.total_vram_bytes,
             software_cap_bytes: self.software_cap_bytes,
             effective_capacity_bytes,
@@ -260,6 +447,7 @@ impl GpuDeviceResidency {
         Self {
             gpu_id,
             state: Mutex::new(DeviceResidencyState {
+                gpu_uuid: query_physical_gpu_uuid(gpu_id),
                 total_vram_bytes,
                 software_cap_bytes: None,
                 driver_overhead_bytes: DEFAULT_DRIVER_OVERHEAD_BYTES,
@@ -276,6 +464,22 @@ impl GpuDeviceResidency {
         self.gpu_id
     }
 
+    pub fn gpu_uuid(&self) -> Option<String> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).gpu_uuid.clone()
+    }
+
+    /// Record physical GPU UUID (`"GPU-..."` / `"MIG-..."`), never downgrading a real UUID to a placeholder.
+    pub fn set_gpu_uuid(&self, uuid: impl Into<String>) {
+        let candidate = uuid.into();
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() { return; }
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.gpu_uuid.as_deref().is_some_and(is_hardware_gpu_uuid) && !is_hardware_gpu_uuid(trimmed) {
+            return;
+        }
+        st.gpu_uuid = Some(trimmed.to_owned());
+    }
+
     pub fn total_vram_bytes(&self) -> u64 {
         self.state
             .lock()
@@ -289,13 +493,31 @@ impl GpuDeviceResidency {
 
     /// Deterministically select one of `varena`'s 4 execution regimes (`FullResident`,
     /// `DoubleBuffered`, `SingleBlock`, `TiledFallback`) against this GPU's authoritative usable
-    /// VRAM budget.
+    /// VRAM budget. Fails closed (`fits == false`) when usable capacity is `0` / unknown.
     pub fn select_regime(&self, mut input: varena::RegimeInput) -> varena::RegimeDecision {
         if input.usable_vram_bytes == 0 {
             input.usable_vram_bytes =
                 usize::try_from(self.snapshot().usable_capacity_bytes).unwrap_or(usize::MAX);
         }
+        if input.usable_vram_bytes == 0 {
+            let req = input.pinned_weight_bytes.saturating_add(input.max_block_bytes).saturating_add(input.tiled_activation_bytes);
+            return varena::RegimeDecision { regime: varena::ExecutionRegime::TiledFallback, required_bytes: req, usable_vram_bytes: 0, fits: false };
+        }
         varena::select_regime(input)
+    }
+
+    /// Build Stage-2 [`DeviceRankCapacity`] for [`DevicePrepPlan::check_admission`] (fail-closed on unknown/`0` capacity).
+    pub fn rank_capacity(&self, rank: usize, protected: &BTreeSet<String>, live_free: Option<u64>) -> DeviceRankCapacity {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = st.snapshot(self.gpu_id);
+        if snap.effective_capacity_bytes == 0 {
+            return DeviceRankCapacity { rank, total_bytes: None, usable_bytes: None };
+        }
+        if snap.usable_capacity_bytes == 0 {
+            return DeviceRankCapacity { rank, total_bytes: Some(snap.effective_capacity_bytes), usable_bytes: Some(0) };
+        }
+        let avail = snap.usable_capacity_bytes.saturating_sub(st.non_evictable_bytes(&snap, protected));
+        DeviceRankCapacity { rank, total_bytes: Some(snap.usable_capacity_bytes), usable_bytes: Some(live_free.map_or(avail, |f| avail.min(f))) }
     }
 
     pub fn init_physical_total_vram_bytes(&self, total_vram_bytes: u64) {
@@ -470,31 +692,12 @@ impl GpuDeviceResidency {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let snap = st.snapshot(self.gpu_id);
         let effective_usable = snap.usable_capacity_bytes;
-        // Count non-evictable held bytes: active reservations + active-leased models + in-flight LLM.
-        // Idle unleased models and idle LLM are reclaimable by `varena::GpuMemoryManager`.
-        let pinned_models: u64 = st
-            .models
-            .values()
-            .filter(|m| {
-                m.residency == ModelResidencyTier::Gpu
-                    && m.active_leases > 0
-                    && !protected_models.contains(&m.name)
-            })
-            .map(|m| m.weight_vram_bytes)
-            .fold(0u64, u64::saturating_add);
-        let pinned_llm = if st.llm.in_flight {
-            st.llm.vram_bytes
-        } else {
-            0
-        };
-        let non_evictable = snap
-            .reserved_vram_bytes
-            .saturating_add(pinned_models)
-            .saturating_add(pinned_llm);
+        let non_evictable = st.non_evictable_bytes(&snap, protected_models);
         let available = effective_usable.saturating_sub(non_evictable);
-        // Fail closed whenever capacity is unknown (`effective_usable == 0`) or insufficient
-        // (`bytes > available`) — never silently bypass admission on unknown capacity (#11).
-        if bytes > 0 && (effective_usable == 0 || bytes > available) {
+        // Fail closed whenever capacity is unknown (`effective_capacity_bytes == 0`), zero usable
+        // (`effective_usable == 0`), or insufficient (`bytes > available`) — never silently bypass
+        // admission even for a 0-byte floor (`cr-415`, Codex #11).
+        if snap.effective_capacity_bytes == 0 || effective_usable == 0 || bytes > available {
             return Err(InsufficientVram {
                 gpu_id: self.gpu_id,
                 needed_bytes: bytes,
@@ -621,6 +824,14 @@ impl NodeGpuResidency {
             .cloned()
     }
 
+    /// Resolve a tracked GPU by its physical hardware UUID (`"GPU-..."` / `"MIG-..."`).
+    pub fn device_by_uuid(&self, uuid: &str) -> Option<Arc<GpuDeviceResidency>> {
+        if uuid.trim().is_empty() { return None; }
+        self.devices.read().unwrap_or_else(|e| e.into_inner()).values()
+            .find(|ctx| ctx.gpu_uuid().as_deref() == Some(uuid))
+            .cloned()
+    }
+
     pub fn device_contexts(&self) -> Vec<Arc<GpuDeviceResidency>> {
         self.devices
             .read()
@@ -628,6 +839,37 @@ impl NodeGpuResidency {
             .values()
             .cloned()
             .collect()
+    }
+
+    /// Atomically validate `plan` across all `gpu_ids` via [`DevicePrepPlan::check_admission`]
+    /// (refusing unknown/`0` capacity, zero usable capacity, unresolved unknowns, busy ranks, or
+    /// impossible requests) and acquire the atomic [`GangVramReservation`] floor guard.
+    pub fn admit_and_reserve_plan(
+        &self,
+        gpu_ids: &[i32],
+        plan: &DevicePrepPlan,
+        owner: impl Into<String>,
+        protected_models: &BTreeSet<String>,
+        live_free_overrides: &[Option<u64>],
+    ) -> std::result::Result<(AdmissionReservation, GangVramReservation), DeviceAdmissionError> {
+        let mut caps = Vec::with_capacity(gpu_ids.len());
+        let mut meta = Vec::with_capacity(gpu_ids.len());
+        for (rank, &gpu_id) in gpu_ids.iter().enumerate() {
+            let ctx = self.get_or_create_device(gpu_id, 0);
+            caps.push(ctx.rank_capacity(rank, protected_models, live_free_overrides.get(rank).copied().flatten()));
+            meta.push((gpu_id, ctx.gpu_uuid()));
+        }
+        let reservation = admit_device_prep_plan_with_devices(plan, &caps, &meta)?;
+        let reqs: Vec<(i32, u64)> = gpu_ids.iter().copied().zip(reservation.reserved_bytes_per_rank.iter().copied()).collect();
+        let gang_guard = self.reserve_gang_floor_per_gpu(&reqs, owner, protected_models).map_err(|insuff| {
+            let rank = gpu_ids.iter().position(|&id| id == insuff.gpu_id).unwrap_or(0);
+            let kind = if insuff.snapshot.effective_capacity_bytes == 0 { AdmissionError::UnknownDeviceCapacity { rank } }
+                else if insuff.usable_capacity_bytes == 0 { AdmissionError::ZeroUsableCapacity { rank, total_bytes: insuff.snapshot.effective_capacity_bytes } }
+                else if insuff.needed_bytes > insuff.usable_capacity_bytes { AdmissionError::ImpossibleRequest { rank, required_bytes: insuff.needed_bytes, total_bytes: insuff.usable_capacity_bytes } }
+                else { AdmissionError::DeviceBusy { rank, required_bytes: insuff.needed_bytes, usable_bytes: insuff.needed_bytes.saturating_sub(insuff.shortfall_bytes), total_bytes: insuff.usable_capacity_bytes } };
+            DeviceAdmissionError { kind, gpu_id: Some(insuff.gpu_id), gpu_uuid: meta.get(rank).and_then(|(_, u)| u.clone()) }
+        })?;
+        Ok((reservation, gang_guard))
     }
 
     pub fn try_reserve(
@@ -1111,6 +1353,76 @@ mod tests {
         assert_eq!(err.usable_capacity_bytes, 0);
         assert_eq!(err.needed_bytes, 256 * MIB);
         assert_eq!(err.shortfall_bytes, 256 * MIB);
+        // Even a 0-byte floor reservation fails closed when device capacity is unknown.
+        assert!(dev.try_reserve_floor(0, &BTreeSet::new()).is_err());
+    }
+
+    #[test]
+    fn admit_device_prep_plan_refuses_unknown_zero_and_distinguishes_busy_vs_impossible() {
+        use strassen::plan::{MapWorkspaceResolver, OfflineUnknownResolver, TapeOp};
+        use strassen::tensor::DType;
+
+        let cap = |rank, total, usable| DeviceRankCapacity { rank, total_bytes: total, usable_bytes: usable };
+        let mut tape = DryRunTape::new("unit-admission");
+        tape.set_persistent_bytes(4 * GIB);
+        let plan_p2 = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 2);
+        let zero_p2 = DevicePrepPlan::prepare(&DryRunTape::new("zero"), &OfflineUnknownResolver, 2);
+
+        for bad in [
+            [cap(0, None, None), cap(1, Some(16 * GIB), Some(16 * GIB))],
+            [cap(0, Some(16 * GIB), Some(16 * GIB)), cap(1, Some(0), Some(16 * GIB))],
+            [cap(0, Some(16 * GIB), Some(16 * GIB)), cap(1, Some(16 * GIB), None)],
+        ] {
+            let err = admit_device_prep_plan(&zero_p2, &bad).unwrap_err();
+            assert!(matches!(err.kind, AdmissionError::UnknownDeviceCapacity { .. }) && !err.is_retryable());
+        }
+        let err_zero = admit_device_prep_plan(&zero_p2, &[cap(0, Some(16 * GIB), Some(16 * GIB)), cap(1, Some(16 * GIB), Some(0))]).unwrap_err();
+        assert!(matches!(err_zero.kind, AdmissionError::ZeroUsableCapacity { rank: 1, .. }) && !err_zero.is_retryable());
+
+        let mut tagged = DryRunTape::new("tagged");
+        tagged.record_op(TapeOp::new("sdpa", vec![vec![1, 8, 64, 64]], vec![vec![1, 8, 64, 64]], DType::Bf16)
+            .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=0,dtype=bf16"));
+        let cap16 = [cap(0, Some(16 * GIB), Some(16 * GIB))];
+        let err_unk = admit_device_prep_plan(&DevicePrepPlan::prepare(&tagged, &OfflineUnknownResolver, 1), &cap16).unwrap_err();
+        assert!(matches!(err_unk.kind, AdmissionError::UnresolvedUnknowns { .. }) && !err_unk.is_retryable());
+        assert!(admit_device_prep_plan(&DevicePrepPlan::prepare(&tagged, &MapWorkspaceResolver::new().with_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=0,dtype=bf16", 64 * MIB), 1), &cap16).is_ok());
+
+        let busy_reclaims = std::cell::Cell::new(0usize);
+        let ok = admit_plan_with_reclaim_retry(
+            &plan_p2,
+            || vec![cap(0, Some(16 * GIB), Some(8 * GIB)), cap(1, Some(16 * GIB), Some(if busy_reclaims.get() == 0 { 2 * GIB } else { 8 * GIB }))],
+            |e| { assert!(matches!(e.kind, AdmissionError::DeviceBusy { rank: 1, .. })); busy_reclaims.set(busy_reclaims.get() + 1); },
+        ).expect("reclaim resolves DeviceBusy");
+        assert_eq!((busy_reclaims.get(), ok.reserved_bytes_per_rank.len()), (1, 2));
+
+        let mut imp_reclaims = 0usize;
+        let err_imp = admit_plan_with_reclaim_retry(&plan_p2, || vec![cap(0, Some(16 * GIB), Some(8 * GIB)), cap(1, Some(2 * GIB), Some(2 * GIB))], |_| imp_reclaims += 1).unwrap_err();
+        assert!(matches!(err_imp.kind, AdmissionError::ImpossibleRequest { rank: 1, .. }) && imp_reclaims == 0);
+    }
+
+    #[test]
+    fn prepare_and_admit_tape_selects_four_regimes_across_6g_16g_32g_and_tracks_gpu_uuid() {
+        use strassen::plan::OfflineUnknownResolver;
+
+        let mut tape = DryRunTape::new("regime-sweep");
+        tape.set_persistent_bytes(2 * GIB);
+        tape.record_transfer("block", 1536 * MIB, 0, 0);
+        let profile = RegimeWeightProfile { total_weight_bytes: 18 * GIB, pinned_weight_bytes: 2 * GIB, max_block_bytes: 1536 * MIB, tiled_activation_bytes: 256 * MIB };
+        let run = |gb: u64| prepare_and_admit_tape(&tape, &OfflineUnknownResolver, &[DeviceRankCapacity { rank: 0, total_bytes: Some(gb * GIB), usable_bytes: Some(gb * GIB) }], profile).unwrap().regime_per_rank[0].regime;
+        assert_eq!([run(4), run(6), run(16), run(32)], [varena::ExecutionRegime::TiledFallback, varena::ExecutionRegime::SingleBlock, varena::ExecutionRegime::DoubleBuffered, varena::ExecutionRegime::FullResident]);
+        assert!(!GpuDeviceResidency::new(-1, 0).select_regime(profile.to_regime_input(0, 0)).fits);
+
+        let node = NodeGpuResidency::new();
+        let dev = node.get_or_create_device(7, 4 * GIB);
+        let uuid = "GPU-11112222-3333-4444-5555-666677778888";
+        dev.set_gpu_uuid(uuid);
+        dev.set_gpu_uuid("gpu-7");
+        assert_eq!((dev.gpu_uuid().as_deref(), dev.snapshot().gpu_uuid.as_deref(), node.device_by_uuid(uuid).map(|d| d.gpu_id())), (Some(uuid), Some(uuid), Some(7)));
+
+        let mut big = DryRunTape::new("too-big");
+        big.set_persistent_bytes(10 * GIB);
+        let err = node.admit_and_reserve_plan(&[7], &DevicePrepPlan::prepare(&big, &OfflineUnknownResolver, 1), "req", &BTreeSet::new(), &[]).err().unwrap();
+        assert!(matches!(err.kind, AdmissionError::ImpossibleRequest { rank: 0, .. }) && err.gpu_id == Some(7) && err.gpu_uuid.as_deref() == Some(uuid));
     }
 
     #[test]
