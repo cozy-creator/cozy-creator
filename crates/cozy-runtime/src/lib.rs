@@ -21,7 +21,6 @@ pub mod llm_client;
 pub mod lora_slots;
 pub mod media_io;
 pub(crate) mod model_need;
-pub mod orbit_plugin;
 pub mod plugin_host;
 pub mod pre_encode;
 pub mod quantize;

@@ -870,19 +870,6 @@ impl DitArchitecture for Kandinsky6Model {
         groups
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let lat_frames = video_latent_frames(geom.frames.max(5)) as u64;
-        let hp = ((geom.height.max(KANDINSKY6_SPATIAL_STRIDE)) / KANDINSKY6_SPATIAL_STRIDE) as u64;
-        let wp = ((geom.width.max(KANDINSKY6_SPATIAL_STRIDE)) / KANDINSKY6_SPATIAL_STRIDE) as u64;
-        let vis_tokens = lat_frames * hp * wp * (geom.batch.max(1) as u64);
-        let aud_tokens = (audio_latent_frames(lat_frames as usize, KANDINSKY6_FPS) as u64)
-            * (geom.batch.max(1) as u64);
-        let d_v = self.config.model_dim as u64;
-        let d_a = self.config.model_dim_a as u64;
-        // ~10x working buffers in BF16 (2 bytes) for Q/K/V/MLP/residual + audio stream.
-        (vis_tokens * d_v * 20 + aud_tokens * d_a * 20).max(64 * 1024 * 1024)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

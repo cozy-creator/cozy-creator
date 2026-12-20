@@ -699,6 +699,14 @@ impl DevicePrepPlan {
         }
     }
 
+    /// Sum of 2 MiB-aligned activation peak, declared dynamic-bound peak, and persistent state
+    /// bytes (`cr-415`).
+    pub fn working_activation_bytes(&self) -> u64 {
+        self.activation_peak_bytes
+            .saturating_add(self.dynamic_bound_peak_bytes)
+            .saturating_add(self.persistent_state_bytes)
+    }
+
     /// Maximum planned peak bytes across all ranks.
     pub fn max_rank_peak_bytes(&self) -> u64 {
         self.per_rank_total_bytes.iter().copied().max().unwrap_or(0)
@@ -720,11 +728,6 @@ impl DevicePrepPlan {
         &self,
         ranks: &[DeviceRankCapacity],
     ) -> std::result::Result<AdmissionReservation, AdmissionError> {
-        if !self.unknowns.is_empty() {
-            return Err(AdmissionError::UnresolvedUnknowns {
-                unknowns: self.unknowns.clone(),
-            });
-        }
         if ranks.len() != self.per_rank_total_bytes.len() {
             return Err(AdmissionError::RankCountMismatch {
                 plan_ranks: self.per_rank_total_bytes.len(),
@@ -732,9 +735,10 @@ impl DevicePrepPlan {
             });
         }
 
-        // First validate every rank before granting an atomic reservation.
-        for (idx, cap) in ranks.iter().enumerate() {
-            let required = self.per_rank_total_bytes[idx];
+        // Validate rank capacity availability BEFORE unresolved vendor unknowns so missing or
+        // zero device capacity always fails loudly with UnknownDeviceCapacity / ZeroUsableCapacity
+        // even when dry-run tapes carry real `sdpa:`/`conv2d:` vendor plan tags.
+        for cap in ranks {
             let Some(total) = cap.total_bytes else {
                 return Err(AdmissionError::UnknownDeviceCapacity { rank: cap.rank });
             };
@@ -750,6 +754,19 @@ impl DevicePrepPlan {
                     total_bytes: total,
                 });
             }
+        }
+
+        if !self.unknowns.is_empty() {
+            return Err(AdmissionError::UnresolvedUnknowns {
+                unknowns: self.unknowns.clone(),
+            });
+        }
+
+        // Validate every rank's budget fit before granting an atomic reservation.
+        for (idx, cap) in ranks.iter().enumerate() {
+            let required = self.per_rank_total_bytes[idx];
+            let total = cap.total_bytes.expect("validated above");
+            let usable = cap.usable_bytes.expect("validated above");
             if required > total {
                 return Err(AdmissionError::ImpossibleRequest {
                     rank: cap.rank,
@@ -974,11 +991,42 @@ mod tests {
         );
         tape.set_collective_bytes_per_rank(vec![64 * 1024 * 1024, 128 * 1024 * 1024]);
 
-        // Offline quote explicitly surfaces unresolved vendor workspace unknowns.
+        // Offline quote explicitly surfaces unresolved vendor workspace unknowns, while unknown
+        // or zero device capacity is STILL refused first before UnresolvedUnknowns.
         let offline_plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 2);
         let quote = offline_plan.offline_quote();
         assert!(quote.has_unknowns());
         assert_eq!(quote.unknowns.len(), 1);
+        assert!(matches!(
+            offline_plan.check_admission(&[
+                DeviceRankCapacity {
+                    rank: 0,
+                    total_bytes: None,
+                    usable_bytes: None,
+                },
+                DeviceRankCapacity {
+                    rank: 1,
+                    total_bytes: Some(24 << 30),
+                    usable_bytes: Some(20 << 30),
+                },
+            ]),
+            Err(AdmissionError::UnknownDeviceCapacity { rank: 0 })
+        ));
+        assert!(matches!(
+            offline_plan.check_admission(&[
+                DeviceRankCapacity {
+                    rank: 0,
+                    total_bytes: Some(24 << 30),
+                    usable_bytes: Some(20 << 30),
+                },
+                DeviceRankCapacity {
+                    rank: 1,
+                    total_bytes: Some(24 << 30),
+                    usable_bytes: Some(0),
+                },
+            ]),
+            Err(AdmissionError::ZeroUsableCapacity { rank: 1, .. })
+        ));
         assert!(matches!(
             offline_plan.check_admission(&[
                 DeviceRankCapacity {

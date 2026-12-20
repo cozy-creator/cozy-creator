@@ -1262,7 +1262,21 @@ fn hy_nomas_default_video_activation_estimate_fits_16gib_vmm_budget() {
     //    6.526 GiB), totaling ~7.88 GiB and fitting 16 GiB VmmBudget with honest stream headroom.
     let expected_54_layer_bf16_kv: u64 = 18 * 22 * 40 * 16 * 128 * 4 * 54;
     assert_eq!(expected_54_layer_bf16_kv, 7_007_109_120);
-    let act_bytes = model.estimate_activation_bytes(&geom);
+    let tape = <crate::HyNomasPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &crate::HyNomasPlugin::new(),
+        SmArch::Sm89,
+        1,
+        0,
+        &geom,
+        &strassen_model::WeightSlots::new(),
+    )
+    .expect("hy-nomas dry-run tape");
+    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
     assert!(
         act_bytes >= expected_54_layer_bf16_kv + gib
             && act_bytes <= expected_54_layer_bf16_kv + 2560 * 1024 * 1024,

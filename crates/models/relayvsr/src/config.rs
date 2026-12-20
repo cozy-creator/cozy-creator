@@ -846,20 +846,6 @@ impl DitArchitecture for RelayVsrModel {
             .to_block_group_specs()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let ph = (geom.height as u64).div_ceil(32).max(1);
-        let pw = (geom.width as u64).div_ceil(32).max(1);
-        let tokens = ph * pw * (geom.batch.max(1) as u64);
-        let d = self.config.wan.dim as u64;
-        let ffn = self.config.wan.ffn_dim as u64;
-        let ring = self.config.wan.ring_keyframes as u64;
-        // Hidden states + QKV + ring KV slice + FFN scratch in BF16 (2 bytes/elem) + headroom.
-        let hidden_bytes = tokens * d * 2;
-        let ffn_bytes = tokens * ffn * 2;
-        let ring_kv_bytes = tokens * d * 2 * 2 * ring;
-        (hidden_bytes * 6 + ffn_bytes * 2 + ring_kv_bytes).max(64 * 1024 * 1024)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

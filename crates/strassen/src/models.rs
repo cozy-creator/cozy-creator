@@ -164,8 +164,6 @@ pub trait DitArchitecture: Send + Sync {
     fn expected_tensors(&self) -> Vec<ExpectedTensor>;
     /// Partition of tensors into pinned shared regions and streamed per-block `CUgraphExec` units.
     fn block_groups(&self) -> Vec<BlockGroupSpec>;
-    /// Estimate peak working activation + attention scratch bytes for `geom`.
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64;
     /// Explicit kernel capture graph specification for streamed block `block_index`.
     fn block_graph_spec(
         &self,

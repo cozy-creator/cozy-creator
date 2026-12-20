@@ -741,12 +741,6 @@ impl DitArchitecture for Krea2Model {
         self.manifest().to_block_group_specs()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        strassen_model::dry_run_activation_bytes("krea2", |ctx, wl| {
-            Ok(Krea2Transformer2DModel::dry_run_step(&self.config, ctx, geom, wl)?)
-        })
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

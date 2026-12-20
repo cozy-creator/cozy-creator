@@ -193,9 +193,8 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | **Flux & Rectified-Flow Image** | `Flux3KleinPlugin`, `Flux2Plugin`, `Krea2Plugin`, `MossImagePlugin`, `AnimaPlugin` | `flux-3-klein`, `flux-2`, `krea-2`, `moss-image`, `anima`; INT8 ConvRot / FP8 / NVFP4 / W4A8; turbo & full slots; named `CfgArgs` |
 | **Multimodal & Edit Image** | `QwenImage2Plugin`, `Ideogram46Plugin`, `Fibo2Plugin` (companion `rmbg-3`), `HiDreamO1Plugin`, `HunyuanImage3Plugin`, `HyNomasPlugin`, `MinimaxH3ImagePlugin`, `PH3ImagePlugin` | Native reference-image edit chains, Qwen-VL / structured prompt conditioning, descending `TimestepSchedule` (`ideogram-4-6`) |
 | **SDXL** | `SdxlPlugin` | Dual CLIP-L / OpenCLIP-G text encoders, component-scoped LoRAs, img2img / inpainting |
-| **Video & Audio-Video** | `MinimaxH3Plugin`, `Ltx25Plugin`, `Kandinsky6Plugin`, `SteppeH3VideoPlugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio |
+| **Video & Audio-Video** | `MinimaxH3Plugin` (companion `_/orbit`), `Ltx25Plugin`, `Kandinsky6Plugin`, `SteppeH3VideoPlugin` | Layer streaming up to 121.9 GiB (`ltx-2.5`), 6 GiB activation striping (`minimax-h3`), Ulysses multi-GPU SP, synchronized AAC audio, native `_/orbit` 360° workflow |
 | **Vision, Matting & Upscaling** | `BiRefNetPlugin`, `FaceIdentityPlugin` (`face-swap`), `UpscaleDat2Plugin`, `RelayVsrPlugin` | Sub-second matting, face identity/detailer, 4× tiled image upscale, video super-resolution |
-| **Workflow Composition** | `OrbitPlugin` (`crates/cozy-runtime/src/orbit_plugin.rs`) | Native multi-stage workflow orchestration (`_/orbit`) |
 | **Native LLM / VLM (`NativeLlm`)** | `qwen3`, `qwen3.5`, `qwen3.6`, `qwen4` (`crates/models/qwen-lm` / `crates/llm`) | Declared in `ALL_SPECS` alongside the 23 Strassen models (**27** total built-in `ModelSpec`s) |
 
 **Complete 27-Model `ALL_SPECS` Registry (`crates/cozy-model-catalog/src/lib.rs`):**
@@ -218,7 +217,7 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | 14 | `_/minimax-h3` | `Strassen` | `minimax_h3::MinimaxH3Plugin` | Joint video + stereo AAC (6 GiB activation striping, Ulysses SP; companion `steppe-h3-video`) |
 | 15 | `_/minimax-h3-image` | `Strassen` | `minimax_h3::MinimaxH3ImagePlugin` | MiniMax H3 still image generation |
 | 16 | `_/moss-image` | `Strassen` | `moss_image::MossImagePlugin` | High-resolution rectified-flow image generation |
-| 17 | `_/orbit` | `Strassen` | `cozy_runtime::orbit_plugin::OrbitPlugin` | Multi-stage native workflow composition |
+| 17 | `_/orbit` | `Strassen` | `minimax_h3::MinimaxH3Plugin` (companion `_/orbit`) | Multi-stage native workflow composition |
 | 18 | `_/p-h3-image` | `Strassen` | `minimax_h3::PH3ImagePlugin` | P-H3 image generation & adapter stack |
 | 19 | `_/qwen-image-2` | `Strassen` | `qwen_image_2::QwenImage2Plugin` | Qwen-VL conditioned image generation & multi-ref edit |
 | 20 | `_/relayvsr` | `Strassen` | `relayvsr::RelayVsrPlugin` | Video super-resolution |

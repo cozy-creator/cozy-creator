@@ -1158,30 +1158,6 @@ impl Ltx25Model {
             .collect()
     }
 
-    pub fn estimate_activation_bytes_av(
-        &self,
-        batch: u32,
-        video_tokens: usize,
-        audio_tokens: usize,
-        text_tokens: usize,
-        mod_frames: usize,
-    ) -> u64 {
-        let (b, tv, ta, tt, mf) = (
-            u64::from(batch.max(1)),
-            video_tokens as u64,
-            audio_tokens as u64,
-            text_tokens as u64,
-            mod_frames.max(1) as u64,
-        );
-        let (vd, ad) = (self.config.video_dim(), self.config.audio_dim());
-        b * tv * (7 * vd + self.config.video_ff_dim()) * 2
-            + b * ta * (7 * ad + self.config.audio_ff_dim()) * 2
-            + b * tt * (vd + ad) * 4
-            + b * mf * (9 * vd + 9 * ad) * 4
-            + (tv * (vd / 2 + ad / 2) + ta * ad) * 8
-            + 32 * 1024 * 1024
-    }
-
     pub fn estimate_region_bytes_for_lane(&self, lane: QuantLane) -> (u64, u64) {
         let manifest = self.manifest();
         let bytes_of = |w: &strassen::weights::ExpectedWeight| -> u64 {
@@ -1265,13 +1241,25 @@ impl Ltx25Model {
     ) -> Result<Ltx25TierPlan> {
         let cap = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
         let (pinned_bytes, block_bytes) = self.estimate_region_bytes_for_lane(lane);
-        let activation_bytes = self.estimate_activation_bytes_av(
+        let geom = DenoiseGeometry::video(grid.pixel_width, grid.pixel_height, grid.pixel_frames)
+            .with_text_tokens(text_tokens as u32);
+        let mut dry_slots = strassen_model::WeightSlots::new();
+        dry_slots.insert_resource("transformer_config", std::sync::Arc::new(self.config.clone()));
+        let tape = <crate::plugin::Ltx25Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+            &crate::plugin::Ltx25Plugin::new(),
+            strassen::SmArch::Sm89,
             1,
-            grid.video_tokens(),
-            grid.audio_tokens(),
-            text_tokens,
-            grid.latent_frames,
-        );
+            0,
+            &geom,
+            &dry_slots,
+        )
+        .map_err(|e| Ltx25Error::Grid(format!("ltx-2.5 dry-run tape failed: {e}")))?;
+        let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
+            &tape,
+            &strassen::plan::OfflineUnknownResolver,
+            1,
+        )
+        .working_activation_bytes();
         let budget = VmmBudget::new(cap, pinned_bytes, activation_bytes)?;
         let specs: Vec<BlockGraphSpec> = (0..self.config.num_layers)
             .map(|idx| {
@@ -1325,20 +1313,6 @@ impl DitArchitecture for Ltx25Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let pf = Ltx25LatentGrid::snap_frames_up(geom.frames.max(1));
-        let lf = ((pf - 1) / LTX25_VAE_TEMPORAL_STRIDE + 1) as usize;
-        let lh = (geom.height / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
-        let lw = (geom.width / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
-        self.estimate_activation_bytes_av(
-            geom.batch,
-            lf * lh * lw,
-            audio_latent_frame_count(pf, LTX25_FPS),
-            geom.text_tokens as usize,
-            lf,
-        )
     }
 
     fn block_graph_spec(&self, block_index: usize, geom: &DenoiseGeometry, lane: QuantLane) -> BlockGraphSpec {

@@ -325,12 +325,12 @@ pub fn inspect_header_with_architecture(
     arch_ref: &dyn DitArchitecture,
     vram_bytes: u64,
     geometry: DenoiseGeometry,
+    activation_bytes: u64,
     steps: usize,
     turbo: bool,
     arch: SmArch,
 ) -> Result<InspectPlanReport> {
     let weights = CheckpointResolver::resolve(header, arch_ref)?;
-    let activation_bytes = arch_ref.estimate_activation_bytes(&geometry);
     let budget = VmmBudget::new(vram_bytes, weights.pinned.aligned_bytes, activation_bytes)?;
     let block_specs = weights
         .blocks

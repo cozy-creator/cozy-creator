@@ -299,11 +299,29 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
         Metadata::new(),
     )
     .expect("valid header");
+    let geom = DenoiseGeometry::image_1024();
+    let tape = <crate::Flux3KleinPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &crate::Flux3KleinPlugin::new(),
+        SmArch::Sm89,
+        1,
+        0,
+        &geom,
+        &strassen_model::WeightSlots::new(),
+    )
+    .expect("flux3-klein dry-run tape");
+    let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
+    assert!(activation_bytes > 0);
     let report = inspect_header_with_architecture(
         &header,
         &model,
         24 * 1024 * 1024 * 1024,
-        DenoiseGeometry::image_1024(),
+        geom,
+        activation_bytes,
         16,
         true,
         SmArch::Sm89,

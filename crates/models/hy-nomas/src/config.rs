@@ -960,21 +960,6 @@ impl DitArchitecture for HyNomasModel {
         self.weight_manifest().to_block_group_specs()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tape = build_hy_nomas_step_tape(
-            &self.config,
-            geom.batch.max(1),
-            geom.frames.max(HY_NOMAS_TEMPORAL_COMPRESSION),
-            geom.height,
-            geom.width,
-            geom.text_tokens,
-        );
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        plan.activation_peak_bytes
-            .saturating_add(plan.dynamic_bound_peak_bytes)
-            .saturating_add(plan.persistent_state_bytes)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

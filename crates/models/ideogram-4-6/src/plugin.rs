@@ -149,16 +149,6 @@ pub fn resolve_ideogram_4_6_size(
     Ok((w, h))
 }
 
-/// Estimate CUDA activation headroom (`StepCtx` + attention/MLP intermediates) from output
-/// resolution so `WeightLoader::with_vram_budget` switches to VMM block streaming before a
-/// 24 GiB GPU OOMs on `bf16` 4 MP (`2048×2048`, ~2.63 GiB `StepCtx`) generations.
-pub fn ideogram46_activation_headroom_bytes(width: u32, height: u32) -> u64 {
-    strassen::DitArchitecture::estimate_activation_bytes(
-        &crate::Ideogram46Model::dev(),
-        &strassen::DenoiseGeometry::image(width, height),
-    )
-}
-
 // ============================================================================
 // Normalized Internal Request & Qwen3-VL-8B Text Encode Builder
 // ============================================================================
@@ -1378,7 +1368,19 @@ impl ModelPlugin for Ideogram46Plugin {
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
                     .unwrap_or_else(QuantPolicy::auto);
-                let headroom = ideogram46_activation_headroom_bytes(2048, 2048);
+                let dry_tape = self.build_dry_run_tape(
+                    engine.arch(),
+                    1,
+                    0,
+                    &strassen::DenoiseGeometry::image(2048, 2048),
+                    weights,
+                )?;
+                let headroom = strassen::plan::DevicePrepPlan::prepare(
+                    &dry_tape,
+                    &strassen::plan::OfflineUnknownResolver,
+                    1,
+                )
+                .working_activation_bytes();
                 let loader = open_component_loader(
                     &engine,
                     ckpt,

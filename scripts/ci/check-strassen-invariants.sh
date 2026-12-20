@@ -116,7 +116,6 @@ required_forbid_files=(
   crates/strassen-model/src/lib.rs
   crates/models/qwen-lm/src/lib.rs
   crates/cozy-eval/src/main.rs
-  crates/cozy-runtime/src/orbit_plugin.rs
 )
 
 for f in "${required_forbid_files[@]}"; do

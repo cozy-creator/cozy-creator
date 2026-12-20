@@ -1907,11 +1907,6 @@ impl MinimaxH3Model {
         groups
     }
 
-    /// Estimate peak activation & scratch bytes for `total_tokens` with chunked FFN (`ff_chunk <= 8192`).
-    pub fn estimate_activation_bytes_for_tokens(&self, batch: u32, total_tokens: usize) -> u64 {
-        self.estimate_activation_bytes_chunked(batch, total_tokens, None)
-    }
-
     /// Estimate peak activation & scratch bytes for `total_tokens` with optional token-chunking
     /// (`chunk_tokens`).
     ///
@@ -1927,7 +1922,7 @@ impl MinimaxH3Model {
     /// Returns `max(attn_phase_bytes, ffn_phase_bytes)` so estimates never underreport below the
     /// live 5-tensor attention peak (`2 * B * S * (4 * inner + H)`, e.g. `6.925 GiB` at 15s
     /// `109,190` tokens before workspace and weights).
-    pub fn estimate_activation_bytes_chunked(
+    pub(crate) fn estimate_activation_bytes_chunked(
         &self,
         batch: u32,
         total_tokens: usize,
@@ -1981,7 +1976,7 @@ impl MinimaxH3Model {
     /// (`head_group_size` heads out of `num_attention_heads`) of `K/V` at a time and chunks `Q`,
     /// `to_out`, and `SwiGLU` projections — reducing 15s peak live activations from `~6.99 GiB`
     /// down to `<= 2.5 GiB` (`~1.64–1.96 GiB` on 15s 768p; `<= 2.5 GiB` even on 15s 1080p!).
-    pub fn estimate_activation_breakdown_striped(
+    pub(crate) fn estimate_activation_breakdown_striped(
         &self,
         batch: u32,
         total_tokens: usize,
@@ -2071,7 +2066,7 @@ impl MinimaxH3Model {
     }
 
     /// Peak simultaneous live device activation bytes under [`H3ActivationStripeConfig`].
-    pub fn estimate_activation_bytes_striped(
+    pub(crate) fn estimate_activation_bytes_striped(
         &self,
         batch: u32,
         total_tokens: usize,
@@ -2461,22 +2456,6 @@ impl DitArchitecture for MinimaxH3Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let frames = align_num_frames(geom.frames.max(H3_LATENTS_PER_CHUNK)).unwrap_or(H3_MIN_FRAMES);
-        let h3_geom = H3SequenceGeometry::build(
-            geom.width.max(H3_CANVAS_MULTIPLE),
-            geom.height.max(H3_CANVAS_MULTIPLE),
-            frames,
-            (geom.text_tokens as usize).max(1),
-            Vec::new(),
-        );
-        let tokens = h3_geom.map_or_else(
-            |_| geom.total_sequence_tokens(H3_CANVAS_MULTIPLE),
-            |g| g.total_tokens,
-        );
-        self.estimate_activation_bytes_for_tokens(geom.batch, tokens)
     }
 
     fn block_graph_spec(
@@ -2948,7 +2927,7 @@ mod tests {
             2 * s * (4 * model.config.attn_inner_dim() + model.config.hidden_size);
         assert_eq!(five_live_tensors, 7_435_402_240);
 
-        let unchunked = model.estimate_activation_bytes_for_tokens(1, geom_15s.total_tokens);
+        let unchunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, None);
         let chunked = model.estimate_activation_bytes_chunked(1, geom_15s.total_tokens, auto_chunk);
         assert!(
             chunked >= five_live_tensors,

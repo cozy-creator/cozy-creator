@@ -9,7 +9,7 @@ use strassen::QuantLane;
 use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
+use strassen::plan::DryRunTape;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -773,21 +773,6 @@ impl DitArchitecture for HiDreamO1Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tape = build_hidream_o1_step_tape(
-            &self.config,
-            geom.batch.max(1),
-            geom.height,
-            geom.width,
-            geom.text_tokens,
-            geom.reference_tokens,
-        );
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        plan.activation_peak_bytes
-            .saturating_add(plan.dynamic_bound_peak_bytes)
-            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

@@ -1186,14 +1186,44 @@ fn hunyuan_image_3_activation_estimate_fits_6gib_vmm_budget_for_1mp_and_4mp() {
 
     // 3. 1 MP fallback (`seq = 4608`) fits cleanly under a 6 GiB VmmBudget alongside INT8 pinned
     //    weights, leaving room to stream expert slabs (fails before fix at ~5.96 GiB activations).
-    let act_1mp = model.estimate_activation_bytes(&geom_1mp);
+    let plugin = crate::HunyuanImage3Plugin::new();
+    let empty_slots = strassen_model::WeightSlots::new();
+    let tape_1mp = <crate::HunyuanImage3Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &plugin,
+        SmArch::Sm89,
+        1,
+        0,
+        &geom_1mp,
+        &empty_slots,
+    )
+    .expect("hunyuan 1 MP dry-run tape");
+    let act_1mp = strassen::plan::DevicePrepPlan::prepare(
+        &tape_1mp,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
     assert!(act_1mp < 2 * gib, "1 MP activations ({act_1mp} B) should stay < 2 GiB");
     let budget_1mp = VmmBudget::new(cap_6gib, pinned_int8_bytes, act_1mp)
         .expect("1 MP fallback must fit 6 GiB VmmBudget alongside INT8 pinned weights");
     assert!(budget_1mp.stream_window_bytes >= expert_weight_slab_bytes);
 
     // 4. 4 MP default (`seq = 16896`) also fits under a 6 GiB VmmBudget (fails before fix at ~9.85 GiB).
-    let act_4mp = model.estimate_activation_bytes(&geom_4mp);
+    let tape_4mp = <crate::HunyuanImage3Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &plugin,
+        SmArch::Sm89,
+        1,
+        0,
+        &geom_4mp,
+        &empty_slots,
+    )
+    .expect("hunyuan 4 MP dry-run tape");
+    let act_4mp = strassen::plan::DevicePrepPlan::prepare(
+        &tape_4mp,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
     assert!(act_4mp > act_1mp);
     let budget_4mp = VmmBudget::new(cap_6gib, 256 * mib, act_4mp)
         .expect("4 MP default must fit 6 GiB VmmBudget");

@@ -1503,12 +1503,6 @@ impl DitArchitecture for MinimaxH3ImageModel {
             .unwrap_or_default()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tokens = geom.total_sequence_tokens(H3_IMAGE_GRID);
-        self.inner_video_model()
-            .estimate_activation_bytes_for_tokens(geom.batch, tokens)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

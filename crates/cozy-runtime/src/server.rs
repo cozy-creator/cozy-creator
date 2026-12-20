@@ -56,8 +56,6 @@ use crate::model_need::{
     AnswerDemux, FrameSink, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher,
 };
 use crate::worker_state::WorkerState;
-#[cfg(test)]
-use crate::orbit_plugin::OrbitRequest;
 use crate::pre_encode::PreEncodeRequestGuard;
 use crate::quantize::{self, QuantizeRequest};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
@@ -83,15 +81,15 @@ use strassen::internal::graph::{
 };
 use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
-#[cfg(test)]
-use strassen::DitArchitecture;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
 #[cfg(feature = "cuda")]
 use strassen::plan::CudaWorkspaceResolver;
+#[cfg(test)]
+use strassen::plan::TapeOp;
 use strassen::plan::{
     AdmissionError, AdmissionReservation, DevicePrepPlan, DryRunTape, OfflineUnknownResolver,
-    TapeOp, WorkspaceResolver,
+    WorkspaceResolver,
 };
 use strassen::{Error, Result};
 
@@ -319,6 +317,7 @@ struct DitLoadedPlan {
     default_schedule: BlockStreamSchedule,
     verification: ScheduleVerification,
     default_activation_bytes: u64,
+    default_tiled_activation_bytes: u64,
 }
 
 struct LoadedConstruction {
@@ -583,28 +582,14 @@ impl LoadedConstruction {
             .unwrap_or(0)
     }
 
-    /// Actual verified peak VRAM demand for this construction (optionally adjusted for an incoming
-    /// request's [`DenoiseGeometry`]): starts from `verified_peak_vram()` (computed deterministically
-    /// by `verify_schedule` for this GPU's budget, already covering streaming vs full-resident DiT
-    /// blocks + T2I activations), adds separate base companion GPU checkpoints (excluding
-    /// out-of-process text encoders and inactive optional LoRA / ControlNet / `weights: true`
-    /// slots), adds co-resident non-VMM VAE VRAM (including bundled VAE weights and non-VMM
-    /// `shared_flux2_vae` runtime activations/workspace), and adds request-geometry overhead when
-    /// `geom` carries reference-image tokens (`reference_tokens > 0`) or larger resolution than
-    /// `default_geom`. Falls back to deduplicated GPU weight bytes for non-DiT models.
-    #[cfg_attr(
-        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-        allow(dead_code)
-    )]
-    fn effective_verified_peak_vram_for_geometry(&self, geom: Option<&DenoiseGeometry>) -> u64 {
-        let verified = self.verified_peak_vram();
-        if verified == 0 {
-            return self.estimated_gpu_weight_bytes();
-        }
+    /// Separate base companion GPU checkpoints (excluding primary checkpoint, out-of-process text
+    /// encoders, and inactive optional LoRA / ControlNet / `weights: true` slots), plus any
+    /// bundled `"vae"` component living inside the primary checkpoint manifest.
+    fn base_companion_gpu_weight_bytes(&self) -> u64 {
         let primary_sha = self.primary_checkpoint.id().sha256.as_str();
         let mut seen = BTreeSet::new();
         seen.insert(primary_sha);
-        let mut companion_bytes = 0u64;
+        let mut companion_bytes = self.bundled_vae_weight_bytes();
         for (slot_name, slot) in &self.slots {
             if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
                 continue;
@@ -615,32 +600,41 @@ impl LoadedConstruction {
                 }
             }
         }
-        let vae_overhead = non_vmm_vae_vram_overhead_bytes(
-            self.family(),
-            self.vae_checkpoint.is_some() || self.bundled_vae_weight_bytes() > 0,
-            self.bundled_vae_weight_bytes(),
-            geom,
-        );
-        let geom_delta = match (self.dit_plan.as_ref(), geom, self.model.as_dit()) {
-            (Some(plan), Some(req_geom), Some(arch)) => request_geometry_peak_delta_bytes(
-                plan.default_activation_bytes,
-                arch.estimate_activation_bytes(req_geom),
-                req_geom,
-            ),
-            _ => 0,
-        };
-        verified
-            .saturating_add(companion_bytes)
-            .saturating_add(vae_overhead)
-            .saturating_add(geom_delta)
+        companion_bytes
     }
 
+    /// Build zero-byte Stage-1 [`strassen_model::WeightSlots`] for this loaded construction so
+    /// `ModelPlugin::build_dry_run_tape` reads real checkpoint headers without loading weights.
+    fn dry_run_weight_slots(&self) -> strassen_model::WeightSlots {
+        build_dry_run_weight_slots(
+            &self.primary_checkpoint,
+            self.model.component_name(),
+            self.vae_checkpoint.as_ref(),
+            self.audio_vae_checkpoint.as_ref(),
+            self.pdd8_checkpoint.as_ref(),
+            self.regenerate_lora_checkpoint.as_ref(),
+            self.connectors_checkpoint.as_ref(),
+            self.text_connector_checkpoint.as_ref(),
+            self.flash_vsr_checkpoint.as_ref(),
+            self.latent_upsampler_checkpoint.as_ref(),
+            self.vocoder_checkpoint.as_ref(),
+            &self.slots,
+        )
+    }
+
+    /// Verified load-time peak VRAM demand for idle residency reporting (`verify_schedule` peak
+    /// plus base companion GPU checkpoints, falling back to `estimated_gpu_weight_bytes()` for
+    /// non-DiT models).
     #[cfg_attr(
         not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
         allow(dead_code)
     )]
-    fn effective_verified_peak_vram(&self) -> u64 {
-        self.effective_verified_peak_vram_for_geometry(None)
+    fn default_peak_vram_bytes(&self) -> u64 {
+        let verified = self.verified_peak_vram();
+        if verified == 0 {
+            return self.estimated_gpu_weight_bytes();
+        }
+        verified.saturating_add(self.base_companion_gpu_weight_bytes())
     }
 
     fn family(&self) -> &'static str {
@@ -669,22 +663,30 @@ impl LoadedConstruction {
             .and_then(|p| serde_json::to_value(p.default_schedule.mode).ok())
     }
 
-    /// Explicit `(RegimeWeightProfile, peak_activation_bytes)` for `varena::select_regime` (zero subtraction).
-    fn regime_weight_profile_and_activation(&self, geom: Option<&DenoiseGeometry>) -> (RegimeWeightProfile, u64) {
+    /// Explicit [`RegimeWeightProfile`] for `varena::select_regime` (zero subtraction).
+    fn regime_weight_profile(&self) -> RegimeWeightProfile {
         let weight_bytes = self.estimated_gpu_weight_bytes();
         let Some(plan) = self.dit_plan.as_ref() else {
-            return (RegimeWeightProfile { total_weight_bytes: weight_bytes, pinned_weight_bytes: weight_bytes, max_block_bytes: 0, tiled_activation_bytes: 0 }, 0);
+            return RegimeWeightProfile {
+                total_weight_bytes: weight_bytes,
+                pinned_weight_bytes: weight_bytes,
+                max_block_bytes: 0,
+                tiled_activation_bytes: 0,
+            };
         };
-        let peak_act = match (geom, self.model.as_dit()) {
-            (Some(g), Some(arch)) => arch.estimate_activation_bytes(g),
-            _ => plan.default_activation_bytes,
-        };
-        let tiled_act = match (geom.and_then(fallback_1mp_image_geometry), self.model.as_dit()) {
-            (Some(fb), Some(arch)) => arch.estimate_activation_bytes(&fb).min(peak_act),
-            _ => peak_act / 4,
-        };
-        let max_block = plan.weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap_or(0);
-        (RegimeWeightProfile { total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes), pinned_weight_bytes: plan.weights.pinned.aligned_bytes, max_block_bytes: max_block, tiled_activation_bytes: tiled_act }, peak_act)
+        let max_block = plan
+            .weights
+            .blocks
+            .iter()
+            .map(|b| b.aligned_bytes)
+            .max()
+            .unwrap_or(0);
+        RegimeWeightProfile {
+            total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes),
+            pinned_weight_bytes: plan.weights.pinned.aligned_bytes,
+            max_block_bytes: max_block,
+            tiled_activation_bytes: plan.default_tiled_activation_bytes,
+        }
     }
 }
 
@@ -2630,7 +2632,7 @@ impl ExecutorSession {
                     name,
                     tier,
                     weight_vram_bytes,
-                    c.effective_verified_peak_vram(),
+                    c.default_peak_vram_bytes(),
                     c.estimated_host_ram_bytes(),
                     c.warm_runner.last_used_seq().unwrap_or(0),
                 );
@@ -3549,27 +3551,13 @@ impl ExecutorSession {
         // Load-time manifest field validation (`cr-362` / `cr-402` S6 / `cr-410` Wave 5).
         if let Some(ref doc) = construction_interface
             && let Some(fam) = doc.get("family").and_then(Value::as_str)
+            && self.plugin_host.registry().contains(fam)
+            && let Err(detail) = self
+                .plugin_host
+                .registry()
+                .validate_package_interface(fam, doc)
         {
-            let is_orbit_doc = construction_application
-                .to_ascii_lowercase()
-                .contains("orbit")
-                || doc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id == "_/orbit" || id == "orbit")
-                || doc
-                    .get("application")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
-            let plugin_lookup = if is_orbit_doc { "orbit" } else { fam };
-            if self.plugin_host.registry().contains(plugin_lookup)
-                && let Err(detail) = self
-                    .plugin_host
-                    .registry()
-                    .validate_package_interface(plugin_lookup, doc)
-            {
-                return refusal("load", "manifest_field_unsupported", &detail);
-            }
+            return refusal("load", "manifest_field_unsupported", &detail);
         }
 
         let bindings: Vec<&executor_api::Binding> = load
@@ -3894,11 +3882,36 @@ impl ExecutorSession {
                 Err(e) => return refusal("load", "weight_validation_failed", &e.to_string()),
             };
 
+            let dry_run_slots = build_dry_run_weight_slots(
+                &primary_checkpoint,
+                arch.component_name(),
+                vae_checkpoint.as_ref(),
+                audio_vae_checkpoint.as_ref(),
+                pdd8_checkpoint.as_ref(),
+                regenerate_lora_checkpoint.as_ref(),
+                connectors_checkpoint.as_ref(),
+                text_connector_checkpoint.as_ref(),
+                flash_vsr_checkpoint.as_ref(),
+                latent_upsampler_checkpoint.as_ref(),
+                vocoder_checkpoint.as_ref(),
+                &slots,
+            );
+            let family = model.family();
+            let dry_run_act_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
+                u64,
+                (&'static str, String),
+            > {
+                let tape = self
+                    .build_dry_run_tape_for_slots(family, geom, &dry_run_slots, 1, 0)
+                    .map_err(|detail| ("dry_run_plan_failed", detail))?;
+                let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+                Ok(plan.working_activation_bytes())
+            };
             let plan_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
                 (BlockStreamSchedule, ScheduleVerification, u64),
                 (&'static str, String),
             > {
-                let act_bytes = arch.estimate_activation_bytes(geom);
+                let act_bytes = dry_run_act_for_geom(geom)?;
                 let budget = VmmBudget::new(
                     self.vram_budget_bytes,
                     weights.pinned.aligned_bytes,
@@ -3922,23 +3935,34 @@ impl ExecutorSession {
                 Ok((schedule, verification, act_bytes))
             };
             let default_geom = default_denoise_geometry_for_family(model.family());
-            let (schedule, verification, act_bytes) = match plan_for_geom(&default_geom) {
-                Ok(planned) => planned,
-                Err((code, detail)) => {
-                    // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB where 4 MP / 2 MP activations
-                    // leave insufficient stream window for even one block): fall back to 1 MP
-                    // load-time verification for >1 MP image models while runtime
-                    // `request_geometry_peak_delta_bytes` still budgets larger invoke resolutions.
-                    if let Some(fallback_geom) = fallback_1mp_image_geometry(&default_geom) {
-                        match plan_for_geom(&fallback_geom) {
-                            Ok(planned) => planned,
-                            Err((fb_code, fb_detail)) => return refusal("load", fb_code, &fb_detail),
+            let (schedule, verification, act_bytes, planned_geom) =
+                match plan_for_geom(&default_geom) {
+                    Ok((s, v, a)) => (s, v, a, default_geom),
+                    Err((code, detail)) => {
+                        // Ultra-tight explicit VRAM cap (e.g. 4–6 GiB where 4 MP / 2 MP activations
+                        // leave insufficient stream window for even one block): fall back to 1 MP
+                        // load-time verification for >1 MP image models while live invoke dry-run
+                        // tapes still budget exact per-request geometry.
+                        if let Some(fallback_geom) = fallback_1mp_image_geometry(&default_geom) {
+                            match plan_for_geom(&fallback_geom) {
+                                Ok((s, v, a)) => (s, v, a, fallback_geom),
+                                Err((fb_code, fb_detail)) => {
+                                    return refusal("load", fb_code, &fb_detail);
+                                }
+                            }
+                        } else {
+                            return refusal("load", code, &detail);
                         }
-                    } else {
-                        return refusal("load", code, &detail);
                     }
-                }
-            };
+                };
+            let default_tiled_activation_bytes =
+                if let Some(fb_geom) = fallback_1mp_image_geometry(&planned_geom) {
+                    dry_run_act_for_geom(&fb_geom)
+                        .unwrap_or(act_bytes / 4)
+                        .min(act_bytes)
+                } else {
+                    act_bytes / 4
+                };
             let total_bytes = weights.total_stored_bytes;
             let lane = weights.dominant_lane;
             (
@@ -3947,6 +3971,7 @@ impl ExecutorSession {
                     default_schedule: schedule,
                     verification,
                     default_activation_bytes: act_bytes,
+                    default_tiled_activation_bytes,
                 }),
                 total_bytes,
                 lane,
@@ -3971,27 +3996,13 @@ impl ExecutorSession {
                 .get("family")
                 .and_then(Value::as_str)
                 .is_none_or(|f| f == family)
+            && self.plugin_host.registry().contains(family)
+            && let Err(detail) = self
+                .plugin_host
+                .registry()
+                .validate_package_interface(family, doc)
         {
-            let is_orbit_doc = construction_application
-                .to_ascii_lowercase()
-                .contains("orbit")
-                || doc
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id == "_/orbit" || id == "orbit")
-                || doc
-                    .get("application")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| a.to_ascii_lowercase().contains("orbit"));
-            let plugin_lookup = if is_orbit_doc { "orbit" } else { family };
-            if self.plugin_host.registry().contains(plugin_lookup)
-                && let Err(detail) = self
-                    .plugin_host
-                    .registry()
-                    .validate_package_interface(plugin_lookup, doc)
-            {
-                return refusal("load", "manifest_field_unsupported", &detail);
-            }
+            return refusal("load", "manifest_field_unsupported", &detail);
         }
         let slot_count = slots.len();
         let has_vae = vae_checkpoint.is_some();
@@ -4034,7 +4045,12 @@ impl ExecutorSession {
             },
         );
         // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
-        let (load_profile, load_peak_act) = self.constructions[&load.construction].regime_weight_profile_and_activation(None);
+        let loaded_ref = &self.constructions[&load.construction];
+        let load_profile = loaded_ref.regime_weight_profile();
+        let load_peak_act = loaded_ref
+            .dit_plan
+            .as_ref()
+            .map_or(0, |p| p.default_activation_bytes);
         let load_usable = first_device_ordinal(&self.devices)
             .and_then(|dev| self.vram_authority.device(dev))
             .map(|ctx| ctx.snapshot().usable_capacity_bytes)
@@ -4315,20 +4331,9 @@ impl ExecutorSession {
             ..Frame::default()
         };
 
-        // Strassen v1 `ModelPlugin` registry dispatch (`cr-406`, `cr-410` Wave 5), including
-        // cross-package workflow plugins such as `_/orbit` on MiniMax-H3.
-        let plugin_lookup = if family == "minimax-h3"
-            && crate::orbit_plugin::is_orbit_request(
-                construction_app,
-                &prep.entrypoint,
-                &prep.payload.0,
-            )
-        {
-            "orbit"
-        } else {
-            family
-        };
-        if self.plugin_host.registry().contains(plugin_lookup) {
+        // Strassen v1 `ModelPlugin` registry dispatch (`cr-406`, `cr-410` Wave 5); companion
+        // workflows such as `_/orbit` are owned by their family plugin (`MinimaxH3Plugin`).
+        if self.plugin_host.registry().contains(family) {
             let meta = PrepareMeta {
                 application: construction_app,
                 variant_name: &variant,
@@ -4337,7 +4342,7 @@ impl ExecutorSession {
                 output_schema: Some(&output_schema),
             };
             let prep_call = match self.plugin_host.prepare_request(
-                plugin_lookup,
+                family,
                 &prep.entrypoint,
                 &prep.payload.0,
                 &meta,
@@ -5185,7 +5190,7 @@ impl ExecutorSession {
                 let target_devs =
                     construction_target_devices(&[], cached_key_dev, &session_devs);
                 loaded.clear_warm_runner(reclaim_device_idle);
-                let peak = loaded.effective_verified_peak_vram();
+                let peak = loaded.default_peak_vram_bytes();
                 for dev in target_devs {
                     if let Some(ctx) = self.vram_authority.device(dev) {
                         ctx.set_model_residency(
@@ -5223,7 +5228,8 @@ impl ExecutorSession {
         &mut self,
         incoming_name: &str,
         devs: &[i32],
-        geom: Option<&DenoiseGeometry>,
+        plan: &DevicePrepPlan,
+        regime: varena::ExecutionRegime,
     ) -> varena::Result<(u64, u64, Vec<Arc<strassen::engine::Engine>>)> {
         let Some(&dev) = devs.first() else {
             return Ok((0, 0, Vec::new()));
@@ -5279,16 +5285,7 @@ impl ExecutorSession {
         let Some(incoming) = self.constructions.get(incoming_name) else {
             return Ok((0, total_vram, Vec::new()));
         };
-        let (profile, peak_act) = incoming.regime_weight_profile_and_activation(geom);
-        let relief_regime = dev_ctx.select_regime(profile.to_regime_input(0, peak_act));
-        tracing::debug!(
-            construction = %incoming_name,
-            device = dev,
-            regime = execution_regime_name(relief_regime.regime),
-            regime_fits = relief_regime.fits,
-            "varena::select_regime evaluated pre-invoke VRAM relief"
-        );
-        let verified_peak = incoming.effective_verified_peak_vram_for_geometry(geom);
+        let profile = incoming.regime_weight_profile();
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
         let incoming_already_on_gpu =
             incoming.warm_runner.residency() == Some(WarmResidency::Gpu);
@@ -5311,15 +5308,26 @@ impl ExecutorSession {
         };
         let incoming_weights_still_resident =
             incoming_already_on_gpu && (!incoming_uses_vmm || incoming_resident_weight_bytes > 0);
-        let active_required = required_vram_headroom_for_resident_bytes(
-            verified_peak,
-            weight_bytes,
+        let active_required = plan_required_free_vram_bytes(
+            plan,
+            profile,
+            regime,
             incoming_resident_weight_bytes,
             incoming_already_on_gpu,
             total_vram,
         );
+        let cold_plan_peak =
+            plan_required_free_vram_bytes(plan, profile, regime, 0, false, total_vram);
         let post_te_required_headroom =
-            post_te_required_headroom_bytes(verified_peak, weight_bytes, total_vram);
+            post_te_required_headroom_bytes(cold_plan_peak, weight_bytes, total_vram);
+        tracing::debug!(
+            construction = %incoming_name,
+            device = dev,
+            regime = execution_regime_name(regime),
+            active_required_mib = active_required >> 20,
+            cold_plan_peak_mib = cold_plan_peak >> 20,
+            "DevicePrepPlan-derived pre-invoke VRAM relief target"
+        );
         let preserve_matching_te = incoming.text_encoder_binding.as_ref().is_some_and(
             |(snap, _store, comp)| {
                 let dev_llm = self.worker_state.llm_client_for_gpu(dev);
@@ -5626,7 +5634,7 @@ impl ExecutorSession {
                         &map.construction,
                         tier,
                         weight_vram_bytes,
-                        c.effective_verified_peak_vram(),
+                        c.default_peak_vram_bytes(),
                         c.estimated_host_ram_bytes(),
                         c.warm_runner.last_used_seq().unwrap_or(0),
                     );
@@ -6216,37 +6224,62 @@ impl ExecutorSession {
         // `var-043`): refuses unknown/`0` capacity on any rank, refuses `0` usable capacity on
         // any rank (including followers), trims+retries once ONLY on `DeviceBusy`, and fails
         // immediately with zero retries on `ImpossibleRequest` or `UnresolvedUnknowns`.
-        let _gang_vram_guard = if !target_devs.is_empty() {
-            let (tape, profile) = self.build_invoke_admission_tape(
+        let construction_meta = |this: &Self| {
+            this.constructions
+                .get(&invoke.construction)
+                .map(|c| (c.variant_name(), c.block_count(), c.default_peak_vram_bytes()))
+                .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
+        };
+        let admitted_plan_and_guard = if !target_devs.is_empty() {
+            let (tape, profile) = match self.build_invoke_admission_tape(
                 &invoke.construction,
                 &target_devs,
                 prepared_app.geometry.as_ref(),
-                prepared_app.call.plugin_id,
-            );
+            ) {
+                Ok(pair) => pair,
+                Err(detail) => {
+                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, error = %detail, "Stage-1 dry-run tape construction failed");
+                    let (variant_name, block_count, peak) = construction_meta(self);
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return invoke_error_to_frame(InvokeError::ExecutionFailed(detail), invoke.request_id, &variant_name, block_count, peak, t0);
+                }
+            };
             match self.prepare_and_admit_dry_run_tape(&tape, profile, &target_devs, &invoke.construction, &invoke.request_id) {
-                Ok((_plan, _res, guard, regimes)) => {
+                Ok((plan, _res, guard, regimes)) => {
+                    let primary_regime = regimes.first().map_or(varena::ExecutionRegime::SingleBlock, |r| r.regime);
                     tracing::debug!(
                         construction = %invoke.construction,
                         request_id = %invoke.request_id,
                         regimes = ?regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
                         "Stage-2 DevicePrepPlan admission granted"
                     );
-                    Some(guard)
+                    Some((plan, primary_regime, guard))
                 }
                 Err(err) => {
-                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, code = err.error_code(), error = %err, "DevicePrepPlan admission refused invoke");
-                    let (variant_name, block_count, verified_peak) = self
-                        .constructions
-                        .get(&invoke.construction)
-                        .map(|c| (c.variant_name(), c.block_count(), c.effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref())))
-                        .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
+                    let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    return invoke_admission_error_to_frame(err, invoke.request_id, &variant_name, block_count, verified_peak, t0);
+                    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+                    if matches!(err.kind, AdmissionError::UnresolvedUnknowns { .. }) {
+                        return invoke_error_to_frame(
+                            InvokeError::CudaUnavailable(format!(
+                                "cannot resolve vendor workspace plans without a compiled CUDA/Metal backend: {err}"
+                            )),
+                            invoke.request_id,
+                            &variant_name,
+                            block_count,
+                            peak,
+                            t0,
+                        );
+                    }
+                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, code = err.error_code(), error = %err, "DevicePrepPlan admission refused invoke");
+                    return invoke_admission_error_to_frame(err, invoke.request_id, &variant_name, block_count, peak, t0);
                 }
             }
         } else {
             None
         };
+        #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+        let _gang_vram_guard = admitted_plan_and_guard;
 
         let invoke_llm_cache = if let Some(&primary_dev) = target_devs.first() {
             self.worker_state.llm_client_for_gpu(primary_dev)
@@ -6255,9 +6288,8 @@ impl ExecutorSession {
         };
         let _stage_step_clock_guard = StageStepClockGuard(invoke.request_id.clone());
         // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
-        // 192 GB) using `GpuMemoryAuthority` and the incoming construction's actual
-        // `verified_peak_vram()` + safety headroom vs. live `cuMemGetInfo_v2` free VRAM — with
-        // zero GPU-size magic thresholds.
+        // 192 GB) using `GpuMemoryAuthority` and the Stage-2 `DevicePrepPlan` + selected
+        // `varena::ExecutionRegime` vs. live `cuMemGetInfo_v2` free VRAM — zero magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         struct PostTeHeadroomGuard {
             llm: SharedLlmClientCache,
@@ -6275,14 +6307,14 @@ impl ExecutorSession {
             }
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        let (_post_te_headroom_guard, _active_model_leases) =
-            if !target_devs.is_empty() {
-                let invoke_geom = prepared_app.geometry.as_ref();
+        let (_gang_vram_guard, _post_te_headroom_guard, _active_model_leases) =
+            if let Some((admitted_plan, admitted_regime, gang_guard)) = admitted_plan_and_guard {
                 let (required_headroom, effective_total_vram, incoming_engines) = match self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
                         &target_devs,
-                        invoke_geom,
+                        &admitted_plan,
+                        admitted_regime,
                     ) {
                     Ok(triple) => triple,
                     Err(err) => {
@@ -6298,24 +6330,18 @@ impl ExecutorSession {
                             error = %err,
                             "pre-invoke varena ensure_free_vram failed"
                         );
-                        let (variant_name, block_count, verified_peak) = self
+                        let (variant_name, block_count) = self
                             .constructions
                             .get(&invoke.construction)
-                            .map(|c| {
-                                (
-                                    c.variant_name(),
-                                    c.block_count(),
-                                    c.effective_verified_peak_vram_for_geometry(invoke_geom),
-                                )
-                            })
-                            .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
+                            .map(|c| (c.variant_name(), c.block_count()))
+                            .unwrap_or_else(|| (invoke.construction.clone(), 0));
                         clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
                         let mut frame = invoke_error_to_frame(
                             map_varena_reclaim_invoke_err(err),
                             invoke.request_id,
                             &variant_name,
                             block_count,
-                            verified_peak,
+                            admitted_plan.max_rank_peak_bytes(),
                             t0,
                         )?;
                         if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
@@ -6358,6 +6384,7 @@ impl ExecutorSession {
                     })
                     .collect();
                 (
+                    Some(gang_guard),
                     Some(PostTeHeadroomGuard {
                         llm: invoke_llm_cache.clone(),
                         devices: target_devs.clone(),
@@ -6365,7 +6392,7 @@ impl ExecutorSession {
                     leases,
                 )
             } else {
-                (None, Vec::new())
+                (None, None, Vec::new())
             };
         let output_schema = {
             let loaded_ref = self
@@ -6773,44 +6800,77 @@ impl ExecutorSession {
         None
     }
 
-    /// Build a live Stage-1 [`DryRunTape`] + [`RegimeWeightProfile`] (Orbit tape when `plugin_id == "orbit"`,
-    /// else explicit weight/block/activation facts with zero streamed-weight subtraction).
+    /// Record a Stage-1 [`DryRunTape`] for `family` using its registered [`ModelPlugin`] and
+    /// explicit zero-byte [`strassen_model::WeightSlots`].
+    fn build_dry_run_tape_for_slots(
+        &self,
+        family: &str,
+        geom: &DenoiseGeometry,
+        weights: &strassen_model::WeightSlots,
+        world_size: usize,
+        rank: usize,
+    ) -> std::result::Result<DryRunTape, String> {
+        let plugin = self.plugin_host.registry().resolve(family).ok_or_else(|| {
+            format!("no built-in ModelPlugin registered for family `{family}`")
+        })?;
+        plugin
+            .build_dry_run_tape(self.config.target_arch, world_size.max(1), rank, geom, weights)
+            .map_err(|e| format!("dry-run tape failed for `{family}`: {e}"))
+    }
+
+    /// Record a Stage-1 [`DryRunTape`] for an already-loaded construction via its registered
+    /// [`ModelPlugin`] and checkpoint header [`strassen_model::WeightSlots`].
+    fn build_dry_run_tape_for_construction(
+        &self,
+        construction: &str,
+        geom: &DenoiseGeometry,
+        world_size: usize,
+        rank: usize,
+    ) -> std::result::Result<DryRunTape, String> {
+        let loaded = self
+            .constructions
+            .get(construction)
+            .ok_or_else(|| format!("unknown construction `{construction}`"))?;
+        let weights = loaded.dry_run_weight_slots();
+        self.build_dry_run_tape_for_slots(loaded.family(), geom, &weights, world_size, rank)
+    }
+
+    /// Build a live Stage-1 [`DryRunTape`] + [`RegimeWeightProfile`] directly from the model
+    /// plugin's real `Engine::dry_run` forward step (`cr-415`): never overwrites
+    /// `tape.persistent_bytes` (preserving model-recorded KV/state), only saturate-adds
+    /// non-streamed base weights (`pinned_weight_bytes + companion_bytes`), and avoids
+    /// double-counting weight transfers already recorded by `WeightLoader` pins.
     fn build_invoke_admission_tape(
         &self,
         construction: &str,
         target_devs: &[i32],
         geom: Option<&DenoiseGeometry>,
-        plugin_id: &str,
-    ) -> (DryRunTape, RegimeWeightProfile) {
+    ) -> std::result::Result<(DryRunTape, RegimeWeightProfile), String> {
+        let loaded = self
+            .constructions
+            .get(construction)
+            .ok_or_else(|| format!("unknown construction `{construction}`"))?;
         let ranks = target_devs.len().max(1);
-        let (profile, unsharded_act) = self.constructions.get(construction).map(|c| c.regime_weight_profile_and_activation(geom)).unwrap_or_default();
-        let per_rank_act: Vec<u64> = target_devs.iter().enumerate().map(|(rank_idx, &dev)| {
-            let ctx = self.vram_authority.get_or_create_device(dev, 0);
-            let usable = ctx.snapshot().usable_capacity_bytes;
-            if ranks > 1 {
-                let (_d, floor) = gang_rank_regime_admission(usable, profile.total_weight_bytes, profile.pinned_weight_bytes, profile.max_block_bytes, unsharded_act, ranks, rank_idx == 0);
-                floor.saturating_sub(profile.pinned_weight_bytes).saturating_sub(profile.max_block_bytes)
-            } else {
-                let d = ctx.select_regime(profile.to_regime_input(usable, unsharded_act));
-                if d.regime == varena::ExecutionRegime::TiledFallback { profile.tiled_activation_bytes } else { unsharded_act }
-            }
-        }).collect();
-        let mut tape = if plugin_id == "orbit" {
-            let (w, h) = geom.map_or((768, 768), |g| (g.width as u32, g.height as u32));
-            crate::orbit_plugin::build_orbit_dry_run_tape(w, h, minimax_h3::orbit::OrbitLoopMode::Pinned)
+        let eff_geom = geom
+            .copied()
+            .unwrap_or_else(|| default_denoise_geometry_for_family(loaded.family()));
+        let mut tape = self.build_dry_run_tape_for_construction(construction, &eff_geom, ranks, 0)?;
+        let profile = loaded.regime_weight_profile();
+        let non_streamed_base_weights = if loaded.dit_plan.is_some() {
+            profile
+                .pinned_weight_bytes
+                .saturating_add(loaded.base_companion_gpu_weight_bytes())
         } else {
-            DryRunTape::new(construction)
+            profile.pinned_weight_bytes
         };
-        tape.set_persistent_bytes(profile.pinned_weight_bytes);
-        if profile.max_block_bytes > 0 { tape.record_transfer("vmm.active_block_window", profile.max_block_bytes, 0, 0); }
-        let shared_act = per_rank_act.iter().copied().min().unwrap_or(0);
-        if shared_act > 0 && tape.ops.is_empty() {
-            tape.record_op(TapeOp::new("runtime.activation_floor", Vec::new(), vec![vec![usize::try_from(shared_act.div_ceil(2)).unwrap_or(usize::MAX)]], strassen::tensor::DType::Bf16));
+        tape.persistent_bytes = tape
+            .persistent_bytes
+            .saturating_add(non_streamed_base_weights);
+        if tape.transfers.is_empty() && profile.max_block_bytes > 0 {
+            let fence = tape.ops.len().saturating_sub(1);
+            tape.record_transfer("vmm.active_block_window", profile.max_block_bytes, 0, fence);
         }
-        if ranks > 1 {
-            tape.set_collective_bytes_per_rank(per_rank_act.iter().map(|&a| a.saturating_sub(shared_act)).collect());
-        }
-        (tape, profile)
+        Ok((tape, profile))
     }
 
     /// Resolve a Stage-2 [`WorkspaceResolver`] (`CudaWorkspaceResolver` under `#[cfg(feature = "cuda")]`, else [`OfflineUnknownResolver`]).
@@ -6861,11 +6921,15 @@ impl ExecutorSession {
             }
             Err(non_retryable) => return Err(non_retryable),
         };
-        let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-            let ctx = self.vram_authority.get_or_create_device(dev, 0);
-            let peak = plan.per_rank_total_bytes.get(r).copied().unwrap_or(plan.max_rank_peak_bytes());
-            ctx.select_regime(profile.to_regime_input(0, peak.saturating_sub(plan.persistent_state_bytes)))
-        }).collect();
+        let regimes = target_devs
+            .iter()
+            .enumerate()
+            .map(|(r, &dev)| {
+                let ctx = self.vram_authority.get_or_create_device(dev, 0);
+                let rank_act = plan_rank_activation_bytes(&plan, profile, r);
+                ctx.select_regime(profile.to_regime_input(0, rank_act))
+            })
+            .collect();
         Ok((plan, reservation, gang_guard, regimes))
     }
 }
@@ -6904,10 +6968,12 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
 }
 
 /// Base per-rank Ulysses NCCL communicator + All-to-All staging workspace (`512 MiB`, `UL-6`).
+#[cfg(test)]
 const ULYSSES_COMM_WORKSPACE_BASE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Per-rank Ulysses communication workspace overhead (`UL-6`): NCCL communicator base buffers
 /// plus proportional Q/K/V/O All-to-All staging workspace that does NOT divide away linearly by P.
+#[cfg(test)]
 fn ulysses_comm_workspace_bytes(sharded_activations_bytes: u64, ranks: usize) -> u64 {
     if ranks <= 1 {
         0
@@ -6919,6 +6985,7 @@ fn ulysses_comm_workspace_bytes(sharded_activations_bytes: u64, ranks: usize) ->
 /// Upper bound on rank-0 tiled VAE decode non-evictable floor (`2 GiB`). During Ulysses denoising,
 /// DiT activations shard by `1/P`, and DiT activations + VMM weights are released before tiled VAE
 /// decode runs on rank 0, so rank 0 does NOT need 100% of unsharded single-GPU DiT activations.
+#[cfg(test)]
 const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Evaluate Ulysses gang admission for one rank strictly via [`varena::select_regime`] using
@@ -6927,6 +6994,7 @@ const MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Returns `(regime_decision, non_evictable_floor_bytes)` where `non_evictable_floor_bytes` is
 /// the minimum atomic floor (`pinned_weight + max_block + minimum_rank_activation_and_comm`)
 /// that must fit on this rank even under VMM block streaming.
+#[cfg(test)]
 fn gang_rank_regime_admission(
     usable_vram_bytes: u64,
     total_weight_bytes: u64,
@@ -7746,20 +7814,54 @@ pub(crate) fn reclaim_gpu_idle(device: i32) {
     }
 }
 
-/// Base runtime VRAM (allocator pool + 1024×1024 conv2d/GroupNorm feature maps +
-/// cuDNN workspace) held by a co-resident `Flux2Vae` engine
-/// in `fibo-2`, `flux-2`, `flux-3-klein`, `ideogram-4-6`.
-const NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES: u64 = 1536 * 1024 * 1024;
-/// Cap on resolution-scaled non-VMM `Flux2Vae` runtime buffer overhead.
-const NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES: u64 = 3 * 1024 * 1024 * 1024;
-/// Additional non-VMM VAE encoder feature-map / cuDNN workspace retained when encoding reference
-/// images on the same non-VMM `Flux2Vae` engine.
-const NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES: u64 = 512 * 1024 * 1024;
-/// Minimum extra VRAM reserved when an invoke carries reference-image tokens
-/// (`reference_tokens > 0`) to account for doubled/multiplied sequence activations, FlashAttention
-/// LSE scratch, persistent `StepGraph` fixed-VA staging / `cuGraph` mempool growth, and reference
-/// latent / CFG working buffers.
-const REF_EDIT_MIN_EXTRA_VRAM_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+#[allow(clippy::too_many_arguments)]
+fn build_dry_run_weight_slots(
+    primary_checkpoint: &Arc<Checkpoint>,
+    component_name: &str,
+    vae_checkpoint: Option<&Arc<Checkpoint>>,
+    audio_vae_checkpoint: Option<&Arc<Checkpoint>>,
+    pdd8_checkpoint: Option<&Arc<Checkpoint>>,
+    regenerate_lora_checkpoint: Option<&Arc<Checkpoint>>,
+    connectors_checkpoint: Option<&Arc<Checkpoint>>,
+    text_connector_checkpoint: Option<&Arc<Checkpoint>>,
+    flash_vsr_checkpoint: Option<&Arc<Checkpoint>>,
+    latent_upsampler_checkpoint: Option<&Arc<Checkpoint>>,
+    vocoder_checkpoint: Option<&Arc<Checkpoint>>,
+    slots: &BTreeMap<String, LoadedSlot>,
+) -> strassen_model::WeightSlots {
+    let mut ws = strassen_model::WeightSlots::new();
+    let comp_opt = Some(component_name.to_owned());
+    for key in ["primary", "model", component_name] {
+        ws.insert_checkpoint(key, Arc::clone(primary_checkpoint), comp_opt.clone());
+    }
+    let companions = [
+        ("vae", Some("vae"), vae_checkpoint),
+        ("audio_vae", Some("audio_vae"), audio_vae_checkpoint),
+        ("pdd8", None, pdd8_checkpoint),
+        ("turbo_lora", None, pdd8_checkpoint),
+        ("regenerate_lora", None, regenerate_lora_checkpoint),
+        ("connectors", Some("connectors"), connectors_checkpoint),
+        ("text_connector", Some("text_connector"), text_connector_checkpoint),
+        ("flash", Some("flash"), flash_vsr_checkpoint),
+        ("latent_upsampler", Some("latent_upsampler"), latent_upsampler_checkpoint),
+        ("vocoder", Some("vocoder"), vocoder_checkpoint),
+    ];
+    for (name, comp, ck) in companions {
+        if let Some(ck) = ck {
+            ws.insert_checkpoint(name, Arc::clone(ck), comp.map(str::to_owned));
+        }
+    }
+    for (slot_name, slot) in slots {
+        for key in [slot_name.as_str(), slot_leaf_name(slot_name)] {
+            if !matches!(key, "primary" | "model" | "transformer" | "unet" | "vae" | "flash")
+                && ws.checkpoint(key).is_none()
+            {
+                ws.insert_checkpoint(key, Arc::clone(&slot.checkpoint), None);
+            }
+        }
+    }
+    ws
+}
 
 /// Estimate DiT reference token count contributed by `ref_image_count` reference images at
 /// `(width, height)` using the standard 16 px latent patch stride (`(width/16)*(height/16)` per
@@ -7826,7 +7928,7 @@ fn fallback_1mp_image_geometry(geom: &DenoiseGeometry) -> Option<DenoiseGeometry
 }
 
 /// Canonical default `DenoiseGeometry` for each model family slug (used by `on_load` VMM budget /
-/// schedule verification and idle `non_vmm_vae_vram_overhead_bytes` accounting).
+/// schedule verification and fallback invoke geometry).
 fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
     match family {
         "minimax-h3" => DenoiseGeometry::video(
@@ -7865,82 +7967,6 @@ fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
     }
 }
 
-fn uses_non_vmm_shared_flux2_vae(family: &str) -> bool {
-    matches!(family, "fibo-2" | "flux2" | "flux3-klein" | "ideogram-4-6")
-}
-
-/// Co-resident VAE VRAM overhead for a construction (bundled `"vae"` weights when inside
-/// the primary checkpoint manifest + `shared_flux2_vae` runtime pool/activations/cuDNN
-/// workspace).
-fn non_vmm_vae_vram_overhead_bytes(
-    family: &str,
-    has_vae: bool,
-    bundled_vae_weight_bytes: u64,
-    geom: Option<&DenoiseGeometry>,
-) -> u64 {
-    if !has_vae {
-        return 0;
-    }
-    let mut extra = bundled_vae_weight_bytes;
-    if uses_non_vmm_shared_flux2_vae(family) {
-        let default_geom = default_denoise_geometry_for_family(family);
-        let pixels = geom.map_or_else(
-            || {
-                u64::from(default_geom.width.max(1))
-                    .saturating_mul(u64::from(default_geom.height.max(1)))
-            },
-            |g| u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1))),
-        );
-        let area_scale = pixels.div_ceil(1024 * 1024).clamp(1, 3);
-        let runtime = NON_VMM_FLUX2_VAE_RUNTIME_BASE_BYTES
-            .saturating_mul(area_scale)
-            .min(NON_VMM_FLUX2_VAE_RUNTIME_MAX_BYTES);
-        extra = extra.saturating_add(runtime);
-        if geom.is_some_and(|g| g.reference_tokens > 0) {
-            extra = extra.saturating_add(NON_VMM_FLUX2_VAE_REF_ENCODE_BYTES);
-        }
-    } else if family == "qwen-image-2" {
-        // `QwenImage21Vae` defaults to 4.0 MP (`2048x2048`) untiled decode (~4 GiB activation /
-        // workspace peak), scaling proportionally per megapixel (1 GiB at 1 MP .. 4 GiB at 4 MP).
-        let pixels = geom.map_or(2048u64 * 2048, |g| {
-            u64::from(g.width.max(1)).saturating_mul(u64::from(g.height.max(1)))
-        });
-        let area_scale = pixels.div_ceil(1024 * 1024).clamp(1, 4);
-        extra = extra.saturating_add((1024u64 * 1024 * 1024).saturating_mul(area_scale));
-    }
-    extra
-}
-
-/// Additional peak VRAM delta above `on_load`'s T2I `default_activation_bytes` when an incoming
-/// invoke carries reference-image tokens (`reference_tokens > 0`) or larger resolution/batch.
-fn request_geometry_peak_delta_bytes(
-    default_act_bytes: u64,
-    request_act_bytes: u64,
-    geom: &DenoiseGeometry,
-) -> u64 {
-    let act_delta = request_act_bytes.saturating_sub(default_act_bytes);
-    if geom.reference_tokens > 0 {
-        act_delta
-            .saturating_mul(6)
-            .max(REF_EDIT_MIN_EXTRA_VRAM_BYTES)
-    } else {
-        act_delta.saturating_mul(2)
-    }
-}
-
-/// Safety headroom reserved above an incoming model's verified peak VRAM for CUDA driver
-/// workspaces, cuBLAS/cuDNN scratch, and allocator fragmentation: 10% of peak, clamped to
-/// `[2 GiB, 8 GiB]`.
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
-const VRAM_SAFETY_HEADROOM_MIN_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
-const VRAM_SAFETY_HEADROOM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Minimum GPU driver/context overhead subtracted from `total_vram_bytes` when capping demanded
 /// free headroom so streaming models on tight GPUs never demand `>= total_vram_bytes`.
 #[cfg_attr(
@@ -7949,67 +7975,85 @@ const VRAM_SAFETY_HEADROOM_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Tiny utility models (`< 2 GiB` peak, e.g. BiRefNet ~512 MiB or Upscale-DAT2 ~100 MiB) use a
-/// proportional `[256 MiB, 512 MiB]` safety headroom instead of the `[2 GiB, 8 GiB]` DiT floor so
-/// they don't trigger unnecessary eviction of warm sibling DiTs or TEs when VRAM still has room.
-const TINY_MODEL_PEAK_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const TINY_MODEL_SAFETY_HEADROOM_MIN_BYTES: u64 = 256 * 1024 * 1024;
-const TINY_MODEL_SAFETY_HEADROOM_MAX_BYTES: u64 = 512 * 1024 * 1024;
-
-#[cfg_attr(
-    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
-    allow(dead_code)
-)]
-fn vram_safety_headroom_bytes(model_peak_bytes: u64) -> u64 {
-    if model_peak_bytes > 0 && model_peak_bytes < TINY_MODEL_PEAK_THRESHOLD_BYTES {
-        return (model_peak_bytes / 2).clamp(
-            TINY_MODEL_SAFETY_HEADROOM_MIN_BYTES,
-            TINY_MODEL_SAFETY_HEADROOM_MAX_BYTES,
-        );
-    }
-    (model_peak_bytes / 10).clamp(
-        VRAM_SAFETY_HEADROOM_MIN_BYTES,
-        VRAM_SAFETY_HEADROOM_MAX_BYTES,
-    )
+/// Non-pinned dynamic/state/workspace/graph/collective working bytes for `rank` derived from a
+/// Stage-2 [`DevicePrepPlan`] without double-counting `profile.pinned_weight_bytes` or streamed
+/// block transfers (`transfer_peak_bytes`).
+fn plan_rank_activation_bytes(
+    plan: &DevicePrepPlan,
+    profile: RegimeWeightProfile,
+    rank: usize,
+) -> u64 {
+    let rank_total = plan
+        .per_rank_total_bytes
+        .get(rank)
+        .copied()
+        .unwrap_or_else(|| plan.max_rank_peak_bytes());
+    let shared_base = plan
+        .working_activation_bytes()
+        .saturating_add(plan.transfer_peak_bytes)
+        .saturating_add(plan.vendor_workspace_bytes)
+        .saturating_add(plan.graph_cost_bytes);
+    let rank_collective = rank_total.saturating_sub(shared_base);
+    let non_pinned_persistent = plan
+        .persistent_state_bytes
+        .saturating_sub(strassen::plan::round_up_vmm_page(profile.pinned_weight_bytes));
+    plan.activation_peak_bytes
+        .saturating_add(plan.dynamic_bound_peak_bytes)
+        .saturating_add(non_pinned_persistent)
+        .saturating_add(plan.vendor_workspace_bytes)
+        .saturating_add(plan.graph_cost_bytes)
+        .saturating_add(rank_collective)
 }
 
-/// Compute required live free VRAM headroom (bytes) before invoking a construction across ALL GPU
-/// sizes (zero GPU-size magic gates or per-family hardcoded tables):
-/// - Uses `verified_peak_vram` directly whenever `verified_peak_vram > 0` (preserving streaming
-///   schedules on tight GPUs rather than overriding with full checkpoint `weight_bytes`), falling
-///   back to `weight_bytes` only for non-DiT models without a verified schedule.
-/// - Cold or host-RAM construction: `model_peak + safety_headroom`.
-/// - Already resident on GPU: dynamic activation/workspace portion
-///   `(model_peak - min(weight_bytes, model_peak)) + safety_headroom`.
-/// - Caps the final target at `total_vram_bytes - MIN_DRIVER_OVERHEAD_BYTES` when `total_vram_bytes > 0`.
-/// Same as [`required_vram_headroom_bytes`], deducting only the actual live `resident_weight_bytes`
-/// currently mapped on GPU when `incoming_already_on_gpu == true` so a VMM model whose weight
-/// pages were previously evicted (e.g. by pre-LLM Tier-3 reclaim or `varena` cooperative reclaim)
-/// still demands weight-reload headroom before invoke.
+/// Compute exact live free VRAM headroom (bytes) required before invoking a construction
+/// purely from its Stage-2 [`DevicePrepPlan`], selected [`varena::ExecutionRegime`], and
+/// live currently-mapped `resident_weight_bytes` (zero magic safety constants or GPU-size gates).
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
     allow(dead_code)
 )]
-fn required_vram_headroom_for_resident_bytes(
-    verified_peak_vram: u64,
-    weight_bytes: u64,
+fn plan_required_free_vram_bytes(
+    plan: &DevicePrepPlan,
+    profile: RegimeWeightProfile,
+    regime: varena::ExecutionRegime,
     resident_weight_bytes: u64,
     incoming_already_on_gpu: bool,
     total_vram_bytes: u64,
 ) -> u64 {
-    let model_peak = if verified_peak_vram > 0 {
-        verified_peak_vram
-    } else {
-        weight_bytes
+    let rank0_floor = plan
+        .per_rank_total_bytes
+        .first()
+        .copied()
+        .unwrap_or_else(|| plan.max_rank_peak_bytes());
+    let dynamic_peak = plan_rank_activation_bytes(plan, profile, 0);
+    let (weight_target, regime_peak) = match regime {
+        varena::ExecutionRegime::FullResident => {
+            let w = profile.total_weight_bytes;
+            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+        }
+        varena::ExecutionRegime::DoubleBuffered => {
+            let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes.saturating_mul(2));
+            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+        }
+        varena::ExecutionRegime::SingleBlock => {
+            let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes);
+            (w, w.saturating_add(dynamic_peak).max(rank0_floor))
+        }
+        varena::ExecutionRegime::TiledFallback => {
+            let w = profile.pinned_weight_bytes.saturating_add(profile.max_block_bytes);
+            let tiled = if profile.tiled_activation_bytes > 0 {
+                profile.tiled_activation_bytes.min(dynamic_peak)
+            } else {
+                dynamic_peak
+            };
+            (w, w.saturating_add(tiled))
+        }
     };
-    let safety = vram_safety_headroom_bytes(model_peak);
     let raw = if incoming_already_on_gpu {
-        let resident_weights = resident_weight_bytes.min(weight_bytes).min(model_peak);
-        model_peak
-            .saturating_sub(resident_weights)
-            .saturating_add(safety)
+        let resident = resident_weight_bytes.min(weight_target).min(regime_peak);
+        regime_peak.saturating_sub(resident)
     } else {
-        model_peak.saturating_add(safety)
+        regime_peak
     };
     if total_vram_bytes > 0 {
         raw.min(total_vram_bytes.saturating_sub(MIN_DRIVER_OVERHEAD_BYTES))
@@ -8018,23 +8062,7 @@ fn required_vram_headroom_for_resident_bytes(
     }
 }
 
-#[cfg(test)]
-fn required_vram_headroom_bytes(
-    verified_peak_vram: u64,
-    weight_bytes: u64,
-    incoming_already_on_gpu: bool,
-    total_vram_bytes: u64,
-) -> u64 {
-    required_vram_headroom_for_resident_bytes(
-        verified_peak_vram,
-        weight_bytes,
-        weight_bytes,
-        incoming_already_on_gpu,
-        total_vram_bytes,
-    )
-}
-
-/// Align effective GPU capacity across `GpuDeviceContext` and `required_vram_headroom_bytes` so
+/// Align effective GPU capacity across `GpuDeviceContext` and `plan_required_free_vram_bytes` so
 /// explicit `--vram-gib` (`vram_cap_bytes`) caps never diverge from physical `cuMemGetInfo_v2`.
 #[cfg_attr(
     not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
@@ -8457,66 +8485,6 @@ fn select_minimax_h3_checkpoints(
         regenerate_lora: loaded.regenerate_lora_checkpoint.clone(),
         latent_upscaler: loaded.latent_upsampler_checkpoint.clone(),
     }
-}
-
-/// Materialize the `orbit.models.lora` (`matlowai/orb360@0.1.1`) `weights: true` checkpoint
-/// delivered in `Invoke.sources` (or in `loaded.slots`) into a temporary `.safetensors` file
-/// inside `work_dir`.
-#[cfg(test)]
-fn resolve_orbit_orb360_lora_path(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    work_dir: &Path,
-) -> std::result::Result<Option<PathBuf>, InvokeError> {
-    let source_slots =
-        open_invoke_source_checkpoints(invoke, &loaded.slots, loaded.store_root.as_deref())
-            .map_err(map_strassen_invoke_err)?;
-    let lora_ck = source_slots
-        .iter()
-        .find(|(k, _)| matches!(slot_leaf_name(k), "lora" | "orb360" | "orb360_lora"))
-        .map(|(_, ck)| Arc::clone(ck))
-        .or_else(|| {
-            loaded
-                .slots
-                .iter()
-                .find(|(k, _)| {
-                    !is_slot_unbound(invoke, k)
-                        && matches!(slot_leaf_name(k), "lora" | "orb360" | "orb360_lora")
-                })
-                .map(|(_, s)| Arc::clone(&s.checkpoint))
-        });
-    let Some(ck) = lora_ck else {
-        return Ok(None);
-    };
-    let bytes = crate::orbit_plugin::extract_orb360_lora_safetensors(&ck)
-        .map_err(map_strassen_invoke_err)?;
-    let out_path = work_dir.join("orb360_lora.safetensors");
-    fs::write(&out_path, &bytes).map_err(|e| {
-        map_strassen_invoke_err(Error::Io(io::Error::other(format!(
-            "failed to write extracted orb360 LoRA safetensors {}: {e}",
-            out_path.display()
-        ))))
-    })?;
-    Ok(Some(out_path))
-}
-
-/// Resolve and require the `matlowai/orb360` LoRA path for live GPU orbit execution: extracts
-/// `Invoke.sources["lora"]` (or `loaded.slots["lora"]`) into `work_dir/orb360_lora.safetensors`,
-/// and explicitly refuses when no `orb360` LoRA is bound so Orbit never silently renders a
-/// non-orbit video or opens an untrusted request path.
-#[cfg(test)]
-fn require_orbit_orb360_lora_path(
-    loaded: &LoadedConstruction,
-    invoke: &executor_api::Invoke,
-    _req: &OrbitRequest,
-    work_dir: &Path,
-) -> std::result::Result<PathBuf, InvokeError> {
-    resolve_orbit_orb360_lora_path(loaded, invoke, work_dir)?.ok_or_else(|| {
-        map_strassen_invoke_err(Error::Config(
-            "orbit GPU execution requires a bound `matlowai/orb360` LoRA (`Invoke.sources[\"lora\"]` or `loaded.slots[\"lora\"]`); refusing to silently render a non-orbit video"
-                .into(),
-        ))
-    })
 }
 
 #[derive(Debug, Clone)]
@@ -14295,26 +14263,28 @@ mod tests {
         assert_eq!(invoke_reply.request_id, "req-inv-42");
     }
 
+    fn unit_plan(pinned_bytes: u64, act_bytes: u64) -> DevicePrepPlan {
+        let mut tape = DryRunTape::new("unit-relief");
+        tape.set_persistent_bytes(pinned_bytes);
+        if act_bytes > 0 {
+            tape.record_op(TapeOp::new("unit_act", Vec::new(), vec![vec![(act_bytes / 2) as usize]], strassen::tensor::DType::Bf16));
+        }
+        DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1)
+    }
+
     #[test]
     fn vram_pressure_eviction_demotes_lru_siblings_uniformly_from_verified_peak() {
-        let gib = 1024u64 * 1024 * 1024;
-        // 80 GB H100 scenario: 4 idle siblings hold ~52 GiB leaving 28 GiB free,
-        // and incoming `minimax-h3-image` has verified peak 30 GiB (24 GiB weights + 6 GiB
-        // activations/VAE) -> safety headroom = 10% (3 GiB) -> required = 33 GiB.
-        let required = required_vram_headroom_bytes(30 * gib, 24 * gib, false, 80 * gib);
-        assert_eq!(required, 33 * gib);
-
-        // 24 GB RTX 4090 scenario uses the exact same formula (zero GPU-size magic gates):
-        // small model (7 GiB verified peak) gets 2 GiB min safety headroom -> 9 GiB required.
-        assert_eq!(
-            required_vram_headroom_bytes(7 * gib, 6 * gib, false, 24 * gib),
-            9 * gib
-        );
-        // Huge 120 GiB model on 192 GiB B200 gets capped 8 GiB safety headroom -> 128 GiB required.
-        assert_eq!(
-            required_vram_headroom_bytes(120 * gib, 110 * gib, false, 192 * gib),
-            128 * gib
-        );
+        let (gib, mib) = (1024u64 * 1024 * 1024, 1024u64 * 1024);
+        let prof = |total, pinned, blk, tiled| RegimeWeightProfile {
+            total_weight_bytes: total,
+            pinned_weight_bytes: pinned,
+            max_block_bytes: blk,
+            tiled_activation_bytes: tiled,
+        };
+        // 80 GB H100, 24 GB RTX 4090, and 192 GB B200 all derive directly from DevicePrepPlan (zero magic cliffs).
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(2 * gib, 6 * gib), prof(24 * gib, 2 * gib, 512 * mib, 2 * gib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 30 * gib);
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(512 * mib, gib), prof(6 * gib, 512 * mib, 256 * mib, 512 * mib), varena::ExecutionRegime::FullResident, 0, false, 24 * gib), 7 * gib);
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(4 * gib, 10 * gib), prof(110 * gib, 4 * gib, 2 * gib, 4 * gib), varena::ExecutionRegime::FullResident, 0, false, 192 * gib), 120 * gib);
     }
 
     #[test]
@@ -14357,38 +14327,21 @@ mod tests {
     #[test]
     fn vram_pressure_eviction_respects_streaming_verified_peak_caps_to_total_vram_and_spares_host_ram_siblings() {
         let gib = 1024u64 * 1024 * 1024;
-        // 30 GiB streaming model whose `verify_schedule` peak on a 24 GiB GPU is 18 GiB:
-        // Must use 18 GiB (NOT override with 30 GiB!) -> 18 + 2 = 20 GiB required.
-        let streaming_req = required_vram_headroom_bytes(18 * gib, 30 * gib, false, 24 * gib);
-        assert_eq!(streaming_req, 20 * gib);
-
-        // When already resident on GPU in streaming mode (`weight_bytes > model_peak`),
-        // `resident_weights = min(30, 18) = 18` -> dynamic + safety = 2 GiB (never underflows or explodes).
-        let streaming_warm_req = required_vram_headroom_bytes(18 * gib, 30 * gib, true, 24 * gib);
-        assert_eq!(streaming_warm_req, 2 * gib);
-
-        // 22 GiB streaming peak on 24 GiB GPU: raw = 22 + 2.2 = 24.2 GiB -> capped at 24 - 1 = 23 GiB!
-        let capped_req = required_vram_headroom_bytes(22 * gib, 30 * gib, false, 24 * gib);
-        assert_eq!(capped_req, 23 * gib);
+        let profile = RegimeWeightProfile { total_weight_bytes: 30 * gib, pinned_weight_bytes: 2 * gib, max_block_bytes: gib, tiled_activation_bytes: 2 * gib };
+        let plan = unit_plan(2 * gib, 4 * gib);
+        // 30 GiB streaming model in DoubleBuffered regime on 24 GiB GPU: pinned (2) + 2*block (2) + act (4) = 8 GiB.
+        assert_eq!(plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::DoubleBuffered, 0, false, 24 * gib), 8 * gib);
+        // Warm DoubleBuffered caps resident weights at weight_target (4 GiB) -> exact 4 GiB activation headroom.
+        assert_eq!(plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::DoubleBuffered, 30 * gib, true, 24 * gib), 4 * gib);
+        // Regime peak exceeding usable VRAM caps cleanly at `total - 1 GiB`.
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(2 * gib, 20 * gib), profile, varena::ExecutionRegime::DoubleBuffered, 0, false, 24 * gib), 23 * gib);
     }
 
     #[test]
     fn phase2_review_regressions_capacity_alignment_post_te_upgrade_and_multi_gpu_attribution() {
         let gib = 1024u64 * 1024 * 1024;
-
-        // Post-TE headroom ALWAYS arms the full un-discounted `full_required` (even when
-        // `invalidated_incoming == false`) because TE allocation can evict `varena` pages during
-        // prompt encoding; `should_reclaim_te_after_encode` handles live `incoming_live_vmm_bytes`
-        // + capacity coexistence checks.
-        assert_eq!(
-            effective_post_te_headroom_bytes(6 * gib, 30 * gib, false),
-            30 * gib
-        );
-        assert_eq!(
-            effective_post_te_headroom_bytes(6 * gib, 30 * gib, true),
-            30 * gib
-        );
-
+        assert_eq!(effective_post_te_headroom_bytes(6 * gib, 30 * gib, false), 30 * gib);
+        assert_eq!(effective_post_te_headroom_bytes(6 * gib, 30 * gib, true), 30 * gib);
         // Finding #6: multi-GPU construction & LLM attribution never smear GPU 0 onto GPU 1.
         assert_eq!(construction_target_devices(&[0, 0], Some(1), &[0, 1]), vec![0]);
         assert_eq!(construction_target_devices(&[0, 1], Some(0), &[0, 1]), vec![0, 1]);
@@ -14397,28 +14350,21 @@ mod tests {
         assert_eq!(resolve_llm_target_device(Some(1), 0, &[0, 1]), Some(1));
         assert_eq!(resolve_llm_target_device(None, 0, &[0, 1]), Some(0));
         assert_eq!(resolve_llm_target_device(Some(-1), -1, &[0, 1]), Some(0));
-
-        // Finding #7: `--vram-gib` cap aligns `GpuDeviceContext` capacity with `required_vram_headroom_bytes`.
+        // Finding #7: `--vram-gib` cap aligns `GpuDeviceContext` capacity with `plan_required_free_vram_bytes`.
         let capped = effective_gpu_capacity_bytes(80 * gib, Some(24 * gib), 24 * gib);
         assert_eq!(capped, 24 * gib);
-        let req = required_vram_headroom_bytes(26 * gib, 20 * gib, false, capped);
-        assert_eq!(req, 23 * gib, "required headroom must cap to effective 24 GiB - 1 GiB driver overhead");
-        let uncapped = effective_gpu_capacity_bytes(80 * gib, None, 24 * gib);
-        assert_eq!(uncapped, 80 * gib);
+        let prof = RegimeWeightProfile { total_weight_bytes: 20 * gib, pinned_weight_bytes: gib, max_block_bytes: 512 * 1024 * 1024, tiled_activation_bytes: 2 * gib };
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(0, 6 * gib), prof, varena::ExecutionRegime::FullResident, 0, false, capped), 23 * gib);
+        assert_eq!(effective_gpu_capacity_bytes(80 * gib, None, 24 * gib), 80 * gib);
     }
 
     #[test]
     fn tiny_invoke_uses_lean_vram_headroom_and_preserves_warm_offloaded_te() {
-        let mib = 1024u64 * 1024;
-        let gib = 1024 * mib;
-
-        // 512 MiB BiRefNet needs 512 MiB + 256 MiB safety = 768 MiB (not 2.5 GiB!).
-        let birefnet_req = required_vram_headroom_bytes(512 * mib, 450 * mib, false, 80 * gib);
-        assert_eq!(birefnet_req, 768 * mib);
-
-        // 1.5 GiB small model gets capped 512 MiB safety -> 2.0 GiB required.
-        let small_req = required_vram_headroom_bytes(1536 * mib, 1200 * mib, false, 80 * gib);
-        assert_eq!(small_req, 2 * gib);
+        let (mib, gib) = (1024u64 * 1024, 1024u64 * 1024 * 1024);
+        let util_prof = |w| RegimeWeightProfile { total_weight_bytes: w, pinned_weight_bytes: w, max_block_bytes: 0, tiled_activation_bytes: 0 };
+        // Tiny utility models demand exact DevicePrepPlan bytes (no 2 GiB safety floor!).
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(450 * mib, 62 * mib), util_prof(450 * mib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 512 * mib);
+        assert_eq!(plan_required_free_vram_bytes(&unit_plan(1200 * mib, 336 * mib), util_prof(1200 * mib), varena::ExecutionRegime::FullResident, 0, false, 80 * gib), 1536 * mib);
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]
@@ -15574,9 +15520,9 @@ mod tests {
             "estimated_gpu_weight_bytes must count base model + vae and exclude text_encoder, optional companions, and weights:true slots"
         );
         assert_eq!(
-            loaded.effective_verified_peak_vram(),
+            loaded.default_peak_vram_bytes(),
             expected,
-            "effective_verified_peak_vram must likewise exclude inactive optional companion slots"
+            "default_peak_vram_bytes must likewise exclude inactive optional companion slots"
         );
 
         // Regression test: `minimax-h3-image`-style package interface declaring `prepare.models.vae`
@@ -15636,110 +15582,26 @@ mod tests {
     }
 
     #[test]
-    fn require_orbit_orb360_lora_path_refuses_when_unbound_and_extracts_from_invoke_sources() {
+    fn resolve_orbit_orb360_lora_from_weights_refuses_when_unbound_and_extracts_safetensors() {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
 
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path()).unwrap();
-        let flux2_rf = store.put_bytes(&build_synthetic_flux2_header_cbor()).unwrap();
-        let base_ck = Arc::new(store.checkpoint_by_digest(&flux2_rf.sha256).unwrap());
-        let model = resolve_checkpoint(base_ck.header()).unwrap();
-
-        let loaded = LoadedConstruction {
-            application: "orbit:app".into(),
-            package_interface: None,
-            model,
-            dit_plan: None,
-            primary_checkpoint: base_ck,
-            vae_checkpoint: None,
-            vae_explicit: false,
-            audio_vae_checkpoint: None,
-            pdd8_checkpoint: None,
-            regenerate_lora_checkpoint: None,
-            connectors_checkpoint: None,
-            text_connector_checkpoint: None,
-            flash_vsr_checkpoint: None,
-            latent_upsampler_checkpoint: None,
-            vocoder_checkpoint: None,
-            text_encoder_binding: None,
-            text_encoder_weights_fingerprint: None,
-            text_encoder_model_name: None,
-            tokenizer: None,
-            tokenizer_2: None,
-            slots: BTreeMap::new(),
-            store_root: Some(dir.path().to_path_buf()),
-            warm_runner: Arc::new(ConstructionWarmCache::new()),
-            face_identity_bindings: Default::default(),
-        };
-
-        let mut staged_orbit = crate::media_io::StagedInputs::empty();
-        staged_orbit.insert("subject", dir.path().join("subject.png"));
-        let req = OrbitRequest::from_payload(
-            &json!({ "subject": "subject" }),
-            "orbit",
-            &staged_orbit,
-        )
-        .unwrap();
-
-        let make_invoke = |sources: BTreeMap<String, String>| executor_api::Invoke {
-            tensorfs: None,
-            max_output_bytes: 0,
-            request_id: "req-orbit-lora-test".into(),
-            construction: "c-orbit".into(),
-            entrypoint: "orbit".into(),
-            spool: dir.path().to_path_buf(),
-            deadline_s: None,
-            attention_kernel: String::new(),
-            attention_capture: String::new(),
-            bits: 0,
-            inputs: BTreeMap::new(),
-            trees: BTreeMap::new(),
-            sources,
-            unbound: BTreeMap::new(),
-            weights: BTreeMap::new(),
-            destination: String::new(),
-            actor: String::new(),
-            operation: String::new(),
-            family: String::new(),
-            display_limit: Vec::new(),
-            scratch: None,
-            store: Some(dir.path().to_path_buf()),
-            target_devices: Vec::new(),
-            project_scope: None,
-            job_id: None,
-            attempt_id: None,
-            scope_id: None,
-            worker_incarnation: 0,
-            gpus: Vec::new(),
-            group_generation: 0,
-            vram_budget: None,
-            host_ram_credit_bytes: None,
-            nccl_bootstrap: None,
-            store_leases: Vec::new(),
-        };
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
-        let work_dir = dir.path().join("work");
-        fs::create_dir_all(&work_dir).unwrap();
-        let err = match require_orbit_orb360_lora_path(
-            &loaded,
-            &make_invoke(BTreeMap::new()),
-            &req,
-            &work_dir,
-        ) {
-            Ok(p) => panic!("expected explicit refusal when orb360 LoRA is missing, got {p:?}"),
-            Err(InvokeError::ExecutionFailed(msg)) => msg,
-            Err(InvokeError::Categorized { message, .. }) => message,
-            Err(InvokeError::CudaUnavailable(msg)) => msg,
-            Err(InvokeError::Cancelled) => "cancelled".to_owned(),
-            Err(InvokeError::Io(e)) => e.to_string(),
-        };
+        let empty_weights = strassen_model::WeightSlots::new();
+        let err = minimax_h3::plugin_video_exec::resolve_orbit_orb360_lora_from_weights(
+            &empty_weights,
+        )
+        .expect_err("expected explicit refusal when orb360 LoRA is missing")
+        .to_string();
         assert!(
-            err.contains("orb360"),
+            err.to_ascii_lowercase().contains("orb360"),
             "missing orb360 LoRA must refuse explicitly, got: {err}"
         );
 
-        // 2. Bound `Invoke.sources["lora"]` extracts safetensors into `work_dir`.
+        // 2. Bound `invoke_source.lora` resolves through `MinimaxH3Plugin`'s Orbit exec helper
+        //    and extracts valid safetensors bytes!
         let raw_a = vec![0u8; 4 * 2 * 4];
         let ref_a = store.put_bytes(&raw_a).unwrap();
         let lora_hdr = Header::new(
@@ -15766,24 +15628,16 @@ mod tests {
         )
         .unwrap();
         let lora_ref = store.put_bytes(&lora_hdr.to_cbor().unwrap()).unwrap();
-        let mut sources = BTreeMap::new();
-        sources.insert("lora".into(), format!("sha256:{}", lora_ref.sha256));
-        let extracted =
-            match require_orbit_orb360_lora_path(&loaded, &make_invoke(sources), &req, &work_dir) {
-                Ok(p) => p,
-                Err(InvokeError::ExecutionFailed(msg)) => {
-                    panic!("bound orb360 lora failed: {msg}")
-                }
-                Err(InvokeError::Categorized { code, message }) => {
-                    panic!("bound orb360 lora failed ({code}): {message}")
-                }
-                Err(InvokeError::CudaUnavailable(msg)) => {
-                    panic!("bound orb360 lora failed: {msg}")
-                }
-                Err(InvokeError::Cancelled) => panic!("bound orb360 lora cancelled"),
-                Err(InvokeError::Io(e)) => panic!("bound orb360 lora io error: {e}"),
-            };
-        assert!(extracted.is_file());
+        let lora_ck = Arc::new(store.checkpoint_by_digest(&lora_ref.sha256).unwrap());
+        let mut weights = strassen_model::WeightSlots::new();
+        weights.insert_checkpoint("invoke_source.lora", lora_ck, None);
+        let resolved_ck =
+            minimax_h3::plugin_video_exec::resolve_orbit_orb360_lora_from_weights(&weights)
+                .expect("bound invoke_source.lora must resolve");
+        let extracted_bytes =
+            minimax_h3::checkpoints::extract_orb360_lora_safetensors(&resolved_ck)
+                .expect("extract orb360 safetensors");
+        assert!(extracted_bytes.len() > raw_a.len());
     }
 
     #[test]
@@ -16353,128 +16207,112 @@ mod tests {
     }
 
     #[test]
-    fn fibo2_ref_edit_and_non_vmm_vae_headroom_evict_relayvsr_on_32gb_rtx5090() {
+    fn fibo2_ref_edit_and_hires_dry_run_tapes_scale_device_prep_plan_headroom() {
         let gib = 1024u64 * 1024 * 1024;
         let mib = 1024u64 * 1024;
-        let fibo = fibo_2::Fibo2Model::edit_turbo();
+        let plugin = fibo_2::Fibo2Plugin::new();
+        let empty_slots = strassen_model::WeightSlots::new();
 
         let t2i_geom = DenoiseGeometry::image_1024();
         let ref_geom = DenoiseGeometry::image_1024()
             .with_reference_tokens(estimate_reference_tokens(1024, 1024, 1));
+        let hires_geom = DenoiseGeometry::image(2048, 2048);
         assert_eq!(ref_geom.reference_tokens, 4096);
 
-        let t2i_act = fibo.estimate_activation_bytes(&t2i_geom);
-        let ref_act = fibo.estimate_activation_bytes(&ref_geom);
+        let build_plan = |geom: &DenoiseGeometry| {
+            let mut tape = <fibo_2::Fibo2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+                &plugin,
+                SmArch::Sm89,
+                1,
+                0,
+                geom,
+                &empty_slots,
+            )
+            .expect("fibo-2 dry-run tape");
+            // Simulate non-streamed base pinned weights + bundled VAE (168 MiB) without
+            // overwriting model-recorded `tape.persistent_bytes`.
+            tape.persistent_bytes = tape.persistent_bytes.saturating_add(168 * mib);
+            DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1)
+        };
+
+        let t2i_plan = build_plan(&t2i_geom);
+        let ref_plan = build_plan(&ref_geom);
+        let hires_plan = build_plan(&hires_geom);
+
         assert!(
-            ref_act > t2i_act,
-            "doubled ref-edit token sequence must increase activation estimate ({ref_act} vs {t2i_act})"
+            ref_plan.working_activation_bytes() > t2i_plan.working_activation_bytes(),
+            "doubled ref-edit token sequence must increase DevicePrepPlan working activations ({} vs {})",
+            ref_plan.working_activation_bytes(),
+            t2i_plan.working_activation_bytes()
+        );
+        assert!(
+            hires_plan.working_activation_bytes() > t2i_plan.working_activation_bytes(),
+            "4 MP geometry must increase DevicePrepPlan working activations ({} vs {})",
+            hires_plan.working_activation_bytes(),
+            t2i_plan.working_activation_bytes()
         );
 
-        // Non-VMM shared Flux2Vae overhead accounts for bundled VAE weights + non-VMM runtime
-        // pool/activations (+ ref-image VAE encode workspace when references are present).
-        let bundled_vae_bytes = 168 * mib;
-        let t2i_vae = non_vmm_vae_vram_overhead_bytes(
-            "fibo-2",
-            true,
-            bundled_vae_bytes,
-            Some(&t2i_geom),
-        );
-        let ref_vae = non_vmm_vae_vram_overhead_bytes(
-            "fibo-2",
-            true,
-            bundled_vae_bytes,
-            Some(&ref_geom),
-        );
-        assert_eq!(t2i_vae, bundled_vae_bytes + 1536 * mib);
-        assert_eq!(ref_vae, bundled_vae_bytes + 2 * gib);
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("fibo-2", false, bundled_vae_bytes, Some(&ref_geom)),
-            0
-        );
-        // Non-shared-Flux2Vae models (e.g. P-H3-Image) only add bundled VAE weights, preserving
-        // T2I co-residency with Qwen3-VL-4B on 32 GB GPUs.
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes(
-                "p-h3-image",
-                true,
-                bundled_vae_bytes,
-                Some(&t2i_geom),
-            ),
-            bundled_vae_bytes
-        );
-
-        // Simulate 32 GB RTX 5090 with idle RelayVSR (~6 GiB) leaving ~25.0 GiB live free VRAM:
-        // Fibo-2 BF16 transformer (~15.4 GiB weights, ~15.9 GiB T2I verified_peak).
         let rtx5090_total = 32 * gib;
-        let fibo_weight_bytes = 15 * gib + 410 * mib;
-        let fibo_t2i_verified = 15 * gib + 920 * mib;
-        let live_free_with_relayvsr = 25 * gib;
+        let fibo_profile = RegimeWeightProfile {
+            total_weight_bytes: 15 * gib + 410 * mib,
+            pinned_weight_bytes: 256 * mib,
+            max_block_bytes: 512 * mib,
+            tiled_activation_bytes: t2i_plan.working_activation_bytes(),
+        };
 
-        let t2i_delta = request_geometry_peak_delta_bytes(t2i_act, t2i_act, &t2i_geom);
-        let ref_delta = request_geometry_peak_delta_bytes(t2i_act, ref_act, &ref_geom);
-        assert_eq!(t2i_delta, 0);
-        assert!(ref_delta >= REF_EDIT_MIN_EXTRA_VRAM_BYTES);
-
-        let t2i_effective_peak = fibo_t2i_verified + t2i_vae + t2i_delta;
-        let ref_effective_peak = fibo_t2i_verified + ref_vae + ref_delta;
-
-        let t2i_required =
-            required_vram_headroom_bytes(t2i_effective_peak, fibo_weight_bytes, false, rtx5090_total);
-        let ref_required =
-            required_vram_headroom_bytes(ref_effective_peak, fibo_weight_bytes, false, rtx5090_total);
-        assert!(
-            ref_required > live_free_with_relayvsr,
-            "Fibo-2 Ref Edit cold headroom ({ref_required}) must exceed live free VRAM with idle RelayVSR ({live_free_with_relayvsr}) so RelayVSR is evicted before step 1"
+        let t2i_required = plan_required_free_vram_bytes(
+            &t2i_plan,
+            fibo_profile,
+            varena::ExecutionRegime::FullResident,
+            0,
+            false,
+            rtx5090_total,
+        );
+        let ref_required = plan_required_free_vram_bytes(
+            &ref_plan,
+            fibo_profile,
+            varena::ExecutionRegime::FullResident,
+            0,
+            false,
+            rtx5090_total,
+        );
+        let hires_required = plan_required_free_vram_bytes(
+            &hires_plan,
+            fibo_profile,
+            varena::ExecutionRegime::FullResident,
+            0,
+            false,
+            rtx5090_total,
         );
         assert!(
-            t2i_required < ref_required,
-            "T2I headroom ({t2i_required}) should stay leaner than Ref Edit ({ref_required})"
+            ref_required > t2i_required,
+            "Ref Edit cold DevicePrepPlan headroom ({ref_required}) must exceed T2I ({t2i_required})"
         );
-
-        // Even when Fibo-2 was already warm on GPU alongside idle RelayVSR (~9.5 GiB free),
-        // switching to Ref Edit must demand > 9.5 GiB headroom so RelayVSR is evicted before denoise.
-        let ref_warm_required =
-            required_vram_headroom_bytes(ref_effective_peak, fibo_weight_bytes, true, rtx5090_total);
-        let live_free_warm_fibo_plus_relayvsr = 9 * gib + 512 * mib;
         assert!(
-            ref_warm_required > live_free_warm_fibo_plus_relayvsr,
-            "warm Fibo-2 Ref Edit headroom ({ref_warm_required}) must exceed free VRAM alongside RelayVSR ({live_free_warm_fibo_plus_relayvsr})"
+            hires_required > t2i_required,
+            "4 MP cold DevicePrepPlan headroom ({hires_required}) must exceed 1 MP T2I ({t2i_required})"
         );
 
-        // High-res T2I (2048x2048) also scales activation + non-VMM VAE headroom above 1024x1024.
-        let hires_geom = DenoiseGeometry::image_1024()
-            .with_width(2048)
-            .with_height(2048);
-        let hires_act = fibo.estimate_activation_bytes(&hires_geom);
-        let hires_delta = request_geometry_peak_delta_bytes(t2i_act, hires_act, &hires_geom);
-        let hires_vae = non_vmm_vae_vram_overhead_bytes(
-            "fibo-2",
+        let t2i_warm = plan_required_free_vram_bytes(
+            &t2i_plan,
+            fibo_profile,
+            varena::ExecutionRegime::FullResident,
+            fibo_profile.total_weight_bytes,
             true,
-            bundled_vae_bytes,
-            Some(&hires_geom),
+            rtx5090_total,
         );
-        assert!(hires_delta > 0);
-        assert!(hires_vae > t2i_vae);
-
-        // `qwen-image-2` accounts for `QwenImage21Vae` decode peak (~4 GiB at 4 MP default / 2048x2048,
-        // ~1 GiB at 1024x1024) in `non_vmm_vae_vram_overhead_bytes`.
-        let qwen_default_vae =
-            non_vmm_vae_vram_overhead_bytes("qwen-image-2", true, 256 * mib, None);
-        let qwen_1mp_vae = non_vmm_vae_vram_overhead_bytes(
-            "qwen-image-2",
+        let ref_warm = plan_required_free_vram_bytes(
+            &ref_plan,
+            fibo_profile,
+            varena::ExecutionRegime::FullResident,
+            fibo_profile.total_weight_bytes,
             true,
-            256 * mib,
-            Some(&t2i_geom),
+            rtx5090_total,
         );
-        let qwen_4mp_vae = non_vmm_vae_vram_overhead_bytes(
-            "qwen-image-2",
-            true,
-            256 * mib,
-            Some(&hires_geom),
+        assert!(
+            ref_warm > t2i_warm,
+            "warm Fibo-2 Ref Edit headroom ({ref_warm}) must exceed warm T2I ({t2i_warm})"
         );
-        assert_eq!(qwen_default_vae, 256 * mib + 4 * gib);
-        assert_eq!(qwen_4mp_vae, 256 * mib + 4 * gib);
-        assert_eq!(qwen_1mp_vae, 256 * mib + gib);
     }
 
     #[test]
@@ -16635,10 +16473,7 @@ mod tests {
     }
 
     #[test]
-    fn default_denoise_geometry_and_non_vmm_vae_overhead_budget_4mp_and_2mp_defaults() {
-        let gib = 1024u64 * 1024 * 1024;
-        let mib = 1024u64 * 1024;
-
+    fn default_denoise_geometry_budgets_4mp_image_defaults_via_dry_run_tapes() {
         // Owner decision (2026-12-18): all image generation/edit families default to 4 MP (2048x2048).
         for fam in [
             "p-h3-image",
@@ -16663,54 +16498,33 @@ mod tests {
             );
         }
 
-        // When `geom == None` (idle authority accounting), 4 MP shared-Flux2Vae families budget
-        // 3 GiB non-VMM VAE runtime overhead, while an explicit 1 MP geom budgets 1536 MiB.
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("ideogram-4-6", true, 168 * mib, None),
-            168 * mib + 3 * gib
-        );
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("flux2", true, 168 * mib, None),
-            168 * mib + 3 * gib
-        );
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("flux3-klein", true, 168 * mib, None),
-            168 * mib + 3 * gib
-        );
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("fibo-2", true, 168 * mib, None),
-            168 * mib + 3 * gib
-        );
+        // Real `Engine::dry_run` tapes naturally capture the 4 MP vs 1 MP peak difference with
+        // zero per-family magic VAE tables.
+        let host = crate::plugin_host::PluginHost::default_builtin();
+        let empty = strassen_model::WeightSlots::new();
         let geom_1mp = DenoiseGeometry::image_1024();
-        assert_eq!(
-            non_vmm_vae_vram_overhead_bytes("fibo-2", true, 168 * mib, Some(&geom_1mp)),
-            168 * mib + 1536 * mib
-        );
+        for fam in ["fibo-2", "flux2"] {
+            let plugin = host.resolve(fam).expect("registered plugin");
+            let g4 = default_denoise_geometry_for_family(fam);
+            let t4 = plugin.build_dry_run_tape(SmArch::Sm89, 1, 0, &g4, &empty).unwrap();
+            let t1 = plugin.build_dry_run_tape(SmArch::Sm89, 1, 0, &geom_1mp, &empty).unwrap();
+            let p4 = DevicePrepPlan::prepare(&t4, &OfflineUnknownResolver, 1);
+            let p1 = DevicePrepPlan::prepare(&t1, &OfflineUnknownResolver, 1);
+            assert!(p4.working_activation_bytes() > p1.working_activation_bytes());
+        }
     }
 
     #[test]
     fn required_vram_headroom_accounts_for_evicted_vmm_pages_on_warm_gpu_runner() {
         let gib = 1024u64 * 1024 * 1024;
-        let total_5090 = 32 * gib;
-        let peak = 24 * gib;
-        let weights = 20 * gib;
-
-        // Fully resident VMM weights (20 GiB on GPU) only demand activation + safety headroom.
-        let full_resident =
-            required_vram_headroom_for_resident_bytes(peak, weights, weights, true, total_5090);
-        // Evicted VMM weights (0 B currently mapped on GPU despite `WarmResidency::Gpu`) MUST
-        // demand the full cold peak + safety headroom so siblings/TEs are cleared before reload.
-        let evicted_vmm =
-            required_vram_headroom_for_resident_bytes(peak, weights, 0, true, total_5090);
-        let cold = required_vram_headroom_bytes(peak, weights, false, total_5090);
-        assert_eq!(evicted_vmm, cold);
-        assert!(evicted_vmm > full_resident + 15 * gib);
-
-        // Partial VMM residency (8 GiB mapped out of 20 GiB) demands the unmapped 12 GiB + acts.
-        let partial =
-            required_vram_headroom_for_resident_bytes(peak, weights, 8 * gib, true, total_5090);
-        assert!(partial > full_resident);
-        assert!(partial < evicted_vmm);
+        let (total_5090, weights) = (32 * gib, 20 * gib);
+        let plan = unit_plan(gib, 4 * gib);
+        let profile = RegimeWeightProfile { total_weight_bytes: weights, pinned_weight_bytes: gib, max_block_bytes: 512 * 1024 * 1024, tiled_activation_bytes: 2 * gib };
+        let full_resident = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, weights, true, total_5090);
+        let evicted_vmm = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 0, true, total_5090);
+        let cold = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 0, false, total_5090);
+        let partial = plan_required_free_vram_bytes(&plan, profile, varena::ExecutionRegime::FullResident, 8 * gib, true, total_5090);
+        assert_eq!((full_resident, evicted_vmm, cold, partial), (4 * gib, 24 * gib, 24 * gib, 16 * gib));
     }
 
     #[test]
@@ -16753,8 +16567,37 @@ mod tests {
         let weights = CheckpointResolver::synthetic_bf16(&flux_model).unwrap();
         let geom_4mp = default_denoise_geometry_for_family("flux2");
         let geom_1mp = fallback_1mp_image_geometry(&geom_4mp).unwrap();
-        let act_4mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_4mp);
-        let act_1mp = DitArchitecture::estimate_activation_bytes(&flux_model, &geom_1mp);
+        let mut dry_slots = strassen_model::WeightSlots::new();
+        dry_slots.insert_resource("transformer_config", Arc::new(flux_model.config.clone()));
+        let flux_plugin = flux_2::Flux2Plugin::new();
+        let act_4mp = DevicePrepPlan::prepare(
+            &<flux_2::Flux2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+                &flux_plugin,
+                SmArch::Sm120,
+                1,
+                0,
+                &geom_4mp,
+                &dry_slots,
+            )
+            .expect("flux2 4 MP dry-run tape"),
+            &OfflineUnknownResolver,
+            1,
+        )
+        .working_activation_bytes();
+        let act_1mp = DevicePrepPlan::prepare(
+            &<flux_2::Flux2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+                &flux_plugin,
+                SmArch::Sm120,
+                1,
+                0,
+                &geom_1mp,
+                &dry_slots,
+            )
+            .expect("flux2 1 MP dry-run tape"),
+            &OfflineUnknownResolver,
+            1,
+        )
+        .working_activation_bytes();
         let max_block = weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap();
         let tight_budget = weights.pinned.aligned_bytes + act_4mp + (max_block / 2);
         assert!(VmmBudget::new(tight_budget, weights.pinned.aligned_bytes, act_4mp).is_ok());

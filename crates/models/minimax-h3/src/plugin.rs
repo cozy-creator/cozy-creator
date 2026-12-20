@@ -702,6 +702,10 @@ impl ModelPlugin for MinimaxH3Plugin {
         &cozy_model_catalog::models::minimax_h3::SPEC
     }
 
+    fn companion_specs(&self) -> &'static [&'static ModelSpec] {
+        &[&cozy_model_catalog::models::orbit::SPEC]
+    }
+
     fn dry_run_step(
         &self,
         ctx: &mut StepCtx,
@@ -801,8 +805,9 @@ impl ModelPlugin for MinimaxH3Plugin {
         meta: &PrepareMeta,
     ) -> ModelResult<PreparedInvocation> {
         let staged = StagedInputs::new();
-        let (req, pre_encode) = parse_minimax_h3_wire_request(entrypoint, &payload, &staged, "")
-            .map_err(ModelError::InvalidInput)?;
+        let (req, pre_encode) =
+            parse_minimax_h3_wire_request(entrypoint, &payload, &staged, &meta.application)
+                .map_err(ModelError::InvalidInput)?;
 
         let mut features = req.summary_features();
         features.insert("block_count".into(), Value::from(meta.block_count));
@@ -847,6 +852,10 @@ impl ModelPlugin for MinimaxH3Plugin {
                 ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
             })?;
         req.resolve_staged(staged).map_err(ModelError::Schema)?;
+        if let MinimaxH3PreparedRequest::Orbit(orbit) = req {
+            prepared.features.insert("width".into(), Value::from(orbit.width));
+            prepared.features.insert("height".into(), Value::from(orbit.height));
+        }
         prepared.geometry = Some(req.denoise_geometry());
         Ok(())
     }
@@ -1145,7 +1154,8 @@ mod tests {
             geom_15s_768p.total_tokens,
             stripe_768p,
         );
-        let unchunked_768p = model.estimate_activation_bytes_for_tokens(1, geom_15s_768p.total_tokens);
+        let unchunked_768p =
+            model.estimate_activation_bytes_chunked(1, geom_15s_768p.total_tokens, None);
         println!(
             "15s 768p (109,190 tok): unchunked={} B ({:.3} GiB), old_chunked={} B ({:.3} GiB), striped={} B ({:.3} GiB, cfg={stripe_768p:?}, kv_grp={} B, packed_hidden={} B, host_stage={} B)",
             unchunked_768p,

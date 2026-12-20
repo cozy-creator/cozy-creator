@@ -752,7 +752,22 @@ fn snap_reference_size_and_architecture_smoke() {
 
     let model = Ideogram46Model::dev();
     let geom = DenoiseGeometry::image_1024();
-    assert!(model.estimate_activation_bytes(&geom) > 64 * 1024 * 1024);
+    let tape = <crate::Ideogram46Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &crate::Ideogram46Plugin::new(),
+        SmArch::Sm89,
+        1,
+        0,
+        &geom,
+        &strassen_model::WeightSlots::new(),
+    )
+    .expect("ideogram-4-6 dry-run tape");
+    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
+    assert!(act_bytes > 64 * 1024 * 1024);
     let spec = model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
     assert_eq!(spec.name, "layers.0");
     assert!(!spec.ops.is_empty());
