@@ -1,14 +1,12 @@
 //! Pure deterministic `Engine::NodeScheduler` functional core (`core.rs`, `types.rs`),
-//! GPU slot/lane allocation (`allocation.rs`), and the single node-wide host-RAM budget
-//! ledger (`host_budget.rs`).
+//! single-threaded Option B imperative reactor shell (`shell.rs`), and the single node-wide
+//! host-RAM budget ledger (`host_budget.rs`).
 
-pub(crate) mod allocation;
 pub mod core;
 pub mod host_budget;
+pub(crate) mod shell;
 pub mod types;
 
-#[allow(unused_imports)]
-pub(crate) use self::allocation::*;
 pub use self::core::Core;
 pub use self::host_budget::{
     HostMemoryBudget, HostRamBudget, SharedHostPoolError, SharedHostWeightPool, SharedSlabLease,

@@ -26,7 +26,7 @@ pub struct AutoWidthInput<'a> {
     pub interconnect: v1::InterconnectClass,
     /// Total in-service GPUs on this node (`N`).
     pub total_gpus: usize,
-    /// Dedicated multi-TE GPUs advertised in `Hello::dedicated_te_gpus` (e.g. `[3]` on 4x, `[7]` on 8x).
+    /// Optional reserved TE GPUs (empty under Option B `NodeScheduler` dynamic placement).
     pub dedicated_te_gpus: &'a [i32],
     /// Number of ready/queued GPU jobs (including this job) competing for GPUs right now.
     pub ready_queue_depth: usize,
@@ -330,8 +330,7 @@ pub(super) fn best_contiguous_range(
 ///    shard across available compute GPUs one shot at a time rather than splitting queued shots
 ///    concurrently 1+1, while single-GPU jobs and small image workloads below the token floor
 ///    stay width=1 and run concurrently across free GPUs.
-/// 4. Physical contiguous-range placement matching Engine's GPU allocator (never pretends
-///    non-contiguous free GPUs such as `{1, 3}` form a free width-2 gang).
+/// 4. Physical per-GPU availability matching `Engine::NodeScheduler` topology & residency overlays.
 pub fn select_auto_width(input: &AutoWidthInput<'_>) -> u32 {
     select_auto_width_with_out(input, &[])
 }

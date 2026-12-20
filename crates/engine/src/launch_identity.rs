@@ -176,6 +176,9 @@ pub(crate) struct Seal {
     pub tensorfs_home: Option<PathBuf>,
     /// Degree above one: NVLS off and GPU peer memory only over NVLink (Runtime cr-068).
     pub group: bool,
+    /// Multi-GPU node (`N > 1`): permanent 1-GPU workers join Option B gangs dynamically without
+    /// respawning, so `NCCL_NVLS_ENABLE=0` must be imposed unconditionally before `libnccl.so.2` loads.
+    pub multi_gpu: bool,
     /// `COZY_HOME`: attention/kernel qualification is kept here between executors.
     pub home: PathBuf,
     /// Upstream JIT caches and `tmp` (`TMPDIR`), scoped to one machine incarnation and generation.
@@ -252,6 +255,7 @@ impl Seal {
             devices: devices.into(),
             tensorfs_home: None,
             group: false,
+            multi_gpu: false,
             home: owned(root.join("home").join(&namespace))?,
             jit,
             kernels,
@@ -319,9 +323,10 @@ impl Seal {
             ("NCCL_LOCAL_REGISTER".into(), "0".into()),
             ("NCCL_RUNTIME_CONNECT".into(), "0".into()),
         ]);
-        // NVLink SHARP needs a privilege containers lack. The peer route is the Runtime's: it
-        // measures the group's links and sets NCCL's P2P level before the group forms.
-        if self.group {
+        // NVLink SHARP needs a privilege containers lack. Impose unconditionally on multi-GPU
+        // nodes (`self.group || self.multi_gpu`) because permanent 1-GPU Option B workers join
+        // gangs dynamically without respawning.
+        if self.group || self.multi_gpu {
             imposed.insert("NCCL_NVLS_ENABLE".into(), "0".into());
         }
         imposed
@@ -435,6 +440,7 @@ mod tests {
             devices: "0".into(),
             tensorfs_home: None,
             group: false,
+            multi_gpu: false,
             home: root.join("home"),
             jit: root.join("jit"),
             kernels: root.join("kernels"),
@@ -663,6 +669,21 @@ mod tests {
         );
         assert_eq!(
             group_imposed.get("NCCL_NVLS_ENABLE").map(String::as_str),
+            Some("0")
+        );
+
+        // Permanent 1-GPU worker on a multi-GPU node (`group: false, multi_gpu: true`) MUST impose
+        // `NCCL_NVLS_ENABLE=0` and preserve canonical NVML UUID in `CUDA_VISIBLE_DEVICES`.
+        let mut multi_gpu_seal = test_seal(root);
+        multi_gpu_seal.devices = "GPU-11111111-2222-3333-4444-555555555555".into();
+        multi_gpu_seal.multi_gpu = true;
+        let multi_imposed = multi_gpu_seal.imposed();
+        assert_eq!(
+            multi_imposed.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+            Some("GPU-11111111-2222-3333-4444-555555555555")
+        );
+        assert_eq!(
+            multi_imposed.get("NCCL_NVLS_ENABLE").map(String::as_str),
             Some("0")
         );
 

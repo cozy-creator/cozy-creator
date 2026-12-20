@@ -1,0 +1,3043 @@
+//! Imperative single-threaded reactor shell for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`).
+//!
+//! Owns [`Core`], the permanent 1-worker-per-GPU pool (`0..N-1`), and [`SharedHostWeightPool`] /
+//! [`HostRamBudget`] behind one `mpsc` inbox channel (zero two-mutex races!). Dedicated per-worker
+//! reader threads + exit watchers push unsolicited Option B frames (`ResidencyReport`, `Nccl*`,
+//! `Gang*`) and immediate EOF/exit (`Event::WorkerExited`) straight into the reactor inbox.
+//! Status and liveness polls read lock-free `RwLock` / `AtomicBool` snapshots without touching `Core`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use executor_api::{
+    AbortNcclComm, Answer, AttachSharedWeightSlab, Cancel, Command as WireCommand,
+    DetachSharedWeightSlab, Event as WireEvent, ForgetProject, Frame, GpuResidency, Hello,
+    InitNcclComm, Invoke, Load, MintNcclUniqueId, NcclBootstrap, PrepareRequest, Release,
+    ResidentModel, Start,
+};
+use platform::ipc::LocalStream;
+
+use super::core::Core;
+use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
+use super::types::{
+    Command as CoreCommand, Event as CoreEvent, GpuDeviceInfo, GpuState, GpuStatusOverlay,
+    JobSpec, PairwiseTopology, Tick,
+};
+use crate::device_executor::{self, DeviceExecutor};
+use crate::sealed_vault::{RootKey, RunKey};
+use crate::seam;
+use executor_api::{JobId, PhysicalGpuId};
+
+/// Lock-free per-GPU occupancy snapshot exported by the reactor for status and quoting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct GpuOccupancy {
+    pub(crate) gpu: PhysicalGpuId,
+    pub(crate) ordinal: u32,
+    pub(crate) out_of_service: bool,
+    pub(crate) busy: bool,
+    pub(crate) job_id: Option<JobId>,
+    pub(crate) root_key: Option<RootKey>,
+    pub(crate) run_key: Option<RunKey>,
+    pub(crate) worker_pid: Option<u32>,
+    pub(crate) worker_incarnation: u64,
+}
+
+/// Optional metadata associating a scheduled [`JobId`] with Engine's run/root identity.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct JobMeta {
+    pub(crate) root_key: Option<RootKey>,
+    pub(crate) run_key: Option<RunKey>,
+    pub(crate) request_id: String,
+}
+
+/// Progress callback invoked from a worker's dedicated reader thread during an active `Invoke`.
+pub(crate) type ProgressFn = Arc<dyn Fn(u32, &Frame) + Send + Sync>;
+/// Request callback invoked from a worker's dedicated reader thread for `Event::Request`.
+pub(crate) type RequestFn =
+    Arc<dyn Fn(u32, &Frame, Option<File>) -> io::Result<(Answer, Option<File>)> + Send + Sync>;
+
+/// Complete execution payload for a Strassen Option B gang job (`world_size >= 1`).
+pub(crate) struct GangInvokePayload {
+    pub(crate) request_id: String,
+    pub(crate) construction: String,
+    pub(crate) start_template: Start,
+    pub(crate) load_template: Option<Load>,
+    pub(crate) prepare: PrepareRequest,
+    pub(crate) invoke_template: Invoke,
+    pub(crate) slab_lease: Option<SharedSlabLease>,
+    pub(crate) load_only: bool,
+    pub(crate) on_progress: Option<ProgressFn>,
+    pub(crate) on_request: Option<RequestFn>,
+}
+
+/// Exclusive 1-GPU + `HostRamBudget` lease granted by [`NodeScheduler`] (used for standalone
+/// `cozy-llama` until D3 cutover, isolated `.wasm` GPU workers, and background warm-set tasks).
+#[allow(dead_code)]
+pub(crate) struct GpuLease {
+    pub(crate) job_id: JobId,
+    pub(crate) gpu: PhysicalGpuId,
+    pub(crate) ordinal: u32,
+    pub(crate) host_ram_credit_bytes: u64,
+    pub(crate) yield_flag: Arc<AtomicBool>,
+    inbox: mpsc::Sender<InboxMsg>,
+    finished: bool,
+}
+
+#[allow(dead_code)]
+impl GpuLease {
+    pub(crate) fn finish(mut self, ok: bool, detail: impl Into<String>) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                job_id: self.job_id,
+                ok,
+                detail: detail.into(),
+            }));
+        }
+    }
+}
+
+impl Drop for GpuLease {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                job_id: self.job_id,
+                ok: true,
+                detail: String::new(),
+            }));
+        }
+    }
+}
+
+/// Active dispatch grant delivered by [`NodeScheduler`] when `Core` emits `DispatchGangRank`
+/// for all `W` ranks of a job (after lazy NCCL comm init and shared-slab attachment complete).
+///
+/// Works identically for both Option B permanent-worker Strassen gangs (`execute_gang`) and
+/// exclusive 1-GPU leases (standalone `cozy-llama` / isolated `.wasm` workers). Dropping without
+/// calling [`Self::finish`] or [`Self::execute_gang`] releases the GPUs & host-RAM reservation.
+pub(crate) struct GangGrant {
+    pub(crate) job_id: JobId,
+    pub(crate) gang_gpus: Vec<PhysicalGpuId>,
+    pub(crate) ordered_physical_ranks: Vec<u32>,
+    pub(crate) host_ram_credit_bytes: u64,
+    #[allow(dead_code)]
+    pub(crate) vram_budget_bytes: u64,
+    pub(crate) yield_flag: Arc<AtomicBool>,
+    ranks: Vec<DispatchedRank>,
+    inbox: mpsc::Sender<InboxMsg>,
+    finished: bool,
+}
+
+impl GangGrant {
+    pub(crate) fn width(&self) -> u32 {
+        self.gang_gpus.len().max(1) as u32
+    }
+
+    pub(crate) fn has_permanent_workers(&self) -> bool {
+        !self.ranks.is_empty() && self.ranks.len() == self.gang_gpus.len()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn primary_gpu(&self) -> Option<&PhysicalGpuId> {
+        self.gang_gpus.first()
+    }
+
+    pub(crate) fn primary_ordinal(&self) -> u32 {
+        self.ordered_physical_ranks.first().copied().unwrap_or(0)
+    }
+
+    pub(crate) fn primary_pid(&self) -> Option<u32> {
+        self.ranks.first().and_then(|r| r.pid)
+    }
+
+    pub(crate) fn primary_root_path(&self) -> Option<&PathBuf> {
+        self.ranks.first().map(|r| &r.root_path)
+    }
+
+    pub(crate) fn primary_hello(&self) -> Option<&Hello> {
+        self.ranks.first().map(|r| &r.hello)
+    }
+
+    /// Fan out `Start`/`Load`/`PrepareRequest`/`Invoke` concurrently across all `W` permanent
+    /// gang workers, returning rank-0's `Frame` and automatically notifying `Core::JobFinished`.
+    pub(crate) fn execute_gang(mut self, payload: GangInvokePayload) -> io::Result<Frame> {
+        self.finished = true;
+        let ranks = std::mem::take(&mut self.ranks);
+        let (tx, rx) = mpsc::channel();
+        execute_gang_job(self.job_id, ranks, payload, tx, self.inbox.clone());
+        rx.recv()
+            .unwrap_or_else(|_| Err(io::Error::other("gang execution channel closed")))
+    }
+
+    /// Release an exclusive-lease grant cleanly with explicit `(ok, detail)`.
+    pub(crate) fn finish(mut self, ok: bool, detail: impl Into<String>) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                job_id: self.job_id,
+                ok,
+                detail: detail.into(),
+            }));
+        }
+    }
+}
+
+impl Drop for GangGrant {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                job_id: self.job_id,
+                ok: false,
+                detail: "grant dropped before completion".into(),
+            }));
+        }
+    }
+}
+
+/// Execution mode for a job submitted to [`NodeScheduler::submit_job`].
+pub(crate) enum JobAction {
+    GangInvoke {
+        payload: Box<GangInvokePayload>,
+        reply: mpsc::Sender<io::Result<Frame>>,
+    },
+    ExclusiveLease {
+        reply: mpsc::Sender<io::Result<GpuLease>>,
+    },
+    /// Deferred callback invoked on the reactor's dispatch handoff once `Core` admits the job
+    /// (`Ok(GangGrant)`) or fails/cancels it before dispatch (`Err(reason)`). MUST NOT block!
+    OnDispatch(Box<dyn FnOnce(Result<GangGrant, String>) + Send>),
+}
+
+/// Handle returned immediately upon submitting a job to [`NodeScheduler`].
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+pub(crate) struct SubmittedJob {
+    pub(crate) job_id: JobId,
+    pub(crate) yield_flag: Arc<AtomicBool>,
+}
+
+/// Connected permanent 1-GPU worker returned by [`WorkerSpawner::spawn_worker`].
+pub(crate) struct SpawnedWorker {
+    pub(crate) hello: Hello,
+    pub(crate) read_stream: LocalStream,
+    pub(crate) writer: Arc<Mutex<LocalStream>>,
+    pub(crate) pid: Option<u32>,
+    pub(crate) root_path: PathBuf,
+    pub(crate) executor: Option<DeviceExecutor>,
+    pub(crate) exact: Option<platform::process::Exact>,
+}
+
+/// Pluggable worker spawner separating real OS `cozy-runtime` spawns from deterministic mock tests.
+pub(crate) trait WorkerSpawner: Send + Sync + 'static {
+    /// Whether an embedded/configured Strassen runtime binary is available to spawn permanent
+    /// workers. Returns `false` in unit tests without `cozy-runtime` so GPUs register immediately
+    /// without mutating `worker-incarnations.json`.
+    fn has_runtime(&self) -> bool {
+        true
+    }
+    /// Allocate a persisted strictly monotonic incarnation `>= min_incarnation`.
+    fn next_incarnation(&self, gpu: &PhysicalGpuId, min_incarnation: u64) -> io::Result<u64>;
+    /// Spawn one permanent 1-GPU worker sealed to `gpu` (`CUDA_VISIBLE_DEVICES=<gpu_uuid>`,
+    /// `CUDA_DEVICE_ORDER=PCI_BUS_ID`, `NCCL_*=0`, `--worker-incarnation <incarnation>`).
+    /// Return `Ok(None)` ONLY when no Strassen runtime binary is available (unit tests without
+    /// embedded `cozy-runtime`), keeping the GPU available for exclusive-lease jobs.
+    fn spawn_worker(
+        &self,
+        gpu: &PhysicalGpuId,
+        ordinal: u32,
+        incarnation: u64,
+        multi_gpu: bool,
+    ) -> io::Result<Option<SpawnedWorker>>;
+    /// Optional hook called when a worker reports `Hello` (for sidecar/capability caching).
+    fn on_worker_hello(&self, _gpu: &PhysicalGpuId, _hello: &Hello) {}
+}
+
+struct PendingReply {
+    expected_reply: &'static str,
+    tx: mpsc::Sender<io::Result<Frame>>,
+}
+
+struct RankCallbacks {
+    rank: u32,
+    job_id: JobId,
+    on_progress: Option<ProgressFn>,
+    on_request: Option<RequestFn>,
+}
+
+/// Cloneable full-duplex client handle for one live permanent 1-GPU worker.
+#[derive(Clone)]
+struct WorkerClient {
+    gpu: PhysicalGpuId,
+    incarnation: u64,
+    writer: Arc<Mutex<LocalStream>>,
+    pending_reply: Arc<Mutex<Option<PendingReply>>>,
+    callbacks: Arc<Mutex<Option<RankCallbacks>>>,
+    started: Arc<AtomicBool>,
+    loaded: Arc<Mutex<BTreeSet<String>>>,
+    alive: Arc<AtomicBool>,
+}
+
+impl WorkerClient {
+    fn send_wire(&self, cmd: &WireCommand) -> io::Result<()> {
+        let bytes = device_executor::encode_command(cmd)?;
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        seam::write_body(&mut guard, &bytes)
+    }
+
+    fn send_with_slab_fd(
+        &self,
+        cmd: &WireCommand,
+        slab: &platform::shm::SharedSlabRo,
+    ) -> io::Result<()> {
+        let bytes = device_executor::encode_command(cmd)?;
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        seam::write_body(&mut guard, &bytes)?;
+        platform::shm::send_slab_fd(&guard, slab).map_err(io::Error::from)
+    }
+
+    fn rpc(
+        &self,
+        cmd: &WireCommand,
+        callbacks: Option<RankCallbacks>,
+    ) -> io::Result<Frame> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                format!("worker {} (incarnation {}) exited", self.gpu, self.incarnation),
+            ));
+        }
+        let (tx, rx) = mpsc::channel();
+        {
+            *self.callbacks.lock().unwrap_or_else(|e| e.into_inner()) = callbacks;
+            *self.pending_reply.lock().unwrap_or_else(|e| e.into_inner()) = Some(PendingReply {
+                expected_reply: cmd.name(),
+                tx,
+            });
+        }
+        if let Err(err) = self.send_wire(cmd) {
+            self.pending_reply.lock().unwrap_or_else(|e| e.into_inner()).take();
+            self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return Err(err);
+        }
+        let res = rx.recv().unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("worker {} closed before replying to `{}`", self.gpu, cmd.name()),
+            ))
+        });
+        self.callbacks.lock().unwrap_or_else(|e| e.into_inner()).take();
+        res
+    }
+
+    fn shutdown(&self) {
+        self.alive.store(false, Ordering::Release);
+        let _ = self
+            .writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown(std::net::Shutdown::Both);
+        if let Some(pending) = self.pending_reply.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = pending.tx.send(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "worker shut down",
+            )));
+        }
+    }
+}
+
+struct WorkerHandle {
+    ordinal: u32,
+    incarnation: u64,
+    pid: Option<u32>,
+    root_path: PathBuf,
+    hello: Hello,
+    client: Option<WorkerClient>,
+    executor: Option<DeviceExecutor>,
+    reader_thread: Option<JoinHandle<()>>,
+    exit_thread: Option<JoinHandle<()>>,
+    pending_nccl: Option<(u64, u64, Vec<PhysicalGpuId>)>,
+}
+
+impl WorkerHandle {
+    fn terminate(mut self) {
+        if let Some(client) = self.client.take() {
+            client.shutdown();
+        }
+        if let Some(executor) = self.executor.take() {
+            let _ = executor.terminate();
+        }
+        if let Some(t) = self.reader_thread.take() {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+        if let Some(t) = self.exit_thread.take() {
+            if t.thread().id() != std::thread::current().id() {
+                let _ = t.join();
+            }
+        }
+    }
+}
+
+struct CommMeta {
+    unique_id_b64: String,
+    ordered_physical_ranks: Vec<u32>,
+}
+
+struct PendingJob {
+    meta: JobMeta,
+    action: JobAction,
+}
+
+struct ActiveJob {
+    meta: JobMeta,
+    gang_gpus: Vec<PhysicalGpuId>,
+    comm: Option<(u64, u64)>,
+}
+
+enum InboxMsg {
+    CoreEvent(CoreEvent),
+    Submit {
+        spec: JobSpec,
+        meta: JobMeta,
+        action: JobAction,
+        yield_flag: Arc<AtomicBool>,
+    },
+    WorkerSpawned {
+        gpu: PhysicalGpuId,
+        ordinal: u32,
+        incarnation: u64,
+        result: io::Result<Option<SpawnedWorker>>,
+    },
+    WorkerClosed {
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        reason: String,
+    },
+    KillWorker {
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        reason: String,
+    },
+    UpdateWarmModels {
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        models: Vec<ResidentModel>,
+    },
+    NcclRefused {
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        detail: String,
+    },
+    ForgetProject(String),
+    ReleaseConstructions {
+        pid: u32,
+        constructions: Vec<String>,
+        reply: mpsc::Sender<bool>,
+    },
+    ActiveWorkerLine {
+        gpu: PhysicalGpuId,
+        reply: mpsc::Sender<Option<(u32, u32, device_executor::Line)>>,
+    },
+    EvictIdle {
+        reply: mpsc::Sender<u32>,
+    },
+    RetireIdleWorkers {
+        reply: mpsc::Sender<()>,
+    },
+    KillAllNonblocking {
+        reply: mpsc::Sender<usize>,
+    },
+    Shutdown {
+        reply: mpsc::Sender<()>,
+    },
+}
+
+/// Verify Option B worker `Hello` identity strictly fail-closed (`cl-1444`).
+pub(crate) fn verify_worker_hello(
+    expected_gpu: &PhysicalGpuId,
+    expected_incarnation: u64,
+    hello: &Hello,
+) -> Result<(), String> {
+    if expected_incarnation == 0 {
+        return Err("expected worker_incarnation must be >= 1".into());
+    }
+    if hello.gpu_uuid != expected_gpu.as_str() {
+        return Err(format!(
+            "worker Hello.gpu_uuid mismatch: expected {:?}, got {:?}",
+            expected_gpu.as_str(),
+            hello.gpu_uuid
+        ));
+    }
+    if hello.worker_incarnation != expected_incarnation {
+        return Err(format!(
+            "worker Hello.worker_incarnation mismatch: expected {expected_incarnation}, got {}",
+            hello.worker_incarnation
+        ));
+    }
+    Ok(())
+}
+
+/// Imperative single-threaded `Engine::NodeScheduler` reactor handle (`cl-1443`, `cl-1444`).
+pub(crate) struct NodeScheduler {
+    inbox: mpsc::Sender<InboxMsg>,
+    overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
+    occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    #[allow(dead_code)]
+    host_budget: Arc<HostRamBudget>,
+    #[allow(dead_code)]
+    shared_pool: SharedHostWeightPool,
+    wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    stopped: Arc<AtomicBool>,
+    reactor_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl NodeScheduler {
+    /// Boot the single-threaded `NodeScheduler` reactor over `gpus`, `topology`, `host_budget`,
+    /// and `spawner`, applying `Event::BootTopology` immediately so `Core` and `overlays` are live.
+    pub(crate) fn boot(
+        gpus: Vec<GpuDeviceInfo>,
+        topology: PairwiseTopology,
+        host_budget: Arc<HostRamBudget>,
+        spawner: Arc<dyn WorkerSpawner>,
+    ) -> io::Result<Arc<Self>> {
+        let limit = host_budget.total_budget_bytes();
+        let shared_pool = SharedHostWeightPool::with_host_ram_budget(limit, Arc::clone(&host_budget));
+        let (tx, rx) = mpsc::channel();
+        let overlays = Arc::new(RwLock::new(BTreeMap::new()));
+        let occupancy = Arc::new(RwLock::new(Vec::new()));
+        let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
+        let stopped = Arc::new(AtomicBool::new(false));
+
+        let mut reactor = Reactor {
+            boot_at: Instant::now(),
+            core: Core::new(),
+            gpu_info: gpus.iter().map(|g| (g.gpu.clone(), g.clone())).collect(),
+            multi_gpu: gpus.len() > 1,
+            spawner,
+            inbox_tx: tx.clone(),
+            workers: BTreeMap::new(),
+            pending_jobs: BTreeMap::new(),
+            active_jobs: BTreeMap::new(),
+            yield_flags: BTreeMap::new(),
+            comm_meta: BTreeMap::new(),
+            slab_leases: BTreeMap::new(),
+            overlays: Arc::clone(&overlays),
+            occupancy: Arc::clone(&occupancy),
+            wake: Arc::clone(&wake),
+            stopped: Arc::clone(&stopped),
+            spawn_threads: Vec::new(),
+            job_threads: Vec::new(),
+        };
+        reactor.apply_event(CoreEvent::BootTopology {
+            gpus,
+            topology,
+            host_budget_limit_bytes: limit,
+        });
+
+        let handle = std::thread::Builder::new()
+            .name("node-scheduler".into())
+            .spawn(move || reactor.run(rx))?;
+
+        Ok(Arc::new(Self {
+            inbox: tx,
+            overlays,
+            occupancy,
+            host_budget,
+            shared_pool,
+            wake,
+            stopped,
+            reactor_thread: Mutex::new(Some(handle)),
+        }))
+    }
+
+    pub(crate) fn set_wake_callback(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake.write().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn host_budget(&self) -> &Arc<HostRamBudget> {
+        &self.host_budget
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn shared_pool(&self) -> &SharedHostWeightPool {
+        &self.shared_pool
+    }
+
+    /// Lock-free read of per-GPU live residency & preemption overlays (zero `Core` cloning!).
+    pub(crate) fn gpu_status_overlays(&self) -> BTreeMap<PhysicalGpuId, GpuStatusOverlay> {
+        self.overlays.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Lock-free read of physical per-GPU occupancy ordered by ordinal `0..N`.
+    pub(crate) fn gpu_occupancy(&self) -> Vec<GpuOccupancy> {
+        self.occupancy.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Submit a job into `NodeScheduler` (`Core::apply(Event::SubmitJob)`). Non-blocking.
+    pub(crate) fn submit_job(&self, spec: JobSpec, meta: JobMeta, action: JobAction) -> SubmittedJob {
+        let job_id = spec.id;
+        let yield_flag = Arc::new(AtomicBool::new(false));
+        let _ = self.inbox.send(InboxMsg::Submit {
+            spec,
+            meta,
+            action,
+            yield_flag: Arc::clone(&yield_flag),
+        });
+        SubmittedJob { job_id, yield_flag }
+    }
+
+    pub(crate) fn cancel_job(&self, job_id: JobId, reason: impl Into<String>) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::CancelJob {
+            job_id,
+            reason: reason.into(),
+        }));
+    }
+
+    pub(crate) fn plan_failed(&self, job_id: JobId, reason: impl Into<String>) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::PlanFailed {
+            job_id,
+            reason: reason.into(),
+        }));
+    }
+
+    pub(crate) fn gpu_fault(&self, gpu: PhysicalGpuId, reason: impl Into<String>) {
+        let _ = self.inbox.send(InboxMsg::CoreEvent(CoreEvent::GpuFault {
+            gpu,
+            reason: reason.into(),
+        }));
+    }
+
+    pub(crate) fn gpu_recovered(&self, gpu: PhysicalGpuId) {
+        let _ = self
+            .inbox
+            .send(InboxMsg::CoreEvent(CoreEvent::GpuRecovered { gpu }));
+    }
+
+    pub(crate) fn residency_report(
+        &self,
+        gpu: PhysicalGpuId,
+        worker_incarnation: u64,
+        residency: GpuResidency,
+    ) {
+        let _ = self
+            .inbox
+            .send(InboxMsg::CoreEvent(CoreEvent::ResidencyReport {
+                gpu,
+                worker_incarnation,
+                residency,
+            }));
+    }
+
+    pub(crate) fn forget_project(&self, project: &str) {
+        let _ = self.inbox.send(InboxMsg::ForgetProject(project.to_owned()));
+    }
+
+    pub(crate) fn release_constructions(&self, pid: u32, constructions: &[String]) -> bool {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .inbox
+            .send(InboxMsg::ReleaseConstructions {
+                pid,
+                constructions: constructions.to_vec(),
+                reply,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        rx.recv().unwrap_or(false)
+    }
+
+    pub(crate) fn active_worker_line(
+        &self,
+        gpu: &PhysicalGpuId,
+    ) -> Option<(u32, u32, device_executor::Line)> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox
+            .send(InboxMsg::ActiveWorkerLine {
+                gpu: gpu.clone(),
+                reply,
+            })
+            .ok()?;
+        rx.recv().ok().flatten()
+    }
+
+    pub(crate) fn evict_idle_workers(&self) -> u32 {
+        let (reply, rx) = mpsc::channel();
+        if self.inbox.send(InboxMsg::EvictIdle { reply }).is_err() {
+            return 0;
+        }
+        rx.recv().unwrap_or(0)
+    }
+
+    /// Terminates all currently idle permanent workers and triggers clean `Core` respawns at
+    /// incremented worker incarnations (used after Strassen/sidecar hot-swap or self-healing).
+    pub(crate) fn retire_idle_workers(&self) {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .inbox
+            .send(InboxMsg::RetireIdleWorkers { reply })
+            .is_ok()
+        {
+            let _ = rx.recv();
+        }
+    }
+
+    pub(crate) fn kill_all_workers_nonblocking(&self) -> usize {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .inbox
+            .send(InboxMsg::KillAllNonblocking { reply })
+            .is_err()
+        {
+            return 0;
+        }
+        rx.recv().unwrap_or(0)
+    }
+
+    pub(crate) fn is_joined(&self) -> bool {
+        self.reactor_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none()
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let (reply, rx) = mpsc::channel();
+        let _ = self.inbox.send(InboxMsg::Shutdown { reply });
+        let _ = rx.recv();
+        if let Some(handle) = self
+            .reactor_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            if handle.thread().id() != std::thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Drop for NodeScheduler {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+struct Reactor {
+    boot_at: Instant,
+    core: Core,
+    gpu_info: BTreeMap<PhysicalGpuId, GpuDeviceInfo>,
+    multi_gpu: bool,
+    spawner: Arc<dyn WorkerSpawner>,
+    inbox_tx: mpsc::Sender<InboxMsg>,
+    workers: BTreeMap<PhysicalGpuId, WorkerHandle>,
+    pending_jobs: BTreeMap<JobId, PendingJob>,
+    active_jobs: BTreeMap<JobId, ActiveJob>,
+    yield_flags: BTreeMap<JobId, Arc<AtomicBool>>,
+    comm_meta: BTreeMap<(u64, u64), CommMeta>,
+    slab_leases: BTreeMap<String, SharedSlabLease>,
+    overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
+    occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
+    stopped: Arc<AtomicBool>,
+    spawn_threads: Vec<JoinHandle<()>>,
+    job_threads: Vec<JoinHandle<()>>,
+}
+
+impl Reactor {
+    fn now_tick(&self) -> Tick {
+        Tick(self.boot_at.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+    }
+
+    fn run(mut self, rx: mpsc::Receiver<InboxMsg>) {
+        while let Ok(msg) = rx.recv() {
+            match msg {
+                InboxMsg::CoreEvent(ev) => {
+                    if let CoreEvent::NcclUniqueIdMinted {
+                        comm_id,
+                        comm_generation,
+                        ref gang_gpus,
+                        ref unique_id_b64,
+                        ..
+                    } = ev
+                    {
+                        if let Some(r0) = gang_gpus.first() {
+                            if let Some(w) = self.workers.get_mut(r0) {
+                                w.pending_nccl = None;
+                            }
+                        }
+                        let ordered_physical_ranks = gang_gpus
+                            .iter()
+                            .filter_map(|g| self.gpu_info.get(g).map(|i| i.ordinal))
+                            .collect();
+                        self.comm_meta.insert(
+                            (comm_id, comm_generation),
+                            CommMeta {
+                                unique_id_b64: unique_id_b64.clone(),
+                                ordered_physical_ranks,
+                            },
+                        );
+                    }
+                    if let CoreEvent::NcclCommReady { ref gpu, .. }
+                    | CoreEvent::NcclInitFailed { ref gpu, .. } = ev
+                    {
+                        if let Some(w) = self.workers.get_mut(gpu) {
+                            w.pending_nccl = None;
+                        }
+                    }
+                    self.apply_event(ev);
+                }
+                InboxMsg::Submit {
+                    spec,
+                    meta,
+                    mut action,
+                    yield_flag,
+                } => {
+                    let job_id = spec.id;
+                    if let JobAction::GangInvoke { ref mut payload, .. } = action {
+                        if let Some(lease) = payload.slab_lease.take() {
+                            let key = spec
+                                .shared_slab_key
+                                .clone()
+                                .unwrap_or_else(|| lease.key().to_owned());
+                            self.slab_leases.insert(key, lease);
+                        }
+                    }
+                    self.yield_flags.insert(job_id, yield_flag);
+                    self.pending_jobs.insert(job_id, PendingJob { meta, action });
+                    self.apply_event(CoreEvent::SubmitJob(spec));
+                }
+                InboxMsg::WorkerSpawned {
+                    gpu,
+                    ordinal,
+                    incarnation,
+                    result,
+                } => self.on_worker_spawned(gpu, ordinal, incarnation, result),
+                InboxMsg::WorkerClosed {
+                    gpu,
+                    incarnation,
+                    reason,
+                }
+                | InboxMsg::KillWorker {
+                    gpu,
+                    incarnation,
+                    reason,
+                } => {
+                    let matches = self
+                        .workers
+                        .get(&gpu)
+                        .is_some_and(|w| w.incarnation == incarnation);
+                    if matches {
+                        if let Some(w) = self.workers.remove(&gpu) {
+                            if let Some(c) = &w.client {
+                                c.shutdown();
+                            }
+                            w.terminate();
+                        }
+                        self.apply_event(CoreEvent::WorkerExited {
+                            gpu,
+                            worker_incarnation: incarnation,
+                            reason,
+                        });
+                    }
+                }
+                InboxMsg::UpdateWarmModels {
+                    gpu,
+                    incarnation,
+                    models,
+                } => {
+                    // Preserve last known VRAM telemetry (or total VRAM if never reported) when
+                    // synthesizing residency from a legacy Load/Invoke reply's `resident_models`.
+                    let prev = self.overlays.read().unwrap_or_else(|e| e.into_inner());
+                    let existing = prev.get(&gpu);
+                    let nvml_free = existing
+                        .map(|o| o.nvml_free_bytes)
+                        .filter(|&b| b > 0)
+                        .unwrap_or_else(|| {
+                            self.gpu_info.get(&gpu).map_or(0, |i| i.total_vram_bytes)
+                        });
+                    let (reclaimable, pinned, nccl_comm) = existing
+                        .map(|o| {
+                            (
+                                o.varena_reclaimable_bytes,
+                                o.varena_pinned_bytes,
+                                o.nccl_comm_bytes,
+                            )
+                        })
+                        .unwrap_or((0, 0, 0));
+                    drop(prev);
+                    self.apply_event(CoreEvent::ResidencyReport {
+                        gpu: gpu.clone(),
+                        worker_incarnation: incarnation,
+                        residency: GpuResidency {
+                            gpu,
+                            local_ordinal: 0,
+                            worker_incarnation: incarnation,
+                            nvml_free_bytes: nvml_free,
+                            varena_reclaimable_bytes: reclaimable,
+                            varena_pinned_bytes: pinned,
+                            nccl_comm_bytes: nccl_comm,
+                            resident_models: models,
+                            ..Default::default()
+                        },
+                    });
+                }
+                InboxMsg::NcclRefused {
+                    gpu,
+                    incarnation,
+                    detail,
+                } => {
+                    let pending = self
+                        .workers
+                        .get_mut(&gpu)
+                        .filter(|w| w.incarnation == incarnation)
+                        .and_then(|w| w.pending_nccl.take());
+                    if let Some((comm_id, comm_generation, gang_gpus)) = pending {
+                        self.apply_event(CoreEvent::NcclInitFailed {
+                            comm_id,
+                            comm_generation,
+                            gang_gpus,
+                            gpu,
+                            worker_incarnation: incarnation,
+                            detail,
+                        });
+                    }
+                }
+                InboxMsg::ForgetProject(project) => {
+                    let cmd = WireCommand::ForgetProject(ForgetProject { project });
+                    for w in self.workers.values() {
+                        if let Some(c) = &w.client {
+                            let _ = c.send_wire(&cmd);
+                        }
+                    }
+                }
+                InboxMsg::ReleaseConstructions {
+                    pid,
+                    constructions,
+                    reply,
+                } => {
+                    let mut sent = false;
+                    let cmd = WireCommand::Release(Release {
+                        constructions: constructions.clone(),
+                    });
+                    for w in self.workers.values() {
+                        if w.pid == Some(pid) {
+                            if let Some(c) = &w.client {
+                                if c.send_wire(&cmd).is_ok() {
+                                    let mut loaded =
+                                        c.loaded.lock().unwrap_or_else(|e| e.into_inner());
+                                    for name in &constructions {
+                                        loaded.remove(name);
+                                    }
+                                    sent = true;
+                                }
+                            }
+                        }
+                    }
+                    let _ = reply.send(sent);
+                }
+                InboxMsg::ActiveWorkerLine { gpu, reply } => {
+                    let line = self
+                        .workers
+                        .get(&gpu)
+                        .filter(|_w| matches!(self.core.gpu_state(&gpu), Some(GpuState::Busy { .. })))
+                        .and_then(|w| {
+                            let ex = w.executor.as_ref()?;
+                            (ex.hello.prewarms > 0)
+                                .then(|| (w.pid.unwrap_or(ex.birth.pid), w.ordinal, ex.line()))
+                        });
+                    let _ = reply.send(line);
+                }
+                InboxMsg::RetireIdleWorkers { reply } => {
+                    let idle: Vec<(PhysicalGpuId, u64)> = self
+                        .workers
+                        .iter()
+                        .filter(|(g, w)| {
+                            w.client.is_some()
+                                && matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. }))
+                        })
+                        .map(|(g, w)| (g.clone(), w.incarnation))
+                        .collect();
+                    for (gpu, inc) in idle {
+                        if let Some(w) = self.workers.remove(&gpu) {
+                            w.terminate();
+                        }
+                        self.apply_event(CoreEvent::WorkerExited {
+                            gpu,
+                            worker_incarnation: inc,
+                            reason: "retired for native update".into(),
+                        });
+                    }
+                    let _ = reply.send(());
+                }
+                InboxMsg::EvictIdle { reply } => {
+                    let mut evicted = 0u32;
+                    let idle_gpus: Vec<PhysicalGpuId> = self
+                        .workers
+                        .keys()
+                        .filter(|g| matches!(self.core.gpu_state(g), Some(GpuState::Healthy { .. })))
+                        .cloned()
+                        .collect();
+                    for g in idle_gpus {
+                        if let Some(w) = self.workers.get(&g) {
+                            if let Some(c) = &w.client {
+                                let loaded: Vec<String> = c
+                                    .loaded
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .iter()
+                                    .cloned()
+                                    .collect();
+                                if !loaded.is_empty()
+                                    && c.send_wire(&WireCommand::Release(Release {
+                                        constructions: loaded,
+                                    }))
+                                    .is_ok()
+                                {
+                                    c.loaded.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                                    evicted += 1;
+                                }
+                            }
+                        }
+                    }
+                    let _ = reply.send(evicted);
+                }
+                InboxMsg::KillAllNonblocking { reply } => {
+                    let mut killed = 0usize;
+                    for w in self.workers.values() {
+                        if let Some(ex) = &w.executor {
+                            if ex.kill().is_ok() {
+                                killed += 1;
+                            }
+                        } else if let Some(c) = &w.client {
+                            c.shutdown();
+                            killed += 1;
+                        }
+                    }
+                    let _ = reply.send(killed);
+                }
+                InboxMsg::Shutdown { reply } => {
+                    self.shutdown_all();
+                    let _ = reply.send(());
+                    return;
+                }
+            }
+            self.prune_finished_threads();
+        }
+        self.shutdown_all();
+    }
+
+    fn shutdown_all(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        for (_, pending) in std::mem::take(&mut self.pending_jobs) {
+            let err = io::Error::new(io::ErrorKind::Interrupted, "node scheduler stopped");
+            match pending.action {
+                JobAction::GangInvoke { reply, .. } => {
+                    let _ = reply.send(Err(err));
+                }
+                JobAction::ExclusiveLease { reply } => {
+                    let _ = reply.send(Err(err));
+                }
+                JobAction::OnDispatch(cb) => cb(Err("node scheduler stopped".into())),
+            }
+        }
+        let workers = std::mem::take(&mut self.workers);
+        for (_, w) in workers {
+            w.terminate();
+        }
+        for t in self.spawn_threads.drain(..) {
+            let _ = t.join();
+        }
+        for t in self.job_threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+
+    fn prune_finished_threads(&mut self) {
+        let mut i = 0;
+        while i < self.spawn_threads.len() {
+            if self.spawn_threads[i].is_finished() {
+                let _ = self.spawn_threads.swap_remove(i).join();
+            } else {
+                i += 1;
+            }
+        }
+        let mut j = 0;
+        while j < self.job_threads.len() {
+            if self.job_threads[j].is_finished() {
+                let _ = self.job_threads.swap_remove(j).join();
+            } else {
+                j += 1;
+            }
+        }
+    }
+
+    fn publish_snapshots(&self) {
+        let ov = self.core.gpu_status_overlays();
+        *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
+        let mut occ: Vec<GpuOccupancy> = self
+            .gpu_info
+            .values()
+            .map(|info| {
+                let st = self.core.gpu_state(&info.gpu);
+                let (out_of_service, busy, job_id) = match st {
+                    Some(GpuState::Out { .. }) | None => (true, false, None),
+                    Some(GpuState::Busy { job_id, .. }) => (false, true, Some(*job_id)),
+                    Some(GpuState::Healthy { .. } | GpuState::DrainingForGang { .. }) => {
+                        (false, false, None)
+                    }
+                };
+                let meta = job_id
+                    .and_then(|jid| self.active_jobs.get(&jid))
+                    .map(|a| &a.meta);
+                let w = self.workers.get(&info.gpu);
+                GpuOccupancy {
+                    gpu: info.gpu.clone(),
+                    ordinal: info.ordinal,
+                    out_of_service,
+                    busy,
+                    job_id,
+                    root_key: meta.and_then(|m| m.root_key.clone()),
+                    run_key: meta.and_then(|m| m.run_key.clone()),
+                    worker_pid: w.and_then(|w| w.pid),
+                    worker_incarnation: w.map_or(0, |w| w.incarnation),
+                }
+            })
+            .collect();
+        occ.sort_by_key(|o| o.ordinal);
+        *self.occupancy.write().unwrap_or_else(|e| e.into_inner()) = occ;
+        if let Some(cb) = self.wake.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            cb();
+        }
+    }
+
+    fn apply_event(&mut self, ev: CoreEvent) {
+        let cmds = self.core.apply(self.now_tick(), ev);
+        self.execute_commands(cmds);
+        self.publish_snapshots();
+    }
+
+    fn execute_commands(&mut self, cmds: Vec<CoreCommand>) {
+        let mut pending_dispatches: BTreeMap<JobId, Vec<CoreCommand>> = BTreeMap::new();
+        for cmd in cmds {
+            match cmd {
+                CoreCommand::SpawnWorker {
+                    gpu,
+                    next_incarnation,
+                } => self.spawn_worker_async(gpu, next_incarnation),
+                CoreCommand::MintNcclUniqueId {
+                    gpu,
+                    worker_incarnation,
+                    comm_id,
+                    comm_generation,
+                    gang_gpus,
+                } => {
+                    let wire = WireCommand::MintNcclUniqueId(MintNcclUniqueId {
+                        comm_id,
+                        gang_gpus: gang_gpus.clone(),
+                        comm_generation,
+                        worker_incarnation,
+                    });
+                    let send_err = match self
+                        .workers
+                        .get_mut(&gpu)
+                        .filter(|w| w.incarnation == worker_incarnation)
+                    {
+                        Some(w) => {
+                            w.pending_nccl = Some((comm_id, comm_generation, gang_gpus.clone()));
+                            match &w.client {
+                                Some(c) => c.send_wire(&wire).err().map(|e| e.to_string()),
+                                None => Some("worker has no IPC channel".into()),
+                            }
+                        }
+                        None => Some("rank-0 worker missing or incarnation stale".into()),
+                    };
+                    if let Some(detail) = send_err {
+                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(
+                            CoreEvent::NcclInitFailed {
+                                comm_id,
+                                comm_generation,
+                                gang_gpus,
+                                gpu,
+                                worker_incarnation,
+                                detail,
+                            },
+                        ));
+                    }
+                }
+                CoreCommand::InitNcclComm {
+                    gpu,
+                    worker_incarnation,
+                    comm_id,
+                    comm_generation,
+                    gang_gpus,
+                    rank,
+                    world_size,
+                    ordered_physical_ranks,
+                    unique_id_b64,
+                } => {
+                    let wire = WireCommand::InitNcclComm(InitNcclComm {
+                        comm_id,
+                        gang_gpus: gang_gpus.clone(),
+                        comm_generation,
+                        rank,
+                        world_size,
+                        ordered_physical_ranks,
+                        unique_id_b64,
+                        worker_incarnation,
+                    });
+                    let send_err = match self
+                        .workers
+                        .get_mut(&gpu)
+                        .filter(|w| w.incarnation == worker_incarnation)
+                    {
+                        Some(w) => {
+                            w.pending_nccl = Some((comm_id, comm_generation, gang_gpus.clone()));
+                            match &w.client {
+                                Some(c) => c.send_wire(&wire).err().map(|e| e.to_string()),
+                                None => Some("worker has no IPC channel".into()),
+                            }
+                        }
+                        None => Some("gang worker missing or incarnation stale".into()),
+                    };
+                    if let Some(detail) = send_err {
+                        let _ = self.inbox_tx.send(InboxMsg::CoreEvent(
+                            CoreEvent::NcclInitFailed {
+                                comm_id,
+                                comm_generation,
+                                gang_gpus,
+                                gpu,
+                                worker_incarnation,
+                                detail,
+                            },
+                        ));
+                    }
+                }
+                CoreCommand::AbortNcclComm {
+                    gpu,
+                    worker_incarnation,
+                    comm_id,
+                    comm_generation,
+                    gang_gpus,
+                    reason,
+                } => {
+                    if let Some(w) = self
+                        .workers
+                        .get(&gpu)
+                        .filter(|w| w.incarnation == worker_incarnation)
+                    {
+                        if let Some(c) = &w.client {
+                            let _ = c.send_wire(&WireCommand::AbortNcclComm(AbortNcclComm {
+                                comm_id,
+                                gang_gpus,
+                                comm_generation,
+                                worker_incarnation,
+                                reason,
+                            }));
+                        }
+                    }
+                }
+                CoreCommand::AttachSharedSlab {
+                    gpu,
+                    worker_incarnation,
+                    slab_id,
+                    byte_len,
+                } => {
+                    if let (Some(w), Some(lease)) = (
+                        self.workers
+                            .get(&gpu)
+                            .filter(|w| w.incarnation == worker_incarnation),
+                        self.slab_leases.get(&slab_id),
+                    ) {
+                        if let Some(c) = &w.client {
+                            let cmd = WireCommand::AttachSharedWeightSlab(AttachSharedWeightSlab {
+                                slab_id,
+                                digest: lease.digest().to_owned(),
+                                byte_len,
+                                worker_incarnation,
+                            });
+                            if let Err(err) = c.send_with_slab_fd(&cmd, lease.slab()) {
+                                tracing::warn!(%gpu, "attach shared weight slab failed: {err}");
+                            }
+                        }
+                    }
+                }
+                CoreCommand::DetachSharedSlab {
+                    gpu,
+                    worker_incarnation,
+                    slab_id,
+                } => {
+                    if let Some(w) = self
+                        .workers
+                        .get(&gpu)
+                        .filter(|w| w.incarnation == worker_incarnation)
+                    {
+                        if let Some(c) = &w.client {
+                            let _ = c.send_wire(&WireCommand::DetachSharedWeightSlab(
+                                DetachSharedWeightSlab {
+                                    slab_id,
+                                    worker_incarnation,
+                                },
+                            ));
+                        }
+                    }
+                }
+                cmd @ CoreCommand::DispatchGangRank { job_id, .. } => {
+                    pending_dispatches.entry(job_id).or_default().push(cmd);
+                }
+                CoreCommand::CancelWorkerJob {
+                    job_id,
+                    gpu,
+                    worker_incarnation,
+                    reason,
+                } => {
+                    if let Some(flag) = self.yield_flags.get(&job_id) {
+                        flag.store(true, Ordering::Release);
+                    }
+                    if let Some(w) = self
+                        .workers
+                        .get(&gpu)
+                        .filter(|w| w.incarnation == worker_incarnation)
+                    {
+                        if let Some(c) = &w.client {
+                            if let Some(active) = self.active_jobs.get(&job_id) {
+                                if let Some((comm_id, comm_generation)) = active.comm {
+                                    let _ = c.send_wire(&WireCommand::AbortNcclComm(
+                                        AbortNcclComm {
+                                            comm_id,
+                                            gang_gpus: active.gang_gpus.clone(),
+                                            comm_generation,
+                                            worker_incarnation,
+                                            reason: reason.clone(),
+                                        },
+                                    ));
+                                }
+                                if !active.meta.request_id.is_empty() {
+                                    let _ = c.send_wire(&WireCommand::Cancel(Cancel {
+                                        request_id: active.meta.request_id.clone(),
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                }
+                CoreCommand::FailJob { job_id, reason } => {
+                    self.active_jobs.remove(&job_id);
+                    self.yield_flags.remove(&job_id);
+                    if let Some(pending) = self.pending_jobs.remove(&job_id) {
+                        match pending.action {
+                            JobAction::GangInvoke { reply, .. } => {
+                                let _ = reply.send(Err(io::Error::other(reason)));
+                            }
+                            JobAction::ExclusiveLease { reply } => {
+                                let _ = reply.send(Err(io::Error::other(reason)));
+                            }
+                            JobAction::OnDispatch(cb) => cb(Err(reason)),
+                        }
+                    }
+                }
+                CoreCommand::CompleteJob { job_id } => {
+                    self.active_jobs.remove(&job_id);
+                    self.yield_flags.remove(&job_id);
+                }
+            }
+        }
+        for (job_id, rank_cmds) in pending_dispatches {
+            self.launch_dispatched_job(job_id, rank_cmds);
+        }
+    }
+
+    fn spawn_worker_async(&mut self, gpu: PhysicalGpuId, min_incarnation: u64) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        let ordinal = self.gpu_info.get(&gpu).map_or(0, |i| i.ordinal);
+        if !self.spawner.has_runtime() {
+            self.on_worker_spawned(gpu, ordinal, min_incarnation, Ok(None));
+            return;
+        }
+        let inc = match self.spawner.next_incarnation(&gpu, min_incarnation) {
+            Ok(n) => n.max(min_incarnation),
+            Err(err) => {
+                let _ = self.inbox_tx.send(InboxMsg::WorkerSpawned {
+                    gpu,
+                    ordinal,
+                    incarnation: min_incarnation,
+                    result: Err(err),
+                });
+                return;
+            }
+        };
+        let (spawner, tx, multi_gpu) = (
+            Arc::clone(&self.spawner),
+            self.inbox_tx.clone(),
+            self.multi_gpu,
+        );
+        if let Ok(handle) = std::thread::Builder::new()
+            .name(format!("spawn-worker-{ordinal}"))
+            .spawn(move || {
+                let result = spawner.spawn_worker(&gpu, ordinal, inc, multi_gpu);
+                let _ = tx.send(InboxMsg::WorkerSpawned {
+                    gpu,
+                    ordinal,
+                    incarnation: inc,
+                    result,
+                });
+            })
+        {
+            self.spawn_threads.push(handle);
+        }
+    }
+
+    fn on_worker_spawned(
+        &mut self,
+        gpu: PhysicalGpuId,
+        ordinal: u32,
+        incarnation: u64,
+        result: io::Result<Option<SpawnedWorker>>,
+    ) {
+        if self.stopped.load(Ordering::Acquire) {
+            if let Ok(Some(mut spawned)) = result {
+                if let Some(ex) = spawned.executor.take() {
+                    let _ = ex.terminate();
+                }
+            }
+            return;
+        }
+        match result {
+            Ok(None) => {
+                // No embedded Strassen binary configured (e.g., pure-CPU/unit-test Pool): register
+                // GPU capacity for exclusive-lease scheduling without a permanent Strassen worker.
+                self.workers.insert(
+                    gpu.clone(),
+                    WorkerHandle {
+                        ordinal,
+                        incarnation,
+                        pid: None,
+                        root_path: PathBuf::new(),
+                        hello: Hello::default(),
+                        client: None,
+                        executor: None,
+                        reader_thread: None,
+                        exit_thread: None,
+                        pending_nccl: None,
+                    },
+                );
+                self.apply_event(CoreEvent::WorkerRegistered {
+                    gpu,
+                    worker_incarnation: incarnation,
+                    step_yield: false,
+                    nccl_version: 0,
+                });
+            }
+            Ok(Some(spawned)) => {
+                if let Err(reason) = verify_worker_hello(&gpu, incarnation, &spawned.hello) {
+                    tracing::error!(%gpu, incarnation, "{reason}; refusing mismatched worker");
+                    if let Some(ex) = spawned.executor {
+                        let _ = ex.terminate();
+                    }
+                    self.apply_event(CoreEvent::GpuFault { gpu, reason });
+                    return;
+                }
+                self.spawner.on_worker_hello(&gpu, &spawned.hello);
+                let client = WorkerClient {
+                    gpu: gpu.clone(),
+                    incarnation,
+                    writer: spawned.writer,
+                    pending_reply: Arc::new(Mutex::new(None)),
+                    callbacks: Arc::new(Mutex::new(None)),
+                    started: Arc::new(AtomicBool::new(false)),
+                    loaded: Arc::new(Mutex::new(BTreeSet::new())),
+                    alive: Arc::new(AtomicBool::new(true)),
+                };
+                let reader_thread = spawn_worker_reader(
+                    gpu.clone(),
+                    incarnation,
+                    spawned.read_stream,
+                    client.clone(),
+                    self.inbox_tx.clone(),
+                );
+                let exit_thread = spawned.exact.and_then(|exact| {
+                    let (g, tx, c) = (gpu.clone(), self.inbox_tx.clone(), client.clone());
+                    std::thread::Builder::new()
+                        .name(format!("worker-exit-{ordinal}"))
+                        .spawn(move || {
+                            if exact.wait().is_ok() {
+                                c.shutdown();
+                                let _ = tx.send(InboxMsg::WorkerClosed {
+                                    gpu: g,
+                                    incarnation,
+                                    reason: "worker process exited".into(),
+                                });
+                            }
+                        })
+                        .ok()
+                });
+                let step_yield = spawned.hello.step_yield > 0;
+                let nccl_version = spawned.hello.nccl_version;
+                let old = self.workers.insert(
+                    gpu.clone(),
+                    WorkerHandle {
+                        ordinal,
+                        incarnation,
+                        pid: spawned.pid,
+                        root_path: spawned.root_path,
+                        hello: spawned.hello,
+                        client: Some(client),
+                        executor: spawned.executor,
+                        reader_thread,
+                        exit_thread,
+                        pending_nccl: None,
+                    },
+                );
+                if let Some(old) = old {
+                    old.terminate();
+                }
+                self.apply_event(CoreEvent::WorkerRegistered {
+                    gpu,
+                    worker_incarnation: incarnation,
+                    step_yield,
+                    nccl_version,
+                });
+            }
+            Err(err) => {
+                let reason = format!("permanent worker spawn failed: {err}");
+                tracing::error!(%gpu, incarnation, "{reason}");
+                self.apply_event(CoreEvent::GpuFault { gpu, reason });
+            }
+        }
+    }
+
+    fn build_dispatched_ranks(
+        &self,
+        job_id: JobId,
+        gang_gpus: &[PhysicalGpuId],
+        comm: Option<(u64, u64)>,
+        rank_cmds: Vec<CoreCommand>,
+    ) -> (Vec<u32>, u64, u64, Vec<DispatchedRank>) {
+        let comm_info = comm.and_then(|k| self.comm_meta.get(&k));
+        let ordered_physical_ranks: Vec<u32> = comm_info
+            .map(|m| m.ordered_physical_ranks.clone())
+            .unwrap_or_else(|| {
+                gang_gpus
+                    .iter()
+                    .filter_map(|g| self.gpu_info.get(g).map(|i| i.ordinal))
+                    .collect()
+            });
+        let unique_id_b64 = comm_info
+            .map(|m| m.unique_id_b64.clone())
+            .unwrap_or_default();
+        let (mut host_credit, mut vram_budget) = (0u64, 0u64);
+        let mut ranks = Vec::with_capacity(rank_cmds.len());
+        for cmd in rank_cmds {
+            let CoreCommand::DispatchGangRank {
+                attempt_id,
+                scope_id,
+                gpu,
+                worker_incarnation,
+                rank,
+                world_size,
+                gang_gpus: rank_gang,
+                comm_id,
+                comm_generation,
+                host_ram_credit_bytes,
+                vram_budget_bytes,
+                ..
+            } = cmd
+            else {
+                continue;
+            };
+            host_credit = host_ram_credit_bytes;
+            vram_budget = vram_budget_bytes;
+            if let Some(w) = self
+                .workers
+                .get(&gpu)
+                .filter(|w| w.incarnation == worker_incarnation)
+            {
+                if let Some(client) = w.client.clone() {
+                    let nccl_bootstrap = (world_size > 1).then(|| NcclBootstrap {
+                        comm_id: comm_id.unwrap_or(0),
+                        comm_generation: comm_generation.unwrap_or(0),
+                        gang_gpus: rank_gang.clone(),
+                        ordered_physical_ranks: ordered_physical_ranks.clone(),
+                        rank,
+                        world_size,
+                        unique_id_b64: unique_id_b64.clone(),
+                    });
+                    ranks.push(DispatchedRank {
+                        client,
+                        pid: w.pid,
+                        root_path: w.root_path.clone(),
+                        hello: w.hello.clone(),
+                        job_id,
+                        attempt_id,
+                        scope_id,
+                        rank,
+                        world_size,
+                        gang_gpus: rank_gang,
+                        ordered_physical_ranks: ordered_physical_ranks.clone(),
+                        comm_id,
+                        comm_generation,
+                        nccl_bootstrap,
+                        host_ram_credit_bytes,
+                        vram_budget_bytes,
+                    });
+                }
+            }
+        }
+        (ordered_physical_ranks, host_credit, vram_budget, ranks)
+    }
+
+    fn launch_dispatched_job(&mut self, job_id: JobId, rank_cmds: Vec<CoreCommand>) {
+        let Some(pending) = self.pending_jobs.remove(&job_id) else {
+            return;
+        };
+        let Some(CoreCommand::DispatchGangRank {
+            gang_gpus,
+            comm_id,
+            comm_generation,
+            ..
+        }) = rank_cmds.first().cloned()
+        else {
+            return;
+        };
+        let comm = comm_id.zip(comm_generation);
+        self.active_jobs.insert(
+            job_id,
+            ActiveJob {
+                meta: pending.meta.clone(),
+                gang_gpus: gang_gpus.clone(),
+                comm,
+            },
+        );
+        match pending.action {
+            JobAction::ExclusiveLease { reply } => {
+                let Some(CoreCommand::DispatchGangRank {
+                    gpu,
+                    host_ram_credit_bytes,
+                    ..
+                }) = rank_cmds.into_iter().next()
+                else {
+                    return;
+                };
+                let ordinal = self.gpu_info.get(&gpu).map_or(0, |i| i.ordinal);
+                let yield_flag = self
+                    .yield_flags
+                    .get(&job_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                let lease = GpuLease {
+                    job_id,
+                    gpu,
+                    ordinal,
+                    host_ram_credit_bytes,
+                    yield_flag,
+                    inbox: self.inbox_tx.clone(),
+                    finished: false,
+                };
+                if reply.send(Ok(lease)).is_err() {
+                    let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                        job_id,
+                        ok: false,
+                        detail: "lease caller dropped".into(),
+                    }));
+                }
+            }
+            JobAction::OnDispatch(cb) => {
+                let (ordered_physical_ranks, host_credit, vram_budget, ranks) =
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
+                let yield_flag = self
+                    .yield_flags
+                    .get(&job_id)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+                cb(Ok(GangGrant {
+                    job_id,
+                    gang_gpus,
+                    ordered_physical_ranks,
+                    host_ram_credit_bytes: host_credit,
+                    vram_budget_bytes: vram_budget,
+                    yield_flag,
+                    ranks,
+                    inbox: self.inbox_tx.clone(),
+                    finished: false,
+                }));
+            }
+            JobAction::GangInvoke { payload, reply } => {
+                let expected = gang_gpus.len();
+                let (_, _, _, ranks) =
+                    self.build_dispatched_ranks(job_id, &gang_gpus, comm, rank_cmds);
+                if ranks.len() != expected {
+                    let msg = format!(
+                        "gang workers unavailable at dispatch (got {}/{expected})",
+                        ranks.len()
+                    );
+                    let _ = self.inbox_tx.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+                        job_id,
+                        ok: false,
+                        detail: msg.clone(),
+                    }));
+                    let _ = reply.send(Err(io::Error::other(msg)));
+                    return;
+                }
+                let inbox = self.inbox_tx.clone();
+                if let Ok(handle) = std::thread::Builder::new()
+                    .name(format!("gang-job-{}", job_id.0))
+                    .spawn(move || execute_gang_job(job_id, ranks, *payload, reply, inbox))
+                {
+                    self.job_threads.push(handle);
+                }
+            }
+        }
+    }
+}
+
+struct DispatchedRank {
+    client: WorkerClient,
+    pid: Option<u32>,
+    root_path: PathBuf,
+    hello: Hello,
+    job_id: JobId,
+    attempt_id: executor_api::AttemptId,
+    scope_id: executor_api::ScopeId,
+    rank: u32,
+    world_size: u32,
+    gang_gpus: Vec<PhysicalGpuId>,
+    ordered_physical_ranks: Vec<u32>,
+    comm_id: Option<u64>,
+    comm_generation: Option<u64>,
+    nccl_bootstrap: Option<NcclBootstrap>,
+    host_ram_credit_bytes: u64,
+    vram_budget_bytes: u64,
+}
+
+fn abort_gang_peers(ranks: &[DispatchedRank], failed_rank: u32, request_id: &str, reason: &str) {
+    for peer in ranks.iter().filter(|r| r.rank != failed_rank) {
+        if let (Some(comm_id), Some(comm_generation)) = (peer.comm_id, peer.comm_generation) {
+            let _ = peer.client.send_wire(&WireCommand::AbortNcclComm(AbortNcclComm {
+                comm_id,
+                gang_gpus: peer.gang_gpus.clone(),
+                comm_generation,
+                worker_incarnation: peer.client.incarnation,
+                reason: reason.to_owned(),
+            }));
+        }
+        let _ = peer.client.send_wire(&WireCommand::Cancel(Cancel {
+            request_id: request_id.to_owned(),
+        }));
+    }
+}
+
+fn execute_gang_job(
+    job_id: JobId,
+    ranks: Vec<DispatchedRank>,
+    payload: GangInvokePayload,
+    reply_tx: mpsc::Sender<io::Result<Frame>>,
+    inbox: mpsc::Sender<InboxMsg>,
+) {
+    let aborted = AtomicBool::new(false);
+    let results: Vec<(u32, io::Result<Frame>)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = ranks
+            .iter()
+            .map(|r| {
+                let ranks_ref = &ranks;
+                let payload_ref = &payload;
+                let aborted_ref = &aborted;
+                let inbox_ref = &inbox;
+                scope.spawn(move || {
+                    let res = run_single_rank(r, payload_ref, inbox_ref);
+                    let failed = match &res {
+                        Err(e) => Some(e.to_string()),
+                        Ok(f) if !f.ok || !f.quiescent || !f.poisoned.is_empty() => Some(
+                            if !f.detail.is_empty() {
+                                f.detail.clone()
+                            } else {
+                                "rank invoke failed".into()
+                            },
+                        ),
+                        Ok(f)
+                            if f.outcome
+                                .as_ref()
+                                .is_none_or(|o| o.terminal != "succeeded") =>
+                        {
+                            Some(
+                                f.outcome
+                                    .as_ref()
+                                    .map(|o| o.message.clone())
+                                    .unwrap_or_else(|| "rank did not succeed".into()),
+                            )
+                        }
+                        Ok(_) => None,
+                    };
+                    if let Some(reason) = failed {
+                        if !aborted_ref.swap(true, Ordering::AcqRel) && r.world_size > 1 {
+                            abort_gang_peers(ranks_ref, r.rank, &payload_ref.request_id, &reason);
+                        }
+                    }
+                    (r.rank, res)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| (u32::MAX, Err(io::Error::other("gang rank thread panicked"))))
+            })
+            .collect()
+    });
+
+    let mut rank0: Option<io::Result<Frame>> = None;
+    let mut follower_err: Option<String> = None;
+    for (rank, res) in results {
+        if rank == 0 {
+            rank0 = Some(res);
+        } else {
+            match res {
+                Ok(f)
+                    if f.ok
+                        && f.quiescent
+                        && f.poisoned.is_empty()
+                        && f.outcome
+                            .as_ref()
+                            .is_some_and(|o| o.terminal == "succeeded") =>
+                {
+                    // Follower ranks legitimately complete quiescent with NO result_ref/outputs.
+                }
+                Ok(f) => {
+                    follower_err.get_or_insert_with(|| {
+                        format!(
+                            "follower rank {rank} failed: {} {}",
+                            f.code,
+                            if !f.detail.is_empty() {
+                                f.detail
+                            } else {
+                                f.outcome.map(|o| o.message).unwrap_or_default()
+                            }
+                        )
+                    });
+                }
+                Err(e) => {
+                    follower_err.get_or_insert_with(|| format!("follower rank {rank} error: {e}"));
+                }
+            }
+        }
+    }
+
+    let (ok, detail, final_res) = match (rank0, follower_err) {
+        (Some(Ok(frame)), None) => {
+            let ok = frame.ok
+                && frame.quiescent
+                && frame.poisoned.is_empty()
+                && frame
+                    .outcome
+                    .as_ref()
+                    .is_some_and(|o| o.terminal == "succeeded");
+            let detail = if ok {
+                String::new()
+            } else {
+                frame
+                    .outcome
+                    .as_ref()
+                    .map(|o| o.message.clone())
+                    .filter(|m| !m.is_empty())
+                    .unwrap_or_else(|| frame.detail.clone())
+            };
+            (ok, detail, Ok(frame))
+        }
+        (Some(Err(err)), _) => {
+            let d = err.to_string();
+            (false, d, Err(err))
+        }
+        (_, Some(err)) => (false, err.clone(), Err(io::Error::other(err))),
+        (None, None) => {
+            let d = "gang completed without rank 0".to_owned();
+            (false, d.clone(), Err(io::Error::other(d)))
+        }
+    };
+    let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::JobFinished {
+        job_id,
+        ok,
+        detail,
+    }));
+    let _ = reply_tx.send(final_res);
+}
+
+fn run_single_rank(r: &DispatchedRank, payload: &GangInvokePayload, inbox: &mpsc::Sender<InboxMsg>) -> io::Result<Frame> {
+    let mut last_reply = Frame {
+        reply: "load".into(),
+        ok: true,
+        quiescent: true,
+        outcome: Some(executor_api::Outcome {
+            terminal: "succeeded".into(),
+            origin: String::new(),
+            code: String::new(),
+            message: String::new(),
+            traceback: String::new(),
+        }),
+        ..Default::default()
+    };
+    if !r.client.started.load(Ordering::Acquire) {
+        let mut start = payload.start_template.clone();
+        start.devices = "0".into();
+        let reply = r.client.rpc(&WireCommand::Start(start), None)?;
+        if !reply.ok {
+            return Err(io::Error::other(format!(
+                "rank {} start failed: {} {}",
+                r.rank, reply.code, reply.detail
+            )));
+        }
+        r.client.started.store(true, Ordering::Release);
+        last_reply = reply;
+    }
+    if let Some(ref load_tpl) = payload.load_template {
+        let already = r
+            .client
+            .loaded
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&payload.construction);
+        if !already {
+            let mut load = load_tpl.clone();
+            load.devices = "0".into();
+            let reply = r.client.rpc(&WireCommand::Load(Box::new(load)), None)?;
+            if !reply.ok {
+                return Err(io::Error::other(format!(
+                    "rank {} load failed: {} {}",
+                    r.rank, reply.code, reply.detail
+                )));
+            }
+            r.client
+                .loaded
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(payload.construction.clone());
+            last_reply = reply;
+        }
+    }
+    if payload.load_only {
+        if last_reply.outcome.is_none() {
+            last_reply.outcome = Some(executor_api::Outcome {
+                terminal: "succeeded".into(),
+                origin: String::new(),
+                code: String::new(),
+                message: String::new(),
+                traceback: String::new(),
+            });
+        }
+        return Ok(last_reply);
+    }
+    let prep = r
+        .client
+        .rpc(&WireCommand::PrepareRequest(payload.prepare.clone()), None)?;
+    if !prep.ok {
+        if crate::gpu_service::is_reply_cuda_poisoned(&prep) {
+            let _ = inbox.send(InboxMsg::KillWorker {
+                gpu: r.client.gpu.clone(),
+                incarnation: r.client.incarnation,
+                reason: "CUDA context poisoned on prepare_request".into(),
+            });
+        }
+        return Ok(prep);
+    }
+    let mut invoke = payload.invoke_template.clone();
+    invoke.target_devices = vec![0];
+    invoke.gpus = r.ordered_physical_ranks.clone();
+    invoke.group_generation = r.comm_generation.unwrap_or(0);
+    invoke.nccl_bootstrap = r.nccl_bootstrap.clone();
+    invoke.job_id = Some(r.job_id);
+    invoke.attempt_id = Some(r.attempt_id);
+    invoke.scope_id = Some(r.scope_id);
+    invoke.worker_incarnation = r.client.incarnation;
+    if r.vram_budget_bytes > 0 {
+        invoke.vram_budget = Some(r.vram_budget_bytes);
+    }
+    invoke.host_ram_credit_bytes = Some(r.host_ram_credit_bytes);
+
+    let cbs = Some(RankCallbacks {
+        rank: r.rank,
+        job_id: r.job_id,
+        on_progress: (r.rank == 0).then(|| payload.on_progress.clone()).flatten(),
+        on_request: payload.on_request.clone(),
+    });
+    let reply = r.client.rpc(&WireCommand::Invoke(Box::new(invoke)), cbs)?;
+    if !reply.quiescent
+        || !reply.poisoned.is_empty()
+        || crate::gpu_service::is_reply_cuda_poisoned(&reply)
+    {
+        let _ = inbox.send(InboxMsg::KillWorker {
+            gpu: r.client.gpu.clone(),
+            incarnation: r.client.incarnation,
+            reason: if !reply.poisoned.is_empty() {
+                reply.poisoned.clone()
+            } else {
+                "worker unsettled or CUDA-poisoned after invoke".into()
+            },
+        });
+    }
+    Ok(reply)
+}
+
+fn spawn_worker_reader(
+    gpu: PhysicalGpuId,
+    incarnation: u64,
+    mut stream: LocalStream,
+    client: WorkerClient,
+    inbox: mpsc::Sender<InboxMsg>,
+) -> Option<JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("worker-rx-{gpu}"))
+        .spawn(move || {
+            let mut reader = seam::FrameReader::default();
+            let reason = loop {
+                match reader.read_body(&mut stream) {
+                    Ok(Some(bytes)) => {
+                        let Ok(frame) = device_executor::decode_wire_frame(&bytes) else {
+                            continue;
+                        };
+                        handle_worker_frame(&gpu, incarnation, &mut stream, &client, &inbox, frame);
+                    }
+                    Ok(None) => break "worker closed IPC stream (EOF)".to_owned(),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => break format!("worker IPC read error: {err}"),
+                }
+            };
+            client.shutdown();
+            let _ = inbox.send(InboxMsg::WorkerClosed {
+                gpu,
+                incarnation,
+                reason,
+            });
+        })
+        .ok()
+}
+
+fn handle_worker_frame(
+    gpu: &PhysicalGpuId,
+    incarnation: u64,
+    stream: &mut LocalStream,
+    client: &WorkerClient,
+    inbox: &mpsc::Sender<InboxMsg>,
+    frame: Frame,
+) {
+    match frame.event {
+        Some(WireEvent::ResidencyReport) => {
+            for residency in frame.gpu_residency {
+                let rep_gpu = if residency.gpu.is_empty() {
+                    gpu.clone()
+                } else {
+                    residency.gpu.clone()
+                };
+                let inc = if residency.worker_incarnation > 0 {
+                    residency.worker_incarnation
+                } else {
+                    incarnation
+                };
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::ResidencyReport {
+                    gpu: rep_gpu,
+                    worker_incarnation: inc,
+                    residency,
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::NcclUniqueIdMinted) => {
+            let inc = if frame.hello.worker_incarnation > 0 {
+                frame.hello.worker_incarnation
+            } else {
+                incarnation
+            };
+            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclUniqueIdMinted {
+                comm_id: frame.comm_id,
+                comm_generation: frame.comm_generation,
+                gang_gpus: frame.gang_gpus,
+                unique_id_b64: frame.nccl_unique_id_b64,
+                worker_incarnation: inc,
+            }));
+            return;
+        }
+        Some(WireEvent::NcclCommReady) => {
+            let inc = if frame.hello.worker_incarnation > 0 {
+                frame.hello.worker_incarnation
+            } else {
+                incarnation
+            };
+            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclCommReady {
+                comm_id: frame.comm_id,
+                comm_generation: frame.comm_generation,
+                gang_gpus: frame.gang_gpus,
+                gpu: gpu.clone(),
+                worker_incarnation: inc,
+                comm_vram_bytes: frame.nccl_comm_bytes,
+            }));
+            return;
+        }
+        Some(WireEvent::NcclInitFailed) => {
+            let inc = if frame.hello.worker_incarnation > 0 {
+                frame.hello.worker_incarnation
+            } else {
+                incarnation
+            };
+            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclInitFailed {
+                comm_id: frame.comm_id,
+                comm_generation: frame.comm_generation,
+                gang_gpus: frame.gang_gpus,
+                gpu: gpu.clone(),
+                worker_incarnation: inc,
+                detail: frame.detail,
+            }));
+            return;
+        }
+        Some(WireEvent::NcclCommAborted) => {
+            let inc = if frame.hello.worker_incarnation > 0 {
+                frame.hello.worker_incarnation
+            } else {
+                incarnation
+            };
+            let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::NcclCommAborted {
+                comm_id: frame.comm_id,
+                comm_generation: frame.comm_generation,
+                gang_gpus: frame.gang_gpus,
+                gpu: gpu.clone(),
+                worker_incarnation: inc,
+            }));
+            return;
+        }
+        Some(WireEvent::GangStepStopped) => {
+            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) {
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangStepStopped {
+                    stamp,
+                    gpu: gpu.clone(),
+                    step_idx,
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::AckYielded) => {
+            if let Some(stamp) = frame.stamp {
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::AckYielded {
+                    stamp,
+                    gpu: gpu.clone(),
+                    freed_vram_bytes: frame.freed_vram_bytes.unwrap_or(0),
+                    post_reclaim_free_bytes: frame.post_reclaim_free_bytes.unwrap_or(0),
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::AckNotYieldable) => {
+            if let Some(stamp) = frame.stamp {
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::AckNotYieldable {
+                    stamp,
+                    gpu: gpu.clone(),
+                    eta_ms: frame.eta_ms,
+                    reason: frame.not_yieldable_reason,
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::LenderRestored) => {
+            if let Some(stamp) = frame.stamp {
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::LenderRestored {
+                    stamp,
+                    gpu: gpu.clone(),
+                    ok: frame.restore_ok.unwrap_or(false),
+                    registration_valid: frame.registration_valid.unwrap_or(false),
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::GangResumed) => {
+            if let (Some(stamp), Some(step_idx)) = (frame.stamp, frame.step_idx) {
+                let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::GangResumed {
+                    stamp,
+                    gpu: gpu.clone(),
+                    step_idx,
+                }));
+            }
+            return;
+        }
+        Some(WireEvent::Progress) => {
+            let cb_info = {
+                let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .map(|cb| (cb.rank, cb.job_id, cb.on_progress.clone()))
+            };
+            if let Some((rank, job_id, on_progress)) = cb_info {
+                if let Some(phase) = frame.phase {
+                    let step_ms = frame.step_ms.filter(|m| *m > 0.0).map(|m| m as u64);
+                    let remaining_ms = match (frame.position, frame.total, step_ms) {
+                        (Some(pos), Some(tot), Some(ms)) if tot > pos => {
+                            Some((tot - pos).saturating_mul(ms))
+                        }
+                        _ => None,
+                    };
+                    let _ = inbox.send(InboxMsg::CoreEvent(CoreEvent::JobProgress {
+                        job_id,
+                        gpu: gpu.clone(),
+                        phase,
+                        step_ms,
+                        remaining_ms,
+                    }));
+                }
+                if let Some(f) = on_progress {
+                    f(rank, &frame);
+                }
+            }
+            return;
+        }
+        Some(WireEvent::Request) => {
+            let descriptor = if frame.descriptor {
+                platform::handles::recv_fd(stream).ok().map(File::from)
+            } else {
+                None
+            };
+            let (mut answer, out_fd) = if !frame.malformed.is_empty() {
+                (
+                    device_executor::refused(frame.seq, "malformed_request", frame.malformed.clone()),
+                    None,
+                )
+            } else {
+                let cb = {
+                    let guard = client.callbacks.lock().unwrap_or_else(|e| e.into_inner());
+                    guard
+                        .as_ref()
+                        .and_then(|c| c.on_request.clone().map(|f| (c.rank, f)))
+                };
+                match cb {
+                    Some((rank, f)) => f(rank, &frame, descriptor)
+                        .unwrap_or_else(|e| (device_executor::refused(frame.seq, "request_failed", e.to_string()), None)),
+                    None => (Answer::unavailable(frame.seq), None),
+                }
+            };
+            answer.event = "answer".into();
+            answer.seq = frame.seq;
+            answer.descriptor = out_fd.is_some();
+            if let Ok(bytes) = serde_json::to_vec(&answer) {
+                let mut writer = client.writer.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = seam::write_body(&mut writer, &bytes);
+                if let Some(fd) = out_fd {
+                    let _ = platform::handles::send_fd(&writer, &fd);
+                }
+            }
+            return;
+        }
+        Some(WireEvent::Unknown) => return,
+        None => {}
+    }
+
+    // Command reply frames (`event: None`).
+    if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
+        let _ = inbox.send(InboxMsg::NcclRefused {
+            gpu: gpu.clone(),
+            incarnation,
+            detail: if !frame.detail.is_empty() {
+                frame.detail
+            } else {
+                frame.code
+            },
+        });
+        return;
+    }
+    if let Some(ref models) = frame.resident_models {
+        let mut by_gpu: Vec<ResidentModel> = models.clone();
+        for m in &mut by_gpu {
+            m.gpu = 0;
+        }
+        let _ = inbox.send(InboxMsg::UpdateWarmModels {
+            gpu: gpu.clone(),
+            incarnation,
+            models: by_gpu,
+        });
+    }
+    let mut slot = client.pending_reply.lock().unwrap_or_else(|e| e.into_inner());
+    if slot
+        .as_ref()
+        .is_some_and(|p| p.expected_reply == frame.reply)
+    {
+        if let Some(pending) = slot.take() {
+            let _ = pending.tx.send(Ok(frame));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scheduler::types::JobPriority;
+    use executor_api::{Outcome, ResidencyTier, ResultRef};
+    use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
+
+    const GIB: u64 = 1 << 30;
+
+    fn gpu_id(n: u32) -> PhysicalGpuId {
+        PhysicalGpuId::new(format!("GPU-00000000-0000-0000-0000-{n:012}"))
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if pred() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pred()
+    }
+
+    struct MockWorkerBehavior {
+        override_uuid: Option<String>,
+        override_incarnation: Option<u64>,
+        kill_rank1_on_invoke: bool,
+        hold_before_reply_ms: u64,
+    }
+
+    struct RecordedSpawn {
+        gpu: PhysicalGpuId,
+        incarnation: u64,
+        multi_gpu: bool,
+        sealed_env: BTreeMap<String, String>,
+    }
+
+    struct MockSpawner {
+        incarnations: Mutex<BTreeMap<PhysicalGpuId, u64>>,
+        spawns: Arc<Mutex<Vec<RecordedSpawn>>>,
+        aborts: Arc<Mutex<Vec<(PhysicalGpuId, u64, u64)>>>,
+        inits_seen: Arc<Mutex<BTreeMap<PhysicalGpuId, usize>>>,
+        invokes_seen: Arc<Mutex<Vec<(PhysicalGpuId, u32, u32, Option<NcclBootstrap>)>>>,
+        behaviors: Mutex<BTreeMap<PhysicalGpuId, MockWorkerBehavior>>,
+        peer_streams: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Arc<Mutex<LocalStream>>>>>,
+    }
+
+    impl MockSpawner {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                incarnations: Mutex::new(BTreeMap::new()),
+                spawns: Arc::new(Mutex::new(Vec::new())),
+                aborts: Arc::new(Mutex::new(Vec::new())),
+                inits_seen: Arc::new(Mutex::new(BTreeMap::new())),
+                invokes_seen: Arc::new(Mutex::new(Vec::new())),
+                behaviors: Mutex::new(BTreeMap::new()),
+                peer_streams: Arc::new(Mutex::new(BTreeMap::new())),
+            })
+        }
+
+        fn push_unsolicited_residency(&self, gpu: &PhysicalGpuId, inc: u64, residency: GpuResidency) {
+            let guard = self.peer_streams.lock().unwrap();
+            let stream = guard.get(&(gpu.clone(), inc)).expect("peer stream");
+            let frame = Frame {
+                event: Some(WireEvent::ResidencyReport),
+                gpu_residency: vec![residency],
+                ..Frame::default()
+            };
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            seam::write_body(&mut stream.lock().unwrap(), &bytes).unwrap();
+        }
+    }
+
+    impl WorkerSpawner for MockSpawner {
+        fn next_incarnation(&self, gpu: &PhysicalGpuId, min_incarnation: u64) -> io::Result<u64> {
+            let mut map = self.incarnations.lock().unwrap();
+            let cur = map.get(gpu).copied().unwrap_or(0);
+            let next = cur.saturating_add(1).max(min_incarnation).max(1);
+            map.insert(gpu.clone(), next);
+            Ok(next)
+        }
+
+        fn spawn_worker(
+            &self,
+            gpu: &PhysicalGpuId,
+            ordinal: u32,
+            incarnation: u64,
+            multi_gpu: bool,
+        ) -> io::Result<Option<SpawnedWorker>> {
+            let mut seal = crate::launch_identity::Seal {
+                devices: gpu.as_str().to_owned(),
+                tensorfs_home: None,
+                group: false,
+                multi_gpu,
+                home: PathBuf::from("/tmp/mock-home"),
+                jit: PathBuf::from("/tmp/mock-jit"),
+                kernels: PathBuf::from("/tmp/mock-kernels"),
+                kernel_hold: None,
+                ephemeral_tmp: None,
+                generation: "mock".into(),
+            };
+            seal.multi_gpu = multi_gpu;
+            let imposed = seal.imposed();
+            self.spawns.lock().unwrap().push(RecordedSpawn {
+                gpu: gpu.clone(),
+                incarnation,
+                multi_gpu,
+                sealed_env: imposed.clone(),
+            });
+
+            let (engine_stream, peer_stream) = platform::ipc::pair()?;
+            let writer = Arc::new(Mutex::new(engine_stream.try_clone()?));
+            let peer_write = Arc::new(Mutex::new(peer_stream.try_clone()?));
+            self.peer_streams
+                .lock()
+                .unwrap()
+                .insert((gpu.clone(), incarnation), Arc::clone(&peer_write));
+
+            let (override_uuid, override_inc, kill_rank1, hold_ms) = {
+                let map = self.behaviors.lock().unwrap();
+                map.get(gpu).map_or((None, None, false, 0), |b| {
+                    (
+                        b.override_uuid.clone(),
+                        b.override_incarnation,
+                        b.kill_rank1_on_invoke,
+                        b.hold_before_reply_ms,
+                    )
+                })
+            };
+
+            let hello = Hello {
+                runtime_version: "cozy-runtime/0.29.0-mock".into(),
+                sealed: imposed,
+                option_b_worker: 1,
+                gpu_uuid: override_uuid.unwrap_or_else(|| gpu.as_str().to_owned()),
+                worker_incarnation: override_inc.unwrap_or(incarnation),
+                nccl_version: 23203,
+                step_yield: 1,
+                previews: 1,
+                releases: 1,
+                prewarms: 1,
+                ..Hello::default()
+            };
+
+            let (g_clone, aborts, inits_seen, invokes_seen) = (
+                gpu.clone(),
+                Arc::clone(&self.aborts),
+                Arc::clone(&self.inits_seen),
+                Arc::clone(&self.invokes_seen),
+            );
+            let mut peer_read = peer_stream;
+            std::thread::spawn(move || {
+                let mut reader = seam::FrameReader::default();
+                while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
+                    let Ok(cmd) = WireCommand::decode(&raw) else { continue };
+                    let reply: Option<Frame> = match cmd {
+                        WireCommand::Start(_) => Some(Frame {
+                            reply: "start".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }),
+                        WireCommand::Load(_) => Some(Frame {
+                            reply: "load".into(),
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }),
+                        WireCommand::PrepareRequest(p) => Some(Frame {
+                            reply: "prepare_request".into(),
+                            request_id: p.request_id,
+                            ok: true,
+                            quiescent: true,
+                            ..Frame::default()
+                        }),
+                        WireCommand::MintNcclUniqueId(m) => Some(Frame {
+                            event: Some(WireEvent::NcclUniqueIdMinted),
+                            reply: "mint_nccl_unique_id".into(),
+                            ok: true,
+                            quiescent: true,
+                            comm_id: m.comm_id,
+                            comm_generation: m.comm_generation,
+                            gang_gpus: m.gang_gpus,
+                            nccl_unique_id_b64: format!("UID-{}", m.comm_id),
+                            hello: Hello {
+                                gpu_uuid: g_clone.0.clone(),
+                                worker_incarnation: incarnation,
+                                ..Hello::default()
+                            },
+                            ..Frame::default()
+                        }),
+                        WireCommand::InitNcclComm(i) => {
+                            *inits_seen.lock().unwrap().entry(g_clone.clone()).or_insert(0) += 1;
+                            Some(Frame {
+                                event: Some(WireEvent::NcclCommReady),
+                                reply: "init_nccl_comm".into(),
+                                ok: true,
+                                quiescent: true,
+                                comm_id: i.comm_id,
+                                comm_generation: i.comm_generation,
+                                gang_gpus: i.gang_gpus,
+                                nccl_comm_bytes: 64 << 20,
+                                hello: Hello {
+                                    gpu_uuid: g_clone.0.clone(),
+                                    worker_incarnation: incarnation,
+                                    ..Hello::default()
+                                },
+                                ..Frame::default()
+                            })
+                        }
+                        WireCommand::AbortNcclComm(a) => {
+                            aborts
+                                .lock()
+                                .unwrap()
+                                .push((g_clone.clone(), a.comm_id, a.comm_generation));
+                            Some(Frame {
+                                event: Some(WireEvent::NcclCommAborted),
+                                reply: "abort_nccl_comm".into(),
+                                ok: true,
+                                quiescent: true,
+                                comm_id: a.comm_id,
+                                comm_generation: a.comm_generation,
+                                gang_gpus: a.gang_gpus,
+                                hello: Hello {
+                                    gpu_uuid: g_clone.0.clone(),
+                                    worker_incarnation: incarnation,
+                                    ..Hello::default()
+                                },
+                                ..Frame::default()
+                            })
+                        }
+                        WireCommand::Invoke(inv) => {
+                            let rank = inv.nccl_bootstrap.as_ref().map_or(0, |b| b.rank);
+                            let ws = inv.nccl_bootstrap.as_ref().map_or(1, |b| b.world_size);
+                            invokes_seen.lock().unwrap().push((
+                                g_clone.clone(),
+                                rank,
+                                ws,
+                                inv.nccl_bootstrap.clone(),
+                            ));
+                            if kill_rank1 && rank == 1 {
+                                // Simulate sudden death of nonzero rank mid-invoke (EOF!).
+                                let _ = peer_write
+                                    .lock()
+                                    .unwrap()
+                                    .shutdown(std::net::Shutdown::Both);
+                                break;
+                            }
+                            if hold_ms > 0 {
+                                std::thread::sleep(Duration::from_millis(hold_ms));
+                            }
+                            // Only rank 0 returns result_ref/outputs; followers return quiescent succeeded with NONE.
+                            let result_ref = (rank == 0).then(|| ResultRef {
+                                digest: format!("sha256:rank0-{}", inv.request_id),
+                                length: 42,
+                            });
+                            Some(Frame {
+                                reply: "invoke".into(),
+                                request_id: inv.request_id,
+                                ok: true,
+                                quiescent: true,
+                                outcome: Some(Outcome {
+                                    terminal: "succeeded".into(),
+                                    origin: String::new(),
+                                    code: String::new(),
+                                    message: String::new(),
+                                    traceback: String::new(),
+                                }),
+                                result_ref,
+                                ..Frame::default()
+                            })
+                        }
+                        WireCommand::Cancel(_) | WireCommand::Release(_) => None,
+                        _ => None,
+                    };
+                    if let Some(frame) = reply {
+                        if let Ok(bytes) = serde_json::to_vec(&frame) {
+                            if seam::write_body(&mut peer_write.lock().unwrap(), &bytes).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            Ok(Some(SpawnedWorker {
+                hello,
+                read_stream: engine_stream,
+                writer,
+                pid: Some(10_000 + ordinal * 100 + incarnation as u32),
+                root_path: PathBuf::new(),
+                executor: None,
+                exact: None,
+            }))
+        }
+    }
+
+    fn make_gang_payload(req_id: &str, model: &str) -> Box<GangInvokePayload> {
+        Box::new(GangInvokePayload {
+            request_id: req_id.into(),
+            construction: model.into(),
+            start_template: Start::default(),
+            load_template: Some(Load {
+                construction: model.into(),
+                tensorfs: None,
+                actor: String::new(),
+                devices: "0".into(),
+                models: vec![],
+                attention_pin: String::new(),
+                store_leases: vec![],
+            }),
+            load_only: false,
+            prepare: PrepareRequest {
+                request_id: req_id.into(),
+                construction: model.into(),
+                entrypoint: "generate".into(),
+                payload: executor_api::Json(serde_json::json!({})),
+                attention_kernel: String::new(),
+                bits: 0,
+                input_metadata: BTreeMap::new(),
+                project_scope: None,
+            },
+            invoke_template: Invoke {
+                tensorfs: None,
+                max_output_bytes: 1 << 20,
+                request_id: req_id.into(),
+                construction: model.into(),
+                entrypoint: "generate".into(),
+                spool: PathBuf::from("/tmp/mock-spool"),
+                deadline_s: None,
+                attention_kernel: String::new(),
+                attention_capture: String::new(),
+                bits: 0,
+                inputs: BTreeMap::new(),
+                trees: BTreeMap::new(),
+                sources: BTreeMap::new(),
+                unbound: BTreeMap::new(),
+                weights: BTreeMap::new(),
+                destination: String::new(),
+                actor: String::new(),
+                operation: String::new(),
+                family: String::new(),
+                display_limit: vec![],
+                scratch: None,
+                store: None,
+                target_devices: vec![],
+                project_scope: None,
+                job_id: None,
+                attempt_id: None,
+                scope_id: None,
+                worker_incarnation: 0,
+                gpus: vec![],
+                group_generation: 0,
+                vram_budget: None,
+                host_ram_credit_bytes: None,
+                nccl_bootstrap: None,
+                store_leases: vec![],
+            },
+            slab_lease: None,
+            on_progress: None,
+            on_request: None,
+        })
+    }
+
+    #[test]
+    fn permanent_workers_boot_with_uuid_seal_and_fail_closed_on_hello_mismatch() {
+        let spawner = MockSpawner::new();
+        // GPU 1 returns mismatched UUID; GPU 2 returns stale worker_incarnation (99 != 1).
+        spawner.behaviors.lock().unwrap().insert(
+            gpu_id(1),
+            MockWorkerBehavior {
+                override_uuid: Some("GPU-WRONG-UUID".into()),
+                override_incarnation: None,
+                kill_rank1_on_invoke: false,
+                hold_before_reply_ms: 0,
+            },
+        );
+        spawner.behaviors.lock().unwrap().insert(
+            gpu_id(2),
+            MockWorkerBehavior {
+                override_uuid: None,
+                override_incarnation: Some(99),
+                kill_rank1_on_invoke: false,
+                hold_before_reply_ms: 0,
+            },
+        );
+        let gpus: Vec<GpuDeviceInfo> = (0..3)
+            .map(|i| GpuDeviceInfo {
+                gpu: gpu_id(i),
+                ordinal: i,
+                total_vram_bytes: 80 * GIB,
+            })
+            .collect();
+        let budget = Arc::new(HostRamBudget::new(128 * GIB));
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, budget, spawner.clone())
+            .expect("boot scheduler");
+
+        assert!(wait_until(Duration::from_secs(3), || {
+            spawner.spawns.lock().unwrap().len() == 3
+                && sched
+                    .gpu_occupancy()
+                    .first()
+                    .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 1)
+        }));
+
+        // Verify all 3 spawns imposed canonical GPU UUID + multi-GPU NCCL_NVLS_ENABLE=0 + NCCL_*=0.
+        let spawns = spawner.spawns.lock().unwrap();
+        for s in spawns.iter() {
+            assert!(s.multi_gpu);
+            assert_eq!(s.incarnation, 1);
+            assert_eq!(
+                s.sealed_env.get("CUDA_VISIBLE_DEVICES").map(String::as_str),
+                Some(s.gpu.as_str())
+            );
+            assert_eq!(
+                s.sealed_env.get("CUDA_DEVICE_ORDER").map(String::as_str),
+                Some("PCI_BUS_ID")
+            );
+            assert_eq!(
+                s.sealed_env.get("NCCL_GRAPH_REGISTER").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                s.sealed_env.get("NCCL_LOCAL_REGISTER").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                s.sealed_env.get("NCCL_RUNTIME_CONNECT").map(String::as_str),
+                Some("0")
+            );
+            assert_eq!(
+                s.sealed_env.get("NCCL_NVLS_ENABLE").map(String::as_str),
+                Some("0")
+            );
+        }
+        drop(spawns);
+
+        // GPU 0 passed Hello verification (in service); GPUs 1 & 2 failed closed (out of service!).
+        assert!(wait_until(Duration::from_secs(2), || {
+            let occ = sched.gpu_occupancy();
+            !occ[0].out_of_service && occ[1].out_of_service && occ[2].out_of_service
+        }));
+        sched.stop();
+        assert!(sched.is_joined());
+    }
+
+    #[test]
+    fn concurrent_gang_init_dispatch_follower_quiescence_and_nonzero_rank_fault_isolation() {
+        let spawner = MockSpawner::new();
+        let gpus: Vec<GpuDeviceInfo> = (0..4)
+            .map(|i| GpuDeviceInfo {
+                gpu: gpu_id(i),
+                ordinal: i,
+                total_vram_bytes: 80 * GIB,
+            })
+            .collect();
+        let budget = Arc::new(HostRamBudget::new(256 * GIB));
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, budget, spawner.clone())
+            .expect("boot 4-gpu scheduler");
+
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.gpu_occupancy().iter().all(|o| !o.out_of_service)
+        }));
+
+        // 1. Happy-path 2-GPU gang on GPUs [0, 1]: MintNcclUniqueId -> concurrent InitNcclComm ->
+        //    concurrent DispatchGangRank -> rank 0 returns result_ref, rank 1 returns quiescent None.
+        let (tx1, rx1) = mpsc::channel();
+        let spec1 = JobSpec {
+            id: JobId(1),
+            priority: JobPriority::Normal,
+            model_key: "minimax-h3".into(),
+            allowed_widths: vec![2],
+            is_gang_capable: true,
+            preferred_gpus: vec![gpu_id(0), gpu_id(1)],
+            per_rank_vram_bytes: 8 * GIB,
+            per_rank_host_ram_bytes: 4 * GIB,
+            ..JobSpec::default()
+        };
+        sched.submit_job(
+            spec1,
+            JobMeta {
+                request_id: "req-gang-ok".into(),
+                ..Default::default()
+            },
+            JobAction::GangInvoke {
+                payload: make_gang_payload("req-gang-ok", "minimax-h3"),
+                reply: tx1,
+            },
+        );
+        let rank0_reply = rx1
+            .recv_timeout(Duration::from_secs(5))
+            .expect("gang 1 reply")
+            .expect("gang 1 succeeded");
+        assert!(rank0_reply.ok);
+        assert_eq!(
+            rank0_reply.result_ref.as_ref().map(|r| r.digest.as_str()),
+            Some("sha256:rank0-req-gang-ok")
+        );
+        // Both GPUs 0 and 1 initialized NCCL comm and executed Invoke with distinct ranks 0 and 1.
+        assert_eq!(spawner.inits_seen.lock().unwrap().get(&gpu_id(0)), Some(&1));
+        assert_eq!(spawner.inits_seen.lock().unwrap().get(&gpu_id(1)), Some(&1));
+        let invokes = spawner.invokes_seen.lock().unwrap().clone();
+        assert_eq!(invokes.len(), 2);
+        assert!(invokes.iter().any(|(g, r, ws, b)| {
+            *g == gpu_id(0) && *r == 0 && *ws == 2 && b.as_ref().is_some_and(|b| b.rank == 0 && b.ordered_physical_ranks == vec![0, 1])
+        }));
+        assert!(invokes.iter().any(|(g, r, ws, b)| {
+            *g == gpu_id(1) && *r == 1 && *ws == 2 && b.as_ref().is_some_and(|b| b.rank == 1 && b.ordered_physical_ranks == vec![0, 1])
+        }));
+
+        // 2. Nonzero-rank death on gang [0, 1] while disjoint gang [2, 3] runs concurrently:
+        //    rank 1 (GPU-1) EOFs mid-invoke -> AbortNcclComm sent to surviving GPU-0, GPU-1 respawns
+        //    at incarnation 2, and disjoint gang [2, 3] completes cleanly!
+        spawner.behaviors.lock().unwrap().insert(
+            gpu_id(0),
+            MockWorkerBehavior {
+                override_uuid: None,
+                override_incarnation: None,
+                kill_rank1_on_invoke: false,
+                hold_before_reply_ms: 80,
+            },
+        );
+        spawner.behaviors.lock().unwrap().insert(
+            gpu_id(1),
+            MockWorkerBehavior {
+                override_uuid: None,
+                override_incarnation: None,
+                kill_rank1_on_invoke: true,
+                hold_before_reply_ms: 0,
+            },
+        );
+        // Note: GPU-1 already ran its live worker with `kill_rank1_on_invoke = false`, so drop its
+        // peer stream to simulate sudden death on the next gang after respawning with the fault flag!
+        // Instead, trigger death cleanly by configuring GPU-3 healthy and injecting fault on GPU-1
+        // via a fresh respawn, OR shutting down GPU-1's stream while gang [0, 1] is in flight:
+        let (tx_healthy, rx_healthy) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(2),
+                priority: JobPriority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                preferred_gpus: vec![gpu_id(2), gpu_id(3)],
+                per_rank_vram_bytes: 8 * GIB,
+                per_rank_host_ram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                request_id: "req-disjoint-ok".into(),
+                ..Default::default()
+            },
+            JobAction::GangInvoke {
+                payload: make_gang_payload("req-disjoint-ok", "minimax-h3"),
+                reply: tx_healthy,
+            },
+        );
+        // Kill GPU-1 mid-flight right after submitting a gang on [0, 1] (or kill GPU-1 right now to
+        // verify peer AbortNcclComm on GPU-0 + respawn at incarnation 2 while [2, 3] completes!).
+        let _ = spawner
+            .peer_streams
+            .lock()
+            .unwrap()
+            .get(&(gpu_id(1), 1))
+            .unwrap()
+            .lock()
+            .unwrap()
+            .shutdown(std::net::Shutdown::Both);
+
+        // Disjoint healthy gang on GPUs [2, 3] MUST complete cleanly!
+        let healthy_reply = rx_healthy
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disjoint gang reply")
+            .expect("disjoint gang succeeded");
+        assert!(healthy_reply.ok);
+        assert_eq!(
+            healthy_reply.result_ref.as_ref().map(|r| r.digest.as_str()),
+            Some("sha256:rank0-req-disjoint-ok")
+        );
+
+        // Surviving peer GPU-0 MUST have received AbortNcclComm for comm 1, and GPU-1 MUST respawn
+        // with monotonic incarnation == 2!
+        assert!(wait_until(Duration::from_secs(3), || {
+            spawner
+                .aborts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(g, cid, _)| *g == gpu_id(0) && *cid == 1)
+                && sched
+                    .gpu_occupancy()
+                    .get(1)
+                    .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 2)
+        }));
+
+        // 3. Mid-invoke nonzero-rank death on gang [0, 1] (GPU-1 incarnation 2 kills itself during
+        //    Invoke!) while disjoint gang [2, 3] runs concurrently: gang [0, 1] fails cleanly with
+        //    AbortNcclComm sent to surviving GPU-0, GPU-1 respawns at incarnation 3, and gang [2, 3]
+        //    completes with rank-0 result!
+        let (tx_die, rx_die) = mpsc::channel();
+        let (tx_ok3, rx_ok3) = mpsc::channel();
+        sched.submit_job(
+            JobSpec {
+                id: JobId(3),
+                priority: JobPriority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                preferred_gpus: vec![gpu_id(0), gpu_id(1)],
+                per_rank_vram_bytes: 8 * GIB,
+                per_rank_host_ram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                request_id: "req-mid-invoke-die".into(),
+                ..Default::default()
+            },
+            JobAction::GangInvoke {
+                payload: make_gang_payload("req-mid-invoke-die", "minimax-h3"),
+                reply: tx_die,
+            },
+        );
+        sched.submit_job(
+            JobSpec {
+                id: JobId(4),
+                priority: JobPriority::Normal,
+                model_key: "minimax-h3".into(),
+                allowed_widths: vec![2],
+                is_gang_capable: true,
+                preferred_gpus: vec![gpu_id(2), gpu_id(3)],
+                per_rank_vram_bytes: 8 * GIB,
+                per_rank_host_ram_bytes: 4 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                request_id: "req-disjoint-ok-2".into(),
+                ..Default::default()
+            },
+            JobAction::GangInvoke {
+                payload: make_gang_payload("req-disjoint-ok-2", "minimax-h3"),
+                reply: tx_ok3,
+            },
+        );
+        let die_res = rx_die
+            .recv_timeout(Duration::from_secs(5))
+            .expect("dying gang reply");
+        assert!(die_res.is_err(), "mid-invoke nonzero-rank death must fail the affected gang");
+        let ok3_res = rx_ok3
+            .recv_timeout(Duration::from_secs(5))
+            .expect("disjoint gang 2 reply")
+            .expect("disjoint gang 2 succeeded");
+        assert!(ok3_res.ok);
+        assert_eq!(
+            ok3_res.result_ref.as_ref().map(|r| r.digest.as_str()),
+            Some("sha256:rank0-req-disjoint-ok-2")
+        );
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched
+                .gpu_occupancy()
+                .get(1)
+                .is_some_and(|o| !o.out_of_service && o.worker_incarnation == 3)
+        }));
+        sched.stop();
+    }
+
+    #[test]
+    fn unsolicited_residency_report_updates_live_gpu_status_overlays() {
+        let spawner = MockSpawner::new();
+        let gpus = vec![
+            GpuDeviceInfo {
+                gpu: gpu_id(0),
+                ordinal: 0,
+                total_vram_bytes: 80 * GIB,
+            },
+            GpuDeviceInfo {
+                gpu: gpu_id(1),
+                ordinal: 1,
+                total_vram_bytes: 80 * GIB,
+            },
+        ];
+        let budget = Arc::new(HostRamBudget::new(128 * GIB));
+        let sched = NodeScheduler::boot(gpus, PairwiseTopology::NvSwitchFull, budget, spawner.clone())
+            .expect("boot scheduler");
+        assert!(wait_until(Duration::from_secs(3), || {
+            sched.gpu_occupancy().iter().all(|o| !o.out_of_service)
+        }));
+
+        // Push unsolicited ResidencyReport straight over GPU-0's permanent worker socket.
+        spawner.push_unsolicited_residency(
+            &gpu_id(0),
+            1,
+            GpuResidency {
+                gpu: gpu_id(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 42 * GIB,
+                varena_reclaimable_bytes: 14 * GIB,
+                varena_pinned_bytes: 20 * GIB,
+                nccl_comm_bytes: 64 << 20,
+                host_ram_used_bytes: 8 * GIB,
+                resident_models: vec![ResidentModel {
+                    construction: "gpu-flux2".into(),
+                    gpu: 0,
+                    tier: ResidencyTier::Gpu,
+                    checkpoints: vec![],
+                    needs_load: false,
+                }],
+            },
+        );
+
+        // Lock-free gpu_status_overlays() must reflect the live ResidencyReport immediately!
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched
+                .gpu_status_overlays()
+                .get(&gpu_id(0))
+                .is_some_and(|o| {
+                    o.nvml_free_bytes == 42 * GIB
+                        && o.varena_reclaimable_bytes == 14 * GIB
+                        && o.varena_pinned_bytes == 20 * GIB
+                        && o.nccl_comm_bytes == (64 << 20)
+                        && o.warm_models == vec!["gpu-flux2".to_owned()]
+                })
+        }));
+
+        // Verify exclusive lease marks GPU busy and releases back to healthy on Drop!
+        let (tx, rx) = mpsc::channel();
+        static NEXT_ID: AtomicU64 = AtomicU64::new(100);
+        let jid = JobId(NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        sched.submit_job(
+            JobSpec {
+                id: jid,
+                priority: JobPriority::Interactive,
+                model_key: "qwen4".into(),
+                allowed_widths: vec![1],
+                preferred_gpus: vec![gpu_id(1)],
+                per_rank_vram_bytes: 16 * GIB,
+                per_rank_host_ram_bytes: 8 * GIB,
+                ..JobSpec::default()
+            },
+            JobMeta {
+                root_key: Some(RootKey::unscoped(7)),
+                run_key: Some(RunKey::unscoped("run-7")),
+                request_id: "run-7".into(),
+            },
+            JobAction::ExclusiveLease { reply: tx },
+        );
+        let lease = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("lease recv")
+            .expect("lease ok");
+        assert_eq!(lease.gpu, gpu_id(1));
+        assert_eq!(lease.ordinal, 1);
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched
+                .gpu_occupancy()
+                .get(1)
+                .is_some_and(|o| o.busy && o.root_key == Some(RootKey::unscoped(7)))
+        }));
+        drop(lease);
+        assert!(wait_until(Duration::from_secs(2), || {
+            sched.gpu_occupancy().get(1).is_some_and(|o| !o.busy)
+        }));
+        sched.stop();
+    }
+}

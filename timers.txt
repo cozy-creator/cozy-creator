@@ -169,16 +169,12 @@ crates/engine/src/api/server.rs | booting | tokio::timeout | TLS_HANDSHAKE_TIMEO
 crates/engine/src/api/server.rs | serve_http | tokio::timeout | TLS_HANDSHAKE_TIMEOUT | a | single-call TLS handshake bound preventing slowloris connection exhaustion
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_inner | set_read_timeout | sample_interval | n | IPC read slice to wake and sample executor liveness meters (never kills on slice)
 crates/engine/src/device_executor.rs | DeviceExecutor::exchange_observed | set_read_timeout | None | n | restore blocking socket read after observed exchange
-crates/engine/src/device_executor.rs | Ending::end_with_grace | instant_deadline | grace | e | post-termination lane quiescence drain grace bound before forced teardown
-crates/engine/src/device_executor.rs | Ending::end_with_grace | set_read_timeout | slice | n | IPC socket read slice polling executor exit and kernel-stuck state during quiescence drain
 crates/engine/src/execution.rs | Engine::accept_runs | elapsed_cmp | 100ms | n | status frame coalescing cadence on run acceptance
 crates/engine/src/execution.rs | Engine::end_project | elapsed_cmp | 100ms | n | status frame coalescing cadence on project shutdown
 crates/engine/src/execution.rs | Engine::finish | elapsed_cmp | 1s | n | periodic shutdown drain progress log cadence
 crates/engine/src/execution.rs | Engine::wait_epoch | wait_timeout_while | wait | b | caller-specified long-poll wait on engine status epoch
-crates/engine/src/gpu_service.rs | Pool::new | elapsed_cmp | STALL | e | driver stillness confirmation window before marking GPU out of service
-crates/engine/src/gpu_service.rs | Pool::new | instant_deadline | 5s | e | post-eviction wait grace for evicted idle executors to exit and release VRAM
-crates/engine/src/gpu_service.rs | Pool::new#2 | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
-crates/engine/src/gpu_service.rs | Pool::new#2 | instant_deadline | 5s | e | TERM-to-KILL grace when retiring idle/displaced native executors
+crates/engine/src/gpu_service.rs | Pool::foreign_at_start | elapsed_cmp | STALL | e | driver stillness confirmation window for foreign GPU memory holders
+crates/engine/src/gpu_service.rs | Pool::out_of_service | elapsed_cmp | STALL | e | driver stillness confirmation window before marking GPU out of service
 crates/engine/src/hub.rs | Capability::current | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::current | tokio::timeout_at | until | a | single-call Hub capability grant fetch bound
 crates/engine/src/hub.rs | Capability::granted | instant_deadline | GRANT_WAIT | a | single-call Hub capability grant fetch bound
@@ -206,7 +202,6 @@ crates/engine/src/published.rs | release_strength | elapsed_cmp | 600s | n | cac
 crates/engine/src/reclaim.rs | wait_asked_or_stopped | wait_timeout_while | most | n | interruptible wait slice for reclaim worker
 crates/engine/src/runs.rs | Runs::prepare | elapsed_cmp | 250ms | n | progress frame throttle during run preparation
 crates/engine/src/runs.rs | Runs::publish | elapsed_cmp | 250ms | n | progress frame throttle during output publish
-crates/engine/src/scheduler/allocation.rs | Table::note_soonest_recheck | instant_deadline | delay | n | soonest-finish warm-GPU ETA overrun recheck wakeup in dispatch_loop (xs-262)
 crates/engine/src/sealed_vault.rs | SealedVaultManager::open | wait_timeout_while | JOURNAL_COALESCE_INTERVAL | n | background coalescing window batching dirty sealed journal flushes
 crates/engine/src/service.rs | Service::free_executor_holds | instant_deadline | RELEASE_WAIT | e | brief post-shutdown grace for stopped executors to release store holds
 crates/engine/src/service.rs | Service::reclaim_loop | elapsed_cmp | SWEEP_EVERY | n | periodic reclaim loop cadence

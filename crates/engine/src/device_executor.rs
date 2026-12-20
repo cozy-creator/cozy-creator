@@ -64,8 +64,14 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
     }
 }
 
+/// Full-duplex callback receiving unsolicited Option B scheduler/residency/NCCL/preemption
+/// events (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`) pushed by a worker.
+pub(crate) type EventSink = Arc<dyn Fn(Frame) + Send + Sync>;
+
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
+    /// Unsolicited Option B event delivered mid-command (`cl-1443`, `cl-1444`, `cl-1445`).
+    fn event(&mut self, _: &Frame) {}
     /// Evidence-based liveness verdict for the active command (`design/liveness.md` §2, xs-254).
     fn liveness(&mut self, _: &platform::liveness::Report) {}
     fn request(
@@ -100,20 +106,28 @@ impl Line {
         bytes.and_then(|bytes| seam::write_body(&mut writer.lock().unwrap(), &bytes)).is_ok()
     }
 
-    /// Shuts down ONLY this lane's IPC stream without killing the underlying OS process.
+    /// Sends `command` (e.g. `Command::AttachSharedWeightSlab`) followed atomically by the
+    /// sealed read-only shared slab handle/fd (`platform::shm::send_slab_fd`) under the writer lock.
+    #[allow(dead_code)]
+    pub(crate) fn send_command_with_slab_fd(
+        &self,
+        command: &Command,
+        slab: &platform::shm::SharedSlabRo,
+    ) -> io::Result<()> {
+        let writer = self.0.upgrade().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "executor channel closed")
+        })?;
+        let bytes = command_bytes(command)?;
+        let mut guard = writer.lock().unwrap();
+        seam::write_body(&mut guard, &bytes)?;
+        platform::shm::send_slab_fd(&guard, slab).map_err(io::Error::from)
+    }
+
+    /// Shuts down this executor's IPC stream.
     #[allow(dead_code)]
     pub(crate) fn shutdown(&self) {
         if let Some(writer) = self.0.upgrade() {
             let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    /// Half-closes ONLY the Engine -> executor write direction of this lane's IPC stream so the
-    /// daemon lane observes EOF, cancels any active work, and replies with `Event::Quiesced`/EOF
-    /// once its GPU execution lease is released (`cl-1415` / RB-5).
-    pub(crate) fn shutdown_write(&self) {
-        if let Some(writer) = self.0.upgrade() {
-            let _ = writer.lock().unwrap().shutdown(std::net::Shutdown::Write);
         }
     }
 }
@@ -289,6 +303,14 @@ impl std::error::Error for ExecutorStalled {}
 
 /// `command`'s wire bytes. Only the typed TensorFS options may carry supplied access: the bytes
 /// keep the token, every other field is scanned.
+pub(crate) fn encode_command(command: &Command) -> io::Result<Vec<u8>> {
+    command_bytes(command)
+}
+
+pub(crate) fn decode_wire_frame(bytes: &[u8]) -> io::Result<Frame> {
+    decode_frame(bytes)
+}
+
 fn command_bytes(command: &Command) -> io::Result<Vec<u8>> {
     let mut value = serde_json::to_value(command)?;
     let bytes = serde_json::to_vec(&value)?;
@@ -306,87 +328,8 @@ fn command_bytes(command: &Command) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[derive(Default)]
-struct LaneStreamRegistryInner {
-    next_token: u64,
-    streams: BTreeMap<u64, LocalStream>,
-}
-
-/// Token-keyed registry of active lane streams attached to a shared node-wide `cozy-runtime`
-/// daemon so:
-/// - unexpected daemon exit shuts down every attached lane stream immediately via ONE exit watcher,
-/// - closing a lane unregisters and drops its cloned stream handle immediately (zero FD/handle leak).
-#[derive(Clone, Default)]
-struct LaneStreamRegistry(Arc<Mutex<LaneStreamRegistryInner>>);
-
-impl LaneStreamRegistry {
-    fn register(&self, stream: LocalStream) -> u64 {
-        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        inner.next_token = inner.next_token.saturating_add(1);
-        let token = inner.next_token;
-        inner.streams.insert(token, stream);
-        token
-    }
-
-    fn unregister(&self, token: u64) {
-        let removed = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .streams
-            .remove(&token);
-        drop(removed);
-    }
-
-    fn shutdown_all(&self) {
-        let streams = std::mem::take(
-            &mut self.0.lock().unwrap_or_else(|e| e.into_inner()).streams,
-        );
-        for (_, stream) in streams {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).streams.len()
-    }
-
-    fn has_other(&self, exclude_token: Option<u64>) -> bool {
-        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match exclude_token {
-            Some(excluded) => inner.streams.keys().any(|&tok| tok != excluded),
-            None => !inner.streams.is_empty(),
-        }
-    }
-}
-
-/// Non-blocking read-only view of a shared node-wide daemon's attached lane registry so
-/// supervision (`reap_draining_node_daemons`, `retire_poisoned_node_daemon`) can inspect active
-/// lane counts without locking the daemon's control IPC mutex.
-#[derive(Clone)]
-pub(crate) struct LaneRegistryHandle(LaneStreamRegistry);
-
-impl LaneRegistryHandle {
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub(crate) fn has_other(&self, exclude_token: Option<u64>) -> bool {
-        self.0.has_other(exclude_token)
-    }
-}
-
 pub(crate) struct DeviceExecutor {
     child: Option<Child>,
-    /// Attached as an additional concurrent lane on a shared node-wide `cozy-runtime` daemon
-    /// (`Command::OpenLane`). Dropping/terminating a lane closes ONLY its lane IPC socket and
-    /// never kills the shared node daemon process.
-    lane_attached: bool,
-    /// Attached lane streams registered on a node-wide daemon's control connection.
-    lane_streams: LaneStreamRegistry,
-    /// Registration token of this lane inside the parent daemon's [`LaneStreamRegistry`] so
-    /// closing this lane immediately drops its registered stream FD/handle.
-    lane_registration: Option<(LaneStreamRegistry, u64)>,
     exact: Exact,
     /// Read here; written only through `writer`, which a `Line` shares.
     stream: LocalStream,
@@ -394,10 +337,6 @@ pub(crate) struct DeviceExecutor {
     pub birth: Birth,
     pub hello: Hello,
     root: PathBuf,
-    /// Directory containing the OS process's real `stderr.log` (equals `root` for standalone
-    /// executors, or the shared daemon control root for `lane_attached` handles so crash triage
-    /// captures the daemon's real stderr!).
-    stderr_root: PathBuf,
     socket: PathBuf,
     _generation_hold: Option<Arc<File>>,
     retained: Vec<Box<dyn Send>>,
@@ -408,6 +347,7 @@ pub(crate) struct DeviceExecutor {
     call_log: Option<PathBuf>,
     memo: Option<Arc<crate::memo::Memo>>,
     lookahead: Arc<Mutex<LookaheadState>>,
+    event_sink: Option<EventSink>,
     ephemeral_logs: bool,
 }
 
@@ -431,10 +371,6 @@ pub(crate) struct Cancellation {
     /// Its seam, once it connected.
     line: Arc<OnceLock<Line>>,
     stopping: Arc<Mutex<Stopping>>,
-    /// True when this cancellation belongs to a lane attached to a shared node-wide daemon:
-    /// always sends cooperative `Command::Cancel` first so cancelling one GPU lane never kills
-    /// sibling GPU lanes running in the same daemon process.
-    lane_attached: bool,
     /// Owner decision (2026-12-16, Q19): when true (isolated custom-GPU-kernel `.wasm` worker),
     /// user cancel sends immediate `SIGKILL` without waiting for cooperative cancel grace or GPU.
     immediate_kill_on_cancel: Arc<AtomicBool>,
@@ -444,10 +380,6 @@ pub(crate) struct Cancellation {
 const MAX_CANCEL_GRACE: Duration = Duration::from_secs(10);
 /// Default silence grace when an invocation has not yet measured a prior inter-frame gap.
 const DEFAULT_CANCEL_GRACE: Duration = Duration::from_secs(5);
-/// Bounded wall-clock grace for a `lane_attached` handle to acknowledge quiescence
-/// (`Event::Quiesced` or server-side EOF) after half-close before Engine declares the lane hung
-/// and escalates daemon retirement (`cl-1415` / RB-5).
-const LANE_QUIESCE_GRACE: Duration = Duration::from_secs(10);
 
 /// The invoke that may be asked to stop: whether it reported a step, whether it was asked and the
 /// steps it reported since, when it was last heard from and the longest it was silent.
@@ -483,12 +415,12 @@ impl Cancellation {
         }
         // Owner decision (2026-12-16, Q19): isolated custom-GPU-kernel `.wasm` workers receive
         // immediate SIGKILL on user cancel (never waiting for the GPU or cancel grace).
-        if self.immediate_kill_on_cancel.load(Ordering::Acquire) && !self.lane_attached {
+        if self.immediate_kill_on_cancel.load(Ordering::Acquire) {
             drop(serving);
             return self.kill();
         }
         let mut stopping = self.stopping.lock().unwrap();
-        if (stopping.request == request && stopping.stepped) || self.lane_attached {
+        if stopping.request == request && stopping.stepped {
             if stopping.asked {
                 return Ok(());
             }
@@ -507,27 +439,12 @@ impl Cancellation {
                 return Ok(());
             }
         }
-        // Release BOTH `stopping` and `serving` before calling `self.kill()`, which locks
-        // `self.serving` on `lane_attached` handles.
         drop(stopping);
         drop(serving);
         self.kill()
     }
     fn kill(&self) -> io::Result<()> {
         self.killed.store(true, Ordering::Release);
-        if self.lane_attached {
-            // NEVER SIGKILL the shared node-wide daemon OS process from a single lane's
-            // Cancellation! Send one final cooperative Cancel and shut down ONLY this lane's
-            // IPC stream so sibling GPU lanes in the same daemon remain completely undisturbed.
-            if let Some(line) = self.line.get() {
-                let req = self.serving.lock().unwrap().clone();
-                if !req.is_empty() {
-                    let _ = line.send(&Command::Cancel(Cancel { request_id: req }));
-                }
-                line.shutdown_write();
-            }
-            return Ok(());
-        }
         self.exact.kill().map_err(io::Error::from)
     }
     /// Compute remaining wait time before force-stopping a cancelled call, bounded by both:
@@ -586,7 +503,6 @@ impl Cancellation {
                         %request,
                         ?elapsed,
                         ?silent,
-                        lane_attached = self.lane_attached,
                         "a call asked to stop exceeded cancel grace deadline: stopping"
                     );
                     drop(stopping);
@@ -1256,7 +1172,6 @@ impl DeviceExecutor {
             killed: Arc::default(),
             line: Arc::default(),
             stopping: Arc::default(),
-            lane_attached: false,
             immediate_kill_on_cancel: Arc::default(),
         };
         on_birth(&birth, &cancellation)?;
@@ -1279,20 +1194,14 @@ impl DeviceExecutor {
             ));
         }
         let parent = unready.parent;
-        let lane_streams = LaneStreamRegistry::default();
-        let stderr_root = config.root.clone();
         let mut executor = Self {
             child: None,
-            lane_attached: false,
-            lane_streams: lane_streams.clone(),
-            lane_registration: None,
             exact,
             writer: Arc::new(Mutex::new(stream.try_clone()?)),
             stream,
             birth,
             hello: Hello::default(),
             root: config.root,
-            stderr_root,
             socket: config.socket,
             _generation_hold: config.generation_hold,
             retained: Vec::new(),
@@ -1301,9 +1210,10 @@ impl DeviceExecutor {
             call_log: None,
             memo: None,
             lookahead: Arc::default(),
+            event_sink: None,
             ephemeral_logs: config.ephemeral_logs,
         };
-        end_channel_at_exit(executor.exact.try_clone()?, executor.stream.try_clone()?, lane_streams)?;
+        end_channel_at_exit(executor.exact.try_clone()?, executor.stream.try_clone()?)?;
         let _ = executor.cancellation.line.set(executor.line());
         let hello = executor.command(&Command::Hello, &mut Baseline)?;
         let (mismatched, unreported) = config.seal.mismatches(&hello.hello.sealed);
@@ -1336,9 +1246,34 @@ impl DeviceExecutor {
         Ok(executor)
     }
 
-    /// True when this executor handle is an attached lane (always false under Option B per-GPU workers).
-    pub(crate) fn is_lane_attached(&self) -> bool {
-        self.lane_attached
+    /// Register a persistent full-duplex sink receiving unsolicited Option B events pushed by this
+    /// worker (`ResidencyReport`, `Nccl*`, `Gang*`, `Ack*`, `LenderRestored`).
+    pub(crate) fn set_event_sink(&mut self, sink: Option<EventSink>) {
+        self.event_sink = sink;
+    }
+
+    /// Sends `command` (e.g. `Command::AttachSharedWeightSlab`) followed atomically by the sealed
+    /// read-only shared slab handle/fd under the executor's single writer mutex.
+    #[allow(dead_code)]
+    pub(crate) fn send_command_with_slab_fd(
+        &self,
+        command: &Command,
+        slab: &platform::shm::SharedSlabRo,
+    ) -> io::Result<()> {
+        let bytes = command_bytes(command)?;
+        let mut writer = self.writer.lock().unwrap();
+        seam::write_body(&mut writer, &bytes)?;
+        platform::shm::send_slab_fd(&writer, slab).map_err(io::Error::from)
+    }
+
+    /// Clones this executor's IPC stream for a dedicated Option B concurrent reader thread.
+    pub(crate) fn clone_read_stream(&self) -> io::Result<LocalStream> {
+        self.stream.try_clone()
+    }
+
+    /// Shared synchronized IPC writer handle for concurrent Option B out-of-band command dispatch.
+    pub(crate) fn writer_arc(&self) -> Arc<Mutex<LocalStream>> {
+        Arc::clone(&self.writer)
     }
 
     /// True while the underlying OS process has not exited.
@@ -1355,7 +1290,7 @@ impl DeviceExecutor {
     /// A request begins: an executor serves many submitters, so a failure quotes only the
     /// stderr written from here on.
     pub(crate) fn begin_request(&mut self) {
-        self.log_from = fs::metadata(self.stderr_root.join("stderr.log")).map_or(0, |m| m.len());
+        self.log_from = fs::metadata(self.root.join("stderr.log")).map_or(0, |m| m.len());
         self.call_log = None;
     }
     /// The call it serves runs in `scratch` (`Invoke.scratch`), its output there.
@@ -1367,13 +1302,8 @@ impl DeviceExecutor {
     pub(crate) fn stderr_tail(&self) -> String {
         match &self.call_log {
             Some(log) => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
-            None => crate::process::tail_from(&self.stderr_root.join("stderr.log"), self.log_from, crate::triage::MAX_STDERR),
+            None => crate::process::tail_from(&self.root.join("stderr.log"), self.log_from, crate::triage::MAX_STDERR),
         }
-    }
-
-    /// Non-blocking handle to this daemon's attached lane registry.
-    pub(crate) fn lane_registry(&self) -> LaneRegistryHandle {
-        LaneRegistryHandle(self.lane_streams.clone())
     }
 
     /// Clone of the exact process handle for lock-free liveness/kill supervision.
@@ -1400,12 +1330,6 @@ impl DeviceExecutor {
             .iter()
             .cloned()
             .collect()
-    }
-
-    /// Registration token of this `lane_attached` handle inside its parent daemon's
-    /// [`LaneStreamRegistry`], if attached.
-    pub(crate) fn lane_stream_token(&self) -> Option<u64> {
-        self.lane_registration.as_ref().map(|(_, token)| *token)
     }
     pub(crate) fn line(&self) -> Line {
         Line(Arc::downgrade(&self.writer))
@@ -1543,35 +1467,9 @@ impl DeviceExecutor {
             pid,
             evidence,
             detail = %report.summary(),
-            lane_attached = self.lane_attached,
             "executor stalled on liveness evidence; stopping"
         );
         let _ = self.cancellation.kill();
-        // On a shared multi-lane `cozy-runtime` daemon (`lane_attached == true`),
-        // `cancellation.kill()` only sends a cooperative Cancel and closes this lane's socket so
-        // sibling lanes stay alive. When liveness proves the runtime itself is wedged (sustained
-        // `busy_without_progress`, `driver_fault`, `stuck_in_kernel`, or `hung`), cooperative
-        // Cancel cannot execute inside a spinning NCCL/CUDA thread: SIGKILL the wedged daemon OS
-        // process immediately so it releases its GPUs and Engine respawns a fresh daemon (cl-1435).
-        let fatal_wedge = matches!(
-            report.evidence,
-            Some(
-                platform::liveness::Evidence::BusyWithoutProgress
-                    | platform::liveness::Evidence::DriverFault
-                    | platform::liveness::Evidence::StuckInKernel
-                    | platform::liveness::Evidence::Hung
-            )
-        );
-        if self.lane_attached && fatal_wedge {
-            tracing::error!(
-                request = request.unwrap_or(""),
-                command = command_name,
-                pid,
-                evidence,
-                "SIGKILLing wedged shared cozy-runtime daemon so stuck GPU/NCCL threads release all GPUs"
-            );
-            let _ = self.exact.kill();
-        }
         io::Error::new(
             io::ErrorKind::TimedOut,
             ExecutorStalled { pid, report },
@@ -1708,7 +1606,17 @@ impl DeviceExecutor {
                     | Event::AckNotYieldable
                     | Event::LenderRestored
                     | Event::GangResumed,
-                ) => (),
+                ) => {
+                    if frame.malformed.is_empty() {
+                        services.event(&frame);
+                        if let Some(sink) = &self.event_sink {
+                            sink(frame.clone());
+                        }
+                    }
+                    if !frame.reply.is_empty() && frame.reply == command.name() {
+                        return Ok(frame);
+                    }
+                }
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
                     noted_progress = true;
@@ -1804,109 +1712,25 @@ impl DeviceExecutor {
     }
 
     /// Kills the executor now; its reap follows (`terminate`), on this thread or another.
-    ///
-    /// For a `lane_attached` handle on a shared node-wide daemon (`cl-1415` / RB-10), NEVER
-    /// SIGKILLs `self.exact`; cancels and half-closes ONLY this lane stream so daemon-wide
-    /// retirement routes exclusively through `retire_poisoned_node_daemon`.
     pub(crate) fn kill(&self) -> io::Result<()> {
-        if self.lane_attached {
-            return self.cancellation.kill();
-        }
         self.exact.kill().map_err(io::Error::from)
     }
 
     /// Ends the executor: closes its channel, kills it (nothing waits on it to stop by itself),
     /// reaps it and releases what it held. Blocks until it is gone.
-    ///
-    /// For a `lane_attached` handle on a shared node-wide daemon, closes ONLY the lane stream and
-    /// cleans up its socket/retained holds without killing the shared daemon process.
     pub(crate) fn terminate(mut self) -> io::Result<Ended> {
-        let parts = self.parts();
-        parts.end()
-    }
-
-    /// Gracefully ends the executor by closing its channel first and waiting up to `grace` for it
-    /// to run cleanup/teardown (e.g. shutting down a detached shared `cozy-llama` sidecar) before
-    /// falling back to `SIGKILL` + `reap_group`.
-    pub(crate) fn terminate_gracefully(mut self, grace: Duration) -> io::Result<Ended> {
-        let parts = self.parts();
-        parts.end_with_grace(grace)
+        self.parts().end()
     }
 
     fn parts(&mut self) -> Ending {
-        let lane_quiesce = if self.lane_attached {
-            // Half-close Engine -> daemon write direction so the lane worker cancels any active
-            // invoke, releases its GPU lane lease, and emits `Event::Quiesced` / EOF before we
-            // release Engine's GPU permit (`cl-1415` / RB-5).
-            let _ = self.stream.shutdown(std::net::Shutdown::Write);
-            self.stream.try_clone().ok()
-        } else {
-            let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            None
-        };
-        let lane_registration = self.lane_registration.take();
-        if !self.lane_attached {
-            if let Some((registry, token)) = lane_registration.as_ref() {
-                registry.unregister(*token);
-            }
-            self.lane_streams.shutdown_all();
-        }
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
         Ending {
             exact: self.exact.try_clone().map_err(io::Error::from),
             child: self.child.take(),
-            lane_attached: std::mem::take(&mut self.lane_attached),
-            lane_quiesce,
-            lane_registration,
             retained: std::mem::take(&mut self.retained),
             socket: std::mem::take(&mut self.socket),
             ephemeral_root: self.ephemeral_logs.then(|| std::mem::take(&mut self.root)),
         }
-    }
-}
-
-#[cfg(test)]
-impl DeviceExecutor {
-    /// Builds a minimal `DeviceExecutor` backed by a real child process and optional `retained`
-    /// drop hooks, for unit tests that exercise executor lifecycle and teardown ordering.
-    pub(crate) fn stub_for_test(child: Child, mut retained: Vec<Box<dyn Send>>) -> io::Result<Self> {
-        let birth = Birth::of(child.id())?;
-        let exact = Exact::open(&birth)?
-            .ok_or_else(|| io::Error::other("test child has no exact birth"))?;
-        let (stream, peer) = platform::ipc::pair()?;
-        retained.push(Box::new(peer));
-        let writer = Arc::new(Mutex::new(stream.try_clone()?));
-        let cancellation = Cancellation {
-            enabled: Arc::new(Mutex::new(true)),
-            exact: Arc::new(exact.try_clone()?),
-            serving: Arc::default(),
-            killed: Arc::default(),
-            line: Arc::default(),
-            stopping: Arc::default(),
-            lane_attached: false,
-            immediate_kill_on_cancel: Arc::default(),
-        };
-        Ok(Self {
-            child: Some(child),
-            lane_attached: false,
-            lane_streams: LaneStreamRegistry::default(),
-            lane_registration: None,
-            exact,
-            stream,
-            writer,
-            birth,
-            hello: Hello::default(),
-            root: PathBuf::new(),
-            stderr_root: PathBuf::new(),
-            socket: PathBuf::new(),
-            _generation_hold: None,
-            retained,
-            cancellation,
-            log_from: 0,
-            call_log: None,
-            memo: None,
-            lookahead: Arc::default(),
-            ephemeral_logs: false,
-        })
     }
 }
 
@@ -1962,16 +1786,11 @@ impl Drop for Unready {
 /// The executor's exit ends its channel at once, and whatever it left in its scope: a child it
 /// forked (a data loader's worker) can hold the socket open past it, and a read would then never
 /// see the end. The command waiting on it returns, and the run fails with the exit's status.
-fn end_channel_at_exit(
-    exact: Exact,
-    stream: LocalStream,
-    lane_streams: LaneStreamRegistry,
-) -> io::Result<()> {
+fn end_channel_at_exit(exact: Exact, stream: LocalStream) -> io::Result<()> {
     std::thread::Builder::new().name(format!("exit-{}", exact.birth().pid)).spawn(move || {
         if exact.wait().is_ok() {
             let _ = exact.kill();
             let _ = stream.shutdown(std::net::Shutdown::Both);
-            lane_streams.shutdown_all();
         }
     })?;
     Ok(())
@@ -1981,181 +1800,12 @@ fn end_channel_at_exit(
 struct Ending {
     exact: io::Result<Exact>,
     child: Option<Child>,
-    lane_attached: bool,
-    lane_quiesce: Option<LocalStream>,
-    lane_registration: Option<(LaneStreamRegistry, u64)>,
     retained: Vec<Box<dyn Send>>,
     socket: PathBuf,
     ephemeral_root: Option<PathBuf>,
 }
 impl Ending {
-    fn end(self) -> io::Result<Ended> {
-        let grace = if self.lane_attached {
-            LANE_QUIESCE_GRACE
-        } else {
-            Duration::ZERO
-        };
-        self.end_with_grace(grace)
-    }
-
-    fn end_with_grace(mut self, grace: Duration) -> io::Result<Ended> {
-        if self.lane_attached {
-            // RB-5: await lane-quiescence acknowledgement (`Event::Quiesced` or server-side EOF
-            // after `_lane_guard` release), strictly bounded by `grace` and daemon death /
-            // kernel-stuck state so a hung userland/CUDA/NCCL lane worker never wedges Engine
-            // settlement forever.
-            let mut quiesced = false;
-            let got_quiesced_event = false;
-            let mut timed_out = false;
-            let mut kernel_stuck = false;
-            let mut stream_err: Option<io::Error> = None;
-            if let Some(mut stream) = self.lane_quiesce.take() {
-                let deadline = Instant::now() + grace;
-                let mut reader = seam::FrameReader::default();
-                loop {
-                    if let Ok(exact) = &self.exact {
-                        if exact.ended() {
-                            break;
-                        }
-                        if platform::contain::all_stuck(std::slice::from_ref(exact.birth())) {
-                            kernel_stuck = true;
-                            break;
-                        }
-                    }
-                    let now = Instant::now();
-                    if now >= deadline {
-                        timed_out = true;
-                        break;
-                    }
-                    // Clamp to >= 1ms so `SO_RCVTIMEO` (microsecond `timeval`) never rounds down
-                    // to `0`, which Linux interprets as an infinite read timeout.
-                    let slice = deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(100))
-                        .max(Duration::from_millis(1));
-                    let _ = stream.set_read_timeout(Some(slice));
-                    match read_frame_with(&mut reader, &mut stream) {
-                        Ok(Some(_frame)) => {}
-                        Ok(None) => {
-                            quiesced = true;
-                            break;
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                io::ErrorKind::Interrupted
-                                    | io::ErrorKind::WouldBlock
-                                    | io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            continue;
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe
-                            ) =>
-                        {
-                            quiesced = true;
-                            break;
-                        }
-                        Err(err) => {
-                            stream_err = Some(err);
-                            break;
-                        }
-                    }
-                }
-                let _ = stream.shutdown(std::net::Shutdown::Both);
-            } else {
-                quiesced = true;
-            }
-            if let Some((registry, token)) = self.lane_registration.take() {
-                registry.unregister(token);
-            }
-            if !self.socket.as_os_str().is_empty() {
-                let _ = fs::remove_file(&self.socket);
-            }
-            drop(std::mem::take(&mut self.retained));
-            if let Some(root) = self.ephemeral_root.take().filter(|p| !p.as_os_str().is_empty()) {
-                let _ = fs::remove_dir_all(&root);
-            }
-            // If the shared node-wide daemon OS process itself actually crashed/exited, preserve
-            // its real exit status and cgroup `oom_killed` evidence for triage instead of
-            // fabricating a clean exit(0). On EOF/ConnectionReset without `Event::Quiesced`, the
-            // kernel often closes the daemon's lane FDs tens of milliseconds before the process
-            // finishes tearing down its address space; poll briefly so the real crash status is
-            // observed instead of falling through to `exit_status(0)`.
-            if let Ok(exact) = &self.exact {
-                let daemon_ended = if exact.ended() {
-                    true
-                } else if !got_quiesced_event {
-                    exact
-                        .wait_for(Duration::from_millis(250))
-                        .unwrap_or_else(|_| exact.ended())
-                } else {
-                    false
-                };
-                if daemon_ended {
-                    let oom_killed = exact.scope().is_some_and(|scope| scope.oom_killed());
-                    let status = zombie_status(exact.birth()).unwrap_or_else(|| exit_status(1));
-                    return Ok(Ended {
-                        status,
-                        stragglers: 0,
-                        oom_killed,
-                    });
-                }
-            }
-            if !quiesced {
-                let pid = self
-                    .exact
-                    .as_ref()
-                    .map(|exact| exact.birth().pid)
-                    .unwrap_or(0);
-                if timed_out {
-                    tracing::warn!(
-                        pid,
-                        grace_ms = grace.as_millis() as u64,
-                        "shared node daemon lane failed to quiesce within grace; abandoning hung lane stream"
-                    );
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "shared node daemon lane (pid {pid}) failed to quiesce within {grace:?}"
-                        ),
-                    ));
-                }
-                if kernel_stuck {
-                    tracing::warn!(
-                        pid,
-                        "shared node daemon is stuck in kernel D-state during lane quiesce"
-                    );
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "shared node daemon (pid {pid}) stuck in kernel during lane quiesce"
-                        ),
-                    ));
-                }
-                if let Some(err) = stream_err {
-                    tracing::warn!(
-                        pid,
-                        error = %err,
-                        "shared node daemon lane stream errored before quiescing"
-                    );
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!(
-                            "shared node daemon lane (pid {pid}) errored before quiescing: {err}"
-                        ),
-                    ));
-                }
-            }
-            return Ok(Ended {
-                status: exit_status(0),
-                stragglers: 0,
-                oom_killed: false,
-            });
-        }
+    fn end(mut self) -> io::Result<Ended> {
         let exact = match &self.exact {
             Ok(exact) => exact,
             Err(error) => {
@@ -2166,15 +1816,8 @@ impl Ending {
                 )));
             }
         };
-        let exited_gracefully = if !grace.is_zero() {
-            exact.wait_for(grace).unwrap_or(false)
-        } else {
-            false
-        };
-        if !exited_gracefully {
-            let _ = exact.kill();
-        }
-        // Followers (degree > 1) stay in the leader's group and are ended too.
+        let _ = exact.kill();
+        // Followers stay in the leader's group and are ended too.
         let ended = match reap_group(exact, self.child.take()) {
             Ok(ended) => ended,
             Err(error) => {
@@ -2216,10 +1859,7 @@ impl Ending {
 /// reservation next does so after its exit, on every path including early returns.
 impl Drop for DeviceExecutor {
     fn drop(&mut self) {
-        if self.child.is_none()
-            && !self.lane_attached
-            && self.retained.is_empty()
-        {
+        if self.child.is_none() && self.retained.is_empty() {
             return;
         }
         if let Err(error) = self.parts().end() {
@@ -2512,161 +2152,30 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
-    fn lane_attached_cancel_and_heard_kill_do_not_deadlock() {
-        let birth = Birth::own().expect("own birth");
-        let exact = Arc::new(Exact::open(&birth).expect("open own").expect("exact"));
-
-        // 1. `cancel()` on a `lane_attached` handle whose IPC stream is closed (send fails ->
-        //    falls through to `self.kill()`): MUST NOT self-deadlock on `self.serving`.
+    fn cancellation_watch_escalates_with_long_step_and_continuous_non_step_frames() {
+        // Case A: `stopping.longest = 300s` + continuous non-step frames arriving every 20ms after
+        // cancel -> `watch_with_bounds` MUST still escalate to `kill()` within `max_grace`.
         {
-            let (engine_stream, exec_stream) = platform::ipc::pair().expect("ipc pair");
-            drop(exec_stream); // Force `line.send(&Command::Cancel)` to fail with BrokenPipe.
-            let writer = Arc::new(Mutex::new(engine_stream));
-            let line = Line(Arc::downgrade(&writer));
-            let line_lock = Arc::new(OnceLock::new());
-            let _ = line_lock.set(line);
-
-            let cancellation = Cancellation {
-                enabled: Arc::new(Mutex::new(true)),
-                exact: Arc::clone(&exact),
-                serving: Arc::new(Mutex::new("req-broken-lane".into())),
-                killed: Arc::new(AtomicBool::new(false)),
-                line: line_lock,
-                stopping: Arc::new(Mutex::new(Stopping {
-                    request: "req-broken-lane".into(),
-                    stepped: false,
-                    asked: false,
-                    asked_at: None,
-                    since: 0,
-                    heard: Some(Instant::now() - Duration::from_secs(6)),
-                    longest: Duration::from_millis(10),
-                })),
-                lane_attached: true,
-                immediate_kill_on_cancel: Arc::default(),
-            };
-
-            cancellation
-                .cancel("req-broken-lane")
-                .expect("cancel on broken lane must fall through to kill without deadlock");
-            assert!(cancellation.killed.load(Ordering::Acquire));
-            drop(writer);
-        }
-
-        // 2. `heard()` hitting `since >= 2` on a `lane_attached` handle: MUST drop `stopping`
-        //    before calling `self.kill()` (avoiding AB-BA lock inversion with `cancel()`).
-        {
-            let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
-            let writer = Arc::new(Mutex::new(engine_stream));
-            let line = Line(Arc::downgrade(&writer));
-            let line_lock = Arc::new(OnceLock::new());
-            let _ = line_lock.set(line);
-
-            let cancellation = Cancellation {
-                enabled: Arc::new(Mutex::new(true)),
-                exact: Arc::clone(&exact),
-                serving: Arc::new(Mutex::new("req-two-steps".into())),
-                killed: Arc::new(AtomicBool::new(false)),
-                line: line_lock,
-                stopping: Arc::new(Mutex::new(Stopping {
-                    request: "req-two-steps".into(),
-                    stepped: true,
-                    asked: true,
-                    asked_at: Some(Instant::now()),
-                    since: 1,
-                    heard: Some(Instant::now()),
-                    longest: Duration::from_millis(50),
-                })),
-                lane_attached: true,
-                immediate_kill_on_cancel: Arc::default(),
-            };
-
-            let step_frame = Frame {
-                event: Some(Event::Progress),
-                request_id: "req-two-steps".into(),
-                position: Some(2),
-                total: Some(10),
-                step_ms: Some(12.5),
-                ..Frame::default()
-            };
-            cancellation.heard(&step_frame);
-            assert!(cancellation.killed.load(Ordering::Acquire));
-
-            let mut saw_eof = false;
-            for _ in 0..4 {
-                match executor_api::read_frame(&mut exec_stream) {
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => {
-                        saw_eof = true;
-                        break;
-                    }
-                }
-            }
-            assert!(saw_eof, "heard() kill must shut down the lane stream cleanly");
-            drop(writer);
-        }
-
-        // 3. `cancel()` resets `stopping.heard` to `now` so pre-cancel silence never triggers
-        //    instant 0ms escalation.
-        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn child");
+            let birth = Birth::of(child.id()).expect("child birth");
+            let exact = Arc::new(Exact::open(&birth).expect("open child").expect("exact"));
             let (engine_stream, _exec_stream) = platform::ipc::pair().expect("ipc pair");
             let writer = Arc::new(Mutex::new(engine_stream));
             let line = Line(Arc::downgrade(&writer));
             let line_lock = Arc::new(OnceLock::new());
             let _ = line_lock.set(line);
 
-            let old_heard = Instant::now() - Duration::from_secs(6);
             let cancellation = Cancellation {
                 enabled: Arc::new(Mutex::new(true)),
-                exact: Arc::clone(&exact),
-                serving: Arc::new(Mutex::new("req-reset-heard".into())),
-                killed: Arc::new(AtomicBool::new(false)),
-                line: line_lock,
-                stopping: Arc::new(Mutex::new(Stopping {
-                    request: "req-reset-heard".into(),
-                    stepped: false,
-                    asked: false,
-                    asked_at: None,
-                    since: 0,
-                    heard: Some(old_heard),
-                    longest: Duration::from_millis(10),
-                })),
-                lane_attached: true,
-                immediate_kill_on_cancel: Arc::default(),
-            };
-
-            cancellation.cancel("req-reset-heard").expect("cancel ok");
-            {
-                let st = cancellation.stopping.lock().unwrap();
-                let asked_at = st.asked_at.expect("asked_at stamped");
-                let heard = st.heard.expect("heard stamped");
-                assert!(
-                    heard >= asked_at,
-                    "cancel() must reset stopping.heard to >= asked_at (not keep 6s-old pre-cancel heard)"
-                );
-            }
-            *cancellation.stopping.lock().unwrap() = Stopping::default();
-            drop(writer);
-        }
-    }
-
-    #[test]
-    fn cancellation_watch_escalates_with_long_step_and_continuous_non_step_frames() {
-        let birth = Birth::own().expect("own birth");
-        let exact = Arc::new(Exact::open(&birth).expect("open own").expect("exact"));
-
-        // Case A: `stopping.longest = 300s` + continuous non-step frames arriving every 20ms after
-        // cancel -> `watch_with_bounds` MUST still escalate to `kill()` within `max_grace`.
-        {
-            let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
-            let writer = Arc::new(Mutex::new(engine_stream));
-            let line = Line(Arc::downgrade(&writer));
-            let line_lock = Arc::new(OnceLock::new());
-            let _ = line_lock.set(line);
-
-            let cancellation = Cancellation {
-                enabled: Arc::new(Mutex::new(true)),
-                exact: Arc::clone(&exact),
+                exact,
                 serving: Arc::new(Mutex::new("req-bounded".into())),
                 killed: Arc::new(AtomicBool::new(false)),
                 line: line_lock,
@@ -2679,7 +2188,6 @@ mod tests {
                     heard: Some(Instant::now()),
                     longest: Duration::from_secs(300),
                 })),
-                lane_attached: true,
                 immediate_kill_on_cancel: Arc::default(),
             };
 
@@ -2717,33 +2225,15 @@ mod tests {
                 elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(2),
                 "expected bounded wall-clock escalation around 250ms, took {elapsed:?}"
             );
-
-            // `kill()` on a lane-attached Cancellation sends a final Cancel and shuts down the
-            // lane stream (EOF) without killing the process.
-            let mut saw_cancel = false;
-            let mut saw_eof = false;
-            for _ in 0..4 {
-                match executor_api::read_frame(&mut exec_stream) {
-                    Ok(Some(raw)) => {
-                        if let Ok(Command::Cancel(c)) = Command::decode(&raw) {
-                            if c.request_id == "req-bounded" {
-                                saw_cancel = true;
-                            }
-                        }
-                    }
-                    Ok(None) | Err(_) => {
-                        saw_eof = true;
-                        break;
-                    }
-                }
-            }
-            assert!(saw_cancel, "lane_attached kill must emit final Cancel");
-            assert!(saw_eof, "lane_attached kill must shut down the lane stream");
+            let status = child.wait().expect("reap killed child");
+            assert!(!status.success(), "escalated kill must terminate child process");
             drop(writer);
         }
 
         // Case B: `Cancellation::cancel` records `asked_at` and sends cooperative `Command::Cancel`.
         {
+            let birth = Birth::own().expect("own birth");
+            let exact = Arc::new(Exact::open(&birth).expect("open own").expect("exact"));
             let (engine_stream, mut exec_stream) = platform::ipc::pair().expect("ipc pair");
             let writer = Arc::new(Mutex::new(engine_stream));
             let line = Line(Arc::downgrade(&writer));
@@ -2752,7 +2242,7 @@ mod tests {
 
             let cancellation = Cancellation {
                 enabled: Arc::new(Mutex::new(true)),
-                exact: Arc::clone(&exact),
+                exact,
                 serving: Arc::new(Mutex::new("req-cancel-api".into())),
                 killed: Arc::new(AtomicBool::new(false)),
                 line: line_lock,
@@ -2765,7 +2255,6 @@ mod tests {
                     heard: Some(Instant::now()),
                     longest: Duration::from_secs(300),
                 })),
-                lane_attached: true,
                 immediate_kill_on_cancel: Arc::default(),
             };
 
@@ -2781,13 +2270,12 @@ mod tests {
                 .expect("cancel frame");
             let cmd = Command::decode(&raw).expect("decode Cancel");
             assert!(matches!(cmd, Command::Cancel(c) if c.request_id == "req-cancel-api"));
-            // Mark finished so the spawned watch thread exits promptly.
             *cancellation.stopping.lock().unwrap() = Stopping::default();
             drop(writer);
         }
     }
 
-    fn lane_executor_for_exchange_test(request_id: &str) -> (DeviceExecutor, LocalStream) {
+    fn test_executor_for_exchange(request_id: &str) -> (DeviceExecutor, LocalStream) {
         let birth = Birth::own().expect("own birth");
         let exact = Exact::open(&birth).expect("open own").expect("exact");
         let cancel_exact = Arc::new(exact.try_clone().expect("clone exact"));
@@ -2803,21 +2291,16 @@ mod tests {
             killed: Arc::new(AtomicBool::new(false)),
             line: line_lock,
             stopping: Arc::new(Mutex::new(Stopping::default())),
-            lane_attached: true,
             immediate_kill_on_cancel: Arc::default(),
         };
         let executor = DeviceExecutor {
             child: None,
-            lane_attached: true,
-            lane_streams: LaneStreamRegistry::default(),
-            lane_registration: None,
             exact,
             stream: engine_stream,
             writer,
             birth,
             hello: Hello::default(),
             root: PathBuf::new(),
-            stderr_root: PathBuf::new(),
             socket: PathBuf::new(),
             _generation_hold: None,
             retained: vec![],
@@ -2826,6 +2309,7 @@ mod tests {
             call_log: None,
             memo: None,
             lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+            event_sink: None,
             ephemeral_logs: false,
         };
         (executor, exec_stream)
@@ -2852,14 +2336,10 @@ mod tests {
             killed: Arc::new(AtomicBool::new(false)),
             line: line_lock,
             stopping: Arc::new(Mutex::new(Stopping::default())),
-            lane_attached: false,
             immediate_kill_on_cancel: Arc::new(AtomicBool::new(immediate_kill_on_cancel)),
         };
         let executor = DeviceExecutor {
             child: Some(child),
-            lane_attached: false,
-            lane_streams: LaneStreamRegistry::default(),
-            lane_registration: None,
             exact,
             stream: engine_stream,
             writer,
@@ -2869,7 +2349,6 @@ mod tests {
                 ..Hello::default()
             },
             root: PathBuf::new(),
-            stderr_root: PathBuf::new(),
             socket: PathBuf::new(),
             _generation_hold: None,
             retained: vec![],
@@ -2878,14 +2357,58 @@ mod tests {
             call_log: None,
             memo: None,
             lookahead: Arc::new(Mutex::new(LookaheadState::default())),
+            event_sink: None,
             ephemeral_logs: false,
         };
         (executor, exec_stream)
     }
 
     #[test]
+    fn exchange_delivers_unsolicited_option_b_events_to_sink_and_services() {
+        struct EventRecorder(Vec<Event>);
+        impl Services for EventRecorder {
+            fn event(&mut self, frame: &Frame) {
+                if let Some(ev) = frame.event {
+                    self.0.push(ev);
+                }
+            }
+        }
+        let (mut executor, mut exec_stream) = test_executor_for_exchange("req-events");
+        let sink_seen = Arc::new(Mutex::new(Vec::<Event>::new()));
+        let sink_clone = Arc::clone(&sink_seen);
+        executor.set_event_sink(Some(Arc::new(move |frame| {
+            if let Some(ev) = frame.event {
+                sink_clone.lock().unwrap().push(ev);
+            }
+        })));
+        let cmd = Command::Map(Map {
+            request_id: "req-events".into(),
+            ..Map::default()
+        });
+        let peer = std::thread::spawn(move || {
+            let _ = executor_api::read_frame(&mut exec_stream).expect("read command");
+            for ev in [
+                serde_json::json!({ "event": "residency_report", "gpu_residency": [{ "gpu": "GPU-0", "local_ordinal": 0, "worker_incarnation": 1, "nvml_free_bytes": 1000 }] }),
+                serde_json::json!({ "event": "nccl_comm_ready", "comm_id": 7, "comm_generation": 1, "gang_gpus": ["GPU-0", "GPU-1"], "gpu_uuid": "GPU-0", "worker_incarnation": 1 }),
+                serde_json::json!({ "event": "nccl_init_failed", "comm_id": 8, "comm_generation": 2, "gang_gpus": ["GPU-0", "GPU-1"], "gpu_uuid": "GPU-0", "worker_incarnation": 1, "detail": "timeout" }),
+            ] {
+                seam::write_body(&mut exec_stream, &serde_json::to_vec(&ev).unwrap()).unwrap();
+            }
+            let reply = serde_json::json!({ "reply": "map", "request_id": "req-events", "ok": true });
+            seam::write_body(&mut exec_stream, &serde_json::to_vec(&reply).unwrap()).unwrap();
+        });
+        let mut recorder = EventRecorder(Vec::new());
+        let reply = executor.command(&cmd, &mut recorder).expect("command ok");
+        peer.join().unwrap();
+        assert!(reply.ok);
+        let expected = vec![Event::ResidencyReport, Event::NcclCommReady, Event::NcclInitFailed];
+        assert_eq!(recorder.0, expected);
+        assert_eq!(*sink_seen.lock().unwrap(), expected);
+    }
+
+    #[test]
     fn exchange_never_kills_progressing_executor_without_silence_clock() {
-        let (mut executor, mut exec_stream) = lane_executor_for_exchange_test("req-progress");
+        let (mut executor, mut exec_stream) = test_executor_for_exchange("req-progress");
         let cmd = Command::Map(Map {
             request_id: "req-progress".into(),
             ..Map::default()
@@ -3087,33 +2610,8 @@ mod tests {
     }
 
     #[test]
-    fn lane_end_with_grace_bounds_hung_lane_and_unregisters() {
-        let (mut executor, _hung_peer) = lane_executor_for_exchange_test("req-hung-lane");
-        let registry = LaneStreamRegistry::default();
-        let token = registry.register(executor.stream.try_clone().expect("clone stream"));
-        executor.lane_registration = Some((registry.clone(), token));
-        assert_eq!(registry.len(), 1);
-
-        let started = Instant::now();
-        let err = executor
-            .terminate_gracefully(Duration::from_millis(150))
-            .expect_err("hung lane that never emits Event::Quiesced or EOF must time out");
-        let elapsed = started.elapsed();
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(
-            elapsed < Duration::from_secs(2),
-            "end_with_grace must stay bounded by grace instead of looping forever (elapsed {elapsed:?})"
-        );
-        assert_eq!(
-            registry.len(),
-            0,
-            "lane_registration must still be unregistered when quiesce times out"
-        );
-    }
-
-    #[test]
     fn lookahead_offer_records_private_project_scope() {
-        let (executor, mut peer_stream) = lane_executor_for_exchange_test("req-public-active");
+        let (executor, mut peer_stream) = test_executor_for_exchange("req-public-active");
         let lookahead = executor.lookahead();
         let active_key = crate::sealed_vault::RunKey::unscoped("req-public-active");
         let _invoking = lookahead.invoking(active_key.clone());
@@ -3140,7 +2638,7 @@ mod tests {
 
     #[test]
     fn lookahead_current_is_scope_qualified_and_keeps_wire_id_guard() {
-        let (executor, _peer) = lane_executor_for_exchange_test("1");
+        let (executor, _peer) = test_executor_for_exchange("1");
         let ahead = executor.lookahead();
         assert_eq!(ahead.current(), None);
         assert!(!ahead.active());

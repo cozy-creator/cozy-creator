@@ -101,12 +101,17 @@ impl Pool {
     /// weights from disk). Once every active GPU call has stepped, the disk is free to pre-stage
     /// the next queued job's weights in parallel with active GPU denoising.
     pub(super) fn active_gpu_loading(&self) -> bool {
-        let lanes = self.lanes.lock().unwrap();
+        let active: BTreeSet<RunKey> = self
+            .scheduler
+            .gpu_occupancy()
+            .into_iter()
+            .filter_map(|o| o.busy.then_some(o.run_key).flatten())
+            .collect();
         let mut calls = self.prewarm.calls.lock().unwrap();
         // A run off any GPU here (a CPU call's) is no one's to keep.
-        calls.stepped.retain(|key| lanes.contains_key(key));
-        calls.invoked.retain(|key| lanes.contains_key(key));
-        lanes.keys().any(|key| !calls.stepped.contains(key))
+        calls.stepped.retain(|key| active.contains(key));
+        calls.invoked.retain(|key| active.contains(key));
+        active.iter().any(|key| !calls.stepped.contains(key))
     }
 
     /// Overlapped next-model staging (Owner decision 2026-12-10, P1 #4): while the active GPU job
@@ -251,7 +256,11 @@ impl Pool {
         let Some(prev) = self.prewarm.queued_prewarm.lock().unwrap().take() else {
             return;
         };
-        let handed_over = self.lanes.lock().unwrap().contains_key(&prev.run_key)
+        let handed_over = self
+            .scheduler
+            .gpu_occupancy()
+            .iter()
+            .any(|o| o.busy && o.run_key.as_ref() == Some(&prev.run_key))
             || engine
                 .get_in_scope(&prev.run_key)
                 .is_ok_and(|now| now.state == State::Running && now.cancel_actor.is_none());
@@ -281,27 +290,24 @@ impl Pool {
         active_loading: bool,
     ) {
         let already_warm_gpu = self.level(&plan.construction) == Some(Level::Gpu);
-        // Find a live unified active leader matching `plan.executor` that advertises `prewarms`.
-        let candidate = {
-            let leaders = self.leaders.lock().unwrap();
-            let lane_leaders = self.lane_leaders.lock().unwrap();
-            leaders
-                .values()
-                .chain(lane_leaders.values())
-                .filter(|leader| {
-                    leader.env == plan.executor
-                        && !leader.birth.ended().unwrap_or(true)
-                        && leader.prewarm.is_some()
-                        && leader.lookahead.as_ref().is_some_and(device_executor::Lookahead::active)
+        // Find a live busy permanent Option B `cozy-runtime` worker advertising `prewarms`.
+        let occupancy = self.scheduler.gpu_occupancy();
+        let candidate = if plan.executor.starts_with("env-strassen-") {
+            occupancy
+                .iter()
+                .filter(|occ| occ.busy && occ.worker_pid.is_some())
+                .find_map(|occ| {
+                    let (pid, ord, line) = self.scheduler.active_worker_line(&occ.gpu)?;
+                    Some((pid, ord as usize, line))
                 })
-                .min_by_key(|leader| leader.start)
-                .map(|leader| (leader.birth.pid, leader.start, leader.prewarm.clone().unwrap()))
+        } else {
+            None
         };
 
         let Some((pid, start, line)) = candidate else {
             // Codex §8: During the brief handover window after Model A finishes `Invoke`
-            // (`lookahead.active() == false`) and before Model B begins executing, keep a matching
-            // prewarm alive while its leader process is still running.
+            // and before Model B begins executing, keep a matching prewarm alive while its
+            // permanent worker process is still alive on that GPU.
             let prev_match = {
                 let slot = self.prewarm.queued_prewarm.lock().unwrap();
                 slot.as_ref()
@@ -309,13 +315,9 @@ impl Pool {
                     .map(|prev| (prev.pid, prev.start))
             };
             let leader_alive = prev_match.is_some_and(|(prev_pid, prev_start)| {
-                let leaders = self.leaders.lock().unwrap();
-                let lane_leaders = self.lane_leaders.lock().unwrap();
-                leaders.values().chain(lane_leaders.values()).any(|l| {
-                    l.birth.pid == prev_pid
-                        && l.start == prev_start
-                        && !l.birth.ended().unwrap_or(true)
-                })
+                occupancy
+                    .iter()
+                    .any(|o| o.worker_pid == Some(prev_pid) && o.ordinal as usize == prev_start)
             });
             if !leader_alive {
                 self.cancel_queued_prewarm();
