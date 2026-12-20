@@ -1000,6 +1000,10 @@ impl Drop for Permit {
 }
 
 impl Permit {
+    pub(crate) fn is_shared_interactive(&self) -> bool {
+        self.shared_interactive
+    }
+
     pub(crate) fn hint(&mut self) {
         if self.hint {
             return;
