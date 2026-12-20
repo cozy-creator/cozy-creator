@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -249,6 +250,12 @@ pub struct DryRunTape {
     pub ops: Vec<TapeOp>,
     pub transfers: Vec<TransferDescriptor>,
     pub persistent_bytes: u64,
+    /// In-step persistent mapping delta recorded AFTER `StepCtx::begin_step()` (`Some(bytes)` on
+    /// `Engine::dry_run` tapes; `None` on manually synthesized test tapes that only set
+    /// [`Self::persistent_bytes`]). Keeps Stage-2 admission reserving full [`Self::persistent_bytes`]
+    /// while [`StepVerifier`] compares like-for-like in-step persistent deltas (`cr-415` N2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_persistent_delta_bytes: Option<u64>,
     pub graph_cost_bytes: u64,
     pub collective_bytes_per_rank: Vec<u64>,
     /// Immediate arena-boundary scratch allocation and release timeline decoupled from op markers.
@@ -266,6 +273,7 @@ impl DryRunTape {
             ops: Vec::new(),
             transfers: Vec::new(),
             persistent_bytes: 0,
+            step_persistent_delta_bytes: None,
             graph_cost_bytes: 0,
             collective_bytes_per_rank: Vec::new(),
             scratch_events: Vec::new(),
@@ -354,6 +362,10 @@ impl DryRunTape {
 
     pub fn set_persistent_bytes(&mut self, bytes: u64) {
         self.persistent_bytes = bytes;
+    }
+
+    pub fn set_step_persistent_delta_bytes(&mut self, bytes: u64) {
+        self.step_persistent_delta_bytes = Some(bytes);
     }
 
     pub fn set_graph_cost_bytes(&mut self, bytes: u64) {
@@ -894,10 +906,32 @@ impl FusionRule {
     }
 }
 
+/// Enforcement policy for live [`StepVerifier`] checks (`cr-415` N2).
+///
+/// Normal production user runs default to [`Self::ObserveOnly`] so benign plan drift logs
+/// structured telemetry, increments [`step_verifier_mismatch_count`], and records the mismatch
+/// on [`StepVerificationReport`] instead of aborting a runnable user render. Qualification runs,
+/// unit tests, `cozy-eval`, and GPU journeys use [`Self::Strict`] with zero relaxed tolerances.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepVerificationMode {
+    #[default]
+    ObserveOnly,
+    Strict,
+}
+
+static STEP_VERIFIER_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative live [`StepVerifier`] mismatches observed in this process (`cr-415` N2).
+#[inline]
+pub fn step_verifier_mismatch_count() -> u64 {
+    STEP_VERIFIER_MISMATCHES.load(Ordering::Relaxed)
+}
+
 /// Which memory limit (if any) was exceeded in a [`VerificationFailure`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum VerificationLimitKind { TotalBytes, ScratchBytes }
+pub enum VerificationLimitKind { TotalBytes, ScratchBytes, PersistentBytes }
 
 /// One real executed operation recorded live by [`crate::ctx::StepCtx`] into an attached [`StepVerifier`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -906,10 +940,11 @@ pub struct ObservedOp { pub op_name: String, pub output_bytes: u64, pub all_outp
 /// Structured failure returned on memory overshoot or structural op divergence (`cr-415`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
 #[error(
-    "step verification failed ({}): planned_bytes={planned_bytes}, observed_bytes={observed_bytes} (total={observed_total_bytes}/{planned_total_bytes}, scratch={observed_scratch_bytes}/{planned_scratch_bytes}){}",
+    "step verification failed ({}): planned_bytes={planned_bytes}, observed_bytes={observed_bytes} (total={observed_total_bytes}/{planned_total_bytes}, scratch={observed_scratch_bytes}/{planned_scratch_bytes}, persistent={observed_persistent_bytes}/{planned_persistent_bytes}){}",
     limit_kind.map_or("op_structure", |k| match k {
         VerificationLimitKind::TotalBytes => "total_bytes_exceeded",
         VerificationLimitKind::ScratchBytes => "scratch_bytes_exceeded",
+        VerificationLimitKind::PersistentBytes => "persistent_bytes_exceeded",
     }),
     op_mismatch.as_deref().map(|m| format!(", op_mismatch={m}")).unwrap_or_default()
 )]
@@ -921,6 +956,8 @@ pub struct VerificationFailure {
     #[serde(default)] pub observed_total_bytes: u64,
     #[serde(default)] pub planned_scratch_bytes: u64,
     #[serde(default)] pub observed_scratch_bytes: u64,
+    #[serde(default)] pub planned_persistent_bytes: u64,
+    #[serde(default)] pub observed_persistent_bytes: u64,
     pub op_mismatch: Option<String>,
 }
 
@@ -930,6 +967,7 @@ impl VerificationFailure {
             planned_bytes: 0, observed_bytes: 0, limit_kind: None,
             planned_total_bytes: 0, observed_total_bytes: 0,
             planned_scratch_bytes: 0, observed_scratch_bytes: 0,
+            planned_persistent_bytes: 0, observed_persistent_bytes: 0,
             op_mismatch: Some(msg.into()),
         }
     }
@@ -947,6 +985,22 @@ pub struct StepVerificationReport {
     pub observed_scratch_bytes: u64, pub observed_persistent_bytes: u64,
     pub observed_op_count: usize, pub expected_op_count: usize,
     pub observed_op_fingerprint: u64, pub expected_op_fingerprint: u64,
+    #[serde(default)]
+    pub mode: StepVerificationMode,
+    #[serde(default)]
+    pub schedule_step_index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mismatch: Option<VerificationFailure>,
+}
+
+impl StepVerificationReport {
+    /// True when the verified step matched both memory bounds and op structure cleanly.
+    #[inline]
+    pub fn is_clean(&self) -> bool { self.mismatch.is_none() }
+
+    /// True when [`StepVerificationMode::ObserveOnly`] recorded a non-fatal plan drift.
+    #[inline]
+    pub fn has_mismatch(&self) -> bool { self.mismatch.is_some() }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,17 +1033,30 @@ fn hash_op_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
 /// own ops or clamped peaks).
 #[derive(Debug, Clone)]
 pub struct StepVerifier {
-    planned_total_bytes: u64, planned_scratch_ceiling_bytes: u64,
+    mode: StepVerificationMode,
+    planned_total_bytes: u64,
+    planned_scratch_ceiling_bytes: u64,
+    planned_step_persistent_delta_bytes: u64,
     expected_ops: Vec<ExpectedOp>, expected_op_fingerprint: u64,
     dynamic_regions: Vec<LogicalDynamicRegion>,
     fusion_rules: Vec<FusionRule>,
     observed_ops: Vec<ObservedOp>, observed_scratch_peak_bytes: u64, baseline_scratch_hwm_bytes: u64,
-    baseline_varena_persistent_bytes: u64, observed_step_persistent_alloc_bytes: u64,
-    observed_varena_persistent_delta_peak_bytes: u64, step_index: u64,
+    baseline_engine_persistent_bytes: u64, observed_step_persistent_alloc_bytes: u64,
+    observed_engine_persistent_delta_peak_bytes: u64,
+    step_index: u64,
+    has_explicit_schedule_step: bool,
 }
 
 impl StepVerifier {
     pub fn new(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self { Self::for_rank(tape, plan, 0) }
+    /// Construct a production [`StepVerificationMode::ObserveOnly`] verifier for rank 0.
+    pub fn observe_only(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self {
+        Self::new(tape, plan).with_mode(StepVerificationMode::ObserveOnly)
+    }
+    /// Construct a production [`StepVerificationMode::ObserveOnly`] verifier for `rank`.
+    pub fn observe_only_for_rank(tape: &DryRunTape, plan: &DevicePrepPlan, rank: usize) -> Self {
+        Self::for_rank(tape, plan, rank).with_mode(StepVerificationMode::ObserveOnly)
+    }
     pub fn for_rank(tape: &DryRunTape, plan: &DevicePrepPlan, rank: usize) -> Self {
         let mut expected_ops = Vec::<ExpectedOp>::new();
         let mut raw_to_logical = Vec::with_capacity(tape.ops.len() + 1);
@@ -1033,16 +1100,46 @@ impl StepVerifier {
         }
 
         let expected_op_fingerprint = hash_op_names(expected_ops.iter().map(|o| o.op_name.as_str()));
-        let planned_total_bytes = plan.per_rank_total_bytes.get(rank).copied().unwrap_or_else(|| plan.max_rank_peak_bytes());
         let planned_scratch_ceiling_bytes = plan.activation_peak_bytes.saturating_add(plan.dynamic_bound_peak_bytes);
+        let planned_step_persistent_delta_bytes = match tape.step_persistent_delta_bytes {
+            Some(delta) => round_up_vmm_page(delta),
+            None => plan.persistent_state_bytes,
+        };
+        let rank_total = plan.per_rank_total_bytes.get(rank).copied().unwrap_or_else(|| plan.max_rank_peak_bytes());
+        // Replace pre-step persistent state with the tape's in-step persistent delta so live
+        // in-step verification compares like-for-like without padding from pre-allocated buffers.
+        let planned_total_bytes = rank_total
+            .saturating_sub(plan.persistent_state_bytes)
+            .saturating_add(planned_step_persistent_delta_bytes);
         Self {
-            planned_total_bytes, planned_scratch_ceiling_bytes, expected_ops, expected_op_fingerprint,
+            mode: StepVerificationMode::Strict,
+            planned_total_bytes,
+            planned_scratch_ceiling_bytes,
+            planned_step_persistent_delta_bytes,
+            expected_ops, expected_op_fingerprint,
             dynamic_regions, fusion_rules: Vec::new(), observed_ops: Vec::new(),
             observed_scratch_peak_bytes: 0, baseline_scratch_hwm_bytes: 0,
-            baseline_varena_persistent_bytes: 0, observed_step_persistent_alloc_bytes: 0,
-            observed_varena_persistent_delta_peak_bytes: 0, step_index: 0,
+            baseline_engine_persistent_bytes: 0, observed_step_persistent_alloc_bytes: 0,
+            observed_engine_persistent_delta_peak_bytes: 0,
+            step_index: 0,
+            has_explicit_schedule_step: false,
         }
     }
+
+    /// Configure enforcement mode ([`StepVerificationMode::ObserveOnly`] vs [`StepVerificationMode::Strict`]).
+    pub fn with_mode(mut self, mode: StepVerificationMode) -> Self { self.mode = mode; self }
+    pub fn set_mode(&mut self, mode: StepVerificationMode) { self.mode = mode; }
+    #[inline] pub fn mode(&self) -> StepVerificationMode { self.mode }
+
+    /// Pin this verifier to the request's actual 0-based schedule step index (`0..N`) so warm
+    /// `StepCtx` reuse across requests never confuses lifetime `begin_step` counts with a
+    /// [`DynamicBound::RegimeTransition`] threshold (`cr-415` N2).
+    pub fn with_schedule_step(mut self, schedule_step: u64) -> Self {
+        self.step_index = schedule_step;
+        self.has_explicit_schedule_step = true;
+        self
+    }
+    #[inline] pub fn schedule_step(&self) -> u64 { self.step_index }
 
     /// Register an explicit ordered fusion rule (`planned_ops -> fused_ops`); empty sides ignored.
     pub fn with_fusion_rule(mut self, rule: FusionRule) -> Self {
@@ -1061,25 +1158,71 @@ impl StepVerifier {
     }
     #[inline] pub fn observed_ops(&self) -> &[ObservedOp] { &self.observed_ops }
     #[inline] pub fn planned_bytes(&self) -> u64 { self.planned_total_bytes }
-    pub(crate) fn bind_baselines(&mut self, step: u64, cursor: usize, hwm: usize, varena_p: u64) {
-        self.step_index = step;
+    #[inline] pub fn planned_scratch_bytes(&self) -> u64 { self.planned_scratch_ceiling_bytes }
+    #[inline] pub fn planned_step_persistent_delta_bytes(&self) -> u64 { self.planned_step_persistent_delta_bytes }
+    pub(crate) fn bind_baselines(
+        &mut self,
+        fallback_step: u64,
+        explicit_schedule_step: Option<u64>,
+        cursor: usize,
+        hwm: usize,
+        engine_p: u64,
+    ) {
+        if !self.has_explicit_schedule_step {
+            if let Some(s) = explicit_schedule_step {
+                self.step_index = s;
+                self.has_explicit_schedule_step = true;
+            } else {
+                self.step_index = fallback_step;
+            }
+        }
         self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(cursor as u64);
         self.baseline_scratch_hwm_bytes = hwm as u64;
-        self.baseline_varena_persistent_bytes = varena_p;
+        self.baseline_engine_persistent_bytes = engine_p;
     }
-    pub(crate) fn observe_step_index(&mut self, step: u64) { self.step_index = step; }
+    pub(crate) fn on_begin_step(
+        &mut self,
+        ctx_step: u64,
+        explicit_schedule_step: Option<u64>,
+        hwm: usize,
+        engine_p: u64,
+    ) {
+        if let Some(s) = explicit_schedule_step {
+            self.step_index = s;
+            self.has_explicit_schedule_step = true;
+        } else if !self.has_explicit_schedule_step {
+            self.step_index = ctx_step;
+        }
+        // If `attach_step_verifier` ran before `begin_step` (with zero ops recorded yet),
+        // snap clean step-start baselines so pre-step setup allocations match `dry_run_begin_step`.
+        if self.observed_ops.is_empty() {
+            self.observed_scratch_peak_bytes = 0;
+            self.baseline_scratch_hwm_bytes = hwm as u64;
+            self.baseline_engine_persistent_bytes = engine_p;
+            self.observed_step_persistent_alloc_bytes = 0;
+            self.observed_engine_persistent_delta_peak_bytes = 0;
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn observe_step_index(&mut self, step: u64) {
+        if !self.has_explicit_schedule_step {
+            self.step_index = step;
+        }
+    }
     pub(crate) fn observe_scratch_cursor(&mut self, cursor: usize) { self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(cursor as u64); }
-    pub(crate) fn observe_persistent_alloc(&mut self, bytes: u64, varena_p: u64) {
+    pub(crate) fn observe_persistent_alloc(&mut self, bytes: u64, engine_p: u64) {
         self.observed_step_persistent_alloc_bytes = self.observed_step_persistent_alloc_bytes.saturating_add(bytes);
-        self.observe_varena_persistent(varena_p);
+        self.observe_engine_persistent(engine_p);
     }
-    pub(crate) fn observe_varena_persistent(&mut self, varena_p: u64) {
-        self.observed_varena_persistent_delta_peak_bytes = self.observed_varena_persistent_delta_peak_bytes.max(varena_p.saturating_sub(self.baseline_varena_persistent_bytes));
+    pub(crate) fn observe_engine_persistent(&mut self, engine_p: u64) {
+        self.observed_engine_persistent_delta_peak_bytes = self
+            .observed_engine_persistent_delta_peak_bytes
+            .max(engine_p.saturating_sub(self.baseline_engine_persistent_bytes));
     }
-    pub(crate) fn record_live_op(&mut self, op_name: &str, output_bytes: u64, all_pers: bool, cursor: usize, varena_p: u64) {
+    pub(crate) fn record_live_op(&mut self, op_name: &str, output_bytes: u64, all_pers: bool, cursor: usize, engine_p: u64) {
         self.observed_ops.push(ObservedOp { op_name: op_name.to_owned(), output_bytes, all_outputs_persistent: all_pers });
         self.observe_scratch_cursor(cursor);
-        self.observe_varena_persistent(varena_p);
+        self.observe_engine_persistent(engine_p);
     }
 
     fn build_verify_segments(&self) -> (Vec<VerifySegment>, Vec<bool>, bool) {
@@ -1202,28 +1345,87 @@ impl StepVerifier {
         Some(best_err.map(|(_, _, m)| m).unwrap_or_else(|| format!("op count mismatch: planned {exp_total}, observed {obs_total}")))
     }
 
-    pub fn finish_with_observed(&mut self, scratch_hwm: u64, varena_p: u64) -> std::result::Result<StepVerificationReport, VerificationFailure> {
+    pub fn finish_with_observed(&mut self, scratch_hwm: u64, engine_p: u64) -> std::result::Result<StepVerificationReport, VerificationFailure> {
         if scratch_hwm > self.baseline_scratch_hwm_bytes { self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(scratch_hwm); }
-        self.observe_varena_persistent(varena_p);
+        self.observe_engine_persistent(engine_p);
         let observed_scratch = self.observed_scratch_peak_bytes;
-        let observed_persistent = self.observed_step_persistent_alloc_bytes.max(self.observed_varena_persistent_delta_peak_bytes);
+        let observed_persistent = self
+            .observed_step_persistent_alloc_bytes
+            .max(self.observed_engine_persistent_delta_peak_bytes);
         let observed_total = observed_scratch.saturating_add(observed_persistent);
         let observed_fp = hash_op_names(self.observed_ops.iter().map(|o| o.op_name.as_str()));
         let op_mismatch = self.verify_op_structure(observed_fp);
-        let fail = |limit_kind, planned_bytes, observed_bytes, op_mismatch| Err(VerificationFailure {
+        let mk_failure = |limit_kind, planned_bytes, observed_bytes, op_mismatch| VerificationFailure {
             planned_bytes, observed_bytes, limit_kind,
             planned_total_bytes: self.planned_total_bytes, observed_total_bytes: observed_total,
             planned_scratch_bytes: self.planned_scratch_ceiling_bytes, observed_scratch_bytes: observed_scratch,
+            planned_persistent_bytes: self.planned_step_persistent_delta_bytes, observed_persistent_bytes: observed_persistent,
             op_mismatch,
-        });
-        if observed_total > self.planned_total_bytes { return fail(Some(VerificationLimitKind::TotalBytes), self.planned_total_bytes, observed_total, op_mismatch); }
-        if observed_scratch > self.planned_scratch_ceiling_bytes { return fail(Some(VerificationLimitKind::ScratchBytes), self.planned_scratch_ceiling_bytes, observed_scratch, op_mismatch); }
-        if op_mismatch.is_some() { return fail(None, self.planned_total_bytes, observed_total, op_mismatch); }
+        };
+        let failure = if observed_total > self.planned_total_bytes {
+            Some(mk_failure(Some(VerificationLimitKind::TotalBytes), self.planned_total_bytes, observed_total, op_mismatch))
+        } else if observed_scratch > self.planned_scratch_ceiling_bytes {
+            Some(mk_failure(Some(VerificationLimitKind::ScratchBytes), self.planned_scratch_ceiling_bytes, observed_scratch, op_mismatch))
+        } else if observed_persistent > self.planned_step_persistent_delta_bytes {
+            Some(mk_failure(Some(VerificationLimitKind::PersistentBytes), self.planned_step_persistent_delta_bytes, observed_persistent, op_mismatch))
+        } else if op_mismatch.is_some() {
+            Some(mk_failure(None, self.planned_total_bytes, observed_total, op_mismatch))
+        } else {
+            None
+        };
+        if let Some(fail) = failure {
+            let total_mismatches = STEP_VERIFIER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                target: "strassen::step_verifier",
+                mode = ?self.mode,
+                schedule_step = self.step_index,
+                limit_kind = ?fail.limit_kind,
+                planned_bytes = fail.planned_bytes,
+                observed_bytes = fail.observed_bytes,
+                planned_total_bytes = fail.planned_total_bytes,
+                observed_total_bytes = fail.observed_total_bytes,
+                planned_scratch_bytes = fail.planned_scratch_bytes,
+                observed_scratch_bytes = fail.observed_scratch_bytes,
+                planned_persistent_bytes = fail.planned_persistent_bytes,
+                observed_persistent_bytes = fail.observed_persistent_bytes,
+                observed_op_count = self.observed_ops.len(),
+                expected_op_count = self.expected_ops.len(),
+                op_mismatch = ?fail.op_mismatch,
+                total_mismatches,
+                "StepVerifier observed plan drift"
+            );
+            return match self.mode {
+                StepVerificationMode::Strict => Err(fail),
+                StepVerificationMode::ObserveOnly => Ok(StepVerificationReport {
+                    planned_bytes: self.planned_total_bytes, observed_bytes: observed_total,
+                    observed_scratch_bytes: observed_scratch, observed_persistent_bytes: observed_persistent,
+                    observed_op_count: self.observed_ops.len(), expected_op_count: self.expected_ops.len(),
+                    observed_op_fingerprint: observed_fp, expected_op_fingerprint: self.expected_op_fingerprint,
+                    mode: self.mode,
+                    schedule_step_index: self.step_index,
+                    mismatch: Some(fail),
+                }),
+            };
+        }
+        tracing::debug!(
+            target: "strassen::step_verifier",
+            mode = ?self.mode,
+            schedule_step = self.step_index,
+            planned_bytes = self.planned_total_bytes,
+            observed_bytes = observed_total,
+            observed_scratch_bytes = observed_scratch,
+            observed_persistent_bytes = observed_persistent,
+            observed_op_count = self.observed_ops.len(),
+            "StepVerifier passed cleanly"
+        );
         Ok(StepVerificationReport {
             planned_bytes: self.planned_total_bytes, observed_bytes: observed_total,
             observed_scratch_bytes: observed_scratch, observed_persistent_bytes: observed_persistent,
             observed_op_count: self.observed_ops.len(), expected_op_count: self.expected_ops.len(),
             observed_op_fingerprint: observed_fp, expected_op_fingerprint: self.expected_op_fingerprint,
+            mode: self.mode,
+            schedule_step_index: self.step_index,
+            mismatch: None,
         })
     }
 }
@@ -1612,5 +1814,53 @@ mod tests {
         let err = run(&[("rms_norm", 2 * MIB), ("linear_quant_evt", 2 * MIB), ("silu", 2 * MIB)], plan.max_rank_peak_bytes() + MIB).unwrap_err();
         assert_eq!(err.limit_kind, Some(VerificationLimitKind::TotalBytes));
         assert!(err.to_string().contains("total_bytes_exceeded"));
+    }
+
+    #[test]
+    fn step_verifier_observe_only_vs_strict_and_step_persistent_delta_enforcement() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(StepVerificationMode::default(), StepVerificationMode::ObserveOnly);
+        let mut tape = DryRunTape::new("policy-and-delta");
+        tape.record_op(TapeOp::new("rms_norm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        tape.set_persistent_bytes(16 * MIB); // Pre-step persistent state (packed_hidden, rope, etc.)
+        tape.set_step_persistent_delta_bytes(0); // Zero in-step persistent allocations expected
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        assert_eq!(plan.persistent_state_bytes, 16 * MIB);
+
+        // In-step verifier ceiling MUST NOT include 16 MiB pre-step persistent padding!
+        let base_v = StepVerifier::new(&tape, &plan);
+        assert_eq!(base_v.planned_step_persistent_delta_bytes(), 0);
+        assert_eq!(base_v.planned_bytes(), plan.activation_peak_bytes);
+
+        // Unexpected in-step persistent delta fails Strict with PersistentBytes, even when total fits.
+        let before_count = step_verifier_mismatch_count();
+        let mut strict_pers = StepVerifier::new(&tape, &plan).with_schedule_step(0);
+        strict_pers.record_op("rms_norm", 2 * MIB);
+        strict_pers.observe_persistent_alloc(MIB, MIB);
+        let err = strict_pers.finish_with_observed(MIB, MIB).unwrap_err();
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
+        assert_eq!((err.planned_persistent_bytes, err.observed_persistent_bytes), (0, MIB));
+        assert!(err.to_string().contains("persistent_bytes_exceeded"));
+        assert!(step_verifier_mismatch_count() > before_count);
+
+        // ObserveOnly records mismatch & increments mismatch counter without aborting the run!
+        let before_obs = step_verifier_mismatch_count();
+        let mut obs = StepVerifier::observe_only(&tape, &plan).with_schedule_step(0);
+        obs.record_op("wrong_op", 2 * MIB);
+        let report = obs
+            .finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0)
+            .expect("ObserveOnly mode must report drift without failing the step");
+        assert_eq!(report.mode, StepVerificationMode::ObserveOnly);
+        assert_eq!(report.schedule_step_index, 0);
+        assert!(report.has_mismatch() && !report.is_clean());
+        let fail = report.mismatch.as_ref().expect("recorded failure");
+        assert_eq!(fail.limit_kind, Some(VerificationLimitKind::TotalBytes));
+        assert!(fail.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
+        assert!(step_verifier_mismatch_count() > before_obs);
+
+        // Strict mode on the exact same drift MUST hard-fail.
+        let mut strict = StepVerifier::new(&tape, &plan).with_schedule_step(0);
+        strict.record_op("wrong_op", 2 * MIB);
+        assert!(strict.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0).is_err());
     }
 }
