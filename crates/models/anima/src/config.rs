@@ -10,8 +10,8 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
-use strassen::tensor::DType;
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver};
+use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
@@ -815,10 +815,9 @@ pub fn resolve_anima_size(
     Ok((w, h))
 }
 
-/// Build a Stage-1 [`DryRunTape`] for one Anima `CosmosTransformer3DModel` denoise step,
-/// explicitly modeling Anima's step-4 batch-1 -> batch-2 CFG interval transition
-/// (`DynamicBound::RegimeTransition`, `cr-415` D1) so VRAM planning always accounts for the
-/// `B = 2` batched CFG regime from step 0.
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
+/// [`crate::model::CosmosTransformer3DModel::dry_run_step`] on `Engine::dry_run`, declaring
+/// Anima's step-4 batch-1 -> batch-2 CFG regime transition (`DynamicBound::RegimeTransition`).
 pub fn build_anima_step_tape(
     cfg: &AnimaConfig,
     batch: u32,
@@ -828,76 +827,50 @@ pub fn build_anima_step_tape(
     cfg_interval_start: f64,
     total_steps: usize,
 ) -> DryRunTape {
-    let b = batch.max(1) as usize;
-    let img_tokens = ((height.div_ceil(ANIMA_PATCH_PX)) as usize)
-        .saturating_mul((width.div_ceil(ANIMA_PATCH_PX)) as usize)
-        .max(1);
-    let txt_tokens = (text_tokens as usize).max(ANIMA_MIN_CONDITIONER_SEQ_LEN);
-    let b_img = b.saturating_mul(img_tokens);
-    let b_txt = b.saturating_mul(txt_tokens);
-    let d = cfg.hidden_size();
-    let ff = cfg.ff_inner_dim();
-
-    // Canonical step-4 transition (`int(0.15 * 30) == 4`) from `B = 1` unguided to `B = 2`
-    // batched `[cond, uncond]` CFG.
-    let transition_step = ((cfg_interval_start.clamp(0.0, 1.0)) * (total_steps.max(1) as f64)) as usize;
-    let extra_b2_act_bytes = (img_tokens as u64)
-        .saturating_mul((4 * d + 2 * ff) as u64)
-        .saturating_mul(2)
-        .saturating_add(
-            (txt_tokens as u64)
-                .saturating_mul((3 * d) as u64)
-                .saturating_mul(2),
-        );
-
-    let mut tape = DryRunTape::new("anima_cosmos_block_step");
-    tape.record_op(
-        TapeOp::new(
-            "self_attn_qkv_rope3d",
-            vec![vec![b_img, d]],
-            vec![vec![b_img, d], vec![b_img, d], vec![b_img, d]],
-            DType::Bf16,
-        )
-        .with_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: "batched_cfg_b2".into(),
-            transition_step,
-            worst_case_batch: 2,
-            extra_bytes: extra_b2_act_bytes,
+    let transition_step =
+        ((cfg_interval_start.clamp(0.0, 1.0)) * (total_steps.max(1) as f64)) as usize;
+    let b = batch.max(1);
+    let record_for_batch = |eff_batch: u32, extra_b2: Option<u64>| {
+        strassen_model::record_dry_run_tape("anima", strassen::SmArch::Sm89, 1, 0, |ctx| {
+            let loader = WeightLoader::synthetic_on(
+                std::sync::Arc::clone(ctx.engine()),
+                QuantLane::Bf16,
+                0,
+            )
+            .with_vram_budget(u64::MAX, 0);
+            if let Some(extra_bytes) = extra_b2 {
+                ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+                    regime_name: "batched_cfg_b2".into(),
+                    transition_step,
+                    worst_case_batch: 2,
+                    extra_bytes,
+                });
+            }
+            Ok(crate::model::CosmosTransformer3DModel::dry_run_step(
+                cfg,
+                ctx,
+                eff_batch,
+                height,
+                width,
+                text_tokens,
+                &loader,
+            )?)
         })
-        .with_release_after(2),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "cross_attn_text",
-            vec![vec![b_img, d], vec![b_txt, cfg.text_embed_dim]],
-            vec![vec![b_img, d], vec![b_txt, d], vec![b_txt, d]],
-            DType::Bf16,
-        )
-        .with_release_after(3),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "gelu_erf_ffn",
-            vec![vec![b_img, d]],
-            vec![vec![b_img, ff], vec![b_img, d]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
-
-    // Persistent FP32 latent `[1, C, H_lat, W_lat]` + B=2 BF16 staging + `[2, S_txt, D]` embeddings.
-    let lat_h = (height / 8).max(1) as u64;
-    let lat_w = (width / 8).max(1) as u64;
-    let latent_bytes = (cfg.in_channels as u64)
-        .saturating_mul(lat_h)
-        .saturating_mul(lat_w)
-        .saturating_mul(4 + 4); // FP32 latent + B=2 BF16 staging
-    let embeds_bytes = (2u64)
-        .saturating_mul(txt_tokens as u64)
-        .saturating_mul(cfg.text_embed_dim as u64)
-        .saturating_mul(2);
-    tape.set_persistent_bytes(latent_bytes.saturating_add(embeds_bytes));
-    tape
+        .expect("CosmosTransformer3DModel Engine::dry_run step")
+    };
+    let base_tape = record_for_batch(b, None);
+    let base_plan = DevicePrepPlan::prepare(&base_tape, &OfflineUnknownResolver, 1);
+    let b2_plan = if b < 2 {
+        let b2_tape = record_for_batch(2, None);
+        DevicePrepPlan::prepare(&b2_tape, &OfflineUnknownResolver, 1)
+    } else {
+        base_plan.clone()
+    };
+    let extra_bytes = b2_plan
+        .activation_peak_bytes
+        .saturating_sub(base_plan.activation_peak_bytes)
+        .max(base_plan.activation_peak_bytes);
+    record_for_batch(b, Some(extra_bytes))
 }
 
 /// Architecture wrapper implementing [`DitArchitecture`] for `ModelFamily::Anima`.

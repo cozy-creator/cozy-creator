@@ -1655,6 +1655,34 @@ impl ModelPlugin for QwenImage2Plugin {
         &QWEN_IMAGE_2_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut strassen::StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("transformer")
+            .or_else(|| weights.checkpoint("model"))
+            .and_then(|ck| ck.component("transformer").ok())
+            .and_then(|c| crate::QwenImage2Config::from_component(c).ok())
+            .or_else(|| {
+                weights
+                    .resource::<crate::QwenImage2Config>("transformer_config")
+                    .map(|c| (*c).clone())
+            })
+            .unwrap_or_else(crate::QwenImage2Config::base_21);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            "transformer",
+        )?;
+        Ok(crate::runner::QwenImage2Weights::dry_run_step(
+            &cfg, ctx, geom, &loader,
+        )?)
+    }
+
     fn manages_own_adapters(&self) -> bool {
         true
     }

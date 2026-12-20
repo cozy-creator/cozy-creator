@@ -28,7 +28,7 @@ use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::plan::{DryRunTape, TapeOp};
+use strassen::plan::DryRunTape;
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
@@ -144,42 +144,23 @@ fn consume_inputs(inputs: RemoveBackgroundInput) -> Result<NormalizedBiRefNetReq
     })
 }
 
-/// Build a Stage-1 [`DryRunTape`] describing BiRefNet's FP32 Swin-L + ASPPDeformable + Decoder
-/// forward pass (`cr-415`, zero hand-rolled VRAM formulas).
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running [`BiRefNet::forward_logits`]
+/// on `Engine::dry_run`.
 pub fn build_birefnet_dry_run_tape(cfg: &BiRefNetConfig) -> DryRunTape {
-    let s = cfg.input_size.max(32);
-    let ps = cfg.patch_size.max(1);
-    let mut tape = DryRunTape::new("birefnet");
-    tape.record_op(TapeOp::new(
-        "patch_embed",
-        vec![vec![1, cfg.in_channels, s, s]],
-        vec![vec![1, cfg.embed_dim, s / ps, s / ps]],
-        DType::F32,
-    ));
-    for (stage, &depth) in cfg.depths.iter().enumerate() {
-        let ch = cfg.embed_dim << stage;
-        let side = (s / ps) >> stage;
-        tape.record_op(TapeOp::new(
-            format!("swin.stage{stage}.{depth}blocks"),
-            vec![vec![1, ch, side.max(1), side.max(1)]],
-            vec![vec![1, ch, side.max(1), side.max(1)]],
-            DType::F32,
-        ));
-    }
-    let bottleneck = (s / ps) >> 3;
-    tape.record_op(TapeOp::new(
-        "decoder.aspp_deformable",
-        vec![vec![1, cfg.embed_dim << 3, bottleneck.max(1), bottleneck.max(1)]],
-        vec![vec![1, cfg.dec_inter_channels, bottleneck.max(1), bottleneck.max(1)]],
-        DType::F32,
-    ));
-    tape.record_op(TapeOp::new(
-        "decoder.conv_out1",
-        vec![vec![1, cfg.dec_inter_channels, s / ps, s / ps]],
-        vec![vec![1, 1, s, s]],
-        DType::F32,
-    ));
-    tape
+    strassen_model::record_dry_run_tape("birefnet", strassen::SmArch::Sm89, 1, 0, |ctx| {
+        let loader = strassen::WeightLoader::synthetic_on(
+            Arc::clone(ctx.engine()),
+            strassen::QuantLane::Bf16,
+            0,
+        )
+        .with_vram_budget(u64::MAX, 0);
+        let model = BiRefNet::from_loader(&loader, cfg.clone())?;
+        let s = cfg.input_size.max(32);
+        let x = ctx.alloc_persistent([1, cfg.in_channels, s, s], DType::F32)?;
+        let _ = model.forward_logits(ctx, &x)?;
+        Ok(())
+    })
+    .expect("BiRefNet Engine::dry_run step")
 }
 
 /// Deterministic [`GraphKey`] for BiRefNet's fixed `input_size × input_size` FP32 network graph.
@@ -333,6 +314,31 @@ impl ModelPlugin for BiRefNetPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &BIREFNET_SPEC
+    }
+
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        _geom: &strassen::DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("model")
+            .and_then(|ck| {
+                ck.header()
+                    .components()
+                    .iter()
+                    .find(|c| looks_like_birefnet_component(c))
+                    .and_then(|c| infer_birefnet_config_from_component(c).ok().map(|(cfg, _)| cfg))
+            })
+            .or_else(|| weights.resource::<BiRefNetConfig>("birefnet_config").map(|c| (*c).clone()))
+            .unwrap_or_else(BiRefNetConfig::canonical_swin_l);
+        let loader = strassen_model::dry_run_weight_loader(ctx.engine(), weights, &["model"], "model")?;
+        let model = BiRefNet::from_loader(&loader, cfg.clone())?;
+        let s = cfg.input_size.max(32);
+        let x = ctx.alloc_persistent([1, cfg.in_channels, s, s], DType::F32)?;
+        let _ = model.forward_logits(ctx, &x)?;
+        Ok(())
     }
 
     fn wire_fields_for_entrypoint(
@@ -491,6 +497,26 @@ mod tests {
         t1.label = "birefnet".into();
         t2.label = "renamed".into();
         assert_eq!(t1.op_sequence_fingerprint(), t2.op_sequence_fingerprint());
+        assert!(t1.ops.len() > 10);
+        let plugin_tape = ModelPlugin::build_dry_run_tape(
+            &plugin,
+            strassen::SmArch::Sm89,
+            1,
+            0,
+            &strassen::DenoiseGeometry::image_1024(),
+            &WeightSlots::new(),
+        )
+        .expect("BiRefNetPlugin::build_dry_run_tape");
+        assert!(plugin_tape.ops.len() > 10);
+        assert!(
+            strassen::plan::DevicePrepPlan::prepare(
+                &plugin_tape,
+                &strassen::plan::OfflineUnknownResolver,
+                1,
+            )
+            .activation_peak_bytes
+                > 0
+        );
         assert_eq!(
             build_birefnet_graph_key(0, &cfg),
             build_birefnet_graph_key(0, &cfg)

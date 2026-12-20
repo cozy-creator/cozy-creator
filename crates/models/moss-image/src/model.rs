@@ -1308,6 +1308,45 @@ impl MOSSImageTransformer {
         self.blocks.resume_plan(loras, allow_plan_activate)
     }
 
+    /// Execute one real values-free MOSS-Image forward step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &MossImageConfig,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> strassen::Result<()> {
+        let img_tokens = geom.latent_tokens(crate::MOSS_PATCH_PX).max(1);
+        let txt_tokens = (geom.text_tokens as usize).max(1);
+        let ref_tokens = geom.reference_tokens as usize;
+        let rope_cond = RopeTable::from_1d(
+            ctx,
+            img_tokens + txt_tokens,
+            cfg.head_dim,
+            cfg.rope_base as f64,
+            RopeLayout::SplitHalf,
+        )?;
+        let mut slots = SlotPool::new();
+        let (layout, _) = MossStepLayout::prepare(
+            &mut slots,
+            ctx,
+            cfg,
+            img_tokens,
+            txt_tokens,
+            rope_cond,
+            None,
+            None,
+            ref_tokens,
+        )
+        .map_err(|e| strassen::Error::Runtime(e.to_string()))?;
+        let ref_kv = if ref_tokens > 0 {
+            Some(MossRefKvCache::allocate(ctx, cfg, ref_tokens)?)
+        } else {
+            None
+        };
+        let mut dit = Self::load(cfg.clone(), loader)?;
+        dit.forward_velocity(ctx, &slots, &layout, None, 0.5, false, ref_kv.as_ref(), 0, 8)
+    }
+
     /// Execute one DiT forward pass predicting velocity at model `timestep` (`0..=1000`) against
     /// a fixed-VA [`SlotPool`] + [`MossStepLayout`].
     ///

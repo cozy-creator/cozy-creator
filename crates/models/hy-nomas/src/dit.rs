@@ -449,108 +449,114 @@ impl MMDoubleStreamBlock {
         let img_mods = self.img_mod.forward(ctx, vec_silu)?; // [B, 6*D]
         let txt_mods = self.txt_mod.forward(ctx, vec_silu)?; // [B, 6*D]
 
-        // 1. Pre-attention AdaLN + shared ConvRot INT8 pre-quantization for Q/K/V.
-        let img_n1 = apply_batch_adaln_ln(ctx, &ln_no_affine, img, &img_mods, 0, d, d)?;
-        let txt_n1 = apply_batch_adaln_ln(ctx, &ln_no_affine, txt, &txt_mods, 0, d, d)?;
+        // 1-3. Scoped pre-attention AdaLN -> QKV -> joint attention -> output proj + residual.
+        ctx.scope(|s| {
+            let img_n1 = apply_batch_adaln_ln(s, &ln_no_affine, img, &img_mods, 0, d, d)?;
+            let txt_n1 = apply_batch_adaln_ln(s, &ln_no_affine, txt, &txt_mods, 0, d, d)?;
 
-        let img_prep = PreparedInt8Input::for_linears(
-            ctx,
-            &img_n1,
-            &[&self.img_attn_q, &self.img_attn_k, &self.img_attn_v],
-        )?;
-        let mut img_q = self
-            .img_attn_q
-            .forward_prepared(ctx, &img_prep)?
-            .view([b, l_img, self.num_heads, self.head_dim])?;
-        let mut img_k = self
-            .img_attn_k
-            .forward_prepared(ctx, &img_prep)?
-            .view([b, l_img, self.num_heads, self.head_dim])?;
-        let img_v = self
-            .img_attn_v
-            .forward_prepared(ctx, &img_prep)?
-            .view([b, l_img, self.num_heads, self.head_dim])?;
+            let img_prep = PreparedInt8Input::for_linears(
+                s,
+                &img_n1,
+                &[&self.img_attn_q, &self.img_attn_k, &self.img_attn_v],
+            )?;
+            let mut img_q = self
+                .img_attn_q
+                .forward_prepared(s, &img_prep)?
+                .view([b, l_img, self.num_heads, self.head_dim])?;
+            let mut img_k = self
+                .img_attn_k
+                .forward_prepared(s, &img_prep)?
+                .view([b, l_img, self.num_heads, self.head_dim])?;
+            let img_v = self
+                .img_attn_v
+                .forward_prepared(s, &img_prep)?
+                .view([b, l_img, self.num_heads, self.head_dim])?;
 
-        let txt_prep = PreparedInt8Input::for_linears(
-            ctx,
-            &txt_n1,
-            &[&self.txt_attn_q, &self.txt_attn_k, &self.txt_attn_v],
-        )?;
-        let txt_q_raw = self
-            .txt_attn_q
-            .forward_prepared(ctx, &txt_prep)?
-            .view([b, l_txt, self.num_heads, self.head_dim])?;
-        let txt_k_raw = self
-            .txt_attn_k
-            .forward_prepared(ctx, &txt_prep)?
-            .view([b, l_txt, self.num_heads, self.head_dim])?;
-        let txt_v = self
-            .txt_attn_v
-            .forward_prepared(ctx, &txt_prep)?
-            .view([b, l_txt, self.num_heads, self.head_dim])?;
+            let txt_prep = PreparedInt8Input::for_linears(
+                s,
+                &txt_n1,
+                &[&self.txt_attn_q, &self.txt_attn_k, &self.txt_attn_v],
+            )?;
+            let txt_q_raw = self
+                .txt_attn_q
+                .forward_prepared(s, &txt_prep)?
+                .view([b, l_txt, self.num_heads, self.head_dim])?;
+            let txt_k_raw = self
+                .txt_attn_k
+                .forward_prepared(s, &txt_prep)?
+                .view([b, l_txt, self.num_heads, self.head_dim])?;
+            let txt_v = self
+                .txt_attn_v
+                .forward_prepared(s, &txt_prep)?
+                .view([b, l_txt, self.num_heads, self.head_dim])?;
 
-        // 2. Per-head QK-RMSNorm + 3D RoPE on img_q/img_k ONLY; RMSNorm (no RoPE) on txt_q/txt_k.
-        img_rope.apply_qk_in_place(
-            ctx,
-            &mut img_q,
-            &mut img_k,
-            Some(&self.img_attn_q_norm),
-            Some(&self.img_attn_k_norm),
-        )?;
-        let txt_q = self.txt_attn_q_norm.forward(ctx, &txt_q_raw)?;
-        let txt_k = self.txt_attn_k_norm.forward(ctx, &txt_k_raw)?;
+            // 2. Per-head QK-RMSNorm + 3D RoPE on img_q/img_k ONLY; RMSNorm (no RoPE) on txt_q/txt_k.
+            img_rope.apply_qk_in_place(
+                s,
+                &mut img_q,
+                &mut img_k,
+                Some(&self.img_attn_q_norm),
+                Some(&self.img_attn_k_norm),
+            )?;
+            let txt_q = self.txt_attn_q_norm.forward(s, &txt_q_raw)?;
+            let txt_k = self.txt_attn_k_norm.forward(s, &txt_k_raw)?;
 
-        // 3. Joint attention over [history_kv | cur_img_kv | cur_txt_kv] (ZERO row_bias!).
-        let q_cur = nn::cat(ctx, &[&img_q, &txt_q], 1)?;
-        let k_cur = nn::cat(ctx, &[&img_k, &txt_k], 1)?;
-        let v_cur = nn::cat(ctx, &[&img_v, &txt_v], 1)?;
+            // 3. Joint attention over [history_kv | cur_img_kv | cur_txt_kv] (ZERO row_bias!).
+            let q_cur = nn::cat(s, &[&img_q, &txt_q], 1)?;
+            let k_cur = nn::cat(s, &[&img_k, &txt_k], 1)?;
+            let v_cur = nn::cat(s, &[&img_v, &txt_v], 1)?;
 
-        let (k_full, v_full) = match kv_cache {
-            Some(cache) => {
-                let hist = cache.read_layer_history(ctx, self.layer_idx, k_cur.dtype())?;
-                if update_cache {
-                    cache.stage_layer_kv(ctx, self.layer_idx, &k_cur, &v_cur)?;
+            let (k_full, v_full) = match kv_cache {
+                Some(cache) => {
+                    let hist = cache.read_layer_history(s, self.layer_idx, k_cur.dtype())?;
+                    if update_cache {
+                        cache.stage_layer_kv(s, self.layer_idx, &k_cur, &v_cur)?;
+                    }
+                    match hist {
+                        Some((kh, vh)) => (
+                            nn::cat(s, &[&kh, &k_cur], 1)?,
+                            nn::cat(s, &[&vh, &v_cur], 1)?,
+                        ),
+                        None => (k_cur, v_cur),
+                    }
                 }
-                match hist {
-                    Some((kh, vh)) => (
-                        nn::cat(ctx, &[&kh, &k_cur], 1)?,
-                        nn::cat(ctx, &[&vh, &v_cur], 1)?,
-                    ),
-                    None => (k_cur, v_cur),
-                }
-            }
-            None => (k_cur, v_cur),
-        };
+                None => (k_cur, v_cur),
+            };
 
-        let attn = Attention::new(self.num_heads, self.head_dim);
-        let spec = AttnSpec::new()
-            .with_layer(self.layer_idx)
-            .with_step(step_idx)
-            .with_total_steps(total_steps);
-        let attn_out = attn
-            .forward(ctx, &q_cur, &k_full, &v_full, spec)?
-            .view([b, l_img + l_txt, d])?;
+            let attn = Attention::new(self.num_heads, self.head_dim);
+            let spec = AttnSpec::new()
+                .with_layer(self.layer_idx)
+                .with_step(step_idx)
+                .with_total_steps(total_steps);
+            let attn_out = attn
+                .forward(s, &q_cur, &k_full, &v_full, spec)?
+                .view([b, l_img + l_txt, d])?;
 
-        let img_attn_slice = attn_out.narrow(1, 0, l_img)?.contiguous(ctx)?;
-        let txt_attn_slice = attn_out.narrow(1, l_img, l_txt)?.contiguous(ctx)?;
+            let img_attn_slice = attn_out.narrow(1, 0, l_img)?.contiguous(s)?;
+            let txt_attn_slice = attn_out.narrow(1, l_img, l_txt)?.contiguous(s)?;
 
-        let img_proj = self.img_attn_proj.forward(ctx, &img_attn_slice)?;
-        let txt_proj = self.txt_attn_proj.forward(ctx, &txt_attn_slice)?;
-        apply_batch_gate_residual(ctx, img, &img_proj, &img_mods, 2 * d, d)?;
-        apply_batch_gate_residual(ctx, txt, &txt_proj, &txt_mods, 2 * d, d)?;
+            let img_proj = self.img_attn_proj.forward(s, &img_attn_slice)?;
+            let txt_proj = self.txt_attn_proj.forward(s, &txt_attn_slice)?;
+            apply_batch_gate_residual(s, img, &img_proj, &img_mods, 2 * d, d)?;
+            apply_batch_gate_residual(s, txt, &txt_proj, &txt_mods, 2 * d, d)
+        })?;
 
-        // 4. Pre-MLP AdaLN + gelu_tanh FFN + gated residual.
-        let img_n2 = apply_batch_adaln_ln(ctx, &ln_no_affine, img, &img_mods, 3 * d, 4 * d, d)?;
-        let img_h = self.img_mlp_fc1.forward(ctx, &img_n2)?;
-        let img_h = nn::gelu_tanh(ctx, &img_h)?;
-        let img_mlp_out = self.img_mlp_fc2.forward(ctx, &img_h)?;
-        apply_batch_gate_residual(ctx, img, &img_mlp_out, &img_mods, 5 * d, d)?;
+        // 4. Scoped pre-MLP AdaLN + gelu_tanh FFN + gated residual.
+        ctx.scope(|s| {
+            let img_n2 = apply_batch_adaln_ln(s, &ln_no_affine, img, &img_mods, 3 * d, 4 * d, d)?;
+            let img_h = self.img_mlp_fc1.forward(s, &img_n2)?;
+            let img_h = nn::gelu_tanh(s, &img_h)?;
+            let img_mlp_out = self.img_mlp_fc2.forward(s, &img_h)?;
+            apply_batch_gate_residual(s, img, &img_mlp_out, &img_mods, 5 * d, d)
+        })?;
 
-        let txt_n2 = apply_batch_adaln_ln(ctx, &ln_no_affine, txt, &txt_mods, 3 * d, 4 * d, d)?;
-        let txt_h = self.txt_mlp_fc1.forward(ctx, &txt_n2)?;
-        let txt_h = nn::gelu_tanh(ctx, &txt_h)?;
-        let txt_mlp_out = self.txt_mlp_fc2.forward(ctx, &txt_h)?;
-        apply_batch_gate_residual(ctx, txt, &txt_mlp_out, &txt_mods, 5 * d, d)?;
+        ctx.scope(|s| {
+            let txt_n2 = apply_batch_adaln_ln(s, &ln_no_affine, txt, &txt_mods, 3 * d, 4 * d, d)?;
+            let txt_h = self.txt_mlp_fc1.forward(s, &txt_n2)?;
+            let txt_h = nn::gelu_tanh(s, &txt_h)?;
+            let txt_mlp_out = self.txt_mlp_fc2.forward(s, &txt_h)?;
+            apply_batch_gate_residual(s, txt, &txt_mlp_out, &txt_mods, 5 * d, d)
+        })?;
 
         Ok(())
     }
@@ -784,6 +790,85 @@ impl HyNomasDiT {
     /// Drop any cached persistent 3D/camera RoPE tables (e.g. on session scratch release).
     pub fn clear_cached_ropes(&mut self) {
         self.cached_ropes = None;
+    }
+
+    /// Execute one real values-free Hy-Nomas DiT forward step on `Engine::dry_run` (`cr-415`),
+    /// declaring `DynamicBound::KvGrowthBound` and allocating persistent N-layer KV tensors.
+    pub fn dry_run_step(
+        cfg: &HyNomasConfig,
+        ctx: &mut StepCtx,
+        req: &crate::config::HyNomasTurnMemoryRequest,
+        loader: &WeightLoader,
+    ) -> Result<()> {
+        let b = req.batch.max(1) as usize;
+        let lat_h = ((req.height / crate::config::HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+        let lat_w = ((req.width / crate::config::HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+        let lat_t = ((req.frames / crate::config::HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
+        let img_tokens = lat_t * lat_h * lat_w;
+        let txt_tokens = (req.text_tokens as usize).clamp(1, crate::config::HY_NOMAS_MAX_TEXT_TOKENS);
+        let total = img_tokens + txt_tokens;
+        let retained_frames = req.committed_history_frames.min(cfg.past_frames);
+        let hist_tokens =
+            (retained_frames * lat_h * lat_w).saturating_add(req.retained_text_tokens as usize);
+        let elem_bytes = match req.active_dtype {
+            DType::F32 => 4u64,
+            DType::Bf16 | DType::Fp16 => 2u64,
+            _ => 1u64,
+        };
+        let bytes_per_kv_token =
+            (b as u64) * (cfg.num_heads as u64) * (cfg.head_dim as u64) * 2 * elem_bytes;
+
+        ctx.declare_dynamic_bound(strassen::plan::DynamicBound::KvGrowthBound {
+            initial_tokens: total,
+            max_tokens: hist_tokens.saturating_add(total),
+            bytes_per_token: bytes_per_kv_token,
+        });
+
+        let mut dit = Self::load(cfg, loader)?;
+        let latents =
+            ctx.alloc_persistent([b, cfg.in_channels, lat_t, lat_h, lat_w], req.active_dtype)?;
+        let text =
+            ctx.alloc_persistent([b, txt_tokens, cfg.text_embed_dim], req.active_dtype)?;
+        let cam = ctx.alloc_persistent([b, lat_t, 64], req.active_dtype)?;
+        if hist_tokens > 0 {
+            match req.kv_storage {
+                crate::kv_cache::KvStorageDtype::Float => {
+                    for _ in 0..cfg.num_layers {
+                        let _k = ctx.alloc_persistent(
+                            [b, hist_tokens, cfg.num_heads, cfg.head_dim],
+                            req.active_dtype,
+                        )?;
+                        let _v = ctx.alloc_persistent(
+                            [b, hist_tokens, cfg.num_heads, cfg.head_dim],
+                            req.active_dtype,
+                        )?;
+                    }
+                }
+                crate::kv_cache::KvStorageDtype::Int8 => {
+                    let _k_stg = ctx.alloc_persistent(
+                        [b, hist_tokens, cfg.num_heads, cfg.head_dim],
+                        req.active_dtype,
+                    )?;
+                    let _v_stg = ctx.alloc_persistent(
+                        [b, hist_tokens, cfg.num_heads, cfg.head_dim],
+                        req.active_dtype,
+                    )?;
+                }
+            }
+        }
+        let timesteps = vec![500.0_f32; b];
+        let input = HyNomasForwardInput {
+            latents: &latents,
+            text_hidden_states: &text,
+            timesteps: &timesteps,
+            camera_extrinsics: Some(&cam),
+            global_frame_counter: 0,
+            update_cache: false,
+            step_idx: 0,
+            total_steps: 8,
+        };
+        let _ = dit.forward(ctx, &input, None, None)?;
+        Ok(())
     }
 
     /// Execute one DiT forward pass predicting velocity `[B, C_out, T_lat, H_lat, W_lat]`.
@@ -1076,6 +1161,9 @@ fn mean_over_seq(
         return upload_2d_f32(ctx, &vec![0.0_f32; b * dim], b, dim, dtype);
     }
     ctx.scoped_out([b, dim], dtype, |s, dst| {
+        if s.engine().is_dry_run() {
+            return Ok(());
+        }
         let x_c = nn::contiguous(s, x)?;
         let x_nchw = nn::contiguous(s, &x_c.view([b, seq, dim])?.permute(&[0, 2, 1])?)?
             .view([b, dim, seq, 1])?;

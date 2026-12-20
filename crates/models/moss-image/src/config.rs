@@ -447,12 +447,9 @@ impl DitArchitecture for MossImageModel {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let total_seq = geom.total_sequence_tokens(MOSS_PATCH_PX) as u64;
-        let token_elems = u64::from(geom.batch.max(1)) * total_seq;
-        let d = self.config.dim as u64;
-        let ff = self.config.ffn_dim as u64;
-        // Stream + Q/K/V + attn out + SiTU up_gate (2*ff) + bounded BF16 scratch cushion.
-        token_elems * (5 * d + 2 * ff) * 2 + 64 * 1024 * 1024
+        strassen_model::dry_run_activation_bytes("moss-image", |ctx, wl| {
+            Ok(crate::model::MOSSImageTransformer::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(

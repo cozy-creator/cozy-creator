@@ -2255,6 +2255,38 @@ impl BriaFibo2Transformer2DModel {
         Ok(out)
     }
 
+    /// Execute one real values-free Fibo 2.0 forward step on `Engine::dry_run` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &Fibo2Config,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> Result<()> {
+        let b = geom.batch.max(1) as usize;
+        let p = cfg.patch_size.max(1);
+        let h_lat = ((geom.height / 8) as usize).max(p).div_ceil(p) * p;
+        let w_lat = ((geom.width / 8) as usize).max(p).div_ceil(p) * p;
+        let txt_tokens = (geom.text_tokens as usize).max(16);
+        let mut dit = Self::load(cfg, loader)?;
+        let hidden = ctx.alloc_persistent([b, cfg.in_channels, h_lat, w_lat], DType::Bf16)?;
+        let mut bundles = Vec::with_capacity(cfg.num_text_bundles());
+        for _ in 0..cfg.num_text_bundles() {
+            bundles.push(ctx.alloc_persistent([b, txt_tokens, cfg.cap_feat_dim], DType::Bf16)?);
+        }
+        let ref_tokens = geom.reference_tokens as usize;
+        let ctx_lat = if ref_tokens > 0 {
+            let side = (ref_tokens as f64).sqrt().floor().max(1.0) as usize;
+            let cols = ref_tokens.div_ceil(side);
+            Some(ctx.alloc_persistent([b, cfg.in_channels, side * p, cols * p], DType::Bf16)?)
+        } else {
+            None
+        };
+        let ctx_refs: Vec<&Tensor> = ctx_lat.iter().collect();
+        let timesteps = vec![0.5_f32; b];
+        let _ = dit.forward_nchw(ctx, &hidden, &timesteps, &bundles, &ctx_refs)?;
+        Ok(())
+    }
+
     /// 4D NCHW forward pass matching Diffusers `BriaFibo2Transformer2DModel.forward`:
     /// takes `[B, 32, H_lat, W_lat]` + optional `context_latents` (`[B, 32, H_k, W_k]`) and
     /// `encoder_bundles` (`6` tensors of `[B, S_txt, cap_feat_dim]`), returning `[B, 32, H_lat, W_lat]`.

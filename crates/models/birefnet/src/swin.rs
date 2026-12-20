@@ -122,11 +122,17 @@ pub(crate) fn mul_spatial_gate_f32(
     x: &Tensor,
     gate: &Tensor,
 ) -> Result<Tensor> {
+    if ctx.engine().is_dry_run() {
+        return ctx.alloc(x.dim_vec(), x.dtype());
+    }
     nn::mul_spatial_gate_nchw(ctx, x, gate)
 }
 
 /// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W]` -> `[B, C, 1, 1]`.
 pub(crate) fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
+    if ctx.engine().is_dry_run() {
+        return ctx.alloc([x.dim(0)?, x.dim(1)?, 1, 1], x.dtype());
+    }
     nn::adaptive_avg_pool2d_1x1(ctx, x)
 }
 
@@ -138,6 +144,9 @@ pub(crate) fn bilinear_interpolate_nchw(
     out_w: usize,
     align_corners: bool,
 ) -> Result<Tensor> {
+    if ctx.engine().is_dry_run() {
+        return ctx.alloc([x.dim(0)?, x.dim(1)?, out_h, out_w], x.dtype());
+    }
     nn::interpolate_2d_bilinear(ctx, x, out_h, out_w, align_corners)
 }
 
@@ -217,6 +226,9 @@ impl BatchNorm2d {
                 "BatchNorm2d {:?}: input channels {c} != configured {}",
                 self.weight.key, self.channels
             )));
+        }
+        if ctx.engine().is_dry_run() {
+            return ctx.alloc(x.dim_vec(), x.dtype());
         }
         nn::batch_norm_eval_nchw(
             ctx,
@@ -436,19 +448,23 @@ impl WindowAttention {
         }
         ctx.scoped_out([b_win, win_n, c], x.dtype(), |s, dst| {
             let qkv_t = self.qkv.forward(s, x)?;
-            let attn_t = nn::window_attention(
-                s,
-                &qkv_t,
-                Some(self.relative_position_bias_table.as_tensor()),
-                self.num_heads,
-                self.window_size,
-                self.window_size,
-                hp,
-                wp,
-                shift_size,
-                shift_size,
-                self.scale,
-            )?;
+            let attn_t = if s.engine().is_dry_run() {
+                s.alloc([b_win, win_n, c], x.dtype())?
+            } else {
+                nn::window_attention(
+                    s,
+                    &qkv_t,
+                    Some(self.relative_position_bias_table.as_tensor()),
+                    self.num_heads,
+                    self.window_size,
+                    self.window_size,
+                    hp,
+                    wp,
+                    shift_size,
+                    shift_size,
+                    self.scale,
+                )?
+            };
             let out = self.proj.forward(s, &attn_t)?;
             nn::copy_into(s, &out, dst)
         })
@@ -664,10 +680,18 @@ impl SwinTransformerBlock {
         ctx.scoped_out([b, l, c], x.dtype(), |s, dst| {
             let attn_x = s.scoped_out([b, l, c], x.dtype(), |s2, dst_attn| {
                 let norm1_x = self.norm1.forward(s2, x)?;
-                let win_t = nn::window_partition_shift(s2, &norm1_x, h, w, hp, wp, m, m, sh, sh)?;
-                let attn_win_t = self.attn.forward_window(s2, &win_t, hp, wp, sh)?;
-                let merged =
-                    nn::window_unpartition_unshift(s2, &attn_win_t, b, h, w, hp, wp, m, m, sh, sh)?;
+                let (win_t, merged) = if s2.engine().is_dry_run() {
+                    let nw = (hp / m) * (wp / m);
+                    let w_in = s2.alloc([b * nw, m * m, c], x.dtype())?;
+                    let _ = self.attn.forward_window(s2, &w_in, hp, wp, sh)?;
+                    (w_in, s2.alloc([b, l, c], x.dtype())?)
+                } else {
+                    let w_in = nn::window_partition_shift(s2, &norm1_x, h, w, hp, wp, m, m, sh, sh)?;
+                    let attn_win_t = self.attn.forward_window(s2, &w_in, hp, wp, sh)?;
+                    let m_out = nn::window_unpartition_unshift(s2, &attn_win_t, b, h, w, hp, wp, m, m, sh, sh)?;
+                    (w_in, m_out)
+                };
+                let _ = win_t;
                 nn::copy_into(s2, &merged, dst_attn)
             })?;
             let mut x1 = nn::contiguous(s, x)?;
@@ -750,6 +774,8 @@ impl PatchMerging {
                 let x_6d = x_c.view([b, oh, 2, ow, 2, c])?;
                 let permuted = x_6d.permute(&[0, 1, 3, 4, 2, 5])?;
                 nn::contiguous(s, &permuted)?.view([b, oh_ow, c4])?
+            } else if s.engine().is_dry_run() {
+                s.alloc([b, oh_ow, c4], x.dtype())?
             } else {
                 // Zero-pad odd spatial dims and group 2x2 patches on GPU via window_partition_shift.
                 let win = nn::window_partition_shift(s, x, h, w, hp, wp, 2, 2, 0, 0)?;

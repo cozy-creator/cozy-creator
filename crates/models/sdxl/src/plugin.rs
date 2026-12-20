@@ -40,9 +40,7 @@ use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::tokenizer::Tokenizer;
 use strassen::nn;
-use strassen::plan::{
-    DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp,
-};
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::DenoiseGeometry;
 use strassen_components::media::encode_image_rgba;
@@ -929,8 +927,8 @@ fn discover_sdxl_controlnet_checkpoint(
 // Stage-1 DryRunTape & Deterministic GraphKey (cr-415 / cr-416)
 // ============================================================================
 
-/// Build a Stage-1 [`DryRunTape`] describing SDXL's Dual-CLIP + UNet + VAE (+ optional
-/// ControlNet / IP-Adapter / HiDiffusion) memory envelope (`cr-415`, zero hand-rolled formulas).
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running [`SdxlUnet::dry_run_step`] on
+/// `Engine::dry_run` and declaring dynamic bounds for HiDiffusion / tiled VAE when active.
 #[allow(clippy::too_many_arguments)]
 pub fn build_sdxl_dry_run_tape(
     cfg: &SdxlConfig,
@@ -938,117 +936,44 @@ pub fn build_sdxl_dry_run_tape(
     height: u32,
     batch: usize,
     hidiffusion: bool,
-    has_controlnet: bool,
-    has_ip_adapter: bool,
+    _has_controlnet: bool,
+    _has_ip_adapter: bool,
 ) -> DryRunTape {
     let b = batch.max(1);
-    let h0 = (height.max(64) / SDXL_LATENT_SCALE) as usize;
-    let w0 = (width.max(64) / SDXL_LATENT_SCALE) as usize;
-    let seq_len = SDXL_DEFAULT_TEXT_TOKENS as usize;
-    let cross_dim = cfg.cross_attention_dim as usize;
-    let c0 = cfg.block_out_channels[0] as usize;
-    let c1 = cfg.block_out_channels[1] as usize;
-    let c2 = cfg.block_out_channels[2] as usize;
-
-    let mut tape = DryRunTape::new("sdxl");
-    tape.record_op(TapeOp::new(
-        "dual_clip.encode",
-        vec![vec![b, seq_len]],
-        vec![vec![b, seq_len, cross_dim]],
-        DType::Bf16,
-    ));
-    if has_ip_adapter {
-        tape.record_op(TapeOp::new(
-            "ip_adapter_plus.encode",
-            vec![vec![b, 3, 224, 224]],
-            vec![vec![b, 16, cross_dim]],
-            DType::Bf16,
-        ));
-    }
-    if has_controlnet {
-        tape.record_op(TapeOp::new(
-            "controlnet_union.forward",
-            vec![
-                vec![b, cfg.in_channels as usize, h0, w0],
-                vec![1, 3, height as usize, width as usize],
-            ],
-            vec![vec![b, c0, h0, w0], vec![b, c1, h0 / 2, w0 / 2]],
-            DType::Bf16,
-        ));
-    }
-    let mut unet_op = TapeOp::new(
-        "unet.stage_down0",
-        vec![vec![b, cfg.in_channels as usize, h0, w0]],
-        vec![vec![b, c0, h0, w0]],
-        DType::Bf16,
-    );
-    if hidiffusion {
-        let extra = (b as u64)
-            .saturating_mul(c1 as u64)
-            .saturating_mul((h0 / 2).max(1) as u64)
-            .saturating_mul((w0 / 2).max(1) as u64)
-            .saturating_mul(2);
-        unet_op = unet_op.with_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: "hidiffusion_raunet".into(),
-            transition_step: 0,
-            worst_case_batch: b,
-            extra_bytes: extra,
-        });
-    }
-    tape.record_op(unet_op);
-    tape.record_op(TapeOp::new(
-        "unet.stage_down1",
-        vec![vec![b, c0, h0, w0]],
-        vec![vec![b, c1, (h0 / 2).max(1), (w0 / 2).max(1)]],
-        DType::Bf16,
-    ));
-    tape.record_op(TapeOp::new(
-        "unet.stage_mid",
-        vec![vec![b, c1, (h0 / 2).max(1), (w0 / 2).max(1)]],
-        vec![vec![b, c2, (h0 / 4).max(1), (w0 / 4).max(1)]],
-        DType::Bf16,
-    ));
-    tape.record_op(TapeOp::new(
-        "unet.stage_up2",
-        vec![vec![b, c1, (h0 / 2).max(1), (w0 / 2).max(1)]],
-        vec![vec![b, c0, h0, w0]],
-        DType::Bf16,
-    ));
-    tape.record_op(TapeOp::new(
-        "unet.conv_out",
-        vec![vec![b, c0, h0, w0]],
-        vec![vec![b, cfg.out_channels as usize, h0, w0]],
-        DType::Bf16,
-    ));
-
-    let tile_px = 512usize.min(width.max(height) as usize);
-    let tile_act = (tile_px as u64)
-        .saturating_mul(tile_px as u64)
-        .saturating_mul(128)
-        .saturating_mul(2);
-    let overlap_bytes = (tile_px as u64).saturating_mul(64).saturating_mul(16);
-    tape.record_op(
-        TapeOp::new(
-            "vae.decode_tiled",
-            vec![vec![1, 4, h0, w0]],
-            vec![vec![1, 3, height as usize, width as usize]],
-            DType::Bf16,
+    let geom = DenoiseGeometry::image(width.max(64), height.max(64))
+        .with_batch(b as u32)
+        .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
+    strassen_model::record_dry_run_tape("sdxl", strassen::SmArch::Sm89, 1, 0, |ctx| {
+        let loader = strassen::WeightLoader::synthetic_on(
+            Arc::clone(ctx.engine()),
+            strassen::QuantLane::Bf16,
+            0,
         )
-        .with_dynamic_bound(DynamicBound::TilePlanBound {
+        .with_vram_budget(u64::MAX, 0);
+        if hidiffusion {
+            let h1 = ((height.max(64) / SDXL_LATENT_SCALE) / 2).max(1) as u64;
+            let w1 = ((width.max(64) / SDXL_LATENT_SCALE) / 2).max(1) as u64;
+            ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+                regime_name: "hidiffusion_raunet".into(),
+                transition_step: 0,
+                worst_case_batch: b,
+                extra_bytes: (b as u64)
+                    .saturating_mul(cfg.block_out_channels[1])
+                    .saturating_mul(h1)
+                    .saturating_mul(w1)
+                    .saturating_mul(2),
+            });
+        }
+        let tile_px = 512usize.min(width.max(height) as usize);
+        ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
             max_tiles: ((width as usize).div_ceil(tile_px.max(1)))
                 * ((height as usize).div_ceil(tile_px.max(1))),
-            tile_activation_bytes: tile_act,
-            spatial_overlap_bytes: overlap_bytes,
-        }),
-    );
-
-    let persistent_latents = (b as u64)
-        .saturating_mul((c0 as u64) * 3)
-        .saturating_mul(h0 as u64)
-        .saturating_mul(w0 as u64)
-        .saturating_mul(2);
-    tape.set_persistent_bytes(persistent_latents);
-    tape
+            tile_activation_bytes: (tile_px as u64).saturating_mul(tile_px as u64).saturating_mul(256),
+            spatial_overlap_bytes: (tile_px as u64).saturating_mul(1024),
+        });
+        Ok(SdxlUnet::dry_run_step(cfg, ctx, &geom, &loader)?)
+    })
+    .expect("SdxlUnet Engine::dry_run step")
 }
 
 fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
@@ -3247,6 +3172,28 @@ impl ModelPlugin for SdxlPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &SDXL_SPEC
+    }
+
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("unet")
+            .or_else(|| weights.checkpoint("model"))
+            .and_then(|ck| ck.component("unet").ok())
+            .and_then(|c| SdxlConfig::from_component(c).ok())
+            .or_else(|| weights.resource::<SdxlConfig>("unet_config").map(|c| (*c).clone()))
+            .unwrap_or_else(SdxlConfig::base_1_0);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["unet", "model"],
+            "unet",
+        )?;
+        Ok(SdxlUnet::dry_run_step(&cfg, ctx, geom, &loader)?)
     }
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {

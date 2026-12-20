@@ -1245,6 +1245,26 @@ impl SdxlUnet {
         self.forward_with_controlnet(ctx, state, graphs, sample, timestep, None)
     }
 
+    /// Execute one real values-free SDXL UNet step on `ctx` (`Engine::dry_run` or `Engine::cpu`)
+    /// so `strassen` records every real `Conv2d`, `GroupNorm`, `Linear`, `Attention` (`sdpa:`),
+    /// `conv2d:` tag, scope lifetime, and transfer onto the engine's `DryRunTape` (`cr-415`).
+    pub fn dry_run_step(
+        cfg: &SdxlConfig,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        loader: &WeightLoader,
+    ) -> strassen::Result<()> {
+        let batch = geom.batch.max(1) as usize;
+        let h0 = ((geom.height.max(32) / SDXL_LATENT_SCALE) as usize).max(4);
+        let w0 = ((geom.width.max(32) / SDXL_LATENT_SCALE) as usize).max(4);
+        let text_tokens = (geom.text_tokens as usize).max(1);
+        let mut unet = Self::load(cfg.clone(), loader)?;
+        let mut state = SdxlStepState::allocate(ctx, cfg, batch, h0, w0, text_tokens)?;
+        let sample = ctx.alloc_persistent([batch, cfg.in_channels as usize, h0, w0], DType::Bf16)?;
+        let _ = unet.forward(ctx, &mut state, None, &sample, 500.0)?;
+        Ok(())
+    }
+
     /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`), optionally
     /// injecting [`ControlNetResiduals`] (`down_block_res_samples[0..9]` added to the 9 UNet
     /// down-block skip connections and `mid_block_res_sample` added to the `mid_block` output
@@ -2094,25 +2114,6 @@ impl SdxlModel {
             .collect()
     }
 
-    /// Estimate peak UNet working activation + skip stack + Conv2d scratch bytes in BF16.
-    pub fn estimate_activation_bytes_for(&self, width: u32, height: u32, batch: u32) -> u64 {
-        let b = u64::from(batch.max(1));
-        let h0 = u64::from((height / SDXL_LATENT_SCALE).max(1));
-        let w0 = u64::from((width / SDXL_LATENT_SCALE).max(1));
-        let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
-        let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
-        let [c0, c1, c2] = self.config.block_out_channels;
-
-        let skips = b
-            * (3 * c0 * h0 * w0 + c0 * h1 * w1 + 2 * c1 * h1 * w1 + c1 * h2 * w2 + 2 * c2 * h2 * w2)
-            * 2;
-        let max_spatial = ((c1 + c0) * h0 * w0)
-            .max((c2 + c1) * h1 * w1)
-            .max((c2 + c2) * h2 * w2);
-        let max_attn = (c1 * h1 * w1).max(c2 * h2 * w2);
-        skips + 3 * b * max_spatial * 2 + b * max_attn * 36 + 128 * 1024 * 1024
-    }
-
     /// Build and verify a multi-step VMM streaming schedule for a target GPU VRAM tier.
     pub fn plan_for_vram_gib(
         &self,
@@ -2185,7 +2186,9 @@ impl DitArchitecture for SdxlModel {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        self.estimate_activation_bytes_for(geom.width, geom.height, geom.batch)
+        strassen_model::dry_run_activation_bytes("sdxl", |ctx, wl| {
+            Ok(SdxlUnet::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(
@@ -2869,5 +2872,74 @@ mod tests {
             assert_eq!(pred.len(), 4 * 12 * 12);
             assert!(pred.iter().all(|v| v.is_finite()));
         }
+    }
+
+    #[test]
+    fn sdxl_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_alloc() {
+        use strassen::plan::{DevicePrepPlan, MapWorkspaceResolver, OfflineUnknownResolver, StepVerifier};
+        use strassen_model::{ModelPlugin, WeightSlots};
+
+        // 1. Canonical SdxlPlugin dry_run_step records real conv2d: and sdpa: ops with peak > 0.
+        let plugin = SdxlPlugin::new();
+        let canonical_tape = plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image_1024(), &WeightSlots::new())
+            .expect("SdxlPlugin::build_dry_run_tape");
+        assert!(!canonical_tape.ops.is_empty());
+        assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv2d:"))));
+        assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
+        let canonical_plan = DevicePrepPlan::prepare(&canonical_tape, &OfflineUnknownResolver, 1);
+        assert!(canonical_plan.activation_peak_bytes > 0);
+
+        // 2. Real anti-cheat StepVerifier proof on mini_sdxl_config: Engine::dry_run ->
+        //    DevicePrepPlan -> real Engine::cpu SdxlUnet::forward MUST pass!
+        let cfg = mini_sdxl_config();
+        let geom = DenoiseGeometry::image(32, 32).with_batch(2).with_text_tokens(3);
+        let mut weights = WeightSlots::new();
+        weights.insert_resource("unet_config", Arc::new(cfg.clone()));
+        let tape = plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &geom, &weights)
+            .expect("mini SDXL dry-run tape");
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        assert!(plan.activation_peak_bytes > 0 && !tape.ops.is_empty());
+
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+        let cpu_wl = WeightLoader::synthetic_on(cpu_eng, QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0);
+        let mut unet = SdxlUnet::load(cfg.clone(), &cpu_wl).unwrap();
+        let mut state = SdxlStepState::allocate(&cpu_ctx, &cfg, 2, 4, 4, 3).unwrap();
+        let sample = cpu_ctx.alloc_persistent([2, cfg.in_channels as usize, 4, 4], DType::Bf16).unwrap();
+
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.begin_step();
+        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).expect("real CPU SDXL forward");
+        let report = cpu_ctx
+            .finish_step_verification()
+            .expect("real SDXL CPU step must pass StepVerifier against dry-run tape");
+        assert_eq!(report.observed_op_fingerprint, report.expected_op_fingerprint);
+        assert!(report.observed_op_count > 50);
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
+        let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.begin_step();
+        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
+        cpu_ctx
+            .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
+            .unwrap();
+        let err = cpu_ctx
+            .finish_step_verification()
+            .expect_err("extra unbudgeted allocation must fail StepVerifier");
+        assert!(err.observed_bytes > err.planned_bytes);
+
+        // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
+        cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        cpu_ctx.begin_step();
+        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
+        let _ = nn::silu(&cpu_ctx, &sample).unwrap();
+        let op_err = cpu_ctx
+            .finish_step_verification()
+            .expect_err("extra unbudgeted op must fail StepVerifier");
+        assert!(op_err.op_mismatch.is_some());
     }
 }

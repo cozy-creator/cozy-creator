@@ -59,7 +59,7 @@ impl HiDreamEmbedTokens {
             }
         }
         let seq_len = ids.len();
-        if ctx.engine().is_cuda() {
+        if ctx.engine().is_cuda() || ctx.engine().is_dry_run() {
             return ctx.scope(|s| {
                 let table = self.weight.as_tensor();
                 let mut rows = Vec::with_capacity(seq_len);
@@ -425,5 +425,72 @@ impl HiDreamO1Weights {
                 HiDreamLayer::load(cfg, &layer_g)
             },
         )
+    }
+
+    /// Execute one real values-free HiDream-O1 denoise step on `Engine::dry_run` (`cr-415`),
+    /// declaring Full HiDream-O1's limited-interval CFG regime transition automatically.
+    pub fn dry_run_step(
+        cfg: &HiDreamO1Config,
+        ctx: &mut StepCtx,
+        height: u32,
+        width: u32,
+        text_tokens: u32,
+        ref_tokens: u32,
+        loader: &WeightLoader,
+    ) -> Result<()> {
+        let patch = cfg.patch_size.max(1) as u32;
+        let img_tokens = ((height.div_ceil(patch)) as usize)
+            .saturating_mul((width.div_ceil(patch)) as usize)
+            .max(1);
+        let denoise_seq = 1usize
+            .saturating_add(img_tokens)
+            .saturating_add(ref_tokens as usize);
+        let prefix_tokens = (text_tokens.max(64)) as usize;
+        let mut weights = Self::load_without_vision(cfg, loader)?;
+        let mut h = ctx.alloc_persistent([1, denoise_seq, cfg.text.hidden_size], DType::Bf16)?;
+        let _patch_buf = ctx.alloc_persistent([img_tokens, cfg.patch_dim()], DType::F32)?;
+        let mut k_prefix = Vec::with_capacity(cfg.text.num_hidden_layers);
+        let mut v_prefix = Vec::with_capacity(cfg.text.num_hidden_layers);
+        let mut single_branch_kv_bytes = 0u64;
+        for _ in 0..cfg.text.num_hidden_layers {
+            let k = ctx.alloc_persistent(
+                [1, prefix_tokens, cfg.text.num_key_value_heads, cfg.text.head_dim],
+                DType::Bf16,
+            )?;
+            let v = ctx.alloc_persistent(
+                [1, prefix_tokens, cfg.text.num_key_value_heads, cfg.text.head_dim],
+                DType::Bf16,
+            )?;
+            single_branch_kv_bytes = single_branch_kv_bytes
+                .saturating_add(k.byte_len() as u64)
+                .saturating_add(v.byte_len() as u64);
+            k_prefix.push(k);
+            v_prefix.push(v);
+        }
+        if cfg.variant != crate::config::HiDreamO1Variant::Dev {
+            let transition_step =
+                (crate::config::HIDREAM_O1_GUIDED * (crate::config::HIDREAM_O1_FULL_STEPS as f64))
+                    .round_ties_even() as usize;
+            ctx.declare_dynamic_bound(strassen::plan::DynamicBound::RegimeTransition {
+                regime_name: "limited_interval_cfg_2branch".into(),
+                transition_step,
+                worst_case_batch: 2,
+                extra_bytes: single_branch_kv_bytes,
+            });
+        }
+        let rope_denoise = RopeTable::from_1d(
+            ctx,
+            denoise_seq,
+            cfg.text.head_dim,
+            cfg.text.rope_theta,
+            strassen::nn::RopeLayout::SplitHalf,
+        )?;
+        weights.layers.for_each(ctx, None, |s, idx, layer| {
+            layer.forward_denoise(s, idx, 0, 50, &mut h, &rope_denoise, &k_prefix[idx], &v_prefix[idx])
+        })?;
+        weights.heads.with_pinned(ctx, |heads| {
+            let _ = heads.norm.forward(ctx, &h)?;
+            Ok(())
+        })
     }
 }

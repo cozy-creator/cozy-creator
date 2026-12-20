@@ -1142,6 +1142,27 @@ impl ModelPlugin for Flux3KleinPlugin {
         &FLUX3_KLEIN_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &strassen::DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let cfg = weights
+            .checkpoint("transformer")
+            .and_then(|ck| ck.component("transformer").ok())
+            .and_then(|c| Flux3KleinConfig::from_component(c).ok())
+            .or_else(|| weights.resource::<Flux3KleinConfig>("transformer_config").map(|c| (*c).clone()))
+            .unwrap_or_else(Flux3KleinConfig::distilled);
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            "transformer",
+        )?;
+        Ok(Flux3Transformer2DModel::dry_run_step(&cfg, ctx, geom, &loader)?)
+    }
+
     fn load_session(
         &self,
         engine: Arc<Engine>,

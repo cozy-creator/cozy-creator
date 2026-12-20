@@ -364,15 +364,6 @@ impl QwenImage2Model {
         loader.finish_manifest()
     }
 
-    pub fn estimate_activation_bytes_for_seq(&self, batch: u32, total_seq_tokens: usize) -> u64 {
-        let s = total_seq_tokens as u64;
-        let b = u64::from(batch.max(1));
-        let d = self.config.hidden_dim();
-        let ff = self.config.mlp_hidden_dim();
-        let tokens = b * s;
-        tokens * (2 * d) * 2 + (tokens * (4 * d) * 2).max(tokens * (2 * ff) * 2) + 48 * 1024 * 1024
-    }
-
     pub fn estimated_block_bytes(&self, lane: QuantLane) -> u64 {
         let num: u64 = match lane {
             QuantLane::Bf16 | QuantLane::Fp16 => 200,
@@ -434,10 +425,9 @@ impl DitArchitecture for QwenImage2Model {
     }
 
     fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        self.estimate_activation_bytes_for_seq(
-            geom.batch,
-            geom.total_sequence_tokens(QWEN2_VAE_SCALE_FACTOR),
-        )
+        strassen_model::dry_run_activation_bytes("qwen-image-2", |ctx, wl| {
+            Ok(runner::QwenImage2Weights::dry_run_step(&self.config, ctx, geom, wl)?)
+        })
     }
 
     fn block_graph_spec(
