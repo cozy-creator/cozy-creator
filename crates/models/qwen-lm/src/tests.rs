@@ -471,7 +471,7 @@ fn tiny_state_config(step_mode: DecodeStepMode) -> DecodeStateConfig {
     }
 }
 
-fn sample_chat_prefix_key(tokens: Vec<u32>) -> ChatPrefixKey {
+pub(crate) fn sample_chat_prefix_key(tokens: Vec<u32>) -> ChatPrefixKey {
     ChatPrefixKey {
         model_id: "qwen4exp-test".into(),
         adapter_id: Some("lora-v1".into()),
@@ -1736,6 +1736,86 @@ fn m2b_e2e_dense_qwen3_greedy_and_seeded_mtp_speculative_decode_matches_undrafte
 }
 
 #[test]
+fn cr417_stop_on_final_commit() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3, 7);
+    let mut ctx = cpu_ctx(&engine);
+    let session = || QwenDecodeSession::new(
+        &cpu_ctx(&engine), &model, "test", 1, DecodeStepMode::SingleStepOverlap,
+        KvDType::F16, 128, None, false,
+    ).unwrap();
+    let mut req = DecodeGenerateRequest {
+        max_new_tokens: 4,
+        draft_override: Some(vec![]),
+        ..Default::default()
+    };
+    let tokens = session()
+        .generate(&mut ctx, &model, None, &[1], &req)
+        .unwrap()
+        .generated_tokens;
+    req.stop_sequence = Some(tokens[..2].to_vec());
+    let actual = session()
+        .generate(&mut ctx, &model, None, &[1], &req)
+        .unwrap();
+    assert_eq!(actual.generated_tokens, tokens[..2]);
+}
+
+#[test]
+fn cr417_device_only_commits_preserve_real_kv() {
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3, 42);
+    let ctx = cpu_ctx(&engine);
+    let session = |mode| QwenDecodeSession::new(
+        &ctx, &model, "test", 101, mode, KvDType::F16, 128, None, false,
+    ).unwrap();
+    let mut original = session(DecodeStepMode::HostSyncMtp { draft_len: 3 });
+    let slots = original.kv_cache.plan().slots.clone();
+    for sl in &slots {
+        let row = vec![sl.owner_layer as f32 + 1.; sl.num_kv_heads * sl.head_dim];
+        original
+            .kv_cache
+            .scatter_kv_token(&ctx, sl.owner_layer, 0, &row, &row)
+            .unwrap();
+    }
+    original
+        .session
+        .decode
+        .step_undrafted_device_token(7, None)
+        .unwrap();
+    original.kv_cache.update_seq_len(&ctx, 1).unwrap();
+    let budget = strassen::weights::GlobalPinnedHostBudget::with_limit(1);
+    let key = || sample_chat_prefix_key(vec![7]);
+    assert!(original.capture_with_budget(key(), &budget).is_err());
+    assert_eq!(budget.used_bytes(), 0);
+    budget.set_limit_bytes(4096);
+    let snap = original.capture_with_budget(key(), &budget).unwrap();
+    let weak = std::sync::Arc::downgrade(snap.device.as_ref().unwrap());
+    budget.set_limit_bytes(budget.used_bytes());
+    assert!(original.capture_with_budget(key(), &budget).is_err());
+    let mut restored = session(DecodeStepMode::SingleStepOverlap);
+    let mut bad = snap.clone();
+    bad.mtp.mtp_kv_len = 0;
+    assert!(restored.restore_prefix_snapshot(&ctx, &bad).is_err());
+    assert_eq!(restored.kv_cache.seq_len(), 0);
+    assert!(restored.session.decode.is_committed());
+    restored.restore_prefix_snapshot(&ctx, &snap).unwrap();
+    for sl in &slots {
+        let row = vec![sl.owner_layer as f32 + 1.; sl.num_kv_heads * sl.head_dim];
+        assert_eq!(
+            restored
+                .kv_cache
+                .read_kv_f32(&ctx, sl.owner_layer, 0)
+                .unwrap(),
+            (row.clone(), row)
+        );
+    }
+    drop(snap);
+    assert!(weak.upgrade().is_some());
+    drop(bad);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(budget.used_bytes(), 0);
+    assert!(restored.prefill_prompt(&ctx, &model, None, &[8]).is_err());
+}
+
+#[test]
 fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
     let (engine, model) = load_tiny_model(QwenArch::Qwen4Exp, 4040);
     let mut ctx = cpu_ctx(&engine);
@@ -1884,15 +1964,10 @@ fn m2b_e2e_qwen4exp_json_grammar_mtp_rollback_and_prefix_snapshot_restore() {
     let restored_va = restored_sess.kv_cache.va_fingerprint();
     restored_sess.restore_prefix_snapshot(&ctx, &snap).unwrap();
     assert_eq!(restored_sess.kv_cache.va_fingerprint(), restored_va);
-    // Sync grammar cursor on the restored session to the 4 committed completion tokens.
-    restored_sess
-        .session
-        .decode
-        .grammar
-        .as_mut()
-        .unwrap()
-        .commit_tokens(&step0.committed_tokens)
-        .unwrap();
+    assert_eq!(
+        restored_sess.session.decode.grammar.as_ref().unwrap().committed_len(),
+        step0.committed_tokens.len()
+    );
 
     let mut cur_logits = logits;
     loop {

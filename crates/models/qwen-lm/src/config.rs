@@ -396,6 +396,7 @@ impl QwenLmConfig {
                         || !num_v_heads.is_multiple_of(*num_k_heads)
                         || *key_head_dim == 0
                         || *value_head_dim == 0
+                        || key_head_dim != value_head_dim
                         || *conv_kernel_size == 0
                     {
                         return Err(Error::Config(format!(
