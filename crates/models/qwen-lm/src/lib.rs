@@ -36,6 +36,7 @@ pub mod lora;
 pub mod model;
 pub mod moe_stream;
 pub mod mtp;
+pub mod plugin;
 pub mod prefill;
 pub mod rope;
 pub mod selector;
@@ -97,6 +98,10 @@ pub use mtp::{
 };
 pub use prefill::{
     HiddenStatePacking, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
+};
+pub use plugin::{
+    DEFAULT_CAPTION_PROMPT, NativeLlmPlugin, NativeLlmRequest, NativeLlmResponseKind,
+    NativeLlmSession, TextDeltaSink, looks_like_qwen_lm_component,
 };
 pub use rope::{build_layer_rope_table, build_mrope_positions};
 pub use selector::{

@@ -51,7 +51,7 @@ use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType, copy_into};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
 use strassen::{Error, QuantLane, Result, SmArch};
-use strassen_model::{TextEncodeRequest, TextEncoderService};
+use strassen_model::{ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, LocalRunHarness, ModelPlugin, PrepareMeta, TextEncodeRequest, TextEncoderService, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots};
 
 // ============================================================================
 // 1. CLI Argument Parsing (zero external dependencies)
@@ -62,6 +62,14 @@ enum Command {
     Decode(DecodeArgs),
     TeParity(TeParityArgs),
     Qualify(QualifyArgs),
+    PluginRun(PluginRunArgs),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct PluginRunArgs {
+    checkpoint: String, entrypoint: String, application: String, prompt: String, system: String,
+    images: Vec<PathBuf>, videos: Vec<PathBuf>, schema: Option<String>, loras: Vec<String>,
+    max_tokens: u32, temperature: Option<f64>, thinking: bool, vram_gib: Option<f64>, sidecar: Option<PathBuf>, force_cpu: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -651,8 +659,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Command, String> {
                 force_cpu,
             }))
         }
+        "plugin-run" => parse_plugin_run_args(args),
         other => Err(format!(
-            "unknown subcommand {other:?} (expected `decode`, `qualify`, or `te-parity`)"
+            "unknown subcommand {other:?} (expected `decode`, `qualify`, `te-parity`, or `plugin-run`)"
         )),
     }
 }
@@ -3217,6 +3226,7 @@ fn main() -> ExitCode {
             serde_json::to_string_pretty(&rep)
                 .map_err(|e| Error::Runtime(format!("JSON encode failed: {e}")))
         }),
+        Command::PluginRun(args) => run_plugin_run(&args).and_then(|r| serde_json::to_string_pretty(&r).map_err(|e| Error::Runtime(e.to_string()))),
     };
     match result {
         Ok(json) => {
@@ -3230,6 +3240,82 @@ fn main() -> ExitCode {
     }
 }
 
+fn parse_plugin_run_args(args: &[String]) -> std::result::Result<Command, String> {
+    let (mut ck, mut ep, mut app, mut prompt, mut system) = (None, "ask".to_owned(), String::new(), String::new(), String::new());
+    let (mut images, mut videos, mut loras, mut schema, mut max_tokens, mut temperature, mut thinking, mut vram_gib, mut sidecar, mut force_cpu) = (Vec::new(), Vec::new(), Vec::new(), None, 256u32, None, false, None, None, false);
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--checkpoint" | "--model" => ck = Some(next_val(args, &mut i, "--checkpoint")?.to_owned()),
+            "--entrypoint" => ep = next_val(args, &mut i, "--entrypoint")?.to_owned(),
+            "--application" | "--app" => app = next_val(args, &mut i, "--application")?.to_owned(),
+            "--prompt" => prompt = next_val(args, &mut i, "--prompt")?.to_owned(),
+            "--system" => system = next_val(args, &mut i, "--system")?.to_owned(),
+            "--image" => images.push(PathBuf::from(next_val(args, &mut i, "--image")?)),
+            "--video" => videos.push(PathBuf::from(next_val(args, &mut i, "--video")?)),
+            "--schema" => schema = Some(next_val(args, &mut i, "--schema")?.to_owned()),
+            "--lora" => loras.push(next_val(args, &mut i, "--lora")?.to_owned()),
+            "--max-tokens" => max_tokens = next_val(args, &mut i, "--max-tokens")?.parse().map_err(|_| "invalid --max-tokens")?,
+            "--temperature" => temperature = Some(next_val(args, &mut i, "--temperature")?.parse().map_err(|_| "invalid --temperature")?),
+            "--thinking" => thinking = true,
+            "--vram-gib" => vram_gib = Some(next_val(args, &mut i, "--vram-gib")?.parse().map_err(|_| "invalid --vram-gib")?),
+            "--sidecar" => sidecar = Some(PathBuf::from(next_val(args, &mut i, "--sidecar")?)),
+            "--cpu" => force_cpu = true,
+            o => return Err(format!("unknown plugin-run argument: {o:?}")),
+        }
+        i += 1;
+    }
+    Ok(Command::PluginRun(PluginRunArgs { checkpoint: ck.ok_or("plugin-run requires --checkpoint <folder|store::ref>")?, entrypoint: ep, application: app, prompt, system, images, videos, schema, loras, max_tokens, temperature, thinking, vram_gib, sidecar, force_cpu }))
+}
+
+fn open_tensorfs_checkpoint(spec: &str) -> Result<Arc<tensorfs::store::Checkpoint>> {
+    let werr = |e: tensorfs::store::Error| Error::Weights(e.to_string());
+    let Some((root, target)) = spec.split_once("::") else { return Ok(Arc::new(tensorfs::store::Checkpoint::folder(Path::new(spec), None).map_err(werr)?)); };
+    let st = tensorfs::store::ReadOnlyStore::open(root).map_err(werr)?;
+    let hex = target.strip_prefix("sha256:").unwrap_or(target);
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) { return Ok(Arc::new(st.checkpoint_by_digest(hex).map_err(werr)?)); }
+    let (nv, lane) = target.split_once(':').map_or((target, None), |(a, b)| (a, Some(b)));
+    let (name, ver) = nv.split_once('@').map_or((nv, None), |(a, b)| (a, Some(b)));
+    let m = st.get_ref(name).map_err(werr)?.ok_or_else(|| Error::Weights(format!("ref `{name}` not found")))?;
+    let rel = ver.and_then(|v| m.releases.iter().find(|r| r.version == v)).or_else(|| m.releases.last()).ok_or_else(|| Error::Weights("no release".into()))?;
+    let obj = lane.and_then(|l| rel.lanes.get(l)).or_else(|| rel.lanes.values().next()).ok_or_else(|| Error::Weights("no lane".into()))?;
+    Ok(Arc::new(st.checkpoint(obj).map_err(werr)?))
+}
+
+fn run_plugin_run(args: &PluginRunArgs) -> Result<serde_json::Value> {
+    use cozy_plugin_spec::{MediaKind, ModelOutput, OutputArtifact, ResolvedStagedMedia, StagedInputs};
+    let (engine, device) = build_engine(args.vram_gib, args.force_cpu, args.sidecar.as_deref())?;
+    let mut weights = WeightSlots::new();
+    weights.insert_checkpoint("model", open_tensorfs_checkpoint(&args.checkpoint)?, None);
+    if let Some(g) = args.vram_gib { weights.insert_resource(VRAM_CAP_BYTES_RESOURCE_KEY, Arc::new((g * 1_073_741_824.0) as u64)); }
+    if !args.loras.is_empty() {
+        let slots: Vec<_> = args.loras.iter().enumerate().map(|(i, s)| Ok(AdapterCheckpointSlot { slot_name: format!("lora_{i}"), checkpoint: open_tensorfs_checkpoint(s)? })).collect::<Result<_>>()?;
+        weights.insert_resource(ADAPTER_SLOTS_RESOURCE_KEY, Arc::new(slots));
+    }
+    let mut staged = StagedInputs::new();
+    let mut stage = |paths: &[PathBuf], pfx: &str, k: MediaKind| paths.iter().enumerate().map(|(i, p)| { let id = format!("{pfx}_{i}"); staged.insert(ResolvedStagedMedia::from_path(&id, k, p.clone())); serde_json::Value::String(id) }).collect::<Vec<_>>();
+    let (img_ids, vid_ids) = (stage(&args.images, "img", MediaKind::Image), stage(&args.videos, "vid", MediaKind::Video));
+    let mut payload = serde_json::json!({ "prompt": args.prompt, "system": args.system, "max_tokens": args.max_tokens, "thinking": args.thinking });
+    if let Some(t) = args.temperature { payload["temperature"] = serde_json::json!(t); }
+    if !img_ids.is_empty() { payload["images"] = serde_json::Value::Array(img_ids); }
+    if !vid_ids.is_empty() { payload["videos"] = serde_json::Value::Array(vid_ids); }
+    if let Some(ref s) = args.schema { payload["schema"] = serde_json::from_str(&if Path::new(s).is_file() { fs::read_to_string(s).map_err(Error::Io)? } else { s.clone() }).map_err(|e| Error::Config(format!("invalid --schema: {e}")))?; }
+    let plugin = qwen_lm::NativeLlmPlugin;
+    let mut prep = plugin.prepare(&args.entrypoint, payload, &PrepareMeta { application: args.application.clone(), ..PrepareMeta::default() }).map_err(|e| Error::Config(e.to_string()))?;
+    plugin.resolve_staged_prepared(&mut prep, &staged).and_then(|()| plugin.validate_before_load(&prep, &weights)).map_err(|e| Error::Config(e.to_string()))?;
+    let t0 = Instant::now();
+    let session = plugin.load_session_for(Arc::clone(&engine), &weights, None).map_err(|e| Error::Runtime(e.to_string()))?;
+    let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let mut harness = LocalRunHarness::new().with_engine(Arc::clone(&engine)).with_staged_inputs(staged).with_session(session);
+    harness.weights = weights;
+    let mut ctx = harness.ctx().map_err(|e| Error::Runtime(e.to_string()))?;
+    let texts: Vec<_> = match plugin.run_prepared(&mut ctx, prep).map_err(|e| Error::Runtime(e.to_string()))? {
+        ModelOutput::Multi { artifacts } => artifacts.into_iter().filter_map(|a| match a { OutputArtifact::Text(t) => Some(t.text), _ => None }).collect(),
+        ModelOutput::Text(t) => vec![t.text], _ => Vec::new(),
+    };
+    Ok(serde_json::json!({ "device": device, "entrypoint": args.entrypoint, "load_ms": load_ms, "peak_vram_mib": sample_used_vram_mib(&engine, ctx.run_meta().peak_vram_bytes as usize), "texts": texts, "text": texts.first().cloned().unwrap_or_default(), "meta": ctx.run_meta().extra_doc_fields }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3237,6 +3323,13 @@ mod tests {
 
     fn s(items: &[&str]) -> Vec<String> {
         items.iter().map(|&x| x.to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_plugin_run_subcommand() {
+        let Command::PluginRun(a) = parse_args(&s(&["plugin-run", "--checkpoint", "/c", "--entrypoint", "write", "--prompt", "hi", "--image", "/a.png", "--video", "/v.mp4", "--lora", "/l", "--max-tokens", "64", "--temperature", "0.5", "--thinking", "--vram-gib", "6"])).unwrap() else { panic!("expected PluginRun"); };
+        assert_eq!((a.checkpoint.as_str(), a.entrypoint.as_str(), a.max_tokens, a.thinking, a.images.len(), a.videos.len(), a.loras.len()), ("/c", "write", 64, true, 1, 1, 1));
+        assert!(parse_args(&s(&["plugin-run", "--prompt", "hi"])).is_err());
     }
 
     #[cfg(feature = "cuda")]

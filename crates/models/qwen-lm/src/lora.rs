@@ -100,10 +100,33 @@ pub struct LlmLoraAdapter {
 
 type FactorSlot = (Option<(Vec<f32>, Vec<usize>)>, Option<(Vec<f32>, Vec<usize>)>, Option<f32>);
 
+trait LoraSource {
+    fn header(&self) -> &cozytensors::Header;
+    fn components(&self) -> &[cozytensors::format::Component];
+    fn component(&self, n: &str) -> Result<&cozytensors::format::Component>;
+    fn asset(&self, c: &str, n: &str) -> Result<Vec<u8>>;
+    fn tensor(&self, c: &str, k: &str) -> Result<&cozytensors::format::Tensor>;
+    fn read(&self, c: &str, k: &str) -> Result<Vec<u8>>;
+}
+macro_rules! impl_lora_source { ($ty:ty) => { impl LoraSource for $ty {
+    fn header(&self) -> &cozytensors::Header { self.header() }
+    fn components(&self) -> &[cozytensors::format::Component] { self.components() }
+    fn component(&self, n: &str) -> Result<&cozytensors::format::Component> { self.component(n).map_err(|e| Error::Weights(format!("LoRA missing `{n}`: {e}"))) }
+    fn asset(&self, c: &str, n: &str) -> Result<Vec<u8>> { self.asset(c, n).map_err(|e| Error::Weights(e.to_string())) }
+    fn tensor(&self, c: &str, k: &str) -> Result<&cozytensors::format::Tensor> { self.tensor(c, k).map_err(|e| Error::Weights(e.to_string())) }
+    fn read(&self, c: &str, k: &str) -> Result<Vec<u8>> { self.read(c, k).map_err(|e| Error::Weights(format!("read LoRA `{k}`: {e}"))) }
+}};}
+impl_lora_source!(CozyCheckpoint);
+impl_lora_source!(tensorfs::store::Checkpoint);
+
 impl LlmLoraAdapter {
     /// Load a PEFT LoRA adapter from `.cozytensors` (standalone PEFT or `cozy.model.lora/1` composed view).
-    pub fn from_cozytensors(ctx: &StepCtx, ck: &CozyCheckpoint, comp_name: Option<&str>, strength: f32) -> Result<Self> {
-        let comp = if let Some(n) = comp_name { ck.component(n).map_err(|e| Error::Weights(format!("LoRA missing `{n}`: {e}")))? } else {
+    pub fn from_cozytensors(ctx: &StepCtx, ck: &CozyCheckpoint, comp_name: Option<&str>, strength: f32) -> Result<Self> { Self::from_source(ctx, ck, comp_name, strength) }
+    /// Load a PEFT LoRA adapter from a `tensorfs` checkpoint (standalone PEFT or composed view).
+    pub fn from_tensorfs_checkpoint(ctx: &StepCtx, ck: &tensorfs::store::Checkpoint, comp_name: Option<&str>, strength: f32) -> Result<Self> { Self::from_source(ctx, ck, comp_name, strength) }
+
+    fn from_source(ctx: &StepCtx, ck: &dyn LoraSource, comp_name: Option<&str>, strength: f32) -> Result<Self> {
+        let comp = if let Some(n) = comp_name { ck.component(n)? } else {
             ck.header().component("model").or_else(|| ck.header().component("lora"))
                 .or_else(|| ck.header().component("prompt_upsampler")).or_else(|| ck.components().first())
                 .ok_or_else(|| Error::Weights("LoRA checkpoint has no components".into()))?
@@ -116,24 +139,24 @@ impl LlmLoraAdapter {
         let mut pairs = BTreeMap::<String, FactorSlot>::new();
         for t in &comp.tensors {
             let Some(p) = parse_lora_key(&t.key) else { continue };
-            let b = ck.read(&comp.name, &t.key).map_err(|e| Error::Weights(format!("read LoRA `{}`: {e}", t.key)))?;
+            let b = ck.read(&comp.name, &t.key)?;
             record_factor(&mut pairs, canonicalize_llm_lora_target_key(&p.target_module), p.role, decode_cozy_float_bytes(&t.dtype, &b, &t.key)?, t.shape.iter().map(|&d| d as usize).collect());
         }
         build_adapter_from_pairs(ctx, comp.name.clone(), pairs, alpha, rslora, strength)
     }
 
-    fn from_composed_cozytensors(ctx: &StepCtx, ck: &CozyCheckpoint, comp_name: &str, strength: f32) -> Result<Self> {
-        let graph: ComposedGraph = serde_json::from_slice(&ck.asset(comp_name, COMPOSED_ADAPTER_GRAPH_ASSET).map_err(|e| Error::Weights(e.to_string()))?)
+    fn from_composed_cozytensors(ctx: &StepCtx, ck: &dyn LoraSource, comp_name: &str, strength: f32) -> Result<Self> {
+        let graph: ComposedGraph = serde_json::from_slice(&ck.asset(comp_name, COMPOSED_ADAPTER_GRAPH_ASSET)?)
             .map_err(|e| Error::Weights(format!("parse `{COMPOSED_ADAPTER_GRAPH_ASSET}`: {e}")))?;
         if graph.format != "cozy.model.lora/1" { return Err(Error::Weights(format!("unsupported format `{}`", graph.format))); }
         let mut modules: BTreeMap<String, Vec<LlmLoraModule>> = BTreeMap::new();
         for l in graph.layers.into_iter().filter(|l| l.component == comp_name) {
             if l.dora || l.kron.is_some() { return Err(Error::Unsupported(format!("DoRA/LoKr unsupported for `{}`", l.target))); }
             let (ak, bk) = (format!("{}.lora_A.{}.weight", l.target, l.adapter), format!("{}.lora_B.{}.weight", l.target, l.adapter));
-            let (at, bt) = (ck.tensor(comp_name, &ak).map_err(|e| Error::Weights(e.to_string()))?, ck.tensor(comp_name, &bk).map_err(|e| Error::Weights(e.to_string()))?);
+            let (at, bt) = (ck.tensor(comp_name, &ak)?, ck.tensor(comp_name, &bk)?);
             if at.shape.len() != 2 || bt.shape.len() != 2 || at.shape[0] != l.rank || bt.shape[1] != l.rank { return Err(Error::Weights(format!("invalid composed LoRA shapes for `{}`", l.target))); }
-            let av = decode_cozy_float_bytes(&at.dtype, &ck.read(comp_name, &ak).map_err(|e| Error::Weights(e.to_string()))?, &ak)?;
-            let bv = decode_cozy_float_bytes(&bt.dtype, &ck.read(comp_name, &bk).map_err(|e| Error::Weights(e.to_string()))?, &bk)?;
+            let av = decode_cozy_float_bytes(&at.dtype, &ck.read(comp_name, &ak)?, &ak)?;
+            let bv = decode_cozy_float_bytes(&bt.dtype, &ck.read(comp_name, &bk)?, &bk)?;
             let m = LlmLoraModule::from_host_f32(ctx, &av, &bv, l.rank as usize, at.shape[1] as usize, bt.shape[0] as usize, l.alpha as f32, false, l.strength as f32)?;
             modules.entry(canonicalize_llm_lora_target_key(&l.target)).or_default().push(m);
         }
