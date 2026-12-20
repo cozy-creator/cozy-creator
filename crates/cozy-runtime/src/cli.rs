@@ -242,13 +242,14 @@ fn run_check_sidecar_abi(
             "expected_abi_version": expected,
             "schema_hash": schema_hash,
             "built_sm": built_sm,
+            "sha256": info.sha256,
             "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);
     } else {
         println!(
-            "abi_version={} schema_hash={schema_hash} built_sm={built_sm}",
-            info.abi_version
+            "abi_version={} schema_hash={schema_hash} built_sm={built_sm} sha256={}",
+            info.abi_version, info.sha256
         );
     }
     Ok(())

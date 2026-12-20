@@ -1155,8 +1155,10 @@ pub fn eval_m13() -> MutationCaseResult {
                 engine_sha256: Some("1".repeat(64)),
                 executor_sha256: Some("1".repeat(64)),
                 strassen_sha256: Some("2".repeat(64)),
+                sidecar_sha256: Some("2".repeat(64)),
                 sidecar_schema_hash: Some("oldschema0000001".into()),
                 sidecar_abi_version: Some(2),
+                ..ObservedPodIdentity::default()
             };
             let expected = ExpectedCandidateIdentity {
                 engine_version: Some("0.29.0-rc1".into()),
@@ -1165,6 +1167,7 @@ pub fn eval_m13() -> MutationCaseResult {
                 sidecar_sha256: Some("b".repeat(64)),
                 sidecar_schema_hash: Some("newschema9999999".into()),
                 sidecar_abi_version: Some(2),
+                ..ExpectedCandidateIdentity::default()
             };
             let after_ok = ObservedPodIdentity {
                 pod_name: "pod-blackwell-1".into(),
@@ -1174,8 +1177,10 @@ pub fn eval_m13() -> MutationCaseResult {
                 engine_sha256: expected.engine_binary_sha256.clone(),
                 executor_sha256: expected.engine_binary_sha256.clone(),
                 strassen_sha256: expected.sidecar_sha256.clone(),
+                sidecar_sha256: expected.sidecar_sha256.clone(),
                 sidecar_schema_hash: expected.sidecar_schema_hash.clone(),
                 sidecar_abi_version: Some(2),
+                ..ObservedPodIdentity::default()
             };
 
             let baseline = validate_hotswap_transition(&HotSwapVerificationInput {
@@ -1455,6 +1460,7 @@ pub fn eval_m17() -> MutationCaseResult {
                 pod_git_sha: None,
                 pod_engine_sha256: None,
                 pod_executor_sha256: None,
+                pod_sidecar_sha256: None,
                 pod_sidecar_schema_hash: None,
                 pod_sidecar_abi_version: None,
                 pod_candidate_verified: None,

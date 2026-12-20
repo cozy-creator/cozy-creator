@@ -1700,12 +1700,23 @@ pub fn http_client() -> Result<reqwest::Client, JourneyError> {
         .map_err(|e| JourneyError::Assertion(format!("http client build failed: {e}")))
 }
 
+/// One compiled-in kernel sidecar pin parsed from `--print-kernel-pins` JSON.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KernelPinDigest {
+    pub os: String,
+    pub arch: String,
+    pub sm: String,
+    pub sha256: String,
+}
+
 /// Kernel pin / ABI probe output parsed from `cozy __cozy_runtime --print-kernel-pins` or `--sidecar-abi-version`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct KernelPinsProbe {
     pub schema_hash: Option<String>,
     pub input_hash: Option<String>,
     pub abi_version: Option<u32>,
+    pub strict: bool,
+    pub pins: Vec<KernelPinDigest>,
 }
 
 /// Expected candidate identity probed from the local candidate binary/sidecar and git metadata.
@@ -1717,6 +1728,8 @@ pub struct ExpectedCandidateIdentity {
     pub sidecar_sha256: Option<String>,
     pub sidecar_schema_hash: Option<String>,
     pub sidecar_abi_version: Option<u32>,
+    pub kernel_pins_strict: bool,
+    pub kernel_pins: Vec<KernelPinDigest>,
 }
 
 /// Observed pod identity parsed from `cozy machine show --json`, `machine update --json`, logs, and SSH probe.
@@ -1729,8 +1742,11 @@ pub struct ObservedPodIdentity {
     pub engine_sha256: Option<String>,
     pub executor_sha256: Option<String>,
     pub strassen_sha256: Option<String>,
+    pub sidecar_sha256: Option<String>,
     pub sidecar_schema_hash: Option<String>,
     pub sidecar_abi_version: Option<u32>,
+    pub platform: Option<String>,
+    pub gpu_sm: Option<String>,
 }
 
 /// Verified pod candidate identity recorded directly into `receipt.json` (`xs-277`).
@@ -1748,6 +1764,8 @@ pub struct PodCandidateVerification {
     pub executor_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strassen_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecar_schema_hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1789,25 +1807,34 @@ pub fn parse_kernel_pins_output(stdout: &str) -> KernelPinsProbe {
                 .or_else(|| val.get("sidecar_abi_version"))
                 .and_then(Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok());
-            return KernelPinsProbe {
-                schema_hash,
-                input_hash,
-                abi_version,
-            };
+            let strict = val.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            let pins = val
+                .get("pins")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|p| {
+                            let get = |k| p.get(k)?.as_str().map(|s| s.trim().to_ascii_lowercase());
+                            let (os, arch, sm, sha256) = (get("os")?, get("arch")?, get("sm")?, get("sha256")?);
+                            (!os.is_empty() && !arch.is_empty() && !sm.is_empty() && sha256.len() == 64)
+                                .then_some(KernelPinDigest { os, arch, sm, sha256 })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            return KernelPinsProbe { schema_hash, input_hash, abi_version, strict, pins };
         }
         if let Some(v) = val.as_u64().and_then(|n| u32::try_from(n).ok()) {
             return KernelPinsProbe {
-                schema_hash: None,
-                input_hash: None,
                 abi_version: Some(v),
+                ..KernelPinsProbe::default()
             };
         }
     }
     if let Ok(v) = trimmed.parse::<u32>() {
         return KernelPinsProbe {
-            schema_hash: None,
-            input_hash: None,
             abi_version: Some(v),
+            ..KernelPinsProbe::default()
         };
     }
     let mut probe = KernelPinsProbe::default();
@@ -1928,6 +1955,8 @@ pub fn probe_local_candidate_identity(
         sidecar_sha256,
         sidecar_schema_hash,
         sidecar_abi_version: pins.abi_version,
+        kernel_pins_strict: pins.strict,
+        kernel_pins: pins.pins,
     }
 }
 
@@ -1956,6 +1985,21 @@ pub fn extract_schema_hash_from_logs(logs: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn normalize_gpu_sm_family(raw: &str) -> String {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.starts_with("apple") {
+        return "apple".to_owned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("sm") {
+        let rest = rest.strip_prefix('_').unwrap_or(rest);
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            return format!("sm{digits}");
+        }
+    }
+    trimmed
 }
 
 /// Parse observed pod identity from `cozy machine show --json`, optional `machine update --json`,
@@ -2005,6 +2049,14 @@ pub fn parse_pod_identity(
         &["/status/strassen_sha256", "/status/node/strassen_sha256"],
     )
     .or_else(|| update_doc.and_then(|d| str_ptr(d, &["/strassen_sha256", "/to/strassen_sha256"])));
+    let sidecar_sha256 = str_ptr(
+        shown,
+        &["/status/sidecar_sha256", "/status/node/sidecar_sha256"],
+    )
+    .or_else(|| update_doc.and_then(|d| str_ptr(d, &["/sidecar_sha256", "/to/sidecar_sha256"])));
+    let platform = str_ptr(shown, &["/status/platform", "/status/node/platform"]);
+    let gpu_sm = str_ptr(shown, &["/status/gpus/0/family", "/status/node/gpus/0/family"])
+        .map(|fam| normalize_gpu_sm_family(&fam));
 
     let ssh_pins = ssh_probe_stdout
         .map(parse_kernel_pins_output)
@@ -2052,8 +2104,11 @@ pub fn parse_pod_identity(
         engine_sha256,
         executor_sha256,
         strassen_sha256,
+        sidecar_sha256,
         sidecar_schema_hash,
         sidecar_abi_version,
+        platform,
+        gpu_sm,
     }
 }
 
@@ -2134,15 +2189,49 @@ pub fn verify_pod_candidate_identity(
         )));
     }
 
-    if let (Some(exp_sidecar_sha), Some(got_sidecar_sha)) = (
-        expected.sidecar_sha256.as_deref(),
-        observed.strassen_sha256.as_deref(),
-    ) && !exp_sidecar_sha.eq_ignore_ascii_case(got_sidecar_sha)
-    {
-        return Err(JourneyError::Assertion(format!(
-            "candidate verification failed on pod `{}`: strassen_sha256 mismatch (expected {exp_sidecar_sha}, pod reported {got_sidecar_sha})",
-            observed.pod_name
-        )));
+    let expected_pin_sha: Option<&str> = if let Some(explicit) = expected.sidecar_sha256.as_deref() {
+        Some(explicit)
+    } else if expected.kernel_pins_strict {
+        let Some(sm) = observed.gpu_sm.as_deref().map(str::to_ascii_lowercase) else {
+            return Err(JourneyError::Assertion(format!(
+                "candidate verification failed on pod `{}`: pod omitted status.gpus[0].family (required to verify strict KERNEL_PINS)",
+                observed.pod_name
+            )));
+        };
+        let (pod_os, pod_arch) = observed
+            .platform
+            .as_deref()
+            .and_then(|p| p.split_once('/'))
+            .map(|(o, a)| (o.trim().to_ascii_lowercase(), a.trim().to_ascii_lowercase()))
+            .unwrap_or_else(|| ("linux".to_owned(), "x86_64".to_owned()));
+        let pin = expected.kernel_pins.iter().find(|p| p.os == pod_os && p.arch == pod_arch && p.sm == sm);
+        let Some(p) = pin else {
+            return Err(JourneyError::Assertion(format!(
+                "candidate verification failed on pod `{}`: strict KERNEL_PINS has no pin for ({pod_os}/{pod_arch}, {sm})",
+                observed.pod_name
+            )));
+        };
+        Some(p.sha256.as_str())
+    } else {
+        None
+    };
+
+    if let Some(exp_sha) = expected_pin_sha {
+        match observed.sidecar_sha256.as_deref().or(observed.strassen_sha256.as_deref()) {
+            Some(got) if got.eq_ignore_ascii_case(exp_sha) => {}
+            Some(got) => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: sidecar_sha256 mismatch (expected {exp_sha}, pod reported {got})",
+                    observed.pod_name
+                )));
+            }
+            None => {
+                return Err(JourneyError::Assertion(format!(
+                    "candidate verification failed on pod `{}`: pod did not report status.sidecar_sha256 (expected {exp_sha})",
+                    observed.pod_name
+                )));
+            }
+        }
     }
 
     if let Some(exp_schema) = expected.sidecar_schema_hash.as_deref() {
@@ -2180,6 +2269,10 @@ pub fn verify_pod_candidate_identity(
         engine_sha256: observed.engine_sha256.clone(),
         executor_sha256: observed.executor_sha256.clone(),
         strassen_sha256: observed.strassen_sha256.clone(),
+        sidecar_sha256: observed
+            .sidecar_sha256
+            .clone()
+            .or_else(|| observed.strassen_sha256.clone()),
         sidecar_schema_hash: observed.sidecar_schema_hash.clone(),
         sidecar_abi_version: observed.sidecar_abi_version,
     })
@@ -2235,42 +2328,22 @@ pub fn install_and_verify_candidate_on_pod(
         &cwd,
     )?;
 
+    // Read runtime sidecar identity strictly from `cozy machine show --json` (and optional logs);
+    // never fall back to SSH'ing `--print-kernel-pins`, which only prints the binary's compiled-in
+    // constant instead of the actual on-disk/loaded sidecar (`cl-1446`).
     let mut logs_text = None;
-    let mut ssh_stdout = None;
     let needs_schema_probe = shown.pointer("/status/sidecar_schema_hash").is_none()
         && shown.pointer("/status/kernel_schema_hash").is_none()
         && shown.pointer("/status/schema_hash").is_none();
 
-    if needs_schema_probe {
-        if let Ok(logs) = runner.run_raw(
+    if needs_schema_probe
+        && let Ok(logs) = runner.run_raw(
             "inspect pod logs for SIDECAR_SCHEMA_HASH",
             &["machine", "logs", pod, "--lines", "250"],
             &cwd,
-        ) {
-            logs_text = Some(format!("{}\n{}", logs.stdout, logs.stderr));
-        }
-        let has_ssh = shown
-            .pointer("/rental/ssh")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        if has_ssh
-            && let Ok(ssh) = runner.run_raw(
-                "probe pod SIDECAR_SCHEMA_HASH via machine ssh",
-                &[
-                    "machine",
-                    "ssh",
-                    pod,
-                    "--",
-                    "sh",
-                    "-c",
-                    r#"bin=$(command -v cozy || echo "$HOME/.cozy/bin/cozy"); "$bin" __cozy_runtime --print-kernel-pins 2>/dev/null || "$bin" __cozy_runtime --sidecar-abi-version 2>/dev/null"#,
-                ],
-                &cwd,
-            )
-            && ssh.exit_code == 0
-        {
-            ssh_stdout = Some(ssh.stdout);
-        }
+        )
+    {
+        logs_text = Some(format!("{}\n{}", logs.stdout, logs.stderr));
     }
 
     let observed = parse_pod_identity(
@@ -2278,7 +2351,7 @@ pub fn install_and_verify_candidate_on_pod(
         &shown,
         update_doc.as_ref(),
         logs_text.as_deref(),
-        ssh_stdout.as_deref(),
+        None,
     );
     let verified = verify_pod_candidate_identity(&expected, &observed)?;
     Ok(Some(verified))
@@ -2296,6 +2369,8 @@ mod tests {
             sidecar_sha256: Some("b".repeat(64)),
             sidecar_schema_hash: Some("0123456789abcdef".into()),
             sidecar_abi_version: Some(2),
+            kernel_pins_strict: false,
+            kernel_pins: Vec::new(),
         }
     }
 
@@ -2308,8 +2383,11 @@ mod tests {
             engine_sha256: Some("a".repeat(64)),
             executor_sha256: Some("a".repeat(64)),
             strassen_sha256: Some("b".repeat(64)),
+            sidecar_sha256: Some("b".repeat(64)),
             sidecar_schema_hash: Some("0123456789abcdef".into()),
             sidecar_abi_version: Some(2),
+            platform: Some("linux/x86_64".into()),
+            gpu_sm: Some("sm120".into()),
         }
     }
 
@@ -2404,5 +2482,23 @@ mod tests {
         let bare = parse_kernel_pins_output("2\n");
         assert_eq!(bare.abi_version, Some(2));
         assert_eq!(bare.schema_hash, None);
+    }
+
+    #[test]
+    fn verify_pod_candidate_identity_fails_closed_on_stale_sidecar_sha256_even_with_matching_schema() {
+        let mut exp = sample_expected();
+        exp.sidecar_sha256 = None;
+        exp.kernel_pins_strict = true;
+        exp.kernel_pins = vec![KernelPinDigest {
+            os: "linux".into(), arch: "x86_64".into(), sm: "sm120".into(), sha256: "d".repeat(64),
+        }];
+        let mut obs = sample_observed();
+        obs.strassen_sha256 = None;
+        obs.sidecar_sha256 = Some("e".repeat(64));
+        assert!(verify_pod_candidate_identity(&exp, &obs).unwrap_err().to_string().contains("sidecar_sha256 mismatch"));
+        obs.sidecar_sha256 = None;
+        assert!(verify_pod_candidate_identity(&exp, &obs).unwrap_err().to_string().contains("did not report status.sidecar_sha256"));
+        obs.sidecar_sha256 = Some("d".repeat(64));
+        assert_eq!(verify_pod_candidate_identity(&exp, &obs).unwrap().sidecar_sha256.as_deref(), Some("d".repeat(64).as_str()));
     }
 }

@@ -146,6 +146,9 @@ pub struct NodeStatus {
     /// Verified Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_schema_hash: Option<String>,
+    /// Lowercase 64-hex SHA-256 digest of the active on-disk/loaded Strassen kernel sidecar library.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_sha256: Option<String>,
     /// `os/arch`.
     pub platform: String,
     /// Distribution and kernel major.minor (`Ubuntu 24.04 (6.8)`); empty when unread.
@@ -225,6 +228,7 @@ mod tests {
             executor_sha256: "a".repeat(64),
             engine_sha256: "b".repeat(64),
             sidecar_schema_hash: Some("0x0123456789abcdef".into()),
+            sidecar_sha256: Some("c".repeat(64)),
             platform: "linux/x86_64".into(),
             os_release: "Ubuntu 24.04 (6.8)".into(),
             memory_bytes: 64 << 30,
@@ -256,6 +260,7 @@ mod tests {
         );
         assert_eq!(frame_wire["executor_sha256"], "a".repeat(64));
         assert_eq!(frame_wire["sidecar_schema_hash"], "0x0123456789abcdef");
+        assert_eq!(frame_wire["sidecar_sha256"], "c".repeat(64));
         assert_eq!(frame_wire["started_at_ms"], 1_700_000_000_000i64);
 
         let parsed_frame: StatusFrame = serde_json::from_value(frame_wire).unwrap();
@@ -285,6 +290,7 @@ mod tests {
         );
         assert_eq!(status_wire["executor_sha256"], "a".repeat(64));
         assert_eq!(status_wire["sidecar_schema_hash"], "0x0123456789abcdef");
+        assert_eq!(status_wire["sidecar_sha256"], "c".repeat(64));
         assert_eq!(status_wire["started_at_ms"], 1_700_000_000_000i64);
 
         let parsed_status: MachineStatus = serde_json::from_value(status_wire).unwrap();
