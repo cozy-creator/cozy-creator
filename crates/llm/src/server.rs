@@ -770,12 +770,48 @@ pub fn estimate_incoming_gpu_vram_bytes(plan: &GgufMetadataPlan, n_ctx: u32) -> 
         .saturating_add(crate::engine::DEFAULT_COMPUTE_SCRATCH_RESERVE_BYTES)
 }
 
+/// Compute the GPU VRAM footprint (bytes) to record on a newly loaded `ResidentWeightSlot`.
+///
+/// - When positive live GPU allocator telemetry (`alloc_delta > 0`) is available (CUDA/`varena`
+///   allocator bridge), trust the measured GPU allocation delta directly (taking at most the
+///   measured `llama_get_memory_breakdown` GPU-only total when positive), never inflating it with
+///   full-model `weight_bytes` (which includes CPU-offloaded layers on partial-offload models).
+/// - When `alloc_delta == 0`:
+///   - If `llama_get_memory_breakdown` is available (`Some(breakdown)`), use its GPU-only
+///     `device_total_bytes()` (`0` for 100% CPU-offloaded loads; exact GPU bytes on
+///     Metal/non-`varena` split loads).
+///   - If `cpu_only` (`n_gpu_layers == 0`), return `0`.
+///   - Otherwise (non-`varena` build without breakdown telemetry), fall back to
+///     `fallback_vram_bytes` (`incoming_vram_bytes`).
+#[cfg_attr(not(any(feature = "llama", test)), allow(dead_code))]
+fn compute_loaded_slot_vram_bytes(
+    alloc_delta: u64,
+    breakdown: Option<&MemoryBreakdown>,
+    cpu_only: bool,
+    fallback_vram_bytes: u64,
+) -> u64 {
+    if alloc_delta > 0 {
+        return match breakdown {
+            Some(b) if b.device_total_bytes() > 0 => alloc_delta.max(b.device_total_bytes()),
+            _ => alloc_delta,
+        };
+    }
+    if let Some(b) = breakdown {
+        return b.device_total_bytes();
+    }
+    if cpu_only {
+        return 0;
+    }
+    fallback_vram_bytes
+}
+
 /// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
 /// checkpoints with identical weight tensors share one GPU model with 0s reload.
 struct ResidentWeightSlot {
     weight_bytes: u64,
-    /// Accounted VRAM footprint of this resident weight slot (live allocator delta when measurable,
-    /// otherwise `weight_bytes`). Used by VRAM-budgeted multi-TE LRU eviction.
+    /// Accounted GPU VRAM footprint of this resident weight slot (measured GPU allocator delta /
+    /// breakdown when available, falling back to estimated GPU VRAM only when telemetry is
+    /// unavailable). Excludes CPU-offloaded weight bytes on partial-offload models.
     vram_bytes: u64,
     /// Monotonic LRU access sequence (higher = more recently used).
     last_used_seq: u64,
@@ -2673,8 +2709,6 @@ impl ExecutorServer {
         }
 
         let weight_bytes = plan.total_weight_bytes();
-        let gpu_weight_bytes =
-            weight_bytes.saturating_sub(crate::engine::ple_cpu_resident_bytes(&plan));
         let estimated_gpu_vram_bytes =
             estimate_incoming_gpu_vram_bytes(&plan, self.engine_config.n_ctx);
         #[cfg(test)]
@@ -3152,19 +3186,31 @@ impl ExecutorServer {
         };
 
         #[cfg(feature = "llama")]
+        let load_breakdown = engine.memory_breakdown();
+        #[cfg(not(feature = "llama"))]
+        let load_breakdown: Option<MemoryBreakdown> = None;
+
+        #[cfg(feature = "llama")]
         let slot_vram_bytes = {
             let alloc_delta = snap.live_bytes.saturating_sub(alloc_before_load);
-            if alloc_delta > 0 {
-                alloc_delta.max(gpu_weight_bytes)
-            } else {
-                incoming_vram_bytes
-            }
+            #[cfg(test)]
+            let override_vram = self
+                .test_vram_footprint_overrides
+                .get(&load.construction)
+                .copied();
+            #[cfg(not(test))]
+            let override_vram: Option<u64> = None;
+            override_vram.unwrap_or_else(|| {
+                compute_loaded_slot_vram_bytes(
+                    alloc_delta,
+                    load_breakdown.as_ref(),
+                    load_config.n_gpu_layers == 0,
+                    incoming_vram_bytes,
+                )
+            })
         };
         #[cfg(not(feature = "llama"))]
-        let slot_vram_bytes = {
-            let _ = gpu_weight_bytes;
-            incoming_vram_bytes
-        };
+        let slot_vram_bytes = incoming_vram_bytes;
 
         let construction_name = load.construction;
         let mmproj_attached = Arc::new(AtomicBool::new(false));
@@ -3218,7 +3264,7 @@ impl ExecutorServer {
             "pinned_host_cache_hit": pinned_host_cache_hit,
             "weights_fingerprint": weights_fingerprint,
             "facts": facts,
-            "memory": self.memory_snapshot(None),
+            "memory": self.memory_snapshot(load_breakdown.as_ref()),
         })
     }
 
@@ -9610,5 +9656,115 @@ mod tests {
             true
         );
         assert_eq!(cli_capped.allocator().snapshot().budget_bytes, Some(six_gib));
+    }
+
+    #[test]
+    fn split_partial_offload_slot_vram_excludes_cpu_weights_and_retains_under_cap() {
+        let gib: u64 = 1024 * 1024 * 1024;
+
+        // Partial offload: 30 GiB total model weights with 12 GiB live on GPU and 18 GiB on CPU.
+        let split_breakdown = MemoryBreakdown {
+            buffers: Vec::new(),
+            device_model_bytes: 11 * gib,
+            device_context_bytes: 512 * 1024 * 1024,
+            device_compute_bytes: 512 * 1024 * 1024,
+            host_total_bytes: 18 * gib,
+        };
+        // 1. Positive GPU allocator delta (CUDA/varena) must NOT be floored up to 30 GiB total weights.
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(12 * gib, None, false, 30 * gib),
+            12 * gib
+        );
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(12 * gib, Some(&split_breakdown), false, 30 * gib),
+            12 * gib
+        );
+        // 2. Non-varena / Metal build (`alloc_delta == 0`) with breakdown uses GPU-only total (12 GiB).
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(0, Some(&split_breakdown), false, 30 * gib),
+            12 * gib
+        );
+        // 3. 100% CPU offload (`device_total == 0` or `cpu_only == true`) reports 0 GPU bytes.
+        let cpu_only_breakdown = MemoryBreakdown {
+            host_total_bytes: 30 * gib,
+            ..MemoryBreakdown::default()
+        };
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(0, Some(&cpu_only_breakdown), false, 30 * gib),
+            0
+        );
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(0, None, true, 30 * gib),
+            0
+        );
+        // 4. Fallback to estimated incoming VRAM ONLY when telemetry is genuinely unavailable.
+        assert_eq!(
+            compute_loaded_slot_vram_bytes(0, None, false, 30 * gib),
+            30 * gib
+        );
+
+        // 5. Retain vs evict split model using GPU-only slot floor (12 GiB), never 30 GiB total.
+        #[cfg(not(feature = "llama"))]
+        {
+            let mut server = ExecutorServer::with_default_allocator(PathBuf::from(
+                "/tmp/cozy-llama-split-slot-retention-test",
+            ));
+            let split_slot_vram =
+                compute_loaded_slot_vram_bytes(12 * gib, Some(&split_breakdown), false, 30 * gib);
+            server.resident_weights.insert(
+                "fp-split-30g".into(),
+                ResidentWeightSlot {
+                    weight_bytes: 30 * gib,
+                    vram_bytes: split_slot_vram,
+                    last_used_seq: 1,
+                    last_used_at: Instant::now(),
+                    mmproj_path: None,
+                    mmproj_attached: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            server.weight_lru_order.push_back("fp-split-30g".into());
+            assert_eq!(server.resident_vram_bytes(), 12 * gib);
+            let mem = server.memory_snapshot(Some(&split_breakdown));
+            assert_eq!(mem["resident_weight_bytes"], json!(30 * gib));
+            assert_eq!(mem["resident_vram_bytes"], json!(12 * gib));
+
+            // Tighter 16 GiB cap retains the 12 GiB-GPU / 30 GiB-total split model.
+            let make_start = |limit: Option<u64>| Start {
+                devices: "cuda:0".into(),
+                application: "llm".into(),
+                gpu_memory_limit: limit,
+                ..Start::default()
+            };
+            assert_eq!(
+                server.on_start_for_session(Some(1), make_start(Some(16 * gib)))["ok"],
+                true
+            );
+            assert_eq!(
+                server.resident_weight_count(),
+                1,
+                "16 GiB cap must retain a split model using only 12 GiB on GPU"
+            );
+            assert_eq!(server.resident_vram_bytes(), 12 * gib);
+
+            // Under a 20 GiB multi-TE VRAM budget, a 6 GiB incoming model fits alongside 12 GiB.
+            server.set_max_vram_bytes(Some(20 * gib));
+            assert_eq!(
+                server.on_start_for_session(Some(1), make_start(Some(20 * gib)))["ok"],
+                true
+            );
+            assert!(
+                server.evict_lru_for_incoming(6 * gib).is_empty(),
+                "12 GiB GPU split model + 6 GiB incoming fits within 20 GiB budget"
+            );
+            assert_eq!(server.resident_weight_count(), 1);
+
+            // Lowering cap to 8 GiB (< 12 GiB GPU resident) DOES evict the split model.
+            assert_eq!(
+                server.on_start_for_session(Some(1), make_start(Some(8 * gib)))["ok"],
+                true
+            );
+            assert_eq!(server.resident_weight_count(), 0);
+            assert_eq!(server.resident_vram_bytes(), 0);
+        }
     }
 }
