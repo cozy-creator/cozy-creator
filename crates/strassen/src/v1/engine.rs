@@ -56,7 +56,7 @@ use crate::v1::adapter::{QuantBakeGrid, QuantBakeRounding};
 #[cfg(feature = "cuda")]
 use crate::dist::gpu::UlyssesRankWorkspace;
 #[cfg(feature = "cuda")]
-use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
+use crate::nccl_ffi::{NcclDataType, NcclRankComm};
 #[cfg(feature = "cuda")]
 pub use crate::nccl_ffi::{NcclProcessRankComm, NcclUniqueId};
 #[cfg(feature = "cuda")]
@@ -6798,32 +6798,6 @@ impl CudaEngineInner {
 // ============================================================================
 
 #[cfg(feature = "cuda")]
-static NEXT_PG_COMM_GENERATION: AtomicU64 = AtomicU64::new(1);
-
-#[cfg(feature = "cuda")]
-enum CliqueWorldHandle {
-    Owned(Box<NcclWorld>),
-    Shared(Arc<NcclWorld>),
-    ProcessRank(Arc<NcclProcessRankComm>),
-}
-
-#[cfg(feature = "cuda")]
-impl CliqueWorldHandle {
-    fn version(&self) -> i32 { match self { Self::Owned(w) => w.version(), Self::Shared(w) => w.version(), Self::ProcessRank(c) => c.version() } }
-    fn is_revoked(&self) -> bool { match self { Self::Owned(w) => w.is_revoked(), Self::Shared(w) => w.is_revoked(), Self::ProcessRank(c) => c.is_revoked() } }
-    fn is_rank_aborted(&self, rank: usize) -> bool { match self { Self::Owned(w) => w.is_rank_aborted(rank), Self::Shared(w) => w.is_rank_aborted(rank), Self::ProcessRank(c) => c.is_aborted() } }
-    fn revoke_and_wait(&self, timeout: Duration) -> Result<()> { match self { Self::Owned(w) => w.revoke_and_wait(timeout), Self::Shared(w) => w.revoke_and_wait(timeout), Self::ProcessRank(c) => { c.revoke(); Ok(()) } } }
-    fn abort_rank_if_needed(&self, rank: usize) { match self { Self::Owned(w) => w.abort_rank_if_needed(rank), Self::Shared(w) => w.abort_rank_if_needed(rank), Self::ProcessRank(c) => if c.is_revoked() { c.abort(); } } }
-    fn rank(&self, rank: usize) -> Result<NcclRankComm<'_>> {
-        match self {
-            Self::Owned(w) => w.rank(rank),
-            Self::Shared(w) => w.rank(rank),
-            Self::ProcessRank(c) => if rank != c.rank() { Err(Error::Config(format!("ProcessGroup rank {rank} != NcclProcessRankComm rank {}", c.rank()))) } else { c.as_rank_comm() },
-        }
-    }
-}
-
-#[cfg(feature = "cuda")]
 type UlyssesWorkspaceKey = (usize, usize, usize, usize, usize);
 #[cfg(feature = "cuda")]
 type RankWorkspaceCache = Vec<(UlyssesWorkspaceKey, UlyssesRankWorkspace)>;
@@ -6857,45 +6831,42 @@ struct RankState {
     engine: Option<Arc<Engine>>,
 }
 
-/// Shared multi-GPU NCCL clique state owned jointly by ALL ranks' [`ProcessGroup`] handles.
+/// Per-rank Option B NCCL clique state owned by a [`ProcessGroup`] handle (`cl-1444`).
 ///
 /// Field declaration order enforces exact safe Rust teardown when the FINAL `Arc<NcclCliqueState>`
-/// drops (strictly after every rank thread has exited):
-/// 1. `world` drops FIRST — destroying/aborting EVERY rank's NCCL communicator while ALL ranks'
-///    `UlyssesRankWorkspace` `DeviceBuf`s, `comm_stream`s, and CUDA primary contexts are still live
-///    (preventing peer GPU page faults / Xid errors when ranks drop in arbitrary order).
-/// 2. Each rank's `RankState` drops SECOND in order: `workspaces` → `comm_stream` → `engine`, with
-///    that rank's retained CUDA primary context pushed onto the calling thread.
+/// drops:
+/// 1. `comm` drops FIRST — releasing this rank's [`NcclProcessRankComm`] while its
+///    `UlyssesRankWorkspace` `DeviceBuf`s, `comm_stream`, and CUDA primary context are still live.
+/// 2. `rank_state` drops SECOND in order: `workspaces` → `comm_stream` → `engine`, with
+///    the retained CUDA primary context pushed onto the calling thread.
 #[cfg(feature = "cuda")]
 struct NcclCliqueState {
-    world: Option<CliqueWorldHandle>,
-    ranks: Vec<Mutex<RankState>>,
+    comm: Option<Arc<NcclProcessRankComm>>,
+    rank_state: Mutex<RankState>,
     poisoned: AtomicBool,
 }
 
 #[cfg(feature = "cuda")]
 impl Drop for NcclCliqueState {
     fn drop(&mut self) {
-        // 1. Close every rank's NCCL communicator FIRST while all workspace buffers, streams &
-        //    contexts remain live.
-        drop(self.world.take());
-        // 2. Drop each rank's workspaces (`DeviceBuf`, `SyncEvent`) BEFORE destroying its shared
-        //    `comm_stream`, and release `engine` LAST, with that rank's retained CUDA primary
-        //    context pushed onto the calling thread.
-        for rank_lock in &self.ranks {
-            let mut rank = rank_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let rank = &mut *rank;
-            {
-                let _ctx = rank
-                    .engine
-                    .as_ref()
-                    .and_then(|e| e.cuda_inner().ok())
-                    .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
-                rank.workspaces.clear();
-                rank.comm_stream = None;
-            }
-            rank.engine = None;
+        // 1. Release this rank's NCCL communicator FIRST while all workspace buffers, stream &
+        //    context remain live.
+        drop(self.comm.take());
+        // 2. Drop workspaces (`DeviceBuf`, `SyncEvent`) BEFORE destroying the shared
+        //    `comm_stream`, and release `engine` LAST, with the retained CUDA primary context
+        //    pushed onto the calling thread.
+        let mut rank = self.rank_state.lock().unwrap_or_else(|e| e.into_inner());
+        let rank = &mut *rank;
+        {
+            let _ctx = rank
+                .engine
+                .as_ref()
+                .and_then(|e| e.cuda_inner().ok())
+                .and_then(|cuda| cuda.driver.push_context(cuda.context).ok());
+            rank.workspaces.clear();
+            rank.comm_stream = None;
         }
+        rank.engine = None;
     }
 }
 
@@ -6956,104 +6927,6 @@ impl ProcessGroup {
         Ok(Arc::new(Self { world_size, rank, comm_generation, ordered_physical_ranks, #[cfg(feature = "cuda")] clique: None }))
     }
 
-    /// Safe multi-GPU constructor initializing a full clique of [`ProcessGroup`] handles across
-    /// `devices` without exposing `strassen::nccl_ffi` to model crates.
-    ///
-    /// - Returns a single no-op [`ProcessGroup::single`] when `devices.len() == 1`.
-    /// - Under `--features cuda` with `devices.len() > 1`, initializes a shared `NcclWorld`
-    ///   clique via `ncclCommInitAll` and returns one `Arc<ProcessGroup>` per rank.
-    pub fn init_all(devices: &[i32]) -> Result<Vec<Arc<Self>>> {
-        if devices.is_empty() {
-            return Err(Error::Config(
-                "ProcessGroup::init_all requires at least 1 CUDA device".into(),
-            ));
-        }
-        for (idx, &dev) in devices.iter().enumerate() {
-            if dev < 0 {
-                return Err(Error::Config(format!(
-                    "ProcessGroup::init_all invalid negative device ordinal {dev} at rank {idx}"
-                )));
-            }
-            if devices[..idx].contains(&dev) {
-                return Err(Error::Config(format!(
-                    "ProcessGroup::init_all duplicate device ordinal {dev} in {devices:?}"
-                )));
-            }
-        }
-        let ordered_physical_ranks: Vec<u32> = devices.iter().map(|&d| d as u32).collect();
-        if devices.len() == 1 {
-            return Ok(vec![Arc::new(Self { world_size: 1, rank: 0, comm_generation: 0, ordered_physical_ranks, #[cfg(feature = "cuda")] clique: None })]);
-        }
-        #[cfg(feature = "cuda")]
-        {
-            // Run `ncclCommInitAll` on an isolated helper thread because NCCL iterates through
-            // `devices` calling `cudaSetDevice`, leaving the calling thread bound to
-            // `devices[P - 1]`. Keeping the init on a short-lived helper thread guarantees the
-            // caller's thread-local CUDA context is never silently switched.
-            let owned_devs = devices.to_vec();
-            let world = std::thread::Builder::new()
-                .name("cozy-nccl-init".into())
-                .spawn(move || NcclWorld::new(&owned_devs))
-                .map_err(|e| {
-                    Error::Schedule(format!("failed to spawn NCCL clique init thread: {e}"))
-                })?
-                .join()
-                .map_err(|_| Error::Kernel("NCCL clique init thread panicked".into()))??;
-            let world_size = world.world_size();
-            let comm_generation = NEXT_PG_COMM_GENERATION.fetch_add(1, Ordering::Relaxed);
-            let clique = Arc::new(NcclCliqueState {
-                world: Some(CliqueWorldHandle::Owned(Box::new(world))),
-                ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
-                poisoned: AtomicBool::new(false),
-            });
-            Ok((0..world_size)
-                .map(|rank| {
-                    Arc::new(Self {
-                        world_size,
-                        rank,
-                        comm_generation,
-                        ordered_physical_ranks: ordered_physical_ranks.clone(),
-                        clique: Some(Arc::clone(&clique)),
-                    })
-                })
-                .collect())
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = ordered_physical_ranks;
-            Err(Error::CudaUnavailable(format!(
-                "ProcessGroup::init_all with {} devices requires --features cuda",
-                devices.len()
-            )))
-        }
-    }
-
-    /// Live NCCL-backed multi-GPU process group for one rank inside an [`NcclWorld`].
-    #[cfg(feature = "cuda")]
-    #[doc(hidden)]
-    pub fn nccl(world: Arc<NcclWorld>, rank: usize) -> Result<Arc<Self>> {
-        let world_size = world.world_size();
-        if rank >= world_size {
-            return Err(Error::Config(format!(
-                "ProcessGroup rank {rank} out of bounds for NcclWorld world_size {world_size}"
-            )));
-        }
-        let ordered_physical_ranks = world.devices().iter().map(|&d| u32::try_from(d).unwrap_or(0)).collect();
-        let comm_generation = NEXT_PG_COMM_GENERATION.fetch_add(1, Ordering::Relaxed);
-        let clique = Arc::new(NcclCliqueState {
-            world: Some(CliqueWorldHandle::Shared(world)),
-            ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
-            poisoned: AtomicBool::new(false),
-        });
-        Ok(Arc::new(Self {
-            world_size,
-            rank,
-            comm_generation,
-            ordered_physical_ranks,
-            clique: Some(clique),
-        }))
-    }
-
     /// Live cross-process Option B NCCL process group backed by [`NcclProcessRankComm`] (`cl-1444`).
     #[cfg(feature = "cuda")]
     pub fn from_rank_comm(comm: Arc<NcclProcessRankComm>) -> Result<Arc<Self>> {
@@ -7064,8 +6937,8 @@ impl ProcessGroup {
         if !comm.is_live() { return Err(Error::Cancelled); }
         let (comm_generation, ordered_physical_ranks) = (comm.comm_generation(), comm.ordered_physical_ranks().to_vec());
         let clique = Arc::new(NcclCliqueState {
-            world: Some(CliqueWorldHandle::ProcessRank(comm)),
-            ranks: (0..world_size).map(|_| Mutex::new(RankState::default())).collect(),
+            comm: Some(comm),
+            rank_state: Mutex::new(RankState::default()),
             poisoned: AtomicBool::new(false),
         });
         Ok(Arc::new(Self { world_size, rank, comm_generation, ordered_physical_ranks, clique: Some(clique) }))
@@ -7077,7 +6950,8 @@ impl ProcessGroup {
     pub fn clear_workspaces(&self) {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
-            let mut rank = clique.ranks[self.rank]
+            let mut rank = clique
+                .rank_state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let rank = &mut *rank;
@@ -7110,76 +6984,83 @@ impl ProcessGroup {
             if clique.poisoned.load(Ordering::Acquire) {
                 return true;
             }
-            if let Some(ref world) = clique.world {
-                return world.is_revoked() || world.is_rank_aborted(self.rank);
+            if let Some(ref comm) = clique.comm {
+                return !comm.is_live();
             }
         }
         false
     }
 
-    /// Poison this clique and revoke all NCCL communicators (`ncclCommRevoke` + poll
-    /// `ncclCommGetAsyncError`, marking errored/timed-out/pre-2.28 ranks for per-rank abort) so
-    /// peer GPUs unblock cleanly without page faults / Xid errors.
+    /// Poison this clique and revoke this rank's [`NcclProcessRankComm`] (`ncclCommRevoke`) so
+    /// in-flight collectives unblock cleanly without page faults / Xid errors.
     ///
-    /// Safe to invoke from **any** thread (cancel watcher, failing rank, or shutdown path): never
-    /// calls `ncclCommAbort` on peer ranks. Each rank thread must call [`Self::abort_own_rank`]
-    /// on its own error/unwind path (and any remaining `needs_abort` ranks are aborted in final
-    /// `NcclWorld` `Drop` once all rank threads have exited). No-op on single-GPU or CPU.
+    /// Safe to invoke from **any** thread (cancel watcher, failing rank, or shutdown path). Each
+    /// rank thread must call [`Self::abort_own_rank`] on its own error/unwind path (or let final
+    /// [`NcclProcessRankComm`] `Drop` destroy/abort once the rank exits). No-op on single-GPU or CPU.
     pub fn revoke_on_cancel(&self, #[allow(unused_variables)] timeout: Duration) -> Result<()> {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
             clique.poisoned.store(true, Ordering::Release);
-            if let Some(ref world) = clique.world {
-                return world.revoke_and_wait(timeout);
+            if let Some(ref comm) = clique.comm {
+                comm.revoke();
             }
         }
         Ok(())
     }
 
     /// Abort **this rank's own** NCCL communicator (`ncclCommAbort`) if revocation marked it as
-    /// needing abort.
+    /// revoked.
     ///
     /// Must only be called from the thread owning `self.rank` on its error/unwind path (after
     /// returning from any in-flight NCCL collective). Acquires the per-rank write lock so it can
-    /// never race a live collective or double-abort. No-op if the rank does not need abort, was
-    /// already aborted, or on single-GPU / CPU process groups.
+    /// never race a live collective or double-abort. No-op if the communicator was not revoked,
+    /// was already aborted, or on single-GPU / CPU process groups.
     pub fn abort_own_rank(&self) {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique
-            && let Some(ref world) = clique.world
+            && let Some(ref comm) = clique.comm
+            && comm.is_revoked()
         {
-            world.abort_rank_if_needed(self.rank);
+            comm.abort();
         }
     }
 
-    /// Validate that this process group has a live, non-poisoned NCCL clique and return both the
-    /// clique state and this rank's borrowed communicator handle.
+    /// Validate that this process group has a live, non-poisoned Option B NCCL communicator and
+    /// return both the clique state and this rank's borrowed communicator handle.
     #[cfg(feature = "cuda")]
     fn live_clique_and_comm(&self) -> Result<(&Arc<NcclCliqueState>, NcclRankComm<'_>)> {
         let clique = self.clique.as_ref().ok_or_else(|| {
             Error::Config(
-                "ProcessGroup has world_size > 1 without an active NcclWorld communicator".into(),
+                "ProcessGroup has world_size > 1 without an active NcclProcessRankComm communicator"
+                    .into(),
             )
         })?;
         if clique.poisoned.load(Ordering::Acquire) {
             return Err(Error::Cancelled);
         }
-        let world = clique
-            .world
+        let comm = clique
+            .comm
             .as_ref()
-            .ok_or_else(|| Error::Config("NcclCliqueState world already closed".into()))?;
-        if world.is_revoked() || world.is_rank_aborted(self.rank) {
+            .ok_or_else(|| Error::Config("NcclCliqueState communicator already closed".into()))?;
+        if !comm.is_live() {
             return Err(Error::Cancelled);
         }
-        let comm = world.rank(self.rank)?;
-        Ok((clique, comm))
+        if self.rank != comm.rank() {
+            return Err(Error::Config(format!(
+                "ProcessGroup rank {} != NcclProcessRankComm rank {}",
+                self.rank,
+                comm.rank()
+            )));
+        }
+        let rank_comm = comm.as_rank_comm()?;
+        Ok((clique, rank_comm))
     }
 
     /// Linked NCCL library version integer when backed by a live NCCL clique (`None` on single-GPU/CPU).
     pub fn nccl_version(&self) -> Option<i32> {
         #[cfg(feature = "cuda")]
         if let Some(ref clique) = self.clique {
-            return clique.world.as_ref().map(|w| w.version());
+            return clique.comm.as_ref().map(|c| c.version());
         }
         None
     }
@@ -7260,7 +7141,8 @@ impl ProcessGroup {
                     .into(),
             )
         })?;
-        let mut rank_state = clique.ranks[self.rank]
+        let mut rank_state = clique
+            .rank_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if rank_state
@@ -7345,7 +7227,8 @@ impl ProcessGroup {
     where
         F: FnOnce(StreamHandle) -> Result<()>,
     {
-        let mut rank_state = clique.ranks[self.rank]
+        let mut rank_state = clique
+            .rank_state
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if rank_state
@@ -8225,16 +8108,11 @@ mod tests {
         assert!(ProcessGroup::simulated_cpu(4, 4).is_err());
         assert!(ProcessGroup::simulated_cpu(0, 0).is_err());
 
-        // Safe ProcessGroup::init_all validation + single-device fast path + revoke_on_cancel no-op
-        assert!(ProcessGroup::init_all(&[]).is_err());
-        assert!(ProcessGroup::init_all(&[-1]).is_err());
-        assert!(ProcessGroup::init_all(&[0, 1, 0]).is_err());
-        let single_vec = ProcessGroup::init_all(&[0]).unwrap();
-        assert_eq!(single_vec.len(), 1);
-        assert_eq!(single_vec[0].world_size(), 1);
-        assert_eq!(single_vec[0].rank(), 0);
-        assert_eq!(single_vec[0].nccl_version(), None);
-        assert!(single_vec[0].revoke_on_cancel(Duration::from_millis(10)).is_ok());
+        let single = ProcessGroup::single();
+        assert_eq!(single.world_size(), 1);
+        assert_eq!(single.rank(), 0);
+        assert_eq!(single.nccl_version(), None);
+        assert!(single.revoke_on_cancel(Duration::from_millis(10)).is_ok());
 
         // Uneven & zero-row ragged gather across P in {2, 3, 4, 7, 8}
         let cases: &[&[usize]] = &[
@@ -9094,8 +8972,6 @@ mod tests {
         use crate::toolkit::graph_cache::GraphKey;
         let single = ProcessGroup::single();
         assert_eq!((single.world_size(), single.rank(), single.comm_generation(), single.ordered_physical_ranks()), (1, 0, 0, &[0][..]));
-        let dev3 = &ProcessGroup::init_all(&[3]).unwrap()[0];
-        assert_eq!((dev3.comm_generation(), dev3.ordered_physical_ranks()), (0, &[3][..]));
         let sim = ProcessGroup::simulated_cpu(4, 2).unwrap();
         assert_eq!((sim.comm_generation(), sim.ordered_physical_ranks()), (0, &[0, 1, 2, 3][..]));
 

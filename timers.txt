@@ -251,7 +251,6 @@ crates/project-mount/src/lib.rs | said_within | recv_timeout | budget | b | call
 crates/project-mount/src/lib.rs | supervise | recv_timeout | STARTUP_SAMPLE | n | liveness sampling cadence while mount supervisor starts
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired | elapsed_cmp | limit | b | user-configured vault idle session lock timeout
 crates/project-vault/src/lib.rs | keybag_impl::SessionTimer::expired#2 | elapsed_cmp | limit | b | user-configured vault maximum session lock timeout
-crates/strassen/src/nccl_ffi.rs | NcclWorld::revoke_and_wait_for_rank | instant_deadline | timeout | e | post-cancel NCCL communicator abort drain bound
 crates/strassen/src/v1/yield_gate.rs | StepYieldGate::drive_cross_process_step_pause | wait_timeout | 20ms | n | condvar wake slice observing cancel/phase transitions during cross-process gang pause
 crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang | wait_timeout | 50ms | n | condvar wake slice awaiting prior gang resume completion or cancellation
 crates/strassen/src/v1/yield_gate.rs | StepYieldGate::maybe_yield_at_step_boundary_gang#2 | wait_timeout | 20ms | n | condvar wake slice awaiting gang step-boundary barrier consensus or cancellation
