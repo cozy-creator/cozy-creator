@@ -87,11 +87,8 @@ pub const TAP_H3_IMAGE_OUTPUT: &str = "image";
 // Temporary Compatibility Wrapper (`generate`)
 // ============================================================================
 
-/// Wire input contract for `minimax-h3-image/generate` (flattening catalog [`GenerateInput`]).
-///
-/// Retains `prompt` solely for legacy `cozy-runtime` tests
-/// (`crates/cozy-runtime/src/plugin_host.rs:3808`, `crates/cozy-runtime/src/server.rs:12826`);
-/// Engine strips `prompt` on `minimax-h3-image/generate` per catalog.
+/// Wire input contract for `minimax-h3-image/generate` (flattening catalog [`GenerateInput`],
+/// which accepts `prompt` as an alias for `instructions`).
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -101,8 +98,6 @@ pub const TAP_H3_IMAGE_OUTPUT: &str = "image";
 pub struct MinimaxH3ImageInputs {
     #[cozy(flatten)]
     pub catalog: GenerateInput,
-    #[cozy(staged_media(image), max_items = 16)]
-    pub prompt: Option<PromptInput>,
 }
 
 #[derive(Debug, Clone)]
@@ -227,7 +222,7 @@ fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditF
 }
 
 fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
-    let MinimaxH3ImageInputsFields { catalog, prompt } = inputs.into_fields();
+    let MinimaxH3ImageInputsFields { catalog } = inputs.into_fields();
 
     let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
         instructions,
@@ -264,14 +259,8 @@ fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinim
         .snap_canvas(aw, ah, megapixels)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-    // Prefer `instructions` when populated, otherwise fall back to `prompt`.
-    let active_prompt = if !instructions.text.is_empty() || !instructions.references.is_empty() {
-        instructions
-    } else {
-        prompt.unwrap_or(instructions)
-    };
     let (prompt_text, references, has_edit_target) =
-        parse_prompt_references(active_prompt, H3_IMAGE_MAX_PICTURES)?;
+        parse_prompt_references(instructions, H3_IMAGE_MAX_PICTURES)?;
 
     let edit_frame = convert_edit_frame(edit_frame_opt)?;
     let seed = seed_opt.unwrap_or(42);

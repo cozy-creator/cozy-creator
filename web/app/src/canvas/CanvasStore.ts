@@ -133,6 +133,8 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
+import { getEnhancedEntry, withoutEnhancedEntry } from "./enhancedPrompts"
+import { enhancedModelKey } from "./rewrite"
 import { rewriteStore, type RewriteSettledEvent } from "./rewriteStore"
 import { plainProject } from "../app/view"
 import { settled } from "../panels/runs/words"
@@ -1834,6 +1836,11 @@ export class CanvasStore {
     }
     rewriteStore.abortDraft(this.projectId, rec.id, this.activeDraftIdOf(rec.localName))
     if (next !== words) this.setDraft(rec.localName, field, next)
+    const enhancedRaw = this.valueOf(rec.localName, "enhanced")
+    const modelKey = enhancedModelKey(asset.tool, this.valueOf(rec.localName, "models")) ?? ""
+    if (modelKey && getEnhancedEntry(enhancedRaw, modelKey)) {
+      this.setDraft(rec.localName, "enhanced", withoutEnhancedEntry(enhancedRaw, modelKey))
+    }
     this.openDraft(rec.localName)
     this.syncActiveDraftFromLive(rec.id, true, false)
   }

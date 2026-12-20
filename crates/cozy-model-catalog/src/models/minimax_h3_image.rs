@@ -7,7 +7,7 @@ use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SO
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.")]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 16, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<Picture {n}>\"}],\"max\":16,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 16, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<Picture {n}>\"}],\"max\":16,\"promote_edit_to_front\":true}}")]
     pub instructions: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":2.3333333333333335,\"min\":0.42857142857142855}}")]
     pub aspect_ratio: Option<AspectRatio>,

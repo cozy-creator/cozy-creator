@@ -2296,6 +2296,11 @@ fn merge_builtin_callable_into(builtin_callable: &Callable, callable: &mut Calla
                 dst_spec.promote_edit_to_front = src_spec.promote_edit_to_front;
                 dst_spec.normalize_dots = src_spec.normalize_dots;
             }
+            if !existing.extra.contains_key("aliases")
+                && let Some(aliases) = field.extra.get("aliases")
+            {
+                existing.extra.insert("aliases".into(), aliases.clone());
+            }
         } else {
             callable.request.fields.push(field.clone());
             let default_key = format!("request/{}", field.name);

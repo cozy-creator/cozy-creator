@@ -82,12 +82,13 @@ test("@gpu UI-3: Live Run + Takes UX & cl-1390 Draft Invariant", async ({ page }
     await expect(promptBox).toContainText(draftCanary)
     await shots.snap(page, "draft_preserved_cl1390")
 
-    // 4. Select Take 1 and trigger explicit Edit (`editFrom`), asserting `<edit:self.1>` / self.1 mention
+    // 4. Select Take 1 and trigger explicit Edit (`editFrom`), asserting any stale Enhanced view is
+    //    cleared so the active prompt editor immediately renders the `<edit:self.1>` chip
     await focusView.locator('.takes .take[data-take="1"]').click()
     const editBtn = focusView.getByRole("button", { name: /^Edit/i }).first()
     await expect(editBtn).toBeVisible()
     await editBtn.click()
-    await expect(promptBox).toContainText(/self\.1|edit:self\.1/i)
+    await expect(promptBox.locator('.chip[data-mention="edit:self.1"]')).toBeVisible()
     await shots.snap(page, "edit_from_take_1")
 
     // 5. Exit Focus cleanly back to canvas and verify thumbnail rendered on card

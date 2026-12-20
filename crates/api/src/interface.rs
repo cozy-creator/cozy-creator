@@ -563,6 +563,16 @@ impl Field {
     pub fn when(&self) -> Option<When> {
         serde_json::from_value(self.extra.get("when")?.clone()).ok()
     }
+
+    /// Declared wire aliases for this field (`extra.aliases`), if any.
+    pub fn aliases(&self) -> impl Iterator<Item = &str> {
+        self.extra
+            .get("aliases")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    }
 }
 
 impl Struct {
