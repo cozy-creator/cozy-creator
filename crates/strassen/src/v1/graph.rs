@@ -13,9 +13,11 @@ use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 
-use crate::toolkit::graph_cache::{GraphKey as StructuralGraphKey, quant_policy_hash};
+use crate::toolkit::graph_cache::{GraphKey as StructuralGraphKey, TensorSig, quant_policy_hash};
+use crate::v1::adapter::AttentionPolicy;
 use crate::v1::ctx::{ScratchArena, StepCtx};
 use crate::v1::engine::{Engine, GraphSlotLease};
+use crate::v1::tensor::Tensor;
 use crate::{Error, Result};
 
 /// Default bounded-LRU entry cap for [`StepGraph`] when not overridden via [`StepGraph::with_capacity`].
@@ -40,15 +42,58 @@ impl GraphKey {
     }
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_mix(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes { h = (h ^ u64::from(b)).wrapping_mul(FNV_PRIME); }
+    h
+}
+
 /// Deterministic 64-bit FNV-1a hash over integer geometry dimensions (`batch, seq, h, w, ...`).
 pub fn geometry_hash(dims: &[usize]) -> u64 {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut h = OFFSET_BASIS;
-    for &d in dims {
-        for b in (d as u64).to_le_bytes() {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
+    dims.iter().fold(FNV_OFFSET_BASIS, |h, &d| fnv_mix(h, &(d as u64).to_le_bytes()))
+}
+
+impl AttentionPolicy {
+    /// Deterministic structural hash over every dispatch-affecting [`AttentionPolicy`] field.
+    pub fn structural_hash(&self) -> u64 {
+        let Self {
+            profile, backend, dense_step_backend, exact_backend, dense_first_steps,
+            dense_last_steps, dense_layers, outlier_layers, protected_prefix, tau,
+            sol_block_size, min_seq_len, explicit_backend,
+        } = self;
+        let mut h = FNV_OFFSET_BASIS;
+        for tag in [profile.as_str(), backend.as_str(), dense_step_backend.as_str(), exact_backend.as_str()] {
+            h = fnv_mix(fnv_mix(h, tag.as_bytes()), &[0xff]);
+        }
+        for v in [
+            *dense_first_steps as u64, *dense_last_steps as u64, *protected_prefix as u64,
+            u64::from(tau.to_bits()), *sol_block_size as u64, *min_seq_len as u64,
+            u64::from(*explicit_backend), dense_layers.len() as u64,
+        ] {
+            h = fnv_mix(h, &v.to_le_bytes());
+        }
+        for &l in dense_layers { h = fnv_mix(h, &(l as u64).to_le_bytes()); }
+        h = fnv_mix(h, &(outlier_layers.len() as u64).to_le_bytes());
+        for &l in outlier_layers { h = fnv_mix(h, &(l as u64).to_le_bytes()); }
+        h
+    }
+}
+
+/// Deterministic structural + VA signature over `regime` and all active/persistent I/O tensors.
+pub fn io_tensors_sig(regime: &str, io_tensors: &[&Tensor]) -> u64 {
+    let mut h = fnv_mix(fnv_mix(FNV_OFFSET_BASIS, regime.as_bytes()), &[0xff]);
+    h = fnv_mix(h, &(io_tensors.len() as u64).to_le_bytes());
+    for t in io_tensors {
+        let sig = TensorSig::from_tensor(t, 0);
+        h = fnv_mix(h, &[sig.dtype as u8]);
+        h = fnv_mix(h, &(sig.byte_offset as u64).to_le_bytes());
+        h = fnv_mix(h, &sig.storage_fingerprint.to_le_bytes());
+        for slice in [sig.shape.as_slice(), sig.strides.as_slice()] {
+            h = fnv_mix(h, &(slice.len() as u64).to_le_bytes());
+            for &v in slice { h = fnv_mix(h, &(v as u64).to_le_bytes()); }
         }
     }
     h
@@ -94,6 +139,9 @@ pub struct GraphStats {
     #[serde(default)]
     pub lru_evictions: u64,
 }
+
+/// Canonical alias for [`GraphStats`] exposed through [`StepCtx::graph_stats`].
+pub type StepGraphStats = GraphStats;
 
 /// Classified failure from starting, ending, instantiating, or launching a CUDA graph capture
 /// segment.
@@ -210,7 +258,8 @@ impl Drop for ReplayFreezeGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CtxStructuralSig {
     scratch_gen: u64, scratch_arena_id: u64, scratch_base_ptr: u64,
-    lora_epoch: u64, quant_policy_hash: u64, comm_gen: u64, ordered_physical_ranks: Vec<u32>,
+    lora_epoch: u64, quant_policy_hash: u64, attn_policy_hash: u64,
+    comm_gen: u64, ordered_physical_ranks: Vec<u32>,
 }
 
 impl CtxStructuralSig {
@@ -222,16 +271,19 @@ impl CtxStructuralSig {
             scratch_base_ptr: ctx.sync_scratch_base_device_ptr(),
             lora_epoch: ctx.loras().fingerprint(),
             quant_policy_hash: quant_policy_hash(ctx.quant_policy()),
+            attn_policy_hash: ctx.attn_policy().structural_hash(),
             comm_gen, ordered_physical_ranks,
         }
     }
     fn fingerprint(&self) -> u64 {
-        let mix = |mut h: u64, b: &[u8]| { for &x in b { h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3); } h };
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for v in [self.scratch_gen, self.scratch_arena_id, self.scratch_base_ptr, self.lora_epoch, self.quant_policy_hash, self.comm_gen, self.ordered_physical_ranks.len() as u64] {
-            h = mix(h, &v.to_le_bytes());
+        let mut h = FNV_OFFSET_BASIS;
+        for v in [
+            self.scratch_gen, self.scratch_arena_id, self.scratch_base_ptr, self.lora_epoch,
+            self.quant_policy_hash, self.attn_policy_hash, self.comm_gen, self.ordered_physical_ranks.len() as u64,
+        ] {
+            h = fnv_mix(h, &v.to_le_bytes());
         }
-        for &r in &self.ordered_physical_ranks { h = mix(h, &r.to_le_bytes()); }
+        for &r in &self.ordered_physical_ranks { h = fnv_mix(h, &r.to_le_bytes()); }
         h
     }
 }
@@ -617,8 +669,25 @@ impl StepGraph {
     pub fn scratch_gen_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_gen) }
     pub fn scratch_arena_id_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_arena_id) }
     pub fn scratch_base_ptr_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.scratch_base_ptr) }
+    pub fn attn_policy_hash_of(&self, b: usize, p: u16) -> Option<u64> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.ctx_sig.attn_policy_hash) }
     pub fn segment_count(&self, b: usize, p: u16) -> Option<usize> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.segments.len()) }
     pub fn has_eager_segments(&self, b: usize, p: u16) -> Option<bool> { self.entries.get(&StepGraphSlot::BlockPhase(b, p)).map(|e| e.has_eager_segments) }
+
+    pub(crate) fn has_mismatched_scratch_base_ptr(&self, cur_base_ptr: u64) -> bool {
+        self.entries.values().any(|e| e.ctx_sig.scratch_base_ptr != cur_base_ptr)
+    }
+
+    /// True when every block `block_id_offset..block_id_offset + block_count` at `phase_id` is
+    /// `Captured` for `(geometry_hash, ctx)` with live GPU slot leases.
+    pub fn all_blocks_captured_for(&self, block_id_offset: usize, block_count: usize, phase_id: u16, geometry_hash: u64, ctx: &StepCtx) -> bool {
+        let ctx_sig = CtxStructuralSig::from_ctx(ctx);
+        (0..block_count).all(|i| {
+            self.entries.get(&StepGraphSlot::BlockPhase(block_id_offset + i, phase_id)).is_some_and(|e| {
+                e.state == GraphState::Captured && e.geometry_hash == geometry_hash && e.ctx_sig == ctx_sig
+                    && e.slot_leases.iter().all(|&l| ctx.engine().is_graph_slot_live(l))
+            })
+        })
+    }
 
     /// Maximum segment count across all currently captured entries (`1` for pure monolithic graphs).
     pub fn max_captured_segments(&self) -> usize {
@@ -779,7 +848,7 @@ impl StepGraph {
     fn run_slot(&mut self, ctx: &mut StepCtx, slot: StepGraphSlot, block_id: usize, phase_id: u16, geometry_hash: u64, mut record: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
         ctx.check_cancelled()?;
         ctx.ensure_scratch_slab_materialized()?;
-        if !self.enabled || ctx.engine().is_metal() {
+        if !self.enabled || ctx.engine().is_metal() || ctx.engine().is_dry_run() || ctx.has_step_verifier() {
             record(ctx)?;
             self.stats.eager_runs += 1;
             crate::v1::telemetry::inc_graph_eager();
@@ -2468,5 +2537,47 @@ mod tests {
         let owner = cache.create_owner();
         for k in [k0, k1, k2] { owner.get_or_capture(k, |s| Ok((s, s)), |s, _| Ok(s)).unwrap(); }
         assert_eq!((cache.trim(1), cache.stats().active_slots, cache.stats().free_slots), (2, 1, 2));
+    }
+
+    #[test]
+    fn attn_policy_structural_hash_and_ctx_sig_invalidate_graphs_on_any_policy_change() {
+        use crate::v1::adapter::{AttentionBackend, AttentionPolicy, InferenceProfile};
+        let base = AttentionPolicy::auto();
+        for (i, v) in [
+            base.clone().with_profile(InferenceProfile::Fast),
+            base.clone().with_backend(AttentionBackend::Int8Mma),
+            base.clone().with_dense_step_backend(AttentionBackend::Cudnn),
+            base.clone().with_exact_backend(AttentionBackend::FlashAttention),
+            base.clone().with_dense_windows(2, 0),
+            base.clone().with_dense_windows(0, 4),
+            base.clone().with_dense_layers(vec![0, 1]),
+            base.clone().with_outlier_layers(vec![1]),
+            base.clone().with_protected_prefix(128),
+            base.clone().with_tau(1.75),
+            base.clone().with_min_seq_len(2048),
+        ].iter().enumerate() {
+            assert_ne!(base.structural_hash(), v.structural_hash(), "variant {i}");
+        }
+        let mut ctx = StepCtx::new(64 * 1024).with_attn_policy(base.clone());
+        let mut graph = StepGraph::new(true);
+        let key = GraphKey::new(0, 0, geometry_hash(&[1, 128, 64]));
+        for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured, GraphRunOutcome::Replayed] {
+            ctx.begin_step();
+            assert_eq!(graph.run(&mut ctx, key, |_| Ok(())).unwrap(), exp);
+        }
+        assert_eq!(graph.attn_policy_hash_of(0, 0), Some(base.structural_hash()));
+        let mutated = base.with_outlier_layers(vec![0, 3]);
+        ctx.replace_attn_policy(mutated.clone());
+        ctx.begin_step();
+        let mut rewarmed = false;
+        assert_eq!(graph.run(&mut ctx, key, |c| { assert!(!c.is_capturing()); rewarmed = true; Ok(()) }).unwrap(), GraphRunOutcome::Warmup);
+        assert!(rewarmed && graph.stats().invalidations == 1 && graph.attn_policy_hash_of(0, 0) == Some(mutated.structural_hash()));
+
+        let (t1, t2, t_f32) = (ctx.alloc_persistent([4, 8], DType::Bf16).unwrap(), ctx.alloc_persistent([4, 8], DType::Bf16).unwrap(), ctx.alloc_persistent([4, 8], DType::F32).unwrap());
+        let t_t = t1.transpose(0, 1).unwrap();
+        assert_eq!(io_tensors_sig("denoise", &[&t1]), io_tensors_sig("denoise", &[&t1.clone()]));
+        for other in [io_tensors_sig("sparse", &[&t1]), io_tensors_sig("denoise", &[&t2]), io_tensors_sig("denoise", &[&t_f32]), io_tensors_sig("denoise", &[&t_t])] {
+            assert_ne!(io_tensors_sig("denoise", &[&t1]), other);
+        }
     }
 }

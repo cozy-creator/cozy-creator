@@ -17,6 +17,7 @@
 pub mod attention;
 pub mod conv;
 pub mod ggml;
+pub mod kv_cache;
 pub mod linear;
 pub mod moe;
 pub mod norm;
@@ -46,6 +47,7 @@ pub use ggml::{
     ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into, ggml_rope_mrope, ggml_rope_mrope_in_place,
     ggml_set_kv_max, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
 };
+pub use kv_cache::{PrefixKvCache, PrefixKvCacheSpec, PrefixKvPlacement};
 pub use linear::{
     Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input, PreparedW4a8Weight,
 };

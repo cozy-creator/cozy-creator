@@ -4464,6 +4464,23 @@ impl<B> StreamedBlocks<B> {
         self.for_each_with_geometry(ctx, 0, graphs, f)
     }
 
+    /// Execute every block in order using [`StepCtx`]'s owned [`StepGraph`] and active step
+    /// geometry hash (set via [`StepCtx::begin_step_with`] / [`StepCtx::run_step`]), preserving
+    /// identical `varena-ahead` double-buffering, cancellation polling, and VMM plan reactivation
+    /// with zero caller-managed `StepGraph` boilerplate.
+    pub fn for_each_auto<F>(&mut self, ctx: &mut StepCtx, f: F) -> Result<()>
+    where
+        F: FnMut(&mut StepCtx, usize, &B) -> Result<()>,
+    {
+        if let Some((geom_hash, mut lease)) = ctx.take_owned_graph_for_auto_step() {
+            let res = self.for_each_with_geometry(ctx, geom_hash, Some(lease.graph_mut()), f);
+            lease.restore();
+            res
+        } else {
+            self.for_each_with_geometry(ctx, 0, None, f)
+        }
+    }
+
     /// Execute every block in order with an explicit `geometry_hash` for [`StepGraph`] keying.
     ///
     /// Under `--features cuda` with a live CUDA `Engine`:
@@ -4507,25 +4524,23 @@ impl<B> StreamedBlocks<B> {
             if cs.last_plan_lora_fp != lora_fp {
                 cs.last_plan_lora_fp = 0;
             }
-            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
-            let current_scratch_gen = cs.engine.graph_scratch_generation();
-            let cur_arena_id = ctx.scratch().arena_id();
-            let cur_base_ptr = ctx.sync_scratch_base_device_ptr();
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled())
+                && !ctx.engine().is_dry_run()
+                && !ctx.has_step_verifier();
             // Only activate multi-block `varena-ahead` once all blocks are captured for the active
-            // `(geometry_hash, current_scratch_gen, cur_arena_id, cur_base_ptr)` (so Step-0 scratch
-            // high-water is stable and cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled
-            // and any active LoRA has already baked its CoW overlays. During Step-0 warmup/baking and
-            // Step-1 capture, use safe best-effort single-block `try_prefetch_group_pin` instead.
+            // `(geometry_hash, CtxStructuralSig)` (so Step-0 scratch high-water is stable and
+            // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled and any active LoRA
+            // has already baked its CoW overlays. During Step-0 warmup/baking and Step-1 capture,
+            // use safe best-effort single-block `try_prefetch_group_pin` instead.
             let all_captured_before = graphs_enabled
-                && (0..self.blocks.len()).all(|i| {
-                    let gid = block_id_offset + i;
-                    graphs.as_ref().is_some_and(|g| {
-                        g.state_of(gid, phase_id) == Some(GraphState::Captured)
-                            && g.geometry_of(gid, phase_id) == Some(geometry_hash)
-                            && g.scratch_gen_of(gid, phase_id) == Some(current_scratch_gen)
-                            && g.scratch_arena_id_of(gid, phase_id) == Some(cur_arena_id)
-                            && g.scratch_base_ptr_of(gid, phase_id) == Some(cur_base_ptr)
-                    })
+                && graphs.as_ref().is_some_and(|g| {
+                    g.all_blocks_captured_for(
+                        block_id_offset,
+                        self.blocks.len(),
+                        phase_id,
+                        geometry_hash,
+                        ctx,
+                    )
                 });
             let lora_bake_pending = lora_fp != 0 && cs.last_plan_lora_fp != lora_fp;
             use_single_block_prefetch = (graphs_enabled && !all_captured_before) || lora_bake_pending;
@@ -4660,21 +4675,19 @@ impl<B> StreamedBlocks<B> {
             && let Some(ref mut cs) = self.cuda_streaming
             && !cs.is_plan_active()
         {
-            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled())
+                && !ctx.engine().is_dry_run()
+                && !ctx.has_step_verifier();
             let should_activate_now = if let Some(ref g) = graphs
                 && graphs_enabled
             {
-                let post_scratch_gen = cs.engine.graph_scratch_generation();
-                let post_arena_id = ctx.scratch().arena_id();
-                let post_base_ptr = ctx.sync_scratch_base_device_ptr();
-                (0..self.blocks.len()).all(|i| {
-                    let gid = block_id_offset + i;
-                    g.state_of(gid, phase_id) == Some(GraphState::Captured)
-                        && g.geometry_of(gid, phase_id) == Some(geometry_hash)
-                        && g.scratch_gen_of(gid, phase_id) == Some(post_scratch_gen)
-                        && g.scratch_arena_id_of(gid, phase_id) == Some(post_arena_id)
-                        && g.scratch_base_ptr_of(gid, phase_id) == Some(post_base_ptr)
-                })
+                g.all_blocks_captured_for(
+                    block_id_offset,
+                    self.blocks.len(),
+                    phase_id,
+                    geometry_hash,
+                    ctx,
+                )
             } else {
                 true
             };
@@ -5123,6 +5136,57 @@ mod tests {
         ctx.begin_step();
         let err = blocks.for_each(&mut ctx, None, |_, _, _| Ok(()));
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn streamed_blocks_for_each_auto_cpu_dry_run_and_step_verifier() {
+        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, StepVerifier};
+        let make_blocks = |eng: Arc<Engine>| {
+            WeightLoader::synthetic_on(eng, QuantLane::Bf16, 77)
+                .streamed_blocks(2, |i| format!("blk_{i}"), |i, l| l.pp(format!("blocks.{i}")).linear("proj", 16, 16))
+                .unwrap()
+        };
+
+        // 1. CPU: warmup -> capture -> replay via StepCtx::run_step + StreamedBlocks::for_each_auto.
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut blocks = make_blocks(Arc::clone(&cpu_eng));
+        let mut ctx = StepCtx::with_engine(cpu_eng, 64 * 1024).unwrap().with_cuda_graphs(true);
+        let x = ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        let mut calls = 0usize;
+        for _ in 0..3 {
+            ctx.run_step("denoise", &[&x], |c| blocks.for_each_auto(c, |bc, _, blk| { calls += 1; bc.scope(|s| blk.forward(s, &x).map(|_| ())) })).unwrap();
+        }
+        assert_eq!(calls, 4);
+        let st = ctx.graph_stats().unwrap();
+        assert_eq!((st.warmups, st.captures, st.replays), (2, 2, 2));
+        ctx.run_step("sparse", &[&x], |c| blocks.for_each_auto(c, |bc, _, blk| { calls += 1; bc.scope(|s| blk.forward(s, &x).map(|_| ())) })).unwrap();
+        assert_eq!((calls, ctx.graph_stats().unwrap().invalidations), (6, 2));
+
+        // 2. Engine::dry_run auto-disables graphs and tapes every block op.
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let mut dry_blocks = make_blocks(Arc::clone(&dry_eng));
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap().with_cuda_graphs(true);
+        assert!(!dry_ctx.cuda_graphs_enabled());
+        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        dry_ctx.run_step("denoise", &[&dry_x], |c| dry_blocks.for_each_auto(c, |bc, _, blk| bc.scope(|s| blk.forward(s, &dry_x).map(|_| ())))).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        // 3. StepVerifier auto-disables graphs while attached, then re-enables warmup->capture->replay!
+        let v_eng = Engine::cpu(SmArch::Sm89);
+        let mut v_blocks = make_blocks(Arc::clone(&v_eng));
+        let mut v_ctx = StepCtx::with_engine(v_eng, 64 * 1024).unwrap().with_cuda_graphs(true);
+        let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        v_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        assert!(!v_ctx.cuda_graphs_enabled());
+        v_ctx.run_step("denoise", &[&vx], |c| v_blocks.for_each_auto(c, |bc, _, blk| bc.scope(|s| blk.forward(s, &vx).map(|_| ())))).unwrap();
+        assert!(v_ctx.finish_step_verification().is_ok() && v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());
+        let mut post_calls = 0usize;
+        for _ in 0..3 {
+            v_ctx.run_step("denoise", &[&vx], |c| v_blocks.for_each_auto(c, |bc, _, blk| { post_calls += 1; bc.scope(|s| blk.forward(s, &vx).map(|_| ())) })).unwrap();
+        }
+        let vst = v_ctx.graph_stats().unwrap();
+        assert_eq!((post_calls, vst.warmups, vst.captures, vst.replays), (4, 2, 2, 2));
     }
 
     #[test]
