@@ -36,7 +36,8 @@ use strassen::nn::{
     GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, Linear, RMSNorm, UlyssesMode, UnaryOp,
     add_in_place, argmax_f32_into, cat, contiguous, copy_into, gdn_decay_gate, gelu_tanh,
     ggml_add_rms_norm_q8_1_into, ggml_fattn_vec_graph, ggml_fattn_vec_workspace_bytes,
-    ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq, ggml_mmvq_into, ggml_moe_mmvq_into,
+    ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq, ggml_mmvq_glu_rows_into,
+    ggml_mmvq_into, ggml_moe_mmq, ggml_moe_mmvq_into,
     ggml_qsa_sparse_mask, ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into,
     ggml_rope_mrope_in_place, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops, l2_normalize_rows_f32,
     moe_combine_scatter_add, moe_gather_rows, moe_route_topk, moe_weighted_sum_f32, mul,
@@ -3045,8 +3046,9 @@ fn prefill_cuda_impl(
                 add_in_place(s, h_buf, &ple_cast)?;
             }
 
-            // Dense FFN has no cross-row dependencies. Keep MoE route ordering intact.
-            let width = if tiled && matches!(&layer.ffn, DecoderFfn::Dense(_)) {
+            // Dense and GPU-resident MoE FFNs have no cross-row dependencies; keep
+            // streamed MoE unchunked so each active expert is paged in at most once.
+            let width = if tiled && (matches!(&layer.ffn, DecoderFfn::Dense(_)) || rt_opt.is_none()) {
                 TILE
             } else {
                 seq_len.max(1)
@@ -3623,6 +3625,102 @@ fn prefill_gdn_cuda(
     gdn.forward_prefill_chunked(ctx, x_norm, 64)
 }
 
+const MOE_PREFILL_TILE: usize = 1024;
+
+#[inline]
+fn is_supported_ggml_topk_moe_experts(n_experts: usize) -> bool {
+    matches!(n_experts, 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 288 | 384 | 512 | 576)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_shared_expert_prefill(
+    ctx: &StepCtx,
+    bank: Option<&GgmlWeightBank>,
+    layer_prefix: &str,
+    moe: &MoeMlpLayer,
+    x_2d: &Tensor,
+    seq_len: usize,
+    hidden: usize,
+    combined: &mut Tensor,
+) -> Result<()> {
+    let Some(ref shared) = moe.shared_expert else { return Ok(()); };
+    let sp = format!("{layer_prefix}.mlp.shared_expert");
+    let gate = prefill_linear_proj(ctx, bank, &format!("{sp}.gate_proj.weight"), &shared.gate_proj, x_2d)?;
+    let up = prefill_linear_proj(ctx, bank, &format!("{sp}.up_proj.weight"), &shared.up_proj, x_2d)?;
+    let act = if shared.use_geglu { mul(ctx, &gelu_tanh(ctx, &gate)?, &up)? } else { swiglu_split(ctx, &gate, &up)? };
+    let shared_out = prefill_linear_proj(ctx, bank, &format!("{sp}.down_proj.weight"), &shared.down_proj, &act)?;
+    if let Some(ref sgate) = moe.shared_expert_gate {
+        let sg_raw = prefill_linear_proj(ctx, bank, &format!("{layer_prefix}.mlp.shared_expert_gate.weight"), sgate, x_2d)?;
+        let sg_w = unary(ctx, &to_dtype(ctx, &sg_raw, DType::F32)?, UnaryOp::Sigmoid)?;
+        let sh_f32 = to_dtype(ctx, &shared_out, DType::F32)?;
+        let mut gated_f32 = ctx.alloc([seq_len, hidden], DType::F32)?;
+        moe_weighted_sum_f32(ctx, &sh_f32.view([seq_len, 1, hidden])?, &sg_w, &mut gated_f32, false)?;
+        let gated_cast = if combined.dtype() == DType::F32 { gated_f32 } else { to_dtype(ctx, &gated_f32, combined.dtype())? };
+        add_in_place(ctx, combined, &gated_cast)?;
+    } else {
+        add_in_place(ctx, combined, &shared_out)?;
+    }
+    Ok(())
+}
+
+/// Execute one GPU-only batched MoE prefill tile (`<= MOE_PREFILL_TILE` tokens) via
+/// `ggml_topk_moe` -> `ggml_moe_mmq` (fused `gate+up+SwiGLU` when supported) -> `ggml_moe_mmq(down)`
+/// -> `moe_weighted_sum_f32` + shared expert, with zero host readback and zero per-expert CPU loop.
+#[allow(clippy::too_many_arguments)]
+fn forward_moe_ggml_tile(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    layer_prefix: &str,
+    moe: &MoeMlpLayer,
+    x_2d: &Tensor,
+    seq_len: usize,
+    hidden: usize,
+    inter: usize,
+    (g_u8, g_type): (&Tensor, GgmlType),
+    (u_u8, u_type): (&Tensor, GgmlType),
+    (dn_u8, dn_type): (&Tensor, GgmlType),
+) -> Result<Tensor> {
+    let (n_experts, top_k) = (moe.experts.len(), moe.top_k);
+    let x_mmq = if x_2d.dtype() == DType::Fp16 { to_dtype(ctx, x_2d, DType::Bf16)? } else { x_2d.clone() };
+    let logits_f32 = if let Some((rw_u8, rw_type, _)) =
+        bank.get_ggml_matrix(&format!("{layer_prefix}.mlp.gate.weight"), n_experts, hidden)?
+    {
+        ggml_mmq(ctx, rw_u8, rw_type, &x_mmq, n_experts, hidden, None)?
+    } else {
+        let x_f32 = if x_2d.dtype() == DType::F32 { x_2d.clone() } else { to_dtype(ctx, x_2d, DType::F32)? };
+        let w_router = if moe.router_weight.dtype == DType::F32 {
+            moe.router_weight.as_tensor().clone()
+        } else {
+            to_dtype(ctx, moe.router_weight.as_tensor(), DType::F32)?
+        };
+        strassen::nn::bmm_nt_f32(ctx, &x_f32, &w_router)?
+    };
+
+    let mut moe_weights = ctx.alloc([seq_len, top_k], DType::F32)?;
+    let mut moe_ids = ctx.alloc([seq_len, n_experts], DType::I32)?;
+    let tcfg = GgmlTopkMoeConfig::softmax_topk(seq_len, n_experts, top_k);
+    ggml_topk_moe(ctx, &logits_f32, None, &mut moe_weights, &mut moe_ids, &tcfg)?;
+
+    let act = if g_type == u_type && u_type.is_mmq_fusion_supported() && inter.is_multiple_of(128) {
+        ggml_moe_mmq(
+            ctx, u_u8, u_type, &x_mmq, &moe_ids, n_experts, inter, hidden, seq_len, top_k, 1,
+            Some((g_u8, GgmlGluOp::Swiglu, 0.0)),
+        )?
+    } else {
+        let gate = ggml_moe_mmq(ctx, g_u8, g_type, &x_mmq, &moe_ids, n_experts, inter, hidden, seq_len, top_k, 1, None)?;
+        let up = ggml_moe_mmq(ctx, u_u8, u_type, &x_mmq, &moe_ids, n_experts, inter, hidden, seq_len, top_k, 1, None)?;
+        swiglu_split(ctx, &gate.view([seq_len * top_k, inter])?, &up.view([seq_len * top_k, inter])?)?
+            .view([seq_len, top_k, inter])?
+    };
+
+    let down_out = ggml_moe_mmq(ctx, dn_u8, dn_type, &act, &moe_ids, n_experts, hidden, inter, seq_len, top_k, top_k, None)?;
+    let mut combined_f32 = ctx.alloc([seq_len, hidden], DType::F32)?;
+    moe_weighted_sum_f32(ctx, &down_out, &moe_weights, &mut combined_f32, false)?;
+    let mut combined = if x_2d.dtype() == DType::F32 { combined_f32 } else { to_dtype(ctx, &combined_f32, x_2d.dtype())? };
+    add_shared_expert_prefill(ctx, Some(bank), layer_prefix, moe, x_2d, seq_len, hidden, &mut combined)?;
+    Ok(combined)
+}
+
 fn forward_moe_dense_or_ggml(
     ctx: &StepCtx,
     bank: Option<&GgmlWeightBank>,
@@ -3636,26 +3734,6 @@ fn forward_moe_dense_or_ggml(
     let n_experts = moe.experts.len();
     let inter = moe.experts[0].gate_proj.out_features;
     let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
-    let routing = if use_cuda_ggml
-        && let Some(b) = bank
-        && let Some((rw_u8, rw_type, _)) =
-            b.get_ggml_matrix(&format!("{layer_prefix}.mlp.gate.weight"), n_experts, hidden)?
-    {
-        let x_mmq = if x_2d.dtype() == DType::Fp16 {
-            to_dtype(ctx, &x_2d, DType::Bf16)?
-        } else {
-            x_2d.clone()
-        };
-        let logits_f32 = ggml_mmq(ctx, rw_u8, rw_type, &x_mmq, n_experts, hidden, None)?;
-        let logits_host = ctx.to_host_f32(&logits_f32)?;
-        moe_routing_from_fp32_logits(&logits_host, seq_len, n_experts, moe.top_k)?
-    } else {
-        moe_route_topk(ctx, &x_2d, &moe.router_weight, moe.top_k)?
-    };
-    let total_assignments = routing.sorted_token_indices.len();
-    let gathered = moe_gather_rows(ctx, &x_2d, &routing.sorted_token_indices)?;
-    let expert_outputs = ctx.alloc([total_assignments, hidden], x.dtype())?;
-
     let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
     let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
     let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
@@ -3681,6 +3759,71 @@ fn forward_moe_dense_or_ggml(
     } else {
         None
     };
+
+    if let (Some(b), Some(((g_u8, g_type, _), (u_u8, u_type, _), (dn_u8, dn_type, _)))) =
+        (bank, stacked_ggml)
+        && is_supported_ggml_topk_moe_experts(n_experts)
+    {
+        if seq_len <= MOE_PREFILL_TILE {
+            return forward_moe_ggml_tile(
+                ctx, b, layer_prefix, moe, &x_2d, seq_len, hidden, inter,
+                (g_u8, g_type), (u_u8, u_type), (dn_u8, dn_type),
+            )?.view([1, seq_len, hidden]);
+        }
+        let out = ctx.alloc([seq_len, hidden], x.dtype())?;
+        ctx.chunked(seq_len, MOE_PREFILL_TILE, |s, rows| {
+            let x_tile = x_2d.narrow(0, rows.start, rows.len())?;
+            let y_tile = forward_moe_ggml_tile(
+                s, b, layer_prefix, moe, &x_tile, rows.len(), hidden, inter,
+                (g_u8, g_type), (u_u8, u_type), (dn_u8, dn_type),
+            )?;
+            let mut dst_tile = out.narrow(0, rows.start, rows.len())?;
+            copy_into(s, &y_tile, &mut dst_tile)
+        })?;
+        return out.view([1, seq_len, hidden]);
+    }
+    forward_moe_per_expert_fallback(
+        ctx, bank, layer_prefix, moe, &x_2d, seq_len, hidden, inter, stacked_ggml,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn forward_moe_per_expert_fallback(
+    ctx: &StepCtx,
+    bank: Option<&GgmlWeightBank>,
+    layer_prefix: &str,
+    moe: &MoeMlpLayer,
+    x_2d: &Tensor,
+    seq_len: usize,
+    hidden: usize,
+    inter: usize,
+    stacked_ggml: Option<((&Tensor, GgmlType, usize), (&Tensor, GgmlType, usize), (&Tensor, GgmlType, usize))>,
+) -> Result<Tensor> {
+    let n_experts = moe.experts.len();
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let routing = if use_cuda_ggml
+        && let Some(b) = bank
+        && let Some((rw_u8, rw_type, _)) =
+            b.get_ggml_matrix(&format!("{layer_prefix}.mlp.gate.weight"), n_experts, hidden)?
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 {
+            to_dtype(ctx, x_2d, DType::Bf16)?
+        } else {
+            x_2d.clone()
+        };
+        let logits_f32 = ggml_mmq(ctx, rw_u8, rw_type, &x_mmq, n_experts, hidden, None)?;
+        let logits_host = ctx.to_host_f32(&logits_f32)?;
+        moe_routing_from_fp32_logits(&logits_host, seq_len, n_experts, moe.top_k)?
+    } else {
+        moe_route_topk(ctx, x_2d, &moe.router_weight, moe.top_k)?
+    };
+    let total_assignments = routing.sorted_token_indices.len();
+    let gathered = moe_gather_rows(ctx, x_2d, &routing.sorted_token_indices)?;
+    let expert_outputs = ctx.alloc([total_assignments, hidden], x_2d.dtype())?;
+
+    let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
+    let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
+    let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
     let stacked_plain = if stacked_ggml.is_none()
         && let Some(b) = bank
         && let (Some(g_t), Some(u_t), Some(dn_t)) = (
@@ -3719,10 +3862,10 @@ fn forward_moe_dense_or_ggml(
                 let up = ggml_mmq(ctx, &u_w, u_type, &x_mmq, inter, hidden, None)?;
                 let act = swiglu_split(ctx, &gate, &up)?;
                 let out_f32 = ggml_mmq(ctx, &dn_w, dn_type, &act, hidden, inter, None)?;
-                if x.dtype() == DType::F32 {
+                if x_2d.dtype() == DType::F32 {
                     out_f32
                 } else {
-                    to_dtype(ctx, &out_f32, x.dtype())?
+                    to_dtype(ctx, &out_f32, x_2d.dtype())?
                 }
             } else if let Some((g_stack, u_stack, dn_stack)) = stacked_plain {
                 let x_f32 = to_dtype(ctx, &slice_in, DType::F32)?;
@@ -3734,10 +3877,10 @@ fn forward_moe_dense_or_ggml(
                 let up = strassen::nn::bmm_nt_f32(ctx, &x_f32, &u_w)?;
                 let act = swiglu_split(ctx, &gate, &up)?;
                 let out_f32 = strassen::nn::bmm_nt_f32(ctx, &act, &dn_w)?;
-                if x.dtype() == DType::F32 {
+                if x_2d.dtype() == DType::F32 {
                     out_f32
                 } else {
-                    to_dtype(ctx, &out_f32, x.dtype())?
+                    to_dtype(ctx, &out_f32, x_2d.dtype())?
                 }
             } else {
                 let exp = &moe.experts[e];
@@ -3771,40 +3914,7 @@ fn forward_moe_dense_or_ggml(
     }
 
     let mut combined = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
-    if let Some(ref shared) = moe.shared_expert {
-        let sp = format!("{layer_prefix}.mlp.shared_expert");
-        let gate = prefill_linear_proj(ctx, bank, &format!("{sp}.gate_proj.weight"), &shared.gate_proj, &x_2d)?;
-        let up = prefill_linear_proj(ctx, bank, &format!("{sp}.up_proj.weight"), &shared.up_proj, &x_2d)?;
-        let act = if shared.use_geglu {
-            let g = gelu_tanh(ctx, &gate)?;
-            mul(ctx, &g, &up)?
-        } else {
-            swiglu_split(ctx, &gate, &up)?
-        };
-        let shared_out = prefill_linear_proj(ctx, bank, &format!("{sp}.down_proj.weight"), &shared.down_proj, &act)?;
-        if let Some(ref sgate) = moe.shared_expert_gate {
-            let sg_raw = prefill_linear_proj(
-                ctx,
-                bank,
-                &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
-                sgate,
-                &x_2d,
-            )?;
-            let sg_f32 = to_dtype(ctx, &sg_raw, DType::F32)?;
-            let sg_w = unary(ctx, &sg_f32, UnaryOp::Sigmoid)?;
-            let sh_f32 = to_dtype(ctx, &shared_out, DType::F32)?;
-            let mut gated_f32 = ctx.alloc([seq_len, hidden], DType::F32)?;
-            moe_weighted_sum_f32(ctx, &sh_f32.view([seq_len, 1, hidden])?, &sg_w, &mut gated_f32, false)?;
-            let gated_cast = if combined.dtype() == DType::F32 {
-                gated_f32
-            } else {
-                to_dtype(ctx, &gated_f32, combined.dtype())?
-            };
-            add_in_place(ctx, &mut combined, &gated_cast)?;
-        } else {
-            add_in_place(ctx, &mut combined, &shared_out)?;
-        }
-    }
+    add_shared_expert_prefill(ctx, bank, layer_prefix, moe, x_2d, seq_len, hidden, &mut combined)?;
     combined.view([1, seq_len, hidden])
 }
 
@@ -5604,7 +5714,7 @@ fn decode_moe_graph_layer(
                 } else {
                     contiguous(ctx, &moe_ids.narrow(1, 0, top_k)?)?
                 };
-                let act = if m == 1 && g_type == u_type {
+                let act = if m <= GGML_MMVQ_MAX_BATCH_SIZE && g_type == u_type {
                     let mut fused_act = ctx.alloc([m, top_k, inter], DType::F32)?;
                     let fusion = GgmlMmvqFusion {
                         gate: Some(g_u8),
@@ -5680,35 +5790,34 @@ fn decode_moe_graph_layer(
                 let sp = format!("{layer_prefix}.mlp.shared_expert");
                 let s_inter = shared.gate_proj.out_features;
                 let s_act = if use_cuda_ggml
-                    && m == 1
+                    && m <= GGML_MMVQ_MAX_BATCH_SIZE
                     && shared.gate_proj.bias.is_none()
                     && shared.up_proj.bias.is_none()
                     && let Some((sg_u8, sg_type, _)) =
                         bank.get_ggml_matrix(&format!("{sp}.gate_proj.weight"), s_inter, d)?
-                    && let Some((_, su_type, _)) =
+                    && let Some((su_u8, su_type, _)) =
                         bank.get_ggml_matrix(&format!("{sp}.up_proj.weight"), s_inter, d)?
                     && sg_type == su_type
                 {
-                    let fusion = GgmlMmvqFusion {
-                        gate: Some(sg_u8),
-                        x_bias: None,
-                        gate_bias: None,
-                        glu_op: if shared.use_geglu {
-                            GgmlGluOp::Geglu
-                        } else {
-                            GgmlGluOp::Swiglu
-                        },
-                        glu_limit: 0.0,
+                    let glu_op = if shared.use_geglu {
+                        GgmlGluOp::Geglu
+                    } else {
+                        GgmlGluOp::Swiglu
                     };
-                    decode_linear_proj(
+                    let mut s_act = ctx.alloc([m, s_inter], DType::F32)?;
+                    ggml_mmvq_glu_rows_into(
                         ctx,
-                        Some(bank),
-                        &format!("{sp}.up_proj.weight"),
-                        &shared.up_proj,
-                        &bufs.d_norm,
+                        su_u8,
+                        sg_u8,
+                        su_type,
                         &bufs.d_act_q8_1,
-                        Some(fusion),
-                    )?
+                        &mut s_act,
+                        s_inter,
+                        d,
+                        m,
+                        glu_op,
+                    )?;
+                    s_act
                 } else {
                     let sg = decode_linear_proj(
                         ctx,
@@ -8873,3 +8982,163 @@ fn silu_f32(x: f32) -> f32 {
 
 #[cfg(test)]
 mod decode_regression;
+
+#[cfg(test)]
+mod moe_mmq_tests {
+    use super::*;
+    use crate::model::MoeExpertWeights;
+    use strassen::{QuantLane, SmArch, engine::Engine, weights::WeightLoader};
+
+    fn load_test_moe(loader: &WeightLoader, lp: &str, e: usize, top_k: usize, d: usize, inter: usize) -> Result<MoeMlpLayer> {
+        let mg = loader.pp(lp).pp("mlp");
+        let sg = mg.pp("shared_expert");
+        let experts = (0..e)
+            .map(|i| {
+                let eg = mg.pp(format!("experts.{i}"));
+                Ok(MoeExpertWeights {
+                    gate_proj: eg.linear("gate_proj", d, inter)?,
+                    up_proj: eg.linear("up_proj", d, inter)?,
+                    down_proj: eg.linear("down_proj", inter, d)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(MoeMlpLayer {
+            router_weight: mg.tensor("gate.weight", [e, d])?,
+            experts,
+            top_k,
+            shared_expert: Some(DenseMlpLayer {
+                gate_proj: sg.linear("gate_proj", d, inter)?,
+                up_proj: sg.linear("up_proj", d, inter)?,
+                down_proj: sg.linear("down_proj", inter, d)?,
+                use_geglu: false,
+            }),
+            shared_expert_gate: Some(mg.linear_no_quant("shared_expert_gate", d, 1)?),
+        })
+    }
+
+    #[test]
+    fn moe_topk_expert_support_and_cpu_fallback_with_shared_expert() {
+        for n in [1, 2, 4, 8, 16, 32, 64, 128, 256, 288, 384, 512, 576] {
+            assert!(is_supported_ggml_topk_moe_experts(n), "expected {n} supported");
+        }
+        for n in [0, 3, 6, 12, 60, 192, 600] {
+            assert!(!is_supported_ggml_topk_moe_experts(n), "expected {n} unsupported");
+        }
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let loader = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 11);
+        let (e, d, inter, seq) = (4, 32, 16, 5);
+        let moe = load_test_moe(&loader, "m", e, 2, d, inter).unwrap();
+        let x_vals: Vec<f32> = (0..seq * d).map(|i| ((i as f32) * 0.13).sin()).collect();
+        let x = ctx.from_host_f32(&x_vals, [1, seq, d]).unwrap();
+        let y = forward_moe_dense_or_ggml(&ctx, None, "m", &moe, &x, seq, d).unwrap();
+        assert_eq!(y.shape(), &[1, seq, d]);
+        assert!(ctx.to_host_f32(&y).unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    #[cfg(feature = "cuda")]
+    fn encode_q8_0_rows(vals: &[f32]) -> Vec<u8> {
+        let f32_to_f16 = |v: f32| -> u16 {
+            let (b, s) = (v.to_bits(), ((v.to_bits() >> 16) & 0x8000) as u16);
+            let (e, m) = (((b >> 23) & 0xFF) as i32 - 112, b & 0x007F_FFFF);
+            if e <= 0 { s } else if e >= 31 { s | 0x7C00 } else { s | ((e as u16) << 10) | ((m + 0x1000) >> 13) as u16 }
+        };
+        let mut out = Vec::with_capacity((vals.len() / 32) * 34);
+        for blk in vals.as_chunks::<32>().0 {
+            let d = blk.iter().fold(0.0_f32, |m, &v| m.max(v.abs())) / 127.0_f32;
+            let inv_d = if d > 0.0 { 1.0_f32 / d } else { 0.0_f32 };
+            out.extend_from_slice(&f32_to_f16(d).to_le_bytes());
+            out.extend(blk.iter().map(|&v| ((v * inv_d).round().clamp(-127.0, 127.0) as i8) as u8));
+        }
+        out
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA GPU and matching strassen sidecar"]
+    fn cuda_moe_prefill_mmq_and_multi_row_glu_parity() -> Result<()> {
+        use strassen::nn::{ggml_mmvq_into, ggml_quantize_q8_1};
+        let engine = Engine::cuda(strassen::EngineConfig::new())?;
+        let ctx = StepCtx::with_engine(engine.clone(), 128 * 1024 * 1024)?;
+        let loader = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 42);
+        let (n_experts, top_k, hidden) = (16, 4, 256);
+        let synth = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len).map(|i| (((i * 31 + seed * 17) % 1009) as f32 * 0.011).sin() * 0.25).collect()
+        };
+
+        for (inter, seq_lens) in [(256usize, &[17usize, 1100usize][..]), (192usize, &[17usize][..])] {
+            let mut bank = GgmlWeightBank::new();
+            let (lp, sp) = ("model.layers.0", "model.layers.0.mlp.shared_expert");
+            for (k, shape, seed) in [
+                (format!("{lp}.mlp.gate.weight"), vec![n_experts, hidden], 1),
+                (format!("{lp}.mlp.experts.gate_proj.weight"), vec![n_experts, inter, hidden], 2),
+                (format!("{lp}.mlp.experts.up_proj.weight"), vec![n_experts, inter, hidden], 3),
+                (format!("{lp}.mlp.experts.down_proj.weight"), vec![n_experts, hidden, inter], 4),
+                (format!("{sp}.gate_proj.weight"), vec![inter, hidden], 5),
+                (format!("{sp}.up_proj.weight"), vec![inter, hidden], 6),
+                (format!("{sp}.down_proj.weight"), vec![hidden, inter], 7),
+            ] {
+                let n: usize = shape.iter().product();
+                bank.register_ggml_raw(&ctx, k, shape, GgmlType::Q8_0, &encode_q8_0_rows(&synth(n, seed)))?;
+            }
+            let moe = load_test_moe(&loader, lp, n_experts, top_k, hidden, inter)?;
+            let (g_u8, g_ty, g_pl) = bank.get_ggml_moe_stack(&format!("{lp}.mlp.experts.gate_proj.weight"), n_experts, inter, hidden)?.unwrap();
+            let (u_u8, u_ty, u_pl) = bank.get_ggml_moe_stack(&format!("{lp}.mlp.experts.up_proj.weight"), n_experts, inter, hidden)?.unwrap();
+            let (dn_u8, dn_ty, dn_pl) = bank.get_ggml_moe_stack(&format!("{lp}.mlp.experts.down_proj.weight"), n_experts, hidden, inter)?.unwrap();
+            let stacked = Some((
+                (g_u8, g_ty, g_pl.moe_experts.unwrap().expert_stride_bytes as usize),
+                (u_u8, u_ty, u_pl.moe_experts.unwrap().expert_stride_bytes as usize),
+                (dn_u8, dn_ty, dn_pl.moe_experts.unwrap().expert_stride_bytes as usize),
+            ));
+
+            for &seq in seq_lens {
+                let x = ctx.from_host_f32(&synth(seq * hidden, 9 + seq), [1, seq, hidden])?;
+                let y_batched = forward_moe_dense_or_ggml(&ctx, Some(&bank), lp, &moe, &x, seq, hidden)?;
+                let y_ref = forward_moe_per_expert_fallback(&ctx, Some(&bank), lp, &moe, &x.view([seq, hidden])?, seq, hidden, inter, stacked)?;
+                let (b_vals, r_vals) = (ctx.to_host_f32(&y_batched)?, ctx.to_host_f32(&y_ref)?);
+                assert!(b_vals.iter().all(|v| v.is_finite()));
+                let max_diff = b_vals.iter().zip(&r_vals).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+                assert!(max_diff < 1e-2, "inter={inter} seq={seq} max_diff={max_diff}");
+                let argmax = |s: &[f32]| s.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap().0;
+                assert_eq!(argmax(&b_vals[(seq - 1) * hidden..]), argmax(&r_vals[(seq - 1) * hidden..]));
+            }
+
+            if inter == 256 {
+                let (sg_u8, sg_ty, _) = bank.get_ggml_matrix(&format!("{sp}.gate_proj.weight"), inter, hidden)?.unwrap();
+                let (su_u8, su_ty, _) = bank.get_ggml_matrix(&format!("{sp}.up_proj.weight"), inter, hidden)?.unwrap();
+                let stride = GgmlType::q8_1_row_bytes(hidden);
+                for m in 1..=4 {
+                    let x_q8 = ggml_quantize_q8_1(&ctx, &ctx.from_host_f32(&synth(m * hidden, 30 + m), [m, hidden])?)?;
+                    let ids_bytes: Vec<u8> = (0..m * top_k).flat_map(|i| (((i * 5 + 1) % n_experts) as i32).to_le_bytes()).collect();
+                    let mut ids_dev = ctx.alloc([m, top_k], DType::I32)?;
+                    copy_into(&ctx, &Tensor::from_host_bytes(ids_bytes, [m, top_k], DType::I32)?, &mut ids_dev)?;
+
+                    let mut sh_multi = ctx.alloc([m, inter], DType::F32)?;
+                    ggml_mmvq_glu_rows_into(&ctx, su_u8, sg_u8, su_ty, &x_q8, &mut sh_multi, inter, hidden, m, GgmlGluOp::Swiglu)?;
+                    let sh_single = ctx.alloc([m, inter], DType::F32)?;
+                    let sh_fusion = GgmlMmvqFusion { gate: Some(sg_u8), x_bias: None, gate_bias: None, glu_op: GgmlGluOp::Swiglu, glu_limit: 0.0 };
+                    for r in 0..m {
+                        ggml_mmvq_into(&ctx, su_u8, sg_ty, &x_q8.narrow(0, r * stride, stride)?, &mut sh_single.narrow(0, r, 1)?, inter, hidden, 1, Some(sh_fusion))?;
+                    }
+                    assert_eq!(ctx.to_host_bytes(&sh_multi)?, ctx.to_host_bytes(&sh_single)?);
+
+                    let mut r_multi = ctx.alloc([m, top_k, inter], DType::F32)?;
+                    let r_fusion = GgmlMmvqFusion { gate: Some(g_u8), x_bias: None, gate_bias: None, glu_op: GgmlGluOp::Swiglu, glu_limit: 0.0 };
+                    ggml_moe_mmvq_into(&ctx, u_u8, u_ty, &x_q8, &ids_dev, &mut r_multi, n_experts, inter, hidden, m, top_k, 1, Some(r_fusion))?;
+                    let r_single = ctx.alloc([m, top_k, inter], DType::F32)?;
+                    for r in 0..m {
+                        ggml_moe_mmvq_into(&ctx, u_u8, g_ty, &x_q8.narrow(0, r * stride, stride)?, &ids_dev.narrow(0, r, 1)?, &mut r_single.narrow(0, r, 1)?, n_experts, inter, hidden, 1, top_k, 1, Some(r_fusion))?;
+                    }
+                    if m == 1 {
+                        assert_eq!(ctx.to_host_bytes(&r_multi)?, ctx.to_host_bytes(&r_single)?);
+                    } else {
+                        let (mv, sv) = (ctx.to_host_f32(&r_multi)?, ctx.to_host_f32(&r_single)?);
+                        assert!(mv.iter().all(|v| v.is_finite()));
+                        assert!(mv.iter().zip(&sv).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max) < 1e-4);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}

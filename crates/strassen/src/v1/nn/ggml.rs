@@ -1319,12 +1319,22 @@ pub fn ggml_moe_mmvq_into(
         )));
     }
     let row_bytes = weight_type.row_bytes(ncols_x)?;
-    if expert_weights.numel() < n_experts * nrows_x * row_bytes {
+    let total_weight_bytes = n_experts.checked_mul(nrows_x).and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmvq weight byte size overflow".into()))?;
+    if expert_weights.numel() < total_weight_bytes {
         return Err(Error::Config(format!(
-            "nn::ggml_moe_mmvq expert_weights bytes {} < required {}",
-            expert_weights.numel(),
-            n_experts * nrows_x * row_bytes
+            "nn::ggml_moe_mmvq expert_weights bytes {} < required {total_weight_bytes}",
+            expert_weights.numel()
         )));
+    }
+    if let Some(g) = fusion.and_then(|f| f.gate) {
+        require_contiguous(g, "gate")?;
+        if g.dtype() != DType::U8 || g.numel() < total_weight_bytes {
+            return Err(Error::Config(format!(
+                "nn::ggml_moe_mmvq gate must be U8 with >= {total_weight_bytes} bytes, got {} ({})",
+                g.dtype(), g.numel()
+            )));
+        }
     }
     if expert_ids.numel() < n_tokens * top_k {
         return Err(Error::Config(format!(
@@ -1552,6 +1562,245 @@ pub fn ggml_mmq(
         Err(Error::Unsupported(
             "nn::ggml_mmq requires CUDA backend".into(),
         ))
+    })
+}
+
+/// Derived scratch buffer sizes for batched MoE `mul_mat_id` MMQ dispatch (`mmid.cu` + `mmq.cu`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GgmlMoeMmqPlanDims {
+    pub ne_get_rows: usize,
+    pub ids_src1_len: usize,
+    pub ids_dst_len: usize,
+    pub ntj: usize,
+    pub tile_spec_bytes: usize,
+    pub ncols_opt: usize,
+    pub dedup_bcast: bool,
+}
+
+/// Compute and validate device scratch dimensions for `strassen_ggml_mmid_plan` + `strassen_ggml_mmq`.
+pub fn ggml_moe_mmq_plan_dims(
+    n_experts: usize,
+    n_tokens: usize,
+    top_k: usize,
+    nchannels_y: usize,
+    tile_width: usize,
+) -> Result<GgmlMoeMmqPlanDims> {
+    if n_experts == 0 || n_tokens == 0 || top_k == 0 || top_k > n_experts
+        || nchannels_y == 0 || nchannels_y > top_k
+        || tile_width == 0 || !tile_width.is_multiple_of(8) || tile_width > 128
+    {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmq_plan_dims invalid args n_experts={n_experts}, n_tokens={n_tokens}, top_k={top_k}, nchannels_y={nchannels_y}, tile_width={tile_width}"
+        )));
+    }
+    // Matches `mm_ids_helper_store` 22-bit token / 10-bit slot bit-packing (`mmid.cu`).
+    if n_tokens >= (1 << 22) || top_k >= (1 << 10) {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmq_plan_dims exceeds mmid packing bounds: n_tokens={n_tokens}, top_k={top_k}"
+        )));
+    }
+    let ne_get_rows = n_tokens.checked_mul(top_k)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq_plan_dims ne_get_rows overflow".into()))?;
+    let ids_dst_len = ne_get_rows.checked_add(tile_width - 1)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq_plan_dims ids_dst_len overflow".into()))?;
+    let ntj = ne_get_rows.div_ceil(tile_width).checked_add(n_experts)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq_plan_dims ntj overflow".into()))?;
+    let tile_spec_bytes = ntj.checked_mul(GGML_MMID_TILE_SPEC_BYTES)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq_plan_dims tile_spec_bytes overflow".into()))?;
+    Ok(GgmlMoeMmqPlanDims {
+        ne_get_rows,
+        ids_src1_len: ne_get_rows,
+        ids_dst_len,
+        ntj,
+        tile_spec_bytes,
+        ncols_opt: ne_get_rows.div_ceil(n_experts),
+        dedup_bcast: nchannels_y == 1 && top_k > 1,
+    })
+}
+
+/// Batched MoE expert-indexed prefill GEMM (`mul_mat_id` via `mmq`): plans expert tiles on
+/// device (`mmid.cu`), quantizes F32/BF16 `x` into expert-sorted MMQ `block_q8_1_mmq` layout
+/// (with scatter-dedup when `nchannels_y == 1 && top_k > 1`), allocates Stream-K fixup scratch
+/// in `varena` via `StepCtx`, and returns FP32 `[n_tokens, top_k, nrows_x]`.
+///
+/// - `expert_weights` (`U8`): `[n_experts, nrows_x, row_bytes(ncols_x)]` (+ zero tail padding).
+///   When `gate` is `Some`, `expert_weights` is **up** and `gate.0` is **gate** of identical
+///   layout (`weight_type.is_mmq_fusion_supported()` and `nrows_x % 128 == 0`).
+/// - `x` (`F32`/`Bf16`): `[n_tokens, ncols_x]` or `[n_tokens, 1, ncols_x]` when `nchannels_y == 1`,
+///   or `[n_tokens, nchannels_y, ncols_x]` (e.g. `nchannels_y == top_k` for `down_proj`).
+/// - `expert_ids` (`I32`): `[n_tokens, ids_stride]` (`ids_stride >= top_k`, accepting both
+///   `[n_tokens, top_k]` and `ggml_topk_moe`'s `[n_tokens, n_experts]` zero-copy) or 1D.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_moe_mmq(
+    ctx: &StepCtx,
+    expert_weights: &Tensor,
+    weight_type: GgmlType,
+    x: &Tensor,
+    expert_ids: &Tensor,
+    n_experts: usize,
+    nrows_x: usize,
+    ncols_x: usize,
+    n_tokens: usize,
+    top_k: usize,
+    nchannels_y: usize,
+    gate: Option<(&Tensor, GgmlGluOp, f32)>,
+) -> Result<Tensor> {
+    require_contiguous(expert_weights, "expert_weights")?;
+    require_contiguous(x, "x")?;
+    require_contiguous(expert_ids, "expert_ids")?;
+    if !weight_type.is_mmvq_mmq_weight() {
+        return Err(Error::Unsupported(format!("nn::ggml_moe_mmq unsupported weight_type {weight_type:?}")));
+    }
+    if expert_weights.dtype() != DType::U8 || expert_ids.dtype() != DType::I32 {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmq expects U8 expert_weights and I32 expert_ids, got {} and {}",
+            expert_weights.dtype(), expert_ids.dtype()
+        )));
+    }
+    let x_type = match x.dtype() {
+        DType::F32 => GgmlType::F32,
+        DType::Bf16 => GgmlType::Bf16,
+        dt => return Err(Error::Unsupported(format!("nn::ggml_moe_mmq expects F32 or BF16 x, got {dt}"))),
+    };
+    if nrows_x == 0 || ncols_x == 0 {
+        return Err(Error::Config(format!("nn::ggml_moe_mmq invalid nrows_x={nrows_x}, ncols_x={ncols_x}")));
+    }
+    let _ = ggml_moe_mmq_plan_dims(n_experts, n_tokens, top_k, nchannels_y, 8)?;
+    let row_bytes = weight_type.row_bytes(ncols_x)?;
+    let total_weight_bytes = n_experts.checked_mul(nrows_x).and_then(|v| v.checked_mul(row_bytes))
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq weight byte size overflow".into()))?;
+    if expert_weights.numel() < total_weight_bytes {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmq expert_weights bytes {} < required {total_weight_bytes}",
+            expert_weights.numel()
+        )));
+    }
+    let x_shape_ok = match x.ndim() {
+        2 => nchannels_y == 1 && x.dim(0)? == n_tokens && x.dim(1)? == ncols_x,
+        3 => x.dim(0)? == n_tokens && x.dim(1)? == nchannels_y && x.dim(2)? == ncols_x,
+        _ => false,
+    };
+    if !x_shape_ok {
+        return Err(Error::Config(format!(
+            "nn::ggml_moe_mmq invalid x shape {:?} for n_tokens={n_tokens}, nchannels_y={nchannels_y}, ncols_x={ncols_x}",
+            x.shape()
+        )));
+    }
+    let ids_stride = match expert_ids.ndim() {
+        2 if expert_ids.dim(0)? == n_tokens && expert_ids.dim(1)? >= top_k => expert_ids.dim(1)?,
+        1 if expert_ids.numel() >= n_tokens * top_k => top_k,
+        _ => {
+            return Err(Error::Config(format!(
+                "nn::ggml_moe_mmq invalid expert_ids shape {:?} for n_tokens={n_tokens}, top_k={top_k}",
+                expert_ids.shape()
+            )));
+        }
+    };
+    if let Some((g, _, _)) = gate {
+        require_contiguous(g, "gate")?;
+        if !weight_type.is_mmq_fusion_supported() {
+            return Err(Error::Unsupported(format!("nn::ggml_moe_mmq fused GLU unsupported for {weight_type:?}")));
+        }
+        if !nrows_x.is_multiple_of(128) {
+            return Err(Error::Unsupported(format!("nn::ggml_moe_mmq fused GLU requires nrows_x % 128 == 0, got {nrows_x}")));
+        }
+        if g.dtype() != DType::U8 || g.numel() < total_weight_bytes {
+            return Err(Error::Config(format!(
+                "nn::ggml_moe_mmq gate must be U8 with >= {total_weight_bytes} bytes, got {} ({})",
+                g.dtype(), g.numel()
+            )));
+        }
+    }
+    let stride_row_x = ncols_x / weight_type.block_size();
+    let stride_channel_x = nrows_x.checked_mul(stride_row_x)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq stride_channel_x overflow".into()))?;
+    let total_blocks = n_experts.checked_mul(stride_channel_x)
+        .ok_or_else(|| Error::Config("nn::ggml_moe_mmq total_blocks overflow".into()))?;
+    if i32::try_from(total_blocks).is_err() {
+        return Err(Error::Config(format!("nn::ggml_moe_mmq total weight blocks {total_blocks} exceeds i32")));
+    }
+
+    ctx.scoped_out([n_tokens, top_k, nrows_x], DType::F32, |s, out| {
+        #[cfg(feature = "cuda")]
+        if s.engine().is_cuda() {
+            let cuda = s.engine().cuda_inner()?;
+            let ncols_opt = (n_tokens * top_k).div_ceil(n_experts);
+            let (ncols_x_i32, nrows_x_i32, ncols_opt_i32) = (
+                to_i32(ncols_x, "ncols_x")?, to_i32(nrows_x, "nrows_x")?, to_i32(ncols_opt, "ncols_opt")?,
+            );
+            let ws0 = cuda.ops().ggml_mmq_workspace_bytes(
+                weight_type.as_raw(), ncols_x_i32, nrows_x_i32, ncols_opt_i32, 0, 1, 1, gate.is_some(),
+            )?;
+            let tile_width = usize::try_from(ws0.j_best)
+                .map_err(|_| Error::Config(format!("nn::ggml_moe_mmq invalid j_best={}", ws0.j_best)))?;
+            let dims = ggml_moe_mmq_plan_dims(n_experts, n_tokens, top_k, nchannels_y, tile_width)?;
+            let ntj_i32 = to_i32(dims.ntj, "ntj")?;
+            // Re-query exact Stream-K fixup bytes using the actual MoE `ntj` tile count.
+            let fixup_bytes = if gate.is_none() {
+                cuda.ops().ggml_mmq_workspace_bytes(
+                    weight_type.as_raw(), ncols_x_i32, nrows_x_i32, ncols_opt_i32, ntj_i32, 1, 1, false,
+                )?.fixup_bytes
+            } else {
+                0
+            };
+            let ids_src1 = s.alloc([dims.ids_src1_len], DType::I32)?;
+            let ids_dst = s.alloc([dims.ids_dst_len], DType::I32)?;
+            let tile_spec = s.alloc([dims.tile_spec_bytes], DType::U8)?;
+            let vy = s.alloc([GgmlType::mmq_q8_1_bytes(ncols_x, dims.ne_get_rows, ws0.src1_pad_bytes)], DType::U8)?;
+            let fixup_buf = if fixup_bytes > 0 { Some(s.alloc([fixup_bytes], DType::U8)?) } else { None };
+            let stream = cuda.compute_stream();
+
+            cuda.ops().ggml_mmid_plan(
+                cuda.resolve_va(expert_ids)?, cuda.resolve_va(&ids_src1)?,
+                cuda.resolve_va(&ids_dst)?, cuda.resolve_va(&tile_spec)?,
+                to_i32(n_experts, "n_experts")?, to_i32(n_tokens, "n_tokens")?,
+                to_i32(top_k, "top_k")?, to_i32(nchannels_y, "nchannels_y")?,
+                ws0.j_best, to_i32(ids_stride, "ids_stride")?, to_i32(nchannels_y, "sis1")?,
+                dims.dedup_bcast, Some(cuda.resolve_va(out)?), nrows_x_i32,
+                to_i64(nrows_x, "stride_channel_dst")?, to_i64(top_k * nrows_x, "stride_col_dst")?,
+                stream,
+            )?;
+
+            let ne00 = to_i64(ncols_x, "ne00")?;
+            let ne0_padded = to_i64(GgmlType::padded_k(ncols_x), "ne0_padded")?;
+            let s12 = to_i64(nchannels_y * ncols_x, "s12")?;
+            let s13 = to_i64(n_tokens * nchannels_y * ncols_x, "s13")?;
+            cuda.ops().ggml_quantize_mmq_q8_1(
+                cuda.resolve_va(x)?, x_type.as_raw(), Some(cuda.resolve_va(&ids_src1)?),
+                cuda.resolve_va(&vy)?, weight_type.as_raw(), ne00, ne00, s12, s13, ne0_padded,
+                to_i64(dims.ne_get_rows, "ne_get_rows")?,
+                if dims.dedup_bcast { to_i64(n_tokens, "ne2")? } else { 1 },
+                1, dims.dedup_bcast,
+                if dims.dedup_bcast { to_i32(top_k, "top_k")? } else { 0 },
+                stream,
+            )?;
+
+            let ne_get_rows_i32 = to_i32(dims.ne_get_rows, "ne_get_rows")?;
+            let launch = GgmlMmqLaunch {
+                vx: cuda.resolve_va(expert_weights)?, vy_mmq_q8_1: cuda.resolve_va(&vy)?,
+                ids_dst: Some(cuda.resolve_va(&ids_dst)?), tile_spec: Some(cuda.resolve_va(&tile_spec)?),
+                dst: cuda.resolve_va(out)?,
+                tmp_fixup: match &fixup_buf { Some(b) => Some(cuda.resolve_va(b)?), None => None },
+                tmp_fixup_bytes: fixup_bytes,
+                gate: match gate { Some((g, _, _)) => Some(cuda.resolve_va(g)?), None => None },
+                weight_type: weight_type.as_raw(),
+                glu_op: gate.map_or(GgmlGluOp::Swiglu as i32, |(_, op, _)| op as i32),
+                glu_limit: gate.map_or(0.0, |(_, _, lim)| lim),
+                ncols_x: ncols_x_i32, nrows_x: nrows_x_i32, ncols_dst: ne_get_rows_i32,
+                stride_row_x: to_i32(stride_row_x, "stride_row_x")?,
+                ncols_y: ne_get_rows_i32, nrows_dst: nrows_x_i32,
+                nchannels_x: to_i32(n_experts, "n_experts")?, nchannels_y: 1,
+                stride_channel_x: to_i32(stride_channel_x, "stride_channel_x")?,
+                // Unused when `ids_dst != nullptr` (`mmq.cuh` resets `offset_y = 0` & `offset_dst = 0`).
+                stride_channel_y: 0, stride_channel_dst: 0, nsamples_x: 1, nsamples_y: 1,
+                stride_sample_x: 0, stride_sample_y: 0, stride_sample_dst: 0,
+                ntj: ntj_i32, j_best: ws0.j_best,
+            };
+            return cuda.ops().ggml_mmq(&launch, stream);
+        }
+
+        let _ = (s, out, x_type, ids_stride, stride_row_x, stride_channel_x);
+        Err(Error::Unsupported("nn::ggml_moe_mmq requires CUDA backend".into()))
     })
 }
 
@@ -3078,5 +3327,57 @@ mod tests {
         cfg.head_dim = 128;
         cfg.kv_type = GgmlType::Q4K;
         assert!(validate_fattn_vec_config(&cfg).is_err());
+    }
+
+    #[test]
+    fn ggml_moe_mmq_plan_dims_matches_upstream_mmid_and_mmq_layout() {
+        let up = ggml_moe_mmq_plan_dims(256, 1024, 8, 1, 32).unwrap();
+        assert_eq!((up.ne_get_rows, up.ids_src1_len, up.ids_dst_len, up.ntj, up.ncols_opt, up.dedup_bcast),
+            (8192, 8192, 8223, 512, 32, true));
+        assert_eq!(up.tile_spec_bytes, 512 * GGML_MMID_TILE_SPEC_BYTES);
+        let down = ggml_moe_mmq_plan_dims(256, 1024, 8, 8, 32).unwrap();
+        assert_eq!((down.ne_get_rows, down.ntj, down.dedup_bcast), (8192, 512, false));
+        let top1 = ggml_moe_mmq_plan_dims(16, 17, 1, 1, 8).unwrap();
+        assert_eq!((top1.ne_get_rows, top1.ids_dst_len, top1.ntj, top1.ncols_opt, top1.dedup_bcast),
+            (17, 24, 19, 2, false));
+        for (e, t, k, cy, tw) in [
+            (0, 8, 1, 1, 8), (8, 0, 2, 1, 8), (8, 8, 9, 1, 8), (8, 8, 4, 5, 8),
+            (8, 8, 4, 1, 12), (8, 8, 4, 1, 136), (8, 1 << 22, 2, 1, 8), (2048, 8, 1 << 10, 1, 8),
+        ] {
+            assert!(ggml_moe_mmq_plan_dims(e, t, k, cy, tw).is_err());
+        }
+    }
+
+    #[test]
+    fn ggml_moe_mmq_validates_inputs_and_fusion_before_cuda_dispatch() {
+        let engine = crate::v1::engine::Engine::cpu(crate::SmArch::Sm89);
+        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let (e, n, k, t, top_k) = (8, 128, 256, 4, 2);
+        let w_bytes = e * n * GgmlType::Q4K.row_bytes(k).unwrap();
+        let w = ctx.alloc([w_bytes + GGML_MATRIX_ROW_PADDING], DType::U8).unwrap();
+        let g = ctx.alloc([w_bytes + GGML_MATRIX_ROW_PADDING], DType::U8).unwrap();
+        let x_bcast = ctx.alloc([t, k], DType::F32).unwrap();
+        let x_slot = ctx.alloc([t, top_k, k], DType::Bf16).unwrap();
+        let ids_topk = ctx.alloc([t, top_k], DType::I32).unwrap();
+        let ids_full = ctx.alloc([t, e], DType::I32).unwrap();
+
+        // Broadcast + fused SwiGLU with direct `ggml_topk_moe` `[t, e]` ids reaches CUDA check.
+        let err = ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &ids_full, e, n, k, t, top_k, 1, Some((&g, GgmlGluOp::Swiglu, 0.0))).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref m) if m.contains("CUDA backend")));
+        // Per-slot BF16 down_proj reaches CUDA check cleanly.
+        let err = ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_slot, &ids_topk, e, n, k, t, top_k, top_k, None).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref m) if m.contains("CUDA backend")));
+        // Reject Fp16 activations, unsupported fusion quant/alignment, short weights/gate, bad ids/x.
+        let x_fp16 = ctx.alloc([t, k], DType::Fp16).unwrap();
+        assert!(matches!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_fp16, &ids_topk, e, n, k, t, top_k, 1, None), Err(Error::Unsupported(_))));
+        let w_q4_0 = ctx.alloc([e * n * GgmlType::Q4_0.row_bytes(k).unwrap()], DType::U8).unwrap();
+        assert!(matches!(ggml_moe_mmq(&ctx, &w_q4_0, GgmlType::Q4_0, &x_bcast, &ids_topk, e, n, k, t, top_k, 1, Some((&w_q4_0, GgmlGluOp::Swiglu, 0.0))), Err(Error::Unsupported(_))));
+        assert!(matches!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &ids_topk, e, 96, k, t, top_k, 1, Some((&g, GgmlGluOp::Swiglu, 0.0))), Err(Error::Unsupported(_))));
+        let short_w = ctx.alloc([w_bytes - 1], DType::U8).unwrap();
+        assert!(ggml_moe_mmq(&ctx, &short_w, GgmlType::Q4K, &x_bcast, &ids_topk, e, n, k, t, top_k, 1, None).is_err());
+        assert!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &ids_topk, e, n, k, t, top_k, 1, Some((&short_w, GgmlGluOp::Swiglu, 0.0))).is_err());
+        let bad_ids = ctx.alloc([t, 1], DType::I32).unwrap();
+        assert!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &bad_ids, e, n, k, t, top_k, 1, None).is_err());
+        assert!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &ids_topk, e, n, k, t, top_k, top_k, None).is_err());
     }
 }
