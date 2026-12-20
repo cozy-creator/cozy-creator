@@ -99,7 +99,17 @@ impl MtpWeights {
         let eps = model.config.rms_norm_eps;
         let zero_center = model.config.zero_centered_rmsnorm;
 
+        let trained = crate::cuda_decode::nextn::supported(&model.config);
+        let suffix = format!("model.layers.{}.nextn", model.config.num_hidden_layers);
+        if trained {
+            if model.config.mtp.is_none() {
+                return Ok(None);
+            }
+            crate::cuda_decode::nextn::NextnBlock::load(model, bank)?;
+        }
+        let fc = format!("{suffix}.eh_proj.weight");
         let fc_candidates = [
+            fc.as_str(),
             "mtp.fc.weight",
             "mtp.layers.0.fc.weight",
             "mtp.eh_proj.weight",
@@ -138,6 +148,7 @@ impl MtpWeights {
 
         let pre_fc_norm_embedding = load_norm(
             &[
+                &format!("{suffix}.enorm.weight"),
                 "mtp.pre_fc_norm_embedding.weight",
                 "mtp.enorm.weight",
                 "mtp.layers.0.enorm.weight",
@@ -146,6 +157,7 @@ impl MtpWeights {
         );
         let pre_fc_norm_hidden = load_norm(
             &[
+                &format!("{suffix}.hnorm.weight"),
                 "mtp.pre_fc_norm_hidden.weight",
                 "mtp.hnorm.weight",
                 "mtp.layers.0.hnorm.weight",
@@ -287,6 +299,9 @@ impl MtpWeights {
         }
         if matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
             return Err(Error::Unsupported("Qwen4Exp requires an HC-aware draft block".into()));
+        }
+        if crate::cuda_decode::nextn::supported(&model.config) {
+            return Err(Error::Unsupported("Qwen3.5 NextN requires session KV".into()));
         }
         let d = self.hidden_size;
         let vocab = model.config.vocab_size;
@@ -871,6 +886,13 @@ impl MtpSpeculativeDecoder {
     ) -> Result<(MtpSinglePassStep, Vec<f32>)> {
         let enabled = self.is_enabled();
         let active_k = self.active_steps;
+        let mut proposer = if enabled && self.weights.is_some()
+            && crate::cuda_decode::nextn::supported(&model.config)
+        {
+            Some(session.proposer(model, bank.ok_or_else(|| Error::Weights("NextN weight bank missing".into()))?)?)
+        } else {
+            None
+        };
         let (step, next_logits) = session.step_mtp_single_pass_verify(
             ctx,
             model,
@@ -885,6 +907,9 @@ impl MtpSpeculativeDecoder {
                 let k = active_k.min(max_k);
                 if let Some(ov) = draft_override {
                     return Ok(ov.iter().copied().take(k).collect());
+                }
+                if let Some(head) = &mut proposer {
+                    return head.propose(s, pending_h, tok0, k);
                 }
                 self.draft_tokens(s, model, bank, pending_h, tok0, k)
             },
@@ -1116,7 +1141,7 @@ impl MtpSpeculativeDecoder {
     }
 }
 
-fn rms_norm_tensor_f32(
+pub(crate) fn rms_norm_tensor_f32(
     ctx: &StepCtx,
     x_f32: &Tensor,
     weight: Option<&Tensor>,
@@ -1149,3 +1174,6 @@ fn argmax_slice(logits: &[f32], vocab: usize) -> u32 {
 pub const fn mtp_ggml_type_supported(gt: GgmlType) -> bool {
     gt.is_mmvq_mmq_weight()
 }
+
+#[cfg(test)]
+mod nextn_tests;

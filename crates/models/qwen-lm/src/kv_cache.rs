@@ -701,6 +701,16 @@ impl DeviceKvCache {
     }
 
     #[inline]
+    pub(crate) fn draft_view(&self, slot_layer: usize) -> Result<Self> {
+        let mut draft = self.clone();
+        let mut layer = draft.plan.layers.get(slot_layer).cloned()
+            .ok_or_else(|| Error::Config("missing NextN KV allocation".into()))?;
+        layer.layer_idx = 0;
+        draft.plan.layers = vec![layer];
+        Ok(draft)
+    }
+
+    #[inline]
     pub fn plan(&self) -> &KvCachePlan {
         &self.plan
     }
