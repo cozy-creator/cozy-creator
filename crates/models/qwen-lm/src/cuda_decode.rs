@@ -3580,75 +3580,79 @@ fn forward_moe_dense_or_ggml(
     };
 
     for e in routing.active_experts() {
-        let count = routing.counts[e];
-        let offset = routing.offsets[e];
-        let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
-        let exp_out = if let Some((
-            (g_u8, g_type, g_stride),
-            (u_u8, u_type, u_stride),
-            (dn_u8, dn_type, dn_stride),
-        )) = stacked_ggml
-        {
-            let x_mmq = if slice_in.dtype() == DType::Fp16 {
-                to_dtype(ctx, &slice_in, DType::Bf16)?
+        // Only the assigned rows of expert_outputs cross this boundary.
+        // Release all expert-local projections before the next route.
+        ctx.scope(|ctx| {
+            let count = routing.counts[e];
+            let offset = routing.offsets[e];
+            let slice_in = contiguous(ctx, &gathered.narrow(0, offset, count)?)?;
+            let exp_out = if let Some((
+                (g_u8, g_type, g_stride),
+                (u_u8, u_type, u_stride),
+                (dn_u8, dn_type, dn_stride),
+            )) = stacked_ggml
+            {
+                let x_mmq = if slice_in.dtype() == DType::Fp16 {
+                    to_dtype(ctx, &slice_in, DType::Bf16)?
+                } else {
+                    slice_in
+                };
+                let g_w = g_u8.narrow(0, e * g_stride, g_stride + GGML_MATRIX_ROW_PADDING)?;
+                let u_w = u_u8.narrow(0, e * u_stride, u_stride + GGML_MATRIX_ROW_PADDING)?;
+                let dn_w = dn_u8.narrow(0, e * dn_stride, dn_stride + GGML_MATRIX_ROW_PADDING)?;
+                let gate = ggml_mmq(ctx, &g_w, g_type, &x_mmq, inter, hidden, None)?;
+                let up = ggml_mmq(ctx, &u_w, u_type, &x_mmq, inter, hidden, None)?;
+                let act = swiglu_split(ctx, &gate, &up)?;
+                let out_f32 = ggml_mmq(ctx, &dn_w, dn_type, &act, hidden, inter, None)?;
+                if x.dtype() == DType::F32 {
+                    out_f32
+                } else {
+                    to_dtype(ctx, &out_f32, x.dtype())?
+                }
+            } else if let Some((g_stack, u_stack, dn_stack)) = stacked_plain {
+                let x_f32 = to_dtype(ctx, &slice_in, DType::F32)?;
+                let g_w = to_dtype(ctx, &g_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
+                let u_w = to_dtype(ctx, &u_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
+                let dn_w =
+                    to_dtype(ctx, &dn_stack.narrow(0, e, 1)?.view([hidden, inter])?, DType::F32)?;
+                let gate = strassen::nn::bmm_nt_f32(ctx, &x_f32, &g_w)?;
+                let up = strassen::nn::bmm_nt_f32(ctx, &x_f32, &u_w)?;
+                let act = swiglu_split(ctx, &gate, &up)?;
+                let out_f32 = strassen::nn::bmm_nt_f32(ctx, &act, &dn_w)?;
+                if x.dtype() == DType::F32 {
+                    out_f32
+                } else {
+                    to_dtype(ctx, &out_f32, x.dtype())?
+                }
             } else {
-                slice_in
+                let exp = &moe.experts[e];
+                let ep = format!("{layer_prefix}.mlp.experts.{e}");
+                let gate = prefill_linear_proj(
+                    ctx,
+                    bank,
+                    &format!("{ep}.gate_proj.weight"),
+                    &exp.gate_proj,
+                    &slice_in,
+                )?;
+                let up = prefill_linear_proj(
+                    ctx,
+                    bank,
+                    &format!("{ep}.up_proj.weight"),
+                    &exp.up_proj,
+                    &slice_in,
+                )?;
+                let act = swiglu_split(ctx, &gate, &up)?;
+                prefill_linear_proj(
+                    ctx,
+                    bank,
+                    &format!("{ep}.down_proj.weight"),
+                    &exp.down_proj,
+                    &act,
+                )?
             };
-            let g_w = g_u8.narrow(0, e * g_stride, g_stride + GGML_MATRIX_ROW_PADDING)?;
-            let u_w = u_u8.narrow(0, e * u_stride, u_stride + GGML_MATRIX_ROW_PADDING)?;
-            let dn_w = dn_u8.narrow(0, e * dn_stride, dn_stride + GGML_MATRIX_ROW_PADDING)?;
-            let gate = ggml_mmq(ctx, &g_w, g_type, &x_mmq, inter, hidden, None)?;
-            let up = ggml_mmq(ctx, &u_w, u_type, &x_mmq, inter, hidden, None)?;
-            let act = swiglu_split(ctx, &gate, &up)?;
-            let out_f32 = ggml_mmq(ctx, &dn_w, dn_type, &act, hidden, inter, None)?;
-            if x.dtype() == DType::F32 {
-                out_f32
-            } else {
-                to_dtype(ctx, &out_f32, x.dtype())?
-            }
-        } else if let Some((g_stack, u_stack, dn_stack)) = stacked_plain {
-            let x_f32 = to_dtype(ctx, &slice_in, DType::F32)?;
-            let g_w = to_dtype(ctx, &g_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
-            let u_w = to_dtype(ctx, &u_stack.narrow(0, e, 1)?.view([inter, hidden])?, DType::F32)?;
-            let dn_w =
-                to_dtype(ctx, &dn_stack.narrow(0, e, 1)?.view([hidden, inter])?, DType::F32)?;
-            let gate = strassen::nn::bmm_nt_f32(ctx, &x_f32, &g_w)?;
-            let up = strassen::nn::bmm_nt_f32(ctx, &x_f32, &u_w)?;
-            let act = swiglu_split(ctx, &gate, &up)?;
-            let out_f32 = strassen::nn::bmm_nt_f32(ctx, &act, &dn_w)?;
-            if x.dtype() == DType::F32 {
-                out_f32
-            } else {
-                to_dtype(ctx, &out_f32, x.dtype())?
-            }
-        } else {
-            let exp = &moe.experts[e];
-            let ep = format!("{layer_prefix}.mlp.experts.{e}");
-            let gate = prefill_linear_proj(
-                ctx,
-                bank,
-                &format!("{ep}.gate_proj.weight"),
-                &exp.gate_proj,
-                &slice_in,
-            )?;
-            let up = prefill_linear_proj(
-                ctx,
-                bank,
-                &format!("{ep}.up_proj.weight"),
-                &exp.up_proj,
-                &slice_in,
-            )?;
-            let act = swiglu_split(ctx, &gate, &up)?;
-            prefill_linear_proj(
-                ctx,
-                bank,
-                &format!("{ep}.down_proj.weight"),
-                &exp.down_proj,
-                &act,
-            )?
-        };
-        let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
-        copy_into(ctx, &exp_out, &mut dst_slice)?;
+            let mut dst_slice = expert_outputs.narrow(0, offset, count)?;
+            copy_into(ctx, &exp_out, &mut dst_slice)
+        })?;
     }
 
     let mut combined = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
