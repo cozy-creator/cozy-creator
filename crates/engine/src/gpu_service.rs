@@ -24,6 +24,7 @@ use crate::{
     launch_identity::Seal,
     memory::{self, MemoryLog, Tenant},
     scheduler::{
+        leases::{WorkerLeaseOwner, WorkerLeaseTable},
         shell::{
             GangGrant, GangInvokePayload, JobAction, JobMeta, NodeScheduler, SpawnedWorker,
             WorkerSpawner,
@@ -652,40 +653,25 @@ struct ExecutorModels {
     /// Out-of-band `Command::Release` line when the worker accepts construction releases.
     line: Option<device_executor::Line>,
     constructions: BTreeMap<String, Vec<String>>,
-    /// StoreWriter lease IDs pinned per loaded construction (`tfs-315`, `tfs-316`).
-    construction_leases: BTreeMap<String, Vec<String>>,
     /// Active store leases echoed in `Hello::active_leases` on worker connect/reconnect.
     hello_leases: Vec<String>,
     /// Each construction a call of its runs on, and how many.
     live: BTreeMap<String, usize>,
 }
 
-struct StoreLeaseGuard { writer: Option<crate::storage::SharedStoreWriter>, leases: Vec<String> }
-impl StoreLeaseGuard { fn disarm(&mut self) -> Vec<String> { self.writer = None; std::mem::take(&mut self.leases) } }
-impl Drop for StoreLeaseGuard { fn drop(&mut self) { if let Some(w) = self.writer.take() { release_store_leases(&w, &self.leases); } } }
-fn release_store_leases(writer: &crate::storage::SharedStoreWriter, leases: &[String]) {
-    if leases.is_empty() { return; }
-    let mut w = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for id in leases { let _ = w.release_lease(id); }
-}
-
 /// Executor `pid`'s entry in `Pool::models`, gone when its process exits.
-struct ModelsEntry(
-    Weak<Mutex<BTreeMap<u32, ExecutorModels>>>,
-    u32,
-    Option<Weak<Mutex<tensorfs::store::StoreWriter>>>,
-);
+struct ModelsEntry {
+    models: Weak<Mutex<BTreeMap<u32, ExecutorModels>>>,
+    pid: u32,
+    owner: WorkerLeaseOwner,
+    leases: Arc<WorkerLeaseTable>,
+}
 impl Drop for ModelsEntry {
     fn drop(&mut self) {
-        let mut released_leases = Vec::new();
-        if let Some(models) = self.0.upgrade() {
-            if let Some(removed) = models.lock().unwrap().remove(&self.1) {
-                released_leases.extend(removed.construction_leases.into_values().flatten());
-            }
+        if let Some(models) = self.models.upgrade() {
+            models.lock().unwrap().remove(&self.pid);
         }
-        if let Some(w) = self.2.as_ref().and_then(Weak::upgrade) {
-            release_store_leases(&w, &released_leases);
-        }
+        self.leases.release_owner(&self.owner);
     }
 }
 
@@ -772,7 +758,7 @@ struct SpawnerCtx {
     models: Arc<Mutex<BTreeMap<u32, ExecutorModels>>>,
     tenants: memory::Tenants,
     serving: Arc<Serving>,
-    store_writer: Arc<Mutex<Option<crate::storage::SharedStoreWriter>>>,
+    worker_leases: Arc<WorkerLeaseTable>,
     memo: Option<Arc<crate::memo::Memo>>,
     launcher: Arc<crate::child_launcher::ChildLauncher>,
 }
@@ -946,13 +932,6 @@ impl WorkerSpawner for PoolWorkerSpawner {
         executor.retain_until_exit(directory);
         executor.keep_memo(self.ctx.memo.clone());
         let line = (executor.hello.releases > 0).then(|| executor.line());
-        let writer_weak = self
-            .ctx
-            .store_writer
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(Arc::downgrade);
         self.ctx.models.lock().unwrap().insert(
             executor.birth.pid,
             ExecutorModels {
@@ -961,11 +940,15 @@ impl WorkerSpawner for PoolWorkerSpawner {
                 ..Default::default()
             },
         );
-        executor.retain_until_exit(ModelsEntry(
-            Arc::downgrade(&self.ctx.models),
-            executor.birth.pid,
-            writer_weak,
-        ));
+        executor.retain_until_exit(ModelsEntry {
+            models: Arc::downgrade(&self.ctx.models),
+            pid: executor.birth.pid,
+            owner: WorkerLeaseOwner::Permanent {
+                gpu: gpu.clone(),
+                incarnation,
+            },
+            leases: Arc::clone(&self.ctx.worker_leases),
+        });
         if let Ok(Some(exact)) = Exact::open(&executor.birth) {
             self.ctx.tenants.lock().unwrap().insert(
                 executor.birth.pid,
@@ -1208,8 +1191,8 @@ pub(crate) struct Pool {
     incarnation: String,
     config: GpuConfig,
     store: Arc<Store>,
-    /// Single daemon-owned StoreWriter issuing/releasing worker leases (`tfs-315`, `tfs-316`).
-    store_writer: Arc<Mutex<Option<crate::storage::SharedStoreWriter>>>,
+    /// Single-authority bounded per-worker-incarnation TensorFS lease registry (`C2`).
+    worker_leases: Arc<WorkerLeaseTable>,
     /// This machine's memory log, in its store's `logs`.
     notes: MemoryLog,
     /// Single node-wide host-RAM budget ledger shared across GPU workers.
@@ -1671,7 +1654,7 @@ impl Pool {
         let active_sidecar_cache =
             Arc::new(crate::machine::local_sidecars::ActiveSidecarCache::default());
         let models = Arc::new(Mutex::new(BTreeMap::new()));
-        let store_writer = Arc::new(Mutex::new(None));
+        let worker_leases = Arc::new(WorkerLeaseTable::default());
 
         let spawner_ctx = Arc::new(SpawnerCtx {
             root: root.to_path_buf(),
@@ -1685,7 +1668,7 @@ impl Pool {
             models: Arc::clone(&models),
             tenants: tenants.clone(),
             serving: Arc::clone(&serving),
-            store_writer: Arc::clone(&store_writer),
+            worker_leases: Arc::clone(&worker_leases),
             memo: memo.clone(),
             launcher: Arc::clone(&launcher),
         });
@@ -1693,13 +1676,14 @@ impl Pool {
             ctx: Arc::clone(&spawner_ctx),
         });
         let wal_path = (!config.zero_trace).then(|| root.join(crate::scheduler::SCHEDULER_WAL_FILE));
-        let scheduler = NodeScheduler::boot_with_wal(
+        let scheduler = NodeScheduler::boot_with_leases(
             gpu_infos,
             scheduler_topology,
             Arc::clone(&host_budget),
             spawner,
             wal_path,
             config.zero_trace,
+            Arc::clone(&worker_leases),
         )?;
 
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
@@ -1744,7 +1728,7 @@ impl Pool {
                 incarnation,
                 config,
                 store,
-                store_writer,
+                worker_leases,
                 notes,
                 standalone_llm: Mutex::new(BTreeMap::new()),
                 deviceless: Mutex::new(Vec::new()),
@@ -2680,13 +2664,48 @@ impl Pool {
             .filter(|(_, busy)| !busy.idle.is_empty())
             .collect()
     }
-    pub(crate) fn set_store_writer(&self, writer: crate::storage::SharedStoreWriter) { *self.store_writer.lock().unwrap() = Some(writer); }
-    fn store_writer(&self) -> Option<crate::storage::SharedStoreWriter> { self.store_writer.lock().unwrap().clone() }
+    pub(crate) fn set_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
+        self.worker_leases.set_store_writer(writer);
+    }
+
+    fn sync_permanent_rank_models(
+        &self,
+        ranks: &[(PhysicalGpuId, u64, Option<u32>)],
+        construction: &str,
+        manifests: &[String],
+        weightless_ok: bool,
+    ) {
+        let mut models = self.models.lock().unwrap();
+        for (gpu, inc, pid) in ranks {
+            let Some(pid) = *pid else { continue };
+            let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: *inc };
+            if self.worker_leases.has_resident(&owner, construction) || weightless_ok {
+                if let Some(entry) = models.get_mut(&pid) {
+                    entry.constructions.insert(construction.to_owned(), manifests.to_vec());
+                }
+            }
+        }
+    }
+
+    fn release_evicted_standalone_leases(
+        &self,
+        owner: &WorkerLeaseOwner,
+        pid: u32,
+        before: BTreeSet<String>,
+        after: &BTreeMap<String, Level>,
+    ) {
+        for dropped in before.into_iter().filter(|c| !after.contains_key(c)) {
+            self.worker_leases.release_construction_now(owner, &dropped);
+            if let Some(entry) = self.models.lock().unwrap().get_mut(&pid) {
+                entry.constructions.remove(&dropped);
+            }
+        }
+    }
 
     pub(crate) fn active_worker_leases(&self) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+        let mut out = self.worker_leases.active_lease_ids();
         for e in self.models.lock().unwrap().values() {
-            out.extend(e.hello_leases.iter().chain(e.construction_leases.values().flatten()).cloned());
+            out.extend(e.hello_leases.iter().cloned());
         }
         for w in self.standalone_llm.lock().unwrap().values() {
             out.extend(w.executor.hello.active_leases.iter().cloned());
@@ -2697,22 +2716,22 @@ impl Pool {
         out
     }
 
-    fn acquire_store_lease(&self, selections: &[(String, Vec<String>)], worker_id: String) -> io::Result<StoreLeaseGuard> {
-        let Some(writer) = self.store_writer() else { return Ok(StoreLeaseGuard { writer: None, leases: Vec::new() }) };
-        let digests = crate::storage::lease_digests_for(&self.store, selections);
-        if digests.is_empty() { return Ok(StoreLeaseGuard { writer: None, leases: Vec::new() }); }
-        let id = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-            .acquire_lease(digests, worker_id).map_err(crate::storage::io_error)?;
-        Ok(StoreLeaseGuard { writer: Some(writer), leases: vec![id] })
-    }
-
     /// Tells executor `pid` its idle constructions `which` go, their models' holds with them (`tfs-303`).
     pub(crate) fn release_constructions(&self, pid: u32, which: &[String]) -> bool {
-        let mut released_leases = Vec::new();
-        let sent_via_scheduler = self.scheduler.release_constructions(pid, which);
         {
+            let models = self.models.lock().unwrap();
+            if let Some(entry) = models.get(&pid) {
+                if which.iter().any(|c| entry.live.contains_key(c)) {
+                    return false;
+                }
+            }
+        }
+        let sent_via_scheduler = self.scheduler.release_constructions(pid, which);
+        let standalone_released = {
             let mut models = self.models.lock().unwrap();
-            let Some(entry) = models.get_mut(&pid) else { return sent_via_scheduler };
+            let Some(entry) = models.get_mut(&pid) else {
+                return sent_via_scheduler;
+            };
             if which.iter().any(|c| entry.live.contains_key(c)) {
                 return false;
             }
@@ -2727,13 +2746,13 @@ impl Pool {
             }
             for construction in which {
                 entry.constructions.remove(construction);
-                if let Some(leases) = entry.construction_leases.remove(construction) {
-                    released_leases.extend(leases);
-                }
             }
-        }
-        if let Some(w) = self.store_writer() {
-            release_store_leases(&w, &released_leases);
+            !sent_via_scheduler
+        };
+        if standalone_released {
+            let _ = self
+                .worker_leases
+                .release_standalone_pid_constructions(pid, which);
         }
         self.levels.lock().unwrap().retain(|key, entry| {
             !(entry.owner.pid == pid && which.iter().any(|c| c == &key.construction))
@@ -4398,8 +4417,10 @@ impl Pool {
             .into_iter()
             .map(|s| (s.manifest, s.components))
             .collect();
-        let mut load_lease_guard =
-            self.acquire_store_lease(&load_sel, format!("load-{}-pid-{primary_pid}", plan.construction))?;
+        let load_lease_digests: BTreeSet<String> =
+            crate::storage::lease_digests_for(&self.store, &load_sel)
+                .into_iter()
+                .collect();
         let load_models: Vec<Binding> = if plan.slots.is_empty() {
             vec![Binding {
                 application: held.record.application.clone(),
@@ -4425,7 +4446,7 @@ impl Pool {
             devices: "0".into(),
             models: load_models,
             attention_pin: record.invocation.attention_kernel.clone(),
-            store_leases: load_lease_guard.leases.clone(),
+            store_leases: Vec::new(),
         };
 
         let project_scope = engine.private_storage(id)?.map(|s| s.project_id);
@@ -4456,14 +4477,16 @@ impl Pool {
         )
         .map(|(op, _)| op)
         .unwrap_or_default();
-        let invoke_sel: Vec<_> = plan
+        let source_sel: Vec<_> = plan
             .sources
             .iter()
             .map(|s| (s.manifest.clone(), s.components.clone()))
-            .chain(load_sel.iter().cloned())
             .collect();
-        let invoke_lease_guard =
-            self.acquire_store_lease(&invoke_sel, format!("invoke-{id}-pid-{primary_pid}"))?;
+        let invoke_extra_digests: BTreeSet<String> =
+            crate::storage::lease_digests_for(&self.store, &source_sel)
+                .into_iter()
+                .filter(|d| !load_lease_digests.contains(d))
+                .collect();
 
         let invoke_template = Invoke {
             tensorfs: calls.and_then(|c| c.tensorfs(id)),
@@ -4510,7 +4533,7 @@ impl Pool {
             vram_budget: self.config.gpu_memory_limit,
             host_ram_credit_bytes: Some(grant.host_ram_credit_bytes),
             nccl_bootstrap: None,
-            store_leases: invoke_lease_guard.leases.clone(),
+            store_leases: Vec::new(),
         };
 
         let samples = self.config.gpu_samples.as_deref().and_then(crate::slowed::samples);
@@ -4670,11 +4693,15 @@ impl Pool {
             })
         };
 
+        let rank_identities = grant.rank_identities();
+        let weightless_load = load_lease_digests.is_empty();
         let payload = GangInvokePayload {
             request_id: id.to_owned(),
             construction: plan.construction.clone(),
             start_template,
             load_template: Some(load_template),
+            load_lease_digests,
+            invoke_extra_digests,
             prepare,
             invoke_template,
             slab_lease: None,
@@ -4683,20 +4710,12 @@ impl Pool {
             on_request: Some(on_request),
         };
         let reply = grant.execute_gang(payload);
-        drop(invoke_lease_guard);
-        let load_leases = load_lease_guard.disarm();
-        if let Some(entry) = self.models.lock().unwrap().get_mut(&primary_pid) {
-            entry
-                .constructions
-                .insert(plan.construction.clone(), manifests.clone());
-            if !load_leases.is_empty() {
-                entry
-                    .construction_leases
-                    .entry(plan.construction.clone())
-                    .or_default()
-                    .extend(load_leases);
-            }
-        }
+        self.sync_permanent_rank_models(
+            &rank_identities,
+            &plan.construction,
+            &manifests,
+            weightless_load && reply.is_ok(),
+        );
         // GPUs are already released by `grant.execute_gang`; detach run ownership before postprocess.
         engine.returned_managed(id, &birth)?;
         let reply = reply?;
@@ -5069,7 +5088,6 @@ impl Pool {
         executor.retain_until_exit(WakeOnExit(Arc::downgrade(engine)));
         executor.keep_memo(self.memo.clone());
         let line = (executor.hello.releases > 0).then(|| executor.line());
-        let writer_weak = self.store_writer().as_ref().map(Arc::downgrade);
         self.models.lock().unwrap().insert(
             executor.birth.pid,
             ExecutorModels {
@@ -5078,11 +5096,15 @@ impl Pool {
                 ..Default::default()
             },
         );
-        executor.retain_until_exit(ModelsEntry(
-            Arc::downgrade(&self.models),
-            executor.birth.pid,
-            writer_weak,
-        ));
+        executor.retain_until_exit(ModelsEntry {
+            models: Arc::downgrade(&self.models),
+            pid: executor.birth.pid,
+            owner: WorkerLeaseOwner::Standalone {
+                pid: executor.birth.pid,
+                incarnation: executor.hello.worker_incarnation,
+            },
+            leases: Arc::clone(&self.worker_leases),
+        });
         if degree > 0 {
             if let Ok(Some(exact)) = Exact::open(&executor.birth) {
                 self.tenants.lock().unwrap().insert(
@@ -5195,7 +5217,20 @@ impl Pool {
             worker.started = true;
         }
         let construction = plan.construction.clone();
-        if !worker.loaded.contains_key(&construction) {
+        let standalone_owner = WorkerLeaseOwner::Standalone {
+            pid: worker.executor.birth.pid,
+            incarnation: worker.executor.hello.worker_incarnation,
+        };
+        let load_sel: Vec<_> = plan
+            .selections()
+            .into_iter()
+            .map(|s| (s.manifest, s.components))
+            .collect();
+        let load_digests: BTreeSet<String> =
+            crate::storage::lease_digests_for(&self.store, &load_sel)
+                .into_iter()
+                .collect();
+        let resident_lease_id = if !worker.loaded.contains_key(&construction) {
             worker.executor.retain_until_exit(held.retention());
             let manifests: Vec<String> = plan.selections().into_iter().map(|s| s.manifest).collect();
             if let Some(held_m) = self.serving.held.lock().unwrap().get_mut(&worker.serving) {
@@ -5214,14 +5249,11 @@ impl Pool {
                 .and_then(|r| r.submission)
                 .map(|s| s.actor)
                 .unwrap_or_default();
-            let load_sel: Vec<_> = plan
-                .selections()
-                .into_iter()
-                .map(|s| (s.manifest, s.components))
-                .collect();
-            let mut lease_guard = self.acquire_store_lease(
-                &load_sel,
-                format!("load-{construction}-pid-{}", worker.executor.birth.pid),
+            let lease_attempt = self.worker_leases.prepare_load_lease(
+                &standalone_owner,
+                Some(worker.executor.birth.pid),
+                &construction,
+                &load_digests,
             )?;
             let store = self.store.root().to_string_lossy().into_owned();
             let models: Vec<Binding> = if plan.slots.is_empty() {
@@ -5253,10 +5285,10 @@ impl Pool {
                 } else {
                     engine.get(id)?.invocation.attention_kernel
                 },
-                store_leases: lease_guard.leases.clone(),
+                store_leases: lease_attempt.lease_ids(),
             }));
             let loaded_reply = command_ok(worker.executor.command(&load, &mut callbacks)?)?;
-            let load_leases = lease_guard.disarm();
+            let committed_lease = lease_attempt.commit();
             worker.loaded.insert(construction.clone(), Level::Host);
             worker
                 .loaded_apps
@@ -5264,8 +5296,12 @@ impl Pool {
             worker
                 .loaded_manifests
                 .insert(construction.clone(), manifests.clone());
+            if let Some(entry) = self.models.lock().unwrap().get_mut(&worker.executor.birth.pid) {
+                entry.constructions.insert(construction.clone(), manifests);
+            }
             if let Some(snapshot) = loaded_reply.resident_models.as_deref() {
                 if degree > 0 {
+                    let before_loaded: BTreeSet<String> = worker.loaded.keys().cloned().collect();
                     let gpu_id = self
                         .gpu_ids
                         .get(start)
@@ -5283,19 +5319,23 @@ impl Pool {
                         &worker.loaded_manifests,
                         snapshot,
                     );
+                    self.release_evicted_standalone_leases(
+                        &standalone_owner,
+                        worker.executor.birth.pid,
+                        before_loaded,
+                        &worker.loaded,
+                    );
                 }
             }
-            if let Some(entry) = self.models.lock().unwrap().get_mut(&worker.executor.birth.pid) {
-                entry.constructions.insert(construction.clone(), manifests);
-                if !load_leases.is_empty() {
-                    entry
-                        .construction_leases
-                        .entry(construction.clone())
-                        .or_default()
-                        .extend(load_leases);
-                }
-            }
-        }
+            committed_lease
+        } else {
+            self.worker_leases.ensure_warm_lease(
+                &standalone_owner,
+                Some(worker.executor.birth.pid),
+                &construction,
+                &load_digests,
+            )?
+        };
         if load_only {
             return Ok(None);
         }
@@ -5396,16 +5436,31 @@ impl Pool {
         if degree > 0 {
             self.invoked(run_key.clone());
         }
-        let invoke_sel: Vec<_> = plan
+        let source_sel: Vec<_> = plan
             .sources
             .iter()
             .map(|s| (s.manifest.clone(), s.components.clone()))
-            .chain(plan.selections().into_iter().map(|s| (s.manifest, s.components)))
             .collect();
-        let invoke_lease_guard = self.acquire_store_lease(
-            &invoke_sel,
-            format!("invoke-{id}-pid-{}", worker.executor.birth.pid),
+        let source_digests: BTreeSet<String> =
+            crate::storage::lease_digests_for(&self.store, &source_sel)
+                .into_iter()
+                .collect();
+        let extra_digests = self.worker_leases.uncovered_digests(
+            &standalone_owner,
+            &construction,
+            &source_digests,
+        );
+        let invoke_lease_guard = self.worker_leases.acquire_scoped_lease(
+            &standalone_owner,
+            Some(worker.executor.birth.pid),
+            &format!("invoke-{id}"),
+            &extra_digests,
         )?;
+        let mut invoke_store_leases = Vec::new();
+        if let Some(lease_id) = resident_lease_id {
+            invoke_store_leases.push(lease_id);
+        }
+        invoke_store_leases.extend(invoke_lease_guard.lease_ids());
         let invoke_cmd = Command::Invoke(Box::new(Invoke {
             tensorfs: calls.and_then(|c| c.tensorfs(id)),
             destination: String::new(),
@@ -5455,7 +5510,7 @@ impl Pool {
             vram_budget: self.config.gpu_memory_limit,
             host_ram_credit_bytes: Some(host_credit),
             nccl_bootstrap: None,
-            store_leases: invoke_lease_guard.leases.clone(),
+            store_leases: invoke_store_leases,
         }));
         worker.executor.set_immediate_kill_on_cancel(uses_custom_gpu);
         let gpu_entries: Vec<String> = gpus.iter().map(|d| d.entry.clone()).collect();
@@ -5477,6 +5532,7 @@ impl Pool {
         dispatched.record(&reply, &self.config.inventory);
         if let Some(snapshot) = reply.resident_models.as_deref() {
             if degree > 0 {
+                let before_loaded: BTreeSet<String> = worker.loaded.keys().cloned().collect();
                 let gpu_id = self
                     .gpu_ids
                     .get(start)
@@ -5493,6 +5549,12 @@ impl Pool {
                     &worker.loaded_apps,
                     &worker.loaded_manifests,
                     snapshot,
+                );
+                self.release_evicted_standalone_leases(
+                    &standalone_owner,
+                    worker.executor.birth.pid,
+                    before_loaded,
+                    &worker.loaded,
                 );
             }
         }
@@ -5566,13 +5628,18 @@ impl Pool {
         if !is_llm && grant.has_permanent_workers() {
             let interface_path = self.shared_interface_file(held)?;
             let store_root = self.store.root().to_string_lossy().into_owned();
+            let rank_identities = grant.rank_identities();
+            let manifests: Vec<String> = plan.selections().into_iter().map(|s| s.manifest).collect();
             let load_sel: Vec<_> = plan
                 .selections()
                 .into_iter()
                 .map(|s| (s.manifest, s.components))
                 .collect();
-            let mut lease_guard =
-                self.acquire_store_lease(&load_sel, format!("prewarm-{}", plan.construction))?;
+            let load_lease_digests: BTreeSet<String> =
+                crate::storage::lease_digests_for(&self.store, &load_sel)
+                    .into_iter()
+                    .collect();
+            let weightless_load = load_lease_digests.is_empty();
             let models: Vec<Binding> = plan
                 .slots
                 .iter()
@@ -5609,8 +5676,10 @@ impl Pool {
                     devices: "0".into(),
                     models,
                     attention_pin: String::new(),
-                    store_leases: lease_guard.leases.clone(),
+                    store_leases: Vec::new(),
                 }),
+                load_lease_digests,
+                invoke_extra_digests: BTreeSet::new(),
                 prepare: PrepareRequest {
                     request_id: String::new(),
                     construction: plan.construction.clone(),
@@ -5662,8 +5731,14 @@ impl Pool {
                 on_progress: None,
                 on_request: None,
             };
-            let reply = grant.execute_gang(payload)?;
-            let _ = lease_guard.disarm();
+            let reply = grant.execute_gang(payload);
+            self.sync_permanent_rank_models(
+                &rank_identities,
+                &plan.construction,
+                &manifests,
+                weightless_load && reply.as_ref().is_ok_and(|f| f.ok),
+            );
+            let reply = reply?;
             if !reply.ok {
                 return Err(io::Error::other(format!("prewarm failed: {}", reply.detail)));
             }
@@ -5991,7 +6066,8 @@ impl Pool {
         }
         self.strassen_capabilities.lock().unwrap().clear();
         self.active_sidecar_cache.clear();
-        self.store_writer.lock().unwrap().take();
+        self.worker_leases.release_all();
+        self.worker_leases.clear_store_writer();
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
