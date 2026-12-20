@@ -395,20 +395,14 @@ pub(crate) fn widths(
         }
     }
 
-    let overlays = pool.node_scheduler().gpu_overlays();
     let gpu_states: Vec<estimate::GpuPlanState> = (0..total_gpus)
-        .map(|d| {
-            let ov = overlays.get(&(d as u32));
-            estimate::GpuPlanState {
-                ordinal: d,
-                free_ms: device_free[d],
-                out_of_service: out_of_service[d],
-                tier1_capable: ov.is_some_and(|o| o.tier1_capable),
-                tier2_yield_eta_ms: ov.and_then(|o| o.tier2_yield_eta_ms),
-                warm_keys: ov
-                    .map(|o| o.residency.warm_models.clone())
-                    .unwrap_or_default(),
-            }
+        .map(|d| estimate::GpuPlanState {
+            ordinal: d,
+            free_ms: device_free[d],
+            out_of_service: out_of_service[d],
+            tier1_capable: false,
+            tier2_yield_eta_ms: None,
+            warm_keys: Vec::new(),
         })
         .collect();
     let plan_jobs: Vec<estimate::PlanQueueJob> = jobs

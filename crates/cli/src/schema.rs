@@ -112,7 +112,6 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("machine end", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("machine keepalive", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
     ("machine evict", meta(Mutability::MutatesCloud, Cost::None, false, false)),
-    ("machine replay", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("machine ssh", meta(Mutability::MutatesCloud, Cost::None, false, true)),
     ("machine update", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("machine use", meta(Mutability::MutatesProject, Cost::None, true, false)),
@@ -559,16 +558,11 @@ mod tests {
         let via_alias = build(&["machine".into(), "list".into()]).unwrap();
         assert_eq!(via_alias.commands[0].path, "cozy machine ls");
 
-        // Machine evict and deterministic scheduler replay annotations resolve cleanly.
+        // Machine evict annotation resolves cleanly.
         let evict = build(&["machine".into(), "evict".into()]).unwrap();
         assert_eq!(evict.commands[0].path, "cozy machine evict");
         assert_eq!(evict.commands[0].mutability, Mutability::MutatesCloud);
         assert_eq!(evict.commands[0].cost, Cost::None);
-
-        let replay = build(&["machine".into(), "replay".into()]).unwrap();
-        assert_eq!(replay.commands[0].path, "cozy machine replay");
-        assert_eq!(replay.commands[0].mutability, Mutability::ReadOnly);
-        assert_eq!(replay.commands[0].cost, Cost::None);
 
         // Top-level `close` synonym for `lock` is exposed in schema with matching mutability.
         let close = build(&["close".into()]).unwrap();

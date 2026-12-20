@@ -731,27 +731,6 @@ impl Machine {
         json(self.send_control(|| self.request(Method::POST, path::EVICT, &[])).await?).await
     }
 
-    /// Deterministically replays the machine's SQLite `NodeScheduler` event log
-    /// (`GET /v1/scheduler/replay?from_seq=N&to_seq=M`, `cl-1443`).
-    pub(crate) async fn scheduler_replay(
-        &self,
-        from_seq: u64,
-        to_seq: Option<u64>,
-    ) -> Result<api::machine::SchedulerReplayReport, Error> {
-        let mut query: Vec<(&str, String)> = vec![("from_seq", from_seq.to_string())];
-        if let Some(to) = to_seq {
-            query.push(("to_seq", to.to_string()));
-        }
-        json(
-            self.send_control(|| {
-                self.request(Method::GET, path::SCHEDULER_REPLAY, &[])
-                    .query(&query)
-            })
-            .await?,
-        )
-        .await
-    }
-
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
         json(self.send_control(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }

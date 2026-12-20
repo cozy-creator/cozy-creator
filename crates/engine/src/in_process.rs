@@ -1429,35 +1429,6 @@ impl InProcessMachine {
         Ok(evicted)
     }
 
-    /// Deterministically replays this machine's append-only SQLite `NodeScheduler` event log
-    /// (`cl-1443`, `GET /v1/scheduler/replay`).
-    pub async fn scheduler_replay(
-        &self,
-        from_seq: u64,
-        to_seq: Option<u64>,
-    ) -> Result<v1::SchedulerReplayReport, InProcessError> {
-        if self.private.is_some() {
-            return Err(Error::forbidden(
-                "private_storage_operation",
-                "this operation is not part of private project execution",
-            )
-            .into());
-        }
-        let report = blocking(&self.runs, move |runs| {
-            let Some(pool) = runs.service.pool() else {
-                return Err(Error::not_found(
-                    "scheduler_unavailable",
-                    "this machine has no active GPU NodeScheduler",
-                ));
-            };
-            pool.node_scheduler()
-                .replay(from_seq, to_seq)
-                .map_err(|e| Error::internal("scheduler_replay_failed", e.to_string()))
-        })
-        .await?;
-        Ok(report)
-    }
-
     /// Removes a cached model from the machine's store.
     pub async fn remove_model(&self, asked: v1::RemoveModel) -> Result<v1::RemovedModel, InProcessError> {
         if self.private.is_some() {

@@ -23,7 +23,6 @@ mod history;
 pub(crate) mod list;
 mod live;
 mod local;
-mod replay;
 pub(crate) use end::activate;
 pub(crate) use local::{Adopted, adopt};
 mod rent;
@@ -96,21 +95,6 @@ enum Verb {
         /// Resume speculative prewarm on this machine instead of evicting idle executors.
         #[arg(long)]
         resume: bool,
-    },
-    /// Replay a machine's deterministic `NodeScheduler` SQLite event log (`cl-1443`).
-    Replay {
-        /// Starting 1-based sequence number to print commands from (replays from seq 1 for state fidelity).
-        #[arg(default_value_t = 1)]
-        from_seq: u64,
-        /// Target machine name (ignored when `--log` is passed for offline CPU replay).
-        #[arg(long, default_value = "local", value_name = "MACHINE")]
-        machine: String,
-        /// Optional inclusive upper sequence number bound.
-        #[arg(long, value_name = "SEQ")]
-        to_seq: Option<u64>,
-        /// Optional path to a local SQLite event log file for offline CPU replay without Calcifer.
-        #[arg(long, value_name = "SQLITE_PATH")]
-        log: Option<PathBuf>,
     },
     /// Open a root SSH session on a rental, or run a command.
     Ssh {
@@ -191,12 +175,6 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
         Verb::Evict { name, resume } => end::evict(ctx, &name, resume).await,
-        Verb::Replay {
-            from_seq,
-            machine,
-            to_seq,
-            log,
-        } => replay::exec(ctx, from_seq, &machine, to_seq, log).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
         Verb::Update {
             name,

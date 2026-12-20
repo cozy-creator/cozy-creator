@@ -1232,15 +1232,6 @@ impl Service {
                 // preparation error out of `offer()` / `dispatch_ready()`, which would stall
                 // healthy runs from other projects/scopes!
                 let reason = format!("run preparation plan failed: {error}");
-                let sched = pool.node_scheduler();
-                let job_id = sched.alloc_job_id();
-                let scope_id = sched.scope_id_for(self.engine.current_vault_scope().as_deref());
-                sched.apply_now(crate::scheduler::Event::PlanFailed {
-                    job_id,
-                    scope_id,
-                    code: "plan_failed".into(),
-                    reason: reason.clone(),
-                });
                 self.engine.fail_unstarted(&record.id, "plan_failed", reason)?;
                 return Ok(false);
             }

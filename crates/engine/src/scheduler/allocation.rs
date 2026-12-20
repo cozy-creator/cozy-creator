@@ -1615,3 +1615,71 @@ impl Queue {
         self.fairness.interactive_consecutive = count;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::journal::{Invocation, State};
+
+    fn make_queued(id: &str, accepted_at_ms: u64, priority: RequestPriority) -> QueuedRun {
+        let mut invocation = Invocation::default();
+        invocation.degree = 1;
+        invocation.priority = priority;
+        let record: Execution = serde_json::from_value(serde_json::json!({
+            "id": id,
+            "idempotency_key": id,
+            "invocation": invocation,
+            "state": State::Queued,
+            "revision": 1,
+            "accepted_at_ms": accepted_at_ms,
+            "completed_units": 0,
+        }))
+        .expect("execution fixture");
+        QueuedRun {
+            scope: None,
+            record,
+            root_accepted_at_ms: accepted_at_ms,
+            width: 1,
+        }
+    }
+
+    #[test]
+    fn fairness_two_free_slots_same_tick_never_grants_fifth_overtake() {
+        let mut q = Queue::default();
+        let warm_by_gpu: BTreeMap<usize, HashSet<String>> = BTreeMap::new();
+        let model_of = |item: &QueuedRun| {
+            if item.record.invocation.priority.is_interactive() {
+                "qwen4".to_string()
+            } else {
+                "wan22".to_string()
+            }
+        };
+
+        // Commit 3 prior interactive overtakes while `bg-wait` is already waiting.
+        for k in 0..3u64 {
+            let inter = make_queued(&format!("prev-i-{k}"), 10 + k, RequestPriority::Interactive);
+            let bg = make_queued("bg-wait", 1, RequestPriority::Background);
+            let ordered = q.order_multi_gpu_scoped(vec![bg, inter], 2, &[0], &warm_by_gpu, model_of);
+            assert_eq!(ordered[0].record.id, format!("prev-i-{k}"));
+            q.started_scoped(&ordered[0]);
+        }
+
+        // Now 2 free GPUs open up with [bg-wait, inter-4, inter-5] queued.
+        let bg_wait = make_queued("bg-wait", 1, RequestPriority::Background);
+        let inter_4 = make_queued("inter-4", 20, RequestPriority::Interactive);
+        let inter_5 = make_queued("inter-5", 21, RequestPriority::Interactive);
+        let ordered = q.order_multi_gpu_scoped(
+            vec![bg_wait, inter_4, inter_5],
+            2,
+            &[0, 1],
+            &warm_by_gpu,
+            model_of,
+        );
+        let ids: Vec<&str> = ordered.iter().take(2).map(|r| r.record.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["inter-4", "bg-wait"],
+            "allocation::Queue must recheck fairness after every committed slot (never 5 overtakes)"
+        );
+    }
+}
