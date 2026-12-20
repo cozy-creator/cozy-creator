@@ -20,7 +20,7 @@ use cozy_model_catalog::models::flux_3_klein::{
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -56,7 +56,7 @@ use crate::config::{
     default_steps, truncate_schedule_for_denoise,
 };
 use crate::layout::{
-    Flux3Region, crop_rgba8, parse_flux3_normalized_box_json, parse_flux3_normalized_box_slice,
+    Flux3Region, crop_rgba8, parse_flux3_normalized_box_slice,
     parse_flux3_regions, prepare_multi_reference_rgb, prepare_single_reference_rgb,
     reference_canvas, resolve_flux3_effective_prompt, resolve_flux3_klein_canvas_dimensions,
     resolve_flux3_klein_size,
@@ -69,126 +69,22 @@ use crate::model::{
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
-
 // ============================================================================
 // Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
 // ============================================================================
 
-/// Wire input contract for `flux.3-klein/generate` (flattens catalog [`GenerateInput`]).
+/// Temporary wire shim for `flux.3-klein/generate` (flattens catalog [`GenerateInput`]).
+// TODO(catalog-only): delete once `crates/cozy-runtime/src/plugin_host.rs:3146` stops passing `width`/`height`.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
+    summary = "Klein Base, 50 steps with CFG 4: text to image, or an edit of up to ten ordered pictures."
 )]
 pub struct Flux3GenerateInputs {
     #[cozy(flatten)]
     pub catalog: GenerateInput,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `flux.3-klein/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "The distilled Klein, 16 steps, no guidance: text to image, or an edit of up to ten ordered pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Flux3GenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `flux.3-klein/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Flux3ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `flux.3-klein/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "The picture larger: Klein edits it at the size asked, the picture Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Flux3UpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    #[cozy(staged_media(image), max_items = 10, alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    #[cozy(default = true)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -290,76 +186,6 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_direct_references(raw: Vec<Value>) -> Result<Vec<PreparedReference>> {
-    if raw.len() > FLUX3_MAX_REFERENCES {
-        return Err(ModelError::InvalidInput(format!(
-            "FLUX.3 Klein supports at most {FLUX3_MAX_REFERENCES} reference images (got {})",
-            raw.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    let mut edit_idx: Option<usize> = None;
-    for (i, item) in raw.into_iter().enumerate() {
-        let field = format!("references[{i}]");
-        let (key, is_edit, placement_box, media) = match item {
-            Value::Object(mut obj) => {
-                let role_str = match obj.remove("role") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s),
-                    Some(_) => {
-                        return Err(ModelError::InvalidInput(format!(
-                            "`{field}.role` must be a string (`reference` or `edit`)"
-                        )));
-                    }
-                };
-                let is_edit = parse_role_is_edit(role_str.as_deref())
-                    .map_err(ModelError::InvalidInput)?;
-                let key = obj
-                    .remove("key")
-                    .or_else(|| obj.remove("name"))
-                    .and_then(|v| match v {
-                        Value::String(s) => Some(s),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                let placement_box = obj
-                    .remove("box")
-                    .filter(|v| !v.is_null())
-                    .map(|v| parse_flux3_normalized_box_json(&v, &format!("{field}.box")))
-                    .transpose()
-                    .map_err(ModelError::InvalidInput)?;
-                let media = StagedMedia::from_wire_value(&field, Value::Object(obj))?;
-                (key, is_edit, placement_box, media)
-            }
-            other => {
-                let media = StagedMedia::from_wire_value(&field, other)?;
-                (String::new(), false, None, media)
-            }
-        };
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            key,
-            media,
-            is_edit,
-            placement_box,
-        });
-    }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok(out)
-}
-
 fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
     if prompt.references.len() > FLUX3_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
@@ -441,7 +267,6 @@ fn parse_aspect_pair_u32(aspect: Option<&AspectRatio>) -> (u32, u32) {
 fn finalize_normalized_request(
     entrypoint: &str,
     prompt_input: PromptInput,
-    direct_references: Option<Vec<Value>>,
     init_image: Option<StagedMedia>,
     boxes: BTreeMap<String, Vec<f64>>,
     raw_regions: Option<Vec<Value>>,
@@ -454,25 +279,12 @@ fn finalize_normalized_request(
     guidance_opt: Option<f64>,
     negative_prompt: Option<String>,
     seed_opt: Option<u64>,
-    num_images: u32,
     turbo: bool,
     upscale: bool,
     denoise_opt: Option<f64>,
-    output_format_opt: Option<String>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux3Request> {
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {:?} declares a single-image output schema and cannot return num_images={num_images}",
-            entrypoint
-        )));
-    }
-
-    let (prompt_text, prompt_refs) = parse_prompt_references(prompt_input)?;
-    let mut references = match direct_references {
-        Some(raw) if !raw.is_empty() => parse_direct_references(raw)?,
-        _ => prompt_refs,
-    };
+    let (prompt_text, mut references) = parse_prompt_references(prompt_input)?;
     apply_boxes_map(boxes, &mut references)?;
     let has_edit_target = !upscale && references.first().is_some_and(|r| r.is_edit);
 
@@ -498,16 +310,6 @@ fn finalize_normalized_request(
             }
         }
     };
-
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "FLUX.3 Klein supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
 
     let target_mp = megapixels.unwrap_or(DEFAULT_IMAGE_MEGAPIXELS);
     let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
@@ -581,7 +383,7 @@ fn finalize_normalized_request(
         steps,
         guidance_scale,
         seed,
-        num_images: num_images.max(1),
+        num_images: 1,
         turbo,
         upscale,
         denoise,
@@ -590,7 +392,7 @@ fn finalize_normalized_request(
         references,
         init_image,
         regions,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
@@ -691,13 +493,6 @@ fn consume_generate_inputs(
         catalog,
         width,
         height,
-        num_images,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
     } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
@@ -714,8 +509,7 @@ fn consume_generate_inputs(
     finalize_normalized_request(
         "generate",
         prompt,
-        references,
-        init_image,
+        None,
         boxes,
         regions,
         prompt_drafting,
@@ -727,33 +521,17 @@ fn consume_generate_inputs(
         guidance,
         negative_prompt,
         seed,
-        num_images,
-        turbo,
-        upscale,
-        denoise,
-        output_format,
+        false,
+        false,
+        None,
         meta,
     )
 }
 
 fn consume_generate_turbo_inputs(
-    inputs: Flux3GenerateTurboInputs,
+    inputs: GenerateTurboInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux3Request> {
-    let Flux3GenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        guidance,
-        negative_prompt,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         aspect_ratio,
@@ -763,50 +541,33 @@ fn consume_generate_turbo_inputs(
         steps,
         regions,
         prompt_drafting,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "generate_turbo",
         prompt,
-        references,
-        init_image,
+        None,
         boxes,
         regions,
         prompt_drafting,
         aspect_ratio,
         megapixels,
-        width,
-        height,
+        None,
+        None,
         steps,
-        guidance,
-        negative_prompt,
+        None,
+        None,
         seed,
-        num_images,
-        turbo,
-        upscale,
-        denoise,
-        output_format,
+        true,
+        false,
+        None,
         meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: Flux3ImageInputs,
+    inputs: ImageInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux3Request> {
-    let Flux3ImageInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
     let ImageInputFields {
         instructions,
         turbo,
@@ -816,77 +577,57 @@ fn consume_image_inputs(
         boxes,
         regions,
         prompt_drafting,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "image",
         instructions,
-        references,
-        init_image,
+        None,
         boxes,
         regions,
         prompt_drafting,
         aspect_ratio,
         Some(megapixels as f64),
-        width,
-        height,
-        steps,
-        guidance,
-        negative_prompt,
+        None,
+        None,
+        None,
+        None,
+        None,
         seed,
-        num_images,
         turbo,
-        upscale,
-        denoise,
-        output_format,
+        false,
+        None,
         meta,
     )
 }
 
 fn consume_upscale_inputs(
-    inputs: Flux3UpscaleInputs,
+    inputs: UpscaleInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux3Request> {
-    let Flux3UpscaleInputsFields {
-        catalog,
-        prompt,
-        aspect_ratio,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        turbo,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
     let UpscaleInputFields {
         image,
         megapixels,
         denoise,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "upscale",
-        prompt.unwrap_or_default(),
-        None,
+        PromptInput::default(),
         Some(image),
         BTreeMap::new(),
         None,
         true,
-        aspect_ratio,
+        None,
         Some(megapixels as f64),
-        width,
-        height,
-        steps,
-        guidance,
-        negative_prompt,
+        None,
+        None,
+        None,
+        None,
+        None,
         seed,
-        num_images,
-        turbo,
-        upscale,
+        true,
+        true,
         Some(denoise),
-        output_format,
         meta,
     )
 }
@@ -1696,9 +1437,9 @@ impl ModelPlugin for Flux3KleinPlugin {
     ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
         match entrypoint {
             "" | "generate" => Some(Flux3GenerateInputs::FIELDS),
-            "generate_turbo" => Some(Flux3GenerateTurboInputs::FIELDS),
-            "image" => Some(Flux3ImageInputs::FIELDS),
-            "upscale" => Some(Flux3UpscaleInputs::FIELDS),
+            "generate_turbo" => Some(GenerateTurboInput::FIELDS),
+            "image" => Some(ImageInput::FIELDS),
+            "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
         }
     }
@@ -1768,45 +1509,42 @@ impl ModelPlugin for Flux3KleinPlugin {
         } else {
             payload
         };
-        if let Some(obj) = normalized_payload.as_object()
-            && obj.contains_key("keep_unchanged")
-        {
-            return Err(ModelError::Schema(SchemaError::RetiredField {
-                entrypoint: match entrypoint {
-                    "" | "generate" => "generate",
-                    "generate_turbo" => "generate_turbo",
-                    "image" => "image",
-                    "upscale" => "upscale",
-                    _ => "generate",
-                },
-                field: "keep_unchanged".to_owned(),
-                reason: RETIRED_KEEP_UNCHANGED_REASON.to_owned(),
-            }));
-        }
-
-        let req = match entrypoint {
-            "" | "generate" => {
-                let parsed = Flux3GenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(parsed, meta)?
-            }
-            "generate_turbo" => {
-                let parsed = Flux3GenerateTurboInputs::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(parsed, meta)?
-            }
-            "image" => {
-                let parsed = Flux3ImageInputs::from_wire_value(normalized_payload)?;
-                consume_image_inputs(parsed, meta)?
-            }
-            "upscale" => {
-                let parsed = Flux3UpscaleInputs::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(parsed, meta)?
-            }
+        let ep_name = match entrypoint {
+            "" | "generate" => "generate",
+            "generate_turbo" => "generate_turbo",
+            "image" => "image",
+            "upscale" => "upscale",
             other => {
                 return Err(ModelError::InvalidInput(format!(
                     "plugin `{}` does not support entrypoint `{other}` (supported: generate, generate_turbo, image, upscale)",
                     FLUX3_KLEIN_SPEC.id
                 )));
             }
+        };
+        if let Some(obj) = normalized_payload.as_object() {
+            for k in obj.keys() {
+                self.spec().check_retired_field(Some(ep_name), k)?;
+            }
+        }
+
+        let req = match ep_name {
+            "generate" => {
+                let parsed = Flux3GenerateInputs::from_wire_value(normalized_payload)?;
+                consume_generate_inputs(parsed, meta)?
+            }
+            "generate_turbo" => {
+                let parsed = GenerateTurboInput::from_wire_value(normalized_payload)?;
+                consume_generate_turbo_inputs(parsed, meta)?
+            }
+            "image" => {
+                let parsed = ImageInput::from_wire_value(normalized_payload)?;
+                consume_image_inputs(parsed, meta)?
+            }
+            "upscale" => {
+                let parsed = UpscaleInput::from_wire_value(normalized_payload)?;
+                consume_upscale_inputs(parsed, meta)?
+            }
+            _ => unreachable!(),
         };
         Ok(build_prepared_invocation(req, meta))
     }

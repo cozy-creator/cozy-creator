@@ -45,10 +45,8 @@ pub use model::{
     text_position_ids, timestep_sinusoidal_bf16, upload_latent_f32,
 };
 pub use plugin::{
-    Flux3GenerateInputs, Flux3GenerateInputsFields, Flux3GenerateTurboInputs,
-    Flux3GenerateTurboInputsFields, Flux3ImageInputs, Flux3ImageInputsFields, Flux3KleinPlugin,
-    Flux3KleinSession, Flux3NoiseSource, Flux3UpscaleInputs, Flux3UpscaleInputsFields,
-    flux3_klein_text_encode_request,
+    Flux3GenerateInputs, Flux3GenerateInputsFields, Flux3KleinPlugin, Flux3KleinSession,
+    Flux3NoiseSource, flux3_klein_text_encode_request,
 };
 pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
 pub use upsampler::{

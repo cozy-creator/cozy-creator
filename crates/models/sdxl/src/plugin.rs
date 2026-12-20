@@ -119,7 +119,8 @@ static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 // Typed Wire Input Contracts (flattening cozy-model-catalog::models::sdxl)
 // ============================================================================
 
-/// Wire input contract for `sdxl/generate` (flattens catalog [`GenerateInput`]).
+/// Temporary wire shim for `sdxl/generate` (flattens catalog [`GenerateInput`]).
+// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs:11796` stops passing `width`/`height`.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -130,76 +131,6 @@ pub struct SdxlGenerateInputs {
     pub catalog: GenerateInput,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    pub turbo: Option<bool>,
-    pub scheduler: Option<String>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `sdxl/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit."
-)]
-pub struct SdxlImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub turbo: Option<bool>,
-    pub scheduler: Option<String>,
-    pub hidiffusion: Option<bool>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `sdxl/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras)."
-)]
-pub struct SdxlUpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    #[cozy(staged_media(image), alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub negative_prompt: Option<String>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub turbo: Option<bool>,
-    pub scheduler: Option<String>,
-    pub hidiffusion: Option<bool>,
-    #[cozy(default = true)]
-    pub upscale: bool,
-    pub reference_strength: Option<f64>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub control: Option<Vec<Value>>,
-    pub edit_frame: Option<CatalogEditFrame>,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -1263,47 +1194,6 @@ fn convert_and_validate_edit_frame(raw: Option<CatalogEditFrame>) -> Result<Opti
     Ok(Some(frame))
 }
 
-fn parse_reference_role_is_edit(item: &Value) -> Result<bool> {
-    let Some(role_val) = item.as_object().and_then(|m| m.get("role")) else {
-        return Ok(false);
-    };
-    if role_val.is_null() {
-        return Ok(false);
-    }
-    let raw = role_val
-        .as_str()
-        .ok_or_else(|| ModelError::InvalidInput("reference `role` must be a string".into()))?;
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "" | "reference" | "ref" => Ok(false),
-        "edit" => Ok(true),
-        other => Err(ModelError::InvalidInput(format!(
-            "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-        ))),
-    }
-}
-
-fn parse_direct_reference_item(idx: usize, item: Value) -> Result<(StagedMedia, bool)> {
-    let is_edit = parse_reference_role_is_edit(&item)?;
-    let field = format!("references[{idx}]");
-    let media = match item {
-        Value::Object(mut obj) => {
-            if let Some(file_val) = obj
-                .remove("file")
-                .or_else(|| obj.remove("id"))
-                .or_else(|| obj.remove("asset"))
-            {
-                StagedMedia::from_wire_value(&field, file_val)?
-            } else {
-                return Err(ModelError::InvalidInput(format!(
-                    "`{field}` object is missing `file`, `id`, or `asset`"
-                )));
-            }
-        }
-        other => StagedMedia::from_wire_value(&field, other)?,
-    };
-    Ok((media, is_edit))
-}
-
 fn parse_control_entries(raw_controls: Vec<Value>) -> Result<Vec<PreparedSdxlControl>> {
     let mut out = Vec::with_capacity(raw_controls.len());
     for (idx, item) in raw_controls.into_iter().enumerate() {
@@ -1401,31 +1291,19 @@ fn normalize_sdxl_request(
     seed_opt: Option<u64>,
     steps_opt: Option<i64>,
     guidance_opt: Option<f64>,
-    turbo_opt: Option<bool>,
-    num_images: u32,
-    scheduler_opt: Option<String>,
     hidiffusion_opt: Option<bool>,
     init_image_opt: Option<StagedMedia>,
     strength_val: f64,
     reference_strength_val: f64,
-    direct_references: Option<Vec<Value>>,
     control_raw: Vec<Value>,
     upscale_flag: bool,
     edit_frame_raw: Option<CatalogEditFrame>,
-    output_format_opt: Option<String>,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedSdxlRequest> {
     let ep_upscale = entrypoint.to_ascii_lowercase().contains("upscale");
     let upscale = ep_upscale || upscale_flag;
 
-    let explicit_scheduler = raw_obj
-        .and_then(|o| o.get("scheduler"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.trim().is_empty());
-    let scheduler = match scheduler_opt.as_deref() {
-        Some(s) => SdxlSchedulerKind::parse(s).map_err(ModelError::InvalidInput)?,
-        None => SdxlSchedulerKind::Dpmpp2mKarras,
-    };
+    let scheduler = SdxlSchedulerKind::Dpmpp2mKarras;
+    let explicit_scheduler = false;
 
     let explicit_guidance = raw_obj.is_some_and(|o| {
         o.get("guidance")
@@ -1451,16 +1329,6 @@ fn normalize_sdxl_request(
         return Err(ModelError::InvalidInput(format!(
             "`reference_strength` ({reference_strength}) must be finite and in [0.0, 2.0]"
         )));
-    }
-
-    let output_format = match output_format_opt.as_deref() {
-        Some(s) => ImageFormat::parse(s)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "SDXL supports lossless `webp` or `png` output_format".into(),
-        ));
     }
 
     let edit_frame = convert_and_validate_edit_frame(edit_frame_raw)?;
@@ -1499,30 +1367,6 @@ fn normalize_sdxl_request(
         reference_images.push(r.media);
     }
 
-    if reference_images.is_empty()
-        && !found_edit_target
-        && let Some(raw_refs) = direct_references
-    {
-        for (idx, item) in raw_refs.into_iter().enumerate() {
-            let (media, is_edit) = parse_direct_reference_item(idx, item)?;
-            if is_edit {
-                edit_count += 1;
-                if edit_count > 1 {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references"
-                            .into(),
-                    ));
-                }
-                found_edit_target = true;
-                if init_image.is_none() {
-                    init_image = Some(media);
-                }
-                continue;
-            }
-            reference_images.push(media);
-        }
-    }
-
     let has_edit_target = !upscale && found_edit_target;
     if reference_images.len() > SDXL_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
@@ -1543,7 +1387,7 @@ fn normalize_sdxl_request(
         }
     }
 
-    let turbo = entrypoint.to_ascii_lowercase().contains("turbo") || turbo_opt.unwrap_or(false);
+    let turbo = entrypoint.to_ascii_lowercase().contains("turbo");
     let steps = match steps_opt {
         Some(s) => {
             if !(1..=SDXL_MAX_STEPS).contains(&s) {
@@ -1612,13 +1456,6 @@ fn normalize_sdxl_request(
         (ar_w, ar_h)
     };
 
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {:?} declares a single-image output schema and cannot return num_images={}",
-            entrypoint, num_images
-        )));
-    }
-
     let seed = seed_opt.unwrap_or(42);
     let aspect_ratio_str = aspect_ratio.map(|a| a.as_str().to_owned());
 
@@ -1636,7 +1473,7 @@ fn normalize_sdxl_request(
         guidance_scale,
         explicit_guidance,
         seed,
-        num_images: num_images.max(1),
+        num_images: 1,
         turbo,
         scheduler,
         explicit_scheduler,
@@ -1649,7 +1486,7 @@ fn normalize_sdxl_request(
         reference_strength,
         controls,
         upscale,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
@@ -3609,8 +3446,8 @@ impl ModelPlugin for SdxlPlugin {
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
             "" | "generate" => Some(SdxlGenerateInputs::FIELDS),
-            "image" => Some(SdxlImageInputs::FIELDS),
-            "upscale" => Some(SdxlUpscaleInputs::FIELDS),
+            "image" => Some(ImageInput::FIELDS),
+            "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
         }
     }
@@ -3750,12 +3587,6 @@ impl ModelPlugin for SdxlPlugin {
                     catalog,
                     width,
                     height,
-                    num_images,
-                    turbo,
-                    scheduler,
-                    upscale,
-                    references,
-                    output_format,
                 } = parsed.into_fields();
                 let GenerateInputFields {
                     prompt,
@@ -3784,37 +3615,17 @@ impl ModelPlugin for SdxlPlugin {
                     seed,
                     steps,
                     guidance,
-                    turbo,
-                    num_images,
-                    scheduler,
                     hidiffusion,
                     image,
                     strength,
                     reference_strength,
-                    references,
                     control,
-                    upscale,
+                    false,
                     edit_frame,
-                    output_format,
-                    meta,
                 )?
             }
             "image" => {
-                let parsed = SdxlImageInputs::from_wire_value(preprocessed)?;
-                let SdxlImageInputsFields {
-                    catalog,
-                    width,
-                    height,
-                    num_images,
-                    steps,
-                    guidance,
-                    turbo,
-                    scheduler,
-                    hidiffusion,
-                    upscale,
-                    references,
-                    output_format,
-                } = parsed.into_fields();
+                let parsed = ImageInput::from_wire_value(preprocessed)?;
                 let ImageInputFields {
                     instructions,
                     image,
@@ -3826,7 +3637,7 @@ impl ModelPlugin for SdxlPlugin {
                     negative_prompt,
                     seed,
                     edit_frame,
-                } = catalog.into_fields();
+                } = parsed.into_fields();
                 let explicit_mp = raw_obj
                     .and_then(|o| o.get("megapixels"))
                     .filter(|v| !v.is_null())
@@ -3838,79 +3649,47 @@ impl ModelPlugin for SdxlPlugin {
                     negative_prompt,
                     aspect_ratio,
                     explicit_mp,
-                    width,
-                    height,
+                    None,
+                    None,
                     seed,
-                    steps,
-                    guidance,
-                    turbo,
-                    num_images,
-                    scheduler,
-                    hidiffusion,
+                    None,
+                    None,
+                    None,
                     image,
                     strength,
                     reference_strength,
-                    references,
                     control,
-                    upscale,
+                    false,
                     edit_frame,
-                    output_format,
-                    meta,
                 )?
             }
             "upscale" => {
-                let parsed = SdxlUpscaleInputs::from_wire_value(preprocessed)?;
-                let SdxlUpscaleInputsFields {
-                    catalog,
-                    prompt,
-                    negative_prompt,
-                    aspect_ratio,
-                    width,
-                    height,
-                    num_images,
-                    steps,
-                    guidance,
-                    turbo,
-                    scheduler,
-                    hidiffusion,
-                    upscale,
-                    reference_strength,
-                    references,
-                    control,
-                    edit_frame,
-                    output_format,
-                } = parsed.into_fields();
+                let parsed = UpscaleInput::from_wire_value(preprocessed)?;
                 let UpscaleInputFields {
                     image,
                     megapixels,
                     denoise,
                     seed,
-                } = catalog.into_fields();
+                } = parsed.into_fields();
                 normalize_sdxl_request(
                     ep,
                     raw_obj,
-                    prompt.unwrap_or_default(),
-                    negative_prompt,
-                    aspect_ratio,
+                    PromptInput::default(),
+                    None,
+                    None,
                     Some(megapixels as f64),
-                    width,
-                    height,
+                    None,
+                    None,
                     seed,
-                    steps,
-                    guidance,
-                    turbo,
-                    num_images,
-                    scheduler,
-                    hidiffusion,
+                    None,
+                    None,
+                    None,
                     Some(image),
                     denoise,
-                    reference_strength.unwrap_or(f64::from(SDXL_DEFAULT_REFERENCE_STRENGTH)),
-                    references,
-                    control.unwrap_or_default(),
-                    upscale,
-                    edit_frame,
-                    output_format,
-                    meta,
+                    f64::from(SDXL_DEFAULT_REFERENCE_STRENGTH),
+                    Vec::new(),
+                    true,
+                    None,
                 )?
             }
             other => {
@@ -4015,17 +3794,10 @@ impl ModelPlugin for SdxlPlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let meta = PrepareMeta::default();
         let SdxlGenerateInputsFields {
             catalog,
             width,
             height,
-            num_images,
-            turbo,
-            scheduler,
-            upscale,
-            references,
-            output_format,
         } = inputs.into_fields();
         let GenerateInputFields {
             prompt,
@@ -4054,19 +3826,13 @@ impl ModelPlugin for SdxlPlugin {
             seed,
             steps,
             guidance,
-            turbo,
-            num_images,
-            scheduler,
             hidiffusion,
             image,
             strength,
             reference_strength,
-            references,
             control,
-            upscale,
+            false,
             edit_frame,
-            output_format,
-            &meta,
         )?;
         let staged = ctx.staged_inputs().clone();
         if let Some(ref mut media) = req.init_image {
@@ -4149,8 +3915,8 @@ mod tests {
 
         // Verify catalog <-> plugin ModelInputs parity on all 3 entrypoints.
         assert_eq!(SdxlGenerateInputs::ENTRYPOINT, "generate");
-        assert_eq!(SdxlImageInputs::ENTRYPOINT, "image");
-        assert_eq!(SdxlUpscaleInputs::ENTRYPOINT, "upscale");
+        assert_eq!(ImageInput::ENTRYPOINT, "image");
+        assert_eq!(UpscaleInput::ENTRYPOINT, "upscale");
 
         // Verify Stage-1 DryRunTape produces non-zero 2 MiB-page-aligned quote without hand-rolled formulas.
         let cfg = SdxlConfig::base_1_0();
@@ -4193,15 +3959,16 @@ mod tests {
 
     #[test]
     fn sdxl_request_validates_scheduler_and_strength() {
-        let req = prepare_sdxl(
-            "generate",
-            &json!({ "scheduler": "dpmpp_2m_karras", "strength": 0.65 }),
-            None,
-        )
-        .unwrap();
+        assert_eq!(
+            SdxlSchedulerKind::parse("dpmpp_2m_karras").unwrap(),
+            SdxlSchedulerKind::Dpmpp2mKarras
+        );
+        let req = prepare_sdxl("generate", &json!({ "strength": 0.65 }), None).unwrap();
         assert_eq!(req.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert!((req.strength - 0.65).abs() < 1e-6);
         assert!(prepare_sdxl("generate", &json!({ "strength": 1.5 }), None).is_err());
+        // Non-catalog `scheduler` wire key (already stripped by Engine) is refused.
+        assert!(prepare_sdxl("generate", &json!({ "scheduler": "dpmpp_2m_karras" }), None).is_err());
     }
 
     #[test]
@@ -4322,9 +4089,8 @@ mod tests {
         assert!(!def.upscale);
         assert_eq!(def.output_format, ImageFormat::Webp);
 
-        let png_req =
-            prepare_sdxl("generate", &json!({ "output_format": "png" }), Some(&staged)).unwrap();
-        assert_eq!(png_req.output_format, ImageFormat::Png);
+        // Non-catalog `output_format` wire key (stripped by Engine) is refused.
+        assert!(prepare_sdxl("generate", &json!({ "output_format": "png" }), Some(&staged)).is_err());
 
         let up_def =
             prepare_sdxl("upscale", &json!({"image": {"file": "in2"}}), Some(&staged)).unwrap();
@@ -4336,13 +4102,22 @@ mod tests {
 
         let up_custom = prepare_sdxl(
             "upscale",
-            &json!({"image": {"file": "in2"}, "denoise": 0.35, "prompt": "crisp macro photography", "negative_prompt": "watermark"}),
+            &json!({"image": {"file": "in2"}, "denoise": 0.35}),
             Some(&staged),
         )
         .unwrap();
         assert!((up_custom.strength - 0.35).abs() < 1e-6);
-        assert_eq!(up_custom.prompt, "crisp macro photography");
-        assert_eq!(up_custom.negative_prompt, "watermark");
+        assert_eq!(up_custom.prompt, SDXL_UPSCALE_PROMPT);
+        assert_eq!(up_custom.negative_prompt, SDXL_UPSCALE_NEGATIVE);
+        // Non-catalog `prompt`/`negative_prompt` on `upscale` (stripped by Engine) are refused.
+        assert!(
+            prepare_sdxl(
+                "upscale",
+                &json!({"image": {"file": "in2"}, "prompt": "crisp macro photography"}),
+                Some(&staged),
+            )
+            .is_err()
+        );
 
         let rich = prepare_sdxl(
             "image",
@@ -4489,25 +4264,16 @@ mod tests {
         assert_eq!(default_req.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert_eq!(default_req.scheduler.default_steps(), 30);
 
-        let euler_req = prepare_sdxl(
-            "generate",
-            &json!({"prompt": "alpine lake", "scheduler": "euler"}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(euler_req.scheduler, SdxlSchedulerKind::Euler);
-        assert_eq!(euler_req.steps, 20);
-        assert!(euler_req.explicit_scheduler);
-
-        let ddim_req = prepare_sdxl(
-            "generate",
-            &json!({"prompt": "alpine lake", "scheduler": "ddim"}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(ddim_req.scheduler, SdxlSchedulerKind::Ddim);
-        assert_eq!(ddim_req.steps, 30);
-        assert!(ddim_req.explicit_scheduler);
+        assert_eq!(
+            SdxlSchedulerKind::parse("euler").unwrap(),
+            SdxlSchedulerKind::Euler
+        );
+        assert_eq!(SdxlSchedulerKind::Euler.default_steps(), 20);
+        assert_eq!(
+            SdxlSchedulerKind::parse("ddim").unwrap(),
+            SdxlSchedulerKind::Ddim
+        );
+        assert_eq!(SdxlSchedulerKind::Ddim.default_steps(), 30);
 
         let hi_false = prepare_sdxl(
             "generate",
@@ -4649,15 +4415,24 @@ mod tests {
         assert_eq!(up_h16 % 64, 0);
         assert!(u64::from(up_w16) * u64::from(up_h16) >= 7_500_000);
 
-        let up_explicit = prepare_sdxl(
-            "upscale",
-            &json!({"image": "wide_img", "aspect_ratio": "1:1"}),
+        let gen_explicit = prepare_sdxl(
+            "generate",
+            &json!({"image": "wide_img", "aspect_ratio": "1:1", "megapixels": 8}),
             None,
         )
         .unwrap();
         assert_eq!(
-            resolve_sdxl_input_dimensions(&up_explicit, Some((1280, 720))).unwrap(),
+            resolve_sdxl_input_dimensions(&gen_explicit, Some((1280, 720))).unwrap(),
             (2880, 2880)
+        );
+        // Non-catalog `aspect_ratio` on `upscale` (stripped by Engine) is refused.
+        assert!(
+            prepare_sdxl(
+                "upscale",
+                &json!({"image": "wide_img", "aspect_ratio": "1:1"}),
+                None,
+            )
+            .is_err()
         );
     }
 

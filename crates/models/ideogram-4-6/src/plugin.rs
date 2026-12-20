@@ -1,7 +1,7 @@
 //! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for Ideogram 4.6 dev
 //! (`_/ideogram-4-6`, `cr-407` Wave 2A).
 //!
-//! Single-source-of-truth schema flattened directly from
+//! Single-source-of-truth schema parsed directly from
 //! [`cozy_model_catalog::models::ideogram_4_6`], compiled under `#![deny(unused_variables)]` and
 //! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
 //! be consumed.
@@ -18,7 +18,7 @@ use cozy_model_catalog::models::ideogram_4_6::{
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -45,7 +45,6 @@ use strassen_components::rope::persist_rope;
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig, VaeTileConfig};
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_model::{
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
@@ -72,8 +71,6 @@ use crate::pipeline::{
     ideogram46_gpu_euler_step_f32, ideogram46_tokens_to_flux2_bf16, resize_rgb8_bicubic,
 };
 use crate::snapback::{SnapbackParams, diff_snapback};
-
-const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
 const SLOT_LATENTS_F32: &str = "ideogram.latents_f32";
 const SLOT_V_PRED: &str = "ideogram.v_pred";
@@ -168,76 +165,6 @@ pub fn ideogram46_activation_headroom_bytes(width: u32, height: u32) -> u64 {
 }
 
 // ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Wire input contract for `ideogram-4-6/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "Ideogram 4.6 dev (9.3B CFG-free 12-step): text-to-image and multi-reference image editing.",
-    retired(
-        "snapback" => "The `snapback` option is retired on Ideogram 4.6. Use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
-        "diff_snapback" => "The `diff_snapback` option is retired on Ideogram 4.6. Use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
-        "keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
-    )
-)]
-pub struct Ideogram46GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "images")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub mu: Option<f64>,
-    pub std: Option<f64>,
-    pub alpha: Option<f64>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `ideogram-4-6/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing.",
-    retired(
-        "snapback" => "The `snapback` option is retired on Ideogram 4.6. Use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
-        "diff_snapback" => "The `diff_snapback` option is retired on Ideogram 4.6. Use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.",
-        "keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
-    )
-)]
-pub struct Ideogram46ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "images")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub mu: Option<f64>,
-    pub std: Option<f64>,
-    pub alpha: Option<f64>,
-    pub output_format: Option<String>,
-}
-
-// ============================================================================
 // Normalized Internal Request & Qwen3-VL-8B Text Encode Builder
 // ============================================================================
 
@@ -323,57 +250,6 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
             )),
         },
     }
-}
-
-fn parse_single_wire_ref(field: &str, item: Value) -> Result<PreparedReference> {
-    match item {
-        Value::Object(mut obj) => {
-            let role_str = match obj.remove("role") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.role` must be a string (`reference` or `edit`)"
-                    )));
-                }
-            };
-            let is_edit =
-                parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-            let media = StagedMedia::from_wire_value(field, Value::Object(obj))?;
-            Ok(PreparedReference { media, is_edit })
-        }
-        other => {
-            let media = StagedMedia::from_wire_value(field, other)?;
-            Ok(PreparedReference {
-                media,
-                is_edit: false,
-            })
-        }
-    }
-}
-
-fn parse_direct_references(raw: Vec<Value>) -> Result<Vec<PreparedReference>> {
-    let mut out = Vec::with_capacity(raw.len());
-    let mut edit_idx: Option<usize> = None;
-    for (i, item) in raw.into_iter().enumerate() {
-        let parsed = parse_single_wire_ref(&format!("reference_images[{i}]"), item)?;
-        if parsed.is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(parsed);
-    }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok(out)
 }
 
 fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
@@ -464,98 +340,22 @@ fn estimate_ideogram46_reference_tokens(
 fn finalize_normalized_request(
     entrypoint: &str,
     prompt_input: PromptInput,
-    direct_references: Option<Vec<Value>>,
-    single_image: Option<Value>,
     mask: Option<StagedMedia>,
     edit_frame_raw: Option<cozy_model_catalog::shared::EditFrame>,
     aspect_ratio: Option<AspectRatio>,
     megapixels: Option<f64>,
-    width_opt: Option<u32>,
-    height_opt: Option<u32>,
     steps_opt: Option<i64>,
-    guidance_opt: Option<f64>,
-    negative_prompt: Option<String>,
     seed_opt: Option<u64>,
-    num_images: u32,
-    turbo: bool,
-    mu_opt: Option<f64>,
-    std_opt: Option<f64>,
-    alpha_opt: Option<f64>,
-    output_format_opt: Option<String>,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedIdeogram46Request> {
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {:?} declares a single-image output schema and cannot return num_images={num_images}",
-            entrypoint
-        )));
-    }
-    // Ideogram 4.6 is CFG-free (`negative_prompt` is accepted for envelope compatibility).
-    let _ = negative_prompt;
-
-    let (prompt_text, prompt_refs) = parse_prompt_references(prompt_input)?;
-    let references = if !prompt_refs.is_empty() {
-        prompt_refs
-    } else if let Some(raw) = direct_references
-        && !raw.is_empty()
-    {
-        parse_direct_references(raw)?
-    } else if let Some(single) = single_image
-        && !single.is_null()
-    {
-        vec![parse_single_wire_ref("image", single)?]
-    } else {
-        Vec::new()
-    };
+    let (prompt_text, references) = parse_prompt_references(prompt_input)?;
     let has_edit_target = references.first().is_some_and(|r| r.is_edit);
     let edit_frame = convert_catalog_edit_frame(edit_frame_raw)?;
 
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "Ideogram 4.6 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
     let target_mp = megapixels.unwrap_or(IDEOGRAM46_DEFAULT_MEGAPIXELS);
     let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
-    let (ar_w, ar_h) =
+    let (width, height) =
         resolve_ideogram_4_6_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
-
-    let mut adjustments = Vec::new();
-    let explicit_dimensions =
-        width_opt.is_some() || height_opt.is_some() || aspect_ratio.is_some();
-    let (width, height) = if width_opt.is_some() || height_opt.is_some() {
-        let req_w = u64::from(width_opt.unwrap_or(ar_w));
-        let req_h = u64::from(height_opt.unwrap_or(ar_h));
-        if req_w == 0 || req_h == 0 {
-            return Err(ModelError::InvalidInput(
-                "`width` and `height` must be positive integers".into(),
-            ));
-        }
-        let size_rule = SizeRule::new(
-            IDEOGRAM46_PIXEL_STRIDE,
-            IDEOGRAM46_MIN_IMAGE_SIDE,
-            IDEOGRAM46_MAX_IMAGE_SIDE,
-        );
-        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
-        if let Some(msg) = warning {
-            adjustments.push(json!({
-                "field": "size",
-                "kind": "adjusted",
-                "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{snapped_w}x{snapped_h}"),
-                "reason": msg,
-                "source": "handler",
-            }));
-        }
-        (snapped_w, snapped_h)
-    } else {
-        (ar_w, ar_h)
-    };
+    let explicit_dimensions = aspect_ratio.is_some();
 
     let steps = match steps_opt {
         Some(s) => {
@@ -569,28 +369,6 @@ fn finalize_normalized_request(
         None => IDEOGRAM46_DEFAULT_STEPS,
     };
 
-    let guidance_scale = match guidance_opt {
-        Some(g) => {
-            if !g.is_finite() || !(0.0..=50.0).contains(&g) {
-                return Err(ModelError::InvalidInput(format!(
-                    "`guidance` ({g}) must be finite and in 0.0..=50.0"
-                )));
-            }
-            g as f32
-        }
-        None => default_guidance(),
-    };
-
-    let mu = mu_opt
-        .filter(|v| v.is_finite())
-        .unwrap_or(IDEOGRAM46_DEFAULT_MU);
-    let std = std_opt
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or(IDEOGRAM46_DEFAULT_STD);
-    let alpha = alpha_opt
-        .filter(|v| v.is_finite())
-        .unwrap_or(IDEOGRAM46_DEFAULT_ALPHA);
-
     let seed = seed_opt.unwrap_or(42);
     let aspect_ratio_str = aspect_ratio.map(|a| a.as_str().to_owned());
 
@@ -603,19 +381,19 @@ fn finalize_normalized_request(
         megapixels,
         explicit_dimensions,
         steps,
-        guidance_scale,
+        guidance_scale: default_guidance(),
         seed,
-        num_images: num_images.max(1),
-        turbo,
+        num_images: 1,
+        turbo: false,
         has_edit_target,
         references,
         mask,
         edit_frame,
-        mu,
-        std,
-        alpha,
-        output_format,
-        adjustments,
+        mu: IDEOGRAM46_DEFAULT_MU,
+        std: IDEOGRAM46_DEFAULT_STD,
+        alpha: IDEOGRAM46_DEFAULT_ALPHA,
+        output_format: ImageFormat::Webp,
+        adjustments: Vec::new(),
     })
 }
 
@@ -696,25 +474,7 @@ fn build_prepared_invocation(
     }
 }
 
-fn consume_generate_inputs(
-    inputs: Ideogram46GenerateInputs,
-    meta: &PrepareMeta,
-) -> Result<NormalizedIdeogram46Request> {
-    let Ideogram46GenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        guidance,
-        negative_prompt,
-        turbo,
-        references,
-        image,
-        mu,
-        std,
-        alpha,
-        output_format,
-    } = inputs.into_fields();
+fn consume_generate_inputs(inputs: GenerateInput) -> Result<NormalizedIdeogram46Request> {
     let GenerateInputFields {
         prompt,
         aspect_ratio,
@@ -723,52 +483,20 @@ fn consume_generate_inputs(
         steps,
         edit_frame,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "generate",
         prompt,
-        references,
-        image,
         mask,
         edit_frame,
         aspect_ratio,
         megapixels,
-        width,
-        height,
         steps,
-        guidance,
-        negative_prompt,
         seed,
-        num_images,
-        turbo,
-        mu,
-        std,
-        alpha,
-        output_format,
-        meta,
     )
 }
 
-fn consume_image_inputs(
-    inputs: Ideogram46ImageInputs,
-    meta: &PrepareMeta,
-) -> Result<NormalizedIdeogram46Request> {
-    let Ideogram46ImageInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        turbo,
-        references,
-        image,
-        mu,
-        std,
-        alpha,
-        output_format,
-    } = inputs.into_fields();
+fn consume_image_inputs(inputs: ImageInput) -> Result<NormalizedIdeogram46Request> {
     let ImageInputFields {
         instructions,
         aspect_ratio,
@@ -776,29 +504,16 @@ fn consume_image_inputs(
         seed,
         edit_frame,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "image",
         instructions,
-        references,
-        image,
         mask,
         edit_frame,
         aspect_ratio,
         Some(megapixels as f64),
-        width,
-        height,
-        steps,
-        guidance,
-        negative_prompt,
+        None,
         seed,
-        num_images,
-        turbo,
-        mu,
-        std,
-        alpha,
-        output_format,
-        meta,
     )
 }
 
@@ -1707,7 +1422,7 @@ impl Ideogram46Plugin {
 }
 
 impl ModelPlugin for Ideogram46Plugin {
-    type Inputs = Ideogram46GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &IDEOGRAM46_SPEC
@@ -1792,36 +1507,19 @@ impl ModelPlugin for Ideogram46Plugin {
             _ => "generate",
         };
         if let Some(obj) = normalized_payload.as_object() {
-            for retired in ["snapback", "diff_snapback"] {
-                if obj.contains_key(retired) {
-                    return Err(ModelError::Schema(SchemaError::RetiredField {
-                        entrypoint: ep_name,
-                        field: retired.to_owned(),
-                        reason: format!(
-                            "The `{retired}` option is retired on Ideogram 4.6. \
-                             Use `<edit:name>` in your prompt to edit an image in place, \
-                             or `<name>` to use it as a reference."
-                        ),
-                    }));
-                }
-            }
-            if obj.contains_key("keep_unchanged") {
-                return Err(ModelError::Schema(SchemaError::RetiredField {
-                    entrypoint: ep_name,
-                    field: "keep_unchanged".to_owned(),
-                    reason: RETIRED_KEEP_UNCHANGED_REASON.to_owned(),
-                }));
+            for k in obj.keys() {
+                self.spec().check_retired_field(Some(ep_name), k)?;
             }
         }
 
         let req = match entrypoint {
             "" | "generate" => {
-                let parsed = Ideogram46GenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(parsed, meta)?
+                let parsed = GenerateInput::from_wire_value(normalized_payload)?;
+                consume_generate_inputs(parsed)?
             }
             "image" => {
-                let parsed = Ideogram46ImageInputs::from_wire_value(normalized_payload)?;
-                consume_image_inputs(parsed, meta)?
+                let parsed = ImageInput::from_wire_value(normalized_payload)?;
+                consume_image_inputs(parsed)?
             }
             other => {
                 return Err(ModelError::InvalidInput(format!(
@@ -1889,8 +1587,7 @@ impl ModelPlugin for Ideogram46Plugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, &meta)?;
+        let mut req = consume_generate_inputs(inputs)?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media.resolve(
                 &format!("references[{i}]"),
@@ -2196,7 +1893,7 @@ mod tests {
                 "generate",
                 json!({
                     "prompt": {"text": "restyle <hero>", "references": [{"key": "hero", "type": "image", "file": "r0", "role": "edit"}]},
-                    "width": 2048, "height": 2048
+                    "aspect_ratio": "1:1", "megapixels": 4.0
                 }),
                 &PrepareMeta::default(),
             )

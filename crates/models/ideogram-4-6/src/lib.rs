@@ -68,9 +68,8 @@ pub use pipeline::{
     ideogram46_unpatchify_denorm_f32, resize_rgb8_bicubic,
 };
 pub use plugin::{
-    IDEOGRAM46_DEFAULT_MEGAPIXELS, Ideogram46GenerateInputs, Ideogram46GenerateInputsFields,
-    Ideogram46ImageInputs, Ideogram46ImageInputsFields, Ideogram46NoiseSource, Ideogram46Plugin,
-    Ideogram46Session, default_guidance, default_steps, ideogram46_activation_headroom_bytes,
+    IDEOGRAM46_DEFAULT_MEGAPIXELS, Ideogram46NoiseSource, Ideogram46Plugin, Ideogram46Session,
+    default_guidance, default_steps, ideogram46_activation_headroom_bytes,
     ideogram46_text_encode_request, resolve_ideogram_4_6_size,
 };
 pub use snapback::{
