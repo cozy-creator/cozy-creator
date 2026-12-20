@@ -34,8 +34,13 @@ use strassen::diffusion::f32_to_bf16_bits;
 use strassen_model::{ModelError, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use tensorfs::store::Checkpoint;
 
-use crate::llm_client::{LlmClientConfig, SharedLlmClientCache};
+use crate::llm_client::{
+    ExtractedHiddenStates, ExtractedHiddenStatesF32, LlmClientConfig, SharedLlmClientCache,
+};
 use crate::plugin_host::LlmClientTextEncoder;
+use crate::stage_memo::{
+    StageMemoPendingStore, check_memo_hidden_dim, check_memo_hidden_dim_f32,
+};
 
 // ============================================================================
 // 1. D3 Cutover Policy (`NativeTeEligibility`)
@@ -685,6 +690,7 @@ pub struct HybridTextEncoder<'a> {
     eligibility: NativeTeEligibility,
     native_dispatch_count: Arc<AtomicUsize>,
     fallback_dispatch_count: Arc<AtomicUsize>,
+    memo_hit_count: Arc<AtomicUsize>,
     #[cfg(test)]
     test_native_override: Option<Arc<NativeTextEncoderService>>,
 }
@@ -727,6 +733,7 @@ impl<'a> HybridTextEncoder<'a> {
             eligibility,
             native_dispatch_count: Arc::new(AtomicUsize::new(0)),
             fallback_dispatch_count: Arc::new(AtomicUsize::new(0)),
+            memo_hit_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(test)]
             test_native_override: None,
         }
@@ -765,6 +772,65 @@ impl<'a> HybridTextEncoder<'a> {
     #[inline]
     pub fn fallback_dispatch_count(&self) -> usize {
         self.fallback_dispatch_count.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn memo_hit_count(&self) -> usize {
+        self.memo_hit_count.load(Ordering::Relaxed)
+    }
+
+    fn check_native_binding_eligibility(&self) -> std::result::Result<(), NativeTeFallback> {
+        #[cfg(test)]
+        if self.test_native_override.is_some() { return Ok(()); }
+        match &self.eligibility {
+            NativeTeEligibility::FallbackToCozyLlama { reason, detail } => {
+                Err(NativeTeFallback::Fallback { reason: *reason, detail: detail.clone() })
+            }
+            NativeTeEligibility::Eligible { .. } => Ok(()),
+        }
+    }
+
+    fn lookup_stage_memo(
+        &self, req: &TextEncodeRequest, resolved_layers: Option<&[usize]>, need_tags: bool,
+    ) -> std::result::Result<NativeMemoLookup, ModelError> {
+        let Some(memo) = self.cfg.stage_memo.0.as_ref() else { return Ok(NativeMemoLookup::Miss(None)); };
+        if req.system_prompt.as_deref().is_some_and(|s| !s.is_empty()) { return Ok(NativeMemoLookup::Miss(None)); }
+        let mut query = super::try_text_encode_request_to_llm_query(req)?;
+        if req.qwen3vl_mode.is_some() && query.qwen3vl_mode.is_none() { return Ok(NativeMemoLookup::Miss(None)); }
+        if let Some(layers) = resolved_layers { query.layers = layers.to_vec(); }
+        else if req.layer_indices.iter().any(|&idx| idx < 0) { return Ok(NativeMemoLookup::Miss(None)); }
+        let eff = self.cfg.with_env_defaults();
+        if req.dtype.as_deref() == Some("f32") {
+            if req.return_image_pad_mask || req.pad_multiple.is_some()
+                || (need_tags && (!req.images.is_empty() || !req.references.is_empty()))
+            {
+                return Ok(NativeMemoLookup::Miss(None));
+            }
+            let (hit, pending) = memo.lookup_or_claim_f32(&eff, &query);
+            if let Some(raw) = hit {
+                check_memo_hidden_dim_f32(&raw, query.expected_hidden_dim)
+                    .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+                self.memo_hit_count.fetch_add(1, Ordering::Relaxed);
+                let seq_len = raw.seq_len;
+                return Ok(NativeMemoLookup::Hit((
+                    TextEncodeOutput::from_f32(raw.data_f32, seq_len, raw.hidden_dim),
+                    vec![1u8; seq_len],
+                )));
+            }
+            return Ok(NativeMemoLookup::Miss(Some(NativeMemoPending::F32(pending))));
+        }
+        let (hit, pending) = memo.lookup_or_claim_bf16(&eff, &query);
+        if let Some(hs) = hit {
+            check_memo_hidden_dim(&hs, query.expected_hidden_dim)
+                .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+            self.memo_hit_count.fetch_add(1, Ordering::Relaxed);
+            let mut out = TextEncodeOutput::from_bf16_with_mask(
+                hs.hidden_states_bf16, hs.seq_len, hs.hidden_dim, hs.attention_mask,
+            );
+            out.image_pad_mask = hs.image_pad_mask;
+            return Ok(NativeMemoLookup::Hit((out, hs.token_tags)));
+        }
+        Ok(NativeMemoLookup::Miss(Some(NativeMemoPending::Bf16(pending))))
     }
 
     fn resolve_or_load_native_service<'cb>(
@@ -869,33 +935,78 @@ impl<'a> HybridTextEncoder<'a> {
         Ok(())
     }
 
-    fn try_encode_native(
-        &self,
-        req: &TextEncodeRequest,
-        mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>,
-    ) -> std::result::Result<TextEncodeOutput, NativeTeFallback> {
+    fn try_encode_native_with_tags(
+        &self, req: &TextEncodeRequest, mut on_stage: Option<&mut (dyn FnMut(&str) + Send)>, need_tags: bool,
+    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeFallback> {
+        self.check_native_binding_eligibility()?;
+        // Check `stage_memo` (Tier 0 host-RAM LRU + Tier 1 Engine disk store) BEFORE loading
+        // native TE weights into VRAM so repeated prompts return in 0 ms with zero GPU work.
+        let memo_pending = if req.layer_indices.iter().all(|&idx| idx >= 0) {
+            match self.lookup_stage_memo(req, None, need_tags).map_err(NativeTeFallback::Fatal)? {
+                NativeMemoLookup::Hit(hit) => {
+                    if let Some(cb) = on_stage { cb("encoding prompt"); }
+                    return Ok(hit);
+                }
+                NativeMemoLookup::Miss(pending) => pending,
+            }
+        } else {
+            None
+        };
         let svc = self.resolve_or_load_native_service(&mut on_stage)?;
         if let Err((reason, detail)) = Self::check_request_native_eligibility(&svc, req) {
             return Err(NativeTeFallback::Fallback { reason, detail });
         }
-        if let Some(cb) = on_stage {
-            cb("encoding prompt");
+        self.encode_one_with_svc(&svc, req, memo_pending, on_stage, need_tags)
+    }
+
+    fn encode_one_with_svc(
+        &self, svc: &NativeTextEncoderService, req: &TextEncodeRequest,
+        mut memo_pending: Option<NativeMemoPending>, on_stage: Option<&mut (dyn FnMut(&str) + Send)>, need_tags: bool,
+    ) -> std::result::Result<(TextEncodeOutput, Vec<u8>), NativeTeFallback> {
+        if memo_pending.is_none() && req.layer_indices.iter().any(|&idx| idx < 0) {
+            let spec = svc.resolve_extract_spec(req).map_err(|err| match err {
+                Error::Unsupported(detail) => NativeTeFallback::Fallback { reason: NativeTeFallbackReason::NativeLoadUnsupported, detail },
+                other => NativeTeFallback::Fatal(ModelError::Strassen(other)),
+            })?;
+            match self.lookup_stage_memo(req, Some(&spec.extract_layers), need_tags).map_err(NativeTeFallback::Fatal)? {
+                NativeMemoLookup::Hit(hit) => {
+                    if let Some(cb) = on_stage { cb("encoding prompt"); }
+                    return Ok(hit);
+                }
+                NativeMemoLookup::Miss(pending) => memo_pending = pending,
+            }
         }
-        match svc.encode(req) {
-            Ok(raw_out) => {
+        if let Some(cb) = on_stage { cb("encoding prompt"); }
+        match svc.encode_with_tags(req) {
+            Ok((raw_out, tags)) => {
                 self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                normalize_native_output_for_plugin(raw_out, req)
-                    .map_err(NativeTeFallback::Fatal)
+                let norm = normalize_native_output_for_plugin(raw_out, req).map_err(NativeTeFallback::Fatal)?;
+                if let Some(pending) = memo_pending { commit_stage_memo(pending, &norm, &tags); }
+                Ok((norm, tags))
             }
             // Only `Error::Unsupported` (raised BEFORE any partial execution) triggers fallback!
             Err(ModelError::Strassen(Error::Unsupported(detail))) => {
-                Err(NativeTeFallback::Fallback {
-                    reason: NativeTeFallbackReason::NativeLoadUnsupported,
-                    detail,
-                })
+                Err(NativeTeFallback::Fallback { reason: NativeTeFallbackReason::NativeLoadUnsupported, detail })
             }
             Err(err) => Err(NativeTeFallback::Fatal(err)),
         }
+    }
+}
+
+enum NativeMemoPending { Bf16(StageMemoPendingStore), F32(StageMemoPendingStore) }
+enum NativeMemoLookup { Hit((TextEncodeOutput, Vec<u8>)), Miss(Option<NativeMemoPending>) }
+
+fn commit_stage_memo(pending: NativeMemoPending, norm: &TextEncodeOutput, token_tags: &[u8]) {
+    let Some((seq_len, hidden_dim)) = logical_2d_shape(&norm.shape) else { return; };
+    match pending {
+        NativeMemoPending::Bf16(store) => store.commit_bf16(&ExtractedHiddenStates {
+            hidden_states_bf16: norm.to_bf16_bytes(), seq_len, hidden_dim,
+            token_tags: token_tags.to_vec(), attention_mask: norm.attention_mask.clone(),
+            image_pad_mask: norm.image_pad_mask.clone(), captured_layers: Vec::new(),
+        }),
+        NativeMemoPending::F32(store) => store.commit_f32(&ExtractedHiddenStatesF32 {
+            data_f32: norm.to_f32_vec(), seq_len, hidden_dim, captured_layers: Vec::new(),
+        }),
     }
 }
 
@@ -927,7 +1038,8 @@ pub fn normalize_native_output_for_plugin(
     if req.dtype.as_deref() == Some("f32") {
         let f32_vals = out.to_f32_vec();
         let mut norm = TextEncodeOutput::from_f32(f32_vals, seq_len, hidden_dim);
-        norm.attention_mask = attention_mask;
+        // Match `LlmClientTextEncoder` & F32 stage-memo contract: omit all-ones unpadded mask.
+        norm.attention_mask = attention_mask.filter(|m| m.contains(&0));
         norm.image_pad_mask = image_pad_mask;
         return Ok(norm);
     }
@@ -957,8 +1069,8 @@ impl TextEncoderService for HybridTextEncoder<'_> {
             return Ok(TextEncodeOutput::from_bf16(vec![0u8; dim * 2], 1, dim));
         }
 
-        match self.try_encode_native(req, None) {
-            Ok(out) => Ok(out),
+        match self.try_encode_native_with_tags(req, None, false) {
+            Ok((out, _)) => Ok(out),
             Err(NativeTeFallback::Fatal(err)) => Err(err),
             Err(NativeTeFallback::Fallback { reason, detail }) => {
                 if matches!(reason, NativeTeFallbackReason::NativeLoadUnsupported) {
@@ -986,83 +1098,84 @@ impl TextEncoderService for HybridTextEncoder<'_> {
         &self,
         reqs: &[TextEncodeRequest],
     ) -> strassen_model::Result<Vec<TextEncodeOutput>> {
-        if reqs.is_empty() {
-            return Ok(Vec::new());
-        }
-        if reqs.len() == 1 {
-            return Ok(vec![self.encode(&reqs[0])?]);
+        if reqs.is_empty() { return Ok(Vec::new()); }
+        if reqs.len() == 1 { return Ok(vec![self.encode(&reqs[0])?]); }
+        if let Err(fb) = self.check_native_binding_eligibility() {
+            return match fb {
+                NativeTeFallback::Fatal(err) => Err(err),
+                NativeTeFallback::Fallback { reason, detail } => {
+                    tracing::info!(label = %self.label, batch_len = reqs.len(), ?reason, %detail, "HybridTextEncoder routing batch to cozy-llama fallback");
+                    self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
+                    self.fallback.encode_batch(reqs)
+                }
+            };
         }
 
-        // Load/verify native TE once and pre-check ALL items in the batch before executing so a
-        // mid-batch fallback never duplicates work.
+        let mut results: Vec<Option<TextEncodeOutput>> = vec![None; reqs.len()];
+        let mut pendings: Vec<Option<NativeMemoPending>> = (0..reqs.len()).map(|_| None).collect();
+        for (i, req) in reqs.iter().enumerate() {
+            if let Some(prev) = reqs[..i].iter().position(|p| p == req) {
+                results[i] = results[prev].clone();
+                continue;
+            }
+            if req.layer_indices.iter().all(|&idx| idx >= 0) {
+                match self.lookup_stage_memo(req, None, false)? {
+                    NativeMemoLookup::Hit((out, _)) => results[i] = Some(out),
+                    NativeMemoLookup::Miss(p) => pendings[i] = p,
+                }
+            }
+        }
+        if results.iter().all(Option::is_some) {
+            return Ok(results.into_iter().flatten().collect());
+        }
+
         let mut no_stage = None;
         let svc = match self.resolve_or_load_native_service(&mut no_stage) {
             Ok(svc) => svc,
             Err(NativeTeFallback::Fatal(err)) => return Err(err),
             Err(NativeTeFallback::Fallback { reason, detail }) => {
-                tracing::info!(
-                    label = %self.label,
-                    batch_len = reqs.len(),
-                    ?reason,
-                    %detail,
-                    "HybridTextEncoder routing batch to cozy-llama fallback"
-                );
+                tracing::info!(label = %self.label, batch_len = reqs.len(), ?reason, %detail, "HybridTextEncoder routing batch to cozy-llama fallback");
                 self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 return self.fallback.encode_batch(reqs);
             }
         };
-
-        for req in reqs {
+        for (i, req) in reqs.iter().enumerate().filter(|(i, _)| results[*i].is_none()) {
             if let Err((reason, detail)) = Self::check_request_native_eligibility(&svc, req) {
-                tracing::info!(
-                    label = %self.label,
-                    batch_len = reqs.len(),
-                    ?reason,
-                    %detail,
-                    "HybridTextEncoder batch item requires cozy-llama fallback"
-                );
+                tracing::info!(label = %self.label, batch_len = reqs.len(), idx = i, ?reason, %detail, "HybridTextEncoder batch item requires cozy-llama fallback");
                 self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
                 return self.fallback.encode_batch(reqs);
             }
         }
 
-        let mut outputs = Vec::with_capacity(reqs.len());
+        let mut executed_any = false;
         for (idx, req) in reqs.iter().enumerate() {
-            match svc.encode(req) {
-                Ok(raw_out) => {
-                    self.native_dispatch_count.fetch_add(1, Ordering::Relaxed);
-                    outputs.push(normalize_native_output_for_plugin(raw_out, req)?);
-                }
-                Err(ModelError::Strassen(Error::Unsupported(detail))) if idx == 0 => {
-                    tracing::warn!(
-                        label = %self.label,
-                        %detail,
-                        "HybridTextEncoder batch native encode unsupported before execution; falling back to cozy-llama"
-                    );
+            if results[idx].is_some() { continue; }
+            if let Some(prev) = reqs[..idx].iter().position(|p| p == req)
+                && let Some(ref out) = results[prev]
+            {
+                results[idx] = Some(out.clone());
+                continue;
+            }
+            match self.encode_one_with_svc(&svc, req, pendings[idx].take(), None, false) {
+                Ok((norm, _)) => { executed_any = true; results[idx] = Some(norm); }
+                Err(NativeTeFallback::Fallback { detail, .. }) if !executed_any => {
+                    tracing::warn!(label = %self.label, %detail, "HybridTextEncoder batch native encode unsupported before execution; falling back to cozy-llama");
                     self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
                     return self.fallback.encode_batch(reqs);
                 }
-                Err(err) => return Err(err),
+                Err(NativeTeFallback::Fallback { detail, .. }) => return Err(ModelError::Strassen(Error::Unsupported(detail))),
+                Err(NativeTeFallback::Fatal(err)) => return Err(err),
             }
         }
-        Ok(outputs)
+        Ok(results.into_iter().flatten().collect())
     }
 
     fn encode_with_tags(
         &self,
         req: &TextEncodeRequest,
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        if !req.images.is_empty() || !req.references.is_empty() {
-            // Multimodal modality tags (0 = vision block, 1 = text) stay on `cozy-llama` unless
-            // verified per-segment tag alignment is needed.
-            self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-            return self.fallback.encode_with_tags(req);
-        }
-        match self.try_encode_native(req, None) {
-            Ok(out) => {
-                let n = out.token_count;
-                Ok((out, vec![1u8; n]))
-            }
+        match self.try_encode_native_with_tags(req, None, true) {
+            Ok((out, tags)) => Ok((out, tags)),
             Err(NativeTeFallback::Fatal(err)) => Err(err),
             Err(NativeTeFallback::Fallback { reason, detail }) => {
                 tracing::info!(
@@ -1082,15 +1195,8 @@ impl TextEncoderService for HybridTextEncoder<'_> {
         req: &TextEncodeRequest,
         on_stage: &mut (dyn FnMut(&str) + Send),
     ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
-        if !req.images.is_empty() || !req.references.is_empty() {
-            self.fallback_dispatch_count.fetch_add(1, Ordering::Relaxed);
-            return self.fallback.encode_with_tags_and_stage(req, on_stage);
-        }
-        match self.try_encode_native(req, Some(on_stage)) {
-            Ok(out) => {
-                let n = out.token_count;
-                Ok((out, vec![1u8; n]))
-            }
+        match self.try_encode_native_with_tags(req, Some(on_stage), true) {
+            Ok((out, tags)) => Ok((out, tags)),
             Err(NativeTeFallback::Fatal(err)) => Err(err),
             Err(NativeTeFallback::Fallback { reason, detail }) => {
                 tracing::info!(
@@ -1738,5 +1844,129 @@ mod tests {
         assert!((diff.max_abs_diff - 0.5).abs() < 1e-6);
         assert!((diff.mean_abs_diff - 0.25).abs() < 1e-12);
         assert!(diff.cosine_similarity > 0.99);
+    }
+
+    struct HybridMultimodalTokenizer;
+
+    impl qwen_lm::PromptTokenizer for HybridMultimodalTokenizer {
+        fn tokenize(&self, text: &str, max_tokens: usize) -> strassen::Result<qwen_lm::TokenizedPrompt> {
+            const SPECIALS: [(&str, u32); 3] =
+                [("<|vision_start|>", 50), ("<|vision_end|>", 51), ("<|image_pad|>", 55)];
+            let (mut ids, mut rest) = (Vec::new(), text);
+            while !rest.is_empty() {
+                if let Some((tok, id)) = SPECIALS.iter().find(|&&(s, _)| rest.starts_with(s)) {
+                    ids.push(*id);
+                    rest = &rest[tok.len()..];
+                } else {
+                    let next = SPECIALS.iter().filter_map(|&(s, _)| rest.find(s)).min().unwrap_or(rest.len());
+                    for w in rest[..next].split_whitespace() {
+                        ids.push(1 + (w.bytes().fold(0usize, |a, b| a + usize::from(b)) % 40) as u32);
+                    }
+                    rest = &rest[next..];
+                }
+            }
+            if ids.is_empty() { ids.push(1); }
+            if max_tokens > 0 { ids.truncate(max_tokens); }
+            let len = ids.len();
+            Ok(qwen_lm::TokenizedPrompt { input_ids: ids, attention_mask: vec![1u8; len] })
+        }
+
+        fn token_to_id(&self, token: &str) -> Option<u32> {
+            match token { "<|vision_start|>" => Some(50), "<|vision_end|>" => Some(51), "<|image_pad|>" => Some(55), _ => None }
+        }
+    }
+
+    fn tiny_multimodal_qwen3vl_service(seed: u64) -> (Arc<Engine>, Arc<NativeTextEncoderService>) {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3Vl);
+        let model = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, seed)
+            .pinned_group("hybrid_te_mm_test", |g| QwenLmModel::load(cfg, g))
+            .unwrap()
+            .into_inner();
+        let svc = NativeTextEncoderService::new(
+            Arc::clone(&engine), Arc::new(model), Arc::new(HybridMultimodalTokenizer),
+            NativeTextEncoderConfig { chat_template: ChatTemplateMode::Raw, include_pooled_last_token: false, ..NativeTextEncoderConfig::default() },
+        );
+        (engine, Arc::new(svc))
+    }
+
+    #[test]
+    fn hybrid_encode_with_tags_dispatches_multimodal_natively_when_vision_available() {
+        let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(404);
+        assert!(mm_svc.can_execute_multimodal_natively());
+        let hybrid = HybridTextEncoder::new(Arc::clone(&engine), LlmClientConfig::default(), None, None, None, &[], "MiniMax-H3")
+            .with_test_native_service(mm_svc);
+
+        let img = TextEncodeRgbImage::new(4, 4, vec![96u8; 4 * 4 * 3], None);
+        let req = TextEncodeRequest::new("Picture 1: <__media__> describe", 64)
+            .with_images(vec![img])
+            .with_return_image_pad_mask(true);
+
+        let (out, tags) = hybrid.encode_with_tags(&req).unwrap();
+        assert_eq!((out.token_count, tags.as_slice()), (6, &[1, 1, 0, 0, 0, 1][..]));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.fallback_dispatch_count()), (1, 0));
+
+        let mut stages = Vec::new();
+        let (sliced_out, sliced_tags) = hybrid
+            .encode_with_tags_and_stage(&req.clone().with_drop_idx(2), &mut |s| stages.push(s.to_owned()))
+            .unwrap();
+        assert_eq!((sliced_out.token_count, sliced_tags.as_slice()), (4, &[0, 0, 0, 1][..]));
+        assert_eq!(stages, vec!["encoding prompt"]);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.fallback_dispatch_count()), (2, 0));
+
+        // Text-only Qwen3 (`can_execute_multimodal_natively() == false`) still falls back cleanly.
+        let (cpu_engine, text_only_svc) = tiny_native_service(QwenArch::Qwen3, 405);
+        assert!(!text_only_svc.can_execute_multimodal_natively());
+        let text_hybrid = HybridTextEncoder::new(cpu_engine, LlmClientConfig::default(), None, None, None, &[], "Qwen3")
+            .with_test_native_service(text_only_svc);
+        assert!(text_hybrid.encode_with_tags(&req).is_err());
+        assert_eq!((text_hybrid.native_dispatch_count(), text_hybrid.fallback_dispatch_count()), (0, 1));
+    }
+
+    #[test]
+    fn hybrid_try_encode_native_hits_stage_memo_without_reinvoking_encoder() {
+        use crate::stage_memo::{StageMemoCache, StageMemoClient, StageMemoHandle};
+
+        let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(505);
+        let memo_client = Arc::new(StageMemoClient::tier0_only(StageMemoCache::new(), "native-te:cpu:test"));
+        let cfg = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("sha256:native-te-memo-test")),
+            stage_memo: StageMemoHandle(Some(memo_client)),
+            ..LlmClientConfig::default()
+        };
+        let hybrid = HybridTextEncoder::new(engine, cfg, None, None, None, &[], "NativeTeMemo")
+            .with_test_native_service(mm_svc);
+
+        // 1. Standard BF16 `encode()`: 2nd identical call hits stage_memo without re-invoking encoder.
+        let req_bf16 = TextEncodeRequest::new("red fox snow", 64).with_layer_indices(vec![0, 2]);
+        let first = hybrid.encode(&req_bf16).unwrap();
+        let second = hybrid.encode(&req_bf16).unwrap();
+        assert_eq!(second, first);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (1, 1));
+
+        // 2. Identical `encode_with_tags()` reuses the exact same BF16 stage_memo entry.
+        let (tagged_hit, tags) = hybrid.encode_with_tags(&req_bf16).unwrap();
+        assert_eq!(tagged_hit, first);
+        assert_eq!(tags, vec![1u8; first.token_count]);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (1, 2));
+
+        // 3. Multimodal `encode_with_tags()` caches both hidden states AND modality tags.
+        let img = TextEncodeRgbImage::new(4, 4, vec![128u8; 4 * 4 * 3], None);
+        let mm_req = TextEncodeRequest::new("Picture 1: <__media__> describe", 64)
+            .with_images(vec![img])
+            .with_return_image_pad_mask(true);
+        let (mm_first, mm_tags_first) = hybrid.encode_with_tags(&mm_req).unwrap();
+        let (mm_second, mm_tags_second) = hybrid.encode_with_tags(&mm_req).unwrap();
+        assert_eq!((mm_second, mm_tags_second.as_slice()), (mm_first, &[1, 1, 0, 0, 0, 1][..]));
+        assert_eq!(mm_tags_first, mm_tags_second);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (2, 3));
+
+        // 4. F32 `encode()` and `encode_batch()` also hit stage_memo cleanly.
+        let req_f32 = TextEncodeRequest::new("blue whale ocean", 64).with_layer_indices(vec![0, 2]).with_dtype("f32");
+        let f32_first = hybrid.encode(&req_f32).unwrap();
+        assert_eq!(hybrid.encode(&req_f32).unwrap(), f32_first);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (3, 4));
+        assert_eq!(hybrid.encode_batch(&[req_bf16, req_f32]).unwrap(), vec![first, f32_first]);
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (3, 6, 0));
     }
 }

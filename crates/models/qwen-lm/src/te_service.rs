@@ -1267,6 +1267,7 @@ impl NativeTextEncoderService {
             None,
             None,
         )
+        .map(|(out, _)| out)
     }
 
     /// Encode text + optional RGB images into hidden states, MiniMax-H3 modality tags (`0` = text,
@@ -1277,7 +1278,7 @@ impl NativeTextEncoderService {
     ) -> Result<MultimodalEncodeOutput> {
         if images.is_empty() {
             let tok = self.tokenizer.tokenize_with_flags(text, 0, true, true)?;
-            let output = self.encode_tokens_with_options(
+            let (output, _) = self.encode_tokens_with_options(
                 &tok.input_ids, Some(tok.attention_mask), None, spec, None, true, None, lora.as_deref(),
             )?;
             let modality_tags = vec![0u8; output.token_count];
@@ -1293,7 +1294,7 @@ impl NativeTextEncoderService {
         let next_rope_pos = next_rope_pos_after_prefill(tok.input_ids.len(), 0, Some(&injection))?;
         let mut full_tags = vec![0u8; tok.input_ids.len()];
         for &idx in &injection.image_pad_indices { if idx < full_tags.len() { full_tags[idx] = 1; } }
-        let output = self.encode_tokens_with_options(
+        let (output, _) = self.encode_tokens_with_options(
             &tok.input_ids, Some(tok.attention_mask), Some(&injection), spec, None, true, None, lora.as_deref(),
         )?;
         let mut modality_tags = full_tags.get(spec.drop_prefix_tokens..).unwrap_or(&[]).to_vec();
@@ -1343,7 +1344,7 @@ impl NativeTextEncoderService {
         return_image_pad_mask: bool,
         max_tokens_cap: Option<usize>,
         override_lora: Option<&LlmLoraSet>,
-    ) -> Result<TextEncodeOutput> {
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ctx =
             StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
@@ -1409,20 +1410,52 @@ impl NativeTextEncoderService {
             mask
         });
 
+        // Derive per-token modality tags matching `cozy-llama` (`0` = vision, `1` = text):
+        // mark all injected vision pad slots AND adjacent `<|vision_start|>`/`<|vision_end|>`
+        // boundary delimiters as `0u8`, then slice identically to `drop_prefix_tokens`.
+        let mut full_tags = vec![1u8; real_len];
+        if let Some(vis) = vision {
+            let vision_start_id = self.tokenizer.token_to_id("<|vision_start|>");
+            let vision_end_id = self.tokenizer.token_to_id("<|vision_end|>");
+            for &idx in &vis.image_pad_indices {
+                if idx < real_len {
+                    full_tags[idx] = 0;
+                }
+            }
+            for &idx in &vis.image_pad_indices {
+                if idx > 0
+                    && idx < real_len
+                    && vision_start_id.is_some_and(|id| token_ids[idx - 1] == id)
+                {
+                    full_tags[idx - 1] = 0;
+                }
+                if idx + 1 < real_len
+                    && vision_end_id.is_some_and(|id| token_ids[idx + 1] == id)
+                {
+                    full_tags[idx + 1] = 0;
+                }
+            }
+        }
+        let mut token_tags = full_tags[spec.drop_prefix_tokens..real_len].to_vec();
+        token_tags.resize(out_seq_len, 1u8);
+
         let pooled = self.config.include_pooled_last_token.then(|| {
             let end = prefill_out.seq_len * out_dim;
             hidden_states[end - out_dim..end].to_vec()
         });
 
-        Ok(TextEncodeOutput {
-            hidden_states,
-            hidden_states_bf16: None,
-            shape,
-            attention_mask: trimmed_mask,
-            image_pad_mask,
-            pooled,
-            token_count: out_seq_len,
-        })
+        Ok((
+            TextEncodeOutput {
+                hidden_states,
+                hidden_states_bf16: None,
+                shape,
+                attention_mask: trimmed_mask,
+                image_pad_mask,
+                pooled,
+                token_count: out_seq_len,
+            },
+            token_tags,
+        ))
     }
 
     fn validate_conditioning(req: &TextEncodeRequest) -> Result<()> {
@@ -1469,7 +1502,7 @@ impl NativeTextEncoderService {
         &self,
         req: &TextEncodeRequest,
         spec: &PrefillExtractSpec,
-    ) -> Result<TextEncodeOutput> {
+    ) -> Result<(TextEncodeOutput, Vec<u8>)> {
         let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
         let tower = self.ensure_vision_tower(&ctx)?;
         if let Some(gt) = tower.as_gemma4() {
@@ -1690,32 +1723,39 @@ impl NativeTextEncoderService {
             None,
         )
     }
-}
 
-impl TextEncoderService for NativeTextEncoderService {
-    fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+    /// Encode `req` returning both hidden states and per-token modality tags (`0` = vision token,
+    /// `1` = text token, length == `output.token_count` after `drop_idx` slicing), matching
+    /// `cozy-llama`'s `token_tags` contract (`LlmClientTextEncoder::encode_with_tags`, `minimax-h3`).
+    pub fn encode_with_tags(
+        &self,
+        req: &TextEncodeRequest,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
         Self::validate_conditioning(req).map_err(ModelError::Strassen)?;
         if req.empty_prompt_zeros && req.prompt.is_empty() && req.images.is_empty() && req.references.is_empty() {
             let dim = req.expected_hidden_dim.unwrap_or(self.model.config.hidden_size);
-            return Ok(TextEncodeOutput {
-                hidden_states: vec![0.0_f32; dim],
-                hidden_states_bf16: None,
-                shape: vec![1, 1, dim],
-                attention_mask: Some(vec![1u8]),
-                image_pad_mask: req.return_image_pad_mask.then(|| vec![false]),
-                pooled: self
-                    .config
-                    .include_pooled_last_token
-                    .then(|| vec![0.0_f32; dim]),
-                token_count: 1,
-            });
+            return Ok((
+                TextEncodeOutput {
+                    hidden_states: vec![0.0_f32; dim],
+                    hidden_states_bf16: None,
+                    shape: vec![1, 1, dim],
+                    attention_mask: Some(vec![1u8]),
+                    image_pad_mask: req.return_image_pad_mask.then(|| vec![false]),
+                    pooled: self
+                        .config
+                        .include_pooled_last_token
+                        .then(|| vec![0.0_f32; dim]),
+                    token_count: 1,
+                },
+                vec![1u8],
+            ));
         }
 
         let mut spec = self
             .resolve_extract_spec(req)
             .map_err(ModelError::Strassen)?;
 
-        let out = if !req.images.is_empty() || !req.references.is_empty() {
+        let (out, tags) = if !req.images.is_empty() || !req.references.is_empty() {
             self.encode_multimodal_request(req, &spec)
                 .map_err(ModelError::Strassen)?
         } else {
@@ -1748,7 +1788,21 @@ impl TextEncoderService for NativeTextEncoderService {
                 )));
             }
         }
-        Ok(out)
+        debug_assert_eq!(tags.len(), out.token_count);
+        Ok((out, tags))
+    }
+}
+
+impl TextEncoderService for NativeTextEncoderService {
+    fn encode(&self, req: &TextEncodeRequest) -> strassen_model::Result<TextEncodeOutput> {
+        NativeTextEncoderService::encode_with_tags(self, req).map(|(out, _)| out)
+    }
+
+    fn encode_with_tags(
+        &self,
+        req: &TextEncodeRequest,
+    ) -> strassen_model::Result<(TextEncodeOutput, Vec<u8>)> {
+        NativeTextEncoderService::encode_with_tags(self, req)
     }
 
     fn supports_layer_extraction(&self) -> bool {
@@ -2910,6 +2964,49 @@ mod tests {
         let mask = out.image_pad_mask.expect("return_image_pad_mask requested");
         assert_eq!(mask.len(), out.token_count);
         assert_eq!(mask.iter().filter(|&&b| b).count(), 1);
+    }
+
+    #[test]
+    fn encode_with_tags_marks_vision_zero_text_one_and_slices_with_drop_idx() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3Vl);
+        let d = cfg.hidden_size;
+        let model = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 56)
+            .pinned_group("qwen3vl_tags_test", |g| QwenLmModel::load(cfg, g))
+            .unwrap()
+            .into_inner();
+        let svc = NativeTextEncoderService::new(
+            engine, Arc::new(model), Arc::new(MultimodalTestTokenizer::new()), NativeTextEncoderConfig::default(),
+        );
+
+        // 1. Text-only prompt: all `1u8`, length == token_count even with pad + drop_idx.
+        let (text_out, text_tags) = svc.encode_with_tags(
+            &TextEncodeRequest::new("one two three four", 32).with_pad_multiple(4).with_drop_idx(1),
+        ).unwrap();
+        assert_eq!(text_tags, vec![1u8; text_out.token_count]);
+
+        // 2. Multimodal inline image: ["Picture"(1), "1:"(1), vision_start(0), image_pad(0), vision_end(0), "describe"(1)]
+        let img = TextEncodeRgbImage::new(4, 4, vec![128u8; 4 * 4 * 3], None);
+        let mm_req = TextEncodeRequest::new("Picture 1: <__media__> describe", 64)
+            .with_images(vec![img.clone()])
+            .with_return_image_pad_mask(true);
+        let (full_out, full_tags) = svc.encode_with_tags(&mm_req).unwrap();
+        assert_eq!((full_out.token_count, full_tags.as_slice()), (6, &[1, 1, 0, 0, 0, 1][..]));
+        assert_eq!(full_out.image_pad_mask.as_deref(), Some(&[false, false, false, true, false, false][..]));
+
+        // 3. `drop_idx` slices `token_tags` identically to `hidden_states`.
+        let (sliced_out, sliced_tags) = svc.encode_with_tags(&mm_req.with_drop_idx(2)).unwrap();
+        assert_eq!((sliced_out.token_count, sliced_tags.as_slice()), (4, &full_tags[2..]));
+        assert_eq!(sliced_out.hidden_states, full_out.hidden_states[2 * d..]);
+
+        // 4. Trait dispatch on MiniMax-H3 `minimax_h3_image` ordered references with `drop_idx = 1`.
+        let h3_req = TextEncodeRequest::new("edit scene", 64)
+            .with_qwen3vl_mode("minimax_h3_image")
+            .with_references(vec![TextEncodeRefMedia::Image(img)])
+            .with_drop_idx(1);
+        let dyn_te: &dyn TextEncoderService = &svc;
+        let (h3_out, h3_tags) = dyn_te.encode_with_tags(&h3_req).unwrap();
+        assert_eq!((h3_out.token_count, h3_tags.as_slice()), (6, &[1, 0, 0, 0, 1, 1][..]));
     }
 
     #[test]
