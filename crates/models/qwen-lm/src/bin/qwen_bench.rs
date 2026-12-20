@@ -2140,6 +2140,14 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
                 )?;
                 logits = next;
                 (vec![step.committed_token], step.hit_eos, None)
+            } else if mtp_decoder.is_enabled() && grammar.is_none()
+                && params == SamplingParams::greedy() && engine.is_cuda()
+                && strassen::nn::has_ggml_ops(&ctx) && let Some(bank) = bank_ref
+            {
+                let (step, next) = mtp_decoder.step_greedy(
+                    &mut ctx, &mut session, &bundle.model, bank, anchor, eos,
+                )?;
+                (step.committed_tokens, step.hit_eos, Some(next))
             } else if mtp_decoder.is_enabled() {
                 let (step, next) = mtp_decoder.step_from_logits(
                     &mut ctx, &mut session, &bundle.model, bank_ref, &logits, params, eos, None,
@@ -2310,7 +2318,13 @@ fn measure_context_decode_gate(
     let start = Instant::now();
     while generated.len() < args.max_tokens {
         let anchor = tok;
-        let (committed, width, outcome) = if decoder.is_enabled() {
+        let (committed, width, outcome) = if decoder.is_enabled() && cuda
+            && let Some(weights) = bank
+        {
+            let (step, next) = decoder.step_greedy(ctx, &mut sess, model, weights, anchor, None)?;
+            tok = next;
+            (step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome)
+        } else if decoder.is_enabled() {
             let (step, next) = decoder.step_from_logits(
                 ctx, &mut sess, model, bank, &logits, params, None, None,
             )?;

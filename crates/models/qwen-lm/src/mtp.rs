@@ -25,7 +25,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 
 use crate::cuda_decode::{
-    DecodeGraphStats, GgmlWeightBank, MtpSinglePassStep, QwenDecodeSession,
+    DecodeGraphStats, GgmlWeightBank, MtpSinglePassStep, Prediction, QwenDecodeSession,
 };
 use crate::kv_cache::KvDType;
 use crate::model::{QwenLmModel, linear_forward_match_weight_dtype, rms_norm_match_weight_dtype};
@@ -884,6 +884,45 @@ impl MtpSpeculativeDecoder {
         eos_token_id: Option<u32>,
         draft_override: Option<&[u32]>,
     ) -> Result<(MtpSinglePassStep, Vec<f32>)> {
+        let (step, result) = self.step_prediction(ctx, session, model, bank,
+            Prediction::Scores(prev_logits), params, eos_token_id, draft_override)?;
+        let Prediction::Scores(scores) = result else {
+            return Err(Error::Runtime("MTP did not return scores".into()));
+        };
+        Ok((step, scores))
+    }
+
+    /// Unconstrained CUDA greedy decode from an already sampled anchor. The
+    /// returned ID belongs to the first position after the committed prefix.
+    pub fn step_greedy(
+        &mut self,
+        ctx: &mut StepCtx,
+        session: &mut QwenDecodeSession,
+        model: &QwenLmModel,
+        bank: &GgmlWeightBank,
+        anchor: u32,
+        eos_token_id: Option<u32>,
+    ) -> Result<(MtpSinglePassStep, u32)> {
+        let (step, result) = self.step_prediction(ctx, session, model, Some(bank),
+            Prediction::Greedy(anchor), SamplingParams::greedy(), eos_token_id, None)?;
+        let Prediction::Greedy(id) = result else {
+            return Err(Error::Runtime("MTP did not return a device winner".into()));
+        };
+        Ok((step, id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_prediction(
+        &mut self,
+        ctx: &mut StepCtx,
+        session: &mut QwenDecodeSession,
+        model: &QwenLmModel,
+        bank: Option<&GgmlWeightBank>,
+        input: Prediction<&[f32]>,
+        params: SamplingParams,
+        eos_token_id: Option<u32>,
+        draft_override: Option<&[u32]>,
+    ) -> Result<(MtpSinglePassStep, Prediction<Vec<f32>>)> {
         let enabled = self.is_enabled();
         let active_k = self.active_steps;
         let mut proposer = if enabled && self.weights.is_some()
@@ -893,11 +932,11 @@ impl MtpSpeculativeDecoder {
         } else {
             None
         };
-        let (step, next_logits) = session.step_mtp_single_pass_verify(
+        let (step, next_logits) = session.verify_prediction(
             ctx,
             model,
             bank,
-            prev_logits,
+            input,
             params,
             eos_token_id,
             |s, pending_h, tok0, max_k| {
@@ -938,6 +977,15 @@ impl MtpSpeculativeDecoder {
     ) -> Result<MtpGenerationReport> {
         self.reset_stats();
         let mut cur_logits = session.prefill_prompt(ctx, model, bank, prompt_tokens)?;
+        let mut anchor = if self.is_enabled() && req.sampling == SamplingParams::greedy()
+            && req.draft_override.is_none() && session.session.decode.grammar.is_none()
+            && ctx.engine().is_cuda() && strassen::nn::has_ggml_ops(ctx) && bank.is_some()
+        {
+            Some(sample_canonical(&cur_logits, None, &session.session.decode.penalty_histogram,
+                &[], req.sampling, session.session.decode.pos_c))
+        } else {
+            None
+        };
         let mut generated = Vec::new();
         let mut stopped_on_eos = false;
         let mut stopped_on_overrun = false;
@@ -950,18 +998,18 @@ impl MtpSpeculativeDecoder {
                 .as_ref()
                 .and_then(|list| list.get(step_idx))
                 .map(Vec::as_slice);
-            let (step, next_logits) = self.step_from_logits(
-                ctx,
-                session,
-                model,
-                bank,
-                &cur_logits,
-                req.sampling,
-                req.eos_token_id,
-                ov,
-            )?;
+            let step = if let (Some(id), Some(weights)) = (anchor, bank) {
+                let (step, next) = self.step_greedy(ctx, session, model, weights, id, req.eos_token_id)?;
+                anchor = Some(next);
+                step
+            } else {
+                let (step, next) = self.step_from_logits(
+                    ctx, session, model, bank, &cur_logits, req.sampling, req.eos_token_id, ov,
+                )?;
+                cur_logits = next;
+                step
+            };
             step_idx += 1;
-            cur_logits = next_logits;
 
             let mut matched_stop = false;
             for (tok_idx, &tok) in step.committed_tokens.iter().enumerate() {

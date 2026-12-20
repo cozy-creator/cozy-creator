@@ -1779,8 +1779,7 @@ pub struct DecodeGraphBuffers {
     pub d_norm: Tensor,
     pub d_act_q8_1: Tensor,
     pub d_logits: Tensor,
-    /// Persistent 4-byte device greedy argmax token ID (`I32 [1]`) written inside the monolithic
-    /// CUDA graph tail (`M = 1`) so greedy decode copies 4 B D2H instead of ~1 MB of FP32 logits!
+    /// Persistent greedy token IDs, one per verification row, written in the graph tail.
     pub d_argmax_id: Tensor,
     pub d_fattn_workspace: Option<Tensor>,
     pub fattn_parallel_blocks: i32,
@@ -1935,7 +1934,7 @@ impl DecodeGraphBuffers {
         let q8_bytes = (batch_m * GgmlType::q8_1_row_bytes(max_k)).max(moe_q8_bytes);
         let d_act_q8_1 = ctx.alloc_persistent([q8_bytes], DType::U8)?;
         let d_logits = ctx.alloc_persistent([batch_m, cfg.vocab_size], DType::F32)?;
-        let d_argmax_id = ctx.alloc_persistent([1], DType::I32)?;
+        let d_argmax_id = ctx.alloc_persistent([batch_m], DType::I32)?;
 
         let mut fattn_parallel_blocks_by_hd = BTreeMap::new();
         let mut max_ws_bytes = 0usize;
@@ -4699,11 +4698,14 @@ fn record_cuda_whole_token_decode_graph_inner(
                 copy_into(s, &logits, &mut bufs.d_logits)
             }
         })?;
-        if m == 1 {
-            time_decode_stage(s, prof.map(|p| &mut p.argmax_us), || {
-                argmax_f32_into(s, &bufs.d_logits, &mut bufs.d_argmax_id)
-            })?;
-        }
+        time_decode_stage(s, prof.map(|p| &mut p.argmax_us), || {
+            for row in 0..m {
+                let logits = bufs.d_logits.narrow(0, row, 1)?;
+                let mut winner = bufs.d_argmax_id.narrow(0, row, 1)?;
+                s.scope(|inner| argmax_f32_into(inner, &logits, &mut winner))?;
+            }
+            Ok(())
+        })?;
         Ok(())
     })?;
     if let Some(rt) = streamed {
@@ -6994,9 +6996,49 @@ pub struct DecodeGenerateOutput {
 // CUDA owns all KV and recurrent rows. Only copy the actual carry activations
 // needed by a draft head. CPU verification owns full candidate records instead.
 struct GraphBatch {
+    winners: Option<Vec<u32>>,
     logits: Vec<Vec<f32>>,
     verify_outputs: Vec<VerifyTokenOutputs>,
     device_hidden: Vec<Vec<f32>>,
+}
+
+fn checked_winners(bytes: &[u8], width: usize, vocab: usize) -> Result<Vec<u32>> {
+    if width == 0 || width.checked_mul(4) != Some(bytes.len()) {
+        return Err(Error::Runtime("invalid verification winner count".into()));
+    }
+    bytes.chunks_exact(4).map(|b| {
+        let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if (id as usize) < vocab {
+            Ok(id)
+        } else {
+            Err(Error::Runtime("invalid verification token ID".into()))
+        }
+    }).collect()
+}
+
+#[test]
+fn compact_winners_reject_truncated_and_invalid_rows() {
+    let bytes: Vec<_> = [7u32, 0, 131_072].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(checked_winners(&bytes, 3, 151_936).unwrap(), [7, 0, 131_072]);
+    assert!(checked_winners(&bytes, 2, 151_936).is_err());
+    assert!(checked_winners(&bytes[..11], 3, 151_936).is_err());
+    assert!(checked_winners(&bytes, 3, 131_072).is_err());
+}
+
+pub(crate) enum Prediction<L> {
+    Scores(L),
+    Greedy(u32),
+}
+
+impl GraphBatch {
+    fn prediction(&mut self, row: usize) -> Result<Prediction<Vec<f32>>> {
+        if let Some(ids) = &self.winners {
+            return ids.get(row).copied().map(Prediction::Greedy)
+                .ok_or_else(|| Error::Runtime("missing device winner".into()));
+        }
+        self.logits.get_mut(row).map(|v| Prediction::Scores(std::mem::take(v)))
+            .ok_or_else(|| Error::Runtime("missing verification logits".into()))
+    }
 }
 
 /// Interactive LLM prefill & whole-token CUDA-graph decode session wrapping:
@@ -7498,7 +7540,7 @@ impl QwenDecodeSession {
                             weights,
                             &[b_tok],
                             base_pos + accepted_drafts,
-                            &plan.effective_drafts[..accepted_drafts],
+                            &plan.effective_drafts[..accepted_drafts], false,
                         )?;
                         next_logits = bonus_fwd.logits.into_iter().next().expect("bonus logits");
                         device_hidden = draft_fwd.device_hidden;
@@ -7643,9 +7685,10 @@ impl QwenDecodeSession {
         tokens: &[u32],
         base_pos: usize,
     ) -> Result<(DecodeGraphRunOutcome, GraphBatch, bool)> {
-        self.run_with_prefix(ctx, model, weights, tokens, base_pos, &[])
+        self.run_with_prefix(ctx, model, weights, tokens, base_pos, &[], false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with_prefix(
         &mut self,
         ctx: &mut StepCtx,
@@ -7654,6 +7697,7 @@ impl QwenDecodeSession {
         tokens: &[u32],
         base_pos: usize,
         accepted_prefix: &[u32],
+        winners_only: bool,
     ) -> Result<(DecodeGraphRunOutcome, GraphBatch, bool)> {
         if self.session.decode.pos_c + accepted_prefix.len() != base_pos {
             return Err(Error::Config("missing prefix for speculative position".into()));
@@ -7691,10 +7735,16 @@ impl QwenDecodeSession {
             let outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
                 record_cuda_whole_token_decode_graph(c, model, bank, kv, bufs)
             })?;
-            // Copy ONLY `d_logits` (and `d_hidden` when MTP is active) back to host — ZERO CPU forward!
+            // The greedy path transfers M IDs instead of M full vocabularies.
             let vocab = model.config.vocab_size;
             let d = model.config.hidden_size;
-            let flat_logits = ctx.to_host_f32(&bufs.d_logits)?;
+            let (winners, flat_logits) = if winners_only {
+                let bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
+                let ids = checked_winners(&bytes, m, vocab)?;
+                (Some(ids), Vec::new())
+            } else {
+                (None, ctx.to_host_f32(&bufs.d_logits)?)
+            };
             let flat_hidden = if self.session.decode.step_mode.draft_len() > 0 {
                 ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
             } else {
@@ -7703,6 +7753,7 @@ impl QwenDecodeSession {
             return Ok((
                 outcome,
                 GraphBatch {
+                    winners,
                     logits: flat_logits.chunks_exact(vocab).map(<[f32]>::to_vec).collect(),
                     verify_outputs: Vec::new(),
                     device_hidden: flat_hidden.chunks_exact(d).map(<[f32]>::to_vec).collect(),
@@ -7738,6 +7789,7 @@ impl QwenDecodeSession {
             )?,
         };
         Ok((outcome, GraphBatch {
+            winners: None,
             logits: fwd.logits,
             verify_outputs: fwd.verify_outputs,
             device_hidden: Vec::new(),
@@ -8241,8 +8293,30 @@ impl QwenDecodeSession {
         prev_logits: &[f32],
         params: SamplingParams,
         eos_token_id: Option<u32>,
-        mut propose_drafts: F,
+        propose_drafts: F,
     ) -> Result<(MtpSinglePassStep, Vec<f32>)>
+    where
+        F: FnMut(&StepCtx, &[f32], u32, usize) -> Result<Vec<u32>>,
+    {
+        let (step, output) = self.verify_prediction(ctx, model, weights, Prediction::Scores(prev_logits),
+            params, eos_token_id, propose_drafts)?;
+        let Prediction::Scores(scores) = output else {
+            return Err(Error::Runtime("missing MTP scores".into()));
+        };
+        Ok((step, scores))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn verify_prediction<F>(
+        &mut self,
+        ctx: &mut StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        input: Prediction<&[f32]>,
+        params: SamplingParams,
+        eos_token_id: Option<u32>,
+        mut propose_drafts: F,
+    ) -> Result<(MtpSinglePassStep, Prediction<Vec<f32>>)>
     where
         F: FnMut(&StepCtx, &[f32], u32, usize) -> Result<Vec<u32>>,
     {
@@ -8250,6 +8324,11 @@ impl QwenDecodeSession {
         let max_k = self.session.decode.step_mode.draft_len();
         let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
+        let compact = matches!(input, Prediction::Greedy(_));
+        if compact && (!pure_cuda || params != SamplingParams::greedy()
+            || self.session.decode.grammar.is_some()) {
+            return Err(Error::Config("compact MTP requires unconstrained CUDA greedy sampling".into()));
+        }
         let mask0: Option<TokenMask> = self
             .session
             .decode
@@ -8259,14 +8338,18 @@ impl QwenDecodeSession {
             .transpose()
             .map_err(|e| Error::Runtime(format!("grammar mask0 failed: {e}")))?;
 
-        let tok0 = sample_canonical(
-            prev_logits,
-            mask0.as_ref(),
-            &self.session.decode.penalty_histogram,
-            &[],
-            params,
-            base_pos,
-        );
+        let tok0 = match input {
+            Prediction::Greedy(id) if (id as usize) < model.config.vocab_size => id,
+            Prediction::Greedy(_) => return Err(Error::Config("invalid MTP anchor ID".into())),
+            Prediction::Scores(prev_logits) => sample_canonical(
+                prev_logits,
+                mask0.as_ref(),
+                &self.session.decode.penalty_histogram,
+                &[],
+                params,
+                base_pos,
+            ),
+        };
 
         let tok0_stops = eos_token_id == Some(tok0)
             || self
@@ -8288,9 +8371,9 @@ impl QwenDecodeSession {
 
         // Undrafted fallback (M = 1) when k = 0, EOS on tok0, near capacity limit, or empty drafts.
         if raw_k_drafts.is_empty() {
-            let (graph_outcome, fwd, kv_on_dev) =
-                self.run_graph_forward_batch(ctx, model, weights, &[tok0], base_pos)?;
-            let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
+            let (graph_outcome, mut fwd, kv_on_dev) =
+                self.run_with_prefix(ctx, model, weights, &[tok0], base_pos, &[], compact)?;
+            let next_logits = fwd.prediction(0)?;
             if kv_on_dev {
                 self.catch_up(ctx, model, weights, &[tok0], &fwd.device_hidden)?;
                 self.session
@@ -8376,18 +8459,22 @@ impl QwenDecodeSession {
 
         // ONE batched verification pass over all `M = eff_k + 1` candidates!
         let (graph_outcome, mut verify_fwd, kv_on_dev) =
-            self.run_graph_forward_batch(ctx, model, weights, &candidates, base_pos)?;
+            self.run_with_prefix(ctx, model, weights, &candidates, base_pos, &[], compact)?;
 
         let mut accepted_spec = 0usize;
         for j in 1..=eff_k {
-            let sampled_j = sample_canonical(
-                &verify_fwd.logits[j - 1],
-                plan.masks.get(j),
-                &self.session.decode.penalty_histogram,
-                &candidates[..j],
-                params,
-                base_pos + j,
-            );
+            let sampled_j = if let Some(ids) = &verify_fwd.winners {
+                ids[j - 1]
+            } else {
+                sample_canonical(
+                    &verify_fwd.logits[j - 1],
+                    plan.masks.get(j),
+                    &self.session.decode.penalty_histogram,
+                    &candidates[..j],
+                    params,
+                    base_pos + j,
+                )
+            };
             let grammar_ok = if j < eff_k {
                 j < plan.valid_grammar_draft_prefix
                     || (j == plan.valid_grammar_draft_prefix
@@ -8435,8 +8522,8 @@ impl QwenDecodeSession {
                 // The shorter replay is now the source of truth for KV/GDN.
                 // Its projection width can change rounding. Keep its logits and
                 // carry together instead of sampling the abandoned wider batch.
-                let (_, replay, _) = self.run_graph_forward_batch(
-                    ctx, model, weights, &candidates[..commit_count], base_pos,
+                let (_, replay, _) = self.run_with_prefix(
+                    ctx, model, weights, &candidates[..commit_count], base_pos, &[], compact,
                 )?;
                 verify_fwd = replay;
             } else {
@@ -8445,7 +8532,7 @@ impl QwenDecodeSession {
         }
 
         type AcceptedKvRow = (Vec<Vec<f32>>, Vec<Vec<f32>>);
-        let next_logits = verify_fwd.logits[accepted_spec].clone();
+        let next_logits = verify_fwd.prediction(accepted_spec)?;
         let accepted_kv_rows: Vec<AcceptedKvRow> = if kv_on_dev {
             Vec::new()
         } else {
