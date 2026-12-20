@@ -16,7 +16,7 @@ use strassen::adapter::{
     LoraSet, LoraTensorRole, ModelWorkload, QuantPolicy, parse_lora_key,
 };
 use strassen::engine::Engine;
-use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::weights::{SideFileTable, TensorNeedSet, WeightLoader};
 use strassen::{Error, QuantLane, Result, SmArch};
 use strassen_components::fixture::convert_bytes_to_f32;

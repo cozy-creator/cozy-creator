@@ -1018,7 +1018,7 @@ mod tests {
     };
     use serde_json::Value;
     use strassen::{QuantLane, SmArch};
-    use strassen::internal::models::{BlockGroupKind, DitArchitecture};
+    use strassen::models::{BlockGroupKind, DitArchitecture};
     use strassen::weights::WeightLoader;
     use strassen_media::image::encode_webp_rgba;
 
@@ -1081,7 +1081,7 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(&family_path).unwrap()).unwrap();
             let comps = root.get("components").unwrap().as_object().unwrap();
 
-            let check_bijection = |comp_name: &str, got: &[strassen::internal::models::ExpectedTensor]| {
+            let check_bijection = |comp_name: &str, got: &[strassen::models::ExpectedTensor]| {
                 let want: BTreeMap<String, Vec<u64>> = comps
                     .get(comp_name)
                     .unwrap()

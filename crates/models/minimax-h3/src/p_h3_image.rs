@@ -26,9 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
+use strassen::graph::BlockGraphSpec;
 use strassen::QuantLane;
-use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::diffusion::{FlowMatchEuler, bf16_bits_to_f32};
 use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;

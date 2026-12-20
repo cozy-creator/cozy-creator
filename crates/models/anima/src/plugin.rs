@@ -28,9 +28,9 @@ use strassen::adapter::QuantPolicy;
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
-use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+use strassen::tokenizer::{EncodeOptions, Tokenizer};
 #[cfg(feature = "cuda")]
-use strassen::internal::tokenizer::TokenizerKind;
+use strassen::tokenizer::TokenizerKind;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;

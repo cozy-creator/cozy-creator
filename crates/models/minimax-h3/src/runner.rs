@@ -15,8 +15,8 @@ use strassen::adapter::{
     AttentionBackend, AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy, has_outlier_key_gain,
 };
 use strassen::ctx::StepCtx;
-use strassen::internal::dist::UlyssesPlan;
-use strassen::internal::weights::{
+use strassen::dist::UlyssesPlan;
+use strassen::weights::{
     GlobalPinnedHostBudget, PinnedHostReservation, global_pinned_host_budget,
 };
 use strassen::engine::{Engine, ProcessGroup};
@@ -4911,7 +4911,7 @@ mod tests {
         let main_blocks: Vec<_> = manifest
             .groups
             .iter()
-            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
             .collect();
         assert_eq!(main_blocks.len(), 50);
         for b in &main_blocks {

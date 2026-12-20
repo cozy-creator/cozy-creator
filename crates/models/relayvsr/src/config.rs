@@ -2,9 +2,9 @@
 //! contract, and single-source-of-truth 834-tensor (`WanVSR`) / 200-tensor (`FlashVSR`) manifests.
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::graph::{BlockGraphSpec, BlockKernelOp};
 use strassen::QuantLane;
-use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
