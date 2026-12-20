@@ -1760,6 +1760,38 @@ fn cr417_stop_on_final_commit() {
 }
 
 #[test]
+fn cr417_mtp_stop_on_final_commit() {
+    use crate::{MemoryRegime, MtpGenerateRequest, MtpSpeculativeDecoder};
+
+    let (engine, model) = load_tiny_model(QwenArch::Qwen3, 7);
+    let mut ctx = cpu_ctx(&engine);
+    let mut decoder =
+        MtpSpeculativeDecoder::with_synthetic_carry_fallback(1, MemoryRegime::Resident).unwrap();
+    let mode = decoder.recommended_step_mode();
+    let session = || QwenDecodeSession::new(
+        &cpu_ctx(&engine), &model, "mtp-stop", 1, mode, KvDType::F16, 128, None, false,
+    ).unwrap();
+    let mut req = MtpGenerateRequest {
+        max_new_tokens: 4,
+        draft_override: Some(vec![vec![]; 4]),
+        ..Default::default()
+    };
+    let tokens = decoder.generate(&mut ctx, &mut session(), &model, None, &[1], &req)
+        .unwrap().generated_tokens;
+    // Force a matching draft so the stop sequence ends exactly at the batch boundary.
+    req.draft_override = Some(vec![vec![tokens[1]]]);
+    req.stop_sequence = Some(tokens[..2].to_vec());
+    let mut active = session();
+    let result = decoder.generate(&mut ctx, &mut active, &model, None, &[1], &req).unwrap();
+    assert_eq!(result.generated_tokens, tokens[..2]);
+    assert_eq!(result.stats.total_steps, 1);
+    assert_eq!(result.stats.total_drafts_accepted, 1);
+    assert_eq!(active.session.decode.pos_c, 3);
+    assert!(active.session.decode.is_committed());
+    assert!(!result.stopped_on_eos && !result.stopped_on_overrun);
+}
+
+#[test]
 fn cr417_device_only_commits_preserve_real_kv() {
     let (engine, model) = load_tiny_model(QwenArch::Qwen3, 42);
     let ctx = cpu_ctx(&engine);
