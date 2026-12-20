@@ -49,6 +49,9 @@ jobs:
       cancel-in-progress: true
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: read
     outputs:
       build: ${{ steps.changed.outputs.build }}
       rc_number: ${{ steps.changed.outputs.rc_number }}
@@ -62,7 +65,17 @@ jobs:
         run: |
           set -euo pipefail
           case $BRANCH in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
-          sums=$(gh release download "rc-${BRANCH#rc/}" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null || true)
+          VER="${BRANCH#rc/}"
+          if release_ref_out=$(gh api "repos/$REPO/git/ref/tags/v${VER}" 2>&1); then
+            if jq -e --arg ref "refs/tags/v${VER}" 'type == "object" and .ref == $ref' >/dev/null 2>&1 <<< "$release_ref_out"; then
+              echo "::error::Release tag v${VER} already exists; refuse building ${VER}-rc.N. Roll to the next rc/X.Y+1.0 branch."
+              exit 1
+            fi
+          elif [[ "$release_ref_out" != *"404"* && "$release_ref_out" != *"Not Found"* ]]; then
+            echo "::error::Failed to check release tag v${VER}: $release_ref_out"
+            exit 1
+          fi
+          sums=$(gh release download "rc-${VER}" -R "$REPO" -p SHA256SUMS -O - 2>/dev/null || true)
           closure() {
             cargo metadata --no-deps --format-version 1 | python3 -c '
           import json, os, sys
@@ -94,40 +107,76 @@ jobs:
             echo "::error::SIDECAR_ABI_VERSION mismatch: kernels.toml=${sidecar_abi_version} vs export.h=${header_abi_version}"
             exit 1
           fi
-          VER="${BRANCH#rc/}"
           ver_re="${VER//./\\.}"
           tag_re="^v${ver_re}-rc\\.([0-9]+)$"
-          refs_tsv="$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v${VER}-rc." \
-            --jq '.[] | [.object.sha, .object.type, .ref] | @tsv')"
-          existing_n=""
-          max_n=0
-          while IFS=$'\t' read -r obj_sha obj_type ref_name; do
-            [ -n "$ref_name" ] || continue
-            tag_name="${ref_name#refs/tags/}"
-            if [[ "$tag_name" =~ $tag_re ]]; then
-              n_dec=$((10#${BASH_REMATCH[1]}))
-              if [ "$n_dec" -gt "$max_n" ]; then
-                max_n="$n_dec"
+
+          scan_rc_tags() {
+            local refs_tsv obj_sha obj_type ref_name tag_name n_dec target_sha
+            refs_tsv="$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v${VER}-rc." \
+              --jq '.[] | [.object.sha, .object.type, .ref] | @tsv')"
+            existing_n=""
+            max_n=0
+            while IFS=$'\t' read -r obj_sha obj_type ref_name; do
+              [ -n "$ref_name" ] || continue
+              tag_name="${ref_name#refs/tags/}"
+              if [[ "$tag_name" =~ $tag_re ]]; then
+                n_dec=$((10#${BASH_REMATCH[1]}))
+                if [ "$n_dec" -gt "$max_n" ]; then
+                  max_n="$n_dec"
+                fi
+                target_sha="$obj_sha"
+                if [ "$obj_type" = "tag" ]; then
+                  target_sha="$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo "$obj_sha")"
+                fi
+                if [ "$target_sha" = "$SHA" ] && { [ -z "$existing_n" ] || [ "$n_dec" -gt "$existing_n" ]; }; then
+                  existing_n="$n_dec"
+                fi
               fi
-              target_sha="$obj_sha"
-              if [ "$obj_type" = "tag" ]; then
-                target_sha="$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo "$obj_sha")"
+            done <<< "$refs_tsv"
+          }
+
+          rc_number=""
+          if [ -n "$build" ]; then
+            reserved=0
+            for attempt in $(seq 1 10); do
+              scan_rc_tags
+              if [ -n "$existing_n" ]; then
+                rc_number="$existing_n"
+                echo "Commit $SHA already has SemVer RC tag v${VER}-rc.${rc_number}; reusing idempotently."
+                reserved=1
+                break
               fi
-              if [ "$target_sha" = "$SHA" ] && { [ -z "$existing_n" ] || [ "$n_dec" -gt "$existing_n" ]; }; then
-                existing_n="$n_dec"
+              candidate_n=$((max_n + 1))
+              candidate_tag="v${VER}-rc.${candidate_n}"
+              if post_out=$(gh api -X POST "repos/$REPO/git/refs" \
+                -f ref="refs/tags/$candidate_tag" \
+                -f sha="$SHA" 2>&1); then
+                rc_number="$candidate_n"
+                echo "Atomically reserved immutable SemVer RC tag ${candidate_tag} -> ${SHA} (attempt ${attempt})"
+                reserved=1
+                break
+              elif [[ "$post_out" == *"422"* || "$post_out" == *"Reference already exists"* ]]; then
+                echo "::warning::concurrent RC tag race reserving ${candidate_tag} (attempt ${attempt}/10); rescanning and retrying"
+                continue
+              else
+                echo "::error::failed to reserve RC tag ${candidate_tag} -> ${SHA}: $post_out"
+                exit 1
               fi
+            done
+            if [ "$reserved" -ne 1 ] || [ -z "$rc_number" ]; then
+              echo "::error::exhausted 10 attempts reserving a monotonic v${VER}-rc.N tag for $SHA"
+              exit 1
             fi
-          done <<< "$refs_tsv"
-          if [ -n "$existing_n" ]; then
-            rc_number="$existing_n"
-          else
-            rc_number=$((max_n + 1))
           fi
           {
             echo "build=$build"
             echo "rc_number=$rc_number"
           } >> "$GITHUB_OUTPUT"
-          echo "builds: ${build:-none (nothing in the unified cozy binary changed)} (rc_number=${rc_number}, target v${VER}-rc.${rc_number})" >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$build" ]; then
+            echo "builds: ${build} (rc_number=${rc_number}, reserved v${VER}-rc.${rc_number})" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "builds: none (nothing in the unified cozy binary changed)" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Build or reuse content-addressed CUDA/Metal kernel blobs (`kernel-blobs-<hash12>`)
   # and emit verified `kernel-pins.toml` baked into `cozy` (`cr-404`).
@@ -187,6 +236,73 @@ jobs:
       attestations: write
       id-token: write
     steps:
+      - name: Verify reserved monotonic SemVer RC tag (v<x.y.z>-rc.<N>)
+        env:
+          RC_NUMBER: ${{ needs.changed.outputs.rc_number }}
+        run: |
+          set -euo pipefail
+          case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
+          VER="${BRANCH#rc/}"
+          if release_ref_out=$(gh api "repos/$REPO/git/ref/tags/v${VER}" 2>&1); then
+            if jq -e --arg ref "refs/tags/v${VER}" 'type == "object" and .ref == $ref' >/dev/null 2>&1 <<< "$release_ref_out"; then
+              echo "::error::Release tag v${VER} already exists; refuse building ${VER}-rc.N. Roll to the next rc/X.Y+1.0 branch."
+              exit 1
+            fi
+          elif [[ "$release_ref_out" != *"404"* && "$release_ref_out" != *"Not Found"* ]]; then
+            echo "::error::Failed to check release tag v${VER}: $release_ref_out"
+            exit 1
+          fi
+          case "${RC_NUMBER:-}" in
+            '' | *[!0-9]* | 0*)
+              echo "::error::missing or invalid RC_NUMBER '${RC_NUMBER:-}' from changed job"
+              exit 1
+              ;;
+          esac
+          rc_tag="v${VER}-rc.${RC_NUMBER}"
+
+          verify_rc_tag_target() {
+            local json="$1"
+            local ref_name obj_sha obj_type target_sha
+            ref_name=$(jq -r 'if type == "object" then (.ref // empty) else empty end' <<< "$json")
+            if [ "$ref_name" != "refs/tags/$rc_tag" ]; then
+              echo "::error::unexpected ref response for ${rc_tag}: $json"
+              exit 1
+            fi
+            obj_sha=$(jq -er '.object.sha' <<< "$json")
+            obj_type=$(jq -er '.object.type' <<< "$json")
+            target_sha="$obj_sha"
+            if [ "$obj_type" = "tag" ]; then
+              target_sha=$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha')
+            fi
+            if [ "$target_sha" != "$SHA" ]; then
+              echo "::error::RC tag ${rc_tag} points to ${target_sha}, expected ${SHA}; refusing to publish or re-tag with a mismatched RC number"
+              exit 1
+            fi
+          }
+
+          if ref_out=$(gh api "repos/$REPO/git/ref/tags/$rc_tag" 2>&1); then
+            verify_rc_tag_target "$ref_out"
+            echo "Verified reserved immutable SemVer RC tag ${rc_tag} -> ${SHA}"
+          elif [[ "$ref_out" == *"404"* || "$ref_out" == *"Not Found"* ]]; then
+            echo "::warning::reserved RC tag ${rc_tag} was absent before publish; creating ${rc_tag} -> ${SHA}"
+            if post_out=$(gh api -X POST "repos/$REPO/git/refs" \
+              -f ref="refs/tags/$rc_tag" \
+              -f sha="$SHA" 2>&1); then
+              echo "Created immutable SemVer RC tag ${rc_tag} -> ${SHA}"
+            elif [[ "$post_out" == *"422"* || "$post_out" == *"Reference already exists"* ]]; then
+              ref_out=$(gh api "repos/$REPO/git/ref/tags/$rc_tag")
+              verify_rc_tag_target "$ref_out"
+              echo "Verified immutable SemVer RC tag ${rc_tag} -> ${SHA} after concurrent creation"
+            else
+              echo "::error::failed to create RC tag ${rc_tag} -> ${SHA}: $post_out"
+              exit 1
+            fi
+          else
+            echo "::error::failed to inspect RC tag ${rc_tag}: $ref_out"
+            exit 1
+          fi
+          echo "SemVer RC tag: ${rc_tag} (${SHA:0:8})" | tee -a "$GITHUB_STEP_SUMMARY"
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: '*-${{ github.sha }}'
@@ -204,7 +320,8 @@ jobs:
         run: |
           set -euo pipefail
           case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
-          tag="rc-${BRANCH#rc/}"
+          VER="${BRANCH#rc/}"
+          tag="rc-${VER}"
           mkdir -p up
           cozy_asset=""
           if [[ $BUILD == *cozy* ]]; then
@@ -212,15 +329,20 @@ jobs:
             chmod +x "$bin"
             version=$("$bin" --version | awk '{print $2}')
             if [ -n "${RC_NUMBER:-}" ]; then
-              case $version in
-                *"-rc.${RC_NUMBER}+g${SHA:0:8}") ;;
-                *) echo "::error::the RC cozy says '$version' (expected *-rc.${RC_NUMBER}+g${SHA:0:8})"; exit 1 ;;
-              esac
-            elif [[ "$version" == *"+dev.g${SHA:0:8}" || "$version" == *"-dev+g${SHA:0:8}" || "$version" =~ -rc\.[1-9][0-9]*\+g${SHA:0:8}$ ]]; then
-              :
+              expected_version="${VER}-rc.${RC_NUMBER}+g${SHA:0:8}"
+              if [ "$version" != "$expected_version" ]; then
+                echo "::error::the RC cozy says '$version' (expected '$expected_version')"
+                exit 1
+              fi
             else
-              echo "::error::the dev cozy says $version"
-              exit 1
+              ver_re="${VER//./\\.}"
+              rc_ver_re="^${ver_re}-rc\\.[1-9][0-9]*\\+g${SHA:0:8}$"
+              if [[ "$version" == "${VER}+dev.g${SHA:0:8}" || "$version" == "${VER}-dev+g${SHA:0:8}" || "$version" =~ $rc_ver_re ]]; then
+                :
+              else
+                echo "::error::the dev cozy says '$version' (expected ${VER} build for ${SHA:0:8})"
+                exit 1
+              fi
             fi
             "$bin" __cozy_runtime --print-kernel-pins | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
               || { echo "::error::RC cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
@@ -367,80 +489,3 @@ jobs:
           done
           gh release edit "$tag" -R "$REPO" --notes "$BRANCH at $SHA (built: $BUILD) and the newest earlier builds (up to $KEEP of each), for dev homes (cl-922)."
           echo "$tag: $BRANCH at $SHA, built $BUILD" >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Tag monotonic SemVer RC build (v<x.y.z>-rc.<N>)
-        env:
-          RC_NUMBER: ${{ needs.changed.outputs.rc_number }}
-        run: |
-          set -euo pipefail
-          case "$BRANCH" in rc/*) ;; *) echo "::error::$BRANCH is no RC branch"; exit 1 ;; esac
-          VER="${BRANCH#rc/}"
-          ver_re="${VER//./\\.}"
-          tag_re="^v${ver_re}-rc\\.([0-9]+)$"
-
-          scan_rc_tags() {
-            local refs_tsv obj_sha obj_type ref_name tag_name n_dec target_sha
-            refs_tsv="$(gh api --paginate "repos/$REPO/git/matching-refs/tags/v${VER}-rc." \
-              --jq '.[] | [.object.sha, .object.type, .ref] | @tsv')"
-            existing_tag=""
-            existing_n=0
-            max_n=0
-            rc_number_taken=0
-            while IFS=$'\t' read -r obj_sha obj_type ref_name; do
-              [ -n "$ref_name" ] || continue
-              tag_name="${ref_name#refs/tags/}"
-              if [[ "$tag_name" =~ $tag_re ]]; then
-                n_dec=$((10#${BASH_REMATCH[1]}))
-                if [ "$n_dec" -gt "$max_n" ]; then
-                  max_n="$n_dec"
-                fi
-                if [ -n "${RC_NUMBER:-}" ] && [ "$n_dec" -eq "$RC_NUMBER" ]; then
-                  rc_number_taken=1
-                fi
-                target_sha="$obj_sha"
-                if [ "$obj_type" = "tag" ]; then
-                  target_sha="$(gh api "repos/$REPO/git/tags/$obj_sha" --jq '.object.sha' 2>/dev/null || echo "$obj_sha")"
-                fi
-                if [ "$target_sha" = "$SHA" ] && [ "$n_dec" -gt "$existing_n" ]; then
-                  existing_n="$n_dec"
-                  existing_tag="$tag_name"
-                fi
-              fi
-            done <<< "$refs_tsv"
-          }
-
-          scan_rc_tags
-
-          if [ -n "$existing_tag" ]; then
-            echo "Commit $SHA already has SemVer RC tag $existing_tag; reusing idempotently."
-            rc_tag="$existing_tag"
-          else
-            if [ -n "${RC_NUMBER:-}" ] && [ "$rc_number_taken" -eq 0 ] && [ "$RC_NUMBER" -gt "$max_n" ]; then
-              rc_tag="v${VER}-rc.${RC_NUMBER}"
-            else
-              NEXT=$((max_n + 1))
-              rc_tag="v${VER}-rc.${NEXT}"
-              if [ -n "${RC_NUMBER:-}" ]; then
-                echo "::warning::RC tag v${VER}-rc.${RC_NUMBER} was already overtaken (max_n=${max_n}); tagging ${rc_tag} -> ${SHA} instead"
-              fi
-            fi
-            if ! gh api -X POST "repos/$REPO/git/refs" \
-              -f ref="refs/tags/$rc_tag" \
-              -f sha="$SHA" > /dev/null; then
-              # Handle a concurrent tag creation race between scan and POST cleanly.
-              scan_rc_tags
-              if [ -n "$existing_tag" ]; then
-                echo "Commit $SHA already has SemVer RC tag $existing_tag after race; reusing idempotently."
-                rc_tag="$existing_tag"
-              else
-                NEXT=$((max_n + 1))
-                rc_tag="v${VER}-rc.${NEXT}"
-                echo "::warning::concurrent RC tag race detected; retrying with ${rc_tag} -> ${SHA}"
-                gh api -X POST "repos/$REPO/git/refs" \
-                  -f ref="refs/tags/$rc_tag" \
-                  -f sha="$SHA" > /dev/null
-              fi
-            fi
-            echo "Created immutable SemVer RC tag $rc_tag -> $SHA"
-          fi
-          echo "SemVer RC tag: ${rc_tag} (${SHA:0:8})" | tee -a "$GITHUB_STEP_SUMMARY"

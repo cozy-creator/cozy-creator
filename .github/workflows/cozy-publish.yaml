@@ -85,6 +85,14 @@ jobs:
             echo "::error::git tag '$TAG' resolves to '${tag_commit:-<missing>}', expected GITHUB_SHA '$GITHUB_SHA'"
             exit 1
           fi
+          master_cmp=$(gh api "repos/$GITHUB_REPOSITORY/compare/${tag_commit}...master" -q .status 2>/dev/null || true)
+          case "$master_cmp" in
+            ahead | identical) ;;
+            *)
+              echo "::error::release tag '$TAG' ($tag_commit) is not an ancestor of master (status=${master_cmp:-missing}); merge RC into master and tag master instead."
+              exit 1
+              ;;
+          esac
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::release '$TAG' already exists; versioned releases are immutable and cannot be overwritten"
             exit 1
