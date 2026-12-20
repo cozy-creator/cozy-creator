@@ -662,7 +662,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "Qwen-Image 2.1 Enhancer",
             description: "Qwen-Image 2.1 native T2I / I2I prompt enhancer",
-            model_ref: "qwen/qwen-image-2.1-pe-t2i@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["expander_t2i"],
             i2i_slots: &["expander_i2i"],

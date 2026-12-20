@@ -60,25 +60,26 @@ const NEGATIVE_HEADERS: &[&str] = &["negative prompt", "negative"];
 
 const ASPECT_RATIO_HEADERS: &[&str] = &["aspect_ratio", "aspect ratio"];
 
-/// Strips `<think>...</think>` and `<|channel>...<channel|>` reasoning blocks (including stray
-/// leading closing tags and unclosed opening blocks) so reasoning never leaks into final prompts.
+/// Strips `<think>...</think>` and Gemma-4 `<|channel>...<channel|>` reasoning blocks (including
+/// unmatched closing tags from pre-opened thinking templates and unclosed opening blocks) so
+/// reasoning never leaks into final prompts or parsed VLM outputs.
 pub fn strip_think_blocks(raw: &str) -> String {
-    let mut slice = raw;
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
     loop {
-        let open_match = find_first_tag(slice, &[THINK_OPEN, CHANNEL_OPEN]);
-        let close_match = find_first_tag(slice, &[THINK_CLOSE, CHANNEL_CLOSE]);
+        let open_match = find_first_tag(rest, &[THINK_OPEN, CHANNEL_OPEN]);
+        let close_match = find_first_tag(rest, &[THINK_CLOSE, CHANNEL_CLOSE]);
         if let Some((close_idx, close_len)) = close_match
             && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
         {
-            slice = slice[close_idx + close_len..].trim_start();
+            out.clear();
+            rest = rest[close_idx + close_len..].trim_start();
             continue;
         }
-        break;
-    }
-
-    let mut out = String::with_capacity(slice.len());
-    let mut rest = slice;
-    while let Some((open_idx, open_len)) = find_first_tag(rest, &[THINK_OPEN, CHANNEL_OPEN]) {
+        let Some((open_idx, open_len)) = open_match else {
+            out.push_str(rest);
+            break;
+        };
         out.push_str(&rest[..open_idx]);
         let after_open = &rest[open_idx + open_len..];
         let close_tag = if rest[open_idx..open_idx + open_len].eq_ignore_ascii_case(THINK_OPEN) {
@@ -87,13 +88,17 @@ pub fn strip_think_blocks(raw: &str) -> String {
             CHANNEL_CLOSE
         };
         if let Some((close_idx, close_len)) = find_first_tag(after_open, &[close_tag]) {
-            rest = &after_open[close_idx + close_len..];
+            let after_close = &after_open[close_idx + close_len..];
+            rest = if out.is_empty() {
+                after_close.trim_start()
+            } else {
+                after_close
+            };
         } else {
             // Unclosed reasoning block: drop everything from the opener to EOF.
-            return out;
+            break;
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -1838,6 +1843,50 @@ pub fn finalize_workflow_rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_think_blocks_handles_think_channel_preopened_unclosed_and_mentions() {
+        assert_eq!(
+            strip_think_blocks("<think>reasoning</think>\n\nA red fox."),
+            "A red fox."
+        );
+        assert_eq!(
+            strip_think_blocks("<THINK>first</ThInK>\n<think>second</think>  Final."),
+            "Final."
+        );
+        assert_eq!(
+            strip_think_blocks("<think>lead</think>\n\nVisible.<think>mid</think> Done."),
+            "Visible. Done."
+        );
+        assert_eq!(
+            strip_think_blocks("Visible prompt <hero> <think>leaked reasoning"),
+            "Visible prompt <hero> "
+        );
+        assert_eq!(
+            strip_think_blocks("Keep <edit:mara> holding <sword>"),
+            "Keep <edit:mara> holding <sword>"
+        );
+        assert_eq!(
+            strip_think_blocks("pre-opened reasoning\n</think>\n\nThe target image shows <Picture 1>."),
+            "The target image shows <Picture 1>."
+        );
+        assert_eq!(
+            strip_think_blocks("<|channel>thought\nStep 1: inspect<channel|>\n\nA wide shot."),
+            "A wide shot."
+        );
+        assert_eq!(
+            strip_think_blocks("thought\nStep 1: inspect frame<channel|>\nA wide shot of a train."),
+            "A wide shot of a train."
+        );
+        assert_eq!(
+            strip_think_blocks("<think>ignores <channel|> inside</think>\n\nClean answer."),
+            "Clean answer."
+        );
+        assert_eq!(
+            strip_think_blocks("<think>a</think> stray reasoning </think>\n\nActual answer."),
+            "Actual answer."
+        );
+    }
 
     #[test]
     fn all_9_builtin_native_rewriters_resolve_declaratively_from_model_specs() {

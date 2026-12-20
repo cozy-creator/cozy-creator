@@ -570,7 +570,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "Fibo-2 VLM",
             description: "Bria Fibo-2 native JSON prompt expander",
-            model_ref: "briaai/fibo-vlm@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["upsampler"],
             i2i_slots: &["edit_upsampler"],

@@ -351,27 +351,7 @@ impl ThinkStripper {
     }
 }
 
-/// Strips all `<think>...</think>` and Gemma-4 `<|channel>thought...<channel|>` reasoning blocks
-/// from a complete non-streamed response (parity with `crates/llm/src/engine.rs::split_thinking`:
-/// any text preceding an unmatched `</think>` or `<channel|>` is discarded completely).
-pub(crate) fn strip_think_blocks(text: &str) -> String {
-    let mut slice = text;
-    loop {
-        let open_match = find_first_open_tag(slice);
-        let close_match = find_first_close_tag(slice);
-        if let Some((close_idx, close_len)) = close_match
-            && open_match.is_none_or(|(open_idx, _)| close_idx < open_idx)
-        {
-            slice = slice[close_idx + close_len..].trim_start();
-            continue;
-        }
-        break;
-    }
-    let mut stripper = ThinkStripper::default();
-    let mut out = stripper.push(slice);
-    out.push_str(&stripper.finish());
-    out
-}
+pub(crate) use ::api::prompt_compiler::strip_think_blocks;
 
 fn find_first_open_tag(haystack: &str) -> Option<(usize, usize)> {
     [

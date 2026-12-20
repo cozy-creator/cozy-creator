@@ -214,8 +214,6 @@ pub struct NativeRewriterSpec {
     pub label: &'static str,
     /// One-line description surfaced in tool metadata.
     pub description: &'static str,
-    /// Default checkpoint reference.
-    pub model_ref: &'static str,
     /// Built-in callable target invoked to execute this rewriter (`"qwen3.5/ask"`, `"hunyuan-image-3/think"`).
     pub target: &'static str,
     /// Ordered candidate slot leaf names for T2I/T2V checkpoint resolution (first match wins).
@@ -271,7 +269,6 @@ impl NativeRewriterSpec {
     pub const DEFAULT: Self = Self {
         label: "",
         description: "",
-        model_ref: "",
         target: "qwen3.5/ask",
         t2i_slots: &["expander"],
         i2i_slots: &[],
@@ -354,9 +351,6 @@ impl NativeRewriterSpec {
                 "description".into(),
                 Value::String(self.description.to_owned()),
             );
-        }
-        if !self.model_ref.is_empty() {
-            rw.insert("model_ref".into(), Value::String(self.model_ref.to_owned()));
         }
         if !self.target.is_empty() {
             rw.insert("target".into(), Value::String(self.target.to_owned()));
@@ -1509,10 +1503,6 @@ impl ModelSpec {
 
         if let Some(rewriter) = self.prompting.native_rewriter {
             let mut rw = Map::new();
-            rw.insert(
-                "model_ref".into(),
-                Value::String(rewriter.model_ref.to_owned()),
-            );
             rw.insert("temperature".into(), json!(rewriter.temperature));
             rw.insert("max_tokens".into(), json!(rewriter.max_tokens));
             if let Some(top_p) = rewriter.top_p {

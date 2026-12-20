@@ -384,7 +384,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "Ideogram 4.6 Magic Prompt",
             description: "Ideogram 4.6 native Qwen3-VL + Magic Prompt LoRA",
-            model_ref: "ideogram-ai/ideogram-4-6-magic-prompt-lora@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["text_encoder"],
             i2i_slots: &["text_encoder"],
