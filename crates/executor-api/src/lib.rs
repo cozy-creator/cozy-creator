@@ -10,6 +10,8 @@ use std::{collections::BTreeMap, path::PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+mod llm_host;
+pub use llm_host::{LlmHostShortfall, admit_llm_offload};
 mod cuda_fault;
 pub use cuda_fault::{
     CUDA_CONTEXT_POISONED_CODE, frame_cuda_poisoned_reason, is_frame_cuda_poisoned,

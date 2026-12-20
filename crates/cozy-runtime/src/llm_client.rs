@@ -7659,6 +7659,20 @@ pub(crate) fn companion_llama_spawn_args(
     ]
 }
 
+// Only cold spawns need this early estimate. A warm daemon may already own
+// the weights. The loader rechecks actual GGUF placement on every new load.
+fn admit_llm_spawn(config: &LlmClientConfig) -> Result<()> {
+    if cfg!(target_os = "linux")
+        && let Some(cap) = effective_cozy_llama_start_gpu_memory_limit(config)
+        && let Some(weights) = estimate_config_llm_weight_bytes(config)
+    {
+        let host = varena::ledger::host::budget();
+        executor_api::admit_llm_offload(weights, cap, host.room())
+            .map_err(|e| Error::TextEncoder(e.to_string()))?;
+    }
+    Ok(())
+}
+
 /// Connect to an already-running shared per-GPU `cozy-llama --multi-client` daemon, or atomically
 /// spawn one if none is listening yet. Falls back cleanly to a private managed companion child if
 /// the discovered binary is an older version without `--multi-client`.
@@ -7714,6 +7728,7 @@ fn connect_or_spawn_shared_llama(
         }
     }
 
+    admit_llm_spawn(config)?;
     let bin = discover_companion_llama_binary(config)?;
     let root_dir = config
         .companion_root
@@ -7859,6 +7874,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
             });
         }
     }
+    admit_llm_spawn(config)?;
     let bin = discover_companion_llama_binary(config)?;
     let child_cuda_visible = resolve_child_cuda_visible_for_devices(&config.devices);
     spawn_companion_llama_with(
