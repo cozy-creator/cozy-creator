@@ -400,7 +400,7 @@ impl Fibo2TimestepEmbedder {
 /// SwiGLU feed-forward block (`w2(silu(w1(x)) * w3(x))`, no bias).
 ///
 /// Keeps `w1` (`gate`) and `w3` (`up`) as separate `[hidden_dim, dim]` (`N = 9536`) linears
-/// sharing a single [`Linear::prepare_int8_input`] quantization/ConvRot pass so `int8.convrot`
+/// sharing quantized activations automatically via `QuantActCache` so `int8.convrot`
 /// avoids wide-`N` (`N = 19072`) L2-swizzle degradation and oversized packed `[up | gate]` scratch
 /// when `w2` (`K = 9536`, non-multiple of 256) executes in BF16, while still fusing
 /// `LinearPrologue::SwiGluSplit` directly into `w2` on quantized lanes.
@@ -421,17 +421,16 @@ impl Fibo2FeedForward {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.w1, &self.w3])?;
-        let x1 = self.w1.forward_prepared(ctx, &prep)?;
-        let x3 = self.w3.forward_prepared(ctx, &prep)?;
+        let x1 = self.w1.forward(ctx, x)?;
+        let x3 = self.w3.forward(ctx, x)?;
         self.w2.forward_swiglu_split(ctx, &x1, &x3)
     }
 }
 
 /// Multi-head self-attention or cross-attention with per-head Q/K RMSNorm and optional 3D RoPE.
 ///
-/// Keeps `to_q`, `to_k`, and `to_v` as separate `[inner, *]` (`N = 3584`) linears sharing one
-/// [`Linear::prepare_int8_input`] quantization/ConvRot pass so:
+/// Keeps `to_q`, `to_k`, and `to_v` as separate `[inner, *]` (`N = 3584`) linears sharing
+/// quantized activations automatically via `QuantActCache` so:
 /// - `cozy_int8::mma_sync::gemm` stays in Banded L2-swizzle (`m * k > n * 5675`) instead of
 ///   flipping to Identity (`0`) at `N = 10752`, and
 /// - Q, K, and V are 100% contiguous (`stride = 3584`, not 3× strided `10752`) for cuDNN 9
@@ -509,34 +508,17 @@ impl Fibo2Attention {
         let kv_src = encoder_hidden.unwrap_or(hidden);
         let sk = kv_src.dim(1)?;
 
-        let (mut q, mut k, v) = if encoder_hidden.is_none() {
-            let prep =
-                Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
-            (
-                self.to_q
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sq, self.heads, self.head_dim])?,
-                self.to_k
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-                self.to_v
-                    .forward_prepared(ctx, &prep)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-            )
-        } else {
-            let prep_kv = Linear::prepare_int8_input(ctx, kv_src, &[&self.to_k, &self.to_v])?;
-            (
-                self.to_q
-                    .forward(ctx, hidden)?
-                    .view([b, sq, self.heads, self.head_dim])?,
-                self.to_k
-                    .forward_prepared(ctx, &prep_kv)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-                self.to_v
-                    .forward_prepared(ctx, &prep_kv)?
-                    .view([b, sk, self.heads, self.head_dim])?,
-            )
-        };
+        let (mut q, mut k, v) = (
+            self.to_q
+                .forward(ctx, hidden)?
+                .view([b, sq, self.heads, self.head_dim])?,
+            self.to_k
+                .forward(ctx, kv_src)?
+                .view([b, sk, self.heads, self.head_dim])?,
+            self.to_v
+                .forward(ctx, kv_src)?
+                .view([b, sk, self.heads, self.head_dim])?,
+        );
 
         if let Some(table) = rope {
             table.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;

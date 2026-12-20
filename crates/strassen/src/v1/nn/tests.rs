@@ -3392,40 +3392,44 @@ fn dry_run_moe_dynamic_bound_and_simulated_cpu_collectives() {
 }
 
 #[test]
-fn dry_run_prepared_linear_quant_scratch_scoped_out_and_step_verifier_parity() {
+fn dry_run_sibling_linear_quant_cache_scratch_scoped_out_and_step_verifier_parity() {
     use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, StepVerifier};
     use crate::v1::adapter::QuantPolicy;
     const MIB: u64 = 1024 * 1024;
     let (m, k, n) = (4096usize, 2048usize, 2048usize); // x/out = 16 MiB BF16; q_act = 8 MiB I8/FP8
 
-    // 1. DryRun accounts for Int8ConvRot / Fp8Rowwise PreparedInput scratch ONCE across sibling
-    //    Q/K/V inside the lexical scope, releases it on scope exit, and skips it under ForceBf16.
-    let measure_siblings = |lane: QuantLane, policy: QuantPolicy| -> (u64, usize) {
+    // 1. DryRun automatically shares Int8ConvRot / Fp8Rowwise QuantActCache ONCE across sibling
+    //    Q/K/V inside the lexical scope (zero manual prep), releases it on scope exit, and skips
+    //    it under Bf16 / ForceBf16.
+    let measure_siblings = |lane: QuantLane, policy: QuantPolicy| -> (u64, usize, u64, u64) {
         let eng = Engine::dry_run(SmArch::Sm120, 1, 0);
         let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap().with_quant_policy(policy);
         let wl = WeightLoader::synthetic_on(Arc::clone(&eng), lane, 21);
         let (lq, lk, lv) = (wl.linear("to_q", k, n).unwrap(), wl.linear("to_k", k, n).unwrap(), wl.linear("to_v", k, n).unwrap());
         let x = ctx.alloc_persistent([m, k], DType::Bf16).unwrap();
         let (mut q, mut kk, mut v) = (ctx.alloc([m, n], DType::Bf16).unwrap(), ctx.alloc([m, n], DType::Bf16).unwrap(), ctx.alloc([m, n], DType::Bf16).unwrap());
+        let mut stats = Default::default();
         ctx.scope(|s| {
-            let prep = nn::Linear::prepare_int8_input(s, &x, &[&lq, &lk, &lv])?;
-            assert_eq!(prep.is_prequantized(), !matches!(s.quant_policy().resolve_lane("to_q.weight", lane, SmArch::Sm120), QuantLane::Bf16));
-            lq.forward_prepared_into(s, &prep, &mut q)?;
-            lk.forward_prepared_into(s, &prep, &mut kk)?;
-            lv.forward_prepared_into(s, &prep, &mut v)
+            lq.forward_into(s, &x, &mut q)?;
+            lk.forward_into(s, &x, &mut kk)?;
+            lv.forward_into(s, &x, &mut v)?;
+            stats = s.quant_act_cache().stats();
+            Ok(())
         }).unwrap();
+        assert!(ctx.quant_act_cache().is_empty());
         let tape = eng.finish_dry_run_tape().unwrap();
         let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         assert!(plan.activation_peak_bytes >= ctx.scratch().high_water_bytes() as u64);
         let qops = tape.ops.iter().filter(|o| o.op_name == "linear_quant").count();
-        (plan.activation_peak_bytes, qops)
+        (plan.activation_peak_bytes, qops, stats.misses, stats.hits)
     };
-    let (bf16_peak, bf16_qops) = measure_siblings(QuantLane::Bf16, QuantPolicy::auto());
-    let (i8_peak, i8_qops) = measure_siblings(QuantLane::Int8ConvRot, QuantPolicy::auto());
-    let (fp8_peak, fp8_qops) = measure_siblings(QuantLane::Fp8Rowwise, QuantPolicy::auto());
-    let (forced_bf16_peak, _) = measure_siblings(QuantLane::Int8ConvRot, QuantPolicy::force_bf16());
-    assert_eq!((bf16_peak, bf16_qops), (48 * MIB, 0));
-    assert_eq!((forced_bf16_peak, i8_qops, fp8_qops), (48 * MIB, 3, 3));
+    let (bf16_peak, bf16_qops, bf16_m, bf16_h) = measure_siblings(QuantLane::Bf16, QuantPolicy::auto());
+    let (i8_peak, i8_qops, i8_m, i8_h) = measure_siblings(QuantLane::Int8ConvRot, QuantPolicy::auto());
+    let (fp8_peak, fp8_qops, fp8_m, fp8_h) = measure_siblings(QuantLane::Fp8Rowwise, QuantPolicy::auto());
+    let (forced_bf16_peak, _, fb_m, fb_h) = measure_siblings(QuantLane::Int8ConvRot, QuantPolicy::force_bf16());
+    assert_eq!((bf16_peak, bf16_qops, bf16_m, bf16_h), (48 * MIB, 0, 0, 0));
+    assert_eq!((forced_bf16_peak, fb_m, fb_h, i8_qops, fp8_qops), (48 * MIB, 0, 0, 3, 3));
+    assert_eq!((i8_m, i8_h, fp8_m, fp8_h), (1, 2, 1, 2));
     // 48 MiB (q+k+v) + 8 MiB (q_act, shared once!) + 2 MiB (VMM-rounded act_scales) = 58 MiB.
     assert_eq!((i8_peak, fp8_peak), (58 * MIB, 58 * MIB));
 
@@ -3446,31 +3450,47 @@ fn dry_run_prepared_linear_quant_scratch_scoped_out_and_step_verifier_parity() {
     assert_eq!(plan_so.activation_peak_bytes, 32 * MIB);
     assert!(plan_so.activation_peak_bytes >= ctx_so.scratch().high_water_bytes() as u64);
 
-    // 3. DryRun tape for `forward_prepared_into` + `forward_prepared_fp8_into` passes live StepVerifier.
-    let run_prepared = |eng: Arc<Engine>, lane: QuantLane, verifier: Option<StepVerifier>| {
+    // 3. DryRun tape & scratch HWM for plain sibling `Linear::forward` and `Linear::forward_into`
+    //    match live `ScratchArena` HWM and pass live `StepVerifier` with automatic `QuantActCache` hits.
+    let run_siblings = |eng: Arc<Engine>, lane: QuantLane, use_forward_into: bool, verifier: Option<StepVerifier>| {
         let ctx = StepCtx::with_engine(Arc::clone(&eng), 2 * 1024 * 1024).unwrap();
         let wl = WeightLoader::synthetic_on(Arc::clone(&eng), lane, 29);
         let (lq, lk, lv) = (wl.linear("q", 256, 64).unwrap(), wl.linear("k", 256, 64).unwrap(), wl.linear("v", 256, 64).unwrap());
         let x = ctx.alloc_persistent([8, 256], DType::Bf16).unwrap();
         if let Some(v) = verifier { ctx.attach_step_verifier(v); }
-        let (mut q, mut kk, mut v_out) = (ctx.alloc([8, 64], DType::Bf16).unwrap(), ctx.alloc([8, 64], DType::Bf16).unwrap(), ctx.alloc([8, 64], DType::Bf16).unwrap());
         ctx.scope(|s| {
-            let p8 = nn::Linear::prepare_int8_input(s, &x, &[&lq, &lk, &lv])?;
-            lq.forward_prepared_into(s, &p8, &mut q)?;
-            lk.forward_prepared_into(s, &p8, &mut kk)?;
-            let pf8 = nn::Linear::prepare_fp8_input(s, &x, &[&lq, &lk, &lv])?;
-            lv.forward_prepared_fp8_into(s, &pf8, &mut v_out)
+            if use_forward_into {
+                let (mut q, mut kk, mut v_out) = (s.alloc([8, 64], DType::Bf16)?, s.alloc([8, 64], DType::Bf16)?, s.alloc([8, 64], DType::Bf16)?);
+                lq.forward_into(s, &x, &mut q)?;
+                lk.forward_into(s, &x, &mut kk)?;
+                lv.forward_into(s, &x, &mut v_out)?;
+            } else {
+                let _q = lq.forward(s, &x)?;
+                let _kk = lk.forward(s, &x)?;
+                let _v = lv.forward(s, &x)?;
+            }
+            let st = s.quant_act_cache().stats();
+            assert_eq!((st.misses, st.hits), (1, 2), "lane={lane:?} use_forward_into={use_forward_into}");
+            Ok(())
         }).unwrap();
         ctx
     };
-    for lane in [QuantLane::Int8ConvRot, QuantLane::Fp8Rowwise] {
-        let dry_eng = Engine::dry_run(SmArch::Sm120, 1, 0);
-        let _ = run_prepared(Arc::clone(&dry_eng), lane, None);
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-        let live_ctx = run_prepared(Engine::cpu(SmArch::Sm120), lane, Some(StepVerifier::new(&tape, &plan)));
-        let report = live_ctx.finish_step_verification().expect("forward_prepared_into must match DryRun StepVerifier");
-        assert_eq!((report.expected_op_count, report.observed_op_count), (3, 3));
+    for lane in [QuantLane::Int8ConvRot, QuantLane::W4A8ConvRot, QuantLane::Fp8Rowwise] {
+        for use_forward_into in [false, true] {
+            let dry_eng = Engine::dry_run(SmArch::Sm120, 1, 0);
+            let dry_ctx = run_siblings(Arc::clone(&dry_eng), lane, use_forward_into, None);
+            let tape = dry_eng.finish_dry_run_tape().unwrap();
+            let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+            let live_ctx = run_siblings(Engine::cpu(SmArch::Sm120), lane, use_forward_into, Some(StepVerifier::new(&tape, &plan)));
+            assert_eq!(
+                dry_ctx.scratch().high_water_bytes(),
+                live_ctx.scratch().high_water_bytes(),
+                "DryRun scratch HWM must match live ScratchArena HWM for lane={lane:?} use_forward_into={use_forward_into}"
+            );
+            assert!(plan.activation_peak_bytes >= live_ctx.scratch().high_water_bytes() as u64);
+            let report = live_ctx.finish_step_verification().expect("sibling quantized Linear calls must match DryRun StepVerifier");
+            assert_eq!((report.expected_op_count, report.observed_op_count), (3, 3));
+        }
     }
 }
 

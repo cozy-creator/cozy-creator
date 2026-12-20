@@ -305,15 +305,14 @@ impl Ideogram46Attention {
         let (b, seq, d) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
         let (q, k, v) = match &self.qkv {
             Ideogram46QkvProj::Split { to_q, to_k, to_v } => {
-                let prep = Linear::prepare_int8_input(ctx, hidden, &[to_q, to_k, to_v])?;
                 let mut q = to_q
-                    .forward_prepared(ctx, &prep)?
+                    .forward(ctx, hidden)?
                     .view([b, seq, self.heads, self.head_dim])?;
                 let mut k = to_k
-                    .forward_prepared(ctx, &prep)?
+                    .forward(ctx, hidden)?
                     .view([b, seq, self.heads, self.head_dim])?;
                 let v = to_v
-                    .forward_prepared(ctx, &prep)?
+                    .forward(ctx, hidden)?
                     .view([b, seq, self.heads, self.head_dim])?;
                 rope.apply_qk_in_place(
                     ctx,
@@ -369,9 +368,8 @@ impl Ideogram46Mlp {
     }
 
     pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.w1, &self.w3])?;
-        let x1 = self.w1.forward_prepared(ctx, &prep)?;
-        let x3 = self.w3.forward_prepared(ctx, &prep)?;
+        let x1 = self.w1.forward(ctx, x)?;
+        let x3 = self.w3.forward(ctx, x)?;
         self.w2.forward_swiglu_split(ctx, &x1, &x3)
     }
 }

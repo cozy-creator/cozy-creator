@@ -258,28 +258,20 @@ impl Flux3ParallelBlock {
                 normed_buf
             };
 
-            // Share one ConvRot-256 INT8 quantization across all 4 sibling projections reading
-            // `normed` (`to_q`, `to_k`, `to_v`, and parallel `ff_in`). Zero overhead on BF16/FP8/CPU.
-            let normed_prep = Linear::prepare_int8_input(
-                s,
-                &normed,
-                &[&self.to_q, &self.to_k, &self.to_v, &self.ff_in],
-            )?;
-
             // 2. Parallel attention branch with bounded scratch:
             //    QKV -> FP32 Q/K RMSNorm + 4D interleaved RoPE -> single cast to BF16 -> SDPA -> to_out
             let mut branch_sum = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
                 let mut q = self
                     .to_q
-                    .forward_prepared(in_s, &normed_prep)?
+                    .forward(in_s, &normed)?
                     .view([1, seq, h, hd])?;
                 let mut k = self
                     .to_k
-                    .forward_prepared(in_s, &normed_prep)?
+                    .forward(in_s, &normed)?
                     .view([1, seq, h, hd])?;
                 let v = self
                     .to_v
-                    .forward_prepared(in_s, &normed_prep)?
+                    .forward(in_s, &normed)?
                     .view([1, seq, h, hd])?;
                 rope.apply_qk_in_place(
                     in_s,
@@ -306,7 +298,7 @@ impl Flux3ParallelBlock {
 
             // 3. Parallel SwiGLU MLP branch (gate_first = true) with bounded scratch:
             let ff_out = s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
-                let h_ff = self.ff_in.forward_prepared(in_s, &normed_prep)?;
+                let h_ff = self.ff_in.forward(in_s, &normed)?;
                 self.ff_out.forward_with_prologue_into(
                     in_s,
                     &h_ff,

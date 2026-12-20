@@ -21,12 +21,11 @@
 //!     `key_attn_{q,k}_norm: RMSNorm(64)`, 1D temporal RoPE `[8, 28, 28]` `theta=256.0`,
 //!     per-frame or segment cross-attention without `row_bias`, `proj_keyboard: 1024->2048`).
 //!
-//! Uses `ctx.scope` per streamed block, `PreparedInt8Input::for_linears` for shared Q/K/V
-//! ConvRot quantization, and `StepGraph::with_slot_namespace` support during denoising steps.
+//! Uses `ctx.scope` per streamed block, automatic `QuantActCache` sharing for Q/K/V
+//! quantization, and `StepGraph::with_slot_namespace` support during denoising steps.
 
 use strassen::ctx::StepCtx;
 use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::linear::PreparedInt8Input;
 use strassen::nn::{
     self, Attention, AttnSpec, Conv3d, Conv3dConfig, LayerNorm, Linear, RMSNorm, RopeLayout,
     RopeTable,
@@ -454,40 +453,30 @@ impl MMDoubleStreamBlock {
             let img_n1 = apply_batch_adaln_ln(s, &ln_no_affine, img, &img_mods, 0, d, d)?;
             let txt_n1 = apply_batch_adaln_ln(s, &ln_no_affine, txt, &txt_mods, 0, d, d)?;
 
-            let img_prep = PreparedInt8Input::for_linears(
-                s,
-                &img_n1,
-                &[&self.img_attn_q, &self.img_attn_k, &self.img_attn_v],
-            )?;
             let mut img_q = self
                 .img_attn_q
-                .forward_prepared(s, &img_prep)?
+                .forward(s, &img_n1)?
                 .view([b, l_img, self.num_heads, self.head_dim])?;
             let mut img_k = self
                 .img_attn_k
-                .forward_prepared(s, &img_prep)?
+                .forward(s, &img_n1)?
                 .view([b, l_img, self.num_heads, self.head_dim])?;
             let img_v = self
                 .img_attn_v
-                .forward_prepared(s, &img_prep)?
+                .forward(s, &img_n1)?
                 .view([b, l_img, self.num_heads, self.head_dim])?;
 
-            let txt_prep = PreparedInt8Input::for_linears(
-                s,
-                &txt_n1,
-                &[&self.txt_attn_q, &self.txt_attn_k, &self.txt_attn_v],
-            )?;
             let txt_q_raw = self
                 .txt_attn_q
-                .forward_prepared(s, &txt_prep)?
+                .forward(s, &txt_n1)?
                 .view([b, l_txt, self.num_heads, self.head_dim])?;
             let txt_k_raw = self
                 .txt_attn_k
-                .forward_prepared(s, &txt_prep)?
+                .forward(s, &txt_n1)?
                 .view([b, l_txt, self.num_heads, self.head_dim])?;
             let txt_v = self
                 .txt_attn_v
-                .forward_prepared(s, &txt_prep)?
+                .forward(s, &txt_n1)?
                 .view([b, l_txt, self.num_heads, self.head_dim])?;
 
             // 2. Per-head QK-RMSNorm + 3D RoPE on img_q/img_k ONLY; RMSNorm (no RoPE) on txt_q/txt_k.

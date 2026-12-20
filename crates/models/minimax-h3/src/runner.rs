@@ -359,25 +359,23 @@ impl MinimaxH3RefinerBlock {
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
         ctx.scope(|s| {
             let n1 = self.norm1.forward(s, x)?;
-            let prep_qkv =
-                Linear::prepare_int8_input(s, &n1, &[&self.to_q, &self.to_k, &self.to_v])?;
             let q = self.norm_q.forward(
                 s,
                 &self
                     .to_q
-                    .forward_prepared(s, &prep_qkv)?
+                    .forward(s, &n1)?
                     .view([1, s_len, heads, hd])?,
             )?;
             let k = self.norm_k.forward(
                 s,
                 &self
                     .to_k
-                    .forward_prepared(s, &prep_qkv)?
+                    .forward(s, &n1)?
                     .view([1, s_len, heads, hd])?,
             )?;
             let v = self
                 .to_v
-                .forward_prepared(s, &prep_qkv)?
+                .forward(s, &n1)?
                 .view([1, s_len, heads, hd])?;
             let ao = self
                 .attn
@@ -1251,17 +1249,12 @@ impl MinimaxH3Block {
                             0,
                             1,
                         )?;
-                        let prep_qkv = Linear::prepare_int8_input(
-                            cs,
-                            &n1,
-                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                        )?;
                         let rope_slice = rope.slice(range)?;
                         cs.scope(|sq| {
                             let mut q4 = self
                                 .attn
                                 .to_q
-                                .forward_prepared(sq, &prep_qkv)?
+                                .forward(sq, &n1)?
                                 .view([1, len, heads, hd])?;
                             rope_slice.apply_in_place(sq, &mut q4, Some(&self.attn.norm_q))
                         })?;
@@ -1269,12 +1262,12 @@ impl MinimaxH3Block {
                             let mut k4 = self
                                 .attn
                                 .to_k
-                                .forward_prepared(sk, &prep_qkv)?
+                                .forward(sk, &n1)?
                                 .view([1, len, heads, hd])?;
                             rope_slice.apply_in_place(sk, &mut k4, Some(&self.attn.norm_k))
                         })?;
                         cs.scope(|sv| {
-                            let _ = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                            let _ = self.attn.to_v.forward(sv, &n1)?;
                             Ok(())
                         })
                     })?;
@@ -1333,14 +1326,9 @@ impl MinimaxH3Block {
                                         0,
                                         1,
                                     )?;
-                                    let prep_qkv = Linear::prepare_int8_input(
-                                        cs,
-                                        &n1,
-                                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                    )?;
                                     let rope_slice = rope.slice(range.clone())?;
                                     cs.scope(|sq| {
-                                        let q_all = self.attn.to_q.forward_prepared(sq, &prep_qkv)?;
+                                        let q_all = self.attn.to_q.forward(sq, &n1)?;
                                         let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let mut q_g_c =
                                             contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
@@ -1353,7 +1341,7 @@ impl MinimaxH3Block {
                                         copy_into(sq, &q_g_c, &mut q_dst)
                                     })?;
                                     cs.scope(|sk| {
-                                        let k_all = self.attn.to_k.forward_prepared(sk, &prep_qkv)?;
+                                        let k_all = self.attn.to_k.forward(sk, &n1)?;
                                         let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let mut k_g_c =
                                             contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
@@ -1366,7 +1354,7 @@ impl MinimaxH3Block {
                                         copy_into(sk, &k_g_c, &mut k_dst)
                                     })?;
                                     cs.scope(|sv| {
-                                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                                        let v_all = self.attn.to_v.forward(sv, &n1)?;
                                         let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
                                         let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
@@ -1398,13 +1386,8 @@ impl MinimaxH3Block {
                                         0,
                                         1,
                                     )?;
-                                    let prep_kv = Linear::prepare_int8_input(
-                                        cs,
-                                        &n1,
-                                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                    )?;
                                     cs.scope(|sk| {
-                                        let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
+                                        let k_all = self.attn.to_k.forward(sk, &n1)?;
                                         let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let mut k_g_c =
                                             contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
@@ -1417,7 +1400,7 @@ impl MinimaxH3Block {
                                         copy_into(sk, &k_g_c, &mut k_dst)
                                     })?;
                                     cs.scope(|sv| {
-                                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
+                                        let v_all = self.attn.to_v.forward(sv, &n1)?;
                                         let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
                                         let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
@@ -1440,13 +1423,7 @@ impl MinimaxH3Block {
                                                 0,
                                                 1,
                                             )?;
-                                            let prep_q = Linear::prepare_int8_input(
-                                                sq,
-                                                &n1,
-                                                &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                            )?;
-                                            let q_all =
-                                                self.attn.to_q.forward_prepared(sq, &prep_q)?;
+                                            let q_all = self.attn.to_q.forward(sq, &n1)?;
                                             let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
                                             let q_c =
                                                 contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
@@ -1568,17 +1545,12 @@ impl MinimaxH3Block {
                         0,
                         1,
                     )?;
-                    let prep_qkv = Linear::prepare_int8_input(
-                        cs,
-                        &n1,
-                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                    )?;
                     let rope_slice = rope.slice(range.clone())?;
                     cs.scope(|sq| {
                         let mut q4 = self
                             .attn
                             .to_q
-                            .forward_prepared(sq, &prep_qkv)?
+                            .forward(sq, &n1)?
                             .view([1, len, heads, hd])?;
                         rope_slice.apply_in_place(sq, &mut q4, Some(&self.attn.norm_q))?;
                         let q_bytes = sq.to_host_bytes(&q4)?;
@@ -1589,7 +1561,7 @@ impl MinimaxH3Block {
                         let mut k4 = self
                             .attn
                             .to_k
-                            .forward_prepared(sk, &prep_qkv)?
+                            .forward(sk, &n1)?
                             .view([1, len, heads, hd])?;
                         rope_slice.apply_in_place(sk, &mut k4, Some(&self.attn.norm_k))?;
                         let k_bytes = sk.to_host_bytes(&k4)?;
@@ -1597,7 +1569,7 @@ impl MinimaxH3Block {
                         Ok(())
                     })?;
                     cs.scope(|sv| {
-                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                        let v_all = self.attn.to_v.forward(sv, &n1)?;
                         let v_bytes = sv.to_host_bytes(&v_all)?;
                         scatter_chunk(&v_bytes, range.start, len, &mut v_host);
                         Ok(())
@@ -1715,14 +1687,9 @@ impl MinimaxH3Block {
                                     0,
                                     1,
                                 )?;
-                                let prep_qkv = Linear::prepare_int8_input(
-                                    cs,
-                                    &n1,
-                                    &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                )?;
                                 let rope_slice = rope.slice(range.clone())?;
                                 cs.scope(|sq| {
-                                    let q_all = self.attn.to_q.forward_prepared(sq, &prep_qkv)?;
+                                    let q_all = self.attn.to_q.forward(sq, &n1)?;
                                     let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
                                     let mut q_g_c =
                                         contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
@@ -1735,7 +1702,7 @@ impl MinimaxH3Block {
                                     copy_into(sq, &q_g_c, &mut q_dst)
                                 })?;
                                 cs.scope(|sk| {
-                                    let k_all = self.attn.to_k.forward_prepared(sk, &prep_qkv)?;
+                                    let k_all = self.attn.to_k.forward(sk, &n1)?;
                                     let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
                                     let mut k_g_c =
                                         contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
@@ -1748,7 +1715,7 @@ impl MinimaxH3Block {
                                     copy_into(sk, &k_g_c, &mut k_dst)
                                 })?;
                                 cs.scope(|sv| {
-                                    let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                                    let v_all = self.attn.to_v.forward(sv, &n1)?;
                                     let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                     let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
                                     let mut v_dst = v_grp.narrow(1, range.start, len)?;
@@ -1789,13 +1756,8 @@ impl MinimaxH3Block {
                                     0,
                                     1,
                                 )?;
-                                let prep_kv = Linear::prepare_int8_input(
-                                    cs,
-                                    &n1,
-                                    &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                )?;
                                 cs.scope(|sk| {
-                                    let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
+                                    let k_all = self.attn.to_k.forward(sk, &n1)?;
                                     let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
                                     let mut k_g_c =
                                         contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
@@ -1808,7 +1770,7 @@ impl MinimaxH3Block {
                                     copy_into(sk, &k_g_c, &mut k_dst)
                                 })?;
                                 cs.scope(|sv| {
-                                    let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
+                                    let v_all = self.attn.to_v.forward(sv, &n1)?;
                                     let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                     let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
                                     let mut v_dst = v_grp.narrow(1, range.start, len)?;
@@ -1834,13 +1796,7 @@ impl MinimaxH3Block {
                                             0,
                                             1,
                                         )?;
-                                        let prep_q = Linear::prepare_int8_input(
-                                            sq,
-                                            &n1,
-                                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                                        )?;
-                                        let q_all =
-                                            self.attn.to_q.forward_prepared(sq, &prep_q)?;
+                                        let q_all = self.attn.to_q.forward(sq, &n1)?;
                                         let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let q_c =
                                             contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
@@ -2044,14 +2000,9 @@ impl MinimaxH3Block {
                         let mut q_c = ub.q.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
                         let mut k_c = ub.k.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
                         let mut v_c = ub.v.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                        let prep_qkv = Linear::prepare_int8_input(
-                            cs,
-                            &n1,
-                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                        )?;
-                        self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
-                        self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
-                        self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
+                        self.attn.to_q.forward_into(cs, &n1, &mut q_c)?;
+                        self.attn.to_k.forward_into(cs, &n1, &mut k_c)?;
+                        self.attn.to_v.forward_into(cs, &n1, &mut v_c)?;
 
                         let mut q4 = q_c.view([1, len, heads, hd])?;
                         let mut k4 = k_c.view([1, len, heads, hd])?;
@@ -2125,14 +2076,9 @@ impl MinimaxH3Block {
                             k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
                             v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
                         );
-                        let prep_qkv = Linear::prepare_int8_input(
-                            cs,
-                            &n1,
-                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
-                        )?;
-                        self.attn.to_q.forward_prepared_into(cs, &prep_qkv, &mut q_c)?;
-                        self.attn.to_k.forward_prepared_into(cs, &prep_qkv, &mut k_c)?;
-                        self.attn.to_v.forward_prepared_into(cs, &prep_qkv, &mut v_c)?;
+                        self.attn.to_q.forward_into(cs, &n1, &mut q_c)?;
+                        self.attn.to_k.forward_into(cs, &n1, &mut k_c)?;
+                        self.attn.to_v.forward_into(cs, &n1, &mut v_c)?;
 
                         let mut q4 = q_c.view([1, len, heads, hd])?;
                         let mut k4 = k_c.view([1, len, heads, hd])?;

@@ -629,17 +629,12 @@ impl Flux2DoubleBlock {
             // Image QKV + fused QK-RMSNorm + 4D RoPE
             s.scope(|in_s| {
                 let x = ln.forward_adaln(in_s, &img, &im[0], &im[1])?;
-                let x_prep = Linear::prepare_int8_input(
-                    in_s,
-                    &x,
-                    &[&self.to_q, &self.to_k, &self.to_v],
-                )?;
                 let mut iq = q_j.narrow(0, txt_tokens, img_tokens)?;
                 let mut ik = k_j.narrow(0, txt_tokens, img_tokens)?;
                 let mut iv = v_j.narrow(0, txt_tokens, img_tokens)?;
-                self.to_q.forward_prepared_into(in_s, &x_prep, &mut iq)?;
-                self.to_k.forward_prepared_into(in_s, &x_prep, &mut ik)?;
-                self.to_v.forward_prepared_into(in_s, &x_prep, &mut iv)?;
+                self.to_q.forward_into(in_s, &x, &mut iq)?;
+                self.to_k.forward_into(in_s, &x, &mut ik)?;
+                self.to_v.forward_into(in_s, &x, &mut iv)?;
                 let mut iq4 = iq.view([1, img_tokens, h, hd])?;
                 let mut ik4 = ik.view([1, img_tokens, h, hd])?;
                 rope_img.apply_qk_in_place(in_s, &mut iq4, &mut ik4, Some(&self.norm_q), Some(&self.norm_k))
@@ -648,17 +643,12 @@ impl Flux2DoubleBlock {
             // Text QKV + fused QK-RMSNorm + 4D RoPE
             s.scope(|in_s| {
                 let x = ln.forward_adaln(in_s, &txt, &tm[0], &tm[1])?;
-                let x_prep = Linear::prepare_int8_input(
-                    in_s,
-                    &x,
-                    &[&self.add_q, &self.add_k, &self.add_v],
-                )?;
                 let mut tq = q_j.narrow(0, 0, txt_tokens)?;
                 let mut tk = k_j.narrow(0, 0, txt_tokens)?;
                 let mut tv = v_j.narrow(0, 0, txt_tokens)?;
-                self.add_q.forward_prepared_into(in_s, &x_prep, &mut tq)?;
-                self.add_k.forward_prepared_into(in_s, &x_prep, &mut tk)?;
-                self.add_v.forward_prepared_into(in_s, &x_prep, &mut tv)?;
+                self.add_q.forward_into(in_s, &x, &mut tq)?;
+                self.add_k.forward_into(in_s, &x, &mut tk)?;
+                self.add_v.forward_into(in_s, &x, &mut tv)?;
                 let mut tq4 = tq.view([1, txt_tokens, h, hd])?;
                 let mut tk4 = tk.view([1, txt_tokens, h, hd])?;
                 rope_txt.apply_qk_in_place(

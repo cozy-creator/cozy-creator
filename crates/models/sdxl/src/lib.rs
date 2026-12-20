@@ -117,7 +117,6 @@ use strassen::models::{
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, LinearPrologue,
 };
-use strassen::nn::linear::PreparedInt8Input;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
@@ -570,7 +569,6 @@ impl BasicTransformerBlock {
             ctx,
             x,
             prompt_embeds,
-            None,
             batch,
             hw,
             text_tokens,
@@ -585,7 +583,6 @@ impl BasicTransformerBlock {
         ctx: &StepCtx,
         x: &mut Tensor,
         prompt_embeds: &Tensor,
-        prompt_prep: Option<&PreparedInt8Input>,
         batch: usize,
         hw: usize,
         text_tokens: usize,
@@ -595,7 +592,7 @@ impl BasicTransformerBlock {
         let (h, hd) = (self.attn.heads, self.attn.head_dim);
         let c = h * hd;
         let rows = batch * hw;
-        // Self-attention (shared ConvRot-256 INT8 pre-quantization across Q/K/V,
+        // Self-attention (automatic QuantActCache sharing across Q/K/V,
         // with optional HiDiffusion MSW-MSA 2×2 shifted window attention).
         ctx.scope(|s| {
             let n = self.norm1.forward(s, x)?;
@@ -618,22 +615,17 @@ impl BasicTransformerBlock {
                 let win_tokens = win_h * win_w;
                 let win_rows = win_batch * win_tokens;
                 let win_flat = win_in.view([win_rows, c])?;
-                let n_prep = Linear::prepare_int8_input(
-                    s,
-                    &win_flat,
-                    &[&self.attn1_q, &self.attn1_k, &self.attn1_v],
-                )?;
                 let q = self
                     .attn1_q
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &win_flat)?
                     .view([win_batch, win_tokens, h, hd])?;
                 let k = self
                     .attn1_k
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &win_flat)?
                     .view([win_batch, win_tokens, h, hd])?;
                 let v = self
                     .attn1_v
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &win_flat)?
                     .view([win_batch, win_tokens, h, hd])?;
                 let ao = self
                     .attn
@@ -655,22 +647,17 @@ impl BasicTransformerBlock {
                 };
                 nn::add_in_place(s, x, &ao_flat)
             } else {
-                let n_prep = Linear::prepare_int8_input(
-                    s,
-                    &n,
-                    &[&self.attn1_q, &self.attn1_k, &self.attn1_v],
-                )?;
                 let q = self
                     .attn1_q
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &n)?
                     .view([batch, hw, h, hd])?;
                 let k = self
                     .attn1_k
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &n)?
                     .view([batch, hw, h, hd])?;
                 let v = self
                     .attn1_v
-                    .forward_prepared(s, &n_prep)?
+                    .forward(s, &n)?
                     .view([batch, hw, h, hd])?;
                 let ao = self
                     .attn
@@ -684,39 +671,25 @@ impl BasicTransformerBlock {
         ctx.scope(|s| {
             let n = self.norm2.forward(s, x)?;
             let q = self.attn2_q.forward(s, &n)?.view([batch, hw, h, hd])?;
-            let owned_prep;
-            let kv_prep = match prompt_prep {
-                Some(p) => p,
-                None => {
-                    owned_prep = Linear::prepare_int8_input(
-                        s,
-                        prompt_embeds,
-                        &[&self.attn2_k, &self.attn2_v],
-                    )?;
-                    &owned_prep
-                }
-            };
             let k = self
                 .attn2_k
-                .forward_prepared(s, kv_prep)?
+                .forward(s, prompt_embeds)?
                 .view([batch, text_tokens, h, hd])?;
             let v = self
                 .attn2_v
-                .forward_prepared(s, kv_prep)?
+                .forward(s, prompt_embeds)?
                 .view([batch, text_tokens, h, hd])?;
             let mut ao = self.attn.forward(s, &q, &k, &v, AttnSpec::new())?.view([rows, c])?;
             if let Some((site, ip_tokens, ip_len, ip_scale)) = ip_site
                 && ip_scale != 0.0
             {
-                let ip_prep =
-                    Linear::prepare_int8_input(s, ip_tokens, &[&site.to_k_ip, &site.to_v_ip])?;
                 let k_ip = site
                     .to_k_ip
-                    .forward_prepared(s, &ip_prep)?
+                    .forward(s, ip_tokens)?
                     .view([batch, ip_len, h, hd])?;
                 let v_ip = site
                     .to_v_ip
-                    .forward_prepared(s, &ip_prep)?
+                    .forward(s, ip_tokens)?
                     .view([batch, ip_len, h, hd])?;
                 let mut ip_ao = self
                     .attn
@@ -839,13 +812,6 @@ impl Transformer2DModel {
                 let normed = self.norm.forward(s, x)?.with_layout(Layout::Nchw);
                 normed.to_layout(s, Layout::Nhwc)?.view([b * hw, c])?
             };
-            // Pre-quantize shared `prompt_embeds` ONCE across all 2–10 blocks' cross-attention K/V.
-            let mut kv_siblings: Vec<&Linear> = Vec::with_capacity(self.blocks.len() * 2);
-            for tb in &self.blocks {
-                kv_siblings.push(&tb.attn2_k);
-                kv_siblings.push(&tb.attn2_v);
-            }
-            let prompt_prep = Linear::prepare_int8_input(s, prompt_embeds, &kv_siblings)?;
             let mut hidden = self.proj_in.forward(s, &flat)?;
             for (blk_idx, tb) in self.blocks.iter().enumerate() {
                 let ip_site = ip.map(|(stage_kind, sites, ip_tokens, ip_len, scale)| {
@@ -873,7 +839,6 @@ impl Transformer2DModel {
                     s,
                     &mut hidden,
                     prompt_embeds,
-                    Some(&prompt_prep),
                     b,
                     hw,
                     text_tokens,

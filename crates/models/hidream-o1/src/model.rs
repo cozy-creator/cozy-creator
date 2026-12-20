@@ -7,8 +7,8 @@
 //!    on T2I, pinned only during reference vision encoding on I2I.
 //! 3. `denoise_heads` (`10` keys, `0.07 GiB`): [`PinnedModule`] holding `norm`, `t_embedder1`,
 //!    `x_embedder`, and `final_layer2`.
-//! 4. `layers` (`396` keys, `36` layers): [`StreamedBlocks<HiDreamLayer>`] with
-//!    `PreparedInt8Input` on `q_proj`/`k_proj` and `gate_proj`/`up_proj`, fused Q/K RMSNorm +
+//! 4. `layers` (`396` keys, `36` layers): [`StreamedBlocks<HiDreamLayer>`] with automatic
+//!    `QuantActCache` reuse on `q_proj`/`k_proj` and `gate_proj`/`up_proj`, fused Q/K RMSNorm +
 //!    SplitHalf M-RoPE, GQA `32Q:8KV` (`head_dim = 128`), `KvCacheOp::Extract` (causal prefix)
 //!    and `KvCacheOp::StaticPrefix` (non-causal denoise, 100% `StepGraph` capturable!).
 
@@ -18,7 +18,6 @@ use strassen::nn::{
     copy_into, silu,
 };
 use strassen::diffusion::f32_to_bf16_bits;
-use strassen::nn::linear::PreparedInt8Input;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
@@ -240,14 +239,13 @@ impl HiDreamLayer {
         let seq = h.dim(1)?;
         ctx.scope(|s| {
             let x = self.input_layernorm.forward(s, h)?;
-            let prep_qk = PreparedInt8Input::for_linears(s, &x, &[&self.q_proj, &self.k_proj])?;
             let mut q = self
                 .q_proj
-                .forward_prepared(s, &prep_qk)?
+                .forward(s, &x)?
                 .view([1, seq, self.num_heads, self.head_dim])?;
             let mut k = self
                 .k_proj
-                .forward_prepared(s, &prep_qk)?
+                .forward(s, &x)?
                 .view([1, seq, self.num_kv_heads, self.head_dim])?;
             let v = self
                 .v_proj
@@ -275,10 +273,8 @@ impl HiDreamLayer {
             add_in_place(s, h, &o)?;
 
             let x2 = self.post_attention_layernorm.forward(s, h)?;
-            let prep_mlp =
-                PreparedInt8Input::for_linears(s, &x2, &[&self.gate_proj, &self.up_proj])?;
-            let gate = self.gate_proj.forward_prepared(s, &prep_mlp)?;
-            let up = self.up_proj.forward_prepared(s, &prep_mlp)?;
+            let gate = self.gate_proj.forward(s, &x2)?;
+            let up = self.up_proj.forward(s, &x2)?;
             let mlp_out = self.down_proj.forward_swiglu_split(s, &gate, &up)?;
             add_in_place(s, h, &mlp_out)
         })
@@ -301,14 +297,13 @@ impl HiDreamLayer {
         let seq = h.dim(1)?;
         ctx.scope(|s| {
             let x = self.input_layernorm.forward(s, h)?;
-            let prep_qk = PreparedInt8Input::for_linears(s, &x, &[&self.q_proj, &self.k_proj])?;
             let mut q = self
                 .q_proj
-                .forward_prepared(s, &prep_qk)?
+                .forward(s, &x)?
                 .view([1, seq, self.num_heads, self.head_dim])?;
             let mut k = self
                 .k_proj
-                .forward_prepared(s, &prep_qk)?
+                .forward(s, &x)?
                 .view([1, seq, self.num_kv_heads, self.head_dim])?;
             let v = self
                 .v_proj
@@ -344,10 +339,8 @@ impl HiDreamLayer {
             add_in_place(s, h, &o)?;
 
             let x2 = self.post_attention_layernorm.forward(s, h)?;
-            let prep_mlp =
-                PreparedInt8Input::for_linears(s, &x2, &[&self.gate_proj, &self.up_proj])?;
-            let gate = self.gate_proj.forward_prepared(s, &prep_mlp)?;
-            let up = self.up_proj.forward_prepared(s, &prep_mlp)?;
+            let gate = self.gate_proj.forward(s, &x2)?;
+            let up = self.up_proj.forward(s, &x2)?;
             let mlp_out = self.down_proj.forward_swiglu_split(s, &gate, &up)?;
             add_in_place(s, h, &mlp_out)
         })

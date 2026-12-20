@@ -1543,11 +1543,9 @@ impl H3ImageRefinerBlock {
         let (heads, hd) = (self.attn.heads, self.attn.head_dim);
         ctx.scope(|s| {
             let h1 = self.norm1.forward(s, x)?;
-            let prep_qkv =
-                Linear::prepare_int8_input(s, &h1, &[&self.to_q, &self.to_k, &self.to_v])?;
-            let q = self.to_q.forward_prepared(s, &prep_qkv)?;
-            let k = self.to_k.forward_prepared(s, &prep_qkv)?;
-            let v = self.to_v.forward_prepared(s, &prep_qkv)?;
+            let q = self.to_q.forward(s, &h1)?;
+            let k = self.to_k.forward(s, &h1)?;
+            let v = self.to_v.forward(s, &h1)?;
             let q = self.norm_q.forward(s, &q.view([1, seq, heads, hd])?)?;
             let k = self.norm_k.forward(s, &k.view([1, seq, heads, hd])?)?;
             let v = v.view([1, seq, heads, hd])?;
@@ -1839,11 +1837,6 @@ impl MinimaxH3ImageBlock {
                     0,
                     1,
                 )?;
-                let prep_qkv = Linear::prepare_int8_input(
-                    as_ctx,
-                    &h_attn_in,
-                    &[&self.to_q, &self.to_k, &self.to_v],
-                )?;
                 let is_dense_layer = blk_idx <= 1;
                 let attn_policy = as_ctx.attn_policy();
                 // Owner decision (2026-12-17): Follow official upstream exact-layer protection:
@@ -1855,12 +1848,9 @@ impl MinimaxH3ImageBlock {
                     let mut q_2d = ub.q.view([s_r, heads * hd])?;
                     let mut k_2d = ub.k.view([s_r, heads * hd])?;
                     let mut v_2d = ub.v.view([s_r, heads * hd])?;
-                    self.to_q
-                        .forward_prepared_into(as_ctx, &prep_qkv, &mut q_2d)?;
-                    self.to_k
-                        .forward_prepared_into(as_ctx, &prep_qkv, &mut k_2d)?;
-                    self.to_v
-                        .forward_prepared_into(as_ctx, &prep_qkv, &mut v_2d)?;
+                    self.to_q.forward_into(as_ctx, &h_attn_in, &mut q_2d)?;
+                    self.to_k.forward_into(as_ctx, &h_attn_in, &mut k_2d)?;
+                    self.to_v.forward_into(as_ctx, &h_attn_in, &mut v_2d)?;
                     let mut q4 = ub.q.clone();
                     let mut k4 = ub.k.clone();
                     rope.apply_qk_in_place(
@@ -1899,9 +1889,9 @@ impl MinimaxH3ImageBlock {
                     })?;
                     ub.out.view([s_r, heads * hd])?
                 } else {
-                    let q = self.to_q.forward_prepared(as_ctx, &prep_qkv)?;
-                    let k = self.to_k.forward_prepared(as_ctx, &prep_qkv)?;
-                    let v = self.to_v.forward_prepared(as_ctx, &prep_qkv)?;
+                    let q = self.to_q.forward(as_ctx, &h_attn_in)?;
+                    let k = self.to_k.forward(as_ctx, &h_attn_in)?;
+                    let v = self.to_v.forward(as_ctx, &h_attn_in)?;
                     let mut q4 = q.view([1, s_r, heads, hd])?;
                     let mut k4 = k.view([1, s_r, heads, hd])?;
                     rope.apply_qk_in_place(

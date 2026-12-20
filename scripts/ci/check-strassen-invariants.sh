@@ -202,6 +202,18 @@ if [[ -n "$unexpected_py" ]]; then
   printf '%s' "$unexpected_py" >&2
 fi
 
+# 6. Ban manual PreparedInt8Input / PreparedFp8Input / forward_prepared* in model & component crates
+#    (Linear::forward / forward_into automatically share quantized activations via QuantActCache).
+forbidden_prepared_input="$(
+  git grep -nE '\b(PreparedInt8Input|PreparedFp8Input|prepare_int8_input|prepare_fp8_input|forward_prepared|forward_prepared_into|forward_prepared_fp8|forward_prepared_fp8_into)\b' -- \
+    'crates/models/' 'crates/strassen-components/' \
+    | grep -vE '^[^:]+:[0-9]+:\s*//' || true
+)"
+if [[ -n "$forbidden_prepared_input" ]]; then
+  fail "Manual PreparedInt8Input / PreparedFp8Input / forward_prepared* APIs are forbidden in crates/models/* and crates/strassen-components/* (use plain Linear::forward / forward_into):"
+  echo "$forbidden_prepared_input" >&2
+fi
+
 if [[ "$failures" -ne 0 ]]; then
   echo "Strassen v1 architecture invariants FAILED ($failures violation(s))." >&2
   exit 1
