@@ -22,8 +22,8 @@ pub mod text_encoder;
 pub mod weights;
 
 pub use crate::ctx::{
-    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, LocalRunHarness,
-    NoopProgressSink, RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
+    BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, InvokeMeta, LocalRunHarness,
+    LoraLoader, NoopProgressSink, RecordingProgressSink, RunArtifactMeta, RunCtx, RunProgressSink,
     UlyssesDriver, VramReliever,
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
@@ -33,8 +33,8 @@ pub use crate::oracle::{
     TapRecorder, TapSample, compare_against_oracle,
 };
 pub use crate::plugin::{
-    ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    StatelessSession, WarmSessionKeySpec,
+    CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
+    PreparedDelegation, PreparedInvocation, StatelessSession, WarmSessionKeySpec,
 };
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
@@ -43,7 +43,9 @@ pub use crate::text_encoder::{
 };
 pub use crate::weights::{
     ACTIVE_LORA_SLOTS_RESOURCE_KEY, ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot,
-    BoundWeightSlot, WeightSlots,
+    BoundWeightSlot, INVOKE_UNBOUND_RESOURCE_KEY, LoadedAdapterSlot, QUANT_POLICY_RESOURCE_KEY,
+    VARIANT_NAME_RESOURCE_KEY, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY,
+    WeightSlots,
 };
 
 #[cfg(test)]

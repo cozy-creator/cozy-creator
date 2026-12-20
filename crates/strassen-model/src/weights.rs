@@ -21,6 +21,22 @@ pub const ACTIVE_LORA_SLOTS_RESOURCE_KEY: &str = "active_lora_slots";
 /// (e.g. Fun Acc PDD, control-mode `img_in.modules_to_save`, conditional LoRA slots).
 pub const ADAPTER_SLOTS_RESOURCE_KEY: &str = "adapter_slots";
 
+/// Host-attached resource key storing the active model variant name (`String`).
+pub const VARIANT_NAME_RESOURCE_KEY: &str = "variant_name";
+
+/// Host-attached resource key storing explicitly unbound per-invoke slots
+/// (`BTreeMap<String, (String, String)>`: `slot_name -> (code, reason)`).
+pub const INVOKE_UNBOUND_RESOURCE_KEY: &str = "invoke_unbound";
+
+/// Host-attached resource key storing the active quantization policy (`strassen::adapter::QuantPolicy`).
+pub const QUANT_POLICY_RESOURCE_KEY: &str = "quant_policy";
+
+/// Host-attached resource key storing the active VRAM budget in bytes (`u64`).
+pub const VRAM_BUDGET_BYTES_RESOURCE_KEY: &str = "vram_budget_bytes";
+
+/// Host-attached resource key storing the optional explicit software VRAM cap in bytes (`u64`).
+pub const VRAM_CAP_BYTES_RESOURCE_KEY: &str = "vram_cap_bytes";
+
 /// One active bound adapter/overlay checkpoint passed from the host into a [`crate::ModelPlugin`].
 #[derive(Clone)]
 pub struct AdapterCheckpointSlot {
@@ -33,6 +49,27 @@ impl std::fmt::Debug for AdapterCheckpointSlot {
         f.debug_struct("AdapterCheckpointSlot")
             .field("slot_name", &self.slot_name)
             .field("sha256", &self.checkpoint.id().sha256)
+            .finish()
+    }
+}
+
+/// One resolved runtime LoRA slot loaded by the host with its source checkpoint and [`LoraSet`],
+/// delivered to [`crate::ModelSession::set_adapter_slots`] for slot-aware adapter hot-swaps.
+#[derive(Clone)]
+pub struct LoadedAdapterSlot {
+    pub slot_name: String,
+    pub checkpoint: Arc<Checkpoint>,
+    pub strength: f32,
+    pub loras: Arc<strassen::adapter::LoraSet>,
+}
+
+impl std::fmt::Debug for LoadedAdapterSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedAdapterSlot")
+            .field("slot_name", &self.slot_name)
+            .field("sha256", &self.checkpoint.id().sha256)
+            .field("strength", &self.strength)
+            .field("adapter_count", &self.loras.len())
             .finish()
     }
 }

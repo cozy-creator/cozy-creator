@@ -155,6 +155,28 @@ pub trait UlyssesDriver: Send + Sync {
     /// Release scratch and detached `ProcessGroup` handles across follower sessions after error/cancel.
     fn release_follower_scratch(&self);
 }
+
+/// Host-injected TensorFS LoRA checkpoint loader (`cr-402`) so plugins with conditional or
+/// stage-specific adapter slots can load a bound [`tensorfs::store::Checkpoint`] into a runtime
+/// [`LoraSet`] on demand without leaking model-specific branches into `PluginHost`.
+pub trait LoraLoader: Send + Sync {
+    fn load_checkpoint_lora(
+        &self,
+        label: &str,
+        slot_name: &str,
+        checkpoint: &Arc<tensorfs::store::Checkpoint>,
+        strength: f32,
+    ) -> Result<Arc<LoraSet>>;
+}
+
+/// Generic per-invoke host metadata attached to [`RunCtx::invoke_meta`] (active model variant
+/// name, optional software VRAM cap, and explicitly unbound per-invoke slot diagnostics).
+#[derive(Debug, Clone, Default)]
+pub struct InvokeMeta {
+    pub variant_name: String,
+    pub vram_cap_bytes: Option<u64>,
+    pub invoke_unbound: BTreeMap<String, (String, String)>,
+}
 /// Content-addressed reference image provenance recorded in [`RunArtifactMeta::references`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundReferenceRecord {
@@ -217,6 +239,8 @@ pub struct RunCtx<'a> {
     work_dir: Option<PathBuf>,
     vram_reliever: Option<&'a dyn VramReliever>,
     ulysses_driver: Option<Arc<dyn UlyssesDriver>>,
+    lora_loader: Option<&'a dyn LoraLoader>,
+    invoke_meta: InvokeMeta,
     run_meta: RunArtifactMeta,
 }
 
@@ -258,6 +282,8 @@ impl<'a> RunCtx<'a> {
             work_dir: None,
             vram_reliever: None,
             ulysses_driver: None,
+            lora_loader: None,
+            invoke_meta: InvokeMeta::default(),
             run_meta: RunArtifactMeta::default(),
         }
     }
@@ -329,6 +355,18 @@ impl<'a> RunCtx<'a> {
         self
     }
 
+    /// Attach a host-owned TensorFS LoRA checkpoint loader for stage-conditional adapters.
+    pub fn with_lora_loader(mut self, loader: &'a dyn LoraLoader) -> Self {
+        self.lora_loader = Some(loader);
+        self
+    }
+
+    /// Attach generic per-invoke host metadata (variant name, VRAM cap, unbound slot reasons).
+    pub fn with_invoke_meta(mut self, meta: InvokeMeta) -> Self {
+        self.invoke_meta = meta;
+        self
+    }
+
     /// Optional host-owned VRAM reliever for pre-decode headroom guards & OOM retries.
     #[inline]
     pub fn vram_reliever(&self) -> Option<&'a dyn VramReliever> {
@@ -339,6 +377,29 @@ impl<'a> RunCtx<'a> {
     #[inline]
     pub fn ulysses_driver(&self) -> Option<&Arc<dyn UlyssesDriver>> {
         self.ulysses_driver.as_ref()
+    }
+
+    /// Generic per-invoke host metadata (variant name, optional VRAM cap, unbound slots).
+    #[inline]
+    pub fn invoke_meta(&self) -> &InvokeMeta {
+        &self.invoke_meta
+    }
+
+    /// Load a standalone or composed TensorFS LoRA checkpoint into a runtime [`LoraSet`] via the
+    /// host-attached [`LoraLoader`].
+    pub fn load_lora_checkpoint(
+        &self,
+        label: &str,
+        slot_name: &str,
+        checkpoint: &Arc<tensorfs::store::Checkpoint>,
+        strength: f32,
+    ) -> Result<Arc<LoraSet>> {
+        let loader = self.lora_loader.ok_or_else(|| {
+            ModelError::Weights(format!(
+                "cannot load LoRA slot `{slot_name}` ({label}): no host LoraLoader attached to RunCtx"
+            ))
+        })?;
+        loader.load_checkpoint_lora(label, slot_name, checkpoint, strength)
     }
     /// Strassen execution engine backing this invocation.
     #[inline]
