@@ -3714,6 +3714,32 @@ mod tests {
         }
     }
 
+    // Qwen3.5 0.8B Q8_0, unsloth/Qwen3.5-0.8B-MTP-GGUF @ cf8a611f.
+    // Run alone on an idle board. The peak includes other device clients.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA, COZY_QWEN_TE_GGUF and COZY_QWEN_TE_SIDECAR"]
+    fn cuda_prefill_16k_six_gib_matches_stock_tokens() {
+        let Command::Qualify(args) = parse_args(&s(&[
+            "qualify", "--model", &std::env::var("COZY_QWEN_TE_GGUF").unwrap(),
+            "--sidecar", &std::env::var("COZY_QWEN_TE_SIDECAR").unwrap(),
+            "--vram-cap-mib", "6144", "--kv-dtype", "f16", "--ctx-short", "1024",
+            "--ctx-long", "16384", "--warmup", "6", "--max-tokens", "33",
+            "--mtp-steps", "2", "--json-schema",
+        ])).unwrap() else { panic!() };
+        let report = run_qualify(&args).unwrap();
+        assert!(report.ctx_1k.passed && report.ctx_16k.passed);
+        let measured = &report.ctx_16k.measurement;
+        assert!(measured.peak_vram_mib > 0.0 && measured.peak_vram_mib <= 6144.0);
+        // SHA-256 of compact JSON token arrays from unmodified llama.cpp b13235
+        // with greedy draft-mtp and F16 KV on the same checkpoint.
+        assert_eq!(measured.prompt_ids_sha256,
+            "80e0d9962bf96430128ba33c0c67bc710a589a6f47f5143b9bdcf679cdeb4008");
+        assert_eq!(measured.generated_ids_sha256,
+            "8ec7f75410c2a7c3195822941251274ccb776a2d22d1c39a396c1ff024ad1f1a");
+        assert!(!report.all_gates_passed, "no stock evidence file supplied");
+    }
+
     #[test]
     fn round3_warmup_preserves_first_tokens() {
         for steps in [0, 2] {
