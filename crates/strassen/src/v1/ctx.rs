@@ -21,7 +21,10 @@ use crate::v1::engine::{
 };
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
-use crate::v1::graph::{ActiveCaptureState, EagerThunk, GraphSegment};
+use crate::v1::graph::{
+    ActiveCaptureState, EagerThunk, GraphKey, GraphSegment, StepGraph, StepGraphStats,
+    io_tensors_sig,
+};
 use crate::v1::tensor::{DType, IntoShape, PersistentHandle, StorageRef, Tensor};
 use crate::{Error, Result};
 
@@ -566,6 +569,33 @@ impl Drop for VerifiedOpGuard<'_> {
     }
 }
 
+/// Panic-safe RAII lease holding a [`StepCtx`]-owned [`StepGraph`] during graphed execution.
+pub(crate) struct OwnedStepGraphLease {
+    graph: Option<StepGraph>,
+    slot: Arc<Mutex<Option<StepGraph>>>,
+    invalidation_pending: Arc<AtomicBool>,
+    engine: Arc<Engine>,
+}
+impl OwnedStepGraphLease {
+    #[inline]
+    pub(crate) fn graph_mut(&mut self) -> &mut StepGraph { self.graph.as_mut().expect("leased StepGraph") }
+    pub(crate) fn restore(mut self) {
+        if let Some(mut g) = self.graph.take() {
+            if self.invalidation_pending.swap(false, Ordering::AcqRel) { g.clear_and_destroy(&self.engine); }
+            let mut slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() { *slot = Some(g); } else { g.clear_and_destroy(&self.engine); }
+        }
+    }
+}
+impl Drop for OwnedStepGraphLease {
+    fn drop(&mut self) { if let Some(mut g) = self.graph.take() { g.clear_and_destroy(&self.engine); } }
+}
+
+struct ActiveStepGeomGuard { slot: Arc<Mutex<Option<u64>>>, prev: Option<u64> }
+impl Drop for ActiveStepGeomGuard {
+    fn drop(&mut self) { *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = self.prev; }
+}
+
 /// Unified per-step execution context carrying execution [`Engine`], scratch arena, multi-GPU
 /// Ulysses [`ProcessGroup`], policies, LoRAs, cancellation, CUDA graph capture guards, and telemetry.
 #[derive(Debug)]
@@ -580,6 +610,10 @@ pub struct StepCtx {
     capturing: Arc<AtomicBool>,
     no_graph_depth: Arc<AtomicUsize>,
     active_capture: Arc<Mutex<Option<ActiveCaptureState>>>,
+    cuda_graphs_enabled: AtomicBool,
+    step_graph: Arc<Mutex<Option<StepGraph>>>,
+    graph_invalidation_pending: Arc<AtomicBool>,
+    active_step_geom_hash: Arc<Mutex<Option<u64>>>,
     timeline_enabled: Arc<AtomicBool>,
     vram_budget_bytes: u64,
     /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
@@ -599,75 +633,151 @@ impl Default for StepCtx {
 
 impl Drop for StepCtx {
     fn drop(&mut self) {
+        if let Some(mut g) = self.step_graph.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            g.clear_and_destroy(&self.engine);
+        }
         self.engine.release_scratch_arena(self.scratch.arena_id());
         self.scratch.set_base_device_ptr(0);
     }
 }
 
 impl StepCtx {
+    fn from_parts(engine: Arc<Engine>, scratch: ScratchArena, slab_epoch: u64, vram_budget_bytes: u64) -> Self {
+        let cap = scratch.capacity_bytes();
+        Self {
+            engine, dist: None, scratch, quant_policy: QuantPolicy::auto(), attn_policy: AttentionPolicy::auto(),
+            loras: LoraSet::empty_arc(), cancel: Arc::new(AtomicBool::new(false)),
+            capturing: Arc::new(AtomicBool::new(false)), no_graph_depth: Arc::new(AtomicUsize::new(0)),
+            active_capture: Arc::new(Mutex::new(None)), cuda_graphs_enabled: AtomicBool::new(false),
+            step_graph: Arc::new(Mutex::new(None)), graph_invalidation_pending: Arc::new(AtomicBool::new(false)),
+            active_step_geom_hash: Arc::new(Mutex::new(None)), timeline_enabled: Arc::new(AtomicBool::new(false)),
+            vram_budget_bytes, last_slab_epoch: AtomicU64::new(slab_epoch),
+            verifier_active: AtomicBool::new(false), verifier_op_depth: AtomicUsize::new(0),
+            verifier: Mutex::new(None),
+            telemetry: Mutex::new(StepTelemetry { scratch_capacity_bytes: cap, ..StepTelemetry::default() }),
+        }
+    }
+
     /// Construct a new CPU-backed `StepCtx` with `scratch_capacity_bytes` initial bump reservation.
     pub fn new(scratch_capacity_bytes: usize) -> Self {
         let engine = Engine::cpu(SmArch::Sm89);
         let scratch = ScratchArena::new(scratch_capacity_bytes);
-        let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
-        let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap);
+        let _ = engine.ensure_scratch_capacity(scratch.arena_id(), 0, scratch.capacity_bytes());
         scratch.set_base_device_ptr(engine.scratch_base_device_ptr(scratch.arena_id()));
-        Self {
-            engine,
-            dist: None,
-            scratch,
-            quant_policy: QuantPolicy::auto(),
-            attn_policy: AttentionPolicy::auto(),
-            loras: LoraSet::empty_arc(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            capturing: Arc::new(AtomicBool::new(false)),
-            no_graph_depth: Arc::new(AtomicUsize::new(0)),
-            active_capture: Arc::new(Mutex::new(None)),
-            timeline_enabled: Arc::new(AtomicBool::new(false)),
-            vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
-            last_slab_epoch: AtomicU64::new(slab_epoch),
-            verifier_active: AtomicBool::new(false),
-            verifier_op_depth: AtomicUsize::new(0),
-            verifier: Mutex::new(None),
-            telemetry: Mutex::new(StepTelemetry {
-                scratch_capacity_bytes: cap,
-                ..StepTelemetry::default()
-            }),
-        }
+        Self::from_parts(engine, scratch, slab_epoch, DEFAULT_VRAM_BUDGET_BYTES)
     }
 
     /// Construct a `StepCtx` bound to a live CUDA or CPU [`Engine`] with an initial scratch slab.
     pub fn with_engine(engine: Arc<Engine>, scratch_capacity_bytes: usize) -> Result<Self> {
         engine.bind_current_thread_context()?;
         let scratch = ScratchArena::new(scratch_capacity_bytes);
-        let cap = scratch.capacity_bytes();
         let slab_epoch = engine.scratch_slab_epoch();
-        engine.ensure_scratch_capacity(scratch.arena_id(), 0, cap)?;
+        engine.ensure_scratch_capacity(scratch.arena_id(), 0, scratch.capacity_bytes())?;
         scratch.set_base_device_ptr(engine.scratch_base_device_ptr(scratch.arena_id()));
         let vram_budget_bytes = engine.vram_budget_bytes();
-        Ok(Self {
-            engine,
-            dist: None,
-            scratch,
-            quant_policy: QuantPolicy::auto(),
-            attn_policy: AttentionPolicy::auto(),
-            loras: LoraSet::empty_arc(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            capturing: Arc::new(AtomicBool::new(false)),
-            no_graph_depth: Arc::new(AtomicUsize::new(0)),
-            active_capture: Arc::new(Mutex::new(None)),
-            timeline_enabled: Arc::new(AtomicBool::new(false)),
-            vram_budget_bytes,
-            last_slab_epoch: AtomicU64::new(slab_epoch),
-            verifier_active: AtomicBool::new(false),
-            verifier_op_depth: AtomicUsize::new(0),
-            verifier: Mutex::new(None),
-            telemetry: Mutex::new(StepTelemetry {
-                scratch_capacity_bytes: cap,
-                ..StepTelemetry::default()
-            }),
-        })
+        Ok(Self::from_parts(engine, scratch, slab_epoch, vram_budget_bytes))
+    }
+
+    /// Enable or disable [`StepCtx`]-owned CUDA Graph capture/replay (auto-disabled during `DryRun` / `StepVerifier`).
+    pub fn with_cuda_graphs(mut self, enabled: bool) -> Self { self.set_cuda_graphs_enabled(enabled); self }
+
+    /// Toggle [`StepCtx`]-owned CUDA Graph capture/replay at runtime, destroying captured slots on disable.
+    pub fn set_cuda_graphs_enabled(&mut self, enabled: bool) {
+        self.cuda_graphs_enabled.store(enabled, Ordering::Release);
+        let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
+        if enabled && !self.engine.is_dry_run() {
+            match slot.as_mut() {
+                Some(g) if g.is_enabled() => {}
+                Some(g) => { g.clear_and_destroy(&self.engine); *slot = Some(StepGraph::new(true)); }
+                None => *slot = Some(StepGraph::new(true)),
+            }
+        } else if let Some(mut g) = slot.take() {
+            g.clear_and_destroy(&self.engine);
+        }
+    }
+
+    /// True when owned CUDA Graphs are enabled and neither [`Engine::is_dry_run`] nor [`Self::has_step_verifier`] is active.
+    #[inline]
+    pub fn cuda_graphs_enabled(&self) -> bool {
+        self.cuda_graphs_enabled.load(Ordering::Acquire) && !self.engine.is_dry_run() && !self.has_step_verifier()
+            && self.step_graph.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(StepGraph::is_enabled)
+    }
+
+    /// Destroy all captured CUDA graphs held by this [`StepCtx`].
+    pub fn invalidate_graphs(&mut self) {
+        let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut g) = *slot {
+            g.clear_and_destroy(&self.engine);
+        } else if self.cuda_graphs_enabled.load(Ordering::Acquire) && !self.engine.is_dry_run() {
+            self.graph_invalidation_pending.store(true, Ordering::Release);
+        }
+    }
+
+    /// Snapshot warmup/capture/replay counters from this context's owned [`StepGraph`].
+    pub fn graph_stats(&self) -> Option<StepGraphStats> {
+        self.step_graph.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(StepGraph::stats)
+    }
+
+    /// Active structural step geometry hash set by [`Self::begin_step_with`] / [`Self::run_step`].
+    #[inline]
+    pub fn active_step_geom_hash(&self) -> Option<u64> {
+        *self.active_step_geom_hash.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Begin a new step and store `io_tensors_sig(regime, io_tensors)` for automatic graph keying.
+    pub fn begin_step_with(&mut self, regime: &str, io_tensors: &[&Tensor]) -> u64 {
+        let _ = self.begin_step();
+        let hash = io_tensors_sig(regime, io_tensors);
+        *self.active_step_geom_hash.lock().unwrap_or_else(|e| e.into_inner()) = Some(hash);
+        hash
+    }
+
+    /// Run one step with [`Self::begin_step_with`], restoring/clearing active step state on exit or error.
+    pub fn run_step<R>(&mut self, regime: &str, io_tensors: &[&Tensor], f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
+        let _guard = ActiveStepGeomGuard { slot: Arc::clone(&self.active_step_geom_hash), prev: self.active_step_geom_hash() };
+        let _ = self.begin_step_with(regime, io_tensors);
+        f(self)
+    }
+
+    pub(crate) fn take_owned_graph_for_auto_step(&mut self) -> Option<(u64, OwnedStepGraphLease)> {
+        if !self.cuda_graphs_enabled.load(Ordering::Acquire) || self.engine.is_dry_run() || self.has_step_verifier() || self.is_capturing() {
+            return None;
+        }
+        let geom_hash = self.active_step_geom_hash()?;
+        let graph = {
+            let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|g| !g.is_enabled()) { return None; }
+            slot.take()?
+        };
+        Some((geom_hash, OwnedStepGraphLease {
+            graph: Some(graph), slot: Arc::clone(&self.step_graph),
+            invalidation_pending: Arc::clone(&self.graph_invalidation_pending), engine: Arc::clone(&self.engine),
+        }))
+    }
+
+    /// Execute one graphed unit at `(slot, phase=0)` via the owned [`StepGraph`] when active, or eagerly otherwise.
+    pub fn run_graphed_unit(&mut self, slot: usize, mut f: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<()> {
+        if let Some((geom_hash, mut lease)) = self.take_owned_graph_for_auto_step() {
+            let res = lease.graph_mut().run(self, GraphKey::new(slot, 0, geom_hash), f).map(|_| ());
+            lease.restore();
+            res
+        } else {
+            f(self)
+        }
+    }
+
+    /// Execute one graphed block at `(block_idx, phase=0)` returning `R` (`fallback_default` on graph replay).
+    pub fn run_block_graphed<R>(&mut self, block_idx: usize, fallback_default: R, mut f: impl FnMut(&mut StepCtx) -> Result<R>) -> Result<R> {
+        if let Some((geom_hash, mut lease)) = self.take_owned_graph_for_auto_step() {
+            let mut out = Some(fallback_default);
+            let res = lease.graph_mut().run(self, GraphKey::new(block_idx, 0, geom_hash), |c| { out = Some(f(c)?); Ok(()) });
+            lease.restore();
+            res?;
+            Ok(out.expect("output populated or defaulted"))
+        } else {
+            f(self)
+        }
     }
 
     /// Attach a multi-GPU Ulysses [`ProcessGroup`] (1×–8× sequence parallelism).
@@ -800,6 +910,10 @@ impl StepCtx {
         let _ = self.engine.bind_current_thread_context();
         self.engine.dry_run_reset_arena(self.scratch.arena_id());
         let step = self.scratch.begin_step();
+        *self
+            .active_step_geom_hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         if self.ensure_scratch_slab_materialized().is_ok() {
             self.engine
                 .acquire_scratch_use_lease(self.scratch.arena_id());
@@ -815,9 +929,20 @@ impl StepCtx {
 
     /// Reset scratch bump cursor to `0`, invalidate all prior scratch epochs, and clear
     /// [`QuantActCache`] cleanly without incrementing `step_index`.
+    ///
+    /// If the scratch arena's device base VA changed since graphs were captured, also destroys
+    /// all [`StepCtx`]-owned captured CUDA graphs automatically.
     pub fn reset_scratch(&self) -> u64 {
         self.engine.dry_run_reset_arena(self.scratch.arena_id());
         let epoch = self.scratch.reset_scratch();
+        let cur_ptr = self.sync_scratch_base_device_ptr();
+        let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut g) = *slot
+            && g.has_mismatched_scratch_base_ptr(cur_ptr)
+        {
+            g.clear_and_destroy(&self.engine);
+        }
+        drop(slot);
         self.record_timeline_event("reset_scratch", None);
         epoch
     }
@@ -2630,5 +2755,62 @@ mod tests {
         cpu_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
         let _ = (nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap()); // missing pre silu!
         assert!(cpu_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("index 0") && m.contains("silu")));
+    }
+
+    #[test]
+    fn step_ctx_owned_step_graph_lifecycle_invalidation_and_dry_run_verifier_guards() {
+        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
+        use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+        use crate::v1::nn;
+
+        let mut ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
+        assert!(ctx.cuda_graphs_enabled() && ctx.active_step_geom_hash().is_none());
+        let x = ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+
+        let (mut unit_runs, mut block_vals) = (0usize, Vec::new());
+        for _ in 0..3 {
+            let v = ctx.run_step("denoise", &[&x], |c| {
+                assert!(c.active_step_geom_hash().is_some());
+                c.run_graphed_unit(0, |gc| { unit_runs += 1; gc.scope(|s| s.alloc([8, 16], DType::Bf16).map(|_| ())) })?;
+                c.run_block_graphed(1, 0usize, |gc| { gc.scope(|s| s.alloc([8, 16], DType::Bf16).map(|_| ()))?; Ok(42) })
+            }).unwrap();
+            block_vals.push(v);
+            assert!(ctx.active_step_geom_hash().is_none());
+        }
+        assert_eq!((unit_runs, block_vals), (2, vec![42, 42, 0]));
+        let st = ctx.graph_stats().unwrap();
+        assert_eq!((st.warmups, st.captures, st.replays), (2, 2, 2));
+
+        // Error in run_step clears active_step_geom_hash; VA change invalidates on reset_scratch; LoRA change invalidates via CtxStructuralSig.
+        assert!(ctx.run_step::<()>("denoise", &[&x], |_| Err(Error::Config("boom".into()))).is_err());
+        assert!(ctx.active_step_geom_hash().is_none());
+        ctx.scratch().set_base_device_ptr_for_test(0x1000);
+        let _ = ctx.reset_scratch();
+        assert_eq!(ctx.graph_stats().unwrap().invalidations, 2);
+        for _ in 0..2 { ctx.run_step("denoise", &[&x], |c| c.run_graphed_unit(0, |_| Ok(()))).unwrap(); }
+        let d = LoraLayerDelta::new("q", 4, 4, 1, 1.0, vec![0.1; 4], vec![0.1; 4], None, LoraFormat::StandardLora).unwrap();
+        ctx.set_loras(Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers("a", LoraFormat::StandardLora, 1.0, vec![d]))));
+        let mut rewarmed = false;
+        ctx.run_step("denoise", &[&x], |c| c.run_graphed_unit(0, |gc| { assert!(!gc.is_capturing()); rewarmed = true; Ok(()) })).unwrap();
+        assert!(rewarmed);
+        ctx.invalidate_graphs();
+        assert!(ctx.cuda_graphs_enabled());
+
+        // DryRun & StepVerifier disable owned graphs automatically.
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap().with_cuda_graphs(true);
+        assert!(!dry_ctx.cuda_graphs_enabled() && dry_ctx.graph_stats().is_none());
+        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        dry_ctx.run_step("denoise", &[&dry_x], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &dry_x).map(|_| ()))).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        let mut v_ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
+        let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        v_ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        assert!(!v_ctx.cuda_graphs_enabled());
+        v_ctx.run_step("denoise", &[&vx], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &vx).map(|_| ()))).unwrap();
+        assert!(v_ctx.finish_step_verification().is_ok());
+        assert!(v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());
     }
 }
