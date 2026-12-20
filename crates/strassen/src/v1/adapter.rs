@@ -419,7 +419,8 @@ impl AttentionTable {
     const EXACT_OUTLIERS_BLOCK1: &'static [usize] = &[1];
 
     /// Look up the canonical attention configuration for `(workload, profile, arch_class)` under
-    /// an unquantized BF16 lane. Call [`Self::lookup_for_arch`] when resolving a concrete [`SmArch`].
+    /// an unquantized BF16 lane. Call [`Self::lookup_for_lane`] when the DiT checkpoint lane is
+    /// known so consumer `ArchClass::MmaSync` quantized image DiTs engage default 8-bit attention.
     #[inline]
     pub const fn lookup(
         workload: ModelWorkload,
@@ -454,13 +455,10 @@ impl AttentionTable {
             };
         }
 
-        // Design choice (ev-025): route exact 16-bit layers and Sol `prefix_exact` rows on consumer
-        // GeForce MmaSync (`sm_86`/`sm_89`/`sm_120`/`sm_121`) to Fp16Accum (2x TC rate); datacenter
-        // Wgmma/Tcgen05 (and Sm80 via `lookup_for_arch`) stay Auto/cuDNN.
-        let exact_backend = match arch_class {
-            ArchClass::MmaSync => AttentionBackend::Fp16Accum,
-            ArchClass::Wgmma | ArchClass::Tcgen05 => AttentionBackend::Auto,
-        };
+        // Reverts #5092: default `exact_backend` stays `Auto` (FP32-accumulate cuDNN/FlashAttention)
+        // across all profiles and SM families so protected/exact/block-0/short-seq layers and
+        // full-rate workstation/datacenter sm_86/89/120/121 cards never silently drop to FP16-accum.
+        // `AttentionBackend::Fp16Accum` remains strictly explicit opt-in via `with_validated_backend`.
 
         // Owner decision (2026-12-17): enable 8-bit attention by default on consumer mma.sync families for quantized image DiTs (block 0 exact; datacenter Hopper/Blackwell stay exact 16-bit cuDNN).
         if matches!(profile, InferenceProfile::Quality) {
@@ -477,7 +475,7 @@ impl AttentionTable {
                     },
                     backend: AttentionBackend::Int8Mma,
                     dense_step_backend: AttentionBackend::Int8Mma,
-                    exact_backend,
+                    exact_backend: AttentionBackend::Auto,
                     dense_layers: Self::DENSE_LAYERS_NONE,
                     outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
                 };
@@ -489,7 +487,7 @@ impl AttentionTable {
                 mode: AttentionMode::Exact,
                 backend: AttentionBackend::Auto,
                 dense_step_backend: AttentionBackend::Auto,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_NONE,
                 outlier_layers: Self::EXACT_OUTLIERS_NONE,
             };
@@ -532,7 +530,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -548,7 +546,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -564,7 +562,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -580,7 +578,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -596,7 +594,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -612,7 +610,7 @@ impl AttentionTable {
                 },
                 backend: sol_8bit,
                 dense_step_backend: dense_backend,
-                exact_backend,
+                exact_backend: AttentionBackend::Auto,
                 dense_layers: Self::DENSE_LAYERS_H3,
                 outlier_layers: h3_exact_outliers,
             },
@@ -628,7 +626,7 @@ impl AttentionTable {
                     },
                     backend: dense_backend,
                     dense_step_backend: dense_backend,
-                    exact_backend,
+                    exact_backend: AttentionBackend::Auto,
                     dense_layers: Self::DENSE_LAYERS_NONE,
                     outlier_layers: Self::EXACT_OUTLIERS_BLOCK0,
                 }
@@ -649,8 +647,8 @@ impl AttentionTable {
         }
     }
 
-    /// Concrete-`SmArch` lookup keeping datacenter `Sm80` on `Auto` while consumer GeForce
-    /// (`sm_86`/`sm_89`/`sm_120`/`sm_121`) uses `Fp16Accum` for `exact_backend`.
+    /// Concrete-`SmArch` lookup returning the canonical [`AttentionTableEntry`]; `exact_backend`
+    /// is always [`AttentionBackend::Auto`] (FP32-accumulate) unless explicitly pinned by caller.
     #[inline]
     pub const fn lookup_for_arch(
         workload: ModelWorkload,
@@ -658,11 +656,7 @@ impl AttentionTable {
         arch: SmArch,
         quant_lane: QuantLane,
     ) -> AttentionTableEntry {
-        let mut entry = Self::lookup_for_lane(workload, profile, ArchClass::from_sm_arch(arch), quant_lane);
-        if matches!(entry.exact_backend, AttentionBackend::Fp16Accum) && !AttentionBackend::supports_fp16_accum(arch) {
-            entry.exact_backend = AttentionBackend::Auto;
-        }
-        entry
+        Self::lookup_for_lane(workload, profile, ArchClass::from_sm_arch(arch), quant_lane)
     }
 
     /// Build an [`AttentionPolicy`] from the declarative table for `(workload, profile, arch)`
@@ -681,9 +675,7 @@ impl AttentionTable {
     ) -> AttentionPolicy {
         let entry = Self::lookup_for_arch(workload, profile, arch, quant_lane);
         match entry.mode {
-            AttentionMode::Exact => AttentionPolicy::auto()
-                .with_profile(profile)
-                .with_exact_backend(entry.exact_backend),
+            AttentionMode::Exact => AttentionPolicy::auto().with_profile(profile),
             AttentionMode::QuantizedDense { min_seq_len } => AttentionPolicy {
                 profile,
                 backend: entry.backend,
@@ -897,7 +889,8 @@ impl AttentionBackend {
         )
     }
 
-    /// Whether `arch` is a consumer GeForce GPU (`sm_86`/`sm_89`/`sm_120`/`sm_121`) where FP16-accum runs at 2x rate.
+    /// Whether `arch` supports the explicit opt-in `Fp16Accum` FlashAttention kernel
+    /// (`sm_86`/`sm_89`/`sm_120`/`sm_121`; never enabled by default).
     #[inline]
     pub const fn supports_fp16_accum(arch: SmArch) -> bool {
         matches!(arch, SmArch::Sm86 | SmArch::Sm89 | SmArch::Sm120 | SmArch::Sm121)
@@ -4756,17 +4749,9 @@ mod tests {
                             panic!("AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) invalid exact_backend: {e}")
                         });
 
-                        let expected_exact = if !matches!(workload, ModelWorkload::VaeOrDecoder)
-                            && !matches!(profile, InferenceProfile::Exact)
-                            && AttentionBackend::supports_fp16_accum(arch)
-                        {
-                            AttentionBackend::Fp16Accum
-                        } else {
-                            AttentionBackend::Auto
-                        };
                         assert_eq!(
-                            pol.exact_backend, expected_exact,
-                            "AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) exact_backend mismatch"
+                            pol.exact_backend, AttentionBackend::Auto,
+                            "AttentionTable({workload:?}, {profile:?}, {arch:?}, {lane:?}) exact_backend must default to Auto"
                         );
 
                         let is_consumer_quant_image_quality = matches!(workload, ModelWorkload::ImageDit)
@@ -4802,24 +4787,20 @@ mod tests {
                                 !eff.is_4bit(),
                                 "effective_backend resolved to 4-bit {eff:?} for ({workload:?}, {profile:?}, {arch:?}, {lane:?})"
                             );
+                            assert_ne!(
+                                eff, AttentionBackend::Fp16Accum,
+                                "default AttentionTable must never auto-select Fp16Accum for ({workload:?}, {profile:?}, {arch:?}, {lane:?})"
+                            );
                             eff.validate_for_arch(arch).unwrap();
 
-                            // VAEs/decoders and InferenceProfile::Exact are ALWAYS Auto/cuDNN;
-                            // non-quantized Quality stays 16-bit exact (`expected_exact` on exact
-                            // layers, `Auto` on regular layers).
+                            // VAEs/decoders and InferenceProfile::Exact are ALWAYS 16-bit lossless Auto/cuDNN,
+                            // as is Quality everywhere EXCEPT consumer mma.sync quantized image DiTs.
                             if matches!(workload, ModelWorkload::VaeOrDecoder)
                                 || matches!(profile, InferenceProfile::Exact)
+                                || (matches!(profile, InferenceProfile::Quality)
+                                    && !is_consumer_quant_image_quality)
                             {
                                 assert_eq!(eff, AttentionBackend::Auto);
-                            } else if matches!(profile, InferenceProfile::Quality)
-                                && !is_consumer_quant_image_quality
-                            {
-                                let expected = if exact {
-                                    expected_exact
-                                } else {
-                                    AttentionBackend::Auto
-                                };
-                                assert_eq!(eff, expected);
                                 assert!(!eff.is_lossy());
                             }
                             if is_consumer_quant_image_quality {
@@ -4827,7 +4808,7 @@ mod tests {
                                     || layer_idx == 0
                                     || live_tokens < IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN
                                 {
-                                    expected_exact
+                                    AttentionBackend::Auto
                                 } else {
                                     AttentionBackend::Int8Mma
                                 };
@@ -4894,7 +4875,7 @@ mod tests {
             turbo_fast
                 .effective_backend_with_dense(SmArch::Sm89, 45, 4, 8, 10000, 1000, true, false)
                 .unwrap(),
-            AttentionBackend::Fp16Accum
+            AttentionBackend::Auto
         );
 
         let turbo_agg = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Aggressive, SmArch::Sm89);
@@ -5063,28 +5044,23 @@ mod tests {
             (SmArch::Sm100, AttentionBackend::Cudnn),
             (SmArch::Sm103, AttentionBackend::Cudnn),
         ] {
-            let expected_exact = if AttentionBackend::supports_fp16_accum(arch) {
-                AttentionBackend::Fp16Accum
-            } else {
-                AttentionBackend::Auto
-            };
             for profile in [InferenceProfile::Fast, InferenceProfile::Aggressive] {
                 let img = AttentionPolicy::from_table(ModelWorkload::ImageDit, profile, arch);
                 assert_eq!(img.min_seq_len, IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN);
-                assert_eq!(img.exact_backend, expected_exact);
-                // Block 0 is always 16-bit lossless exact (`Fp16Accum` on consumer GeForce, `Auto` on datacenter).
+                assert_eq!(img.exact_backend, AttentionBackend::Auto);
+                // Block 0 is always 16-bit FP32-accumulate exact (`Auto`/cuDNN).
                 assert_eq!(
                     img.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
-                    expected_exact
+                    AttentionBackend::Auto
                 );
-                // Short sequences (< 2048) stay 16-bit lossless (`exact_backend` for lossy backends, `Cudnn` on Sm90/100/103).
+                // Short sequences (< 2048) stay 16-bit FP32-accumulate (`Auto` for lossy backends, `Cudnn` on Sm90/100/103).
                 let short_eff = img.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap();
                 assert!(
                     !short_eff.is_lossy(),
                     "short sequence (< 2048) must stay 16-bit lossless on {arch:?}, got {short_eff:?}"
                 );
                 if expected_dense.is_lossy() {
-                    assert_eq!(short_eff, expected_exact);
+                    assert_eq!(short_eff, AttentionBackend::Auto);
                 } else {
                     assert_eq!(short_eff, expected_dense);
                 }
@@ -5095,7 +5071,7 @@ mod tests {
                 );
             }
 
-            // Quality + BF16 is ALWAYS exact 16-bit on every arch.
+            // Quality + BF16 is ALWAYS exact 16-bit Auto/cuDNN on every arch.
             let q_bf16 = AttentionPolicy::from_table_for_lane(
                 ModelWorkload::ImageDit,
                 InferenceProfile::Quality,
@@ -5103,7 +5079,7 @@ mod tests {
                 QuantLane::Bf16,
             );
             assert_eq!(q_bf16.backend, AttentionBackend::Auto);
-            assert_eq!(q_bf16.exact_backend, expected_exact);
+            assert_eq!(q_bf16.exact_backend, AttentionBackend::Auto);
             assert_eq!(
                 q_bf16.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
                 AttentionBackend::Auto
@@ -5117,18 +5093,18 @@ mod tests {
                     arch,
                     q_lane,
                 );
-                assert_eq!(q_pol.exact_backend, expected_exact);
+                assert_eq!(q_pol.exact_backend, AttentionBackend::Auto);
                 if matches!(ArchClass::from_sm_arch(arch), ArchClass::MmaSync) {
                     assert_eq!(q_pol.backend, AttentionBackend::Int8Mma);
                     assert_eq!(q_pol.min_seq_len, IMAGE_QUANTIZED_DENSE_MIN_SEQ_LEN);
                     assert_eq!(q_pol.outlier_layers, vec![0]);
                     assert_eq!(
                         q_pol.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(),
-                        expected_exact
+                        AttentionBackend::Auto
                     );
                     assert_eq!(
                         q_pol.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(),
-                        expected_exact
+                        AttentionBackend::Auto
                     );
                     assert_eq!(
                         q_pol.effective_backend(arch, 1, 0, 8, 4096, 0, false).unwrap(),
@@ -5164,9 +5140,9 @@ mod tests {
 
         // 7. Hybrid 8-bit Dense + Block-Sparse under Fast on sm_120: dense steps 0..4 and always-dense
         //    blocks 0/1 route to `Int8Mma`, steps 4..8 on blocks >= 2 route to `BlockSparseInt8Mma`, and
-        //    outlier-key blocks (`is_exact_layer=true`, e.g. blocks 45/48/49) route to exact 16-bit `Fp16Accum`.
+        //    outlier-key blocks (`is_exact_layer=true`, e.g. blocks 45/48/49) stay FP32-accum `Auto`.
         let h3_fast_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
-        assert_eq!(h3_fast_5090.exact_backend, AttentionBackend::Fp16Accum);
+        assert_eq!(h3_fast_5090.exact_backend, AttentionBackend::Auto);
         assert_eq!(
             h3_fast_5090
                 .effective_backend(SmArch::Sm120, 5, 2, 8, 48000, 1000, false)
@@ -5195,7 +5171,7 @@ mod tests {
             h3_fast_5090
                 .effective_backend_with_dense(SmArch::Sm120, 45, 4, 8, 48000, 1000, true, false)
                 .unwrap(),
-            AttentionBackend::Fp16Accum
+            AttentionBackend::Auto
         );
 
         // 8. Explicit non-sparse backend pins clear `dense_first_steps` / `dense_last_steps`
@@ -5225,10 +5201,10 @@ mod tests {
                 );
             }
             // Exact outlier layers (`is_exact_layer=true`, e.g. blocks 45/48/49) honor explicit
-            // 16-bit lossless pins (`Auto`/`Cudnn`/`FlashAttention`/`Fp16Accum`) and NEVER quantize
-            // under a lossy pin (`Int8Mma` -> `Fp16Accum` on consumer GeForce).
+            // 16-bit pins (`Auto`/`Cudnn`/`FlashAttention`/`Fp16Accum`) and stay `Auto` under
+            // lossy pins (`Int8Mma`).
             let expected_exact_for_pin = if dense_pin.is_lossy() {
-                AttentionBackend::Fp16Accum
+                AttentionBackend::Auto
             } else {
                 dense_pin
             };
@@ -5243,7 +5219,7 @@ mod tests {
             .with_validated_backend(AttentionBackend::BlockSparseInt8Mma, SmArch::Sm120)
             .unwrap();
         assert_eq!(sparse_pin_turbo.dense_first_steps, 4);
-        assert_eq!(sparse_pin_turbo.exact_backend, AttentionBackend::Fp16Accum);
+        assert_eq!(sparse_pin_turbo.exact_backend, AttentionBackend::Auto);
         let sparse_pin_reg = AttentionPolicy::from_table(ModelWorkload::H3Regular, InferenceProfile::Fast, SmArch::Sm90)
             .with_validated_backend(AttentionBackend::BlockSparseInt8Fp8Wgmma, SmArch::Sm90)
             .unwrap();
@@ -5253,32 +5229,52 @@ mod tests {
     }
 
     #[test]
-    fn attention_table_consumer_geforce_fp16_accum_exact_backend_and_datacenter_guards() {
+    fn attention_table_defaults_stay_fp32_accum_auto_and_fp16_accum_is_explicit_opt_in() {
+        // Default `Quality` (and `Fast`/`Aggressive`/`Exact`) on sm_86/sm_89/sm_120/sm_121 must
+        // ALWAYS resolve protected/exact/block-0/short-seq attention to FP32-accumulate `Auto`,
+        // NEVER `Fp16Accum` (reverts #5092).
         for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
-            for workload in [ModelWorkload::H3Turbo, ModelWorkload::H3Regular, ModelWorkload::H3Regenerate, ModelWorkload::ImageDit] {
-                for profile in [InferenceProfile::Quality, InferenceProfile::Fast, InferenceProfile::Aggressive] {
-                    let pol = AttentionPolicy::from_table(workload, profile, arch);
-                    assert_eq!(pol.exact_backend, AttentionBackend::Fp16Accum);
-                    assert_eq!(pol.effective_backend(arch, 45, 4, 8, 48_000, 1000, true).unwrap(), AttentionBackend::Fp16Accum);
-                }
-                let exact = AttentionPolicy::from_table(workload, InferenceProfile::Exact, arch);
-                assert_eq!((exact.backend, exact.exact_backend), (AttentionBackend::Auto, AttentionBackend::Auto));
-            }
-            for &profile in InferenceProfile::ALL {
-                let vae = AttentionPolicy::from_table(ModelWorkload::VaeOrDecoder, profile, arch);
-                assert_eq!((vae.backend, vae.exact_backend), (AttentionBackend::Auto, AttentionBackend::Auto));
-            }
-        }
-        // Datacenter GPUs (Sm80 A100, Sm90 H100, Sm100 B200, Sm103 B300) stay Auto/cuDNN across all workloads/profiles.
-        for arch in [SmArch::Sm80, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
             for &workload in ModelWorkload::ALL {
                 for &profile in InferenceProfile::ALL {
-                    let entry = AttentionTable::lookup_for_arch(workload, profile, arch, QuantLane::Int8ConvRot);
-                    let pol = AttentionPolicy::from_table_for_lane(workload, profile, arch, QuantLane::Int8ConvRot);
-                    assert_eq!((entry.exact_backend, pol.exact_backend), (AttentionBackend::Auto, AttentionBackend::Auto));
-                    assert_eq!(pol.effective_backend(arch, 45, 4, 8, 48_000, 1000, true).unwrap(), AttentionBackend::Auto);
+                    for &lane in QuantLane::ALL {
+                        let entry = AttentionTable::lookup_for_arch(workload, profile, arch, lane);
+                        let pol = AttentionPolicy::from_table_for_lane(workload, profile, arch, lane);
+                        assert_eq!((entry.exact_backend, pol.exact_backend), (AttentionBackend::Auto, AttentionBackend::Auto));
+                        // Protected/exact blocks (e.g. H3 blocks 0/1/45/48/49 & refiners) stay Auto.
+                        for layer in [0usize, 1, 45, 48, 49] {
+                            let eff = pol.effective_backend(arch, layer, 4, 8, 48_000, 1000, true).unwrap();
+                            assert_eq!(eff, AttentionBackend::Auto);
+                        }
+                    }
                 }
             }
+            // Default Quality on ImageDiT (BF16 & quantized): block 0 and short seqs (<2048) stay Auto.
+            for lane in [QuantLane::Bf16, QuantLane::Int8ConvRot, QuantLane::Fp8Rowwise, QuantLane::Nvfp4] {
+                let img_q = AttentionPolicy::from_table_for_lane(ModelWorkload::ImageDit, InferenceProfile::Quality, arch, lane);
+                assert_eq!(img_q.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(), AttentionBackend::Auto);
+                assert_eq!(img_q.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(), AttentionBackend::Auto);
+                assert_eq!(img_q.effective_backend(arch, 5, 0, 8, 4096, 0, true).unwrap(), AttentionBackend::Auto);
+            }
+            // Explicit opt-in pin (`with_validated_backend(AttentionBackend::Fp16Accum, arch)`) still
+            // routes regular, exact, block-0, and short-seq calls to `Fp16Accum`.
+            let pinned = AttentionPolicy::from_table_for_lane(
+                ModelWorkload::ImageDit,
+                InferenceProfile::Quality,
+                arch,
+                QuantLane::Int8ConvRot,
+            )
+            .with_validated_backend(AttentionBackend::Fp16Accum, arch)
+            .unwrap();
+            assert_eq!((pinned.backend, pinned.exact_backend, pinned.explicit_backend, pinned.min_seq_len), (AttentionBackend::Fp16Accum, AttentionBackend::Fp16Accum, true, 0));
+            assert_eq!(pinned.effective_backend(arch, 0, 0, 8, 4096, 0, false).unwrap(), AttentionBackend::Fp16Accum);
+            assert_eq!(pinned.effective_backend(arch, 1, 0, 8, 1024, 0, false).unwrap(), AttentionBackend::Fp16Accum);
+            assert_eq!(pinned.effective_backend(arch, 45, 4, 8, 48_000, 1000, true).unwrap(), AttentionBackend::Fp16Accum);
+        }
+        // Datacenter GPUs (Sm80/Sm90/Sm100/Sm103) stay Auto everywhere and refuse explicit Fp16Accum pins.
+        for arch in [SmArch::Sm80, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
+            let pol = AttentionPolicy::from_table_for_lane(ModelWorkload::H3Turbo, InferenceProfile::Quality, arch, QuantLane::Int8ConvRot);
+            assert_eq!(pol.exact_backend, AttentionBackend::Auto);
+            assert!(pol.with_validated_backend(AttentionBackend::Fp16Accum, arch).is_err());
         }
     }
 
