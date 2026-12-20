@@ -423,3 +423,111 @@ impl TextEncoderService for NullTextEncoder {
         ))
     }
 }
+
+/// Static control text surrounding the user portion of a text prompt.
+#[derive(Clone, Copy, Debug)]
+pub struct ChatTemplate<'a> {
+    pub prefix: &'a str,
+    pub suffix: &'a str,
+}
+
+impl ChatTemplate<'_> {
+    pub fn render(&self, prompt: &str) -> String {
+        [self.prefix, prompt, self.suffix].concat()
+    }
+
+    /// Tokenize trusted delimiters separately so user text cannot insert control tokens.
+    pub fn encode(
+        &self,
+        tokenizer: &strassen::internal::tokenizer::Tokenizer,
+        prompt: &str,
+    ) -> Vec<u32> {
+        let mut ids = tokenizer.encode_with_special_parsing(self.prefix, true);
+        ids.extend(tokenizer.encode_with_special_parsing(prompt, false));
+        ids.extend(tokenizer.encode_with_special_parsing(self.suffix, true));
+        ids
+    }
+}
+
+/// Validate the encoder contract before copying. Optional row fitting truncates
+/// or zero-pads *after* encoding. Models using masks retain the full service API.
+pub fn encode_text_bf16(
+    encoder: &dyn TextEncoderService,
+    req: &TextEncodeRequest,
+    expected_dim: usize,
+    fit_rows: Option<usize>,
+) -> Result<(usize, Vec<u8>)> {
+    let mut output = encoder.encode(req)?;
+    let raw_rows = match output.shape.as_slice() {
+        [rows, dim] | [1, rows, dim] if *dim == expected_dim => *rows,
+        [] => output.token_count,
+        other => {
+            return Err(ModelError::TextEncoder(format!(
+                "expected hidden width {expected_dim}, got {other:?}"
+            )));
+        }
+    };
+    let bytes_for = |rows: usize| {
+        rows.checked_mul(expected_dim)
+            .and_then(|n| n.checked_mul(2))
+            .filter(|&n| n > 0)
+            .ok_or_else(|| ModelError::TextEncoder("invalid hidden state size".into()))
+    };
+    let expected = bytes_for(raw_rows)?;
+    let mut bytes = output
+        .hidden_states_bf16
+        .take()
+        .unwrap_or_else(|| output.to_bf16_bytes());
+    if bytes.len() != expected {
+        return Err(ModelError::TextEncoder(format!(
+            "expected {expected} bytes of hidden states, got {}",
+            bytes.len()
+        )));
+    }
+    let rows = fit_rows.unwrap_or(raw_rows);
+    let wanted = bytes_for(rows)?;
+    bytes
+        .try_reserve(wanted.saturating_sub(expected))
+        .map_err(|e| ModelError::TextEncoder(e.to_string()))?;
+    bytes.resize(wanted, 0);
+    Ok((rows, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_after_encoding_truncates_and_zero_pads() {
+        struct Fixture;
+        impl TextEncoderService for Fixture {
+            fn encode(&self, _: &TextEncodeRequest) -> Result<TextEncodeOutput> {
+                Ok(TextEncodeOutput::from_bf16(vec![1, 2, 3, 4], 2, 1))
+            }
+        }
+        let chat = ChatTemplate {
+            prefix: "user ",
+            suffix: " assistant",
+        };
+        assert_eq!(chat.render("x"), "user x assistant");
+        let tokenizer = strassen::internal::tokenizer::Tokenizer::from_whitespace_vocab(&[
+            "user",
+            "x",
+            "assistant",
+        ]);
+        assert_eq!(
+            chat.encode(&tokenizer, "x"),
+            tokenizer.encode("user x assistant")
+        );
+        let req = TextEncodeRequest::new("test", 512);
+        assert_eq!(
+            encode_text_bf16(&Fixture, &req, 1, Some(1)).unwrap(),
+            (1, vec![1, 2])
+        );
+        let (rows, bytes) = encode_text_bf16(&Fixture, &req, 1, Some(512)).unwrap();
+        assert_eq!((rows, bytes.len()), (512, 1024));
+        assert_eq!(&bytes[..4], &[1, 2, 3, 4]);
+        assert!(bytes[4..].iter().all(|&b| b == 0));
+        assert!(encode_text_bf16(&Fixture, &req, 2, None).is_err());
+    }
+}
