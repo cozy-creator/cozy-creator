@@ -3141,3 +3141,116 @@ fn protect_reclaim_regions_preserves_incoming_warm_weights_across_rungs() {
     assert_eq!(report.reclaimed_bytes, 4 * MIB);
     assert_eq!(w_incoming.state(), RegionState::Unmapped);
 }
+
+fn seed_unpinned_regions(
+    mgr: &Arc<GpuMemoryManager>,
+    count: u8,
+    bytes: usize,
+) -> Vec<Arc<crate::weights::WeightRegion>> {
+    (0..count)
+        .map(|i| {
+            let r = mgr
+                .weight_region(bytes, Arc::new(MockWeightSource::new(i + 1)), None, None)
+                .unwrap();
+            #[allow(unsafe_code)]
+            drop(unsafe { r.use_on(1) }.unwrap());
+            r
+        })
+        .collect()
+}
+
+#[test]
+fn kogorou_overceiling_deficit_use_on_evicts_two_regions_and_succeeds() {
+    const DEFICIT: usize = 320 * 1024; // 385,875,968 - 385,548,288
+    let backend = Arc::new(MockBackend::new(0, 18 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 2 * MIB);
+    assert!(!mgr.is_shared());
+    let regions = seed_unpinned_regions(&mgr, 4, 4 * MIB);
+    backend.set_extra_driver_used_bytes(DEFICIT);
+    assert_eq!(mgr.free_bytes(), 0);
+    assert_eq!(mgr.usable_capacity_bytes(), 16 * MIB - DEFICIT);
+
+    let incoming = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(99)), None, None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let _pin = unsafe { incoming.use_on(1) }
+        .expect("use_on must cover over-ceiling deficit + request by evicting 2 regions");
+    assert_eq!(regions[0].state(), RegionState::Unmapped);
+    assert_eq!(regions[1].state(), RegionState::Unmapped);
+    assert_eq!(regions[2].state(), RegionState::Mapped);
+    assert_eq!(regions[3].state(), RegionState::Mapped);
+    assert!(mgr.tracked_resident_bytes() <= mgr.usable_capacity_bytes());
+}
+
+#[test]
+fn ensure_free_vram_reclaims_overceiling_deficit_plus_target() {
+    const DEFICIT: usize = 320 * 1024;
+    let backend = Arc::new(MockBackend::new(0, 18 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 2 * MIB);
+    let _regions = seed_unpinned_regions(&mgr, 4, 4 * MIB);
+    backend.set_extra_driver_used_bytes(DEFICIT);
+    assert_eq!(mgr.free_bytes(), 0);
+
+    assert_eq!(mgr.ensure_free_vram(4 * MIB).unwrap(), 8 * MIB);
+    assert_eq!(mgr.free_bytes(), 8 * MIB - DEFICIT);
+}
+
+#[test]
+fn reserve_vram_with_reclaim_all_pinned_genuine_oom_and_last_resort_ceiling_refresh() {
+    let backend = Arc::new(MockBackend::new(0, 18 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 2 * MIB);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let c = Arc::clone(&calls);
+    let guard = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "zero-progress-probe",
+        HookPriority::LastResort,
+        move |_| {
+            c.fetch_add(1, Ordering::AcqRel);
+            0
+        },
+    )));
+    let pins: Vec<_> = (0..4u8)
+        .map(|i| {
+            let r = mgr
+                .weight_region(4 * MIB, Arc::new(MockWeightSource::new(i + 1)), None, None)
+                .unwrap();
+            #[allow(unsafe_code)]
+            unsafe { r.use_on(1) }.unwrap()
+        })
+        .collect();
+    let extra = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(99)), None, None)
+        .unwrap();
+    #[allow(unsafe_code)]
+    let err = unsafe { extra.use_on(1) }.err().expect("expected Exhausted");
+    assert!(matches!(err, Error::Exhausted { requested_bytes, available_bytes: 0 } if requested_bytes == 4 * MIB));
+    assert_eq!(calls.load(Ordering::Acquire), 1, "genuine OOM must not spin");
+    drop((guard, pins));
+
+    // Part B: LastResort hook freeing external driver VRAM refreshes ceiling before retry.
+    backend.set_extra_driver_used_bytes(4 * MIB);
+    assert_eq!(mgr.free_bytes(), 12 * MIB);
+    let pins3: Vec<_> = (0..3u8)
+        .map(|i| {
+            let r = mgr
+                .weight_region(4 * MIB, Arc::new(MockWeightSource::new(i + 10)), None, None)
+                .unwrap();
+            #[allow(unsafe_code)]
+            unsafe { r.use_on(1) }.unwrap()
+        })
+        .collect();
+    let b_hook = Arc::clone(&backend);
+    let _lr = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "release-driver-exec",
+        HookPriority::LastResort,
+        move |_| {
+            b_hook.set_extra_driver_used_bytes(0);
+            4 * MIB
+        },
+    )));
+    #[allow(unsafe_code)]
+    let _pin_extra = unsafe { extra.use_on(1) }.expect("LastResort ceiling refresh must allow retry");
+    assert_eq!(mgr.usable_capacity_bytes(), 16 * MIB);
+    drop(pins3);
+}

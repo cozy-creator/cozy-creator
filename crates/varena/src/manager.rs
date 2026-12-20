@@ -1515,6 +1515,16 @@ impl GpuMemoryManager {
             .saturating_add(self.own_external_vram_bytes.load(Ordering::Acquire))
     }
 
+    /// Exact cap shortfall needed so `tracked_resident_bytes() + bytes <= usable_capacity_bytes()`,
+    /// preserving any over-ceiling deficit (`used > usable`) instead of clamping `usable - used`
+    /// to `0` when external driver allocations (e.g. `CUgraphExec`) shrink `usable_capacity_bytes()`.
+    #[inline]
+    pub(crate) fn cap_shortfall_bytes(&self, bytes: usize) -> usize {
+        self.tracked_resident_bytes()
+            .saturating_add(bytes)
+            .saturating_sub(self.usable_capacity_bytes())
+    }
+
     /// Cap-remaining bytes for an in-flight `VramReservation` (adding back `reserved_bytes` that
     /// this reservation already holds in `pending_reserved_bytes`).
     #[inline]
@@ -1624,7 +1634,10 @@ impl GpuMemoryManager {
         if free_now >= min_free_bytes {
             return Ok(freed);
         }
-        let shortfall = align_up(min_free_bytes.saturating_sub(free_now), self.granularity())?;
+        let raw_shortfall = self
+            .cap_shortfall_bytes(min_free_bytes)
+            .max(min_free_bytes.saturating_sub(free_now));
+        let shortfall = align_up(raw_shortfall, self.granularity())?;
         let report = self.reclaim_on_stream_opt(shortfall, ReclaimProtect::NONE, stream)?;
         freed = freed.saturating_add(report.reclaimed_bytes);
         Ok(freed)
@@ -2083,7 +2096,9 @@ impl GpuMemoryManager {
                 Error::Exhausted {
                     requested_bytes,
                     available_bytes,
-                } => requested_bytes.saturating_sub(*available_bytes),
+                } => self
+                    .cap_shortfall_bytes(bytes)
+                    .max(requested_bytes.saturating_sub(*available_bytes)),
                 Error::ForeignMemoryPressure {
                     requested_bytes,
                     available_driver_bytes,
@@ -2092,36 +2107,48 @@ impl GpuMemoryManager {
                 _ => bytes,
             };
             if delta > 0 {
-                align_up(delta, self.granularity()).unwrap_or(bytes)
+                align_up(delta, self.granularity()).unwrap_or(delta)
             } else {
                 bytes
             }
         };
-        match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
-            Ok(res) => Ok(res),
-            Err(err) if err.is_oom() || err.is_foreign_pressure() => {
-                let was_foreign = err.is_foreign_pressure();
-                let shortfall = shortfall_for(&err);
-                let _ = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
-                match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
-                    Ok(res) => Ok(res),
-                    // If cap-shortfall reclaim cleared `Exhausted` but shared-GPU driver free is
-                    // still short of `bytes`, run one bounded pass to reclaim remaining own idle
-                    // weights before raising `ForeignMemoryPressure`.
-                    Err(fp_err) if !was_foreign && fp_err.is_foreign_pressure() => {
-                        let fp_shortfall = shortfall_for(&fp_err);
-                        let rep = self.reclaim_on_stream_opt(fp_shortfall, protect, stream)?;
-                        if rep.reclaimed_bytes > 0 {
-                            self.try_reserve_vram_no_reclaim_on_stream(bytes, stream)
-                        } else {
-                            Err(fp_err)
-                        }
-                    }
-                    Err(err2) => Err(err2),
+        const MAX_RECLAIM_PASSES: usize = 4;
+        let mut resident_before = self.tracked_resident_bytes();
+        let mut usable_before = self.usable_capacity_bytes();
+        let mut last_err = match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
+            Ok(res) => return Ok(res),
+            Err(err) if err.is_oom() || err.is_foreign_pressure() => err,
+            Err(err) => return Err(err),
+        };
+        let mut foreign_reclaim_passes = 0usize;
+        for _ in 0..MAX_RECLAIM_PASSES {
+            if last_err.is_foreign_pressure() {
+                if foreign_reclaim_passes >= 1 {
+                    return Err(last_err);
                 }
+                foreign_reclaim_passes += 1;
             }
-            Err(err) => Err(err),
+            let resident_peak = resident_before.max(self.tracked_resident_bytes());
+            let usable_floor = usable_before.min(self.usable_capacity_bytes());
+            let shortfall = shortfall_for(&last_err);
+            let rep = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
+            let resident_after = self.tracked_resident_bytes();
+            let usable_after = self.usable_capacity_bytes();
+            let made_progress = rep.reclaimed_bytes > 0
+                || resident_after < resident_peak
+                || usable_after > usable_floor;
+            if !made_progress {
+                return Err(last_err);
+            }
+            resident_before = resident_after;
+            usable_before = usable_after;
+            match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
+                Ok(res) => return Ok(res),
+                Err(err) if err.is_oom() || err.is_foreign_pressure() => last_err = err,
+                Err(err) => return Err(err),
+            }
         }
+        Err(last_err)
     }
 
     /// Run `f()`; if it fails with an OOM error, run the 4-rung [`Self::reclaim`] for
@@ -2618,6 +2645,9 @@ impl GpuMemoryManager {
             let rem = target_bytes.saturating_sub(freed);
             let hook_freed = self.run_hooks_off_lock(HookPriority::LastResort, rem, protect);
             freed = freed.saturating_add(hook_freed);
+            if hook_freed > 0 {
+                self.refresh_device_ceiling();
+            }
 
             let (pool_freed, pool_err) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
