@@ -85,20 +85,46 @@ pub const DEFAULT_MAX_FACE_AREA_FRACTION: f32 = 0.20;
 // Component Discovery & Config Inference (ArcFace & AdaIN Swapper)
 // ============================================================================
 
+fn has_face_keys(component: &Component, name: &str, keys: &[&str]) -> bool {
+    let prefix = format!("{name}.");
+    keys.iter().all(|&key| component.tensors.iter().any(|t| {
+        t.key == key || t.key.strip_prefix(&prefix) == Some(key)
+            || t.key.strip_prefix("model.") == Some(key)
+    }))
+}
+
+/// Borrow both keys and shapes from the checkpoint. Select one consistent
+/// prefix by the stem key, with bare names winning over the two aliases.
+struct FaceShapes<'a> {
+    prefix: String,
+    shapes: BTreeMap<&'a str, &'a [u64]>,
+}
+
+impl<'a> FaceShapes<'a> {
+    fn new(component: &'a Component, name: &str, stem: &str) -> strassen::Result<Self> {
+        let shapes: BTreeMap<_, _> = component.tensors.iter()
+            .map(|t| (t.key.as_str(), t.shape.as_slice())).collect();
+        let prefix = [String::new(), format!("{name}."), "model.".to_owned()]
+            .into_iter()
+            .find(|p| shapes.contains_key(format!("{p}{stem}").as_str()))
+            .ok_or_else(|| strassen::Error::Config(format!("{name} component is missing {stem}")))?;
+        Ok(Self { prefix, shapes })
+    }
+
+    fn get(&self, key: &str) -> Option<&[u64]> {
+        if self.prefix.is_empty() {
+            self.shapes.get(key).copied()
+        } else {
+            self.shapes.get(format!("{}{key}", self.prefix).as_str()).copied()
+        }
+    }
+}
+
 /// Structural heuristic identifying a native Strassen **ArcFace** (`face-swap`) component.
 pub fn looks_like_arcface_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let emb_prefixed = format!("{ARCFACE_COMPONENT_NAME}.{bare}");
-        let model_prefixed = format!("model.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == emb_prefixed || t.key == model_prefixed)
-    };
-    has("conv1.weight")
-        && has("layer1.0.conv1.weight")
-        && has("fc.weight")
-        && has("features.running_mean")
+    has_face_keys(component, ARCFACE_COMPONENT_NAME, &[
+        "conv1.weight", "layer1.0.conv1.weight", "fc.weight", "features.running_mean",
+    ])
 }
 
 /// Infer [`ArcFaceConfig`] and tensor key prefix (`""`, `"face_embedder."`, or `"model."`)
@@ -106,70 +132,42 @@ pub fn looks_like_arcface_component(component: &Component) -> bool {
 pub fn infer_arcface_config_from_component(
     component: &Component,
 ) -> strassen::Result<(ArcFaceConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let emb_key = format!("{ARCFACE_COMPONENT_NAME}.conv1.weight");
-    let key_prefix = if shapes.contains_key("conv1.weight") {
-        String::new()
-    } else if shapes.contains_key(&emb_key) {
-        format!("{ARCFACE_COMPONENT_NAME}.")
-    } else if shapes.contains_key("model.conv1.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(strassen::Error::Config(
-            "face_embedder component is missing conv1.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
+    let shapes = FaceShapes::new(component, ARCFACE_COMPONENT_NAME, "conv1.weight")?;
     let mut cfg = ArcFaceConfig::ir_se50();
-    if let Some(stem) = get("conv1.weight")
+    if let Some(stem) = shapes.get("conv1.weight")
         && stem.len() == 4
     {
-        cfg.stem_channels = stem[0];
+        cfg.stem_channels = stem[0] as usize;
     }
     for stage in 0..4 {
         let mut blocks = 0usize;
-        while get(&format!("layer{}.{blocks}.conv1.weight", stage + 1)).is_some() {
+        while shapes.get(&format!("layer{}.{blocks}.conv1.weight", stage + 1)).is_some() {
             blocks += 1;
         }
         if blocks > 0 {
             cfg.stage_blocks[stage] = blocks;
         }
-        if let Some(s0) = get(&format!("layer{}.0.conv1.weight", stage + 1))
+        if let Some(s0) = shapes.get(&format!("layer{}.0.conv1.weight", stage + 1))
             && s0.len() == 4
         {
-            cfg.stage_channels[stage] = s0[0];
+            cfg.stage_channels[stage] = s0[0] as usize;
         }
     }
-    if let Some(se1) = get("layer1.0.se.fc1.weight")
+    if let Some(se1) = shapes.get("layer1.0.se.fc1.weight")
         && se1.len() == 4
         && se1[0] > 0
     {
         cfg.use_se = true;
-        cfg.se_reduction = (cfg.stage_channels[0] / se1[0]).max(1);
+        cfg.se_reduction = (cfg.stage_channels[0] / se1[0] as usize).max(1);
     } else {
         cfg.use_se = false;
     }
-    if let Some(fc) = get("fc.weight")
+    if let Some(fc) = shapes.get("fc.weight")
         && fc.len() == 2
         && cfg.stage_channels[3] > 0
     {
-        cfg.embedding_dim = fc[0];
-        let area = fc[1] / cfg.stage_channels[3];
+        cfg.embedding_dim = fc[0] as usize;
+        let area = fc[1] as usize / cfg.stage_channels[3];
         let side = area.isqrt();
         if side > 0 && side * side == area {
             cfg.input_size = side * 16;
@@ -194,23 +192,15 @@ pub fn infer_arcface_config_from_component(
     }
     cfg.validate()
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok((cfg, key_prefix))
+    Ok((cfg, shapes.prefix))
 }
 
 /// Structural heuristic identifying a native Strassen **AdaIN Latent Swapper** (`face-swap`)
 /// component.
 pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
-    let has = |bare: &str| {
-        let swp_prefixed = format!("face_swapper.{bare}");
-        let model_prefixed = format!("model.{bare}");
-        component
-            .tensors
-            .iter()
-            .any(|t| t.key == bare || t.key == swp_prefixed || t.key == model_prefixed)
-    };
-    has("encoder.stem.weight")
-        && has("bottleneck.0.style1.weight")
-        && has("decoder.out_conv.weight")
+    has_face_keys(component, "face_swapper", &[
+        "encoder.stem.weight", "bottleneck.0.style1.weight", "decoder.out_conv.weight",
+    ])
 }
 
 /// Infer [`AdaInSwapperConfig`] and tensor key prefix (`""`, `"face_swapper."`, or `"model."`)
@@ -218,52 +208,25 @@ pub fn looks_like_adain_swapper_component(component: &Component) -> bool {
 pub fn infer_adain_swapper_config_from_component(
     component: &Component,
 ) -> strassen::Result<(AdaInSwapperConfig, String)> {
-    let mut shapes = BTreeMap::new();
-    for t in &component.tensors {
-        shapes.insert(
-            t.key.clone(),
-            t.shape.iter().map(|&d| d as usize).collect::<Vec<_>>(),
-        );
-    }
-    let key_prefix = if shapes.contains_key("encoder.stem.weight") {
-        String::new()
-    } else if shapes.contains_key("face_swapper.encoder.stem.weight") {
-        "face_swapper.".to_owned()
-    } else if shapes.contains_key("model.encoder.stem.weight") {
-        "model.".to_owned()
-    } else {
-        return Err(strassen::Error::Config(
-            "face_swapper component is missing encoder.stem.weight".into(),
-        ));
-    };
-    let get = |bare: &str| -> Option<&[usize]> {
-        if key_prefix.is_empty() {
-            shapes.get(bare).map(Vec::as_slice)
-        } else {
-            shapes
-                .get(&format!("{key_prefix}{bare}"))
-                .map(Vec::as_slice)
-        }
-    };
-
-    let base_channels = get("encoder.stem.weight")
+    let shapes = FaceShapes::new(component, "face_swapper", "encoder.stem.weight")?;
+    let base_channels = shapes.get("encoder.stem.weight")
         .filter(|s| s.len() == 4)
-        .map_or(64, |s| s[0]);
+        .map_or(64, |s| s[0] as usize);
     let mut num_downsamples = 0usize;
     let mut max_channels = base_channels;
-    while let Some(d) = get(&format!("encoder.down.{num_downsamples}.weight")) {
+    while let Some(d) = shapes.get(&format!("encoder.down.{num_downsamples}.weight")) {
         if d.len() == 4 {
-            max_channels = max_channels.max(d[0]);
+            max_channels = max_channels.max(d[0] as usize);
         }
         num_downsamples += 1;
     }
     let mut num_adain_blocks = 0usize;
-    while get(&format!("bottleneck.{num_adain_blocks}.style1.weight")).is_some() {
+    while shapes.get(&format!("bottleneck.{num_adain_blocks}.style1.weight")).is_some() {
         num_adain_blocks += 1;
     }
-    let embedding_dim = get("bottleneck.0.style1.weight")
+    let embedding_dim = shapes.get("bottleneck.0.style1.weight")
         .filter(|s| s.len() == 2)
-        .map_or(512, |s| s[1]);
+        .map_or(512, |s| s[1] as usize);
 
     let model_name = component
         .config
@@ -311,7 +274,7 @@ pub fn infer_adain_swapper_config_from_component(
     };
     cfg.validate()
         .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    Ok((cfg, key_prefix))
+    Ok((cfg, shapes.prefix))
 }
 
 // ============================================================================
@@ -408,48 +371,45 @@ pub fn extract_face_identity_bindings<'a>(
     primary: &Arc<Checkpoint>,
     slots: impl IntoIterator<Item = (&'a str, &'a Arc<Checkpoint>)>,
 ) -> FaceIdentityBindings {
+    fn bind<C>(
+        slot: &mut Option<BoundFaceComponent<C>>,
+        ck: &Arc<Checkpoint>,
+        comp: &Component,
+        matches: fn(&Component) -> bool,
+        infer: fn(&Component) -> strassen::Result<(C, String)>,
+    ) {
+        if slot.is_none() && matches(comp) && let Ok((config, key_prefix)) = infer(comp) {
+            *slot = Some(BoundFaceComponent {
+                checkpoint: Arc::clone(ck),
+                component_name: comp.name.clone(),
+                config,
+                key_prefix,
+            });
+        }
+    }
+
     let mut bindings = FaceIdentityBindings::default();
-    let mut inspect_checkpoint = |ck: &Arc<Checkpoint>| {
+    let mut inspect = |ck: &Arc<Checkpoint>| {
         for comp in ck.header().components() {
-            if bindings.face_detector.is_none()
-                && looks_like_yunet_component(comp)
-                && let Ok((config, key_prefix)) = infer_yunet_config_from_component(comp)
-            {
-                bindings.face_detector = Some(BoundFaceComponent {
-                    checkpoint: Arc::clone(ck),
-                    component_name: comp.name.clone(),
-                    config,
-                    key_prefix,
-                });
-            }
-            if bindings.face_embedder.is_none()
-                && looks_like_arcface_component(comp)
-                && let Ok((config, key_prefix)) = infer_arcface_config_from_component(comp)
-            {
-                bindings.face_embedder = Some(BoundFaceComponent {
-                    checkpoint: Arc::clone(ck),
-                    component_name: comp.name.clone(),
-                    config,
-                    key_prefix,
-                });
-            }
-            if bindings.face_swapper.is_none()
-                && looks_like_adain_swapper_component(comp)
-                && let Ok((config, key_prefix)) = infer_adain_swapper_config_from_component(comp)
-            {
-                bindings.face_swapper = Some(BoundFaceComponent {
-                    checkpoint: Arc::clone(ck),
-                    component_name: comp.name.clone(),
-                    config,
-                    key_prefix,
-                });
-            }
+            bind(
+                &mut bindings.face_detector, ck, comp,
+                looks_like_yunet_component, infer_yunet_config_from_component,
+            );
+            bind(
+                &mut bindings.face_embedder, ck, comp,
+                looks_like_arcface_component, infer_arcface_config_from_component,
+            );
+            bind(
+                &mut bindings.face_swapper, ck, comp,
+                looks_like_adain_swapper_component, infer_adain_swapper_config_from_component,
+            );
         }
     };
-
-    inspect_checkpoint(primary);
-    for (_slot_name, ck) in slots {
-        inspect_checkpoint(ck);
+    inspect(primary);
+    for (_, ck) in slots {
+        if !Arc::ptr_eq(primary, ck) {
+            inspect(ck);
+        }
     }
     bindings
 }
@@ -629,6 +589,12 @@ pub struct FaceIdentityPostPassResult {
     pub faces_processed: usize,
 }
 
+impl FaceIdentityPostPassResult {
+    fn unchanged(image: RgbImage) -> Self {
+        Self { image, faces_detected: 0, faces_processed: 0 }
+    }
+}
+
 fn calm_face_swap_error(err: FaceSwapError) -> String {
     match err {
         FaceSwapError::Config(msg)
@@ -672,11 +638,7 @@ where
     E: FaceEmbedder + ?Sized,
 {
     if !opts.mode.is_enabled() || references.is_empty() {
-        return Ok(FaceIdentityPostPassResult {
-            image: generated.clone(),
-            faces_detected: 0,
-            faces_processed: 0,
-        });
+        return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
     }
 
     let cfg = DetailerConfig {
@@ -752,11 +714,7 @@ where
     B: FaceSwapBackend + ?Sized,
 {
     if !opts.mode.is_enabled() || references.is_empty() {
-        return Ok(FaceIdentityPostPassResult {
-            image: generated.clone(),
-            faces_detected: 0,
-            faces_processed: 0,
-        });
+        return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
     }
 
     let cfg = build_face_swap_config(opts);
@@ -767,11 +725,7 @@ where
     );
     let sources = build_source_identities(&pipeline, references, &cfg)?;
     if sources.is_empty() {
-        return Ok(FaceIdentityPostPassResult {
-            image: generated.clone(),
-            faces_detected: 0,
-            faces_processed: 0,
-        });
+        return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
     }
 
     let out = pipeline
@@ -800,8 +754,8 @@ where
     E: FaceEmbedder + ?Sized,
     B: FaceSwapBackend + ?Sized,
 {
-    if !opts.mode.is_enabled() || frames.is_empty() || references.is_empty() {
-        return Ok(frames
+    let unchanged = || {
+        frames
             .iter()
             .enumerate()
             .map(|(frame_index, frame)| VideoFrameSwapOutput {
@@ -810,7 +764,10 @@ where
                 tracked_detections: Vec::new(),
                 swapped_faces: Vec::new(),
             })
-            .collect());
+            .collect()
+    };
+    if !opts.mode.is_enabled() || frames.is_empty() || references.is_empty() {
+        return Ok(unchanged());
     }
 
     let cfg = build_face_swap_config(opts);
@@ -821,16 +778,7 @@ where
     );
     let sources = build_source_identities(&pipeline, references, &cfg)?;
     if sources.is_empty() {
-        return Ok(frames
-            .iter()
-            .enumerate()
-            .map(|(frame_index, frame)| VideoFrameSwapOutput {
-                frame_index,
-                image: frame.clone(),
-                tracked_detections: Vec::new(),
-                swapped_faces: Vec::new(),
-            })
-            .collect());
+        return Ok(unchanged());
     }
 
     pipeline
@@ -854,11 +802,7 @@ impl LoadedFaceIdentityModels {
         opts: &FaceIdentityPostPassOptions,
     ) -> std::result::Result<FaceIdentityPostPassResult, String> {
         if !opts.mode.is_enabled() || references.is_empty() {
-            return Ok(FaceIdentityPostPassResult {
-                image: generated.clone(),
-                faces_detected: 0,
-                faces_processed: 0,
-            });
+            return Ok(FaceIdentityPostPassResult::unchanged(generated.clone()));
         }
         let fallback_embedder = HistogramGeometryEmbedder::default();
         let embedder_ref: &dyn FaceEmbedder = match self.embedder.as_ref() {
@@ -867,11 +811,7 @@ impl LoadedFaceIdentityModels {
         };
 
         match opts.mode {
-            FaceIdentityMode::Off => Ok(FaceIdentityPostPassResult {
-                image: generated.clone(),
-                faces_detected: 0,
-                faces_processed: 0,
-            }),
+            FaceIdentityMode::Off => Ok(FaceIdentityPostPassResult::unchanged(generated.clone())),
             FaceIdentityMode::Refine => {
                 let mut refiner = ReferenceGuidedTileRefiner::new(opts.strength);
                 run_face_refine_pass(
@@ -884,34 +824,21 @@ impl LoadedFaceIdentityModels {
                 )
             }
             FaceIdentityMode::Lock => {
-                if let Some(ref swapper) = self.swapper {
-                    run_face_lock_pass(
-                        generated,
-                        references,
-                        &self.detector,
-                        embedder_ref,
-                        swapper,
-                        None,
-                        opts,
-                    )
+                let fallback;
+                let backend: &dyn FaceSwapBackend = if let Some(ref swapper) = self.swapper {
+                    swapper
                 } else {
-                    let refiner = ReferenceGuidedTileRefiner::new(opts.strength);
-                    let backend = DiffusionFaceSwapBackend::new(
+                    fallback = DiffusionFaceSwapBackend::new(
                         "cozy-reference-diffusion-swap",
                         256,
-                        refiner,
+                        ReferenceGuidedTileRefiner::new(opts.strength),
                     )
                     .map_err(calm_face_swap_error)?;
-                    run_face_lock_pass(
-                        generated,
-                        references,
-                        &self.detector,
-                        embedder_ref,
-                        &backend,
-                        None,
-                        opts,
-                    )
-                }
+                    &fallback
+                };
+                run_face_lock_pass(
+                    generated, references, &self.detector, embedder_ref, backend, None, opts,
+                )
             }
         }
     }
@@ -1280,11 +1207,7 @@ impl FaceIdentityPlugin {
             let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
             (
                 peak,
-                FaceIdentityPostPassResult {
-                    image: target,
-                    faces_detected: 0,
-                    faces_processed: 0,
-                },
+                FaceIdentityPostPassResult::unchanged(target),
             )
         } else {
             let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
@@ -1509,6 +1432,29 @@ mod tests {
     use strassen_model::{ErasedModelPlugin, LocalRunHarness, compare_against_oracle};
 
     use super::*;
+
+    #[test]
+    fn component_prefix_precedence_is_consistent_across_all_keys() {
+        use tensorfs::format::{Body, Dtype, Location, Tensor};
+        let stem = |key: &str, dim| Tensor {
+            key: key.into(), shape: vec![dim, 1, 1, 1], dtype: Dtype::F32,
+            body: Body::Data(Location { chunk: 0, offset: 0, length: dim * 4 }),
+        };
+        let mut comp = Component {
+            tensors: vec![
+                stem("model.stem", 3), stem("model.extra", 4), stem("face_embedder.stem", 2),
+            ],
+            ..Component::default()
+        };
+        let index = FaceShapes::new(&comp, ARCFACE_COMPONENT_NAME, "stem").unwrap();
+        assert_eq!(index.get("stem").unwrap()[0], 2);
+        assert_eq!(index.get("extra"), None);
+        assert!(has_face_keys(&comp, ARCFACE_COMPONENT_NAME, &["extra"]));
+        comp.tensors.push(stem("stem", 1));
+        let index = FaceShapes::new(&comp, ARCFACE_COMPONENT_NAME, "stem").unwrap();
+        assert_eq!(index.get("stem").unwrap()[0], 1);
+        assert!(FaceShapes::new(&comp, "face_swapper", "absent").is_err());
+    }
 
     struct StubDetector {
         faces_by_width: BTreeMap<usize, Vec<DetectedFace>>,
