@@ -81,3 +81,38 @@ impl PreparedInvocation {
 fn mismatch(ep: &str) -> ModelError {
     ModelError::InvalidInput(format!("mismatched prepared request type for `{ep}`"))
 }
+
+/// Extract an optional runtime-only argument before parsing the catalog type.
+/// Match ModelInputs alias handling, including null and duplicate keys.
+pub fn take_wire_field<T: serde::de::DeserializeOwned>(
+    payload: &mut Value,
+    entrypoint: &'static str,
+    field: &'static str,
+    aliases: &[&'static str],
+) -> Result<Option<T>> {
+    let Some(map) = payload.as_object_mut() else {
+        return Ok(None);
+    };
+    let raw = cozy_plugin_spec::__private::take_field_or_alias(entrypoint, map, field, aliases)?;
+    raw.filter(|v| !v.is_null())
+        .map(|v| cozy_plugin_spec::__private::deserialize_field(field, v))
+        .transpose()
+        .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn duplicate_runtime_alias_refused() {
+        let take =
+            |payload: &mut Value| take_wire_field::<u32>(payload, "generate", "steps", &["count"]);
+        let mut raw = json!({"count":8,"seed":42});
+        assert_eq!(take(&mut raw).unwrap(), Some(8));
+        assert_eq!(raw, json!({"seed":42}));
+        assert!(take(&mut json!({"steps":8,"count":8})).is_err());
+        assert!(take(&mut json!({"steps":"bad"})).is_err());
+        assert_eq!(take(&mut json!({"steps":null})).unwrap(), None);
+    }
+}

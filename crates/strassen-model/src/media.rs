@@ -1,7 +1,8 @@
 //! Staged image resolution and stable prompt/reference ordering.
 use cozy_plugin_spec::{MediaKind, PromptInput, SchemaError, StagedInputs, StagedMedia};
 use serde_json::{Value, json};
-use strassen_media::image::decode_image_file_rgb;
+use std::path::Path;
+use strassen_media::image::{decode_image_file_rgb, decode_image_file_rgba};
 
 use crate::{ModelError, Result};
 
@@ -46,22 +47,42 @@ impl DeferredStagedMedia {
     }
 }
 
-pub fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+pub fn staged_image_path(media: &StagedMedia) -> Result<&Path> {
     let resolved = media.resolved().ok_or_else(|| {
         ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
     })?;
-    let path = resolved.path().ok_or_else(|| {
+    if resolved.kind != MediaKind::Image {
+        return Err(ModelError::InvalidInput(format!(
+            "expected an image for {}",
+            media.id()
+        )));
+    }
+    resolved.path().ok_or_else(|| {
         ModelError::InvalidInput(format!(
             "staged image `{}` has no backing file path",
             media.id()
         ))
-    })?;
-    let bytes = std::fs::read(path)
-        .map_err(|e| ModelError::Execution(format!("read staged image {}: {e}", path.display())))?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes));
-    drop(bytes);
+    })
+}
+
+fn digest(path: &Path) -> Result<String> {
+    let error = |e| ModelError::Execution(format!("read staged image {}: {e}", path.display()));
+    let mut file = std::fs::File::open(path).map_err(error)?;
+    let mut hash = tensorfs::sha256::Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(error)?;
+    Ok(format!("sha256:{}", tensorfs::sha256::hex(&hash.finish())))
+}
+
+pub fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+    let path = staged_image_path(media)?;
     let (w, h, rgb) = decode_image_file_rgb(path)?;
-    Ok((w, h, rgb, digest))
+    Ok((w, h, rgb, digest(path)?))
+}
+
+pub fn decode_staged_image_rgba(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+    let path = staged_image_path(media)?;
+    let (w, h, rgba) = decode_image_file_rgba(path)?;
+    Ok((w, h, rgba, digest(path)?))
 }
 
 /// Parse direct references before the prompt references, preserving list order,
@@ -170,6 +191,7 @@ mod tests {
             path,
         ));
         media.resolve("crop", MediaKind::Image, &inputs).unwrap();
+        assert_eq!(decode_staged_image_rgba(&media).unwrap().2, [1, 2, 3, 255]);
         assert_eq!(
             decode_staged_image_rgb(&media).unwrap(),
             (
