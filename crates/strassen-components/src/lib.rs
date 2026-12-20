@@ -13,8 +13,9 @@
 //! - [`hires`]: Native high-resolution (2–4 MP) hires-fix & tiled MultiDiffusion primitives:
 //!   inverse-shift Pass-2 sub-schedules, NTK-by-parts 2D RoPE frequency ramps, HiFlow-Lite
 //!   low-frequency velocity anchoring / HF acceleration, and raised-cosine tile weights.
-//! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]) and
-//!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]) VAEs.
+//! - [`vae`]: Shared Conv2d `AutoencoderKL` / `AutoencoderKLFlux2` ([`vae::autoencoder_kl`]),
+//!   `AutoencoderKLQwenImage21` / `AutoencoderKLQwenImage` ([`vae::qwen_image`]), unified 3D
+//!   Hunyuan VAEs ([`vae::hunyuan3d`]), and `DC-AE-V` 3D video VAE ([`vae::dcae`]).
 //! - [`bigvgan`]: Shared strict-FP32 BigVGAN v1/v2 audio vocoder blocks (`SnakeBeta`, `AmpBlock1`,
 //!   `BigVganVocoder`).
 //! - [`clip`]: Shared CLIP BPE tokenizer, `ClipTextEncoder` (CLIP-L/14, OpenCLIP-G/14, Kandinsky
