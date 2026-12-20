@@ -7627,13 +7627,20 @@ fn wait_for_cuda_release(
     child_lifetime::wait_for_release(
         wait,
         || {
-            let gpu = device?;
-            // Once the old process has exited a live birth with this PID is
-            // unrelated. Never wait on another tenant's GPU allocation.
-            if platform::process::Birth::of(pid).is_ok_and(|b| matches!(b.ended(), Ok(false))) {
-                return Some(0);
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            {
+                let gpu = device?;
+                // After exit a new live birth with this PID is unrelated.
+                if platform::process::Birth::of(pid).is_ok_and(|b| matches!(b.ended(), Ok(false))) {
+                    return Some(0);
+                }
+                varena::nvml_process_used_bytes(gpu, pid)
             }
-            varena::nvml_process_used_bytes(gpu, pid)
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            {
+                let _ = (pid, device);
+                None
+            }
         },
         || std::thread::sleep(Duration::from_millis(25)),
     )
@@ -7650,7 +7657,7 @@ fn wait_for_previous_daemon(endpoint: &Path, device: Option<i32>) -> io::Result<
     };
     let birth: platform::process::Birth =
         serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-    if birth.pid == 0 || birth.pid == std::process::id() {
+    if birth.pid == 0 || (birth.pid == std::process::id() && !birth.ended().map_err(io::Error::other)?) {
         return Err(io::Error::other("invalid daemon birth"));
     }
     wait_for_cuda_release(birth.pid, device, || {
