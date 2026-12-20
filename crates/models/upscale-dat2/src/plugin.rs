@@ -31,10 +31,11 @@ use strassen::engine::Engine;
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen_media::image::{
     ImageOutputFormat, decode_image_file_rgba, encode_image_rgb, encode_image_rgba,
 };
+use strassen_model::NormalizedModelPlugin;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     WeightSlots,
@@ -45,10 +46,11 @@ use crate::config::{
 };
 use crate::model::Dat2Model;
 use crate::tiling::{
-    ALIGN, MIN_SIDE, OVERLAP, Resolution, RgbImage, RgbaImage, TILE, linear_ramp_with_overlap,
-    nchw_f32_to_rgb8, passes, picture_size, plan_tiles_with, replicate_pad_min16, rgb8_to_nchw_f32,
-    upscale_rgba_with_fn,
+    ALIGN, MIN_SIDE, OVERLAP, Resolution, RgbImage, RgbaImage, TILE, passes, picture_size,
+    plan_tiles_with, upscale_rgba_with_fn,
 };
+#[cfg(test)]
+use crate::tiling::{nchw_f32_to_rgb8, rgb8_to_nchw_f32};
 
 /// Normalized validated request carried between `prepare` -> `resolve_staged_prepared` -> `run_prepared`.
 #[derive(Debug, Clone)]
@@ -222,93 +224,9 @@ fn upscale_rgb8_tiled_with_progress(
     tile: usize,
     overlap: usize,
     align: usize,
-    mut on_tile: impl FnMut(),
+    on_tile: impl FnMut(),
 ) -> strassen::Result<RgbImage> {
-    let cfg = model.config();
-    if cfg.in_chans != 3 {
-        return Err(strassen::Error::Config(format!(
-            "upscale_rgb8_tiled requires 3-channel DAT2 model, got in_chans={}",
-            cfg.in_chans
-        )));
-    }
-    let (c, orig_h, orig_w, scale) = (3usize, input.height, input.width, cfg.scale);
-    let raw = rgb8_to_nchw_f32(&input.data, orig_w, orig_h)?;
-    let (padded, h, w) = replicate_pad_min16(&raw, c, orig_h, orig_w)?;
-    let (full_oh, full_ow) = (h * scale, w * scale);
-
-    let run_tile = |buf: &[f32], th: usize, tw: usize| -> strassen::Result<Vec<f32>> {
-        if step_ctx.is_cancelled() {
-            return Err(strassen::Error::Cancelled);
-        }
-        step_ctx.scope(|s| {
-            let x = s.from_host_f32(buf, [1, c, th, tw])?;
-            let y = model.forward(s, &x)?;
-            s.to_host_f32(&y)
-        })
-    };
-
-    let blended = if h <= tile && w <= tile {
-        let out = run_tile(&padded, h, w)?;
-        on_tile();
-        out
-    } else {
-        let rows = plan_tiles_with(h, tile, overlap, align);
-        let cols = plan_tiles_with(w, tile, overlap, align);
-        let (th, tw) = (rows.tile_size, cols.tile_size);
-        let (toh, tow) = (th * scale, tw * scale);
-        let mut acc = vec![0.0f64; c * full_oh * full_ow];
-        let mut weight_sum = vec![0.0f64; full_oh * full_ow];
-        let mut tile_buf = vec![0.0f32; c * th * tw];
-
-        for &top in &rows.origins {
-            for &left in &cols.origins {
-                for ci in 0..c {
-                    let src = &padded[ci * h * w..(ci + 1) * h * w];
-                    let dst = &mut tile_buf[ci * th * tw..(ci + 1) * th * tw];
-                    for r in 0..th {
-                        dst[r * tw..(r + 1) * tw]
-                            .copy_from_slice(&src[(top + r) * w + left..(top + r) * w + left + tw]);
-                    }
-                }
-                let tile_out = run_tile(&tile_buf, th, tw)?;
-                let ramp = linear_ramp_with_overlap(
-                    toh, tow, top > 0, left > 0, top + th < h, left + tw < w, scale, overlap,
-                );
-                for r in 0..toh {
-                    for col in 0..tow {
-                        let rw = f64::from(ramp[r * tow + col]);
-                        let g = (top * scale + r) * full_ow + (left * scale + col);
-                        weight_sum[g] += rw;
-                        for ci in 0..c {
-                            acc[ci * full_oh * full_ow + g] +=
-                                f64::from(tile_out[(ci * toh + r) * tow + col]) * rw;
-                        }
-                    }
-                }
-                on_tile();
-            }
-        }
-        (0..c * full_oh * full_ow)
-            .map(|i| (acc[i] / weight_sum[i % (full_oh * full_ow)]) as f32)
-            .collect()
-    };
-
-    let (crop_oh, crop_ow) = (orig_h * scale, orig_w * scale);
-    let out_nchw = if crop_oh == full_oh && crop_ow == full_ow {
-        blended
-    } else {
-        let mut cropped = vec![0.0f32; c * crop_oh * crop_ow];
-        for ci in 0..c {
-            let src = &blended[ci * full_oh * full_ow..(ci + 1) * full_oh * full_ow];
-            let dst = &mut cropped[ci * crop_oh * crop_ow..(ci + 1) * crop_oh * crop_ow];
-            for r in 0..crop_oh {
-                dst[r * crop_ow..(r + 1) * crop_ow]
-                    .copy_from_slice(&src[r * full_ow..r * full_ow + crop_ow]);
-            }
-        }
-        cropped
-    };
-    RgbImage::new(crop_ow, crop_oh, nchw_f32_to_rgb8(&out_nchw, crop_ow, crop_oh)?)
+    model.upscale_with_progress(step_ctx, input, tile, overlap, align, on_tile)
 }
 
 /// Strassen v1 [`ModelPlugin`] for **Upscale Models (DAT2)** (`_/upscale-models`).
@@ -340,15 +258,7 @@ impl UpscaleDat2Plugin {
             return Err(ModelError::Cancelled);
         }
 
-        let resolved = req.image.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged image `{}` was not resolved", req.image.id()))
-        })?;
-        let path = resolved.path().ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "staged image `{}` has no backing file path",
-                req.image.id()
-            ))
-        })?;
+        let path = strassen_model::media::staged_image_path(&req.image)?;
         let (iw, ih, irgba) = decode_image_file_rgba(path).map_err(|e| {
             ModelError::Execution(format!(
                 "decode upscale-dat2 input {}: {e}",
@@ -357,10 +267,7 @@ impl UpscaleDat2Plugin {
         })?;
         let rgba_img = RgbaImage::new(iw as usize, ih as usize, irgba)?;
 
-        if ctx.session_mut().is_none() {
-            let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(sess);
-        }
+        ctx.ensure_session::<UpscaleDat2Session>(self)?;
 
         let cancel_flag = Arc::clone(ctx.cancellation());
         let (up, peak_vram_bytes) = {
@@ -524,17 +431,8 @@ impl ModelPlugin for UpscaleDat2Plugin {
 
         #[cfg(feature = "cuda")]
         {
-            let base_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(ckpt),
-                &comp.name,
-                QuantPolicy::force_bf16(),
-            )?;
-            let loader = if key_prefix.is_empty() {
-                base_loader
-            } else {
-                base_loader.pp(key_prefix.trim_end_matches('.'))
-            };
+            let loader = open_component_loader(&engine, ckpt, &comp.name, QuantPolicy::force_bf16())?
+                .pp(key_prefix);
             let model = Dat2Model::from_loader(&loader, cfg)?;
             Ok(Box::new(UpscaleDat2Session::from_model(engine, model)?))
         }
@@ -565,13 +463,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
                 self.spec().id
             )));
         }
-        let normalized_payload = normalize_wire_payload(payload)?;
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
-        let inputs = UpscaleImageInput::from_wire_value(normalized_payload)?;
+        let inputs = self.parse_inputs::<UpscaleImageInput>(normalize_wire_payload(payload)?)?;
         let req = consume_inputs(inputs)?;
         let mut features = BTreeMap::new();
         features.insert(
@@ -583,16 +475,9 @@ impl ModelPlugin for UpscaleDat2Plugin {
             Value::from(ImageFormat::Webp.as_str()),
         );
         Ok(PreparedInvocation {
-            entrypoint: ep.to_owned(),
-            request: Box::new(req),
             features,
             geometry: None,
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(ep, req)
         })
     }
 
@@ -601,14 +486,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedUpscaleDat2Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "upscale-dat2 received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedUpscaleDat2Request>()?;
         req.image.resolve("image", MediaKind::Image, staged)?;
         Ok(())
     }
@@ -618,15 +496,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedUpscaleDat2Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "upscale-dat2 received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedUpscaleDat2Request>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
@@ -794,6 +664,22 @@ mod tests {
         assert_eq!(report.taps[0].name, "image");
         let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
         assert!(cmp.passed);
+    }
+
+    #[test]
+    fn host_tile_matches_the_independent_single_tile_forward() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 43);
+        let model = Dat2Model::from_loader(&loader, Dat2Config::tiny_test()).unwrap();
+        let ctx = StepCtx::with_engine(engine, 32 * 1024 * 1024).unwrap();
+        let input = RgbImage::new(16, 16, (0..768).map(|i| (i % 251) as u8).collect()).unwrap();
+        let raw = rgb8_to_nchw_f32(&input.data, 16, 16).unwrap();
+        let x = ctx.from_host_f32(&raw, [1, 3, 16, 16]).unwrap();
+        let reference = ctx.to_host_f32(&model.forward(&ctx, &x).unwrap()).unwrap();
+        let mut tiles = 0;
+        let got = model.upscale_with_progress(&ctx, &input, 16, 4, 4, || tiles += 1).unwrap();
+        assert_eq!(tiles, 1);
+        assert_eq!(got.data, nchw_f32_to_rgb8(&reference, 32, 32).unwrap());
     }
 
     #[test]

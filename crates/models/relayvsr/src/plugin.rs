@@ -37,11 +37,12 @@ use strassen::plan::{DevicePrepPlan, OfflineUnknownResolver};
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen::{DenoiseGeometry, Error as StrassenError};
 use strassen_media::mux::{
     DecodedAudioStereoF32, Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig,
 };
+use strassen_model::NormalizedModelPlugin;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     WeightSlots,
@@ -543,24 +544,10 @@ impl RelayVsrPlugin {
         let (frames, fps, fps_rational, src_audio) = decode_video_source(&req.video)?;
         let options = req.options();
 
-        let owned_tmp_dir = if ctx.work_dir().is_none() {
-            Some(
-                tempfile::tempdir()
-                    .map_err(|e| ModelError::Execution(format!("relayvsr tempdir failed: {e}")))?,
-            )
-        } else {
-            None
-        };
-        let work_dir = ctx
-            .work_dir()
-            .or_else(|| owned_tmp_dir.as_ref().map(|d| d.path()))
-            .ok_or_else(|| ModelError::Execution("relayvsr missing work_dir".into()))?
-            .to_path_buf();
+        let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
+        let work_dir = scratch.path();
 
-        if ctx.session_mut().is_none() {
-            let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(sess);
-        }
+        ctx.ensure_session::<RelayVsrSession>(self)?;
 
         let cancel_flag = Arc::clone(ctx.cancellation());
         let yield_gate = ctx.yield_gate().cloned();
@@ -654,7 +641,7 @@ impl RelayVsrPlugin {
                     }
                     sink.on_stage("muxing");
                     let (bytes, w, h, has_audio) = mux_relayvsr_mp4_with_rational(
-                        &work_dir,
+                        work_dir,
                         &finished,
                         fps,
                         fps_rational,
@@ -969,16 +956,16 @@ impl ModelPlugin for RelayVsrPlugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let wan_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(primary),
+            let wan_loader = open_component_loader(
+                &engine,
+                primary,
                 WAN_COMPONENT_NAME,
                 quant_policy,
             )?
             .with_vram_budget(engine.vram_budget_bytes(), act_reserve);
-            let flash_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                flash_ck,
+            let flash_loader = open_component_loader(
+                &engine,
+                &flash_ck,
                 &flash_comp_name,
                 QuantPolicy::force_bf16(),
             )?;
@@ -1012,26 +999,13 @@ impl ModelPlugin for RelayVsrPlugin {
                 self.spec().id
             )));
         }
-        let normalized_payload = normalize_wire_payload(payload);
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
-        let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
+        let inputs = self.parse_inputs::<UpscaleInput>(normalize_wire_payload(payload))?;
         let req = consume_inputs(inputs)?;
         let features = req.summary_features(meta);
         Ok(PreparedInvocation {
-            entrypoint: ep.to_owned(),
-            request: Box::new(req),
             features,
             geometry: Some(DenoiseGeometry::image_1024()),
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(ep, req)
         })
     }
 
@@ -1040,14 +1014,7 @@ impl ModelPlugin for RelayVsrPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedRelayVsrRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "relayvsr received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedRelayVsrRequest>()?;
         match &mut req.video {
             RelayVideoSource::Staged(media) => media.resolve("video", MediaKind::Video, staged)?,
             #[cfg(test)]
@@ -1061,27 +1028,13 @@ impl ModelPlugin for RelayVsrPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedRelayVsrRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "relayvsr received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedRelayVsrRequest>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let mut req = consume_inputs(inputs)?;
-        match &mut req.video {
-            RelayVideoSource::Staged(media) => {
-                media.resolve("video", MediaKind::Video, ctx.staged_inputs())?;
-            }
-            #[cfg(test)]
-            RelayVideoSource::InlineFrames { .. } => {}
-        }
-        self.execute_normalized(ctx, req)
+        let mut prepared = PreparedInvocation::new(UpscaleInput::ENTRYPOINT, consume_inputs(inputs)?);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 }
 
