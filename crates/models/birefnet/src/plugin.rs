@@ -32,7 +32,9 @@ use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
-use strassen_media::image::{decode_image_file_rgb, rgb8_to_rgba8};
+use strassen_media::image::{
+    decode_image_file_rgb, rgb8_to_rgba8,
+};
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     NormalizedModelPlugin, WeightSlots, emit_rgba8_image,
