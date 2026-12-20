@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use api::estimate::{GpuPlanState, Job as PlanJob, PlanQueueJob, PlanTopology, Scaling, min_tokens_for_width, plan_queue, sanitize_ulysses_degrees};
 use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
 
+use super::preempt::PreemptRound;
 use super::types::{CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobPriority, JobSpec, PairwiseTopology, Tick};
 
 pub const MAX_INTERACTIVE_CONSECUTIVE: usize = api::estimate::MAX_INTERACTIVE_CONSECUTIVE;
@@ -19,35 +20,52 @@ const SHARED_INTERACTIVE_MIN_GPU_BYTES: u64 = 44 << 30;
 const SHARED_INTERACTIVE_MIN_AVAIL_BYTES: u64 = 24 << 30;
 
 #[derive(Clone, Debug, Default, Hash)]
-struct GpuRecord {
-    ordinal: u32, total_vram: u64, state: GpuState, incarnation: u64, registered: bool,
-    step_yield: bool, nccl_version: i32, reported: bool, nvml_free: u64, reclaimable: u64,
-    pinned: u64, nccl_comm: u64, host_used: u64, warm_models: BTreeSet<String>,
-    remaining_ms: Option<u64>, last_step_ms: Option<u64>,
+pub(super) struct GpuRecord {
+    pub(super) ordinal: u32, pub(super) total_vram: u64, pub(super) state: GpuState, pub(super) incarnation: u64, pub(super) registered: bool,
+    pub(super) step_yield: bool, pub(super) nccl_version: i32, pub(super) reported: bool, pub(super) nvml_free: u64, pub(super) reclaimable: u64,
+    pub(super) pinned: u64, pub(super) nccl_comm: u64, pub(super) host_used: u64, pub(super) warm_models: BTreeSet<String>,
+    pub(super) remaining_ms: Option<u64>, pub(super) last_step_ms: Option<u64>,
 }
 impl GpuRecord {
     fn from_info(i: &GpuDeviceInfo) -> Self { Self { ordinal: i.ordinal, total_vram: i.total_vram_bytes, incarnation: 1, nvml_free: i.total_vram_bytes, ..Default::default() } }
-    fn avail_vram(&self) -> u64 { if self.reported { self.nvml_free.saturating_add(self.reclaimable) } else { self.total_vram } }
-    fn is_live(&self) -> bool { self.registered && !matches!(self.state, GpuState::Out { .. }) }
+    pub(super) fn avail_vram(&self) -> u64 { if self.reported { self.nvml_free.saturating_add(self.reclaimable) } else { self.total_vram } }
+    pub(super) fn is_live(&self) -> bool { self.registered && !matches!(self.state, GpuState::Out { .. }) }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct NotYieldableGuard { pub(super) until: Option<Tick> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DispatchMode { Exclusive, Borrowed { victim_job_id: JobId }, Tier1Coresident }
 #[derive(Clone, Debug, Hash)]
-struct QueuedEntry { spec: JobSpec, skips: usize }
+pub(super) struct QueuedEntry { pub(super) spec: JobSpec, pub(super) skips: usize }
 #[derive(Clone, Debug, Hash)]
-struct RunningJob { gang_gpus: Vec<PhysicalGpuId>, slab_id: Option<String>, canceling: Option<String> }
+pub(super) struct RunningJob {
+    pub(super) attempt_id: AttemptId, pub(super) priority: JobPriority, pub(super) gang_gpus: Vec<PhysicalGpuId>,
+    pub(super) comm: Option<(u64, u64)>, pub(super) per_rank_host_ram_bytes: u64,
+    pub(super) slab_id: Option<String>, pub(super) canceling: Option<String>,
+    pub(super) not_yieldable: Option<NotYieldableGuard>, pub(super) borrowed_from_victim: Option<JobId>,
+    pub(super) coresident_on: Option<PhysicalGpuId>, pub(super) resumed_awaiting_progress: bool,
+}
+impl RunningJob {
+    pub(super) fn is_not_yieldable(&self, at: Tick) -> bool {
+        match self.not_yieldable { None => false, Some(NotYieldableGuard { until: Some(t) }) => at < t, Some(NotYieldableGuard { until: None }) => true }
+    }
+}
 #[derive(Clone, Debug, Hash)]
 struct PendingCommInit { key: CommKey, job_id: JobId }
 
-/// Pure deterministic `Engine::NodeScheduler` state machine (`cl-1443`, `cl-1444`).
+/// Pure deterministic `Engine::NodeScheduler` state machine (`cl-1443`, `cl-1444`, `cl-1445`).
 #[derive(Clone, Debug, Default, Hash)]
 pub struct Core {
     pub topology: PairwiseTopology, pub host_budget_limit_bytes: u64,
-    gpus: BTreeMap<PhysicalGpuId, GpuRecord>, queued: BTreeMap<JobId, QueuedEntry>, running: BTreeMap<JobId, RunningJob>,
-    comms: BTreeMap<CommKey, CommState>, active_comm_init: Option<CommKey>, pending_comm_inits: VecDeque<PendingCommInit>,
+    pub(super) gpus: BTreeMap<PhysicalGpuId, GpuRecord>, pub(super) queued: BTreeMap<JobId, QueuedEntry>, pub(super) running: BTreeMap<JobId, RunningJob>,
+    pub(super) comms: BTreeMap<CommKey, CommState>, pub(super) active_comm_init: Option<CommKey>, pending_comm_inits: VecDeque<PendingCommInit>,
     aborting_ranks: BTreeMap<CommKey, (u64, u64, BTreeSet<PhysicalGpuId>)>,
     host_ram_by_job: BTreeMap<JobId, u64>, shared_slabs: BTreeMap<String, (u64, BTreeSet<JobId>)>,
     gpu_attached_slabs: BTreeMap<PhysicalGpuId, BTreeMap<String, usize>>,
     next_comm_id: u64, next_comm_generation: u64, next_attempt_id: u64,
-    interactive_consecutive: usize, last_non_interactive_model: Option<String>, per_model_served: BTreeMap<String, usize>,
+    pub(super) interactive_consecutive: usize, last_non_interactive_model: Option<String>, per_model_served: BTreeMap<String, usize>,
+    pub(super) preemptions: BTreeMap<JobId, PreemptRound>, pub(super) next_pause_epoch: u64,
+    pub(super) coresident_by_gpu: BTreeMap<PhysicalGpuId, JobId>,
 }
 
 struct Fnv64(u64);
@@ -77,9 +95,12 @@ impl Core {
     pub fn gpu_status_overlays(&self) -> BTreeMap<PhysicalGpuId, GpuStatusOverlay> {
         self.gpus.iter().map(|(gpu, r)| {
             let (tier1_capable, tier2_yield_eta_ms) = match &r.state {
-                GpuState::Busy { gang_gpus, phase, .. } if !phase.is_peak() => (
-                    gang_gpus.len() == 1 && r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && r.avail_vram() >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES,
-                    (r.step_yield && phase.is_yieldable()).then(|| r.last_step_ms.unwrap_or(DEFAULT_YIELD_ETA_MS)),
+                GpuState::Busy { job_id, gang_gpus, phase } if !phase.is_peak() => (
+                    gang_gpus.len() == 1 && r.reported && !self.coresident_by_gpu.contains_key(gpu)
+                        && r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES
+                        && r.nvml_free.saturating_add(r.reclaimable) >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES,
+                    (r.step_yield && phase.is_yieldable() && !self.running.get(job_id).is_some_and(|run| matches!(run.not_yieldable, Some(NotYieldableGuard { until: None }))))
+                        .then(|| r.last_step_ms.unwrap_or(DEFAULT_YIELD_ETA_MS)),
                 ),
                 _ => (false, None),
             };
@@ -117,13 +138,28 @@ impl Core {
                 run.canceling = Some(reason.clone());
                 for g in run.gang_gpus.clone() { if let Some(r) = self.gpus.get(&g).filter(|r| r.registered) { cmds.push(Command::CancelWorkerJob { job_id, gpu: g, worker_incarnation: r.incarnation, reason: reason.clone() }); } }
             },
-            Event::JobProgress { job_id, gpu, phase, step_ms, remaining_ms } => if let Some(r) = self.gpus.get_mut(&gpu) {
-                if let GpuState::Busy { job_id: jid, phase: p, .. } = &mut r.state { if *jid == job_id { *p = phase; if step_ms.is_some() { r.last_step_ms = step_ms; } if remaining_ms.is_some() { r.remaining_ms = remaining_ms; } } }
-            },
+            Event::JobProgress { job_id, gpu, phase, step_ms, remaining_ms } => {
+                let gpus = self.running.get(&job_id).filter(|r| r.gang_gpus.first() == Some(&gpu)).map(|r| r.gang_gpus.clone()).unwrap_or_else(|| vec![gpu]);
+                for g in gpus { if let Some(r) = self.gpus.get_mut(&g) { if let GpuState::Busy { job_id: jid, phase: p, .. } = &mut r.state { if *jid == job_id { *p = phase; if step_ms.is_some() { r.last_step_ms = step_ms; } if remaining_ms.is_some() { r.remaining_ms = remaining_ms; } } } } }
+                if phase.is_yieldable() {
+                    if let Some(run) = self.running.get_mut(&job_id) { run.not_yieldable = None; if run.resumed_awaiting_progress { run.resumed_awaiting_progress = false; self.interactive_consecutive = 0; } }
+                    self.pump(at, &mut cmds);
+                }
+            }
             Event::JobFinished { job_id, ok, detail } => if let Some(run) = self.running.remove(&job_id) {
                 self.release_job_resources(job_id, &run.gang_gpus, run.slab_id.as_deref(), &mut cmds);
-                for g in &run.gang_gpus { if let Some(r) = self.gpus.get_mut(g).filter(|r| matches!(r.state, GpuState::Busy { job_id: jid, .. } if jid == job_id)) { (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Healthy { idle_since: at }, None, None); } }
                 cmds.push(if ok && run.canceling.is_none() { Command::CompleteJob { job_id } } else { Command::FailJob { job_id, reason: run.canceling.unwrap_or(detail) } });
+                if let Some(co_gpu) = run.coresident_on {
+                    if self.coresident_by_gpu.get(&co_gpu) == Some(&job_id) { self.coresident_by_gpu.remove(&co_gpu); }
+                } else if let Some(victim_id) = run.borrowed_from_victim {
+                    self.on_borrower_finished(at, victim_id, job_id, &mut cmds);
+                } else {
+                    if self.preemptions.contains_key(&job_id) { self.on_victim_finished_early(at, job_id); }
+                    for g in &run.gang_gpus { if let Some(r) = self.gpus.get_mut(g).filter(|r| matches!(r.state, GpuState::Busy { job_id: jid, .. } if jid == job_id)) {
+                        if let Some(co_id) = self.coresident_by_gpu.remove(g) { (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: co_id, gang_gpus: vec![g.clone()], phase: StagePhase::Encode }, None, None); if let Some(co) = self.running.get_mut(&co_id) { co.coresident_on = None; } }
+                        else { (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Healthy { idle_since: at }, None, None); }
+                    } }
+                }
                 self.prune_fairness_state(); self.pump_all(at, &mut cmds);
             },
             Event::NcclUniqueIdMinted { comm_id, comm_generation, gang_gpus, unique_id_b64, worker_incarnation } => {
@@ -172,12 +208,16 @@ impl Core {
                     self.pump_all(at, &mut cmds);
                 }
             }
-            Event::GangStepStopped { .. } | Event::AckYielded { .. } | Event::AckNotYieldable { .. } | Event::LenderRestored { .. } | Event::GangResumed { .. } => {}
+            Event::GangStepStopped { stamp, gpu, step_idx } => self.on_gang_step_stopped(at, stamp, gpu, step_idx, &mut cmds),
+            Event::AckYielded { stamp, gpu, freed_vram_bytes, post_reclaim_free_bytes } => self.on_ack_yielded(at, stamp, gpu, freed_vram_bytes, post_reclaim_free_bytes, &mut cmds),
+            Event::AckNotYieldable { stamp, gpu, eta_ms, reason } => self.on_ack_not_yieldable(at, stamp, gpu, eta_ms, reason, &mut cmds),
+            Event::LenderRestored { stamp, gpu, ok, registration_valid } => self.on_lender_restored(at, stamp, gpu, ok, registration_valid, &mut cmds),
+            Event::GangResumed { stamp, gpu, step_idx } => self.on_gang_resumed(at, stamp, gpu, step_idx, &mut cmds),
         }
         cmds
     }
 
-    fn live_inc(&self, gpu: &PhysicalGpuId, inc: u64) -> bool { self.gpus.get(gpu).is_some_and(|r| r.registered && r.incarnation == inc) }
+    pub(crate) fn live_inc(&self, gpu: &PhysicalGpuId, inc: u64) -> bool { self.gpus.get(gpu).is_some_and(|r| r.registered && r.incarnation == inc) }
     fn handle_gpu_down(&mut self, at: Tick, gpu: PhysicalGpuId, exited_inc: Option<u64>, reason: String, cmds: &mut Vec<Command>) {
         let Some(r) = self.gpus.get_mut(&gpu) else { return };
         if exited_inc.is_some_and(|inc| inc < r.incarnation) { return; }
@@ -188,8 +228,8 @@ impl Core {
         if let Some(next_incarnation) = respawn { cmds.push(Command::SpawnWorker { gpu, next_incarnation }); }
         self.pump_all(at, cmds);
     }
-    fn pump_all(&mut self, at: Tick, cmds: &mut Vec<Command>) { self.pump_pending_comm_inits(cmds); self.pump(at, cmds); }
-    fn job_already_waiting_comm_init(&self, job_id: JobId) -> bool {
+    pub(super) fn pump_all(&mut self, at: Tick, cmds: &mut Vec<Command>) { self.pump_pending_comm_inits(cmds); self.pump(at, cmds); }
+    pub(super) fn job_already_waiting_comm_init(&self, job_id: JobId) -> bool {
         self.pending_comm_inits.iter().any(|p| p.job_id == job_id) || self.comms.values().any(|s| matches!(s, CommState::Minting { waiting_jobs, .. } | CommState::Initializing { waiting_jobs, .. } if waiting_jobs.contains(&job_id)))
     }
     fn release_drain_for(&mut self, at: Tick, job_id: JobId) { for r in self.gpus.values_mut() { if matches!(r.state, GpuState::DrainingForGang { target_job } if target_job == job_id) { r.state = GpuState::Healthy { idle_since: at }; } } }
@@ -197,7 +237,7 @@ impl Core {
         self.release_drain_for(at, job_id); self.release_job_resources(job_id, &[], None, cmds); self.queued.remove(&job_id);
         cmds.push(Command::FailJob { job_id, reason: reason.to_owned() });
     }
-    fn abort_comm_peers(&mut self, key: &CommKey, comm_id: u64, comm_generation: u64, exclude: Option<&PhysicalGpuId>, reason: &str, cmds: &mut Vec<Command>) {
+    pub(super) fn abort_comm_peers(&mut self, key: &CommKey, comm_id: u64, comm_generation: u64, exclude: Option<&PhysicalGpuId>, reason: &str, cmds: &mut Vec<Command>) {
         let mut waiting = BTreeSet::new();
         for peer in key.0.iter().filter(|p| exclude != Some(*p)) {
             if let Some(r) = self.gpus.get(peer).filter(|r| r.is_live()) {
@@ -223,6 +263,8 @@ impl Core {
         let mut kept = VecDeque::new();
         while let Some(p) = self.pending_comm_inits.pop_front() { if p.key.contains(dead) { self.fail_waiting_job(at, p.job_id, &msg, cmds); } else { kept.push_back(p); } }
         self.pending_comm_inits = kept;
+        self.abort_preemptions_for_dead_gpu(at, dead, &msg, cmds);
+        self.coresident_by_gpu.remove(dead);
         for job_id in self.running.iter().filter(|(_, r)| r.gang_gpus.contains(dead)).map(|(id, _)| *id).collect::<Vec<_>>() {
             let Some(run) = self.running.remove(&job_id) else { continue };
             self.release_job_resources(job_id, &run.gang_gpus, run.slab_id.as_deref(), cmds);
@@ -257,7 +299,7 @@ impl Core {
         self.host_ram_by_job.insert(spec.id, spec.per_rank_host_ram_bytes.saturating_mul(width as u64));
         slab_key_for(spec).inspect(|k| { self.shared_slabs.entry(k.clone()).or_insert_with(|| (spec.shared_slab_bytes, BTreeSet::new())).1.insert(spec.id); })
     }
-    fn release_job_resources(&mut self, job_id: JobId, gang_gpus: &[PhysicalGpuId], slab_id: Option<&str>, cmds: &mut Vec<Command>) {
+    pub(super) fn release_job_resources(&mut self, job_id: JobId, gang_gpus: &[PhysicalGpuId], slab_id: Option<&str>, cmds: &mut Vec<Command>) {
         self.host_ram_by_job.remove(&job_id);
         self.shared_slabs.retain(|_, (_, h)| { h.remove(&job_id); !h.is_empty() });
         if let Some(sid) = slab_id {
@@ -268,15 +310,15 @@ impl Core {
             }
         }
     }
-    fn host_ram_fits_now(&self, spec: &JobSpec, w: usize) -> bool {
+    pub(super) fn host_ram_fits_now(&self, spec: &JobSpec, w: usize) -> bool {
         let delta = slab_key_for(spec).filter(|k| !self.shared_slabs.contains_key(k)).map_or(0, |_| spec.shared_slab_bytes);
         self.reserved_host_ram_bytes().saturating_add(spec.per_rank_host_ram_bytes.saturating_mul(w as u64)).saturating_add(delta) <= self.host_budget_limit_bytes
     }
-    fn effective_widths(&self, spec: &JobSpec) -> Vec<u32> {
+    pub(super) fn effective_widths(&self, spec: &JobSpec) -> Vec<u32> {
         let raw = if spec.allowed_widths.is_empty() { vec![1] } else { spec.allowed_widths.clone() };
         sanitize_ulysses_degrees(&raw.into_iter().filter(|&w| spec.is_gang_capable || w == 1).collect::<Vec<_>>(), self.gpus.len() as u32)
     }
-    fn ordered_gpus(&self) -> Vec<PhysicalGpuId> {
+    pub(super) fn ordered_gpus(&self) -> Vec<PhysicalGpuId> {
         let mut v: Vec<(u32, PhysicalGpuId)> = self.gpus.iter().map(|(id, r)| (r.ordinal, id.clone())).collect();
         v.sort(); v.into_iter().map(|(_, id)| id).collect()
     }
@@ -373,9 +415,9 @@ impl Core {
             .or_else(|| tier.iter().copied().min_by_key(|e| fifo(e))).map(|e| e.spec.id)
     }
 
-    fn record_commit_fairness(&mut self, c: &JobSpec) {
+    pub(super) fn record_commit_fairness(&mut self, c: &JobSpec) {
         if c.priority == JobPriority::Child { return; }
-        let non_int_wait = self.queued.values().any(|e| e.spec.id != c.id && e.spec.priority.is_non_interactive() && !self.job_already_waiting_comm_init(e.spec.id));
+        let non_int_wait = self.has_suspended_non_interactive_victim() || self.queued.values().any(|e| e.spec.id != c.id && e.spec.priority.is_non_interactive() && !self.job_already_waiting_comm_init(e.spec.id));
         if c.priority == JobPriority::Interactive { self.interactive_consecutive = if non_int_wait { self.interactive_consecutive.saturating_add(1) } else { 0 }; return; }
         self.interactive_consecutive = 0;
         for o in self.queued.values_mut() { if o.spec.id != c.id && o.spec.priority == c.priority && o.spec.model_key != c.model_key && (o.spec.enqueued_at, o.spec.id) < (c.enqueued_at, c.id) { o.skips = o.skips.saturating_add(1); } }
@@ -383,13 +425,16 @@ impl Core {
         else { self.per_model_served.clear(); self.per_model_served.insert(c.model_key.clone(), 1); }
         self.last_non_interactive_model = Some(c.model_key.clone());
     }
-    fn prune_fairness_state(&mut self) {
+    pub(super) fn prune_fairness_state(&mut self) {
         if self.queued.is_empty() && self.running.is_empty() { self.per_model_served.clear(); self.last_non_interactive_model = None; return; }
         let qm: BTreeSet<String> = self.queued.values().map(|e| e.spec.model_key.clone()).collect();
         self.per_model_served.retain(|m, _| qm.contains(m) || self.last_non_interactive_model.as_deref() == Some(m.as_str()));
     }
 
     fn dispatch_job(&mut self, spec: JobSpec, gang_gpus: Vec<PhysicalGpuId>, comm: Option<(u64, u64)>, cmds: &mut Vec<Command>) {
+        self.dispatch_job_with_mode(spec, gang_gpus, comm, DispatchMode::Exclusive, cmds);
+    }
+    pub(super) fn dispatch_job_with_mode(&mut self, spec: JobSpec, gang_gpus: Vec<PhysicalGpuId>, comm: Option<(u64, u64)>, mode: DispatchMode, cmds: &mut Vec<Command>) {
         let slab_id = self.reserve_job_host_ram(&spec, gang_gpus.len());
         self.next_attempt_id += 1;
         let (attempt_id, world_size) = (AttemptId(self.next_attempt_id), gang_gpus.len() as u32);
@@ -399,10 +444,19 @@ impl Core {
         let rem = spec.estimated_one_gpu_ms.map(|m| (m as f64 * Scaling::for_interconnect(self.topology.to_interconnect_class()).at(world_size)).round() as u64);
         for (rank, gpu) in gang_gpus.iter().enumerate() {
             let r = self.gpus.get_mut(gpu).expect("valid gpu");
-            (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: spec.id, gang_gpus: gang_gpus.clone(), phase: StagePhase::Encode }, rem, None);
+            match mode {
+                DispatchMode::Exclusive => (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: spec.id, gang_gpus: gang_gpus.clone(), phase: StagePhase::Encode }, rem, None),
+                DispatchMode::Borrowed { victim_job_id } => r.state = GpuState::Suspended { victim_job_id, lending_gpu: gpu.clone(), borrower_job_id: Some(spec.id) },
+                DispatchMode::Tier1Coresident => { self.coresident_by_gpu.insert(gpu.clone(), spec.id); }
+            }
             cmds.push(Command::DispatchGangRank { job_id: spec.id, attempt_id, scope_id: spec.scope_id, gpu: gpu.clone(), worker_incarnation: r.incarnation, rank: rank as u32, world_size, gang_gpus: gang_gpus.clone(), comm_id: comm.map(|(c, _)| c), comm_generation: comm.map(|(_, g)| g), host_ram_credit_bytes: spec.per_rank_host_ram_bytes, vram_budget_bytes: spec.per_rank_vram_bytes });
         }
-        self.running.insert(spec.id, RunningJob { gang_gpus, slab_id, canceling: None });
+        let (borrowed_from_victim, coresident_on) = match mode {
+            DispatchMode::Exclusive => (None, None),
+            DispatchMode::Borrowed { victim_job_id } => (Some(victim_job_id), None),
+            DispatchMode::Tier1Coresident => (None, gang_gpus.first().cloned()),
+        };
+        self.running.insert(spec.id, RunningJob { attempt_id, priority: spec.priority, gang_gpus, comm, per_rank_host_ram_bytes: spec.per_rank_host_ram_bytes, slab_id, canceling: None, not_yieldable: None, borrowed_from_victim, coresident_on, resumed_awaiting_progress: false });
     }
     fn pump_pending_comm_inits(&mut self, cmds: &mut Vec<Command>) {
         while self.active_comm_init.is_none() {
@@ -417,12 +471,16 @@ impl Core {
             break;
         }
     }
-    fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
+    pub(super) fn pump(&mut self, at: Tick, cmds: &mut Vec<Command>) {
         let mut tried = BTreeSet::new();
         while let Some(job_id) = self.next_candidate(at, &tried) {
             let spec = self.queued[&job_id].spec.clone();
             let Some(gang) = self.choose_immediate_placement(&spec) else {
-                if self.gpus.values().any(|r| matches!(r.state, GpuState::Busy { .. })) { if let Some(t) = self.find_drain_target(&spec) { for g in t { if let Some(r) = self.gpus.get_mut(&g).filter(|r| matches!(r.state, GpuState::Healthy { .. })) { r.state = GpuState::DrainingForGang { target_job: spec.id }; } } } }
+                if spec.priority == JobPriority::Interactive && self.effective_widths(&spec).contains(&1) {
+                    if self.try_preempt_or_coreside(at, &spec, cmds) { continue; }
+                } else if self.gpus.values().any(|r| matches!(r.state, GpuState::Busy { .. })) {
+                    if let Some(t) = self.find_drain_target(&spec) { for g in t { if let Some(r) = self.gpus.get_mut(&g).filter(|r| matches!(r.state, GpuState::Healthy { .. })) { r.state = GpuState::DrainingForGang { target_job: spec.id }; } } }
+                }
                 tried.insert(job_id); continue;
             };
             self.record_commit_fairness(&spec);

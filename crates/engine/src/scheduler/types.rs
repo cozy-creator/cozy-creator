@@ -35,6 +35,7 @@ pub enum GpuState {
     Healthy { idle_since: Tick },
     Busy { job_id: JobId, gang_gpus: Vec<PhysicalGpuId>, phase: StagePhase },
     DrainingForGang { target_job: JobId },
+    Suspended { victim_job_id: JobId, lending_gpu: PhysicalGpuId, borrower_job_id: Option<JobId> },
     Out { reason: String },
 }
 impl Default for GpuState { fn default() -> Self { Self::Out { reason: "spawning".into() } } }
@@ -129,6 +130,10 @@ pub enum Command {
     DetachSharedSlab { gpu: PhysicalGpuId, worker_incarnation: u64, slab_id: String },
     DispatchGangRank { job_id: JobId, attempt_id: AttemptId, scope_id: ScopeId, gpu: PhysicalGpuId, worker_incarnation: u64, rank: u32, world_size: u32, gang_gpus: Vec<PhysicalGpuId>, comm_id: Option<u64>, comm_generation: Option<u64>, host_ram_credit_bytes: u64, vram_budget_bytes: u64 },
     CancelWorkerJob { job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
+    SuspendGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, is_lender: bool, reason: String },
+    YieldLenderVram { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, step_idx: u64 },
+    RestoreLender { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, lending_gpu: PhysicalGpuId, host_ram_credit_bytes: u64 },
+    ResumeGang { stamp: GangControlStamp, job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, step_idx: u64 },
     FailJob { job_id: JobId, reason: String },
     CompleteJob { job_id: JobId },
 }
