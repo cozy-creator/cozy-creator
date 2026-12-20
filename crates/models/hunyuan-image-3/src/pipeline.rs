@@ -390,12 +390,12 @@ impl FlowMatchDiscreteScheduler {
     pub fn new(steps: usize, shift: f64) -> Self {
         let steps = steps.max(1);
         let num_train = 1000.0f32;
-        let sigmas: Vec<f32> = strassen_components::schedule::FlowMatch {
-            grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
-            shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+        let sigmas: Vec<f32> = strassen::diffusion::FlowMatch {
+            grid: strassen::diffusion::FlowMatchGrid::Inclusive,
+            shift: strassen::diffusion::FlowMatchShiftKind::Rational(shift),
             terminal: None,
             append_zero: false,
-            precision: strassen_components::schedule::FlowMatchPrecision::F64,
+            precision: strassen::diffusion::FlowMatchPrecision::F64,
         }
         .sigmas(steps, 0)
         .into_iter()

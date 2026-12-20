@@ -6,9 +6,8 @@
 //!   unified [`manifest::parse_quant_policy`] lane parsing.
 //! - [`fixture`]: Deterministic xorshift64* / SplitMix64+Box-Muller fixture generators, IEEE-754
 //!   `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising helpers.
-//! - [`schedule`]: Re-exports [`strassen::scheduler`] plus Diffusers-style sinusoidal timestep
-//!   embeddings ([`schedule::SinusoidalTimestepConfig`]), sequence-length shift helpers, and
-//!   strict-FP32 masked ancestral Euler stepping.
+//! - Diffusion schedules, sinusoidal timestep embeddings, and masked ancestral Euler live in
+//!   [`strassen::diffusion`] (canonical single source of truth).
 //! - [`rope`]: Shared 3D `(t, h, w)` RoPE grid builders, named 4D position builders (FLUX.2,
 //!   FLUX.3 Klein, MOSS-Image), persistent [`strassen::nn::RopeTable`] cloning, and aliasing checks.
 //! - [`hires`]: Native high-resolution (2–4 MP) hires-fix & tiled MultiDiffusion primitives:
@@ -28,7 +27,12 @@ pub mod hires;
 pub mod manifest;
 pub mod media;
 pub mod rope;
-pub mod schedule;
+/// Transitional compatibility shim for untouched `plugin.rs` callers (`flux-2`, `moss-image`).
+/// New code must use [`strassen::diffusion`] directly.
+#[deprecated(note = "use `strassen::diffusion` instead of `strassen_components::schedule`")]
+pub mod schedule {
+    pub use strassen::diffusion::truncate_schedule_for_denoise;
+}
 pub mod vae;
 
 /// Crate-wide result alias unified with [`strassen::Result`].

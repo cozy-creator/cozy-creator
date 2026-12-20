@@ -22,7 +22,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::yield_gate::StepYieldGate;
 pub use strassen_components::fixture::deterministic_bf16_vec;
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
 use crate::canvas::{
     LTX25_AUDIO_NOISE_STREAM, LTX25_VIDEO_NOISE_STREAM, Ltx25NoiseDraw, TemporalRegionMask,

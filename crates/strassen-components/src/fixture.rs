@@ -2,7 +2,7 @@
 //! IEEE-754 `f16`/`bf16`/`f32` byte converters, and rectified-flow start-latent noising.
 
 pub use strassen::adapter::{f16_bits_to_f32, f32_to_f16_bits};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 use crate::{Error, Result};
 

@@ -26,7 +26,7 @@ use serde_json::Value;
 use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, canonicalize_module_key, f16_bits_to_f32,
 };
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
 use crate::{H3_MODALITY_NUM, MinimaxH3Error, MinimaxH3Variant, Result};
 

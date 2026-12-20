@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::QuantLane;
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
-use strassen::scheduler::bf16_bits_to_f32;
+use strassen::diffusion::{FlowMatchEuler, bf16_bits_to_f32};
 use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -1155,8 +1155,8 @@ pub fn ph3_image_euler_step_f32(
     let sigmas = ph3_image_sigmas_f32();
     let t_now = f64::from(sigmas[step_idx + 1]);
     let t_next = f64::from(sigmas[step_idx]);
-    strassen_components::schedule::euler_step_f32(target_video, video_velocity, t_now, t_next);
-    strassen_components::schedule::euler_step_f32(dummy_audio, audio_velocity, t_now, t_next);
+    FlowMatchEuler.step(target_video, video_velocity, t_now, t_next)?;
+    FlowMatchEuler.step(dummy_audio, audio_velocity, t_now, t_next)?;
     Ok(())
 }
 

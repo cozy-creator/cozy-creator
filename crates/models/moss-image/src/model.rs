@@ -21,7 +21,7 @@ pub use strassen_components::rope::{
     moss_image_positions_with_offset, moss_reference_positions, moss_text_positions,
     moss_text_positions_with_offset,
 };
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen_components::vae::autoencoder_kl::{Flux2Vae, VaeConfig};
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::SlotPool;

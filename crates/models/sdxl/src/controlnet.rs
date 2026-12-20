@@ -23,7 +23,7 @@ use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, LinearPrologue,
     UlyssesMode,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{
     PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,

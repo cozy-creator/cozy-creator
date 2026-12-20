@@ -26,7 +26,7 @@ use crate::kernels::{QuantLane, SmArch};
 #[cfg(any(feature = "cuda", test))]
 use crate::models::BlockGroupKind;
 use crate::raw_weights::BlockRegionLayout;
-use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{
     LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,

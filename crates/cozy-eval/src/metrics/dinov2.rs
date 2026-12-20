@@ -29,7 +29,7 @@ use strassen::ctx::StepCtx;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, LayerScale, Linear, UlyssesMode,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::engine::Engine;
 use strassen::tensor::{DType, DimVec, Layout, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};

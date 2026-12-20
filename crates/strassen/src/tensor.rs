@@ -8,7 +8,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::scheduler::bf16_bits_to_f32;
+use crate::diffusion::bf16_bits_to_f32;
 use crate::{Error, Result};
 
 /// Summary statistics over a denoised latent or activation tensor.

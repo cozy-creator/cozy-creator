@@ -17,7 +17,7 @@ use std::f64::consts::{PI, TAU};
 
 use strassen_media::tiling::compute_tile_ranges as media_compute_tile_ranges;
 
-use crate::schedule::{exponential_time_shift, rational_time_shift};
+use strassen::diffusion::{exponential_time_shift, rational_time_shift};
 
 // ============================================================================
 // 1. Inverse-Shift Pass-2 Sub-Schedules

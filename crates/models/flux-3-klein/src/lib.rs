@@ -20,12 +20,13 @@ mod tests;
 
 pub use config::{
     FLUX3_ALPHA, FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_BASE_MAX_STEPS,
-    FLUX3_IMAGE_ROPE_SCALE, FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_GUIDANCE, FLUX3_MAX_REFERENCES,
-    FLUX3_MAX_SIDE, FLUX3_MAX_TEXT_TOKENS, FLUX3_MIN_SIDE, FLUX3_MULTI_REFERENCE_MAX_PIXELS,
-    FLUX3_NORM_EPS, FLUX3_PAD_MULTIPLE, FLUX3_PATCH_PX, FLUX3_ROPE_AXES_DIMS, FLUX3_ROPE_THETA,
-    FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER, FLUX3_TURBO_DEFAULT_STEPS, FLUX3_TURBO_MAX_STEPS,
-    FLUX3_UPSCALE_DEFAULT_DENOISE, Flux3KleinConfig, Flux3KleinEndpoint, Flux3KleinModel,
-    Flux3KleinRegime, Flux3KleinSamplingPlan, build_flux3_step_tape, default_guidance,
+    FLUX3_DEFAULT_ALPHA, FLUX3_IMAGE_ROPE_SCALE, FLUX3_MATCH_MAX_PIXELS, FLUX3_MAX_GUIDANCE,
+    FLUX3_MAX_REFERENCES, FLUX3_MAX_SIDE, FLUX3_MAX_TEXT_TOKENS, FLUX3_MIN_SIDE,
+    FLUX3_MULTI_REFERENCE_MAX_PIXELS, FLUX3_NORM_EPS, FLUX3_PAD_MULTIPLE, FLUX3_PATCH_PX,
+    FLUX3_ROPE_AXES_DIMS, FLUX3_ROPE_THETA, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
+    FLUX3_TURBO_DEFAULT_STEPS, FLUX3_TURBO_MAX_STEPS, FLUX3_UPSCALE_DEFAULT_DENOISE,
+    Flux3AlphaSchedule, Flux3KleinConfig, Flux3KleinEndpoint, Flux3KleinModel, Flux3KleinRegime,
+    Flux3KleinSamplingPlan, alpha_shift_schedule, build_flux3_step_tape, default_guidance,
     default_steps, flux3_klein_tensor_lane, looks_like_flux3_klein_component,
     parse_family_manifest_json, resolve_sampling_plan, truncate_schedule_for_denoise,
     verify_manifest_bijection,
@@ -49,7 +50,6 @@ pub use plugin::{
     Flux3KleinSession, Flux3NoiseSource, Flux3UpscaleInputs, Flux3UpscaleInputsFields,
     flux3_klein_text_encode_request,
 };
-pub use strassen::scheduler::Flux3AlphaSchedule;
 pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};
 pub use upsampler::{
     FLUX3_PUP_DEFAULT_REF, FLUX3_PUP_I2I_PRESENCE_PENALTY, FLUX3_PUP_MAX_ASPECT_RATIO,

@@ -28,8 +28,9 @@ mod tests;
 use serde::{Deserialize, Serialize};
 
 pub use config::{
-    ManifestBijectionReport, MossImageConfig, MossImageModel, looks_like_moss_image_component,
-    moss_tensor_lane,
+    MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
+    ManifestBijectionReport, MossImageConfig, MossImageModel, MossSnappedSchedule,
+    looks_like_moss_image_component, moss_snapped_schedule, moss_tensor_lane,
 };
 pub use model::{
     MOSSImageTransformer, MossDiTBlock, MossEndpoint, MossForwardMode, MossPinnedModules,
@@ -47,10 +48,6 @@ pub use plugin::{
     MossControlInputs, MossControlKind, MossEditInputs, MossGenerateInputs, MossImageCanvasInputs,
     MossImagePlugin, MossImageSession, MossImageToImageInputs, MossNoiseSource,
     MossTextToImageInputs, MossUpscaleInputs, moss_image_text_encode_request,
-};
-pub use strassen::scheduler::{
-    MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,
-    MossSnappedSchedule, moss_snapped_schedule,
 };
 
 /// Pixels per DiT token (VAE 8× spatial downsample × 2×2 patchify).

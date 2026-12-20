@@ -7,7 +7,7 @@ use strassen::internal::graph::VmmBudget;
 use strassen::internal::weights::CheckpointResolver;
 use strassen::plan::DynamicBound;
 use strassen::{DenoiseGeometry, DitArchitecture};
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::ctx::StepCtx;
 use strassen::graph::StepGraph;
 use strassen::tensor::DType;

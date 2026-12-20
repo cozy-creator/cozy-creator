@@ -11,14 +11,13 @@ use std::time::Instant;
 
 use strassen::adapter::{AttentionPolicy, QuantPolicy};
 use strassen::ctx::StepCtx;
-use strassen::diffusion::{CfgArgs, cfg_blend_slice_f32};
+use strassen::diffusion::{CfgArgs, bf16_bits_to_f32, cfg_blend_slice_f32, f32_to_bf16_bits};
 use strassen::engine::Engine;
 use strassen::QuantLane;
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::nn::{RopeLayout, RopeTable, add_in_place, cat, copy_into};
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
@@ -595,7 +594,7 @@ impl HiDreamO1Pipeline {
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|&b| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
             .collect();
 
         let mut sampler = HiDreamSampler::from_recipe(recipe);
@@ -749,7 +748,7 @@ impl HiDreamO1Pipeline {
             for &v in &z_next_f32 {
                 let bits = f32_to_bf16_bits(v);
                 z_bf16_bytes.extend_from_slice(&bits.to_le_bytes());
-                z_f32.push(strassen::scheduler::bf16_bits_to_f32(bits));
+                z_f32.push(bf16_bits_to_f32(bits));
             }
 
             steps_executed += 1;

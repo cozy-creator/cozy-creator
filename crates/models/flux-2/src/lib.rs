@@ -44,8 +44,6 @@ use strassen::internal::models::{
 use strassen::nn::{
     self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
-#[cfg(test)]
-use strassen::scheduler::{FlowScheduleKind, build_schedule};
 use strassen::adapter::{
     LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole, parse_lora_key,
 };
@@ -65,7 +63,18 @@ pub use crate::reference::{
     center_crop_rgb, fit_canvas_size, plan_reference_prep, prepare_reference_rgb,
     prepare_reference_size, resize_rgb_lanczos, validate_canvas_size,
 };
-pub use strassen::scheduler::FLUX2_TURBO_SIGMAS;
+/// fal's FLUX.2 `[dev]` Turbo sigma schedule (`packages/flux-2/flux_2/model.py::TURBO_SIGMAS`).
+/// Time-shifted by `strassen::diffusion::empirical_shift_mu(tokens, steps)` like any FLUX.2 schedule.
+pub const FLUX2_TURBO_SIGMAS: [f64; 8] = [
+    1.0, 0.6509, 0.4374, 0.2932, 0.1893, 0.1108, 0.0495, 0.00031,
+];
+
+/// Exact FLUX.2 timestep schedule (`packages/flux-2/flux_2/model.py::schedule`):
+/// `steps` linear points from `1.0` to `0.0` (or explicit `sigmas` + trailing `0.0`),
+/// time-shifted by `strassen::diffusion::empirical_shift_mu(tokens, steps)`.
+pub fn flux2_schedule(steps: usize, image_tokens: usize, sigmas: Option<&[f64]>) -> Vec<f64> {
+    strassen::diffusion::TimestepSchedule::empirical_mu(steps, image_tokens, sigmas).into_sigmas()
+}
 
 /// Pixels per packed latent token (VAE 8× spatial downsample × 2×2 patchify).
 pub const FLUX2_PATCH_PX: u32 = 16;
@@ -985,7 +994,7 @@ pub fn resolve_sampling_plan(
 /// returns `[denoise, *(t for t in timesteps if t < denoise)]` when `0 < denoise < 1`,
 /// or the unmodified schedule when `denoise == 1.0`.
 pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> Result<Vec<f64>> {
-    strassen_components::schedule::truncate_schedule_for_denoise(timesteps, denoise)
+    strassen::diffusion::truncate_schedule_for_denoise(timesteps, denoise)
         .map_err(|e| Flux2Error::Config(e.to_string()))
 }
 
@@ -2311,7 +2320,7 @@ impl DitArchitecture for Flux2Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+    use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
 
@@ -2677,14 +2686,21 @@ mod tests {
 
     #[test]
     fn start_latent_noising_and_truncated_denoise_schedule_for_upscale() {
-        let turbo_sched = build_schedule(
-            FlowScheduleKind::Flux2Empirical {
-                image_tokens: 4096,
-                turbo: true,
-            },
+        let base_sched = flux2_schedule(50, 4096, None);
+        assert_eq!(base_sched.len(), 51);
+        assert_eq!(base_sched[0], 1.0);
+        assert_eq!(*base_sched.last().unwrap(), 0.0);
+        assert!(base_sched.windows(2).all(|w| w[0] > w[1] && w[1].is_finite()));
+
+        let turbo_sched = flux2_schedule(
             FLUX2_TURBO_DEFAULT_STEPS,
+            4096,
+            Some(&FLUX2_TURBO_SIGMAS),
         );
         assert_eq!(turbo_sched.len(), 9);
+        assert_eq!(turbo_sched[0], 1.0);
+        assert_eq!(*turbo_sched.last().unwrap(), 0.0);
+        assert!(turbo_sched.windows(2).all(|w| w[0] > w[1]));
 
         // denoise = 0.6 -> [0.6, *(t for t in timesteps if t < 0.6)]
         let trunc = truncate_schedule_for_denoise(&turbo_sched, 0.6).unwrap();

@@ -50,12 +50,12 @@ impl AnimaSchedule {
     /// Build full T2I schedule from `linspace(1.0, 1.0 / steps, steps)` shifted by
     /// `sigma = shift * s / (1 + (shift - 1) * s)` (matching Diffusers `AnimaSetTimestepsStep`).
     pub fn new(steps: usize, shift: f64) -> Self {
-        let sigmas = strassen_components::schedule::FlowMatch {
-            grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
-            shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+        let sigmas = strassen::diffusion::FlowMatch {
+            grid: strassen::diffusion::FlowMatchGrid::DiffusersLinspace,
+            shift: strassen::diffusion::FlowMatchShiftKind::Rational(shift),
             terminal: None,
             append_zero: true,
-            precision: strassen_components::schedule::FlowMatchPrecision::F32,
+            precision: strassen::diffusion::FlowMatchPrecision::F32,
         }
         .sigmas(steps, 0);
         Self { sigmas, shift }
@@ -1772,7 +1772,7 @@ mod tests {
         let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
             let mut out = Vec::with_capacity(vals.len() * 2);
             for &v in vals {
-                out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+                out.extend_from_slice(&strassen::diffusion::f32_to_bf16_bits(v).to_le_bytes());
             }
             out
         };
@@ -1968,7 +1968,7 @@ mod tests {
         let encode_bf16 = |vals: &[f32]| -> Vec<u8> {
             let mut out = Vec::with_capacity(vals.len() * 2);
             for &v in vals {
-                out.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+                out.extend_from_slice(&strassen::diffusion::f32_to_bf16_bits(v).to_le_bytes());
             }
             out
         };

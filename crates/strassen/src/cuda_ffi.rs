@@ -4739,7 +4739,7 @@ impl CublasLt {
                 } else {
                     for (c, &code) in src_row.iter().enumerate() {
                         let bits =
-                            crate::scheduler::f32_to_bf16_bits(e4m3_lut[usize::from(code)] * sc);
+                            crate::diffusion::f32_to_bf16_bits(e4m3_lut[usize::from(code)] * sc);
                         let le = bits.to_le_bytes();
                         dst_row[c * 2] = le[0];
                         dst_row[c * 2 + 1] = le[1];

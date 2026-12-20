@@ -21,7 +21,7 @@ use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor
 use strassen::{Error, Result};
 use strassen_components::hires::ntk_by_parts_scaled_omega;
 use strassen_components::rope::persist_tensor;
-use strassen_components::schedule::{
+use strassen::diffusion::{
     SinusoidalTimestepConfig, TrigPrecision, sinusoidal_timestep_embedding_f32,
 };
 

@@ -30,7 +30,7 @@ use strassen::Error;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::has_ggml_ops;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen_model::{ModelError, TextEncodeOutput, TextEncodeRequest, TextEncoderService};
 use tensorfs::store::Checkpoint;
 

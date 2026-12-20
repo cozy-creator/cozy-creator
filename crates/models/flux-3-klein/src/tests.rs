@@ -4,14 +4,14 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::nn::{RopeLayout, RopeTable};
-use strassen::scheduler::{FLUX3_DEFAULT_ALPHA, Flux3AlphaSchedule};
 use strassen::weights::WeightLoader;
 use strassen::{Error, QuantLane, SmArch, inspect_header_with_architecture};
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
 use crate::config::{
-    FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_TURBO_DEFAULT_STEPS,
-    Flux3KleinConfig, Flux3KleinModel, Flux3KleinRegime, flux3_klein_tensor_lane,
+    FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_DEFAULT_ALPHA,
+    FLUX3_TURBO_DEFAULT_STEPS, Flux3AlphaSchedule, Flux3KleinConfig, Flux3KleinModel,
+    Flux3KleinRegime, alpha_shift_schedule, flux3_klein_tensor_lane,
     looks_like_flux3_klein_component, parse_family_manifest_json, resolve_sampling_plan,
     truncate_schedule_for_denoise, verify_manifest_bijection,
 };
@@ -395,6 +395,24 @@ fn sampling_plans_match_base_and_distilled_endpoints() {
     assert_eq!(turbo_plan.warnings.len(), 1);
 
     let full_sched = Flux3AlphaSchedule::new(FLUX3_DEFAULT_ALPHA).sigmas(16);
+    assert_eq!(full_sched, Flux3AlphaSchedule::default().sigmas(16));
+    assert_eq!(full_sched, alpha_shift_schedule(16, FLUX3_DEFAULT_ALPHA));
+    assert_eq!(full_sched.len(), 17);
+    assert_eq!(full_sched[0], 1.0);
+    assert_eq!(*full_sched.last().unwrap(), 0.0);
+    let expected_head = [
+        1.0_f64,
+        0.995_850_622_406_639,
+        0.991_150_442_477_876_1,
+        0.985_781_990_521_327,
+        0.979_591_836_734_693_9,
+    ];
+    for (i, &want) in expected_head.iter().enumerate() {
+        assert!((full_sched[i] - want).abs() < 1e-12);
+    }
+    assert!((full_sched[14] - 0.695_652_173_913_043_5).abs() < 1e-12);
+    assert!((full_sched[15] - 0.516_129_032_258_064_5).abs() < 1e-12);
+
     let trunc = truncate_schedule_for_denoise(&full_sched, 0.6).expect("truncate");
     assert_eq!(trunc[0], 0.6);
     assert_eq!(*trunc.last().unwrap(), 0.0);

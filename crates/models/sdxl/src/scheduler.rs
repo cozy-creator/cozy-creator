@@ -10,9 +10,9 @@
 //! `Timesteps(flip_sin_to_cos=True, downscale_freq_shift=0)`.
 
 use serde::{Deserialize, Serialize};
-use strassen::scheduler::f32_to_bf16_bits;
-use strassen_components::schedule::{
-    SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16, sinusoidal_timestep_embedding_f32,
+use strassen::diffusion::{
+    SinusoidalTimestepConfig, f32_to_bf16_bits, sinusoidal_timestep_embedding_bf16,
+    sinusoidal_timestep_embedding_f32,
 };
 
 /// SDXL Base 1.0 default training timestep count.

@@ -1616,7 +1616,7 @@ fn copy_into_host_upload_capture_guard_and_broadcast_channel_add_shape_validatio
     // 1. Host -> Persistent copy (contiguous & strided)
     let host_bytes: Vec<u8> = [1.0f32, -2.0, 3.5, 4.0]
         .into_iter()
-        .flat_map(|v| crate::scheduler::f32_to_bf16_bits(v).to_le_bytes())
+        .flat_map(|v| crate::diffusion::f32_to_bf16_bits(v).to_le_bytes())
         .collect();
     let host = Tensor::from_host_bf16(&host_bytes, [2, 2]).unwrap();
     let mut dst = ctx.alloc_persistent([2, 2], DType::Bf16).unwrap();
@@ -2161,7 +2161,7 @@ fn xs238_situ_sigmoid_mul_and_linear_prologue_situ() {
     assert_eq!(lin_out.shape(), &[2, 2]);
     let expected_bf16: Vec<f32> = expected
         .iter()
-        .map(|&v| crate::scheduler::bf16_bits_to_f32(crate::scheduler::f32_to_bf16_bits(v)))
+        .map(|&v| crate::diffusion::bf16_bits_to_f32(crate::diffusion::f32_to_bf16_bits(v)))
         .collect();
     assert_close(
         &ctx.to_host_f32(&lin_out).unwrap(),
@@ -2389,23 +2389,23 @@ fn xs238_weight_loader_from_host_bytes_on_engine_validates_strictly() {
 
 #[test]
 fn xs238_t2_root_scheduler_and_prelude_reexports() {
+    use crate::diffusion;
     use crate::prelude::*;
-    use crate::scheduler;
 
     // Verify top-level prelude exposes core model-agnostic v1 types.
     let _arch = SmArch::Sm120;
     let _lane = QuantLane::Bf16;
     let _dtype = DType::Bf16;
 
-    // Verify scheduler re-export at crate root.
-    let f3 = scheduler::Flux3AlphaSchedule::default().sigmas(4);
-    assert_eq!(f3.len(), 5);
-    assert_eq!(f3[0], 1.0);
-    assert_eq!(f3[4], 0.0);
-    let moss = scheduler::MossSnappedSchedule::default().sigmas(8);
-    assert_eq!(moss.len(), 9);
-    let krea = scheduler::Krea2ShiftSchedule::turbo().sigmas(8);
-    assert_eq!(krea.len(), 9);
+    // Verify canonical diffusion module re-export at crate root.
+    let rational = diffusion::TimestepSchedule::shifted_rational(4, 16.0);
+    assert_eq!(rational.sigmas().len(), 5);
+    assert_eq!(rational.sigmas()[0], 1.0);
+    assert_eq!(rational.sigmas()[4], 0.0);
+    let snapped = diffusion::TimestepSchedule::snapped_grid(8, 1000, 5.0, 1.0);
+    assert_eq!(snapped.sigmas().len(), 9);
+    let exp = diffusion::FlowMatchShift::exponential(1.15).schedule(8);
+    assert_eq!(exp.sigmas().len(), 9);
 }
 
 #[test]

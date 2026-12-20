@@ -263,7 +263,7 @@ fn krea2_latent_pack_unpack_cfg_combine_and_turbo_defaults() {
         assert!((orig - rt).abs() < 1e-6, "pack/unpack round-trip mismatch");
     }
 
-    // 2. `krea_cfg_combine_tensor` exact parity with `strassen::scheduler::krea_cfg_combine`.
+    // 2. `krea_cfg_combine_tensor` exact parity with `krea_cfg_combine`.
     let vc_vals = vec![1.0f32, -0.5, 2.0, 0.25];
     let vu_vals = vec![0.25f32, 0.5, -1.0, 0.25];
     let vc = ctx.from_host_f32(&vc_vals, [1, 1, 4]).expect("vc");
@@ -449,4 +449,44 @@ fn krea2_branch_bias_segments_use_deterministic_scratch_storage_for_step_graph_s
         step1_offsets, step2_offsets,
         "scratch byte offsets must be identical across steps so captured CUDA StepGraphs replay safely"
     );
+}
+
+#[test]
+fn krea2_shift_schedule_matches_python_reference() {
+    let raw_52 = crate::Krea2ShiftSchedule::raw(4096).sigmas(52);
+    let raw_fn = crate::krea2_schedule(52, 4096, false);
+    assert_eq!(raw_52, raw_fn);
+    assert_eq!(raw_52.len(), 53);
+    let exp_raw_head = [
+        1.0,
+        0.992_139_935,
+        0.984_095_573,
+        0.975_860_238,
+        0.967_426_956,
+    ];
+    for (i, &want) in exp_raw_head.iter().enumerate() {
+        assert!((raw_52[i] - want).abs() < 1e-6);
+    }
+    assert!((raw_52[50] - 0.090_082_69).abs() < 1e-6);
+    assert!((raw_52[51] - 0.046_283_74).abs() < 1e-6);
+    assert_eq!(raw_52[52], 0.0);
+
+    let turbo_8 = crate::Krea2ShiftSchedule::turbo().sigmas(8);
+    let turbo_fn = crate::krea2_schedule(8, 16384, true);
+    assert_eq!(turbo_8, turbo_fn);
+    let exp_turbo_8 = [
+        1.0,
+        0.956_723_69,
+        0.904_530_76,
+        0.840_348_78,
+        0.759_510_93,
+        0.654_566_76,
+        0.512_844_15,
+        0.310_901_08,
+        0.0,
+    ];
+    assert_eq!(turbo_8.len(), exp_turbo_8.len());
+    for (i, &want) in exp_turbo_8.iter().enumerate() {
+        assert!((turbo_8[i] - want).abs() < 1e-6);
+    }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use strassen::engine::Engine;
 use strassen::{QuantLane, SmArch};
 use strassen::{DenoiseGeometry, DitArchitecture};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::ctx::StepCtx;
 use strassen::weights::WeightLoader;
 use strassen_components::vae::autoencoder_kl::flux2_unpatchify_bn_f32;

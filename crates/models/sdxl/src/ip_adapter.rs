@@ -2445,7 +2445,7 @@ mod tests {
             let vals = deterministic_f32_vec(1000 + i as u64, numel, 0.15);
             let mut b = Vec::with_capacity(numel * 2);
             for v in vals {
-                b.extend_from_slice(&strassen::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+                b.extend_from_slice(&strassen::diffusion::f32_to_bf16_bits(v).to_le_bytes());
             }
             raw_bytes.insert(w.key.clone(), b);
         }

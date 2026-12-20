@@ -8,7 +8,6 @@ use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver, TapeOp};
-use strassen::scheduler::FLUX3_DEFAULT_ALPHA;
 use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
@@ -19,7 +18,40 @@ use crate::model::Flux3Transformer2DModel;
 /// Pixels per packed latent token (VAE 8× spatial downsample × 2×2 patchify).
 pub const FLUX3_PATCH_PX: u32 = 16;
 /// BFL FLUX.3 Klein constant alpha time shift (`packages/flux-3-klein/flux_3_klein/klein.py::ALPHA`).
+pub const FLUX3_DEFAULT_ALPHA: f64 = 16.0;
+/// Alias for [`FLUX3_DEFAULT_ALPHA`].
 pub const FLUX3_ALPHA: f64 = FLUX3_DEFAULT_ALPHA;
+
+/// Exact FLUX.3 Klein alpha-shifted schedule (`alpha * t / (1 + (alpha - 1) * t)` over
+/// `linspace(1.0, 0.0, steps + 1)`, matching `packages/flux-3-klein/flux_3_klein/klein.py::schedule`).
+pub fn alpha_shift_schedule(steps: usize, alpha: f64) -> Vec<f64> {
+    strassen::diffusion::TimestepSchedule::shifted_rational(steps, alpha).into_sigmas()
+}
+
+/// Reusable FLUX.3 alpha-shifted timestep schedule builder (`alpha = 16.0` by default).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Flux3AlphaSchedule {
+    pub alpha: f64,
+}
+
+impl Default for Flux3AlphaSchedule {
+    fn default() -> Self {
+        Self {
+            alpha: FLUX3_DEFAULT_ALPHA,
+        }
+    }
+}
+
+impl Flux3AlphaSchedule {
+    pub fn new(alpha: f64) -> Self {
+        Self { alpha }
+    }
+
+    /// Generate `steps + 1` monotonically decreasing sigmas from `1.0` to `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        alpha_shift_schedule(steps, self.alpha)
+    }
+}
 /// Image spatial RoPE half-step coordinate scale (`IMAGE_ROPE_SCALE = 0.5`).
 pub const FLUX3_IMAGE_ROPE_SCALE: f32 = 0.5;
 /// 4D RoPE base frequency (`theta = 10000.0`).
@@ -635,7 +667,7 @@ pub fn resolve_sampling_plan(
 
 /// Truncate a FLUX.3 alpha schedule for `image` / `upscale` start noising (`0 < denoise <= 1`).
 pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> strassen::Result<Vec<f64>> {
-    strassen_components::schedule::truncate_schedule_for_denoise(timesteps, denoise)
+    strassen::diffusion::truncate_schedule_for_denoise(timesteps, denoise)
 }
 
 /// Exact manifest bijection verification helper against a canonical key/shape map
