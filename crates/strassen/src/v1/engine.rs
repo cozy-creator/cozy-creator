@@ -1981,12 +1981,10 @@ impl Engine {
     pub fn mem_info(&self) -> Option<(u64, u64)> {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
-            let _ctx = c.driver.push_context(c.context).ok();
-            if let Ok(rt) = c.runtime.lock()
-                && let Ok((free, total)) = rt.mem_info()
-            {
-                return Some((total.saturating_sub(free) as u64, total as u64));
-            }
+            // A sampler must never contend with launch_graph's runtime.try_lock().
+            // The device backend binds its own context for the same cuMemGetInfo call.
+            let (free, total) = c.varena_device.raw_mem_info().ok()?;
+            return Some((total.saturating_sub(free) as u64, total as u64));
         }
         #[cfg(feature = "metal")]
         if let EngineBackend::Metal(m) = &self.backend {
