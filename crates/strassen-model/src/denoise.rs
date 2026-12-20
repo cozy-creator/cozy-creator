@@ -14,6 +14,40 @@ use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};
 use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 
+/// Forward image steps into one progress interval without taking ownership of
+/// the session. The same cancellation token and yield gate reach the model.
+pub struct BatchProgress<'a> {
+    pub sink: &'a mut dyn crate::RunProgressSink,
+    pub cancel: Arc<std::sync::atomic::AtomicBool>,
+    pub yield_gate: Option<Arc<strassen::StepYieldGate>>,
+    pub step_offset: usize,
+    pub total_steps: usize,
+}
+
+impl strassen::model::RunCallbacks for BatchProgress<'_> {
+    fn cancel_token(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    fn yield_gate(&self) -> Option<Arc<strassen::StepYieldGate>> {
+        self.yield_gate.clone()
+    }
+
+    fn on_progress(&mut self, step: usize, _total_steps: usize, sigma: f64) {
+        self.sink
+            .on_progress(self.step_offset + step.max(1), self.total_steps, Some(sigma));
+    }
+}
+
+/// Followers share cancellation and yields without double-reporting rank zero's progress.
+pub fn follower_callbacks(
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    gate: Option<Arc<strassen::StepYieldGate>>,
+) -> strassen::model::NoopCallbacks {
+    let cb = strassen::model::NoopCallbacks::with_cancel(cancel);
+    if let Some(gate) = gate { cb.with_yield_gate(gate) } else { cb }
+}
+
 /// Named persistent fixed-VA tensor slots owned by a warm [`DenoiseLoop`] or model runner.
 ///
 /// Warm second calls with matching `(shape, dtype)` reuse the exact same persistent [`Tensor`]
@@ -120,7 +154,9 @@ impl Default for DenoiseConfig {
     }
 }
 
-/// Execution telemetry returned by [`DenoiseLoop::run`].
+/// Progress, yields and previews observed by DenoiseLoop::run.
+/// Step callbacks may run eagerly or launch several graphs. Their completion
+/// is never counted as evidence of a backend graph replay.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DenoiseStats {
     pub steps_completed: usize,

@@ -4,7 +4,7 @@
 //! Architecture invariants:
 //! - Strictly `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`,
 //!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`, ZERO `cozy-runtime` dependency.
-//! - Single-declaration `#[derive(ModelInputs)]` contracts flattening
+//! - Catalog input types from
 //!   [`cozy_model_catalog::models::p_h3_image::GenerateInput`] and
 //!   [`cozy_model_catalog::models::p_h3_image::UpscaleInput`], retiring `keep_unchanged`.
 //! - Live Qwen3-VL-4B layers `[12, 18, 24, 30]` + post-final-norm layer `35`
@@ -24,10 +24,11 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
 use cozy_model_catalog::models::p_h3_image::{
-    GenerateInput, SPEC as PH3_IMAGE_SPEC, UpscaleInput,
+    SPEC as PH3_IMAGE_SPEC, UpscaleInput,
 };
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{
@@ -39,11 +40,10 @@ use strassen::adapter::{InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::model::RunCallbacks;
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::toolkit::plan::{DryRunTape, TapeOp};
 use strassen::weights::WeightLoader;
-use strassen::{DType, DenoiseGeometry, Error, QuantLane, StepYieldGate};
+use strassen::{DType, DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
@@ -51,12 +51,11 @@ use strassen_media::edit_frame::{
 use strassen_media::edit_preserve::{
     KeepUnchangedConfig, SourceImage, preserve_unchanged_rgb8_masked,
 };
-use strassen_media::image::decode_image_file_rgb;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8};
 use strassen_model::{
-    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
+    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result as ModelResult, RunCtx, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
-    WarmSessionKeySpec, WeightSlots,
+    NormalizedModelPlugin, WarmSessionKeySpec, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -75,7 +74,7 @@ use crate::p_h3_image::{
     ph3_image_step_timesteps, ph3_image_timesteps, ph3_upscale_first_step, size_at_area,
     size_in_range, unpatchify_h3_image_rows_tensor,
 };
-use crate::plugin_image::PreparedImageReference;
+use crate::plugin_image::{PreparedImageReference, convert_edit_frame, decode_references, parse_prompt_references};
 use crate::ref2va::{DeterministicNormalRng, Ref2VaPackedPlan};
 use crate::runner::{MinimaxH3Pipeline, MinimaxH3Weights};
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
@@ -87,22 +86,7 @@ pub const TAP_PH3_TEXT_HIDDEN: &str = "text.hidden";
 pub const TAP_PH3_LATENT_FINAL: &str = "latent.final";
 pub const TAP_PH3_OUTPUT: &str = "image";
 
-// ============================================================================
-// Temporary Compatibility Wrapper (`generate`)
-// ============================================================================
-
-/// Wire input contract for `p-h3-image/generate` (flattening catalog [`GenerateInput`],
-/// which accepts `prompt` as an alias for `instructions`).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct PH3ImageGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-}
+pub use cozy_model_catalog::models::p_h3_image::GenerateInput as PH3ImageGenerateInputs;
 
 /// Validated, normalized request produced during `prepare()` and executed in `run_prepared()`.
 #[derive(Debug, Clone)]
@@ -213,73 +197,6 @@ pub fn p_h3_image_text_encode_request(
     req
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
-fn parse_prompt_references(
-    prompt: PromptInput,
-) -> ModelResult<(String, Vec<PreparedImageReference>, bool)> {
-    let text = prompt.text;
-    if prompt.references.len() > PH3_IMAGE_MAX_PICTURES {
-        return Err(ModelError::InvalidInput(format!(
-            "p-h3-image accepts at most {PH3_IMAGE_MAX_PICTURES} reference pictures (got {})",
-            prompt.references.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for pref in prompt.references {
-        let is_edit =
-            parse_role_is_edit(pref.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedImageReference {
-            media: pref.media,
-            is_edit,
-        });
-    }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
-    Ok((text, out, has_edit))
-}
-
-fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditFrame>> {
-    let Some(f) = raw else {
-        return Ok(None);
-    };
-    let frame = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
-    frame.validate().map_err(ModelError::InvalidInput)?;
-    Ok(Some(frame))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_normalized_ph3(
     upscale: bool,
@@ -330,7 +247,7 @@ fn build_normalized_ph3(
         .snap_canvas(aw, ah, megapixels)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-    let (raw_prompt_text, prompt_refs, prompt_has_edit) = parse_prompt_references(active_prompt)?;
+    let (raw_prompt_text, prompt_refs, prompt_has_edit) = parse_prompt_references(active_prompt, PH3_IMAGE_MAX_PICTURES, "p-h3-image")?;
     let prompt_text = if upscale && raw_prompt_text.trim().is_empty() {
         PH3_IMAGE_UPSCALE_PROMPT.to_owned()
     } else {
@@ -373,15 +290,13 @@ fn build_normalized_ph3(
 fn normalize_generate_inputs(
     inputs: PH3ImageGenerateInputs,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
-    let PH3ImageGenerateInputsFields { catalog } = inputs.into_fields();
-
     let cozy_model_catalog::models::p_h3_image::GenerateInputFields {
         instructions,
         aspect_ratio,
         megapixels,
         seed,
         edit_frame,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
     build_normalized_ph3(
         false,
@@ -698,28 +613,7 @@ impl ModelSession for PH3ImageSession {
     }
 }
 
-struct PH3ProgressCallbacks<'a> {
-    sink: &'a mut dyn strassen_model::RunProgressSink,
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-    step_offset: usize,
-    total_steps: usize,
-}
-
-impl RunCallbacks for PH3ProgressCallbacks<'_> {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, step: usize, _total_steps: usize, sigma: f64) {
-        self.sink
-            .on_progress(self.step_offset + step.max(1), self.total_steps, Some(sigma));
-    }
-}
+use strassen_model::denoise::BatchProgress as PH3ProgressCallbacks;
 
 // ============================================================================
 // PH3ImagePlugin Implementation
@@ -800,38 +694,7 @@ impl PH3ImagePlugin {
         let vae_grid = ratio * 2;
 
         // 1. Decode staged reference pictures upfront & resolve target canvas / edit_frame.
-        let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-        let mut bound_refs: Vec<BoundReferenceRecord> = Vec::with_capacity(req.references.len());
-        for r in &req.references {
-            let resolved = r.media.resolved().ok_or_else(|| {
-                ModelError::InvalidInput(format!(
-                    "p-h3-image reference `{}` was not resolved against StagedInputs",
-                    r.media.id()
-                ))
-            })?;
-            let path = resolved.path.as_deref().ok_or_else(|| {
-                ModelError::InvalidInput(format!(
-                    "p-h3-image reference `{}` has no local staged path",
-                    r.media.id()
-                ))
-            })?;
-            let (img_w, img_h, img_data) =
-                decode_image_file_rgb(path).map_err(ModelError::Media)?;
-            ref_decoded.push((img_w, img_h, img_data));
-            let digest = resolved
-                .sha256
-                .clone()
-                .map(|h| format!("sha256:{h}"))
-                .unwrap_or_else(|| r.media.id().to_owned());
-            bound_refs.push(BoundReferenceRecord {
-                digest,
-                role: if r.is_edit {
-                    "edit".to_owned()
-                } else {
-                    "reference".to_owned()
-                },
-            });
-        }
+        let (mut ref_decoded, bound_refs) = decode_references(&req.references)?;
 
         let (target_width, target_height) = resolve_ph3_target_canvas(
             &req,
@@ -1487,11 +1350,7 @@ impl ModelPlugin for PH3ImagePlugin {
                 )));
             }
         };
-        if let Some(obj) = payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(canonical_ep), k)?;
-            }
-        }
+        let payload = self.normalize_request(canonical_ep, payload)?;
         let req = match canonical_ep {
             "upscale" => {
                 let wire = UpscaleInput::from_wire_value(payload)?;
@@ -1529,16 +1388,10 @@ impl ModelPlugin for PH3ImagePlugin {
         };
 
         Ok(PreparedInvocation {
-            entrypoint: canonical_ep.to_owned(),
-            request: Box::new(req),
             features,
             geometry,
-            adjustments: Vec::new(),
             text_pre_encode,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(canonical_ep, req)
         })
     }
 
@@ -1547,14 +1400,7 @@ impl ModelPlugin for PH3ImagePlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> ModelResult<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedPH3ImageRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "p-h3-image received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedPH3ImageRequest>()?;
         for r in &mut req.references {
             r.media.resolve("references", MediaKind::Image, staged)?;
         }
@@ -1566,15 +1412,7 @@ impl ModelPlugin for PH3ImagePlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> ModelResult<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedPH3ImageRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "p-h3-image received mismatched prepared request type".into(),
-                )
-            })?;
-        self.run_normalized(ctx, req)
+        self.run_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {
