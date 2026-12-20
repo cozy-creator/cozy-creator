@@ -81,6 +81,9 @@ pub(crate) struct PromptRouteRequest {
 /// Response payload for `POST /v1/prompts/route`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub(crate) struct PromptRouteResponse {
+    /// Observed placement and queue priority of the router itself.
+    #[serde(flatten)]
+    pub(crate) execution: crate::vlm::ChatExecution,
     /// Chosen concrete model/tool identifier (same as `tool`).
     pub(crate) model: String,
     /// Concrete installed tool ID (e.g. `"qwen-image-2/image"`, `"sdxl/image"`).
@@ -112,9 +115,10 @@ pub(crate) struct PromptRouteResponse {
     pub(crate) warnings: Vec<String>,
 }
 
-impl From<AutoRoutePlan> for PromptRouteResponse {
-    fn from(plan: AutoRoutePlan) -> Self {
+impl PromptRouteResponse {
+    fn new(plan: AutoRoutePlan, execution: crate::vlm::ChatExecution) -> Self {
         Self {
+            execution,
             model: plan.tool.clone(),
             tool: plan.tool,
             model_key: plan.model_key,
@@ -250,7 +254,7 @@ pub(crate) async fn route(
         images: Vec::new(),
     };
 
-    let plan = crate::router::route_with_api_options(
+    let (plan, execution) = crate::router::route_with_api_options(
         &api,
         &backend,
         project_id.as_deref(),
@@ -265,12 +269,41 @@ pub(crate) async fn route(
     .await
     .map_err(Refusal)?;
 
-    Ok(Json(PromptRouteResponse::from(plan)))
+    Ok(Json(PromptRouteResponse::new(plan, execution)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observed_route_facts_are_top_level_and_missing_evidence_is_omitted() {
+        let plan = AutoRoutePlan {
+            tool: "sdxl/image".into(),
+            model_key: "sdxl/image".into(),
+            prompt_field: "instructions".into(),
+            models_override: None,
+            lora_override: None,
+            params: BTreeMap::new(),
+            prompt: "Lighthouse".into(),
+            negative_prompt: None,
+            provenance: Default::default(),
+        };
+        let response = |execution| {
+            serde_json::to_value(PromptRouteResponse::new(plan.clone(), execution)).unwrap()
+        };
+        let absent = response(Default::default());
+        assert_eq!(absent["model"], "sdxl/image");
+        assert!(absent.get("executed_machine").is_none());
+        assert!(absent.get("effective_priority").is_none());
+
+        let observed = response(crate::vlm::ChatExecution {
+            executed_machine: Some("gpu-a".into()),
+            effective_priority: Some(::api::machine::RequestPriority::Interactive),
+        });
+        assert_eq!(observed["executed_machine"], "gpu-a");
+        assert_eq!(observed["effective_priority"], "interactive");
+    }
 
     #[test]
     fn infer_kind_maps_video_and_audio_capabilities() {

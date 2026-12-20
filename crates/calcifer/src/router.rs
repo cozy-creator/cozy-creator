@@ -1570,6 +1570,7 @@ pub(crate) async fn route_with_api(
         cancel,
     )
     .await
+    .map(|(plan, _)| plan)
 }
 
 /// Prepared Stage-1 + Stage-2 routing context (no VLM inference executed yet).
@@ -1682,7 +1683,7 @@ pub(crate) async fn route_with_api_options(
     input: RouteInput,
     refresh_catalog: bool,
     cancel: Option<watch::Receiver<bool>>,
-) -> Result<AutoRoutePlan, Error> {
+) -> Result<(AutoRoutePlan, vlm::ChatExecution), Error> {
     let prepared = prepare_route_with_api(
         api,
         project_id,
@@ -1709,15 +1710,16 @@ pub(crate) async fn route_with_api_options(
         allow_rent: true,
         cancel,
     };
-    let raw_output = vlm::complete_chat(backend, chat_req).await?;
-    validate_and_finalize_plan(
+    let (raw_output, execution) = vlm::complete_chat_with_execution(backend, chat_req).await?;
+    let plan = validate_and_finalize_plan(
         &raw_output,
         router_model_name(backend),
         &prepared.input,
         &prepared.candidates,
         &prepared.catalog,
         &prepared.full_tools,
-    )
+    )?;
+    Ok((plan, execution))
 }
 
 #[cfg(test)]
