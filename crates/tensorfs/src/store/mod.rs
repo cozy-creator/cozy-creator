@@ -31,7 +31,7 @@ pub mod retention;
 
 pub use checkpoint::{
     component_weights_fingerprint, wanted, wanted_components, wanted_exact, wanted_filtered,
-    Checkpoint, ObjectFetcher, ResidencyPolicy, Selection,
+    Checkpoint, ObjectFetcher, ReadOnlyStore, ResidencyPolicy, Selection,
 };
 #[doc(hidden)]
 pub use cozytensors::store::records::is_name;
@@ -256,6 +256,12 @@ impl Store {
         };
         store.convert_legacy_refs()?;
         Ok(store)
+    }
+
+    /// Open an existing store root strictly read-only via [`cozytensors::store::ReadOnlyStore`]
+    /// (`tfs-315`): zero writes, zero lockfiles (`holds/gc.lock`), works on `chmod 0555` dirs.
+    pub fn open_read_only(root: impl Into<PathBuf>) -> Result<ReadOnlyStore> {
+        ReadOnlyStore::open(root)
     }
 
     /// Frees the machine's own garbage before this handle (and its clones) evicts a model:

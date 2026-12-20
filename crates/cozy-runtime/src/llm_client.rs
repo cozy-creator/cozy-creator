@@ -498,7 +498,7 @@ pub(crate) fn estimate_config_llm_weight_bytes(config: &LlmClientConfig) -> Opti
             .as_deref()
             .or(config.companion_root.as_deref())
             .filter(|p| p.join("blobs").is_dir())
-        && let Ok(store) = tensorfs::store::Store::open(store_root)
+        && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
         && let Ok(ck) = store.checkpoint_by_digest(&digest.to_ascii_lowercase())
     {
         let bytes = estimate_llm_component_stored_bytes(&ck, config.model_component.as_deref());
@@ -4947,6 +4947,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 devices: self.wire_devices.clone(),
                 models,
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))?;
             if !load.ok {
                 return Err(Error::TextEncoder(format_cozy_llama_refusal(
@@ -5077,6 +5078,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         })))?;
 
         if !invoke_reply.ok {
@@ -5311,6 +5313,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         })))?;
 
         if !invoke_reply.ok {

@@ -6739,6 +6739,7 @@ impl Pool {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
                 Some(_) => {
                     let store = self.store.root().to_string_lossy().into_owned();
@@ -6762,6 +6763,7 @@ impl Pool {
                             true => String::new(),
                             false => engine.get(id)?.invocation.attention_kernel,
                         },
+                        store_leases: Vec::new(),
                     }))
                 }
             };
@@ -7002,6 +7004,7 @@ impl Pool {
             vram_budget: self.config.gpu_memory_limit,
             host_ram_credit_bytes: Some(host_ram_credit_bytes),
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         }));
         // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
         // we have some safeguard. But I also don't like magic-number timeouts."

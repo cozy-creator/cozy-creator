@@ -2,6 +2,7 @@
 //! `.cozytensors` file.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -15,6 +16,30 @@ use crate::format::{
     TableIndex, Tensor, Value as FormatValue, CHUNKS_DIR, TABLE_INDEX_PATH,
 };
 use crate::sha256::{hex as sha256_hex, Sha256};
+
+/// Fetches missing components or objects for a read-only [`Checkpoint`] on demand when a local
+/// read hits [`Error::Absent`].
+pub trait ObjectFetcher: Send + Sync {
+    fn ensure_component(&self, checkpoint_id: &str, component: Option<&str>, object: &str) -> Result<()>;
+
+    fn ensure_components(&self, checkpoint_id: &str, components: &[(String, String)]) -> Result<()> {
+        for (component, object) in components {
+            self.ensure_component(checkpoint_id, Some(component.as_str()), object)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_objects(&self, checkpoint_id: &str, objects: &[String]) -> Result<()>;
+}
+
+#[derive(Clone)]
+struct FetcherSlot(Arc<dyn ObjectFetcher>);
+
+impl fmt::Debug for FetcherSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ObjectFetcher(..)")
+    }
+}
 
 /// What to fetch or check: everything, some components, filtered tensors of a component,
 /// repository side-files, explicit tensors, one part's range, or assets.
@@ -59,6 +84,10 @@ pub enum Selection {
 #[derive(Clone, Debug)]
 enum Backing {
     Store(ReadOnlyStore),
+    Memory {
+        store: ReadOnlyStore,
+        own: Arc<BTreeMap<String, Arc<[u8]>>>,
+    },
     Folder {
         dir: PathBuf,
         cache: Option<ReadOnlyStore>,
@@ -79,6 +108,7 @@ pub struct Checkpoint {
     id: ObjectRef,
     header: Arc<Header>,
     repo_files: Arc<BTreeMap<String, ObjectRef>>,
+    fetcher: Option<FetcherSlot>,
 }
 
 impl Checkpoint {
@@ -93,23 +123,46 @@ impl Checkpoint {
             id,
             header: Arc::new(header),
             repo_files: Arc::new(repo_files),
+            fetcher: None,
         }
     }
 
-    /// Open a plain checkpoint folder (`model.cozytensors` + `chunks/<sha256>`), optionally
-    /// falling back to `cache` for thin folders.
+    pub(crate) fn from_memory(store: ReadOnlyStore, id: ObjectRef, header: Header, own: BTreeMap<String, Arc<[u8]>>) -> Self {
+        Self { backing: Backing::Memory { store, own: Arc::new(own) }, id, header: Arc::new(header), repo_files: Arc::new(BTreeMap::new()), fetcher: None }
+    }
+
+    /// Consume this validated checkpoint handle and return its parsed `(id, header, repo_files)`.
+    pub fn into_opened_parts(self) -> (ObjectRef, Arc<Header>, Arc<BTreeMap<String, ObjectRef>>) {
+        (self.id, self.header, self.repo_files)
+    }
+
+    /// Attach an [`ObjectFetcher`] for 1-shot fetch-on-miss when a local read hits [`Error::Absent`].
+    pub fn with_fetcher(mut self, fetcher: Arc<dyn ObjectFetcher>) -> Self {
+        self.fetcher = Some(FetcherSlot(fetcher));
+        self
+    }
+
+    /// Open a plain checkpoint folder or thin `.cozytensors` header file, enforcing
+    /// [`crate::ExecLayout::validate_header`] fail-closed (`tfs-315`).
+    pub fn folder(dir: &Path, cache: Option<&ReadOnlyStore>) -> Result<Self> {
+        Self::open_folder(dir, cache.cloned())
+    }
+
+    /// Open a plain checkpoint folder or thin `.cozytensors` header file (`model.cozytensors` +
+    /// `chunks/<sha256>`), optionally falling back to `cache` for thin folders, enforcing
+    /// [`crate::ExecLayout::validate_header`] fail-closed (`tfs-315`).
     pub fn open_folder(dir: &Path, cache: Option<ReadOnlyStore>) -> Result<Self> {
-        let mut headers: Vec<String> = folder::files(dir, "")?
-            .into_iter()
-            .filter(|p| is_header(p))
-            .collect();
-        headers.sort();
-        let header_rel = match headers.as_slice() {
-            [one] => one,
-            [] => return Err(invalid(dir, "folder holds no .cozytensors header")),
-            _ => return Err(invalid(dir, "folder holds multiple .cozytensors headers")),
+        let (folder_dir, header_path) = if dir.is_file() {
+            (dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new(".")).to_path_buf(), dir.to_path_buf())
+        } else {
+            let mut headers: Vec<String> = folder::files(dir, "")?.into_iter().filter(|p| is_header(p)).collect();
+            headers.sort();
+            match headers.as_slice() {
+                [one] => (dir.to_path_buf(), dir.join(one)),
+                [] => return Err(invalid(dir, "folder holds no .cozytensors header")),
+                _ => return Err(invalid(dir, "folder holds multiple .cozytensors headers")),
+            }
         };
-        let header_path = dir.join(header_rel);
         let (file, bytes, parsed) = file_layout::header(&header_path)?;
         let file_len = file.metadata().map_err(fail("stat", &header_path))?.len();
         if file_len > bytes.len() as u64 {
@@ -122,19 +175,21 @@ impl Checkpoint {
                 ),
             ));
         }
+        crate::ExecLayout::validate_header(&parsed)?;
         Ok(Self {
             backing: Backing::Folder {
-                dir: dir.to_path_buf(),
+                dir: folder_dir,
                 cache,
             },
             id: ObjectRef::of(&bytes),
             header: Arc::new(parsed),
             repo_files: Arc::new(BTreeMap::new()),
+            fetcher: None,
         })
     }
 
     /// Open a complete portable `.cozytensors` file (spec §11) directly read-only without copying
-    /// it into a store.
+    /// it into a store, enforcing [`crate::ExecLayout::validate_header`] fail-closed (`tfs-315`).
     pub fn open_file(path: &Path) -> Result<Self> {
         let (file, bytes, parsed) = file_layout::header(path)?;
         let actual_len = file.metadata().map_err(fail("stat", path))?.len();
@@ -147,6 +202,7 @@ impl Checkpoint {
                 ),
             ));
         }
+        crate::ExecLayout::validate_header(&parsed)?;
         let mut offsets = BTreeMap::new();
         for (start, obj) in entries {
             offsets.entry(obj.sha256).or_insert((start, obj.length));
@@ -159,6 +215,7 @@ impl Checkpoint {
             id: ObjectRef::of(&bytes),
             header: Arc::new(parsed),
             repo_files: Arc::new(BTreeMap::new()),
+            fetcher: None,
         })
     }
 
@@ -212,7 +269,7 @@ impl Checkpoint {
             .get(index)
             .ok_or_else(|| format::Error::Invalid(format!("no chunk {index}")))?;
         match &self.backing {
-            Backing::Store(store) => store.object_path(obj),
+            Backing::Store(store) | Backing::Memory { store, .. } => store.object_path(obj),
             Backing::Folder { dir, cache } => {
                 let own = dir.join(CHUNKS_DIR).join(&obj.sha256);
                 if own.exists() {
@@ -237,19 +294,45 @@ impl Checkpoint {
         }
     }
 
-    /// Open chunk `index` and return `(file, base_offset_in_file)`.
-    fn open_chunk_with_base(&self, index: usize) -> Result<(File, u64, PathBuf)> {
-        let obj = self
-            .header
-            .chunks
-            .get(index)
-            .ok_or_else(|| format::Error::Invalid(format!("no chunk {index}")))?;
-        self.open_object_with_base(obj)
+    fn owning_component(&self, sha256: &str) -> Option<&str> {
+        if let Some(c) = self.header.components().iter().find(|c| c.assets.values().any(|a| a.sha256 == sha256)) {
+            return Some(c.name.as_str());
+        }
+        let idx = self.header.chunks.iter().position(|c| c.sha256 == sha256)?;
+        self.header.components().iter().find(|c| {
+            c.tensors.iter().any(|t| t.locations().into_iter().any(|(_, at)| self.header.spans(&at).into_iter().any(|s| s.chunk == idx)))
+        }).map(|c| c.name.as_str())
+    }
+
+    fn own_bytes(&self, object: &ObjectRef) -> Option<Result<Arc<[u8]>>> {
+        let Backing::Memory { own, .. } = &self.backing else { return None };
+        let bytes = own.get(&object.sha256)?;
+        if bytes.len() as u64 != object.length {
+            return Some(Err(Error::Mismatch { expected: object.clone(), got: format!("{} bytes in memory view", bytes.len()) }));
+        }
+        Some(Ok(Arc::clone(bytes)))
+    }
+
+    fn open_chunk_with_base(&self, index: usize, component_hint: Option<&str>) -> Result<(File, u64, PathBuf)> {
+        let obj = self.header.chunks.get(index).ok_or_else(|| format::Error::Invalid(format!("no chunk {index}")))?;
+        self.open_object_with_fetch(obj, component_hint)
+    }
+
+    fn open_object_with_fetch(&self, object: &ObjectRef, component_hint: Option<&str>) -> Result<(File, u64, PathBuf)> {
+        match self.open_object_with_base(object) {
+            Ok(opened) => Ok(opened),
+            Err(Error::Absent(sha)) => {
+                let Some(fetcher) = &self.fetcher else { return Err(Error::Absent(sha)) };
+                fetcher.0.ensure_component(&self.id.sha256, component_hint.or_else(|| self.owning_component(&sha)), &sha)?;
+                self.open_object_with_base(object)
+            }
+            Err(other) => Err(other),
+        }
     }
 
     fn open_object_with_base(&self, object: &ObjectRef) -> Result<(File, u64, PathBuf)> {
         match &self.backing {
-            Backing::Store(store) => {
+            Backing::Store(store) | Backing::Memory { store, .. } => {
                 let path = store.blob_path(&object.sha256)?;
                 let file = store.open_object(object)?;
                 Ok((file, 0, path))
@@ -294,12 +377,13 @@ impl Checkpoint {
         }
     }
 
-    /// Read a component asset's full bytes.
+    /// Read a component asset's full bytes (triggering [`ObjectFetcher::ensure_component`] once
+    /// on miss when a fetcher is attached).
     pub fn asset(&self, component: &str, name: &str) -> Result<Vec<u8>> {
         let Some(object) = self.component(component)?.assets.get(name) else {
             return Err(format::Error::Invalid(format!("{component} has no asset {name:?}")).into());
         };
-        self.read_object_bytes(object)
+        self.read_object_bytes(object, Some(component))
     }
 
     /// Read a commit repository side-file (e.g. `tables/index.json`).
@@ -307,24 +391,30 @@ impl Checkpoint {
         let Some(object) = self.repo_files.get(path) else {
             return Err(Error::Absent(format!("repo file {path:?}")));
         };
-        match self.read_object_bytes(object) {
-            Ok(bytes) => Ok(bytes),
-            Err(Error::Absent(sha)) => {
-                if let Backing::Folder { dir, .. } = &self.backing {
-                    let direct = dir.join(path);
-                    if let Ok(mut file) = File::open(&direct) {
-                        let len = file.metadata().map_err(fail("stat", &direct))?.len();
-                        if len == object.length {
-                            let mut bytes = Vec::with_capacity(object.length as usize);
-                            file.read_to_end(&mut bytes).map_err(fail("read", path))?;
-                            return Ok(bytes);
-                        }
+        for attempt in 0..2 {
+            match self.read_object_bytes(object, None) {
+                Ok(bytes) => return Ok(bytes),
+                Err(Error::Absent(sha)) => {
+                    if let Backing::Folder { dir, .. } = &self.backing
+                        && let Ok(mut file) = File::open(dir.join(path))
+                        && file.metadata().map_err(fail("stat", path))?.len() == object.length
+                    {
+                        let mut bytes = Vec::with_capacity(object.length as usize);
+                        file.read_to_end(&mut bytes).map_err(fail("read", path))?;
+                        return Ok(bytes);
                     }
+                    if attempt == 0
+                        && let Some(fetcher) = &self.fetcher
+                    {
+                        fetcher.0.ensure_objects(&self.id.sha256, std::slice::from_ref(&object.sha256))?;
+                        continue;
+                    }
+                    return Err(Error::Absent(sha));
                 }
-                Err(Error::Absent(sha))
+                Err(other) => return Err(other),
             }
-            Err(other) => Err(other),
         }
+        unreachable!()
     }
 
     /// Parse `tables/index.json` (`cozy.tables/1`) if attached to this checkpoint's commit tree.
@@ -336,8 +426,14 @@ impl Checkpoint {
         Ok(Some(TableIndex::parse(&bytes)?))
     }
 
-    fn read_object_bytes(&self, object: &ObjectRef) -> Result<Vec<u8>> {
-        let (file, base, path) = self.open_object_with_base(object)?;
+    fn read_object_bytes(&self, object: &ObjectRef, component_hint: Option<&str>) -> Result<Vec<u8>> {
+        if let Some(res) = self.own_bytes(object) {
+            return res.map(|b| b.to_vec());
+        }
+        let (file, base, path) = match component_hint {
+            Some(_) => self.open_object_with_fetch(object, component_hint)?,
+            None => self.open_object_with_base(object)?,
+        };
         let len = usize::try_from(object.length)
             .map_err(|_| invalid(&path, "object exceeds platform address space"))?;
         let mut buf = vec![0u8; len];
@@ -385,10 +481,19 @@ impl Checkpoint {
         spans.sort_by_key(|(chunk, start, _)| (*chunk, *start));
         let mut files: BTreeMap<usize, (File, u64, PathBuf)> = BTreeMap::new();
         for (chunk, start, dst) in spans {
+            if let Some(obj) = self.header.chunks.get(chunk)
+                && let Some(res) = self.own_bytes(obj)
+            {
+                let bytes = res?;
+                let lo = usize::try_from(start).map_err(|_| invalid(&obj.sha256, "chunk offset overflows"))?;
+                let hi = lo.checked_add(dst.len()).filter(|&h| h <= bytes.len()).ok_or_else(|| invalid(&obj.sha256, "chunk slice out of bounds"))?;
+                dst.copy_from_slice(&bytes[lo..hi]);
+                continue;
+            }
             let entry = match files.entry(chunk) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(self.open_chunk_with_base(chunk)?)
+                    e.insert(self.open_chunk_with_base(chunk, None)?)
                 }
             };
             let (file, base, path) = entry;
@@ -723,7 +828,8 @@ mod tests {
         let (cw_off, cw_len) = put(&convrot_w_bytes);
         let (cs_off, cs_len) = put(&convrot_s_bytes);
 
-        // 2. int8.rowwise [2, 2] -> F32
+        // 2. int8.rowwise [2, 2] -> F32 (pure-Rust reference decoder still decodes it, while
+        //    ReadOnlyStore refuses non-canonical `int8.rowwise` fail-closed on open).
         let i8_w: [u8; 4] = [2i8 as u8, -3i8 as u8, 4i8 as u8, -5i8 as u8];
         let i8_s: Vec<u8> = [0.5f32, 2.0f32]
             .iter()
@@ -757,6 +863,18 @@ mod tests {
         chunk.truncate((cursor + 4095) & !4095);
         let chunk_ref = write_blob(&store_root, &chunk);
 
+        let i8row_tensor = Tensor {
+            key: "i8row.weight".into(),
+            dtype: Dtype::F32,
+            shape: vec![2, 2],
+            body: Body::Encoded {
+                encoding: Encoding::int8_rowwise(),
+                parts: vec![
+                    Part { role: "weight".into(), dtype: Dtype::I8, shape: vec![2, 2], chunk: 0, offset: iw_off, length: iw_len },
+                    Part { role: "scale".into(), dtype: Dtype::F32, shape: vec![2], chunk: 0, offset: is_off, length: is_len },
+                ],
+            },
+        };
         let comp = Component {
             name: "model".into(),
             class: ClassRef::new("cozy", "1", "Toy"),
@@ -784,32 +902,6 @@ mod tests {
                                 chunk: 0,
                                 offset: cs_off,
                                 length: cs_len,
-                            },
-                        ],
-                    },
-                },
-                Tensor {
-                    key: "i8row.weight".into(),
-                    dtype: Dtype::F32,
-                    shape: vec![2, 2],
-                    body: Body::Encoded {
-                        encoding: Encoding::int8_rowwise(),
-                        parts: vec![
-                            Part {
-                                role: "weight".into(),
-                                dtype: Dtype::I8,
-                                shape: vec![2, 2],
-                                chunk: 0,
-                                offset: iw_off,
-                                length: iw_len,
-                            },
-                            Part {
-                                role: "scale".into(),
-                                dtype: Dtype::F32,
-                                shape: vec![2],
-                                chunk: 0,
-                                offset: is_off,
-                                length: is_len,
                             },
                         ],
                     },
@@ -898,7 +990,7 @@ mod tests {
             assets: BTreeMap::new(),
             config_file: None,
         };
-        let header = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let header = Header::new(vec![chunk_ref.clone()], None, vec![comp], Metadata::new()).unwrap();
         let header_ref = write_blob(&store_root, &header.to_cbor().unwrap());
         let tree = Tree::of("int8", header_ref, &BTreeMap::new()).unwrap();
         let tree_ref = write_blob(&store_root, &tree.to_json().unwrap());
@@ -917,10 +1009,14 @@ mod tests {
             to_f32s(ck.read("model", "convrot.weight").unwrap()),
             vec![2.5, 5.0, 7.5, 10.0, -6.0, 8.0, -2.0, 4.0]
         );
-        assert_eq!(
-            to_f32s(ck.read("model", "i8row.weight").unwrap()),
-            vec![1.0, -1.5, 8.0, -10.0]
-        );
+        // Pure-Rust reference decoder still decodes `int8.rowwise`; ReadOnlyStore refuses it fail-closed.
+        let i8_views = BTreeMap::from([
+            ("weight", PartBytes { dtype: &Dtype::I8, shape: &[2, 2], bytes: &i8_w }),
+            ("scale", PartBytes { dtype: &Dtype::F32, shape: &[2], bytes: &i8_s }),
+        ]);
+        assert_eq!(to_f32s(decode(&Dtype::F32, &[2, 2], &Encoding::int8_rowwise(), &i8_views).unwrap()), vec![1.0, -1.5, 8.0, -10.0]);
+        let bad_ref = write_blob(&store_root, &Header::new(vec![chunk_ref], None, vec![Component { name: "model".into(), class: ClassRef::new("cozy", "1", "Toy"), config: Config::new(), tensors: vec![i8row_tensor], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap().to_cbor().unwrap());
+        assert!(ro.checkpoint(&bad_ref).unwrap_err().to_string().contains("int8.rowwise"));
         assert_eq!(
             to_f32s(ck.read("model", "fp8row.weight").unwrap()),
             vec![0.5, 1.0, 1.5, 2.0]
@@ -929,5 +1025,120 @@ mod tests {
         assert_eq!(to_f32s(ck.read("model", "nvfp4.weight").unwrap()), expected_nvfp4);
         let expected_q8: Vec<f32> = (0..32i8).map(|i| f32::from(i - 16)).collect();
         assert_eq!(to_f32s(ck.read("model", "q8_0.weight").unwrap()), expected_q8);
+    }
+
+    #[test]
+    fn readonly_store_chmod_0555_zero_writes_fetcher_and_nvfp4_gate() {
+        use crate::format::{Encoding, GlobalScale, NibbleOrder, Part, ScaleLayout};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        fn walk(base: &Path, cur: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(cur).unwrap().flatten() {
+                let p = e.path();
+                out.push(p.strip_prefix(base).unwrap().to_path_buf());
+                if p.is_dir() { walk(base, &p, out); }
+            }
+        }
+        #[cfg(unix)]
+        fn chmod_tree(cur: &Path, d: u32, f: u32) {
+            use std::os::unix::fs::PermissionsExt;
+            if (d & 0o200) != 0 { let _ = std::fs::set_permissions(cur, std::fs::Permissions::from_mode(d)); }
+            for e in std::fs::read_dir(cur).into_iter().flatten().flatten() {
+                if e.path().is_dir() { chmod_tree(&e.path(), d, f); } else { let _ = std::fs::set_permissions(e.path(), std::fs::Permissions::from_mode(f)); }
+            }
+            if (d & 0o200) == 0 { let _ = std::fs::set_permissions(cur, std::fs::Permissions::from_mode(d)); }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("ro-store");
+        std::fs::create_dir_all(&store_root).unwrap();
+        std::fs::write(store_root.join("format"), format!("{{\"format\":\"{STORE_FORMAT_STR}\"}}")).unwrap();
+        let chunk: Vec<u8> = (0u8..64).collect();
+        let chunk_ref = write_blob(&store_root, &chunk);
+        let asset_bytes = b"{\"ok\":true}".to_vec();
+        let asset_ref = write_blob(&store_root, &asset_bytes);
+        let own_bytes = b"{\"mem\":1}".to_vec();
+        let mk_hdr = |assets| Header::new(vec![chunk_ref.clone()], None, vec![Component {
+            name: "model".into(), class: ClassRef::new("cozy", "1", "Ro"), config: Config::new(),
+            tensors: vec![Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![4], body: Body::Data(Location { chunk: 0, offset: 0, length: 16 }) }],
+            assets, config_file: None,
+        }], Metadata::new()).unwrap().to_cbor().unwrap();
+        let hdr_ref = write_blob(&store_root, &mk_hdr(BTreeMap::from([("cfg.json".into(), asset_ref.clone())])));
+        let tree_ref = write_blob(&store_root, &Tree::of("bf16", hdr_ref.clone(), &BTreeMap::new()).unwrap().to_json().unwrap());
+        let view_hdr = mk_hdr(BTreeMap::from([("cfg.json".into(), asset_ref), ("g.json".into(), ObjectRef::of(&own_bytes))]));
+
+        let (mut before, mut after) = (Vec::new(), Vec::new());
+        walk(&store_root, &store_root, &mut before);
+        before.sort();
+        #[cfg(unix)]
+        let _guard = {
+            struct Restore(PathBuf);
+            impl Drop for Restore { fn drop(&mut self) { chmod_tree(&self.0, 0o755, 0o644); } }
+            chmod_tree(&store_root, 0o555, 0o444);
+            Restore(store_root.clone())
+        };
+
+        let ro = ReadOnlyStore::open(&store_root).unwrap();
+        assert_eq!(ro.checkpoint(&hdr_ref).unwrap().read("model", "w").unwrap(), &chunk[..16]);
+        assert_eq!(ro.at_checkpoint(&tree_ref).unwrap().asset("model", "cfg.json").unwrap(), asset_bytes);
+        assert_eq!(ro.checkpoint_by_digest(&tree_ref.sha256).unwrap().read("model", "w").unwrap(), &chunk[..16]);
+        let view = ro.view(&view_hdr, &[own_bytes.clone()]).unwrap();
+        assert_eq!((view.read("model", "w").unwrap(), view.asset("model", "g.json").unwrap()), (chunk[..16].to_vec(), own_bytes));
+        walk(&store_root, &store_root, &mut after);
+        after.sort();
+        assert_eq!(before, after, "ReadOnlyStore must never create lockfiles or mutate store dir");
+        assert!(!store_root.join("holds").exists() && !store_root.join("tmp").exists());
+        #[cfg(unix)]
+        drop(_guard);
+
+        // Fail-closed ExecLayout gate on malformed ComfyUI / divide NVFP4 across every open path.
+        let big_ref = write_blob(&store_root, &vec![0u8; 16384]);
+        for (enc, want) in [
+            (Encoding::nvfp4(GlobalScale::Multiply, NibbleOrder::HighFirst, ScaleLayout::RowMajor), "high_first"),
+            (Encoding::nvfp4(GlobalScale::Multiply, NibbleOrder::LowFirst, ScaleLayout::Cublas128x4), "cublas_128x4"),
+            (Encoding::nvfp4(GlobalScale::Divide, NibbleOrder::LowFirst, ScaleLayout::RowMajor), "divide"),
+        ] {
+            let bad = Header::new(vec![big_ref.clone()], None, vec![Component {
+                name: "t".into(), class: ClassRef::new("cozy", "1", "Toy"), config: Config::new(),
+                tensors: vec![Tensor { key: "q.weight".into(), dtype: Dtype::BF16, shape: vec![64, 64], body: Body::Encoded {
+                    encoding: enc,
+                    parts: vec![
+                        Part { role: "weight".into(), dtype: Dtype::F4, shape: vec![64, 64], chunk: 0, offset: 0, length: 2048 },
+                        Part { role: "scale".into(), dtype: Dtype::F8_E4M3, shape: vec![64, 4], chunk: 0, offset: 4096, length: 256 },
+                        Part { role: "scale_2".into(), dtype: Dtype::F32, shape: vec![1], chunk: 0, offset: 8192, length: 4 },
+                    ],
+                } }], assets: BTreeMap::new(), config_file: None,
+            }], Metadata::new()).unwrap().to_cbor().unwrap();
+            let b_ref = write_blob(&store_root, &bad);
+            let t_ref = write_blob(&store_root, &Tree::of("nvfp4", b_ref.clone(), &BTreeMap::new()).unwrap().to_json().unwrap());
+            let fdir = dir.path().join(format!("bad_{want}"));
+            std::fs::create_dir_all(fdir.join(CHUNKS_DIR)).unwrap();
+            std::fs::write(fdir.join(HEADER_PATH), &bad).unwrap();
+            for err in [ro.checkpoint(&b_ref), ro.at_checkpoint(&t_ref), ro.checkpoint_by_digest(&b_ref.sha256), ro.checkpoint_by_digest(&t_ref.sha256), ro.view(&bad, &[]), Checkpoint::folder(&fdir, Some(&ro)), Checkpoint::folder(&fdir.join(HEADER_PATH), Some(&ro))] {
+                assert!(err.unwrap_err().to_string().contains(want), "expected {want} refusal");
+            }
+        }
+
+        // ObjectFetcher read-through heals absent chunk and asset in a single call.
+        let miss_chunk: Vec<u8> = (0u8..32).map(|i| i + 7).collect();
+        let miss_tok = b"{\"vocab\":99}".to_vec();
+        let miss_hdr = write_blob(&store_root, &Header::new(vec![ObjectRef::of(&miss_chunk)], None, vec![Component {
+            name: "enc".into(), class: ClassRef::new("cozy", "1", "Toy"), config: Config::new(),
+            tensors: vec![Tensor { key: "w".into(), dtype: Dtype::F32, shape: vec![4], body: Body::Data(Location { chunk: 0, offset: 0, length: 16 }) }],
+            assets: BTreeMap::from([("tok.json".into(), ObjectRef::of(&miss_tok))]), config_file: None,
+        }], Metadata::new()).unwrap().to_cbor().unwrap());
+        struct Stub { root: PathBuf, chunk: Vec<u8>, tok: Vec<u8>, calls: AtomicUsize }
+        impl ObjectFetcher for Stub {
+            fn ensure_component(&self, _: &str, c: Option<&str>, _: &str) -> Result<()> {
+                assert_eq!(c, Some("enc")); self.calls.fetch_add(1, Ordering::Relaxed);
+                write_blob(&self.root, &self.chunk); write_blob(&self.root, &self.tok); Ok(())
+            }
+            fn ensure_objects(&self, _: &str, _: &[String]) -> Result<()> { Ok(()) }
+        }
+        let offline = ro.checkpoint(&miss_hdr).unwrap();
+        assert!(matches!(offline.read("enc", "w"), Err(Error::Absent(_))));
+        let stub = Arc::new(Stub { root: store_root, chunk: miss_chunk.clone(), tok: miss_tok.clone(), calls: AtomicUsize::new(0) });
+        let online = offline.with_fetcher(Arc::clone(&stub) as Arc<dyn ObjectFetcher>);
+        assert_eq!((online.read("enc", "w").unwrap(), online.asset("enc", "tok.json").unwrap()), (miss_chunk[..16].to_vec(), miss_tok));
+        assert_eq!(stub.calls.load(Ordering::Relaxed), 1);
     }
 }

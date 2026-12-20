@@ -1162,6 +1162,7 @@ mod tests {
                 ..Default::default()
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         }));
         let load1 = exchange(&load_cmd);
         assert!(load1.ok && !load1.reused);
@@ -1212,6 +1213,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         })));
         assert!(invoke.ok && invoke.quiescent);
 
@@ -1455,6 +1457,7 @@ mod tests {
                 ..Default::default()
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         }));
         let load = executor.command(&load_cmd, &mut Baseline).expect("Load command");
         assert!(load.ok && !load.reused && load.quiescent && load.facts.is_some());
@@ -1514,6 +1517,7 @@ mod tests {
                     vram_budget: None,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
+                    store_leases: Vec::new(),
                 })),
                 &mut Baseline,
             )

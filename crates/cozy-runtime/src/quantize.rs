@@ -991,6 +991,7 @@ mod tests {
                     devices: String::new(),
                     models: vec![Binding::default()],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
             )
             .unwrap();
@@ -1063,6 +1064,7 @@ mod tests {
                     vram_budget: None,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
+                    store_leases: Vec::new(),
                 })),
             )
             .unwrap();
