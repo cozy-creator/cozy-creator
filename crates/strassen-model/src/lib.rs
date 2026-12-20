@@ -12,24 +12,36 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod adapters;
 pub mod ctx;
 pub mod denoise;
 pub mod error;
 pub mod geometry;
+pub mod layout;
 pub mod media;
-pub mod output;
 pub mod oracle;
+pub mod output;
+pub mod pdd;
 pub mod plugin;
 pub mod prepare;
 pub mod preview;
-pub mod text_encoder;
-pub mod weights;
-pub mod adapters;
-pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
-pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
-pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 pub mod session;
+pub mod text_encoder;
+pub mod vae_window;
 pub mod vram;
+pub mod weights;
+pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
+pub use crate::layout::{LAYOUT_CANVAS_SCALE, NormalizedBox, split_layout_table, validate_boxes, with_layout_table};
+pub use crate::pdd::{
+    AdalnPrunedHostTables, BoundPddOutputHeadBank, PddOutputHeadBank, PddPlan,
+    chunked_lora_accumulate_f32, format_f32_hex, parse_f32_hex, pdd_euler_step_f32_in_place, pdd_head_plan,
+};
+pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
+pub use crate::vae_window::{
+    BlendMode, ReferenceMemo, Rgb8Chunk, SpatialTileConfig, TemporalWindowRunner,
+    TemporalWindowSlice, TiledVideoVae, WindowedVaeDecoder,
+};
+pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
 
 pub use crate::session::{GraphSessionState, VmmDenoiseSession};
 pub use crate::vram::run_vae_with_oom_retry;
