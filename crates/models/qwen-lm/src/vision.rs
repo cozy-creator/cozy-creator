@@ -1,9 +1,21 @@
 //! Vision patch-embed & spatial merger tower interface for Qwen2.5-VL / Qwen3-VL / Qwen3.5-VL
-//! (`cr-401`, `cr-418`).
+//! and Gemma-4V (`cr-401`, `cr-418`).
 
 #![forbid(unsafe_code)]
 
+pub mod gemma4v;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::path::Path;
+
+use cozytensors::format::{Component as CozyComponent, Dtype as CozyDtype};
+use cozytensors::Checkpoint as CozyCheckpoint;
+use serde_json::Value as Json;
+use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;
+use strassen::diffusion::bf16_bits_to_f32;
 use strassen::nn::{
     AttnSpec, Attention, LayerNorm, Linear, RopeLayout, RopeTable, UlyssesMode, add_in_place,
     cat, contiguous, gelu, gelu_tanh,
@@ -13,6 +25,7 @@ use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
 use crate::config::VisionTowerConfig;
+use crate::tokenizer::{GgufFileHeader, GgufValue, parse_gguf_header};
 
 /// Default Qwen3-VL / MiniMax-H3 video conditioning sample rate (2 frames per second).
 pub const DEFAULT_VIDEO_SAMPLE_FPS: f64 = 2.0;
@@ -879,6 +892,178 @@ impl QwenVisionTower {
             deepstack_mergers,
         })
     }
+
+    /// Load a [`QwenVisionTower`] from a bundled/standalone `mmproj` GGUF v2/v3 stream.
+    pub fn load_from_mmproj_reader<R: Read + Seek>(ctx: &StepCtx, reader: &mut R) -> Result<Self> {
+        let h = parse_gguf_header(reader)?;
+        let cfg = vision_config_from_gguf(&h)?;
+        let raw = read_gguf_f32_map(reader, &h, |k| map_qwen_vision_tensor_key(k, &cfg.deepstack_visual_indexes).map(|m| (m, false)))?;
+        Self::from_f32_map(ctx, cfg, raw)
+    }
+    pub fn load_from_mmproj_bytes(ctx: &StepCtx, bytes: &[u8]) -> Result<Self> { Self::load_from_mmproj_reader(ctx, &mut Cursor::new(bytes)) }
+    pub fn load_from_mmproj_file(ctx: &StepCtx, path: &Path) -> Result<Self> { Self::load_from_mmproj_reader(ctx, &mut BufReader::new(File::open(path).map_err(Error::Io)?)) }
+
+    /// Load from `.cozytensors` (`model.visual.*`/`visual.*`, GGUF `v.*`/`mm.*`, or bundled `mmproj*.gguf`).
+    pub fn load_from_cozytensors(ctx: &StepCtx, ck: &CozyCheckpoint, comp_name: Option<&str>) -> Result<Self> {
+        if let Some(bytes) = read_bundled_mmproj_bytes(ck, comp_name)? { return Self::load_from_mmproj_bytes(ctx, &bytes); }
+        let comp = resolve_vision_component(ck, comp_name, |c| c.tensors.iter().any(|t| {
+            let k = strip_base_layer_alias(&t.key);
+            k.starts_with("model.visual.") || k.starts_with("visual.") || k == "v.patch_embd.weight"
+        }))?;
+        let cfg = vision_config_from_cozy_component(comp)?;
+        let raw = read_cozy_f32_map(ck, comp, |k| map_qwen_vision_tensor_key(k, &cfg.deepstack_visual_indexes).map(|m| (m, false)))?;
+        Self::from_f32_map(ctx, cfg, raw)
+    }
+
+    fn from_f32_map(ctx: &StepCtx, cfg: VisionTowerConfig, mut raw: RawFloatMap) -> Result<Self> {
+        let (w0, _, _) = raw.remove("patch_embed.proj.weight").ok_or_else(|| Error::Weights("missing patch_embed.proj.weight".into()))?;
+        let w1 = raw.remove("patch_embed.proj.weight.1").map(|x| x.0);
+        let patch_w = merge_qwen_patch_embed_weights(&cfg, &w0, w1.as_deref())?;
+        let mut tensors = BTreeMap::from([("patch_embed.proj.weight".into(), ctx.from_host_f32_as_bf16(&patch_w, [cfg.hidden_size, cfg.patch_in_features()])?)]);
+        for (k, (v, s, _)) in raw { tensors.insert(k, ctx.from_host_f32_as_bf16(&v, s)?); }
+        for req in ["patch_embed.proj.bias", "pos_embed.weight", "merger.norm.weight", "merger.linear_fc1.weight", "merger.linear_fc2.weight"] {
+            if !tensors.contains_key(req) { return Err(Error::Weights(format!("QwenVisionTower missing `{req}`"))); }
+        }
+        Self::load(cfg, &WeightLoader::from_persistent_tensors(tensors))
+    }
+}
+
+/// Map a Qwen-VL vision key from HF `.cozytensors` (`model.visual.*`/`visual.*`) or `mmproj` GGUF (`v.*`/`mm.*`).
+pub fn map_qwen_vision_tensor_key(raw: &str, deepstack_indexes: &[usize]) -> Option<String> {
+    const TOP: &[(&str, &str)] = &[
+        ("v.patch_embd.weight", "patch_embed.proj.weight"), ("v.patch_embd.weight.1", "patch_embed.proj.weight.1"),
+        ("v.patch_embd.bias", "patch_embed.proj.bias"), ("v.position_embd.weight", "pos_embed.weight"),
+        ("v.post_ln", "merger.norm"), ("mm.0", "merger.linear_fc1"), ("mm.2", "merger.linear_fc2"),
+    ];
+    const BLK: &[(&str, &str)] = &[
+        ("ln1", "norm1"), ("ln2", "norm2"), ("attn_qkv", "attn.qkv"),
+        ("attn_out", "attn.proj"), ("ffn_up", "mlp.linear_fc1"), ("ffn_down", "mlp.linear_fc2"),
+    ];
+    let key = strip_base_layer_alias(raw);
+    if let Some(r) = key.strip_prefix("model.visual.").or_else(|| key.strip_prefix("visual.")) {
+        if r.contains(".lora_") || r.ends_with("_scale") || r.ends_with(".scale") { return None; }
+        return Some(r.into());
+    }
+    for &(src, dst) in TOP {
+        if key == src { return Some(dst.into()); }
+        if let Some(suf) = key.strip_prefix(src).filter(|s| matches!(*s, ".weight" | ".bias")) { return Some(format!("{dst}{suf}")); }
+    }
+    if let Some((idx, tail)) = key.strip_prefix("v.blk.").and_then(|r| r.split_once('.'))
+        && let Some((stem, suf)) = tail.split_once('.').filter(|&(_, s)| matches!(s, "weight" | "bias"))
+    {
+        return BLK.iter().find(|&&(s, _)| s == stem).map(|&(_, d)| format!("blocks.{idx}.{d}.{suf}"));
+    }
+    let (ls, tail) = key.strip_prefix("v.deepstack.")?.split_once('.')?;
+    let ds = deepstack_indexes.iter().position(|&l| l == ls.parse::<usize>().ok().unwrap_or(usize::MAX))?;
+    let (stem, suf) = tail.split_once('.').filter(|&(_, s)| matches!(s, "weight" | "bias"))?;
+    let d = match stem { "norm" => "norm", "fc1" => "linear_fc1", "fc2" => "linear_fc2", _ => return None };
+    Some(format!("deepstack_merger_list.{ds}.{d}.{suf}"))
+}
+
+fn merge_qwen_patch_embed_weights(cfg: &VisionTowerConfig, w0: &[f32], w1: Option<&[f32]>) -> Result<Vec<f32>> {
+    let expected = cfg.hidden_size * cfg.patch_in_features();
+    if w1.is_none() && w0.len() == expected { return Ok(w0.to_vec()); }
+    let (sp, half) = (cfg.patch_size * cfg.patch_size, cfg.hidden_size * cfg.in_channels * cfg.patch_size * cfg.patch_size);
+    if cfg.temporal_patch_size == 2 && w0.len() == half && w1.is_none_or(|t| t.len() == half) {
+        let mut out = Vec::with_capacity(expected);
+        for i in 0..(cfg.hidden_size * cfg.in_channels) {
+            let s = i * sp;
+            if let Some(t1) = w1 { out.extend_from_slice(&w0[s..s + sp]); out.extend_from_slice(&t1[s..s + sp]); }
+            else { for _ in 0..2 { out.extend(w0[s..s + sp].iter().map(|&v| v * 0.5)); } }
+        }
+        return Ok(out);
+    }
+    Err(Error::Weights(format!("QwenVisionTower patch_embed len {} != {expected}", w0.len())))
+}
+
+fn vision_config_from_gguf(h: &GgufFileHeader) -> Result<VisionTowerConfig> {
+    let req = |k: &str| h.kv.get(k).and_then(GgufValue::as_usize).ok_or_else(|| Error::Weights(format!("mmproj missing `{k}`")));
+    let ds: BTreeSet<usize> = h.tensors.iter().filter_map(|t| t.name.strip_prefix("v.deepstack.")?.split_once('.')?.0.parse().ok()).collect();
+    let num_pos = h.tensors.iter().find(|t| t.name == "v.position_embd.weight").and_then(|t| t.dims_ggml.get(1).copied()).unwrap_or(2304);
+    Ok(VisionTowerConfig {
+        in_channels: 3, patch_size: req("clip.vision.patch_size")?, temporal_patch_size: DEFAULT_TEMPORAL_PATCH_SIZE,
+        spatial_merge_size: h.kv.get("clip.vision.spatial_merge_size").and_then(GgufValue::as_usize).unwrap_or(2),
+        hidden_size: req("clip.vision.embedding_length")?, out_hidden_size: req("clip.vision.projection_dim")?,
+        depth: req("clip.vision.block_count")?, num_heads: req("clip.vision.attention.head_count")?,
+        intermediate_size: req("clip.vision.feed_forward_length")?, num_position_embeddings: num_pos, deepstack_visual_indexes: ds.into_iter().collect(),
+    })
+}
+
+fn vision_config_from_cozy_component(comp: &CozyComponent) -> Result<VisionTowerConfig> {
+    let vc = comp.config.get("vision_config").and_then(Json::as_object).ok_or_else(|| Error::Weights("missing vision_config".into()))?;
+    let u = |ks: &[&str]| ks.iter().find_map(|k| vc.get(*k).and_then(Json::as_u64)).map(|v| v as usize);
+    let req = |ks: &[&str]| u(ks).ok_or_else(|| Error::Weights(format!("vision_config missing `{}`", ks[0])));
+    let out_hidden = u(&["out_hidden_size"]).or_else(|| comp.config.get("text_config")?.get("hidden_size")?.as_u64().map(|v| v as usize))
+        .ok_or_else(|| Error::Weights("missing out_hidden_size".into()))?;
+    let ds = vc.get("deepstack_visual_indexes").and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect()).unwrap_or_default();
+    Ok(VisionTowerConfig {
+        in_channels: u(&["in_channels", "in_chans"]).unwrap_or(3), patch_size: req(&["patch_size"])?,
+        temporal_patch_size: u(&["temporal_patch_size"]).unwrap_or(DEFAULT_TEMPORAL_PATCH_SIZE), spatial_merge_size: u(&["spatial_merge_size"]).unwrap_or(2),
+        hidden_size: req(&["hidden_size", "width"])?, out_hidden_size: out_hidden, depth: req(&["depth", "num_hidden_layers"])?,
+        num_heads: req(&["num_heads", "num_attention_heads"])?, intermediate_size: req(&["intermediate_size"])?,
+        num_position_embeddings: u(&["num_position_embeddings"]).unwrap_or(2304), deepstack_visual_indexes: ds,
+    })
+}
+
+pub(crate) type RawFloatMap = BTreeMap<String, (Vec<f32>, Vec<usize>, bool)>;
+
+pub(crate) fn decode_cozy_float_bytes(dtype: &CozyDtype, raw: &[u8], key: &str) -> Result<Vec<f32>> {
+    let ty = match dtype { CozyDtype::F32 => 0, CozyDtype::F16 => 1, CozyDtype::BF16 => 30, o => return Err(Error::Weights(format!("unsupported dtype `{o:?}` for `{key}`"))) };
+    decode_gguf_float_bytes(ty, raw, key)
+}
+
+pub(crate) fn decode_gguf_float_bytes(ty: i32, raw: &[u8], name: &str) -> Result<Vec<f32>> {
+    match ty {
+        0 if raw.len().is_multiple_of(4) => Ok(raw.as_chunks::<4>().0.iter().map(|&c| f32::from_le_bytes(c)).collect()),
+        1 if raw.len().is_multiple_of(2) => Ok(raw.as_chunks::<2>().0.iter().map(|&c| f16_bits_to_f32(u16::from_le_bytes(c))).collect()),
+        30 if raw.len().is_multiple_of(2) => Ok(raw.as_chunks::<2>().0.iter().map(|&c| bf16_bits_to_f32(u16::from_le_bytes(c))).collect()),
+        0 | 1 | 30 => Err(Error::Weights(format!("misaligned float bytes for `{name}`"))),
+        o => Err(Error::Weights(format!("unsupported float type {o} for `{name}`"))),
+    }
+}
+
+pub(crate) fn read_gguf_f32_map<R: Read + Seek>(r: &mut R, h: &GgufFileHeader, map: impl Fn(&str) -> Option<(String, bool)>) -> Result<RawFloatMap> {
+    let mut out = BTreeMap::new();
+    for m in &h.tensors {
+        let Some((k, flag)) = map(&m.name) else { continue };
+        let eb = match m.ggml_type { 0 => 4usize, 1 | 30 => 2, o => return Err(Error::Weights(format!("unsupported GGUF type {o} for `{}`", m.name))) };
+        let nbytes = m.dims_ggml.iter().try_fold(eb, |a, &d| a.checked_mul(d)).ok_or_else(|| Error::Weights("tensor size overflow".into()))?;
+        r.seek(SeekFrom::Start(h.data_base.checked_add(m.offset).ok_or_else(|| Error::Weights("offset overflow".into()))?)).map_err(Error::Io)?;
+        let mut raw = vec![0u8; nbytes];
+        r.read_exact(&mut raw).map_err(Error::Io)?;
+        out.insert(k, (decode_gguf_float_bytes(m.ggml_type, &raw, &m.name)?, m.dims_ggml.iter().rev().copied().collect(), flag));
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_cozy_f32_map(ck: &CozyCheckpoint, comp: &CozyComponent, map: impl Fn(&str) -> Option<(String, bool)>) -> Result<RawFloatMap> {
+    let mut out = BTreeMap::new();
+    for t in &comp.tensors {
+        let Some((k, flag)) = map(&t.key) else { continue };
+        let b = ck.read(&comp.name, &t.key).map_err(|e| Error::Weights(format!("read `{}`: {e}", t.key)))?;
+        out.insert(k, (decode_cozy_float_bytes(&t.dtype, &b, &t.key)?, t.shape.iter().map(|&d| d as usize).collect(), flag));
+    }
+    Ok(out)
+}
+
+pub(crate) fn strip_base_layer_alias(k: &str) -> std::borrow::Cow<'_, str> {
+    k.strip_suffix(".base_layer.weight").map(|s| format!("{s}.weight").into())
+        .or_else(|| k.strip_suffix(".base_layer.bias").map(|s| format!("{s}.bias").into())).unwrap_or_else(|| k.into())
+}
+
+pub(crate) fn read_bundled_mmproj_bytes(ck: &CozyCheckpoint, comp: Option<&str>) -> Result<Option<Vec<u8>>> {
+    let ok = |n: &str| !n.starts_with('/') && !n.split(['/', '\\']).any(|s| matches!(s, "" | "." | "..")) && {
+        let b = n.rsplit(['/', '\\']).next().unwrap_or("").to_ascii_lowercase();
+        b.ends_with(".gguf") && !b.ends_with(".gguf.json") && b.contains("mmproj")
+    };
+    let hit = comp.and_then(|n| ck.component(n).ok()).into_iter().chain(ck.components())
+        .find_map(|c| c.assets.keys().find(|k| ok(k)).map(|a| (c.name.as_str(), a.as_str())));
+    hit.map(|(c, a)| ck.asset(c, a).map_err(|e| Error::Weights(format!("read mmproj `{c}/{a}`: {e}")))).transpose()
+}
+
+pub(crate) fn resolve_vision_component<'a, F: Fn(&CozyComponent) -> bool>(ck: &'a CozyCheckpoint, name: Option<&str>, pred: F) -> Result<&'a CozyComponent> {
+    if let Some(n) = name { let c = ck.component(n).map_err(|e| Error::Weights(format!("missing `{n}`: {e}")))?; if pred(c) { return Ok(c); } }
+    ck.components().iter().find(|c| pred(c)).ok_or_else(|| Error::Weights("no matching vision component".into()))
 }
 
 impl VisionTower for QwenVisionTower {
@@ -1013,6 +1198,35 @@ impl VisionTower for QwenVisionTower {
             merged_grids,
         })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn write_test_cozy_folder(
+    tag: &str, config: cozytensors::format::Config, tensors: &[(&str, Vec<u64>, &[f32])], assets: &[(&str, &[u8])],
+) -> (std::path::PathBuf, CozyCheckpoint) {
+    use cozytensors::format::{ALIGN, Body, ClassRef, Component, Dtype, Header, Location, Metadata, ObjectRef, Tensor};
+    let dir = std::env::temp_dir().join(format!("qwen_lm_{tag}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("chunks")).unwrap();
+    let (mut chunk, mut wire) = (Vec::new(), Vec::with_capacity(tensors.len()));
+    for (k, shape, vals) in tensors {
+        chunk.resize(chunk.len().next_multiple_of(ALIGN as usize), 0);
+        let off = chunk.len() as u64;
+        for &v in *vals { chunk.extend_from_slice(&v.to_le_bytes()); }
+        wire.push(Tensor { key: (*k).into(), dtype: Dtype::F32, shape: shape.clone(), body: Body::Data(Location { chunk: 0, offset: off, length: (vals.len() * 4) as u64 }) });
+    }
+    let cr = ObjectRef::of(&chunk);
+    std::fs::write(dir.join("chunks").join(&cr.sha256), &chunk).unwrap();
+    let mut amap = BTreeMap::new();
+    for (name, bytes) in assets {
+        let r = ObjectRef::of(bytes);
+        std::fs::write(dir.join("chunks").join(&r.sha256), bytes).unwrap();
+        amap.insert((*name).into(), r);
+    }
+    let comp = Component { name: "model".into(), class: ClassRef::new("cozy", "1", "Test"), config, tensors: wire, assets: amap, config_file: None };
+    let hdr = Header::new(vec![cr], None, vec![comp], Metadata::new()).unwrap();
+    std::fs::write(dir.join("model.cozytensors"), hdr.to_cbor().unwrap()).unwrap();
+    (dir.clone(), CozyCheckpoint::open_folder(&dir, None).unwrap())
 }
 
 #[cfg(test)]
@@ -1158,5 +1372,20 @@ mod tests {
         let table = [1.0_f32, 2.0, 3.0, 4.0];
         let out = fast_pos_embed_interpolate(&table, 2, 1, 2, &[(1, 2, 2)]).unwrap();
         assert_eq!(out, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn qwen_vision_key_mapping_and_temporal_split_merge() {
+        let ds = [8usize, 16];
+        assert_eq!(map_qwen_vision_tensor_key("model.visual.blocks.0.attn.qkv.weight", &ds).as_deref(), Some("blocks.0.attn.qkv.weight"));
+        assert_eq!(map_qwen_vision_tensor_key("v.blk.0.attn_qkv.weight", &ds).as_deref(), Some("blocks.0.attn.qkv.weight"));
+        assert_eq!(map_qwen_vision_tensor_key("mm.2.bias", &ds).as_deref(), Some("merger.linear_fc2.bias"));
+        assert_eq!(map_qwen_vision_tensor_key("v.deepstack.16.fc1.weight", &ds).as_deref(), Some("deepstack_merger_list.1.linear_fc1.weight"));
+        let mut cfg = tiny_vision_cfg();
+        cfg.hidden_size = 1;
+        let w0: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let w1: Vec<f32> = (100..112).map(|i| i as f32).collect();
+        let merged = merge_qwen_patch_embed_weights(&cfg, &w0, Some(&w1)).unwrap();
+        assert_eq!(&merged[..8], &[0.0, 1.0, 2.0, 3.0, 100.0, 101.0, 102.0, 103.0]);
     }
 }
