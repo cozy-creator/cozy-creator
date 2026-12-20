@@ -1751,7 +1751,7 @@ mod tests {
 
         let cmp = compare_against_oracle(
             &rec_full.to_report("_/minimax-h3", "bf16", 55),
-            &rec_striped.to_report("_/minimax-h3", "bf16-striped", 55),
+            &rec_striped.to_report("_/minimax-h3", "bf16", 55),
             0.9999,
             60.0,
         )

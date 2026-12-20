@@ -799,8 +799,12 @@ fn sample_j6b_baseline() -> J6bPreemptionObservation {
     J6bPreemptionObservation {
         target_machine: "pod-blackwell-contended".into(),
         gpu_count: 2,
+        bg_job_id: "run-j6b-bg-1".into(),
+        interactive_burst_started_utc: Some("2026-12-19T12:00:00Z".into()),
         bg_denoise_step_before_burst: 3,
         bg_job_paused_or_preempted: true,
+        bg_job_released: true,
+        bg_job_resumed: true,
         preemption_events: 3,
         interactive_sla_ms: 30_000,
         interactive_burst_ms: 1_850,

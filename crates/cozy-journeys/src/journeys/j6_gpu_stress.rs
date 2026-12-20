@@ -72,12 +72,26 @@ pub struct J6bPreemptionObservation {
     /// Target contended multi-GPU machine where background video was running.
     pub target_machine: String,
     pub gpu_count: usize,
+    /// Identifier of the background video job/run being preempted (`M07`).
+    #[serde(default)]
+    pub bg_job_id: String,
+    /// RFC3339 UTC timestamp recorded immediately before the interactive burst started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_burst_started_utc: Option<String>,
     /// Denoising step observed on the background video job BEFORE the interactive burst fired.
     pub bg_denoise_step_before_burst: u64,
-    /// True if the scheduler/runtime paused/yielded/preempted the long background job for the
-    /// interactive burst (`M07`).
+    /// True ONLY if a correlated pause/stop event for `bg_job_id` occurred at/after burst start
+    /// (`M07`).
     pub bg_job_paused_or_preempted: bool,
-    /// Count of preemption/yield events observed in machine status/logs/telemetry.
+    /// True ONLY if a correlated permit/VRAM release event for `bg_job_id` occurred at/after
+    /// pause and burst start (`M07`).
+    #[serde(default)]
+    pub bg_job_released: bool,
+    /// True ONLY if a correlated resume event for `bg_job_id` occurred at/after pause & release
+    /// (`M07`).
+    #[serde(default)]
+    pub bg_job_resumed: bool,
+    /// Count of correlated post-burst preemption lifecycle events observed for `bg_job_id`.
     pub preemption_events: u64,
     pub interactive_sla_ms: u64,
     pub interactive_burst_ms: u64,
@@ -287,8 +301,10 @@ pub fn validate_j6a_vram_suite(
     Ok(max_measured_peak_bytes)
 }
 
-/// Validate `J6b` interactive priority elevation (`M07`), background job pause/preemption (`M07`),
-/// target contended machine placement (`M08`), and latency SLA.
+/// Validate `J6b` interactive priority elevation (`M07`), correlated post-burst background job
+/// pause/release/resume (`M07`), observed target contended machine placement (`M08`), and latency
+/// SLA. Fails closed whenever observed placement, effective priority, burst timing, or correlated
+/// background lifecycle evidence is missing.
 pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), JourneyError> {
     if obs.gpu_count < 2 {
         return Err(JourneyError::Assertion(format!(
@@ -321,18 +337,29 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
                 req.label
             )));
         }
-        // M08: interactive request MUST land on the target contended machine (never silently
-        // spilled onto another idle machine).
-        if req.executed_machine.trim().is_empty()
-            || req.executed_machine.trim() != obs.target_machine.trim()
-        {
+        // M08: interactive request MUST report observed placement on the target contended machine
+        // (missing placement fails closed; never fabricate target_machine).
+        let exec_machine = req.executed_machine.trim();
+        if exec_machine.is_empty() {
+            return Err(JourneyError::Assertion(format!(
+                "J6b placement proof missing (M08): interactive request `{}` did not report an observed executed_machine (expected target contended machine {:?})",
+                req.label, obs.target_machine
+            )));
+        }
+        if exec_machine != obs.target_machine.trim() {
             return Err(JourneyError::Assertion(format!(
                 "J6b placement violation (M08): interactive request `{}` executed on machine {:?} instead of target contended machine {:?}",
                 req.label, req.executed_machine, obs.target_machine
             )));
         }
-        // M07: interactive effective priority MUST be elevated ("interactive").
+        // M07: interactive effective priority MUST be explicitly observed as `"interactive"`.
         let eff = req.effective_priority.trim().to_ascii_lowercase();
+        if eff.is_empty() {
+            return Err(JourneyError::Assertion(format!(
+                "J6b interactive priority proof missing (M07): request `{}` did not report an observed effective_priority (requested {:?}, expected \"interactive\")",
+                req.label, req.requested_priority
+            )));
+        }
         if eff != "interactive" {
             return Err(JourneyError::Assertion(format!(
                 "J6b interactive priority disabled (M07): request `{}` ran with effective_priority={:?} (requested {:?}, expected \"interactive\")",
@@ -342,11 +369,39 @@ pub fn validate_j6b_preemption(obs: &J6bPreemptionObservation) -> Result<(), Jou
         max_call_ms = max_call_ms.max(req.latency_ms);
     }
 
-    // M07: background long job on the contended machine MUST actually pause/yield/preempt.
-    if !obs.bg_job_paused_or_preempted && obs.preemption_events == 0 {
+    // M07: require a concrete background job id, a valid burst start timestamp, and correlated
+    // post-burst pause -> release -> resume evidence for that exact background job.
+    if obs.bg_job_id.trim().is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "J6b preemption regression (M07): background video job on `{}` was not paused/preempted during interactive burst (bg_job_paused_or_preempted=false, preemption_events=0)",
+            "J6b background correlation missing (M07): background video job id on `{}` is empty (cannot correlate preemption events)",
             obs.target_machine
+        )));
+    }
+    let burst_ts_valid = obs
+        .interactive_burst_started_utc
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|s| s.parse::<jiff::Timestamp>().is_ok());
+    if !burst_ts_valid {
+        return Err(JourneyError::Assertion(format!(
+            "J6b timing proof missing (M07): interactive_burst_started_utc on `{}` is missing or invalid (cannot prove preemption occurred after burst started)",
+            obs.target_machine
+        )));
+    }
+    if !obs.bg_job_paused_or_preempted
+        || !obs.bg_job_released
+        || !obs.bg_job_resumed
+        || obs.preemption_events == 0
+    {
+        return Err(JourneyError::Assertion(format!(
+            "J6b preemption regression (M07): background video job `{}` on `{}` lacked correlated post-burst pause/release/resume proof (paused={}, released={}, resumed={}, preemption_events={})",
+            obs.bg_job_id,
+            obs.target_machine,
+            obs.bg_job_paused_or_preempted,
+            obs.bg_job_released,
+            obs.bg_job_resumed,
+            obs.preemption_events
         )));
     }
 
@@ -467,35 +522,274 @@ pub struct J6bExtractInput<'a> {
     pub machine_logs: &'a str,
 }
 
-/// Extract a live [`J6bPreemptionObservation`] from `cozy route` responses, machine status/logs,
-/// and the background denoising snapshot.
-pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPreemptionObservation {
-    let lower_logs = input.machine_logs.to_ascii_lowercase();
-    let mut preemption_events = 0u64;
-    for line in lower_logs.lines() {
-        if line.contains("interactive_preempt")
-            || line.contains("tier2_yield")
-            || line.contains("ack_yielded")
-            || line.contains("preempt_round")
-            || (line.contains("preempt") && line.contains("yield"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreemptionPhase {
+    Pause,
+    Release,
+    Resume,
+}
+
+fn parse_timestamp_value(val: &Value) -> Option<jiff::Timestamp> {
+    if let Some(s) = val.as_str() {
+        return s.trim().parse::<jiff::Timestamp>().ok();
+    }
+    val.as_i64()
+        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+}
+
+fn parse_burst_start(bg_denoise: &Value) -> (Option<jiff::Timestamp>, Option<String>) {
+    for key in ["burst_started_utc", "burst_started_at", "burst_started_ms"] {
+        if let Some(v) = bg_denoise.get(key)
+            && let Some(ts) = parse_timestamp_value(v)
         {
-            preemption_events += 1;
+            return (Some(ts), Some(ts.to_string()));
         }
     }
-    let gpu_overlay_preempted = input
-        .machine_show
-        .pointer("/status/gpus")
-        .and_then(Value::as_array)
+    (None, None)
+}
+
+fn classify_phase_token(raw: &str) -> Option<PreemptionPhase> {
+    let norm = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}'))
+        .to_ascii_lowercase();
+    match norm.as_str() {
+        "pause"
+        | "paused"
+        | "gang_step_stopped"
+        | "suspend_gang"
+        | "job_paused"
+        | "bg_paused"
+        | "preempt_pause"
+        | "preempt_paused"
+        | "tier2_yield_paused" => Some(PreemptionPhase::Pause),
+        "release"
+        | "released"
+        | "ack_yielded"
+        | "yield_lender_vram"
+        | "permit_released"
+        | "vram_released"
+        | "job_released"
+        | "bg_released"
+        | "preempt_released"
+        | "tier2_yield_released" => Some(PreemptionPhase::Release),
+        "resume"
+        | "resumed"
+        | "gang_resumed"
+        | "lender_restored"
+        | "restore_lender"
+        | "permit_restored"
+        | "job_resumed"
+        | "bg_resumed"
+        | "preempt_resumed"
+        | "tier2_yield_resumed" => Some(PreemptionPhase::Resume),
+        _ => None,
+    }
+}
+
+fn extract_json_preemption_event(
+    obj: &serde_json::Map<String, Value>,
+    bg_job_id: &str,
+) -> Option<(jiff::Timestamp, PreemptionPhase)> {
+    let matched_job = [
+        "run_id",
+        "job_id",
+        "bg_run_id",
+        "bg_job_id",
+        "lender_job_id",
+        "victim_job_id",
+        "job",
+        "run",
+    ]
+    .into_iter()
+    .filter_map(|k| obj.get(k).and_then(Value::as_str))
+    .any(|v| v.trim() == bg_job_id);
+    if !matched_job {
+        return None;
+    }
+    let ts = [
+        "timestamp_utc",
+        "timestamp",
+        "at",
+        "time",
+        "ts_ms",
+        "timestamp_ms",
+    ]
+    .into_iter()
+    .filter_map(|k| obj.get(k))
+    .find_map(parse_timestamp_value)?;
+    let phase = ["phase", "event", "kind", "state", "action"]
         .into_iter()
-        .flatten()
-        .any(|g| {
-            g.get("tier2_yield_eta_ms").is_some_and(|v| !v.is_null())
-                || g.get("preempted").and_then(Value::as_bool) == Some(true)
-                || g.get("preempting").and_then(Value::as_bool) == Some(true)
-        });
-    let explicit_disabled = lower_logs.contains("interactive_priority_disabled")
-        || lower_logs.contains("effective_priority=background")
-        || lower_logs.contains("effective_priority=normal");
+        .filter_map(|k| obj.get(k).and_then(Value::as_str))
+        .find_map(classify_phase_token)?;
+    Some((ts, phase))
+}
+
+fn extract_log_line_timestamp(line: &str) -> Option<jiff::Timestamp> {
+    for raw_tok in line.split_whitespace() {
+        let cleaned = raw_tok.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | ',' | ';'));
+        if let Ok(ts) = cleaned.parse::<jiff::Timestamp>() {
+            return Some(ts);
+        }
+        if let Some((k, v)) = cleaned.split_once('=')
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "ts" | "time" | "timestamp" | "timestamp_utc" | "at"
+            )
+        {
+            let v_clean = v.trim_matches(|c: char| matches!(c, '"' | '\''));
+            if let Ok(ts) = v_clean.parse::<jiff::Timestamp>() {
+                return Some(ts);
+            }
+        }
+    }
+    None
+}
+
+fn log_line_matches_job_id(line: &str, bg_job_id: &str) -> bool {
+    for raw_tok in line.split_whitespace() {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
+        let Some((k, v)) = cleaned.split_once('=') else {
+            continue;
+        };
+        let key = k.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "job"
+                | "job_id"
+                | "run"
+                | "run_id"
+                | "bg_job"
+                | "bg_job_id"
+                | "bg_run"
+                | "bg_run_id"
+                | "lender_job"
+                | "lender_job_id"
+                | "victim_job"
+                | "victim_job_id"
+        ) {
+            let val = v.trim_matches(|c: char| matches!(c, '"' | '\''));
+            if val == bg_job_id {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_log_line_phase(line: &str) -> Option<PreemptionPhase> {
+    for raw_tok in line.split_whitespace() {
+        let cleaned = raw_tok
+            .trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}'));
+        if let Some((k, v)) = cleaned.split_once('=')
+            && matches!(
+                k.to_ascii_lowercase().as_str(),
+                "phase" | "event" | "kind" | "state" | "action"
+            )
+            && let Some(phase) = classify_phase_token(v)
+        {
+            return Some(phase);
+        }
+    }
+    for raw_tok in line.split_whitespace() {
+        if raw_tok.contains('=') {
+            continue;
+        }
+        if let Some(phase) = classify_phase_token(raw_tok) {
+            return Some(phase);
+        }
+    }
+    None
+}
+
+fn extract_log_line_preemption_event(
+    line: &str,
+    bg_job_id: &str,
+) -> Option<(jiff::Timestamp, PreemptionPhase)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+    {
+        return extract_json_preemption_event(&obj, bg_job_id);
+    }
+    if !log_line_matches_job_id(trimmed, bg_job_id) {
+        return None;
+    }
+    let ts = extract_log_line_timestamp(trimmed)?;
+    let phase = extract_log_line_phase(trimmed)?;
+    Some((ts, phase))
+}
+
+/// Extract a live [`J6bPreemptionObservation`] from `cozy route` responses, machine status/logs,
+/// and the background denoising snapshot.
+///
+/// Strictly fail-closed:
+/// - NEVER fabricates `executed_machine` or `effective_priority` when omitted from responses.
+/// - NEVER accepts uncorrelated/stale log strings or `tier2_yield_eta_ms` ETA-only estimates as
+///   preemption proof; requires timestamped pause -> release -> resume events for `bg_job_id`
+///   occurring at/after `bg_denoise.burst_started_utc`.
+pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPreemptionObservation {
+    let bg_job_id = input
+        .bg_denoise
+        .get("run_id")
+        .or_else(|| input.bg_denoise.get("job_id"))
+        .or_else(|| input.bg_denoise.get("bg_run_id"))
+        .or_else(|| input.bg_denoise.get("bg_job_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let (burst_started_ts, interactive_burst_started_utc) = parse_burst_start(input.bg_denoise);
+
+    let mut correlated_events: Vec<(jiff::Timestamp, PreemptionPhase)> = Vec::new();
+    if !bg_job_id.is_empty()
+        && let Some(burst_ts) = burst_started_ts
+    {
+        for line in input.machine_logs.lines() {
+            if let Some((ts, phase)) = extract_log_line_preemption_event(line, &bg_job_id)
+                && ts >= burst_ts
+            {
+                correlated_events.push((ts, phase));
+            }
+        }
+        // Structured scheduler preemption event streams (never GPU yield-ETA estimates or
+        // uncorrelated `preempted`/`preempting` booleans).
+        for ptr in ["/status/preemption_events", "/preemption_events"] {
+            if let Some(arr) = input.machine_show.pointer(ptr).and_then(Value::as_array) {
+                for item in arr {
+                    if let Some(obj) = item.as_object()
+                        && let Some((ts, phase)) = extract_json_preemption_event(obj, &bg_job_id)
+                        && ts >= burst_ts
+                    {
+                        correlated_events.push((ts, phase));
+                    }
+                }
+            }
+        }
+    }
+
+    // Require causal lifecycle ordering at/after burst start: Pause <= Release <= Resume.
+    let earliest_pause = correlated_events
+        .iter()
+        .filter(|(_, p)| *p == PreemptionPhase::Pause)
+        .map(|(ts, _)| *ts)
+        .min();
+    let earliest_release_after_pause = earliest_pause.and_then(|pause_ts| {
+        correlated_events
+            .iter()
+            .filter(|(ts, p)| *p == PreemptionPhase::Release && *ts >= pause_ts)
+            .map(|(ts, _)| *ts)
+            .min()
+    });
+    let resumed_after_release = earliest_release_after_pause.is_some_and(|release_ts| {
+        correlated_events
+            .iter()
+            .any(|(ts, p)| *p == PreemptionPhase::Resume && *ts >= release_ts)
+    });
 
     let bg_step = input
         .bg_denoise
@@ -511,28 +805,40 @@ pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPre
                 .get("model")
                 .or_else(|| doc.get("model_key"))
                 .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let executed_machine = doc
-                .get("machine")
-                .or_else(|| doc.get("executed_on"))
-                .or_else(|| doc.get("routed_machine"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(input.target_machine)
-                .to_owned();
-            let effective_priority = doc
-                .get("effective_priority")
-                .or_else(|| doc.get("priority"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if explicit_disabled {
-                        "background".to_owned()
-                    } else {
-                        "interactive".to_owned()
-                    }
-                });
+            // Only accept observed execution placement — NEVER fabricate `input.target_machine`.
+            let executed_machine = [
+                doc.get("executed_machine"),
+                doc.get("machine"),
+                doc.get("executed_on"),
+                doc.get("routed_machine"),
+                doc.pointer("/scheduler/executed_machine"),
+                doc.pointer("/scheduler/machine"),
+                doc.pointer("/execution/machine"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_owned();
+            // Only accept observed scheduler effective priority — NEVER fabricate `"interactive"`.
+            let effective_priority = [
+                doc.get("effective_priority"),
+                doc.get("scheduler_priority"),
+                doc.pointer("/scheduler/effective_priority"),
+                doc.pointer("/execution/effective_priority"),
+            ]
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+            .unwrap_or_default()
+            .to_owned();
             InteractiveRequestTrace {
                 label: (*label).to_owned(),
                 executed_machine,
@@ -547,9 +853,13 @@ pub fn extract_j6b_preemption_observation(input: &J6bExtractInput<'_>) -> J6bPre
     J6bPreemptionObservation {
         target_machine: input.target_machine.to_owned(),
         gpu_count: input.gpu_count,
+        bg_job_id,
+        interactive_burst_started_utc,
         bg_denoise_step_before_burst: bg_step,
-        bg_job_paused_or_preempted: preemption_events > 0 || gpu_overlay_preempted,
-        preemption_events,
+        bg_job_paused_or_preempted: earliest_pause.is_some(),
+        bg_job_released: earliest_release_after_pause.is_some(),
+        bg_job_resumed: resumed_after_release,
+        preemption_events: correlated_events.len() as u64,
         interactive_sla_ms: input.interactive_sla_ms,
         interactive_burst_ms: input.interactive_burst_ms,
         interactive_requests,
@@ -846,7 +1156,23 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 
     // 2. Poll live run/machine status until the background video job has ACTUALLY entered
     //    denoising steps (`step >= 1`) BEFORE firing foreground interactive requests!
-    let bg_denoise = wait_for_bg_denoising_step(runner, &scratch.path, &machine).await?;
+    let mut bg_denoise = wait_for_bg_denoising_step(runner, &scratch.path, &machine).await?;
+    let missing_run_id = bg_denoise
+        .get("run_id")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty());
+    if missing_run_id
+        && let Some(id) = receipt
+            .get("run_id")
+            .or_else(|| receipt.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        && let Some(obj) = bg_denoise.as_object_mut()
+    {
+        obj.insert("run_id".to_owned(), Value::String(id));
+    }
 
     // 3. Fire 3 concurrent foreground **interactive priority** requests via `cozy route`
     //    (`POST /v1/prompts/route` -> Calcifer `router::route_extended` -> `RequestPriority::Interactive`),
@@ -855,6 +1181,11 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     let prompt_1 = format!("minimalist ceramic vase in warm morning sunlight [{salt}-1]");
     let prompt_2 = format!("rain-slicked neon Tokyo ramen alley at midnight [{salt}-2]");
     let prompt_3 = format!("vintage brass sextant on weathered nautical chart [{salt}-3]");
+
+    let burst_started_utc = jiff::Timestamp::now().to_string();
+    if let Some(obj) = bg_denoise.as_object_mut() {
+        obj.insert("burst_started_utc".to_owned(), json!(burst_started_utc));
+    }
 
     let interactive_start = Instant::now();
     let p1 = scratch.path.clone();
@@ -898,8 +1229,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     let (res2, ms2) = c2.map_err(|e| JourneyError::Assertion(format!("route #2 join error: {e}")))??;
     let (res3, ms3) = c3.map_err(|e| JourneyError::Assertion(format!("route #3 join error: {e}")))??;
 
-    // Inspect machine status & logs immediately after the interactive burst to verify target
-    // placement (`M08`), elevated interactive priority, and background pause/preemption (`M07`).
+    // Capture machine status immediately after the interactive burst.
     let post_burst_show = runner
         .run_json(
             "machine show after interactive burst",
@@ -907,10 +1237,19 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
             &scratch.path,
         )
         .unwrap_or_else(|_| json!({}));
+
+    // 4. Wait for background video render to resume and complete cleanly without corruption before
+    //    collecting post-burst logs so correlated pause -> release -> resume events are all present.
+    runner.run_ok(
+        "wait for background video completion",
+        &["run", "wait", &wait_handle, "--json"],
+        &scratch.path,
+    )?;
+
     let post_burst_logs = runner
         .run_raw(
-            "machine logs after interactive burst",
-            &["machine", "logs", &machine, "--lines", "200"],
+            "machine logs after interactive burst and bg completion",
+            &["machine", "logs", &machine, "--lines", "500"],
             &scratch.path,
         )
         .map(|r| format!("{}\n{}", r.stdout, r.stderr))
@@ -931,13 +1270,6 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         machine_logs: &post_burst_logs,
     });
     validate_j6b_preemption(&preemption_obs)?;
-
-    // 4. Wait for background video render to complete cleanly without interruption or corruption.
-    runner.run_ok(
-        "wait for background video completion",
-        &["run", "wait", &wait_handle, "--json"],
-        &scratch.path,
-    )?;
     let vid1 = resolve_take_details(runner, &scratch.path, "bg_video", 1)?;
     let bg_board_doc = runner.run_json(
         "verify bg_video durable single-take idempotency",
@@ -1071,5 +1403,309 @@ async fn wait_for_bg_denoising_step(
         }
 
         tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observed_route_response(machine: &str, effective_priority: &str) -> Value {
+        json!({
+            "model": "sdxl/image",
+            "tool": "sdxl/image",
+            "model_key": "sdxl/image",
+            "positive_prompt": "probe",
+            "machine": machine,
+            "effective_priority": effective_priority,
+        })
+    }
+
+    #[test]
+    fn j6b_rejects_missing_placement_missing_priority_and_unrelated_old_log_event() {
+        // Reproduces Codex `j6b_probe.rs`: router reply omits `machine` and `effective_priority`.
+        let mut bare_response = json!({
+            "model": "sdxl/image",
+            "tool": "sdxl/image",
+            "model_key": "sdxl/image",
+            "positive_prompt": "probe",
+        });
+
+        // 1. No evidence + missing placement/priority -> MUST fail closed with empty observed fields.
+        let obs_none = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &json!({ "step": 1, "run_id": "new" }),
+            route_results: &[
+                ("request1", &bare_response, 15),
+                ("request2", &bare_response, 20),
+                ("request3", &bare_response, 10),
+            ],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: "",
+        });
+        assert!(obs_none.interactive_requests[0].executed_machine.is_empty());
+        assert!(obs_none.interactive_requests[0].effective_priority.is_empty());
+        assert_eq!(obs_none.preemption_events, 0);
+        let err_none = validate_j6b_preemption(&obs_none).unwrap_err().to_string();
+        assert!(err_none.contains("placement proof missing"), "got: {err_none}");
+
+        // 2. Unrelated old log text `old job=unrelated ack_yielded` -> MUST fail closed.
+        let obs_unrelated = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &json!({
+                "step": 1,
+                "run_id": "new",
+                "burst_started_utc": "2026-12-19T12:00:00Z",
+            }),
+            route_results: &[
+                ("request1", &bare_response, 15),
+                ("request2", &bare_response, 20),
+                ("request3", &bare_response, 10),
+            ],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: "old job=unrelated ack_yielded",
+        });
+        assert_eq!(obs_unrelated.preemption_events, 0);
+        assert!(!obs_unrelated.bg_job_paused_or_preempted);
+        assert!(validate_j6b_preemption(&obs_unrelated).is_err());
+
+        // Even WITH valid observed placement & effective_priority, `old job=unrelated ack_yielded`
+        // MUST still fail closed!
+        let valid_resp = observed_route_response("test-pod", "interactive");
+        let obs_unrelated_only = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &json!({
+                "step": 1,
+                "run_id": "new",
+                "burst_started_utc": "2026-12-19T12:00:00Z",
+            }),
+            route_results: &[
+                ("request1", &valid_resp, 15),
+                ("request2", &valid_resp, 20),
+                ("request3", &valid_resp, 10),
+            ],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: "old job=unrelated ack_yielded\n2026-12-19T12:00:02Z job=unrelated gang_step_stopped\n2026-12-19T12:00:03Z job=unrelated ack_yielded\n2026-12-19T12:00:04Z job=unrelated gang_resumed",
+        });
+        assert_eq!(obs_unrelated_only.preemption_events, 0);
+        let err_unrel = validate_j6b_preemption(&obs_unrelated_only)
+            .unwrap_err()
+            .to_string();
+        assert!(err_unrel.contains("preemption regression"), "got: {err_unrel}");
+
+        // 3. Explicit wrong machine -> MUST fail with placement violation.
+        bare_response["machine"] = json!("other");
+        let obs_wrong_machine = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &json!({ "step": 1, "run_id": "new" }),
+            route_results: &[
+                ("request1", &bare_response, 15),
+                ("request2", &bare_response, 20),
+                ("request3", &bare_response, 10),
+            ],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: "old job=unrelated ack_yielded",
+        });
+        assert_eq!(obs_wrong_machine.interactive_requests[0].executed_machine, "other");
+        let err_wrong = validate_j6b_preemption(&obs_wrong_machine)
+            .unwrap_err()
+            .to_string();
+        assert!(err_wrong.contains("placement violation"), "got: {err_wrong}");
+
+        // 4. Matching machine but missing effective_priority -> MUST fail closed.
+        let missing_prio_resp = json!({
+            "model": "sdxl/image",
+            "machine": "test-pod",
+        });
+        let full_post_burst_logs = concat!(
+            "2026-12-19T12:00:01Z INFO run_id=new event=gang_step_stopped step=2\n",
+            "2026-12-19T12:00:02Z INFO run_id=new event=ack_yielded freed_bytes=4294967296\n",
+            "2026-12-19T12:00:04Z INFO run_id=new event=gang_resumed step=2\n",
+        );
+        let obs_no_prio = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &json!({
+                "step": 2,
+                "run_id": "new",
+                "burst_started_utc": "2026-12-19T12:00:00Z",
+            }),
+            route_results: &[("request1", &missing_prio_resp, 15)],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: full_post_burst_logs,
+        });
+        assert!(obs_no_prio.interactive_requests[0].effective_priority.is_empty());
+        let err_prio = validate_j6b_preemption(&obs_no_prio)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_prio.contains("interactive priority proof missing"),
+            "got: {err_prio}"
+        );
+    }
+
+    #[test]
+    fn j6b_rejects_eta_only_stale_pre_burst_and_incomplete_lifecycle_events() {
+        let valid_resp = observed_route_response("test-pod", "interactive");
+        let bg_denoise = json!({
+            "step": 2,
+            "run_id": "bg-video-42",
+            "burst_started_utc": "2026-12-19T12:00:10Z",
+        });
+
+        // 1. ETA-only / uncorrelated GPU booleans in `machine_show` -> MUST fail closed.
+        let obs_eta_only = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[("request1", &valid_resp, 15)],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({
+                "status": {
+                    "gpus": [
+                        { "tier2_yield_eta_ms": 800, "preempted": true, "preempting": true }
+                    ]
+                }
+            }),
+            machine_logs: "2026-12-19T12:00:11Z INFO run_id=bg-video-42 tier2_yield_eta_ms=800",
+        });
+        assert_eq!(obs_eta_only.preemption_events, 0);
+        assert!(!obs_eta_only.bg_job_paused_or_preempted);
+        assert!(validate_j6b_preemption(&obs_eta_only).is_err());
+
+        // 2. Correlated events with timestamps BEFORE `burst_started_utc` (stale) -> MUST fail closed.
+        let stale_logs = concat!(
+            "2026-12-19T12:00:05Z INFO run_id=bg-video-42 event=gang_step_stopped step=1\n",
+            "2026-12-19T12:00:06Z INFO run_id=bg-video-42 event=ack_yielded\n",
+            "2026-12-19T12:00:09Z INFO run_id=bg-video-42 event=gang_resumed step=1\n",
+        );
+        let obs_stale = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[("request1", &valid_resp, 15)],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: stale_logs,
+        });
+        assert_eq!(obs_stale.preemption_events, 0);
+        assert!(validate_j6b_preemption(&obs_stale).is_err());
+
+        // 3. Pause + release WITHOUT resume -> MUST fail closed.
+        let no_resume_logs = concat!(
+            "2026-12-19T12:00:11Z INFO run_id=bg-video-42 event=gang_step_stopped step=2\n",
+            "2026-12-19T12:00:12Z INFO run_id=bg-video-42 event=ack_yielded\n",
+        );
+        let obs_no_resume = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[("request1", &valid_resp, 15)],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: no_resume_logs,
+        });
+        assert!(obs_no_resume.bg_job_paused_or_preempted);
+        assert!(obs_no_resume.bg_job_released);
+        assert!(!obs_no_resume.bg_job_resumed);
+        assert!(validate_j6b_preemption(&obs_no_resume).is_err());
+
+        // 4. Out-of-order (resume before pause/release) -> MUST fail closed.
+        let bad_order_logs = concat!(
+            "2026-12-19T12:00:11Z INFO run_id=bg-video-42 event=gang_resumed step=2\n",
+            "2026-12-19T12:00:12Z INFO run_id=bg-video-42 event=gang_step_stopped step=2\n",
+            "2026-12-19T12:00:13Z INFO run_id=bg-video-42 event=ack_yielded\n",
+        );
+        let obs_bad_order = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[("request1", &valid_resp, 15)],
+            interactive_burst_ms: 25,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: bad_order_logs,
+        });
+        assert!(!obs_bad_order.bg_job_resumed);
+        assert!(validate_j6b_preemption(&obs_bad_order).is_err());
+    }
+
+    #[test]
+    fn j6b_passes_with_observed_placement_priority_and_correlated_post_burst_pause_release_resume() {
+        let valid_resp = observed_route_response("test-pod", "interactive");
+        let bg_denoise = json!({
+            "step": 3,
+            "run_id": "bg-video-42",
+            "burst_started_utc": "2026-12-19T12:00:10Z",
+        });
+        let logs = concat!(
+            "2026-12-19T12:00:09Z INFO run_id=unrelated event=ack_yielded\n",
+            "2026-12-19T12:00:10.100Z INFO run_id=bg-video-42 event=gang_step_stopped step=3\n",
+            "2026-12-19T12:00:10.250Z INFO run_id=bg-video-42 event=ack_yielded freed_bytes=4294967296\n",
+            "2026-12-19T12:00:11.000Z INFO run_id=bg-video-42 event=gang_resumed step=3\n",
+        );
+
+        let obs = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[
+                ("request1", &valid_resp, 150),
+                ("request2", &valid_resp, 200),
+                ("request3", &valid_resp, 120),
+            ],
+            interactive_burst_ms: 250,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({}),
+            machine_logs: logs,
+        });
+        assert_eq!(obs.bg_job_id, "bg-video-42");
+        assert!(obs.bg_job_paused_or_preempted);
+        assert!(obs.bg_job_released);
+        assert!(obs.bg_job_resumed);
+        assert_eq!(obs.preemption_events, 3);
+        assert_eq!(obs.interactive_requests[0].executed_machine, "test-pod");
+        assert_eq!(obs.interactive_requests[0].effective_priority, "interactive");
+        validate_j6b_preemption(&obs).expect("correlated post-burst pause/release/resume must pass");
+
+        // Also verify structured `machine_show` `/status/preemption_events` path passes.
+        let obs_structured = extract_j6b_preemption_observation(&J6bExtractInput {
+            target_machine: "test-pod",
+            gpu_count: 2,
+            bg_denoise: &bg_denoise,
+            route_results: &[("request1", &valid_resp, 150)],
+            interactive_burst_ms: 150,
+            interactive_sla_ms: 1000,
+            machine_show: &json!({
+                "status": {
+                    "preemption_events": [
+                        { "run_id": "bg-video-42", "phase": "pause", "timestamp_utc": "2026-12-19T12:00:10.200Z" },
+                        { "run_id": "bg-video-42", "phase": "release", "timestamp_utc": "2026-12-19T12:00:10.400Z" },
+                        { "run_id": "bg-video-42", "phase": "resume", "timestamp_utc": "2026-12-19T12:00:10.900Z" }
+                    ]
+                }
+            }),
+            machine_logs: "",
+        });
+        assert_eq!(obs_structured.preemption_events, 3);
+        validate_j6b_preemption(&obs_structured)
+            .expect("structured post-burst pause/release/resume must pass");
     }
 }
