@@ -15,7 +15,7 @@
 //!   event ring buffer, cooperative cancellation & timeout propagating to active child runs, and
 //!   zero-trace child-run cleanup on exit.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -47,8 +47,8 @@ const MAX_RETAINED_WORKFLOWS: usize = 256;
 const MAX_EVENTS_PER_WORKFLOW: usize = 4096;
 /// Maximum actor-scoped memo index entries tracked in RAM per `WorkflowManager`.
 const MAX_WORKFLOW_MEMO_ENTRIES: usize = 1024;
-/// Bounded wait for a cancelled child run to settle before purging its artifacts.
-const CHILD_PURGE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Prefix shared by all workflow-owned artifact leases (`wf-pin:...`, `wf-out:...`).
+const WORKFLOW_LEASE_PREFIX: &str = "wf-";
 /// Default Cozy LLM package/entrypoint used by `llm-ask` and `rewrite`.
 const DEFAULT_LLM_TARGET: &str = "_/qwen3.6/ask";
 
@@ -476,6 +476,7 @@ struct EngineRunsDispatcher {
     runs: Arc<Runs>,
     actor: VerifiedActor,
     workflow_id: String,
+    boot_id: String,
     lease_nonce: String,
     memo_store: Arc<Mutex<WorkflowMemoStore>>,
     output_index: Mutex<WorkflowOutputIndex>,
@@ -492,10 +493,12 @@ impl EngineRunsDispatcher {
         workflow_id: String,
         memo_store: Arc<Mutex<WorkflowMemoStore>>,
     ) -> Self {
+        let boot_id = runs.workflows.boot_id.clone();
         Self {
             runs,
             actor,
             workflow_id,
+            boot_id,
             lease_nonce: crate::uuid::simple()[..8].to_owned(),
             memo_store,
             output_index: Mutex::new(WorkflowOutputIndex::default()),
@@ -526,7 +529,10 @@ impl EngineRunsDispatcher {
             return;
         }
         let actor_key = self.actor_lease_key();
-        let lease_id = format!("wf-{kind}:{}:{}:{hex}", self.workflow_id, self.lease_nonce);
+        let lease_id = format!(
+            "wf-{kind}:{}:{}:{}:{hex}",
+            self.boot_id, self.workflow_id, self.lease_nonce
+        );
         let now = now_ms();
         // Owner decision (2026-12-16): No TTL lease expiry clocks; workflow pins are explicitly
         // released when the workflow settles so settled intermediates become evictable under disk pressure.
@@ -1319,31 +1325,41 @@ impl WorkflowDispatcher for EngineRunsDispatcher {
         if !self.runs.service.engine.is_zero_trace() {
             return;
         }
-        // Ensure the child run has reached a terminal state before calling `purge_artifacts`.
-        let deadline = Instant::now() + CHILD_PURGE_WAIT_TIMEOUT;
+        let engine = &self.runs.service.engine;
+        let mut cancel_sent = false;
         loop {
-            match self.runs.state(self.actor, child_run_id) {
-                Ok(st) => {
-                    if matches!(st.state.as_str(), "succeeded" | "failed" | "canceled") {
-                        break;
-                    }
-                    let _ = self.runs.cancel(self.actor, child_run_id);
-                }
-                Err(e) if e.kind == Kind::NotFound => return,
-                Err(_) => break,
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        // Retry boundedly if custody finalization is still settling (409 conflict / busy).
-        for attempt in 0..10u32 {
+            // Capture Engine's activity epoch BEFORE checking/purging so any terminal transition
+            // (`Engine::finish` -> `notify_activity`) racing with our check wakes us immediately
+            // without a magic elapsed-time sleep/retry loop.
+            let epoch = engine.activity_epoch();
             match self.runs.purge_artifacts(self.actor, child_run_id) {
                 Ok(()) => return,
                 Err(e) if e.kind == Kind::NotFound => return,
-                Err(e) if e.kind == Kind::Conflict && attempt < 9 => {
-                    std::thread::sleep(Duration::from_millis(100));
+                Err(e) if e.kind == Kind::Conflict => {
+                    if !cancel_sent {
+                        cancel_sent = true;
+                        let _ = self.runs.cancel(self.actor, child_run_id);
+                        continue;
+                    }
+                    // Stop waiting cleanly if the sealed vault scope is closing/locked or the
+                    // activity cursor reached its terminal sentinel.
+                    if engine.sealed_vault().is_some()
+                        && !matches!(engine.active_scope(), Ok(scope) if !scope.is_closing())
+                    {
+                        return;
+                    }
+                    if epoch == u64::MAX {
+                        tracing::warn!(
+                            child_run = %child_run_id,
+                            code = %e.code,
+                            "workflow child run purge stopped before terminal settlement: {}",
+                            e.message
+                        );
+                        return;
+                    }
+                    if engine.wait_activity(epoch, None) == u64::MAX {
+                        return;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -1403,11 +1419,72 @@ impl WorkflowRecord {
     }
 }
 
+/// Returns true iff `lease_id` is a `wf-pin:` / `wf-out:` lease created by this Engine boot.
+fn is_current_boot_workflow_lease(lease_id: &str, boot_id: &str) -> bool {
+    lease_id
+        .strip_prefix("wf-pin:")
+        .or_else(|| lease_id.strip_prefix("wf-out:"))
+        .and_then(|rest| rest.strip_prefix(boot_id))
+        .is_some_and(|rest| rest.starts_with(':'))
+}
+
+/// Reads all persisted `wf-*` `(lease_id, actor)` rows from the active journal scope without
+/// touching non-workflow client leases (`lease-*`).
+fn list_workflow_leases_in_current_scope(
+    engine: &crate::execution::Engine,
+) -> std::io::Result<Vec<(String, String)>> {
+    let query_conn = |conn: &rusqlite::Connection| -> std::io::Result<Vec<(String, String)>> {
+        let mut stmt = conn
+            .prepare("SELECT id, actor FROM artifact_leases WHERE id GLOB 'wf-*'")
+            .map_err(std::io::Error::other)?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(std::io::Error::other)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(std::io::Error::other)
+    };
+
+    if engine.sealed_vault().is_some() {
+        let snapshot: zeroize::Zeroizing<Vec<u8>> = engine.with_journal_coalesced(|j| {
+            let data = j.serialize_db()?;
+            Ok(zeroize::Zeroizing::new(data.to_vec()))
+        })?;
+        let mut conn = rusqlite::Connection::open_in_memory().map_err(std::io::Error::other)?;
+        conn.deserialize_read_exact(
+            rusqlite::MAIN_DB,
+            std::io::Cursor::new(snapshot.as_slice()),
+            snapshot.len(),
+            false,
+        )
+        .map_err(std::io::Error::other)?;
+        conn.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA query_only=ON;")
+            .map_err(std::io::Error::other)?;
+        return query_conn(&conn);
+    }
+
+    let journal_path = engine.run_data_root().join("executions.sqlite3");
+    if !journal_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = rusqlite::Connection::open(&journal_path).map_err(std::io::Error::other)?;
+    conn.execute_batch("PRAGMA query_only=ON;")
+        .map_err(std::io::Error::other)?;
+    query_conn(&conn)
+}
+
 /// Manager owning all active and recent detached `.wasm` workflows in RAM.
 pub(crate) struct WorkflowManager {
     inner: Mutex<WorkflowStore>,
     memo_store: Arc<Mutex<WorkflowMemoStore>>,
     limits: WorkflowLimits,
+    /// Unique per-Engine-boot token embedded in `wf-pin:` / `wf-out:` lease IDs so startup and
+    /// sealed-scope unlock sweeps release only orphaned leases from earlier crashed sessions.
+    boot_id: String,
+    /// Scopes (`None` for unencrypted local journal, `Some(scope_id)` for sealed vault scopes)
+    /// whose pre-boot orphaned `wf-*` leases have already been swept in this Engine session.
+    swept_scopes: Mutex<HashSet<Option<String>>>,
 }
 
 #[derive(Default)]
@@ -1500,7 +1577,108 @@ impl WorkflowManager {
             inner: Mutex::new(WorkflowStore::default()),
             memo_store: Arc::new(Mutex::new(WorkflowMemoStore::default())),
             limits,
+            boot_id: crate::uuid::simple()[..8].to_owned(),
+            swept_scopes: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// True iff `engine` currently has at least one accessible scope whose pre-boot orphaned
+    /// `wf-*` leases have not yet been swept in this Engine session.
+    pub(crate) fn has_unswept_scopes(&self, engine: &crate::execution::Engine) -> bool {
+        let swept = self.swept_scopes.lock().unwrap_or_else(|e| e.into_inner());
+        engine
+            .dispatch_scopes()
+            .into_iter()
+            .any(|scope| !swept.contains(&scope))
+    }
+
+    /// Sweeps orphaned `wf-*` artifact leases left behind by a prior crashed Engine session in
+    /// every currently accessible scope (`[None]` on unencrypted hosts, or every unlocked sealed
+    /// vault scope on zero-trace rentals). Live leases created by this Engine boot and all
+    /// non-workflow client leases (`lease-*`) are preserved untouched.
+    pub(crate) fn sweep_stale_leases(
+        &self,
+        engine: &crate::execution::Engine,
+    ) -> std::io::Result<usize> {
+        let mut total_swept = 0usize;
+        for scope in engine.dispatch_scopes() {
+            match self.sweep_stale_leases_for_scope(engine, scope.as_deref()) {
+                Ok(n) => total_swept += n,
+                Err(err) if crate::sealed_vault::downcast_locked(&err).is_some() => continue,
+                Err(err) => {
+                    tracing::warn!(
+                        scope = ?scope,
+                        "stale workflow lease sweep failed for scope: {err}"
+                    );
+                }
+            }
+        }
+        Ok(total_swept)
+    }
+
+    /// Sweeps orphaned `wf-*` artifact leases from earlier Engine sessions in a single `scope`
+    /// (idempotent per scope per Engine boot).
+    pub(crate) fn sweep_stale_leases_for_scope(
+        &self,
+        engine: &crate::execution::Engine,
+        scope: Option<&str>,
+    ) -> std::io::Result<usize> {
+        let scope_key = scope.map(str::to_owned);
+        if self
+            .swept_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&scope_key)
+        {
+            return Ok(0);
+        }
+        let (swept, all_ok) = crate::sealed_vault::within_scope_opt(scope, || -> std::io::Result<(usize, bool)> {
+            let candidates = list_workflow_leases_in_current_scope(engine)?;
+            let mut swept = 0usize;
+            let mut all_ok = true;
+            for (lease_id, actor_key) in candidates {
+                if !lease_id.starts_with(WORKFLOW_LEASE_PREFIX)
+                    || is_current_boot_workflow_lease(&lease_id, &self.boot_id)
+                {
+                    continue;
+                }
+                match engine.release_artifact_lease(&actor_key, &lease_id) {
+                    Ok(crate::journal::DeleteLeaseOutcome::Deleted { .. }) => {
+                        swept += 1;
+                    }
+                    Ok(crate::journal::DeleteLeaseOutcome::NotFound) => {}
+                    Ok(crate::journal::DeleteLeaseOutcome::Forbidden) => {
+                        tracing::warn!(
+                            lease_id = %lease_id,
+                            "stale workflow lease sweep returned forbidden"
+                        );
+                    }
+                    Err(err) => {
+                        all_ok = false;
+                        tracing::warn!(
+                            lease_id = %lease_id,
+                            "stale workflow lease sweep release failed: {err}"
+                        );
+                    }
+                }
+            }
+            Ok((swept, all_ok))
+        })?;
+        if all_ok {
+            self.swept_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(scope_key);
+        }
+        if swept > 0 {
+            tracing::info!(
+                swept,
+                scope = ?scope,
+                "swept orphaned workflow artifact leases from prior Engine session"
+            );
+            crate::reclaim::wake_all();
+        }
+        Ok(swept)
     }
 
     /// Launch a detached `.wasm` workflow wired to Engine's own `Runs` service, holding
@@ -1512,6 +1690,13 @@ impl WorkflowManager {
         mut request: WorkflowRequest,
         admission: Option<Admission>,
     ) -> Result<WorkflowState, Error> {
+        let scope = crate::sealed_vault::current_scope();
+        if let Err(err) = self.sweep_stale_leases_for_scope(&runs.service.engine, scope.as_deref()) {
+            tracing::warn!(
+                scope = ?scope,
+                "workflow pre-launch stale lease sweep failed: {err}"
+            );
+        }
         let id = resolve_workflow_id(&request.id)?;
         request.id = id.clone();
         let dispatcher: Arc<dyn WorkflowDispatcher> = Arc::new(EngineRunsDispatcher::new(
@@ -4480,5 +4665,459 @@ mod tests {
         assert_eq!(backend.read_artifact_bytes(&prior_ref, 4096).expect("memo-hit read"), payload_bytes);
         assert_eq!(backend.emit_output("hero", &prior_ref).expect("memo-hit emit"), prior_ref);
         assert_eq!(backend.read_artifact_bytes(&format!("run:{foreign_child}/outputs/image"), 4096).unwrap_err().code, "unauthorized_artifact");
+    }
+
+    #[test]
+    fn orphaned_workflow_leases_from_crashed_engine_are_swept_on_restart_in_sealed_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[73u8; 32]).unwrap();
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().actor_bytes(),
+            owner: false,
+        };
+        let owner = actor_id(actor_a);
+        let actor_key = crate::private_io::resource_key(&owner);
+        let scope_id = "scratch:11223344556677881122334455667788";
+        let scope_key = [0x42u8; 32];
+
+        let pin_bytes = b"\x89PNG\r\n\x1a\norphaned-wf-pin";
+        let pin_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(pin_bytes));
+        let pin_digest = format!("sha256:{pin_hex}");
+        let pin_obj = tensorfs::format::ObjectRef {
+            sha256: pin_hex.clone(),
+            length: pin_bytes.len() as u64,
+        };
+
+        let out_bytes = b"\x89PNG\r\n\x1a\norphaned-wf-out";
+        let out_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(out_bytes));
+        let out_digest = format!("sha256:{out_hex}");
+
+        let client_bytes = b"\x89PNG\r\n\x1a\nclient-leased-keep";
+        let client_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(client_bytes));
+        let client_digest = format!("sha256:{client_hex}");
+        let client_obj = tensorfs::format::ObjectRef {
+            sha256: client_hex.clone(),
+            length: client_bytes.len() as u64,
+        };
+
+        let legacy_lease_id = format!("wf-pin:legacy-wf:deadbeef:{pin_hex}");
+        let client_lease_id = "lease-client-keep-1";
+
+        // Boot #1: workflow pins objects and Engine crashes/restarts without releasing wf-* leases.
+        let (pin_lease_id, out_lease_id) = {
+            let keys1 = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+            let (identity1, runs1) =
+                test_runs_and_identity_mode(dir.path(), "wf-crash-boot", keys1, true);
+            runs1
+                .service
+                .engine
+                .sealed_vault()
+                .unwrap()
+                .unlock_scope(scope_id, scope_key, &owner)
+                .unwrap();
+
+            let lease_ids = crate::sealed_vault::within_scope(scope_id.to_owned(), || {
+                runs1.objects.carried(&owner, &pin_digest, pin_bytes).unwrap();
+                runs1.objects.carried(&owner, &out_digest, out_bytes).unwrap();
+                runs1
+                    .objects
+                    .carried(&owner, &client_digest, client_bytes)
+                    .unwrap();
+
+                let dispatcher1 = EngineRunsDispatcher::new(
+                    Arc::clone(&runs1),
+                    actor_a,
+                    "wf-crashed-1".into(),
+                    Arc::new(Mutex::new(WorkflowMemoStore::default())),
+                );
+                dispatcher1.pin_active_object(&pin_hex, pin_bytes.len() as u64);
+                dispatcher1.pin_final_object(&out_hex, out_bytes.len() as u64);
+                let pin_id = dispatcher1
+                    .pin_leases
+                    .lock()
+                    .unwrap()
+                    .get(&pin_hex)
+                    .unwrap()
+                    .clone();
+                let out_id = dispatcher1
+                    .out_leases
+                    .lock()
+                    .unwrap()
+                    .get(&out_hex)
+                    .unwrap()
+                    .clone();
+
+                // Also persist a pre-boot-token legacy `wf-pin:` lease and a non-workflow client lease.
+                let now = now_ms();
+                runs1
+                    .service
+                    .engine
+                    .with_journal(|j| {
+                        j.create_artifact_lease(&legacy_lease_id, &actor_key, &pin_obj, i64::MAX, now)
+                    })
+                    .unwrap();
+                runs1
+                    .service
+                    .engine
+                    .with_journal(|j| {
+                        j.create_artifact_lease(client_lease_id, &actor_key, &client_obj, i64::MAX, now)
+                    })
+                    .unwrap();
+
+                (pin_id, out_id)
+            });
+
+            // Simulate crash/restart without calling `release_pin_leases` or `release_all_leases`.
+            runs1.service.force_stop().unwrap();
+            drop(runs1);
+            drop(identity1);
+            lease_ids
+        };
+
+        // Boot #2: fresh Engine & WorkflowManager unlock the scope and sweep stale wf-* leases.
+        let keys2 = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (_identity2, runs2) =
+            test_runs_and_identity_mode(dir.path(), "wf-crash-boot", keys2, true);
+        runs2
+            .service
+            .engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, scope_key, &owner)
+            .unwrap();
+
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
+            // Confirm all three orphaned Boot #1 workflow leases survived restart in `journal.czvb1`.
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&pin_lease_id))
+                .unwrap()
+                .is_some());
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&out_lease_id))
+                .unwrap()
+                .is_some());
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&legacy_lease_id))
+                .unwrap()
+                .is_some());
+
+            // Create a live Boot #2 workflow lease BEFORE sweeping to prove current-boot pins are safe.
+            let live_bytes = b"\x89PNG\r\n\x1a\nlive-boot2-pin";
+            let live_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(live_bytes));
+            let live_digest = format!("sha256:{live_hex}");
+            runs2
+                .objects
+                .carried(&owner, &live_digest, live_bytes)
+                .unwrap();
+            let dispatcher2 = EngineRunsDispatcher::new(
+                Arc::clone(&runs2),
+                actor_a,
+                "wf-live-2".into(),
+                Arc::new(Mutex::new(WorkflowMemoStore::default())),
+            );
+            dispatcher2.pin_active_object(&live_hex, live_bytes.len() as u64);
+            let live_lease_id = dispatcher2
+                .pin_leases
+                .lock()
+                .unwrap()
+                .get(&live_hex)
+                .unwrap()
+                .clone();
+
+            assert!(runs2.workflows.has_unswept_scopes(&runs2.service.engine));
+            let swept = runs2
+                .workflows
+                .sweep_stale_leases(&runs2.service.engine)
+                .unwrap();
+            assert_eq!(swept, 3, "must sweep all 3 orphaned Boot #1 workflow leases");
+            assert!(!runs2.workflows.has_unswept_scopes(&runs2.service.engine));
+            assert_eq!(
+                runs2
+                    .workflows
+                    .sweep_stale_leases(&runs2.service.engine)
+                    .unwrap(),
+                0,
+                "repeat sweep must be an idempotent no-op"
+            );
+
+            // Orphaned workflow leases and their unreferenced blobs are gone.
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&pin_lease_id))
+                .unwrap()
+                .is_none());
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&out_lease_id))
+                .unwrap()
+                .is_none());
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&legacy_lease_id))
+                .unwrap()
+                .is_none());
+            assert!(runs2.objects.stat(&owner, &pin_digest).unwrap().is_none());
+            assert!(runs2.objects.stat(&owner, &out_digest).unwrap().is_none());
+
+            // Non-workflow client lease and current-boot live workflow lease remain intact.
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(client_lease_id))
+                .unwrap()
+                .is_some());
+            assert!(runs2.objects.stat(&owner, &client_digest).unwrap().is_some());
+            assert!(runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&live_lease_id))
+                .unwrap()
+                .is_some());
+            assert!(runs2.objects.stat(&owner, &live_digest).unwrap().is_some());
+        });
+
+        runs2.service.force_stop().unwrap();
+    }
+
+    #[test]
+    fn wire_runs_sweeps_orphaned_workflow_leases_on_unencrypted_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        let generations = engine_dir.join("generations");
+        let store_dir = dir.path().join("store");
+        std::fs::create_dir_all(&generations).unwrap();
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[75u8; 32]).unwrap();
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().actor_bytes(),
+            owner: false,
+        };
+        let owner = actor_id(actor_a);
+        let actor_key = crate::private_io::resource_key(&owner);
+
+        let wf_bytes = b"orphaned-local-wf-pin";
+        let wf_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(wf_bytes));
+        let wf_digest = format!("sha256:{wf_hex}");
+        let wf_obj = tensorfs::format::ObjectRef {
+            sha256: wf_hex.clone(),
+            length: wf_bytes.len() as u64,
+        };
+
+        let keep_bytes = b"client-local-lease";
+        let keep_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(keep_bytes));
+        let keep_digest = format!("sha256:{keep_hex}");
+        let keep_obj = tensorfs::format::ObjectRef {
+            sha256: keep_hex.clone(),
+            length: keep_bytes.len() as u64,
+        };
+
+        let stale_wf_lease = format!("wf-pin:crashed0:wf-old:deadbeef:{wf_hex}");
+        let keep_client_lease = "lease-client-keep-2";
+
+        {
+            let store1 = crate::storage::open(&store_dir).unwrap();
+            let service1 = crate::service::Service::open_with_zero_trace(
+                &engine_dir,
+                &generations,
+                1,
+                store1,
+                false,
+                false,
+            )
+            .unwrap();
+            let objects1 = crate::objects::Objects::new(service1.engine.clone());
+            objects1.carried(&owner, &wf_digest, wf_bytes).unwrap();
+            objects1.carried(&owner, &keep_digest, keep_bytes).unwrap();
+            let now = now_ms();
+            service1
+                .engine
+                .with_journal(|j| {
+                    j.create_artifact_lease(&stale_wf_lease, &actor_key, &wf_obj, i64::MAX, now)
+                })
+                .unwrap();
+            service1
+                .engine
+                .with_journal(|j| {
+                    j.create_artifact_lease(keep_client_lease, &actor_key, &keep_obj, i64::MAX, now)
+                })
+                .unwrap();
+            service1.force_stop().unwrap();
+        }
+
+        // Boot #2 via `serve::wire_runs` automatically sweeps orphaned `wf-*` leases at startup.
+        let store2 = crate::storage::open(&store_dir).unwrap();
+        let origin2 = crate::origin::Machine::new(store2.clone(), None).unwrap();
+        let service2 = crate::service::Service::open_with_zero_trace(
+            &engine_dir,
+            &generations,
+            1,
+            store2,
+            false,
+            false,
+        )
+        .unwrap();
+        let runs2 = crate::serve::wire_runs(&origin2, &service2, None).unwrap();
+
+        assert!(
+            runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(&stale_wf_lease))
+                .unwrap()
+                .is_none(),
+            "wire_runs startup sweep must delete orphaned wf-* lease"
+        );
+        assert!(
+            runs2
+                .service
+                .engine
+                .read_journal(|j| j.get_artifact_lease(keep_client_lease))
+                .unwrap()
+                .is_some(),
+            "wire_runs startup sweep must preserve non-workflow client leases"
+        );
+
+        runs2.service.force_stop().unwrap();
+    }
+
+    #[test]
+    fn purge_child_run_waits_for_terminal_activity_notification_and_purges() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = api::machine::capability::MlDsa65Keypair::from_seed(&[74u8; 32]).unwrap();
+        let keys = crate::api::auth::Keys::fixed(vec![key_a.verifying_key()]);
+        let (_identity, runs) =
+            test_runs_and_identity_mode(dir.path(), "wf-purge-wait-worker", keys, true);
+        let actor_a = VerifiedActor {
+            public_key: key_a.verifying_key().actor_bytes(),
+            owner: false,
+        };
+        let owner = actor_id(actor_a);
+        let scope_id = "scratch:abcdef0123456789abcdef0123456789";
+        runs.service
+            .engine
+            .sealed_vault()
+            .unwrap()
+            .unlock_scope(scope_id, [0x55u8; 32], &owner)
+            .unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        crate::sealed_vault::within_scope(scope_id.to_owned(), || {
+            let input_bytes = b"\x89PNG\r\n\x1a\npurge-wait-input";
+            let input_hex = tensorfs::sha256::hex(&tensorfs::sha256::digest(input_bytes));
+            let input_digest = format!("sha256:{input_hex}");
+            let input_obj = tensorfs::format::ObjectRef {
+                sha256: input_hex.clone(),
+                length: input_bytes.len() as u64,
+            };
+            runs.objects
+                .carried(&owner, &input_digest, input_bytes)
+                .unwrap();
+
+            let child_req_id = "wf-purge-active-child-1";
+            let req_digest = format!(
+                "sha256:{}",
+                tensorfs::sha256::hex(&tensorfs::sha256::digest(child_req_id.as_bytes()))
+            );
+            let invocation = crate::journal::Invocation {
+                package: "test/pkg".into(),
+                entrypoint: "generate".into(),
+                inputs: vec![crate::journal::InputFile {
+                    input_id: "image".into(),
+                    digest: input_digest.clone(),
+                    length: input_bytes.len() as u64,
+                    media_type: "image/png".into(),
+                    order: 0,
+                }],
+                ..Default::default()
+            };
+            let accepting = crate::journal::Accepting {
+                id: child_req_id,
+                digest: &req_digest,
+                invocation: invocation.clone(),
+                objects: std::slice::from_ref(&input_obj),
+                spec: b"{}",
+            };
+            let (record, created) = runs
+                .service
+                .engine
+                .accept_runs(&owner, vec![accepting], false)
+                .unwrap()
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            assert!(created);
+            let exec_id = record.id;
+            // Transition the accepted run out of `PREPARING` (clearing acceptance ownership in
+            // `engine.owned`) so `dispatch_managed` can claim and supervise it.
+            runs.service
+                .engine
+                .bind_prepared(
+                    &exec_id,
+                    invocation,
+                    "",
+                    crate::journal::CallMemo::default(),
+                    None,
+                )
+                .unwrap();
+
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let cancel_seen = Arc::new(AtomicBool::new(false));
+            let cancel_seen_bg = Arc::clone(&cancel_seen);
+            assert!(runs
+                .service
+                .engine
+                .dispatch_managed(&exec_id, 0, move |engine, id| {
+                    let _ = started_tx.send(());
+                    loop {
+                        let epoch = engine.activity_epoch();
+                        if engine.is_canceled(&id) {
+                            cancel_seen_bg.store(true, Ordering::Release);
+                            // Brief settle delay so `purge_child_run` genuinely blocks on
+                            // `wait_activity` and wakes on `finish_stopped`'s `notify_activity`.
+                            std::thread::sleep(Duration::from_millis(50));
+                            engine.finish_stopped(&id)?;
+                            let _ = done_tx.send(());
+                            return Ok(());
+                        }
+                        if engine.wait_activity(epoch, None) == u64::MAX {
+                            let _ = done_tx.send(());
+                            return Ok(());
+                        }
+                    }
+                })
+                .unwrap());
+
+            started_rx.recv().unwrap();
+
+            let dispatcher = EngineRunsDispatcher::new(
+                Arc::clone(&runs),
+                actor_a,
+                "wf-purge-wait".into(),
+                Arc::new(Mutex::new(WorkflowMemoStore::default())),
+            );
+            dispatcher.purge_child_run(child_req_id);
+
+            assert!(
+                cancel_seen.load(Ordering::Acquire),
+                "purge_child_run must cancel active child run and wait for terminal notification"
+            );
+            let state_err = runs.state(actor_a, child_req_id).unwrap_err();
+            assert_eq!(state_err.kind, Kind::NotFound);
+            assert!(runs.objects.stat(&owner, &input_digest).unwrap().is_none());
+        });
+
+        let _ = done_rx.recv();
+        runs.service.force_stop().unwrap();
     }
 }

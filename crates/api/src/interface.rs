@@ -1,4 +1,4 @@
-//! A package's interface (`cozy.package.interface/1`), as the Runtime describes it: the one place
+//! A package's manifest (`cozy.package/1`), as the Runtime describes it: the one place
 //! every Rust reader spells its paths. Each accessor is tolerant: a member absent, null or of
 //! another shape reads as absent, so no reader refuses a member it does not use.
 use std::collections::BTreeMap;
@@ -249,17 +249,12 @@ pub(crate) fn or_default<'de, D: Deserializer<'de>, T: Default + Deserialize<'de
     Option::<T>::deserialize(d).map(Option::unwrap_or_default)
 }
 
-/// Its invocable declaration (module, export, defaults, …), or the canonical `cozy.package/1`
-/// function object itself when flat `module`/`memoize` metadata is declared directly on it.
+/// Canonical `cozy.package/1` flat function declaration (`module`, `export`, `memoize`, …).
+///
+/// Legacy nested `invocable` blocks were retired (`PackageManifest::validate_for_publish` rejects
+/// `"invocable"`), so this accessor reads flat metadata directly on `entry`.
 pub fn invocable(entry: &Value) -> &Value {
-    let legacy = &entry["invocable"];
-    if legacy.is_object() {
-        legacy
-    } else if entry["module"].is_string() {
-        entry
-    } else {
-        legacy
-    }
+    entry
 }
 
 /// Its Files parameter (`assets`), which a caller fills through `call(..., assets=...)`.
@@ -667,7 +662,9 @@ impl PartialEq for Struct {
 }
 
 impl Interface {
-    /// Reads a card's `manifest` (`cozy.package/1`) or legacy `package_interface` (`cozy.package.interface/1`).
+    /// Reads a card's `manifest` (`cozy.package/1`), or a cached pre-`cozy.package/1`
+    /// `package_interface` (`cozy.package.interface/1`) retained only so `hub::cards` can parse
+    /// older cached cards and refuse letting them override embedded `cozy.package/1` builtins.
     /// Only a document that is neither refuses.
     pub fn parse(document: &Value) -> Result<Self, String> {
         let format = format(document);
@@ -949,5 +946,44 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
 /// A string, else empty: text for people never makes a callable unreadable.
 fn text<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     Ok(Value::deserialize(d)?.as_str().unwrap_or_default().to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn invocable_reads_canonical_flat_fields_and_ignores_retired_invocable_block() {
+        let canonical = json!({
+            "name": "generate",
+            "module": "flux2",
+            "export": "generate",
+            "memoize": true
+        });
+        assert_eq!(invocable(&canonical), &canonical);
+        assert_eq!(callable(&canonical), Some(("flux2", "generate")));
+        assert!(memoized(&canonical));
+
+        let canonical_implicit_export = json!({
+            "name": "edit",
+            "module": "flux2"
+        });
+        assert_eq!(callable(&canonical_implicit_export), Some(("flux2", "edit")));
+        assert!(!memoized(&canonical_implicit_export));
+
+        // Retired nested `invocable` blocks must no longer be read.
+        let retired_nested = json!({
+            "name": "apply",
+            "invocable": {
+                "module": "demo",
+                "export": "apply",
+                "memoize": true
+            }
+        });
+        assert_eq!(invocable(&retired_nested), &retired_nested);
+        assert_eq!(callable(&retired_nested), None);
+        assert!(!memoized(&retired_nested));
+    }
 }
 
