@@ -1,7 +1,7 @@
 //! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **`HiDream-O1-Image`**
 //! (`_/hidream-o1`, `cr-407` Wave 2B).
 //!
-//! Single-source-of-truth schema flattened directly from
+//! Typed inputs come directly from
 //! [`cozy_model_catalog::models::hidream_o1`], compiled under `#![forbid(unsafe_code)]`,
 //! `#![deny(unused_variables)]`, and `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every
 //! advertised field is guaranteed to be consumed.
@@ -16,12 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::hidream_o1::{
-    GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields,
+    GenerateInput, GenerateInputFields, GenerateTurboInputFields,
     SPEC as HIDREAM_O1_SPEC,
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, PromptInput,
-    StagedInputs, StagedMedia,
+    PromptReference, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, ModelWorkload};
@@ -32,14 +32,13 @@ use strassen::graph_cache::GraphKey;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::media::{ImageOutputFormat, encode_image_rgb};
 use strassen_media::image::RgbImage;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, WeightSlots,
+    NormalizedModelPlugin, Result, RunCtx, WeightSlots, decode_staged_image_rgb, emit_rgb8_image,
 };
 #[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
+use strassen_model::load_checkpoint_tokenizer;
 
 #[cfg(feature = "cuda")]
 use crate::config::{HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME};
@@ -56,25 +55,10 @@ use crate::pipeline::{
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-// ============================================================================
-// Temporary Compatibility Wrapper (`generate_turbo`)
-// ============================================================================
-
-/// Wire input contract for `hidream-o1/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-///
-/// Retains `steps` solely for the legacy `crates/cozy-runtime/src/server.rs:12746` smoke test;
-/// Engine strips `steps` on `generate_turbo` per catalog.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler."
-)]
-pub struct HiDreamGenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-}
+pub use cozy_model_catalog::models::hidream_o1::{
+    GenerateTurboInput as HiDreamGenerateTurboInputs,
+    GenerateTurboInputFields as HiDreamGenerateTurboInputsFields,
+};
 
 // ============================================================================
 // Normalized Internal Request & Placed Reference Parsing
@@ -112,19 +96,6 @@ struct NormalizedHiDreamRequest {
     turbo: bool,
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
 fn parse_box_slice(coords: &[f64], field: &str) -> Result<NormalizedBox> {
     if coords.len() != 4 {
         return Err(ModelError::InvalidInput(format!(
@@ -144,129 +115,72 @@ fn parse_box_slice(coords: &[f64], field: &str) -> Result<NormalizedBox> {
     Ok(b)
 }
 
-fn parse_box_value(val: &Value, field: &str) -> Result<Option<NormalizedBox>> {
-    if val.is_null() {
-        return Ok(None);
-    }
-    let arr = val.as_array().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "`{field}` must be a 4-element [x0, y0, x1, y1] array"
-        ))
-    })?;
-    let mut coords = Vec::with_capacity(arr.len());
-    for (i, v) in arr.iter().enumerate() {
-        let f = v.as_f64().ok_or_else(|| {
-            ModelError::InvalidInput(format!("`{field}[{i}]` must be a finite number"))
-        })?;
-        coords.push(f);
-    }
-    Ok(Some(parse_box_slice(&coords, field)?))
-}
-
-fn parse_direct_pictures(
-    raw: Vec<Value>,
-    field_prefix: &str,
-) -> Result<(Vec<PreparedPicture>, bool)> {
-    let mut out = Vec::with_capacity(raw.len().min(HIDREAM_O1_MAX_PICTURES));
-    let mut edit_idx: Option<usize> = None;
-    for (i, item) in raw.into_iter().take(HIDREAM_O1_MAX_PICTURES).enumerate() {
-        let field = format!("{field_prefix}.{i}");
-        let img_placeholder = format!("{field_prefix}.{i}.image");
-        let (name, is_edit, box_norm, media) = match item {
-            Value::Object(mut obj) => {
-                let role_str = match obj.remove("role") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s),
-                    Some(_) => {
-                        return Err(ModelError::InvalidInput(format!(
-                            "`{field}.role` must be a string (`reference` or `edit`)"
-                        )));
-                    }
-                };
-                let is_edit =
-                    parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-                let name = obj
-                    .remove("name")
-                    .or_else(|| obj.remove("key"))
-                    .and_then(|v| match v {
-                        Value::String(s) => Some(s),
-                        _ => None,
-                    })
-                    .unwrap_or_default();
-                let box_norm = match obj.remove("box") {
-                    Some(bv) => parse_box_value(&bv, &format!("{field}.box"))?,
-                    None => None,
-                };
-                let media = if let Some(img_val) = obj.remove("image").filter(|v| !v.is_null()) {
-                    StagedMedia::from_wire_value(&img_placeholder, img_val)?
-                } else if obj.is_empty() {
-                    StagedMedia::new(img_placeholder.clone())?
-                } else {
-                    StagedMedia::from_wire_value(&img_placeholder, Value::Object(obj))?
-                };
-                (name, is_edit, box_norm, media)
-            }
-            other => {
-                let media = StagedMedia::from_wire_value(&field, other)?;
-                (String::new(), false, None, media)
-            }
-        };
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
+fn direct_picture((i, item): (usize, Value)) -> Result<PromptReference> {
+    let field = format!("pictures.{i}");
+    let mut name = String::new();
+    let mut role = None;
+    let mut placement_box = None;
+    let media = if let Value::Object(mut obj) = item {
+        name = obj
+            .remove("name")
+            .or_else(|| obj.remove("key"))
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        role = serde_json::from_value(obj.remove("role").unwrap_or(Value::Null))
+            .map_err(|e| ModelError::InvalidInput(format!("{field}.role: {e}")))?;
+        placement_box = serde_json::from_value(obj.remove("box").unwrap_or(Value::Null))
+            .map_err(|e| ModelError::InvalidInput(format!("{field}.box: {e}")))?;
+        // Bind the original input index before promoting the primary edit.
+        let id = format!("{field}.image");
+        match obj.remove("image").filter(|v| !v.is_null()) {
+            Some(image) => StagedMedia::from_wire_value(&id, image)?,
+            None if obj.is_empty() => StagedMedia::new(id)?,
+            None => StagedMedia::from_wire_value(&id, Value::Object(obj))?,
         }
-        out.push(PreparedPicture {
-            name,
-            media,
-            is_edit,
-            box_norm,
-            alt_staged_ids: Vec::new(),
-        });
-    }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
     } else {
-        false
+        StagedMedia::from_wire_value(&field, item)?
     };
-    Ok((out, has_edit))
+    Ok(PromptReference {
+        name,
+        media,
+        role,
+        placement_box,
+        description: None,
+    })
 }
 
-fn parse_prompt_pictures(
-    prompt: PromptInput,
-    used_instructions_key: bool,
+#[derive(Clone, Copy, PartialEq)]
+enum PictureSource {
+    Prompt,
+    Instructions,
+    Pictures,
+}
+
+fn parse_pictures(
+    mut prompt: PromptInput,
+    source: PictureSource,
 ) -> Result<(String, Vec<PreparedPicture>, bool)> {
-    let mut out = Vec::with_capacity(prompt.references.len().min(HIDREAM_O1_MAX_PICTURES));
-    let mut edit_idx: Option<usize> = None;
-    for r in prompt.references.into_iter().take(HIDREAM_O1_MAX_PICTURES) {
-        if r.media.kind().is_some_and(|k| k != MediaKind::Image) {
-            continue;
-        }
-        let is_edit = parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
+    prompt.references.truncate(HIDREAM_O1_MAX_PICTURES);
+    if source != PictureSource::Pictures {
+        prompt
+            .references
+            .retain(|r| r.media.kind().is_none_or(|k| k == MediaKind::Image));
+    }
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    let mut out = Vec::with_capacity(prompt.references.len());
+    for (i, r) in prompt.references.into_iter().enumerate() {
+        let is_edit = has_edit && i == 0;
         let box_norm = match r.placement_box {
             Some(ref coords) => Some(parse_box_slice(coords, "prompt.references.box")?),
             None => None,
         };
         let mut alt_staged_ids = Vec::new();
         let id = r.media.id();
-        if let Some(prefix) = id.strip_suffix(".file") {
+        if source != PictureSource::Pictures
+            && let Some(prefix) = id.strip_suffix(".file")
+        {
             alt_staged_ids.push(format!("{prefix}.image"));
-            if used_instructions_key
+            if source == PictureSource::Instructions
                 && let Some(tail) = prefix.strip_prefix("prompt.references.")
             {
                 alt_staged_ids.push(format!("instructions.references.{tail}.file"));
@@ -281,15 +195,6 @@ fn parse_prompt_pictures(
             alt_staged_ids,
         });
     }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
     Ok((prompt.text, out, has_edit))
 }
 
@@ -309,12 +214,16 @@ fn finalize_normalized_request(
     turbo: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let (prompt_text, prompt_pics, prompt_has_edit) =
-        parse_prompt_pictures(prompt_input, used_instructions_key)?;
-    let (pictures, has_edit_target) = if !direct_pictures.is_empty() {
-        parse_direct_pictures(direct_pictures, "pictures")?
-    } else {
+    let source = if used_instructions_key { PictureSource::Instructions } else { PictureSource::Prompt };
+    let (prompt_text, prompt_pics, prompt_has_edit) = parse_pictures(prompt_input, source)?;
+    let (pictures, has_edit_target) = if direct_pictures.is_empty() {
         (prompt_pics, prompt_has_edit)
+    } else {
+        let references = direct_pictures.into_iter().take(HIDREAM_O1_MAX_PICTURES)
+            .enumerate().map(direct_picture).collect::<Result<Vec<_>>>()?;
+        let direct = PromptInput { text: String::new(), references };
+        let (_, pictures, has_edit) = parse_pictures(direct, PictureSource::Pictures)?;
+        (pictures, has_edit)
     };
 
     let megapixels = match megapixels_opt {
@@ -420,17 +329,17 @@ fn consume_generate_inputs(
 
 fn consume_generate_turbo_inputs(
     inputs: HiDreamGenerateTurboInputs,
+    steps: Option<i64>,
     used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let HiDreamGenerateTurboInputsFields { catalog, steps } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         pictures,
         aspect_ratio,
         megapixels,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "generate_turbo",
         prompt,
@@ -495,20 +404,12 @@ fn build_prepared_invocation(
             req.pictures.len() as u32,
         ));
 
-    let entrypoint = req.entrypoint.clone();
     let turbo = req.turbo;
-    PreparedInvocation {
-        entrypoint,
-        request: Box::new(req),
-        features,
-        geometry: Some(geometry),
-        adjustments: Vec::new(),
-        text_pre_encode: None,
-        turbo,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
-    }
+    let mut prepared = PreparedInvocation::new(req.entrypoint.clone(), req);
+    prepared.features = features;
+    prepared.geometry = Some(geometry);
+    prepared.turbo = turbo;
+    prepared
 }
 
 /// Build the structural [`GraphKey`] (`cr-416`) identifying a HiDream-O1 denoise branch geometry.
@@ -619,10 +520,7 @@ impl HiDreamO1Plugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
+        ctx.ensure_session::<HiDreamO1Session>(self)?;
 
         let mut placed_refs = Vec::with_capacity(req.pictures.len());
         let mut bound_refs = Vec::with_capacity(req.pictures.len());
@@ -654,12 +552,7 @@ impl HiDreamO1Plugin {
         let noise_source = self.noise_source;
 
         {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<HiDreamO1Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a HiDreamO1Session".into())
-                })?;
+            let sess = ctx.session_as_mut::<HiDreamO1Session>()?;
             let resolved_lane = quant_policy.resolve_lane("", sess.pipeline.dit_lane(), engine.arch());
             let mut attn_policy = AttentionPolicy::from_table_for_lane(
                 ModelWorkload::ImageDit,
@@ -735,36 +628,11 @@ impl HiDreamO1Plugin {
             if let Some((shape, vals)) = taps.latent_final {
                 ctx.tap_f32("latent.final", None, shape, &vals);
             }
-            let img_f32: Vec<f32> = out
-                .image
-                .data
-                .iter()
-                .map(|&b| f32::from(b) / 255.0)
-                .collect();
-            ctx.tap_f32(
-                "image",
-                None,
-                vec![out.height as usize, out.width as usize, 3],
-                &img_f32,
-            );
-            ctx.tap_recorder_mut()
-                .set_decoded_rgb(out.image.data.clone());
         }
 
-        let encoded = encode_image_rgb(
-            &out.image.data,
-            out.width,
-            out.height,
-            ImageOutputFormat::Webp,
-        )
-        .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-        let artifact = ctx.emit_image(
-            encoded,
-            ImageFormat::Webp,
-            out.width,
-            out.height,
-            Some(req.seed),
-            Some(req.prompt_text.clone()),
+        let artifact = emit_rgb8_image(
+            ctx, &out.image.data, out.width, out.height, ImageFormat::Webp,
+            Some(req.seed), Some(req.prompt_text.clone()),
         )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -802,7 +670,9 @@ impl ModelPlugin for HiDreamO1Plugin {
         {
             #[cfg(feature = "cuda")]
             {
-                let tokenizer = load_checkpoint_tokenizer(ckpt, weights)?;
+                let tokenizer = load_checkpoint_tokenizer(
+                    ckpt, weights, HIDREAM_O1_COMPONENT_NAME, Some(HIDREAM_O1_BOI_TOKEN),
+                )?;
                 let quant_policy = weights
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
@@ -899,16 +769,16 @@ impl ModelPlugin for HiDreamO1Plugin {
                 )));
             }
         };
-        if let Some(obj) = normalized.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(canonical_ep), k)?;
-            }
-        }
+        let mut normalized = self.normalize_request(canonical_ep, normalized)?;
 
         let req = match canonical_ep {
             "generate_turbo" => {
+                // Keep direct invocation step overrides outside the public Turbo schema.
+                let steps = strassen_model::prepare::take_wire_field(
+                    &mut normalized, canonical_ep, "steps", &["num_inference_steps"],
+                )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
-                consume_generate_turbo_inputs(parsed, used_instructions_key, meta)?
+                consume_generate_turbo_inputs(parsed, steps, used_instructions_key, meta)?
             }
             _ => {
                 let parsed = GenerateInput::from_wire_value(normalized)?;
@@ -923,14 +793,7 @@ impl ModelPlugin for HiDreamO1Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedHiDreamRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "HiDream-O1 received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedHiDreamRequest>()?;
         for (i, pic) in req.pictures.iter_mut().enumerate() {
             if staged.get(pic.media.id()).is_none()
                 && let Some(alt) = pic.alt_staged_ids.iter().find(|k| staged.get(k).is_some())
@@ -948,36 +811,15 @@ impl ModelPlugin for HiDreamO1Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedHiDreamRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "HiDream-O1 received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, false, &meta)?;
-        for (i, pic) in req.pictures.iter_mut().enumerate() {
-            if ctx.staged_inputs().get(pic.media.id()).is_none()
-                && let Some(alt) = pic
-                    .alt_staged_ids
-                    .iter()
-                    .find(|k| ctx.staged_inputs().get(k).is_some())
-            {
-                pic.media = StagedMedia::new(alt.clone())?;
-            }
-            pic.media.resolve(
-                &format!("pictures[{i}]"),
-                MediaKind::Image,
-                ctx.staged_inputs(),
-            )?;
-        }
-        self.execute_normalized(ctx, req)
+        let req = consume_generate_inputs(inputs, false, &meta)?;
+        let mut prepared = PreparedInvocation::new(GenerateInput::ENTRYPOINT, req);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 }
 
@@ -1003,60 +845,6 @@ fn filter_non_image_references(refs_val: &mut Value) {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn load_checkpoint_tokenizer(
-    checkpoint: &Checkpoint,
-    weights: &WeightSlots,
-) -> Result<Arc<Tokenizer>> {
-    if let Some(tok) = weights.resource::<Tokenizer>("tokenizer")
-        && tok.token_to_id(HIDREAM_O1_BOI_TOKEN).is_some()
-    {
-        return Ok(tok);
-    }
-    if let Some(comp) = checkpoint.header().component(HIDREAM_O1_COMPONENT_NAME) {
-        for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Ok(Arc::new(tok));
-            }
-        }
-    }
-    for comp in checkpoint.components() {
-        for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Ok(Arc::new(tok));
-            }
-        }
-    }
-    Err(ModelError::Weights(format!(
-        "HiDream-O1 checkpoint is missing embedded `tokenizer.json` asset (requiring {HIDREAM_O1_BOI_TOKEN})"
-    )))
-}
-
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
-}
 
 #[cfg(test)]
 mod tests {
@@ -1064,6 +852,35 @@ mod tests {
     use crate::config::build_hidream_o1_step_tape;
     use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
+
+    #[test]
+    fn catalog_wire_direct_edit_keeps_its_original_staging_id_and_box() {
+        let prepare = |pictures: Value| HiDreamO1Plugin::new().prepare(
+            "generate", json!({"pictures": pictures}), &PrepareMeta::default(),
+        );
+        let prepared = prepare(json!([{"name":"hat"}, {"role":"edit", "box":[0,0,1,1]}])).unwrap();
+        let req = prepared.into_request::<NormalizedHiDreamRequest>().unwrap();
+        assert!(req.has_edit_target && req.pictures[0].is_edit);
+        assert_eq!(req.pictures[0].media.id(), "pictures.1.image");
+        assert_eq!(req.pictures[0].box_norm, Some([0.,0.,1.,1.]));
+        assert_eq!(req.pictures[1].name, "hat");
+        assert!(prepare(json!([{"role":"edit"}, {"role":"edit"}])).is_err());
+        assert!(prepare(json!([{"box":[0,0,1]}])).is_err());
+    }
+
+    #[test]
+    fn catalog_wire_turbo_aliases_and_seed_are_stable() {
+        let plugin = HiDreamO1Plugin::new();
+        let meta = PrepareMeta::default();
+        for key in ["steps", "num_inference_steps"] {
+            let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", (key):8}), &meta).unwrap();
+            assert_eq!(prepared.features["steps"], 8);
+            assert_eq!(prepared.features["seed"], 42);
+        }
+        for bad in [json!({"steps":0}), json!({"steps":2,"num_inference_steps":4}), json!({"steps":"8"})] {
+            assert!(plugin.prepare("generate_turbo", bad, &meta).is_err());
+        }
+    }
 
     #[test]
     fn model_spec_and_inputs_field_parity() {
