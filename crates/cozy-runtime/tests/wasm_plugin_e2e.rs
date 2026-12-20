@@ -256,8 +256,11 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
         })),
     )
     .unwrap();
-    let load_reply: Frame =
-        serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    let load_reply: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event == Some(Event::ResidencyReport) { continue; }
+        break f;
+    };
     assert!(load_reply.ok, "load failed: {load_reply:?}");
 
     write_frame(
@@ -350,6 +353,9 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             continue;
         }
         let frame: Frame = serde_json::from_value(val).unwrap();
+        if frame.event == Some(Event::ResidencyReport) {
+            continue;
+        }
         if frame.event == Some(Event::Progress) {
             match frame.kind {
                 Kind::Progress => progress_stages.push((frame.stage, frame.stage_fraction)),
@@ -442,7 +448,12 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
         })),
     )
     .unwrap();
-    let _: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    let load_r: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event == Some(Event::ResidencyReport) { continue; }
+        break f;
+    };
+    assert!(load_r.ok);
 
     let t0 = Instant::now();
     write_frame(
@@ -498,8 +509,11 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
         let _ = cancel_writer.flush();
     });
 
-    let reply: Frame =
-        serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+    let reply: Frame = loop {
+        let f: Frame = serde_json::from_slice(&read_frame(&mut client).unwrap().unwrap()).unwrap();
+        if f.event == Some(Event::ResidencyReport) { continue; }
+        break f;
+    };
     let elapsed = t0.elapsed();
     cancel_thread.join().unwrap();
 

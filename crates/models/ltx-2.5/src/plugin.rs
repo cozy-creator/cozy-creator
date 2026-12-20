@@ -8,7 +8,7 @@
 //! - 1080p 2-stage and 4K UHD 3-stage DFR with spatially-tiled epilogue & detailing IC-LoRA (`run_dfr_av`)
 //! - `retake` (shot-cut detection, `plan_retake`, `run_canvas_av`, `FrameEditCompositor`,
 //!   `splice_audio_waveform`, sound-only `-c:v copy` mux) and `pickup` (`plan_pickup`, carry trim)
-//! - Multi-GPU Ulysses Sequence Parallelism via [`Ltx25MultiRankHandle`] (zero `cozy-runtime` dep)
+//! - Option B multi-GPU Ulysses Sequence Parallelism via [`strassen_model::UlyssesContext`] (zero `cozy-runtime` dep)
 //! - [`StepYieldGate`] preemption on every denoise step, [`TapRecorder`] parity taps,
 //!   Stage-1 [`DryRunTape`] + [`DynamicBound`] memory planning, and structural [`GraphKey`].
 
@@ -46,8 +46,9 @@ use strassen_model::output::{fast_mp4_config as build_ltx25_mp4_config, mux_fram
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, LoadedAdapterSlot, ModelError, ModelPlugin,
     ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    RunProgressSink, TextEncodeRequest, UlyssesDriver, WeightSlots,
+    RunProgressSink, TextEncodeRequest, UlyssesContext, WeightSlots,
 };
+#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 use crate::audio_vae::{AutoencoderKLLTX2Audio, LTX25_AUDIO_VAE_LATENT_DOWNSAMPLE_FACTOR};
@@ -61,7 +62,7 @@ use crate::canvas::{
     run_dfr_av, run_two_stage_av_extended, snap_duration_frames,
 };
 use crate::conditioning::{
-    DFR_DETAILING_LORA_STRENGTH, Ltx25ExtendedVideoState, Ltx25IcLoraMetadata, dfr_resolve_canvas,
+    DFR_DETAILING_LORA_STRENGTH, Ltx25IcLoraMetadata, dfr_resolve_canvas,
     num_frames_from_audio_duration, read_ic_lora_metadata_from_component,
     temporal_subsample_video_frames,
 };
@@ -76,8 +77,8 @@ use crate::edits::{
 };
 use crate::mel::{Ltx25MelConfig, waveform_to_log_mel_tensor};
 use crate::runner::{
-    ConditionedDenoiseOutput, Ltx25MultiRankDriver, Ltx25Pipeline, Ltx25Weights,
-    MaskedDenoiseOutput,
+    Ltx25BroadcastPacket, Ltx25Pipeline, Ltx25StageLoraMode, Ltx25Weights, decode_ltx25_packet,
+    encode_ltx25_done_packet,
 };
 use crate::upsampler::{LTX2LatentUpsamplerModel, Ltx25LatentUpsamplerConfig};
 use crate::video_vae::AutoencoderKLLTX2Video;
@@ -98,9 +99,6 @@ pub const LTX25_GEMMA_MAX_TOKENS: usize = 1024;
 /// Default H.264 CRF applied to LTX-2.5 conditioning stills (`first_frame`, `last_frame`, `keyframes`).
 const LTX25_IMAGE_CONDITIONING_CRF: u8 = 18;
 
-/// Resource key under [`WeightSlots`] carrying an optional multi-GPU Ulysses Sequence Parallelism
-/// driver (`Arc<dyn Ltx25MultiRankDriver>`).
-pub const LTX25_MULTI_RANK_RESOURCE_KEY: &str = "ltx_2_5.multi_rank_driver";
 /// Resource key under [`WeightSlots`] carrying merged IC-LoRA metadata from bound user LoRA slots.
 pub const LTX25_IC_LORA_META_RESOURCE_KEY: &str = "ltx_2_5.ic_lora_meta";
 /// Resource key under [`WeightSlots`] carrying the subset of bound user LoRAs that are NOT IC-LoRAs
@@ -110,12 +108,6 @@ pub const LTX25_NON_IC_LORAS_RESOURCE_KEY: &str = "ltx_2_5.non_ic_loras";
 pub const LTX25_DETAILING_LORA_SET_RESOURCE_KEY: &str = "ltx_2_5.detailing_lora_set";
 /// Resource key under [`WeightSlots`] carrying [`Ltx25IcLoraMetadata`] for the DFR detailing IC-LoRA.
 pub const LTX25_DETAILING_IC_META_RESOURCE_KEY: &str = "ltx_2_5.detailing_ic_meta";
-
-/// Type-erased [`WeightSlots`] wrapper around an [`Ltx25MultiRankDriver`].
-pub struct Ltx25MultiRankHandle {
-    pub driver: Arc<dyn Ltx25MultiRankDriver>,
-    pub world_size: usize,
-}
 
 /// Returns `true` when `slot` names the dedicated LTX-2.5 DFR detailing IC-LoRA slot.
 pub fn is_ltx25_detailing_slot(slot: &str) -> bool {
@@ -1688,8 +1680,35 @@ fn load_ltx25_dit_pipeline(
 /// Parallelism (shares [`load_ltx25_dit_pipeline`] with Rank 0 while omitting connectors,
 /// upsampler, Video VAE, Audio VAE, and BigVGAN vocoder).
 ///
+fn split_ltx25_adapter_slots(
+    slots: &[LoadedAdapterSlot],
+) -> Result<(Arc<LoraSet>, Arc<LoraSet>, Ltx25IcLoraMetadata)> {
+    let mut combined = LoraSet::empty();
+    let mut non_ic = LoraSet::empty();
+    let mut ic_meta = Ltx25IcLoraMetadata::default();
+    for slot in slots {
+        let slot_meta = slot
+            .checkpoint
+            .component("transformer")
+            .map(read_ic_lora_metadata_from_component)
+            .unwrap_or_default();
+        ic_meta = ic_meta
+            .merge(slot_meta)
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let slot_is_ic = is_ic_lora_adapter(&slot.slot_name, slot_meta);
+        for ad in slot.loras.adapters() {
+            combined.push(ad.clone());
+            if !slot_is_ic && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default()) {
+                non_ic.push(ad.clone());
+            }
+        }
+    }
+    Ok((Arc::new(combined), Arc::new(non_ic), ic_meta))
+}
+
 /// Field drop order invariant: `pipeline` drops BEFORE `engine`.
 struct Ltx25FollowerSession {
+    non_ic_loras: Arc<LoraSet>,
     pipeline: Ltx25Pipeline,
     engine: Arc<Engine>,
 }
@@ -1699,7 +1718,11 @@ impl Ltx25FollowerSession {
         #[cfg(feature = "cuda")]
         {
             let pipeline = load_ltx25_dit_pipeline(Arc::clone(&engine), weights, false)?;
-            Ok(Self { pipeline, engine })
+            Ok(Self {
+                non_ic_loras: LoraSet::empty_arc(),
+                pipeline,
+                engine,
+            })
         }
         #[cfg(not(feature = "cuda"))]
         {
@@ -1721,7 +1744,19 @@ impl ModelSession for Ltx25FollowerSession {
         Ok(())
     }
 
+    fn wants_per_slot_adapters(&self) -> bool {
+        true
+    }
+
+    fn set_adapter_slots(&mut self, slots: &[LoadedAdapterSlot]) -> Result<Arc<LoraSet>> {
+        let (combined, non_ic, _ic_meta) = split_ltx25_adapter_slots(slots)?;
+        self.non_ic_loras = non_ic;
+        self.set_loras(Arc::clone(&combined))?;
+        Ok(combined)
+    }
+
     fn release_scratch(&mut self) {
+        self.pipeline.set_dist(None);
         self.pipeline.release_streamed_residency();
     }
 
@@ -1747,207 +1782,46 @@ impl RunCallbacks for FollowerCancelCallbacks {
     }
 }
 
-fn model_err_to_ltx(err: ModelError) -> Ltx25Error {
-    match err {
-        ModelError::Cancelled => Ltx25Error::Dit(strassen::Error::Cancelled),
-        ModelError::Strassen(e) => Ltx25Error::Dit(e),
-        ModelError::InvalidInput(m) => Ltx25Error::Config(m),
-        other => Ltx25Error::Dit(strassen::Error::Kernel(other.to_string())),
+/// RAII rank-0 guard ensuring follower ranks always receive `Ltx25BroadcastTag::Done` even if
+/// Rank 0 returns early on an error before reaching the final denoise stage.
+struct Ltx25Rank0DoneGuard {
+    engine: Arc<Engine>,
+    pg: Arc<ProcessGroup>,
+    cancel: Arc<AtomicBool>,
+    sent_done: bool,
+}
+
+impl Ltx25Rank0DoneGuard {
+    fn new(engine: Arc<Engine>, pg: Arc<ProcessGroup>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            engine,
+            pg,
+            cancel,
+            sent_done: false,
+        }
+    }
+
+    fn send_done(&mut self) -> Result<()> {
+        if !self.sent_done {
+            self.sent_done = true;
+            if !self.pg.is_poisoned() && !self.cancel.load(Ordering::Acquire) {
+                let pkt = encode_ltx25_done_packet().map_err(map_ltx_err)?;
+                let _ = self.pg.broadcast_host_bytes(&self.engine, Some(&pkt), 0)?;
+            }
+        }
+        Ok(())
     }
 }
 
-/// Multi-rank Ulysses Sequence Parallelism driver for [`Ltx25Pipeline`] built purely on
-/// [`strassen_model::UlyssesDriver`] + [`Ltx25Plugin::load_follower_session`].
-struct UlyssesLtx25Driver {
-    driver: Arc<dyn UlyssesDriver>,
-    primary_checkpoint: Arc<Checkpoint>,
-    quant_policy: QuantPolicy,
-}
-
-impl UlyssesLtx25Driver {
-    fn run_multi_rank<T, F0, FF>(
-        &self,
-        rank0: &mut Ltx25Pipeline,
-        cb: &mut dyn RunCallbacks,
-        rank0_step: F0,
-        follower_step: FF,
-    ) -> crate::Result<T>
-    where
-        F0: FnOnce(&mut Ltx25Pipeline, &mut dyn RunCallbacks) -> crate::Result<T>,
-        FF: Fn(&mut Ltx25Pipeline, &mut dyn RunCallbacks) -> crate::Result<()>
-            + Send
-            + Sync
-            + 'static,
-    {
-        let cancel_flag = cb.cancel_token();
-        let yield_gate_f = cb.yield_gate();
-        let active_loras = Arc::clone(rank0.loras());
-        let driver_f = Arc::clone(&self.driver);
-        let primary_f = Arc::clone(&self.primary_checkpoint);
-        let f_key_tag = self.primary_checkpoint.id().sha256.clone();
-        let driver_qp = self.quant_policy.clone();
-        let cancel_for_f = Arc::clone(&cancel_flag);
-        let yg_for_f = yield_gate_f.clone();
-        let follower_step = Arc::new(follower_step);
-
-        let mut rank0_step_slot = Some(rank0_step);
-        let mut rank0_out: Option<T> = None;
-        let mut rank0_fn = |_dev0: i32, pg0: Arc<ProcessGroup>| -> Result<()> {
-            let step_fn = rank0_step_slot.take().ok_or_else(|| {
-                ModelError::Execution("LTX-2.5 rank0 closure invoked more than once".into())
-            })?;
-            rank0.engine().make_current()?;
-            rank0.set_dist(Some(pg0));
-            let res = step_fn(rank0, &mut *cb);
-            rank0.set_dist(None);
-            rank0_out = Some(res.map_err(map_ltx_err)?);
-            Ok(())
-        };
-
-        let follower_fn = Arc::new(
-            move |_rank: usize, f_dev: i32, f_pg: Arc<ProcessGroup>| -> Result<()> {
-                let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
-                    let fw = WeightSlots::transformer_follower(Arc::clone(&primary_f), driver_qp.clone());
-                    Ltx25Plugin::new().load_follower_session(f_eng, &fw)
-                };
-                let step_ref = Arc::clone(&follower_step);
-                let mut run_on_sess = |sess: &mut dyn ModelSession| -> Result<()> {
-                    let f_sess = sess
-                        .as_any_mut()
-                        .downcast_mut::<Ltx25FollowerSession>()
-                        .ok_or_else(|| {
-                            ModelError::Execution(
-                                "expected Ltx25FollowerSession on follower rank".into(),
-                            )
-                        })?;
-                    f_sess.pipeline.set_loras(Arc::clone(&active_loras));
-                    f_sess.pipeline.engine().make_current()?;
-                    f_sess.pipeline.set_dist(Some(Arc::clone(&f_pg)));
-                    let mut f_cb = FollowerCancelCallbacks {
-                        cancel: Arc::clone(&cancel_for_f),
-                        yield_gate: yg_for_f.clone(),
-                    };
-                    let res = step_ref(&mut f_sess.pipeline, &mut f_cb);
-                    f_sess.pipeline.set_dist(None);
-                    f_sess.pipeline.deactivate_plan();
-                    f_sess.pipeline.engine().release_ephemeral_buffers();
-                    res.map_err(map_ltx_err)
-                };
-                driver_f.with_follower_session(f_dev, &f_key_tag, &mut build, &mut run_on_sess)
-            },
-        );
-
-        self.driver
-            .run_gang(cancel_flag, yield_gate_f, &mut rank0_fn, follower_fn)
-            .map_err(model_err_to_ltx)?;
-        rank0_out.ok_or_else(|| {
-            Ltx25Error::Dit(strassen::Error::Kernel(
-                "LTX-2.5 multi-rank gang completed without rank-0 output".into(),
-            ))
-        })
-    }
-}
-
-impl Ltx25MultiRankDriver for UlyssesLtx25Driver {
-    fn denoise_masked(
-        &self,
-        rank0: &mut Ltx25Pipeline,
-        mask: &TemporalRegionMask,
-        clean_video_f32: &[f32],
-        clean_audio_f32: &[f32],
-        initial_video_f32: &[f32],
-        initial_audio_f32: &[f32],
-        text_video_f32: &[f32],
-        text_audio_f32: &[f32],
-        text_tokens: usize,
-        sigmas: &[f64],
-        eta: f64,
-        seed: u64,
-        step_offset: usize,
-        quant_policy: QuantPolicy,
-        attn_policy: AttentionPolicy,
-        cb: &mut dyn RunCallbacks,
-    ) -> crate::Result<MaskedDenoiseOutput> {
-        let (mask_f, clean_v_f, clean_a_f, init_v_f, init_a_f, text_v_f, text_a_f, sigmas_f) = (
-            mask.clone(),
-            clean_video_f32.to_vec(),
-            clean_audio_f32.to_vec(),
-            initial_video_f32.to_vec(),
-            initial_audio_f32.to_vec(),
-            text_video_f32.to_vec(),
-            text_audio_f32.to_vec(),
-            sigmas.to_vec(),
-        );
-        let (call_qp, call_ap) = (quant_policy.clone(), attn_policy.clone());
-        self.run_multi_rank(
-            rank0,
-            cb,
-            |r0, r0_cb| {
-                r0.denoise_masked_rank(
-                    mask, clean_video_f32, clean_audio_f32, initial_video_f32, initial_audio_f32,
-                    text_video_f32, text_audio_f32, text_tokens, sigmas, eta, seed, step_offset,
-                    quant_policy, attn_policy, r0_cb,
-                )
-            },
-            move |pipe, f_cb| {
-                pipe.denoise_masked_rank(
-                    &mask_f, &clean_v_f, &clean_a_f, &init_v_f, &init_a_f,
-                    &text_v_f, &text_a_f, text_tokens, &sigmas_f, eta, seed, step_offset,
-                    call_qp.clone(), call_ap.clone(), f_cb,
-                )
-                .map(|_| ())
-            },
-        )
-    }
-
-    fn denoise_conditioned(
-        &self,
-        rank0: &mut Ltx25Pipeline,
-        video_state: &Ltx25ExtendedVideoState,
-        audio_token_mask: &[f32],
-        clean_audio_f32: &[f32],
-        initial_audio_f32: &[f32],
-        text_video_f32: &[f32],
-        text_audio_f32: &[f32],
-        text_tokens: usize,
-        sigmas: &[f64],
-        eta: f64,
-        seed: u64,
-        step_offset: usize,
-        ancestral_seed_offset: u64,
-        quant_policy: QuantPolicy,
-        attn_policy: AttentionPolicy,
-        cb: &mut dyn RunCallbacks,
-    ) -> crate::Result<ConditionedDenoiseOutput> {
-        let (video_state_f, audio_mask_f, clean_a_f, init_a_f, text_v_f, text_a_f, sigmas_f) = (
-            video_state.clone(),
-            audio_token_mask.to_vec(),
-            clean_audio_f32.to_vec(),
-            initial_audio_f32.to_vec(),
-            text_video_f32.to_vec(),
-            text_audio_f32.to_vec(),
-            sigmas.to_vec(),
-        );
-        let (call_qp, call_ap) = (quant_policy.clone(), attn_policy.clone());
-        self.run_multi_rank(
-            rank0,
-            cb,
-            |r0, r0_cb| {
-                r0.denoise_conditioned_rank(
-                    video_state, audio_token_mask, clean_audio_f32, initial_audio_f32,
-                    text_video_f32, text_audio_f32, text_tokens, sigmas, eta, seed, step_offset,
-                    ancestral_seed_offset, quant_policy, attn_policy, r0_cb,
-                )
-            },
-            move |pipe, f_cb| {
-                pipe.denoise_conditioned_rank(
-                    &video_state_f, &audio_mask_f, &clean_a_f, &init_a_f,
-                    &text_v_f, &text_a_f, text_tokens, &sigmas_f, eta, seed, step_offset,
-                    ancestral_seed_offset, call_qp.clone(), call_ap.clone(), f_cb,
-                )
-                .map(|_| ())
-            },
-        )
+impl Drop for Ltx25Rank0DoneGuard {
+    fn drop(&mut self) {
+        if !self.sent_done
+            && !self.pg.is_poisoned()
+            && !self.cancel.load(Ordering::Acquire)
+            && let Ok(pkt) = encode_ltx25_done_packet()
+        {
+            let _ = self.pg.broadcast_host_bytes(&self.engine, Some(&pkt), 0);
+        }
     }
 }
 
@@ -2095,31 +1969,9 @@ impl ModelSession for Ltx25Session {
     }
 
     fn set_adapter_slots(&mut self, slots: &[LoadedAdapterSlot]) -> Result<Arc<LoraSet>> {
-        let mut combined = LoraSet::empty();
-        let mut non_ic = LoraSet::empty();
-        let mut ic_meta = Ltx25IcLoraMetadata::default();
-        for slot in slots {
-            let slot_meta = slot
-                .checkpoint
-                .component("transformer")
-                .map(read_ic_lora_metadata_from_component)
-                .unwrap_or_default();
-            ic_meta = ic_meta
-                .merge(slot_meta)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            let slot_is_ic = is_ic_lora_adapter(&slot.slot_name, slot_meta);
-            for ad in slot.loras.adapters() {
-                combined.push(ad.clone());
-                if !slot_is_ic
-                    && !is_ic_lora_adapter(&ad.name, Ltx25IcLoraMetadata::default())
-                {
-                    non_ic.push(ad.clone());
-                }
-            }
-        }
-        let combined = Arc::new(combined);
+        let (combined, non_ic, ic_meta) = split_ltx25_adapter_slots(slots)?;
         self.ic_lora_meta = ic_meta;
-        self.non_ic_loras = Arc::new(non_ic);
+        self.non_ic_loras = non_ic;
         self.set_loras(Arc::clone(&combined))?;
         Ok(combined)
     }
@@ -2165,7 +2017,8 @@ impl Ltx25Plugin {
         text_mask: &[bool],
         attn_policy: AttentionPolicy,
         work_dir: &Path,
-        multi_rank_driver: Option<&Arc<dyn Ltx25MultiRankDriver>>,
+        active_pg: Option<&Arc<ProcessGroup>>,
+        done_guard: Option<&mut Ltx25Rank0DoneGuard>,
     ) -> Result<ModelOutput> {
         let video_path = staged_path(&retake.video, "video")?;
         let probe = probe_mp4(video_path).map_err(|e| {
@@ -2327,8 +2180,7 @@ impl Ltx25Plugin {
                 let sched =
                     Ltx25CanvasScheduler::distilled_canvas(req.seed.wrapping_add(piece_idx as u64));
 
-                sess.pipeline
-                    .set_multi_rank_driver(multi_rank_driver.cloned());
+                sess.pipeline.set_dist(active_pg.cloned());
                 let mut cbs = RunCtxCallbacks {
                     sink,
                     step_offset: piece_idx * steps_per_piece,
@@ -2352,7 +2204,6 @@ impl Ltx25Plugin {
                     64 * 1024 * 1024,
                     &mut cbs,
                 );
-                sess.pipeline.set_multi_rank_driver(None);
                 sess.pipeline.set_dist(None);
                 let canvas_out = canvas_res.map_err(map_ltx_err)?;
                 if let Some((used, _)) = engine.mem_info() {
@@ -2449,6 +2300,9 @@ impl Ltx25Plugin {
                 }
             }
         }
+        if let Some(guard) = done_guard {
+            guard.send_done()?;
+        }
 
         ctx.set_stage("muxing");
         let (mp4_bytes, out_w, out_h, has_audio) = if retake.redo == Ltx25RedoMode::Sound {
@@ -2517,7 +2371,8 @@ impl Ltx25Plugin {
         text_mask: &[bool],
         attn_policy: AttentionPolicy,
         work_dir: &Path,
-        multi_rank_driver: Option<&Arc<dyn Ltx25MultiRankDriver>>,
+        active_pg: Option<&Arc<ProcessGroup>>,
+        done_guard: Option<&mut Ltx25Rank0DoneGuard>,
     ) -> Result<ModelOutput> {
         if req.last_frame.is_some() {
             return Err(ModelError::InvalidInput(
@@ -2630,8 +2485,7 @@ impl Ltx25Plugin {
             let sched = Ltx25CanvasScheduler::distilled_canvas(req.seed);
             let total_steps = sched.total_steps().max(1);
 
-            sess.pipeline
-                .set_multi_rank_driver(multi_rank_driver.cloned());
+            sess.pipeline.set_dist(active_pg.cloned());
             let mut cbs = RunCtxCallbacks {
                 sink,
                 step_offset: 0,
@@ -2655,8 +2509,10 @@ impl Ltx25Plugin {
                 64 * 1024 * 1024,
                 &mut cbs,
             );
-            sess.pipeline.set_multi_rank_driver(None);
             sess.pipeline.set_dist(None);
+            if let Some(guard) = done_guard {
+                guard.send_done()?;
+            }
             let canvas_out = canvas_res.map_err(map_ltx_err)?;
             if cancel_flag.load(Ordering::Acquire) {
                 return Err(ModelError::Cancelled);
@@ -2758,6 +2614,112 @@ impl Ltx25Plugin {
         )
     }
 
+    fn execute_follower(
+        &self,
+        ctx: &mut RunCtx<'_>,
+        ulysses: &UlyssesContext,
+        detailing_lora_extra: Option<&Arc<LoraSet>>,
+    ) -> Result<ModelOutput> {
+        let cancel_flag = Arc::clone(ctx.cancellation());
+        let yield_gate = ctx.yield_gate().cloned();
+        let non_ic_override = ctx
+            .weights()
+            .resource::<LoraSet>(LTX25_NON_IC_LORAS_RESOURCE_KEY);
+        let (f_engine, active_loras, non_ic_stage2) = {
+            let f_sess = ctx.session_as_mut::<Ltx25FollowerSession>()?;
+            let active = Arc::clone(f_sess.pipeline.loras());
+            let non_ic = non_ic_override.unwrap_or_else(|| Arc::clone(&f_sess.non_ic_loras));
+            let s2 = if non_ic.len() < active.len() {
+                non_ic
+            } else {
+                LoraSet::empty_arc()
+            };
+            (Arc::clone(&f_sess.engine), active, s2)
+        };
+        let detailing_loras = detailing_lora_extra
+            .map(|extra| compose_lora_sets(&active_loras, extra))
+            .unwrap_or_else(|| Arc::clone(&active_loras));
+        let attn_policy = Self::resolve_attention_policy(ctx, &f_engine)?;
+        let pg = Arc::clone(ulysses.process_group());
+        f_engine.make_current()?;
+
+        let run_res: Result<()> = {
+            let f_sess = ctx.session_as_mut::<Ltx25FollowerSession>()?;
+            f_sess.pipeline.set_dist(Some(Arc::clone(&pg)));
+            let mut f_cb = FollowerCancelCallbacks {
+                cancel: Arc::clone(&cancel_flag),
+                yield_gate,
+            };
+            let loop_res = (|| -> Result<()> {
+                loop {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        return Err(ModelError::Cancelled);
+                    }
+                    let raw = ulysses.broadcast_host_bytes(&f_engine, None)?;
+                    match decode_ltx25_packet(&raw).map_err(map_ltx_err)? {
+                        Ltx25BroadcastPacket::Done => break,
+                        Ltx25BroadcastPacket::Masked {
+                            lora_mode, mask, clean_video_f32, clean_audio_f32,
+                            initial_video_f32, initial_audio_f32, text_video_f32,
+                            text_audio_f32, text_tokens, sigmas, eta, seed, step_offset,
+                        } => {
+                            let target_loras = match lora_mode {
+                                Ltx25StageLoraMode::Active => Arc::clone(&active_loras),
+                                Ltx25StageLoraMode::NonIcStage2 => Arc::clone(&non_ic_stage2),
+                                Ltx25StageLoraMode::Detailing => Arc::clone(&detailing_loras),
+                            };
+                            f_sess.pipeline.set_loras(target_loras);
+                            f_sess
+                                .pipeline
+                                .denoise_masked_rank(
+                                    &mask, &clean_video_f32, &clean_audio_f32,
+                                    &initial_video_f32, &initial_audio_f32, &text_video_f32,
+                                    &text_audio_f32, text_tokens, &sigmas, eta, seed,
+                                    step_offset, QuantPolicy::auto(), attn_policy.clone(),
+                                    &mut f_cb,
+                                )
+                                .map_err(map_ltx_err)?;
+                        }
+                        Ltx25BroadcastPacket::Conditioned {
+                            lora_mode, video_state, audio_token_mask, clean_audio_f32,
+                            initial_audio_f32, text_video_f32, text_audio_f32, text_tokens,
+                            sigmas, eta, seed, step_offset, ancestral_seed_offset,
+                        } => {
+                            let target_loras = match lora_mode {
+                                Ltx25StageLoraMode::Active => Arc::clone(&active_loras),
+                                Ltx25StageLoraMode::NonIcStage2 => Arc::clone(&non_ic_stage2),
+                                Ltx25StageLoraMode::Detailing => Arc::clone(&detailing_loras),
+                            };
+                            f_sess.pipeline.set_loras(target_loras);
+                            f_sess
+                                .pipeline
+                                .denoise_conditioned_rank(
+                                    &video_state, &audio_token_mask, &clean_audio_f32,
+                                    &initial_audio_f32, &text_video_f32, &text_audio_f32,
+                                    text_tokens, &sigmas, eta, seed, step_offset,
+                                    ancestral_seed_offset, QuantPolicy::auto(),
+                                    attn_policy.clone(), &mut f_cb,
+                                )
+                                .map_err(map_ltx_err)?;
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            f_sess.pipeline.set_loras(active_loras);
+            f_sess.pipeline.set_dist(None);
+            f_sess.pipeline.deactivate_plan();
+            f_engine.release_ephemeral_buffers();
+            loop_res
+        };
+        run_res?;
+        let peak_vram_bytes = f_engine.mem_info().map_or(0, |(used, _)| used);
+        ctx.run_meta_mut().peak_vram_bytes = ctx.run_meta().peak_vram_bytes.max(peak_vram_bytes);
+        Ok(ModelOutput::Multi {
+            artifacts: Vec::new(),
+        })
+    }
+
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -2766,11 +2728,8 @@ impl Ltx25Plugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        ctx.ensure_session::<Ltx25Session>(self)?;
-        let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
-        let work_dir = scratch.path();
 
-        // Enforce DFR detailing IC-LoRA upfront before allocating text or video tensors.
+        // Enforce DFR detailing IC-LoRA upfront on BOTH rank 0 and followers before allocating tensors.
         let (detailing_lora_extra, detailing_ic_meta) = if let Some(extra) = ctx
             .weights()
             .resource::<LoraSet>(LTX25_DETAILING_LORA_SET_RESOURCE_KEY)
@@ -2824,6 +2783,16 @@ impl Ltx25Plugin {
             ));
         }
 
+        if let Some(ulysses) = ctx.ulysses().cloned()
+            && ulysses.is_follower()
+        {
+            return self.execute_follower(ctx, &ulysses, detailing_lora_extra.as_ref());
+        }
+
+        ctx.ensure_session::<Ltx25Session>(self)?;
+        let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
+        let work_dir = scratch.path();
+
         let (
             engine,
             instance_id,
@@ -2869,56 +2838,18 @@ impl Ltx25Plugin {
             .resource::<LoraSet>(LTX25_NON_IC_LORAS_RESOURCE_KEY)
             .or(Some(sess_non_ic_loras));
 
-        let (multi_rank_driver, world_size, _follower_warmup_guard): (
-            Option<Arc<dyn Ltx25MultiRankDriver>>,
-            usize,
-            Option<Box<dyn Any + Send>>,
-        ) = if let Some(handle) = ctx
-            .weights()
-            .resource::<Ltx25MultiRankHandle>(LTX25_MULTI_RANK_RESOURCE_KEY)
-        {
-            (Some(Arc::clone(&handle.driver)), handle.world_size, None)
-        } else if let Some(ulysses) = ctx.ulysses_driver().cloned()
-            && ulysses.target_devices().len() > 1
-            && let Some(primary) = ctx.weights().checkpoint("transformer").map(Arc::clone)
-        {
-            let ws = ulysses.target_devices().len();
-            tracing::info!(
-                target_devices = ?ulysses.target_devices(),
-                world_size = ws,
-                "ltx-2.5 ModelPlugin attaching multi-GPU Ulysses Sequence Parallelism driver"
-            );
-            let qp = ctx.quant_policy().clone();
-            let warm_drv = Arc::clone(&ulysses);
-            let warm_primary = Arc::clone(&primary);
-            let warm_tag = primary.id().sha256.clone();
-            let warm_qp = qp.clone();
-            let warm_loras = Arc::clone(&active_loras);
-            let warm_cancel = Arc::clone(ctx.cancellation());
-            let guard = ulysses.kickoff_follower_warmup(Box::new(move |dev, warmup_abort| {
-                if warm_cancel.load(Ordering::Acquire) || warmup_abort.load(Ordering::Acquire) {
-                    return;
-                }
-                let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
-                    let fw =
-                        WeightSlots::transformer_follower(Arc::clone(&warm_primary), warm_qp.clone());
-                    Ltx25Plugin::new().load_follower_session(f_eng, &fw)
-                };
-                let mut prime_loras = |sess: &mut dyn ModelSession| -> Result<()> {
-                    sess.set_loras(Arc::clone(&warm_loras))
-                };
-                let _ =
-                    warm_drv.with_follower_session(dev, &warm_tag, &mut build, &mut prime_loras);
-            }));
-            let drv: Arc<dyn Ltx25MultiRankDriver> = Arc::new(UlyssesLtx25Driver {
-                driver: ulysses,
-                primary_checkpoint: primary,
-                quant_policy: qp,
-            });
-            (Some(drv), ws, Some(guard))
-        } else {
-            (None, 1, None)
-        };
+        let active_pg: Option<Arc<ProcessGroup>> = ctx
+            .ulysses()
+            .filter(|u| u.is_distributed())
+            .map(|u| Arc::clone(u.process_group()));
+        let world_size = active_pg.as_ref().map_or(1, |pg| pg.world_size());
+        let mut done_guard = active_pg.as_ref().map(|pg| {
+            Ltx25Rank0DoneGuard::new(
+                Arc::clone(&engine),
+                Arc::clone(pg),
+                Arc::clone(ctx.cancellation()),
+            )
+        });
 
         let detailing_loras = if req.dfr {
             detailing_lora_extra
@@ -3057,7 +2988,8 @@ impl Ltx25Plugin {
                 &text_mask,
                 attn_policy,
                 work_dir,
-                multi_rank_driver.as_ref(),
+                active_pg.as_ref(),
+                done_guard.as_mut(),
             );
         }
         if let Some(ref pickup) = req.pickup {
@@ -3070,7 +3002,8 @@ impl Ltx25Plugin {
                 &text_mask,
                 attn_policy,
                 work_dir,
-                multi_rank_driver.as_ref(),
+                active_pg.as_ref(),
+                done_guard.as_mut(),
             );
         }
 
@@ -3289,7 +3222,7 @@ impl Ltx25Plugin {
                 .and_then(|s| s.as_any_mut().downcast_mut::<Ltx25Session>())
                 .ok_or_else(|| ModelError::Execution("expected Ltx25Session on RunCtx".into()))?;
 
-            sess.pipeline.set_multi_rank_driver(multi_rank_driver);
+            sess.pipeline.set_dist(active_pg);
             let mut cbs = RunCtxCallbacks {
                 sink,
                 step_offset: 0,
@@ -3340,8 +3273,10 @@ impl Ltx25Plugin {
                     &mut cbs,
                 )
             };
-            sess.pipeline.set_multi_rank_driver(None);
             sess.pipeline.set_dist(None);
+            if let Some(ref mut guard) = done_guard {
+                guard.send_done()?;
+            }
 
             let out = ts_res.map_err(map_ltx_err)?;
             if cancel_flag.load(Ordering::Acquire) {
@@ -4068,5 +4003,42 @@ mod tests {
             assert_eq!((probed.fps_num, probed.fps_den), (exp_num, exp_den));
             assert!((probed.fps() - exact).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn option_b_ltx25_broadcast_packets_roundtrip_bit_exact() {
+        use crate::runner::{encode_ltx25_conditioned_packet, encode_ltx25_masked_packet};
+        let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        let mask = TemporalRegionMask::t2v(grid); // includes f64::INFINITY spans!
+        let m_pkt = encode_ltx25_masked_packet(
+            Ltx25StageLoraMode::Active, &mask, &[1.0, -2.5], &[0.5], &[0.25, 0.75], &[0.125],
+            &[3.0], &[4.0], 2, &[1.0, 0.5, 0.0], 0.75, 42, 3,
+        ).unwrap();
+        match decode_ltx25_packet(&m_pkt).unwrap() {
+            Ltx25BroadcastPacket::Masked { lora_mode, mask: got, sigmas, eta, seed, step_offset, .. } => {
+                assert_eq!((lora_mode, got, sigmas, eta, seed, step_offset), (Ltx25StageLoraMode::Active, mask, vec![1.0, 0.5, 0.0], 0.75, 42, 3));
+            }
+            _ => panic!("expected Masked packet"),
+        }
+        let vs = crate::conditioning::Ltx25ExtendedVideoState {
+            grid, target_tokens: 4, total_tokens: 6,
+            clean_video_f32: vec![1.0; 12], initial_video_f32: vec![2.0; 12],
+            token_mask: vec![1.0; 6], coords: vec![[[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]]; 6],
+            keyframe_marked_ranges: vec![(0, 2)], generated_slot_range: Some((4, 2)),
+            appended_groups: vec![crate::conditioning::AppendedTokenGroup { start: 4, len: 2, attention_strength: 0.8 }],
+            mod_block_size: 2, mod_block_masks: vec![1.0, 1.0, 1.0],
+        };
+        let c_pkt = encode_ltx25_conditioned_packet(
+            Ltx25StageLoraMode::Detailing, &vs, &[1.0; 2], &[0.1], &[0.2], &[0.3], &[0.4],
+            1, &[0.9, 0.0], 1.0, 99, 8, 17,
+        ).unwrap();
+        match decode_ltx25_packet(&c_pkt).unwrap() {
+            Ltx25BroadcastPacket::Conditioned { lora_mode, video_state, ancestral_seed_offset, .. } => {
+                assert_eq!((lora_mode, video_state.coords, video_state.appended_groups, ancestral_seed_offset), (Ltx25StageLoraMode::Detailing, vs.coords, vs.appended_groups, 17));
+            }
+            _ => panic!("expected Conditioned packet"),
+        }
+        let d_pkt = encode_ltx25_done_packet().unwrap();
+        assert!(matches!(decode_ltx25_packet(&d_pkt).unwrap(), Ltx25BroadcastPacket::Done));
     }
 }

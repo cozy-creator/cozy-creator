@@ -2051,6 +2051,7 @@ pub fn run_two_stage_av_extended(
         && let Some(ref s2_loras) = rv.stage2_loras
     {
         pipeline.set_loras(Arc::clone(s2_loras));
+        pipeline.set_stage_lora_mode(crate::runner::Ltx25StageLoraMode::NonIcStage2);
     }
     let s2_res = (|| -> Result<_> {
         if let Some(ref rv) = inputs.reference_video
@@ -2105,6 +2106,7 @@ pub fn run_two_stage_av_extended(
         )
     })();
     pipeline.set_loras(saved_loras);
+    pipeline.set_stage_lora_mode(crate::runner::Ltx25StageLoraMode::Active);
     let (s2_out_v_packed, s2_out_a_packed, _, stage2_step_ms, _) = s2_res?;
 
     // Release DiT streamed residency before reactive adaptive 3D causal Video VAE decode.
@@ -2574,6 +2576,7 @@ pub fn run_dfr_av(
     let saved_loras = Arc::clone(pipeline.loras());
     if let Some(ref det_loras) = req.detailing_loras {
         pipeline.set_loras(Arc::clone(det_loras));
+        pipeline.set_stage_lora_mode(crate::runner::Ltx25StageLoraMode::Detailing);
     }
 
     let s1_steps = req.stage1_sigmas.len().saturating_sub(1);
@@ -2836,6 +2839,7 @@ pub fn run_dfr_av(
         Ok((final_canvas_norm_5d, stage2_step_ms))
     })();
     pipeline.set_loras(saved_loras);
+    pipeline.set_stage_lora_mode(crate::runner::Ltx25StageLoraMode::Active);
     let (final_canvas_norm_5d, stage2_step_ms) = dfr_tail_res?;
 
     // Trim padded canvas tail back to `req.requested_frames` (verbatim `dfr_helpers/ops.py:320-335`).

@@ -157,8 +157,6 @@ crates/cozy-runtime/src/quantize.rs | execute | recv_timeout | 250ms | n | sampl
 crates/cozy-runtime/src/server.rs | with_worker_state::on_invoke_wasm | instant_deadline | d | b | caller-supplied Invoke.deadline_s bound on wasm execution
 crates/cozy-runtime/src/server.rs | with_worker_state::recv_answer_for_seq | recv_timeout | timeout | b | caller/IPC-supplied answer wait slice
 crates/cozy-runtime/src/stage_memo.rs | StageMemoIpcTransport::send_request | recv_timeout | IPC_POLL_INTERVAL | n | channel wake slice to observe cancellation while awaiting stage memo IPC answer
-crates/cozy-runtime/src/ulysses_runtime.rs | RankPool::run_on_ranks | wait_timeout | CANCEL_WATCH_POLL_INTERVAL | n | cancel-watch condvar wake slice across multi-GPU ranks
-crates/cozy-runtime/src/ulysses_runtime.rs | RankPool::run_rank0_and_followers_with_yield_gate | wait_timeout | CANCEL_WATCH_POLL_INTERVAL | n | cancel-watch condvar wake slice across multi-GPU ranks
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn | wait_timeout | wait_dur | b | sleep until optional caller-supplied wasm execution deadline or cancel poll slice
 crates/cozy-wasm-host/src/sandbox.rs | wasmtime_support::WatchdogGuard::spawn#2 | wait_timeout | poll_interval | n | condvar wake slice polling external cancel flag during unbounded wasm run
 crates/engine/src/activity.rs | listed | elapsed_cmp | UNSEEN | n | prune inactive client activity entries from UI listing

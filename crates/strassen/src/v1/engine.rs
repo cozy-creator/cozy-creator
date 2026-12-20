@@ -7570,6 +7570,127 @@ impl ProcessGroup {
         Ok(())
     }
 
+    /// Broadcast `byte_len` contiguous bytes in-place from `root` to every rank on CUDA via
+    /// `ncclBroadcast` dispatched on this rank's clique-wide `comm_stream`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn broadcast_bytes(
+        &self,
+        engine: &Arc<Engine>,
+        buf_va: CuDevicePtr,
+        byte_len: usize,
+        root: usize,
+    ) -> Result<()> {
+        if root >= self.world_size {
+            return Err(Error::Config(format!(
+                "broadcast_bytes root ({root}) >= world_size ({})",
+                self.world_size
+            )));
+        }
+        if byte_len == 0 || self.world_size == 1 {
+            return Ok(());
+        }
+        let cuda = engine.cuda_inner()?;
+        let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+        let (clique, comm) = self.live_clique_and_comm()?;
+        self.run_on_rank_comm_stream(&clique, engine, cuda, |stream| {
+            comm.broadcast(buf_va, buf_va, byte_len, NcclDataType::Uint8, root, stream)
+        })
+    }
+
+    /// Broadcast a variable-length host byte packet from `root` to all ranks via 2-phase NCCL
+    /// broadcast (8-byte LE `u64` length -> `len`-byte payload over a temporary GPU scratch buffer).
+    ///
+    /// - Zero-cost clone when `world_size == 1`.
+    /// - Returns [`Error::Unsupported`] when `world_size > 1` on non-CUDA builds or non-CUDA engines.
+    pub fn broadcast_host_bytes(
+        &self,
+        engine: &Arc<Engine>,
+        payload: Option<&[u8]>,
+        root: usize,
+    ) -> Result<Vec<u8>> {
+        if root >= self.world_size {
+            return Err(Error::Config(format!(
+                "broadcast_host_bytes root ({root}) >= world_size ({})",
+                self.world_size
+            )));
+        }
+        let root_payload = if self.rank == root {
+            Some(payload.ok_or_else(|| {
+                Error::Config(format!(
+                    "broadcast_host_bytes root rank {root} requires Some(payload)"
+                ))
+            })?)
+        } else {
+            None
+        };
+        if self.world_size == 1 {
+            return Ok(root_payload.expect("validated above").to_vec());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let Ok(cuda) = engine.cuda_inner() else {
+                return Err(Error::Unsupported(
+                    "ProcessGroup::broadcast_host_bytes with world_size > 1 requires a CUDA Engine"
+                        .into(),
+                ));
+            };
+            let _ctx_guard = cuda.driver.push_context(cuda.context)?;
+            let _protect = cuda.varena_owner.protect_reclaim();
+            // Phase 1: 8-byte LE payload byte length.
+            let len_buf = DeviceBuf::alloc_on_stream(
+                Arc::clone(&cuda.driver),
+                cuda.device,
+                256,
+                cuda.compute_stream,
+            )?;
+            if let Some(src) = root_payload {
+                len_buf.upload_sync(&(src.len() as u64).to_le_bytes(), cuda.compute_stream)?;
+            }
+            self.broadcast_bytes(engine, len_buf.ptr(), 8, root)?;
+            let payload_len = if let Some(src) = root_payload {
+                cuda.driver.synchronize_stream(cuda.compute_stream)?;
+                src.len()
+            } else {
+                let mut hdr = [0u8; 8];
+                len_buf.download_sync(&mut hdr, cuda.compute_stream)?;
+                usize::try_from(u64::from_le_bytes(hdr)).map_err(|_| {
+                    Error::Config("broadcast_host_bytes payload length overflows usize".into())
+                })?
+            };
+            drop(len_buf);
+            if payload_len == 0 {
+                return Ok(Vec::new());
+            }
+            // Phase 2: `payload_len`-byte body.
+            let body_buf = DeviceBuf::alloc_on_stream(
+                Arc::clone(&cuda.driver),
+                cuda.device,
+                payload_len.max(256),
+                cuda.compute_stream,
+            )?;
+            if let Some(src) = root_payload {
+                body_buf.upload_sync(src, cuda.compute_stream)?;
+            }
+            self.broadcast_bytes(engine, body_buf.ptr(), payload_len, root)?;
+            if let Some(src) = root_payload {
+                cuda.driver.synchronize_stream(cuda.compute_stream)?;
+                Ok(src.to_vec())
+            } else {
+                let mut out = vec![0u8; payload_len];
+                body_buf.download_sync(&mut out, cuda.compute_stream)?;
+                Ok(out)
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (engine, root_payload);
+            Err(Error::Unsupported(format!(
+                "ProcessGroup::broadcast_host_bytes with world_size={} requires --features cuda",
+                self.world_size
+            )))
+        }
+    }
+
     /// Reference pure-Rust uneven ragged sequence gather (handles uneven row counts and zero-row
     /// ranks identically to the CUDA P2P `gather_bytes_ragged` implementation).
     pub fn gather_bytes_ragged_cpu(
@@ -8993,5 +9114,19 @@ mod tests {
         {
             let _ctor: fn(Arc<NcclProcessRankComm>) -> Result<Arc<ProcessGroup>> = ProcessGroup::from_rank_comm;
         }
+    }
+
+    #[test]
+    fn process_group_broadcast_host_bytes_single_rank_and_non_cuda_errors() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let single = ProcessGroup::single();
+        assert_eq!(single.broadcast_host_bytes(&engine, Some(b"hello"), 0).unwrap(), b"hello");
+        assert!(matches!(single.broadcast_host_bytes(&engine, None, 0), Err(Error::Config(_))));
+        assert!(matches!(single.broadcast_host_bytes(&engine, Some(b"x"), 1), Err(Error::Config(_))));
+
+        let sim = ProcessGroup::simulated_cpu(2, 0).unwrap();
+        assert!(matches!(sim.broadcast_host_bytes(&engine, Some(b"hello"), 0), Err(Error::Unsupported(_))));
+        let sim_f = ProcessGroup::simulated_cpu(2, 1).unwrap();
+        assert!(matches!(sim_f.broadcast_host_bytes(&engine, None, 0), Err(Error::Unsupported(_))));
     }
 }

@@ -995,8 +995,11 @@ mod tests {
                 })),
             )
             .unwrap();
-            let load: JsonValue =
-                serde_json::from_slice(&read_frame(&mut engine_stream).unwrap().unwrap()).unwrap();
+            let load: JsonValue = loop {
+                let f: JsonValue = serde_json::from_slice(&read_frame(&mut engine_stream).unwrap().unwrap()).unwrap();
+                if f.get("event").and_then(JsonValue::as_str) == Some("residency_report") { continue; }
+                break f;
+            };
             assert_eq!(load["ok"], true, "weightless load must succeed: {load}");
 
             // 4. PrepareRequest
@@ -1074,7 +1077,7 @@ mod tests {
                 let raw = read_frame(&mut engine_stream).unwrap().unwrap();
                 let frame: JsonValue = serde_json::from_slice(&raw).unwrap();
                 match frame.get("event").and_then(JsonValue::as_str) {
-                    Some("progress") => continue,
+                    Some("progress" | "residency_report") => continue,
                     Some("request") => {
                         assert_eq!(frame["kind"], "checkpoint_item");
                         assert_eq!(frame["output"], "int8");

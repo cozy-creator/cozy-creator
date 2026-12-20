@@ -6,12 +6,14 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
+use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::dist::UlyssesPlan;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
+use strassen_model::{BinaryPacketReader, BinaryPacketWriter};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeLayout,
     RopeTable, UlyssesMode, add_in_place, affine_modulate, copy_into, euler_step_in_place,
@@ -29,7 +31,7 @@ use crate::canvas::{
     ancestral_euler_step, counter_gaussian_f32,
 };
 use crate::conditioning::{
-    Ltx25ExtendedVideoState, Ltx25SpatialTilingPlan, compact_token_mask_blocks,
+    AppendedTokenGroup, Ltx25ExtendedVideoState, Ltx25SpatialTilingPlan, compact_token_mask_blocks,
 };
 use crate::{
     LTX25_ANCESTRAL_SEED_OFFSET, Ltx25Config, Ltx25Error, Ltx25LatentGrid, Ltx25Model,
@@ -1216,51 +1218,258 @@ impl Ltx25Weights {
 // Standard `strassen::model::Pipeline` Implementation (`Ltx25Pipeline`)
 // ============================================================================
 
-/// Optional multi-rank Ulysses denoise driver attached by `cozy-runtime` (`UlyssesRuntime`) so
-/// `run_two_stage_av_extended`, `run_dfr_av`, and `run_retake_av` execute connectors, VAEs,
-/// upsampler, and vocoder ONCE on rank 0 while fanning out DiT denoising across GPUs `0..P-1`.
-pub trait Ltx25MultiRankDriver: Send + Sync {
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_masked(
-        &self,
-        rank0: &mut Ltx25Pipeline,
-        mask: &TemporalRegionMask,
-        clean_video_f32: &[f32],
-        clean_audio_f32: &[f32],
-        initial_video_f32: &[f32],
-        initial_audio_f32: &[f32],
-        text_video_f32: &[f32],
-        text_audio_f32: &[f32],
+/// Active stage LoRA slot selector tagged on Option B multi-stage broadcast packets so DiT-only
+/// follower workers swap stage-specific LoRAs in lockstep with Rank 0 (`cl-1444`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Ltx25StageLoraMode {
+    #[default]
+    Active,
+    NonIcStage2,
+    Detailing,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Ltx25BroadcastMeta {
+    Done,
+    Masked {
+        lora_mode: Ltx25StageLoraMode,
+        grid: Ltx25LatentGrid,
+        mark_first_frame_keyframe: bool,
+        video_span_bits: Option<(u64, u64)>,
+        audio_span_bits: Option<(u64, u64)>,
         text_tokens: usize,
-        sigmas: &[f64],
+        eta_bits: u64,
+        seed: u64,
+        step_offset: usize,
+    },
+    Conditioned {
+        lora_mode: Ltx25StageLoraMode,
+        grid: Ltx25LatentGrid,
+        target_tokens: usize,
+        total_tokens: usize,
+        keyframe_marked_ranges: Vec<(usize, usize)>,
+        generated_slot_range: Option<(usize, usize)>,
+        appended_groups: Vec<AppendedTokenGroup>,
+        mod_block_size: usize,
+        text_tokens: usize,
+        eta_bits: u64,
+        seed: u64,
+        step_offset: usize,
+        ancestral_seed_offset: u64,
+    },
+}
+
+pub(crate) enum Ltx25BroadcastPacket {
+    Masked {
+        lora_mode: Ltx25StageLoraMode,
+        mask: TemporalRegionMask,
+        clean_video_f32: Vec<f32>,
+        clean_audio_f32: Vec<f32>,
+        initial_video_f32: Vec<f32>,
+        initial_audio_f32: Vec<f32>,
+        text_video_f32: Vec<f32>,
+        text_audio_f32: Vec<f32>,
+        text_tokens: usize,
+        sigmas: Vec<f64>,
         eta: f64,
         seed: u64,
         step_offset: usize,
-        quant_policy: QuantPolicy,
-        attn_policy: AttentionPolicy,
-        cb: &mut dyn RunCallbacks,
-    ) -> Result<MaskedDenoiseOutput>;
-
-    #[allow(clippy::too_many_arguments)]
-    fn denoise_conditioned(
-        &self,
-        rank0: &mut Ltx25Pipeline,
-        video_state: &Ltx25ExtendedVideoState,
-        audio_token_mask: &[f32],
-        clean_audio_f32: &[f32],
-        initial_audio_f32: &[f32],
-        text_video_f32: &[f32],
-        text_audio_f32: &[f32],
+    },
+    Conditioned {
+        lora_mode: Ltx25StageLoraMode,
+        video_state: Ltx25ExtendedVideoState,
+        audio_token_mask: Vec<f32>,
+        clean_audio_f32: Vec<f32>,
+        initial_audio_f32: Vec<f32>,
+        text_video_f32: Vec<f32>,
+        text_audio_f32: Vec<f32>,
         text_tokens: usize,
-        sigmas: &[f64],
+        sigmas: Vec<f64>,
         eta: f64,
         seed: u64,
         step_offset: usize,
         ancestral_seed_offset: u64,
-        quant_policy: QuantPolicy,
-        attn_policy: AttentionPolicy,
-        cb: &mut dyn RunCallbacks,
-    ) -> Result<ConditionedDenoiseOutput>;
+    },
+    Done,
+}
+
+fn map_pkt_err(err: strassen_model::ModelError) -> Ltx25Error {
+    Ltx25Error::Config(err.to_string())
+}
+
+pub(crate) fn encode_ltx25_done_packet() -> Result<Vec<u8>> {
+    BinaryPacketWriter::new(&Ltx25BroadcastMeta::Done)
+        .map(BinaryPacketWriter::finish)
+        .map_err(map_pkt_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_ltx25_masked_packet(
+    lora_mode: Ltx25StageLoraMode,
+    mask: &TemporalRegionMask,
+    clean_video_f32: &[f32],
+    clean_audio_f32: &[f32],
+    initial_video_f32: &[f32],
+    initial_audio_f32: &[f32],
+    text_video_f32: &[f32],
+    text_audio_f32: &[f32],
+    text_tokens: usize,
+    sigmas: &[f64],
+    eta: f64,
+    seed: u64,
+    step_offset: usize,
+) -> Result<Vec<u8>> {
+    let meta = Ltx25BroadcastMeta::Masked {
+        lora_mode,
+        grid: mask.grid,
+        mark_first_frame_keyframe: mask.mark_first_frame_keyframe,
+        video_span_bits: mask.video_span.map(|(a, b)| (a.to_bits(), b.to_bits())),
+        audio_span_bits: mask.audio_span.map(|(a, b)| (a.to_bits(), b.to_bits())),
+        text_tokens,
+        eta_bits: eta.to_bits(),
+        seed,
+        step_offset,
+    };
+    let mut w = BinaryPacketWriter::new(&meta).map_err(map_pkt_err)?;
+    for s in [
+        mask.video_frame_mask.as_slice(),
+        mask.audio_token_mask.as_slice(),
+        clean_video_f32,
+        clean_audio_f32,
+        initial_video_f32,
+        initial_audio_f32,
+        text_video_f32,
+        text_audio_f32,
+    ] {
+        w.push_f32_slice(s);
+    }
+    w.push_f64_slice(sigmas);
+    Ok(w.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_ltx25_conditioned_packet(
+    lora_mode: Ltx25StageLoraMode,
+    video_state: &Ltx25ExtendedVideoState,
+    audio_token_mask: &[f32],
+    clean_audio_f32: &[f32],
+    initial_audio_f32: &[f32],
+    text_video_f32: &[f32],
+    text_audio_f32: &[f32],
+    text_tokens: usize,
+    sigmas: &[f64],
+    eta: f64,
+    seed: u64,
+    step_offset: usize,
+    ancestral_seed_offset: u64,
+) -> Result<Vec<u8>> {
+    let meta = Ltx25BroadcastMeta::Conditioned {
+        lora_mode,
+        grid: video_state.grid,
+        target_tokens: video_state.target_tokens,
+        total_tokens: video_state.total_tokens,
+        keyframe_marked_ranges: video_state.keyframe_marked_ranges.clone(),
+        generated_slot_range: video_state.generated_slot_range,
+        appended_groups: video_state.appended_groups.clone(),
+        mod_block_size: video_state.mod_block_size,
+        text_tokens,
+        eta_bits: eta.to_bits(),
+        seed,
+        step_offset,
+        ancestral_seed_offset,
+    };
+    let mut w = BinaryPacketWriter::new(&meta).map_err(map_pkt_err)?;
+    for s in [
+        video_state.clean_video_f32.as_slice(),
+        video_state.initial_video_f32.as_slice(),
+        video_state.token_mask.as_slice(),
+        video_state.mod_block_masks.as_slice(),
+        audio_token_mask,
+        clean_audio_f32,
+        initial_audio_f32,
+        text_video_f32,
+        text_audio_f32,
+    ] {
+        w.push_f32_slice(s);
+    }
+    let mut coords_flat = Vec::with_capacity(video_state.coords.len() * 6);
+    for c in &video_state.coords {
+        coords_flat.extend_from_slice(&[c[0][0], c[0][1], c[1][0], c[1][1], c[2][0], c[2][1]]);
+    }
+    w.push_f64_slice(&coords_flat);
+    w.push_f64_slice(sigmas);
+    Ok(w.finish())
+}
+
+pub(crate) fn decode_ltx25_packet(raw: &[u8]) -> Result<Ltx25BroadcastPacket> {
+    let (meta, mut r) = BinaryPacketReader::open::<Ltx25BroadcastMeta>(raw).map_err(map_pkt_err)?;
+    match meta {
+        Ltx25BroadcastMeta::Done => {
+            r.finish().map_err(map_pkt_err)?;
+            Ok(Ltx25BroadcastPacket::Done)
+        }
+        Ltx25BroadcastMeta::Masked {
+            lora_mode, grid, mark_first_frame_keyframe, video_span_bits, audio_span_bits,
+            text_tokens, eta_bits, seed, step_offset,
+        } => {
+            let mask = TemporalRegionMask {
+                grid,
+                video_frame_mask: r.next_f32_vec().map_err(map_pkt_err)?,
+                audio_token_mask: r.next_f32_vec().map_err(map_pkt_err)?,
+                mark_first_frame_keyframe,
+                video_span: video_span_bits.map(|(a, b)| (f64::from_bits(a), f64::from_bits(b))),
+                audio_span: audio_span_bits.map(|(a, b)| (f64::from_bits(a), f64::from_bits(b))),
+            };
+            let clean_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let clean_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let initial_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let initial_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let text_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let text_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let sigmas = r.next_f64_vec().map_err(map_pkt_err)?;
+            r.finish().map_err(map_pkt_err)?;
+            Ok(Ltx25BroadcastPacket::Masked {
+                lora_mode, mask, clean_video_f32, clean_audio_f32, initial_video_f32,
+                initial_audio_f32, text_video_f32, text_audio_f32, text_tokens, sigmas,
+                eta: f64::from_bits(eta_bits), seed, step_offset,
+            })
+        }
+        Ltx25BroadcastMeta::Conditioned {
+            lora_mode, grid, target_tokens, total_tokens, keyframe_marked_ranges,
+            generated_slot_range, appended_groups, mod_block_size, text_tokens, eta_bits, seed,
+            step_offset, ancestral_seed_offset,
+        } => {
+            let clean_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let initial_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let token_mask = r.next_f32_vec().map_err(map_pkt_err)?;
+            let mod_block_masks = r.next_f32_vec().map_err(map_pkt_err)?;
+            let audio_token_mask = r.next_f32_vec().map_err(map_pkt_err)?;
+            let clean_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let initial_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let text_video_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let text_audio_f32 = r.next_f32_vec().map_err(map_pkt_err)?;
+            let coords_flat = r.next_f64_vec().map_err(map_pkt_err)?;
+            if !coords_flat.len().is_multiple_of(6) {
+                return Err(Ltx25Error::Config("Conditioned packet coords length not multiple of 6".into()));
+            }
+            let coords = coords_flat
+                .chunks_exact(6)
+                .map(|c| [[c[0], c[1]], [c[2], c[3]], [c[4], c[5]]])
+                .collect();
+            let sigmas = r.next_f64_vec().map_err(map_pkt_err)?;
+            r.finish().map_err(map_pkt_err)?;
+            let video_state = Ltx25ExtendedVideoState {
+                grid, target_tokens, total_tokens, clean_video_f32, initial_video_f32, token_mask,
+                coords, keyframe_marked_ranges, generated_slot_range, appended_groups,
+                mod_block_size, mod_block_masks,
+            };
+            Ok(Ltx25BroadcastPacket::Conditioned {
+                lora_mode, video_state, audio_token_mask, clean_audio_f32, initial_audio_f32,
+                text_video_f32, text_audio_f32, text_tokens, sigmas,
+                eta: f64::from_bits(eta_bits), seed, step_offset, ancestral_seed_offset,
+            })
+        }
+    }
 }
 
 /// End-to-end LTX-2.5 dual-stream Audio+Video pipeline built cleanly on `strassen::v1`.
@@ -1268,7 +1477,7 @@ pub struct Ltx25Pipeline {
     engine: Arc<Engine>,
     weights: Ltx25Weights,
     dist: Option<Arc<ProcessGroup>>,
-    multi_rank_driver: Option<Arc<dyn Ltx25MultiRankDriver>>,
+    stage_lora_mode: Ltx25StageLoraMode,
     loras: Arc<LoraSet>,
     yield_gate: Option<Arc<StepYieldGate>>,
     variant_label: String,
@@ -1319,7 +1528,7 @@ impl Ltx25Pipeline {
             engine,
             weights,
             dist: None,
-            multi_rank_driver: None,
+            stage_lora_mode: Ltx25StageLoraMode::Active,
             loras: LoraSet::empty_arc(),
             yield_gate: None,
             variant_label,
@@ -1328,9 +1537,9 @@ impl Ltx25Pipeline {
         }
     }
 
-    /// Attach or clear an optional multi-rank Ulysses denoise driver (e.g. `UlyssesRuntime`).
-    pub fn set_multi_rank_driver(&mut self, driver: Option<Arc<dyn Ltx25MultiRankDriver>>) {
-        self.multi_rank_driver = driver;
+    /// Record the active stage LoRA mode for Option B multi-stage follower broadcasts.
+    pub fn set_stage_lora_mode(&mut self, mode: Ltx25StageLoraMode) {
+        self.stage_lora_mode = mode;
     }
 
     /// Attach a multi-GPU Ulysses [`ProcessGroup`] (1x..8x dual-stream sequence parallelism).
@@ -1835,25 +2044,13 @@ impl Ltx25Pipeline {
         attn_policy: AttentionPolicy,
         cb: &mut dyn RunCallbacks,
     ) -> Result<MaskedDenoiseOutput> {
-        if let Some(driver) = self.multi_rank_driver.clone() {
-            return driver.denoise_masked(
-                self,
-                mask,
-                clean_video_f32,
-                clean_audio_f32,
-                initial_video_f32,
-                initial_audio_f32,
-                text_video_f32,
-                text_audio_f32,
-                text_tokens,
-                sigmas,
-                eta,
-                seed,
-                step_offset,
-                quant_policy,
-                attn_policy,
-                cb,
-            );
+        if let Some(pg) = self.dist.as_ref().filter(|pg| pg.is_distributed() && pg.rank() == 0) {
+            let pkt = encode_ltx25_masked_packet(
+                self.stage_lora_mode, mask, clean_video_f32, clean_audio_f32,
+                initial_video_f32, initial_audio_f32, text_video_f32, text_audio_f32,
+                text_tokens, sigmas, eta, seed, step_offset,
+            )?;
+            let _ = pg.broadcast_host_bytes(&self.engine, Some(&pkt), 0)?;
         }
         self.denoise_masked_rank(
             mask,
@@ -2393,29 +2590,17 @@ impl Ltx25Pipeline {
                 cb,
             );
         }
-        // Respect the `video_self_attn_bias` guard: only engage multi-rank Ulysses when custom
-        // video self-attention bias is absent!
+        // Respect the `video_self_attn_bias` guard: only engage multi-rank Ulysses broadcast when
+        // custom video self-attention bias is absent!
         if video_state.build_self_attention_bias().is_none()
-            && let Some(driver) = self.multi_rank_driver.clone()
+            && let Some(pg) = self.dist.as_ref().filter(|pg| pg.is_distributed() && pg.rank() == 0)
         {
-            return driver.denoise_conditioned(
-                self,
-                video_state,
-                audio_token_mask,
-                clean_audio_f32,
-                initial_audio_f32,
-                text_video_f32,
-                text_audio_f32,
-                text_tokens,
-                sigmas,
-                eta,
-                seed,
-                step_offset,
-                ancestral_seed_offset,
-                quant_policy,
-                attn_policy,
-                cb,
-            );
+            let pkt = encode_ltx25_conditioned_packet(
+                self.stage_lora_mode, video_state, audio_token_mask, clean_audio_f32,
+                initial_audio_f32, text_video_f32, text_audio_f32, text_tokens,
+                sigmas, eta, seed, step_offset, ancestral_seed_offset,
+            )?;
+            let _ = pg.broadcast_host_bytes(&self.engine, Some(&pkt), 0)?;
         }
         self.denoise_conditioned_rank(
             video_state,
