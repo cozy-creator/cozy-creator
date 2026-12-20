@@ -395,16 +395,7 @@ pub(crate) fn widths(
         }
     }
 
-    let gpu_states: Vec<estimate::GpuPlanState> = (0..total_gpus)
-        .map(|d| estimate::GpuPlanState {
-            ordinal: d,
-            free_ms: device_free[d],
-            out_of_service: out_of_service[d],
-            tier1_capable: false,
-            tier2_yield_eta_ms: None,
-            warm_keys: Vec::new(),
-        })
-        .collect();
+    let gpu_states = build_gpu_plan_states(pool, &device_free, &out_of_service);
     let plan_jobs: Vec<estimate::PlanQueueJob> = jobs
         .iter()
         .zip(&queued)
@@ -426,4 +417,105 @@ pub(crate) fn widths(
         .filter(|((root, job), place)| job.running.is_none() && root.queued.chooses && place.placed.width > 0)
         .map(|((root, _), place)| (root.key(), Start { width: place.placed.width, wait_ms: place.placed.start_ms.map(|ms| ms.max(0.0) as u64) }))
         .collect())
+}
+
+fn build_gpu_plan_states(
+    pool: &crate::gpu_service::Pool,
+    device_free: &[Option<f64>],
+    out_of_service: &[bool],
+) -> Vec<estimate::GpuPlanState> {
+    let overlays = pool.gpu_status_overlays();
+    let gpu_ids = pool.gpu_physical_ids();
+    (0..device_free.len())
+        .map(|d| {
+            let overlay = gpu_ids.get(d).and_then(|gpu| overlays.get(gpu));
+            estimate::GpuPlanState {
+                ordinal: d,
+                free_ms: device_free[d],
+                out_of_service: out_of_service[d],
+                tier1_capable: overlay.is_some_and(|o| o.tier1_capable),
+                tier2_yield_eta_ms: overlay.and_then(|o| o.tier2_yield_eta_ms),
+                warm_keys: overlay.map(|o| o.warm_models.clone()).unwrap_or_default(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn estimate_widths_reads_live_scheduler_residency_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(serde_json::json!({
+            "devices": "0,1",
+            "inventory": [
+                {
+                    "device_index": 0,
+                    "device_name": "RTX PRO 6000",
+                    "device_uuid": "GPU-est-0",
+                    "driver_version": "570.0",
+                    "memory_bytes": 96u64 << 30,
+                    "pci_bus_id": "0000:01:00.0",
+                    "compute_cap": "12.0",
+                },
+                {
+                    "device_index": 1,
+                    "device_name": "RTX PRO 6000",
+                    "device_uuid": "GPU-est-1",
+                    "driver_version": "570.0",
+                    "memory_bytes": 96u64 << 30,
+                    "pci_bus_id": "0000:02:00.0",
+                    "compute_cap": "12.0",
+                }
+            ],
+        }))
+        .unwrap()
+        .checked()
+        .unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("pool"), cfg, store.clone()).unwrap();
+        let gpu0 = executor_api::PhysicalGpuId::new("GPU-est-0");
+        pool.scheduler().residency_report(
+            gpu0.clone(),
+            1,
+            executor_api::GpuResidency {
+                gpu: gpu0.clone(),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 60u64 << 30,
+                resident_models: vec![executor_api::ResidentModel {
+                    construction: "gpu-minimax-h3".into(),
+                    gpu: 0,
+                    tier: executor_api::ResidencyTier::Gpu,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let states = loop {
+            let st = build_gpu_plan_states(&pool, &[Some(0.0), Some(0.0)], &[false, false]);
+            if st[0].warm_keys.contains(&"gpu-minimax-h3".to_owned()) {
+                break st;
+            }
+            assert!(std::time::Instant::now() < deadline, "overlay did not propagate");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(states.len(), 2);
+        assert_eq!(states[0].warm_keys, vec!["gpu-minimax-h3".to_owned()]);
+        assert!(states[1].warm_keys.is_empty());
+
+        let service = crate::service::Service::open(
+            &dir.path().join("svc"),
+            &dir.path().join("gens"),
+            2,
+            store,
+        )
+        .unwrap();
+        let planned = widths(&service, &pool, &[None]).unwrap();
+        assert!(planned.is_empty());
+        pool.stop().unwrap();
+    }
 }

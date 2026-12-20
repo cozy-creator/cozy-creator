@@ -4509,9 +4509,9 @@ mod tests {
         let pool_1gpu = Pool::new(&dir.path().join("pool-1gpu"), cfg_1gpu, store).expect("pool 1gpu");
 
         let multi_bin =
-            crate::gpu_service::node_daemon_tests::write_mock_cozy_runtime(dir.path(), "mock-multi", 1);
+            crate::gpu_service::test_helpers::write_mock_cozy_runtime(dir.path(), "mock-multi", 1);
         let legacy_bin =
-            crate::gpu_service::node_daemon_tests::write_mock_cozy_runtime(dir.path(), "mock-legacy", 0);
+            crate::gpu_service::test_helpers::write_mock_cozy_runtime(dir.path(), "mock-legacy", 0);
         let multi_native = crate::native_executor::NativeExecutor::Strassen(multi_bin.clone());
         let legacy_native = crate::native_executor::NativeExecutor::Strassen(legacy_bin.clone());
 

@@ -388,7 +388,11 @@ async fn pictured(
     blocking(runs, move |runs| {
         let pool = runs.service.pool();
         let resident = pool.as_deref().map(|pool| pool.resident()).unwrap_or_default();
-        let mut frame = picture(&identity, held, resident);
+        let overlays = pool
+            .as_deref()
+            .map(|pool| pool.gpu_status_overlays())
+            .unwrap_or_default();
+        let mut frame = picture(&identity, held, resident, &overlays);
         if let Some((sha256, schema_hash)) = pool.as_deref().map(|pool| pool.sidecar_identity()) {
             frame.node.sidecar_sha256 = sha256;
             frame.node.sidecar_schema_hash = schema_hash;
@@ -450,7 +454,24 @@ fn host() -> &'static (String, u64) {
     })
 }
 
-fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) -> v1::StatusFrame {
+fn apply_gpu_overlay(gpu: &mut v1::Gpu, overlay: Option<&crate::scheduler::types::GpuStatusOverlay>) {
+    gpu.tier1_capable = overlay.is_some_and(|o| o.tier1_capable);
+    gpu.tier2_yield_eta_ms = overlay.and_then(|o| o.tier2_yield_eta_ms);
+    gpu.residency = overlay.map(|o| v1::GpuResidencySummary {
+        nvml_free_bytes: o.nvml_free_bytes,
+        varena_reclaimable_bytes: o.varena_reclaimable_bytes,
+        varena_pinned_bytes: o.varena_pinned_bytes,
+        nccl_comm_bytes: o.nccl_comm_bytes,
+        warm_models: o.warm_models.clone(),
+    });
+}
+
+fn picture(
+    identity: &MachineIdentity,
+    held: Held,
+    resident: Vec<v1::Resident>,
+    overlays: &std::collections::BTreeMap<executor_api::PhysicalGpuId, crate::scheduler::types::GpuStatusOverlay>,
+) -> v1::StatusFrame {
     let Held { runs, environments, warm, models, mut memory, lost, mut out, queue, times, link, drive, serving, nvlink, interconnect, mut ahead, unsaved_outputs } = held;
     let (updates, lifecycle) = (&identity.updates, &identity.lifecycle);
     let activity = crate::activity::listed(|id| runs.iter().any(|run| run.id == id) || ahead.iter().any(|own| own.id == id));
@@ -509,25 +530,29 @@ fn picture(identity: &MachineIdentity, held: Held, resident: Vec<v1::Resident>) 
         gpus: identity
             .gpus
             .iter()
-            .map(|g| v1::Gpu {
-                index: g.device_index,
-                name: g.device_name.clone(),
-                uuid: g.device_uuid.clone(),
-                pci_bus_id: g.pci_bus_id.clone(),
-                memory_bytes: g.memory_bytes,
-                driver: g.driver_version.clone(),
-                family: match g.compute_cap.as_str() {
-                    "" => String::new(),
-                    cc => crate::precision::Gpus::of(&[cc]).name,
-                },
-                memory_class: g.memory_class.clone(),
-                memory_limit_bytes: identity.gpu_memory_limit.filter(|&l| l < g.memory_bytes).unwrap_or(0),
-                display: drives_display(&g.device_uuid),
-                memory: memory.remove(&g.device_uuid),
-                out_of_service: out.remove(&g.device_uuid).unwrap_or_default(),
-                tier1_capable: false,
-                tier2_yield_eta_ms: None,
-                residency: None,
+            .map(|g| {
+                let mut row = v1::Gpu {
+                    index: g.device_index,
+                    name: g.device_name.clone(),
+                    uuid: g.device_uuid.clone(),
+                    pci_bus_id: g.pci_bus_id.clone(),
+                    memory_bytes: g.memory_bytes,
+                    driver: g.driver_version.clone(),
+                    family: match g.compute_cap.as_str() {
+                        "" => String::new(),
+                        cc => crate::precision::Gpus::of(&[cc]).name,
+                    },
+                    memory_class: g.memory_class.clone(),
+                    memory_limit_bytes: identity.gpu_memory_limit.filter(|&l| l < g.memory_bytes).unwrap_or(0),
+                    display: drives_display(&g.device_uuid),
+                    memory: memory.remove(&g.device_uuid),
+                    out_of_service: out.remove(&g.device_uuid).unwrap_or_default(),
+                    tier1_capable: false,
+                    tier2_yield_eta_ms: None,
+                    residency: None,
+                };
+                apply_gpu_overlay(&mut row, overlays.get(&executor_api::PhysicalGpuId::new(g.device_uuid.clone())));
+                row
             })
             .collect(),
         hubs: identity
@@ -756,5 +781,77 @@ mod tests {
             ).unwrap();
             assert_eq!((matched.sha256.as_str(), matched.schema_hash.as_deref()), (cur_sha.as_str(), Some("0xfeedfacecafebeef")));
         }
+    }
+
+    #[test]
+    fn live_scheduler_residency_report_populates_status_frame_gpu_overlays() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(serde_json::json!({
+            "devices": "0",
+            "inventory": [{
+                "device_index": 0,
+                "device_name": "RTX PRO 6000",
+                "device_uuid": "GPU-live-overlay-0",
+                "driver_version": "570.0",
+                "memory_bytes": 96u64 << 30,
+                "pci_bus_id": "0000:01:00.0",
+                "compute_cap": "12.0",
+            }],
+        }))
+        .unwrap()
+        .checked()
+        .unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("gpu"), gpu_cfg, store).unwrap();
+        let gpu0 = executor_api::PhysicalGpuId::new("GPU-live-overlay-0");
+        pool.scheduler().residency_report(
+            gpu0.clone(),
+            1,
+            executor_api::GpuResidency {
+                gpu: gpu0.clone(),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 50u64 << 30,
+                varena_reclaimable_bytes: 20u64 << 30,
+                varena_pinned_bytes: 12u64 << 30,
+                nccl_comm_bytes: 512u64 << 20,
+                resident_models: vec![executor_api::ResidentModel {
+                    construction: "gpu-flux-2".into(),
+                    gpu: 0,
+                    tier: executor_api::ResidencyTier::Gpu,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let overlay = loop {
+            let overlays = pool.gpu_status_overlays();
+            if overlays
+                .get(&gpu0)
+                .is_some_and(|o| o.warm_models.contains(&"gpu-flux-2".to_owned()))
+            {
+                break overlays;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ResidencyReport did not propagate into live gpu_status_overlays()"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+
+        let mut row = v1::Gpu {
+            index: 0,
+            uuid: "GPU-live-overlay-0".into(),
+            ..Default::default()
+        };
+        apply_gpu_overlay(&mut row, overlay.get(&gpu0));
+        let summary = row.residency.expect("residency summary must be populated");
+        assert_eq!(summary.nvml_free_bytes, 50u64 << 30);
+        assert_eq!(summary.varena_reclaimable_bytes, 20u64 << 30);
+        assert_eq!(summary.varena_pinned_bytes, 12u64 << 30);
+        assert_eq!(summary.nccl_comm_bytes, 512u64 << 20);
+        assert_eq!(summary.warm_models, vec!["gpu-flux-2".to_owned()]);
+        pool.stop().unwrap();
     }
 }
