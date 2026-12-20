@@ -91,11 +91,8 @@ pub const TAP_PH3_OUTPUT: &str = "image";
 // Temporary Compatibility Wrapper (`generate`)
 // ============================================================================
 
-/// Wire input contract for `p-h3-image/generate` (flattening catalog [`GenerateInput`]).
-///
-/// Retains `prompt` solely for legacy `cozy-runtime` tests
-/// (`crates/cozy-runtime/src/plugin_host.rs:3838`, `crates/cozy-runtime/src/server.rs:12855`);
-/// Engine strips `prompt` on `p-h3-image/generate` per catalog.
+/// Wire input contract for `p-h3-image/generate` (flattening catalog [`GenerateInput`],
+/// which accepts `prompt` as an alias for `instructions`).
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -105,8 +102,6 @@ pub const TAP_PH3_OUTPUT: &str = "image";
 pub struct PH3ImageGenerateInputs {
     #[cozy(flatten)]
     pub catalog: GenerateInput,
-    #[cozy(staged_media(image), max_items = 8)]
-    pub prompt: Option<PromptInput>,
 }
 
 /// Validated, normalized request produced during `prepare()` and executed in `run_prepared()`.
@@ -378,7 +373,7 @@ fn build_normalized_ph3(
 fn normalize_generate_inputs(
     inputs: PH3ImageGenerateInputs,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
-    let PH3ImageGenerateInputsFields { catalog, prompt } = inputs.into_fields();
+    let PH3ImageGenerateInputsFields { catalog } = inputs.into_fields();
 
     let cozy_model_catalog::models::p_h3_image::GenerateInputFields {
         instructions,
@@ -388,15 +383,9 @@ fn normalize_generate_inputs(
         edit_frame,
     } = catalog.into_fields();
 
-    let active_prompt = if !instructions.text.is_empty() || !instructions.references.is_empty() {
-        instructions
-    } else {
-        prompt.unwrap_or(instructions)
-    };
-
     build_normalized_ph3(
         false,
-        active_prompt,
+        instructions,
         None,
         aspect_ratio,
         megapixels,

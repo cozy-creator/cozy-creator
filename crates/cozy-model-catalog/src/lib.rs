@@ -277,4 +277,41 @@ mod tests {
         assert_eq!(nr["top_k"], json!(20));
         assert!(nr.get("t2i_brief_system").is_none());
     }
+
+    #[test]
+    fn minimax_h3_image_and_p_h3_image_accept_prompt_alias_for_instructions() {
+        let mh3 = models::minimax_h3_image::GenerateInput::from_wire_value(json!({
+            "prompt": "a red fox"
+        }))
+        .expect("minimax-h3-image/generate must bind `prompt` alias to `instructions`");
+        assert_eq!(mh3.instructions.text, "a red fox");
+
+        let ph3 = models::p_h3_image::GenerateInput::from_wire_value(json!({
+            "prompt": "a red fox"
+        }))
+        .expect("p-h3-image/generate must bind `prompt` alias to `instructions`");
+        assert_eq!(ph3.instructions.text, "a red fox");
+
+        for spec in [&models::minimax_h3_image::SPEC, &models::p_h3_image::SPEC] {
+            let doc = spec.to_package_manifest_json();
+            let gen_fn = doc["functions"]
+                .as_array()
+                .expect("functions array")
+                .iter()
+                .find(|f| f["name"] == "generate")
+                .expect("generate function");
+            let instr = gen_fn["request"]["fields"]
+                .as_array()
+                .expect("request fields")
+                .iter()
+                .find(|f| f["name"] == "instructions")
+                .expect("instructions field");
+            assert_eq!(
+                instr["extra"]["aliases"],
+                json!(["prompt"]),
+                "{}/generate instructions field must advertise `prompt` alias",
+                spec.id
+            );
+        }
+    }
 }

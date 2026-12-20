@@ -576,18 +576,28 @@ impl Binder<'_> {
         Ok(())
     }
 
-    /// Folds a field name onto its declared spelling; an exact spelling wins.
+    /// Folds a field name (or declared field alias) onto its declared spelling; an exact spelling wins.
     fn fold(&self, key: &str) -> Result<String, Error> {
         if self.callable.field(key).is_some() {
             return Ok(key.to_owned());
         }
-        let matches: Vec<&Field> = self
+        let by_name: Vec<&Field> = self
             .callable
             .request
             .fields
             .iter()
             .filter(|f| f.name.eq_ignore_ascii_case(key))
             .collect();
+        let matches = if !by_name.is_empty() {
+            by_name
+        } else {
+            self.callable
+                .request
+                .fields
+                .iter()
+                .filter(|f| f.aliases().any(|alias| alias.eq_ignore_ascii_case(key)))
+                .collect()
+        };
         match matches.as_slice() {
             [] => Ok(key.to_owned()),
             [one] => Ok(one.name.clone()),

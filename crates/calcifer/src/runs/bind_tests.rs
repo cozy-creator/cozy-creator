@@ -552,3 +552,42 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     .unwrap();
     assert!(bound_str.files.is_empty());
 }
+
+#[tokio::test]
+async fn prompt_alias_binds_to_instructions_on_minimax_h3_image_and_p_h3_image() {
+    let dir = tempfile::tempdir().unwrap();
+    for (pkg, target) in [
+        ("minimax-h3-image", "_/minimax-h3-image/generate"),
+        ("p-h3-image", "_/p-h3-image/generate"),
+    ] {
+        let builtin = api::builtins::find(pkg).expect("builtin exists");
+        let interface = builtin.interface();
+        let callable = interface
+            .callables
+            .iter()
+            .find(|c| c.name == "generate")
+            .expect("generate callable");
+        let terms = Terms {
+            input: None,
+            inputs: vec!["prompt=a red fox".into()],
+            input_text: None,
+            assets: vec![],
+            fidelities: vec![],
+            loras: vec![],
+            key: format!("prompt-alias-{pkg}"),
+            paths: BTreeMap::new(),
+            digests: None,
+            clips: Clips {
+                dir: dir.path().join("clips"),
+                home: platform::paths::Home::under(dir.path()),
+            },
+            project: None,
+            artifacts: ArtifactResolver::None,
+        };
+        let bound = bind(target, None, "", &interface, callable, &terms)
+            .await
+            .unwrap();
+        assert_eq!(bound.payload["instructions"], json!("a red fox"), "{target}");
+        assert!(bound.ignored.is_empty(), "{target} ignored: {:?}", bound.ignored);
+    }
+}
