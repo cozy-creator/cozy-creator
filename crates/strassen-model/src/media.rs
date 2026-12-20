@@ -109,16 +109,19 @@ pub fn collect_prompt_and_direct_refs(
             refs.len()
         )));
     }
+    prompt.references = refs;
+    order_edit_reference(&mut prompt, edit_first)?;
+    Ok(prompt)
+}
+
+/// Validate all roles before mutating the order. Return the original index
+/// so callers can renumber labels in prompts, including a target already first.
+pub fn order_edit_reference(prompt: &mut PromptInput, edit_first: bool) -> Result<Option<usize>> {
+    let refs = &mut prompt.references;
     let mut edit = None;
     for (i, r) in refs.iter().enumerate() {
-        match r
-            .role
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+        let role = r.role.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+        match role.as_str() {
             "" | "ref" | "reference" => {}
             "edit" if edit.is_none() => edit = Some(i),
             "edit" => {
@@ -126,9 +129,9 @@ pub fn collect_prompt_and_direct_refs(
                     "only one image reference may have role edit".into(),
                 ));
             }
-            other => {
+            _ => {
                 return Err(ModelError::InvalidInput(format!(
-                    "unsupported reference role {other:?}"
+                    "unsupported reference role {role:?}"
                 )));
             }
         }
@@ -136,8 +139,7 @@ pub fn collect_prompt_and_direct_refs(
     if edit_first && let Some(idx) = edit {
         refs[..=idx].rotate_right(1);
     }
-    prompt.references = refs;
-    Ok(prompt)
+    Ok(edit)
 }
 
 #[cfg(test)]
@@ -148,7 +150,9 @@ mod tests {
     fn map_order_array_order_and_edit_promotion() {
         let prompt = json!({"text":"scene", "references":{"z":"z","a":"a"}});
         let direct = json!(["d", "c", {"file":"x","role":"edit"}]);
-        let parsed = collect_prompt_and_direct_refs(prompt.clone(), direct, 5, true).unwrap();
+        let mut parsed = collect_prompt_and_direct_refs(prompt.clone(), direct, 5, false).unwrap();
+        assert_eq!(order_edit_reference(&mut parsed, true).unwrap(), Some(2));
+        assert_eq!(order_edit_reference(&mut parsed, false).unwrap(), Some(0));
         let ids = |p: PromptInput| {
             p.references
                 .into_iter()
