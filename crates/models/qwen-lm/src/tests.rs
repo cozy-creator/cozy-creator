@@ -4507,3 +4507,16 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         assert!(!d.meets_d3_gate);
     }
 }
+
+#[test]
+fn greedy_verify_fast_path_matches_masked_sort_including_ties() {
+    let scores = [f32::NEG_INFINITY, -0.0, 0.0, 11.0, 11.0, 5.0, 20.0, f32::INFINITY];
+    let params = SamplingParams::greedy();
+    let mut histogram = PenaltyHistogram::new();
+    histogram.record_committed(3);
+    for n in 1..=scores.len() {
+        let mask = crate::state_machine::TokenMask::allow_all(n);
+        let f = |m| sample_canonical(&scores[..n], m, &histogram, &[4], params, n);
+        assert_eq!(f(None), f(Some(&mask)));
+    }
+}

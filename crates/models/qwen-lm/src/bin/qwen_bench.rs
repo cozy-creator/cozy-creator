@@ -2181,10 +2181,12 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let mtp_accept_rate = mtp_stats.map(|st| st.accept_rate());
     let mtp_mean_tokens_per_step = mtp_stats.map(|st| st.mean_tokens_per_step());
     let mtp_greedy_matches_baseline = if mtp_decoder.is_enabled() {
-        Some(mtp_decoder.verify_greedy_parity_against_baseline(
-            &mut ctx, &bundle.model, bank_ref, &prompt_tokens, args.max_tokens.clamp(4, 16),
+        let proof = mtp_decoder.verify_greedy_parity_against_baseline(
+            &mut ctx, &bundle.model, bank_ref, &prompt_tokens, args.max_tokens,
             eos, grammar.clone(), args.kv_dtype, max_seq_len, args.graph,
-        )?.mtp_greedy_matches_baseline)
+        )?;
+        // Compare the actual timed answer as well as both independent reruns.
+        Some(proof.mtp_greedy_matches_baseline && proof.baseline_tokens == generated)
     } else { None };
     let stats = session.graph_cache.stats();
     let streamed_stats = streamed_runtime.as_ref().map(StreamedExpertRuntime::stats);

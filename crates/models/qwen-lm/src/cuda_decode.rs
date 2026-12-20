@@ -8288,7 +8288,7 @@ impl QwenDecodeSession {
         }
 
         // ONE batched verification pass over all `M = eff_k + 1` candidates!
-        let (graph_outcome, verify_fwd, kv_on_dev) =
+        let (graph_outcome, mut verify_fwd, kv_on_dev) =
             self.run_graph_forward_batch(ctx, model, weights, &candidates, base_pos)?;
 
         let mut accepted_spec = 0usize;
@@ -8334,7 +8334,6 @@ impl QwenDecodeSession {
 
         let commit_count = accepted_spec + 1;
         let rolled_back = accepted_spec < eff_k;
-        let next_logits = verify_fwd.logits[accepted_spec].clone();
 
         // Atomic GPU state rollback when any speculative draft was rejected on device.
         if kv_on_dev && rolled_back {
@@ -8346,19 +8345,20 @@ impl QwenDecodeSession {
                     b1.restore_gdn_states(ctx)?;
                 }
                 self.kv_cache.truncate(ctx, base_pos)?;
-                let _ = self.run_graph_forward_batch(
-                    ctx,
-                    model,
-                    weights,
-                    &candidates[..commit_count],
-                    base_pos,
+                // The shorter replay is now the source of truth for KV/GDN.
+                // Its projection width can change rounding. Keep its logits and
+                // carry together instead of sampling the abandoned wider batch.
+                let (_, replay, _) = self.run_graph_forward_batch(
+                    ctx, model, weights, &candidates[..commit_count], base_pos,
                 )?;
+                verify_fwd = replay;
             } else {
                 self.kv_cache.truncate(ctx, base_pos + commit_count)?;
             }
         }
 
         type AcceptedKvRow = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+        let next_logits = verify_fwd.logits[accepted_spec].clone();
         let accepted_kv_rows: Vec<AcceptedKvRow> = if kv_on_dev {
             Vec::new()
         } else {
