@@ -3015,10 +3015,7 @@ impl ExecutorSession {
             crate::ulysses_runtime::compiled_parallel_capabilities()
         };
         let previews = u32::from(self.supports_live_previews());
-        let sidecar_schema_hash = Some(format!(
-            "0x{:016x}",
-            strassen::internal::kernels::SIDECAR_SCHEMA_HASH
-        ));
+        let (sidecar_sha256, sidecar_schema_hash) = self.resolve_hello_sidecar_identity();
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -3040,9 +3037,72 @@ impl ExecutorSession {
                 parallel_capabilities,
                 step_yield: 1,
                 sidecar_schema_hash,
+                sidecar_sha256,
             },
             ..Frame::default()
         }
+    }
+
+    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` from an actually loaded or
+    /// configured on-disk sidecar file; NEVER fabricates compile-time `SIDECAR_SCHEMA_HASH` (`cl-1446`).
+    fn resolve_hello_sidecar_identity(&self) -> (Option<String>, Option<String>) {
+        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity() {
+            let matches = match self.config.sidecar_path.as_deref() {
+                None => true,
+                Some(p) if p.is_file() => loaded.path == p,
+                Some(p) if p.is_dir() => loaded.path.starts_with(p),
+                Some(_) => false,
+            };
+            if matches {
+                return (Some(loaded.sha256), loaded.schema_hash.map(|h| format!("0x{h:016x}")));
+            }
+        }
+        let Some(cfg) = self.config.sidecar_path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
+            return (None, None);
+        };
+        let resolved: Option<(PathBuf, Option<SmArch>)> = if cfg.is_file() {
+            let arch = strassen::internal::kernels::expected_arch_from_sidecar_filename(cfg)
+                .or_else(|| self.config.target_arch_explicit.then_some(self.config.target_arch));
+            Some((cfg.to_path_buf(), arch))
+        } else if !cfg.is_dir() {
+            None
+        } else if cfg!(target_os = "macos") {
+            let m = cfg.join("strassen_kernels_apple.metallib");
+            m.is_file().then_some((m, None))
+        } else {
+            let live_arch = if self.config.target_arch_explicit {
+                Some(self.config.target_arch)
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    let dev = if self.devices.trim().is_empty() { 0 } else { parse_first_cuda_device(&self.devices) };
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
+                        .ok()
+                        .and_then(SmArch::from_sm_code)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    None
+                }
+            };
+            live_arch
+                .and_then(|a| {
+                    let c = cfg.join(a.sidecar_filename());
+                    c.is_file().then_some((c, Some(a)))
+                })
+                .or_else(|| {
+                    let mut found: Vec<_> = fs::read_dir(cfg).ok()?.flatten().filter_map(|e| {
+                        let p = e.path();
+                        let a = p.is_file().then(|| strassen::internal::kernels::expected_arch_from_sidecar_filename(&p))??;
+                        (p.file_name()?.to_str()? == a.sidecar_filename()).then_some((p, Some(a)))
+                    }).collect();
+                    (found.len() == 1).then(|| found.pop().unwrap())
+                })
+        };
+        let Some((path, arch)) = resolved else { return (None, None); };
+        strassen::internal::kernels::probe_sidecar_identity(&path, arch)
+            .map(|info| (Some(info.sha256), info.schema_hash.map(|h| format!("0x{h:016x}"))))
+            .unwrap_or((None, None))
     }
 
     /// Returns `true` only when the active runtime/module actually emits live preview frames
@@ -16028,9 +16088,10 @@ mod tests {
         assert!(hello.ok);
         assert_eq!(hello.hello.option_b_worker, 0);
         assert_eq!(
-            hello.hello.sidecar_schema_hash.as_deref(),
-            Some(format!("0x{:016x}", strassen::internal::kernels::SIDECAR_SCHEMA_HASH).as_str())
+            hello.hello.sidecar_schema_hash, None,
+            "Hello must not fabricate compile-time SIDECAR_SCHEMA_HASH when no sidecar is configured or loaded"
         );
+        assert_eq!(hello.hello.sidecar_sha256, None);
         assert!(
             hello
                 .hello
@@ -16103,6 +16164,33 @@ mod tests {
         });
         assert!(!load_refused.ok);
         assert_eq!(load_refused.code, "custom_gpu_kernel_isolation_required");
+    }
+
+    #[test]
+    fn hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = if cfg!(target_os = "macos") {
+            "strassen_kernels_apple.metallib".to_owned()
+        } else {
+            SmArch::Sm120.sidecar_filename()
+        };
+        let file = dir.path().join(name);
+        fs::write(&file, b"authentic-sidecar-bytes-v1").expect("write v1");
+        let sha_v1 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v1");
+        let session = ExecutorSession::new(ServerConfig {
+            sidecar_path: Some(dir.path().to_path_buf()),
+            ..ServerConfig::default()
+        });
+        let h1 = session.on_hello();
+        assert!(h1.ok);
+        assert_eq!(h1.hello.sidecar_sha256.as_deref(), Some(sha_v1.as_str()));
+        assert_eq!(h1.hello.sidecar_schema_hash, None);
+
+        fs::write(&file, b"tampered-or-stale-sidecar-bytes-v2").expect("write v2");
+        let sha_v2 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v2");
+        assert_ne!(sha_v1, sha_v2);
+        let h2 = session.on_hello();
+        assert_eq!(h2.hello.sidecar_sha256.as_deref(), Some(sha_v2.as_str()));
     }
 
     #[test]

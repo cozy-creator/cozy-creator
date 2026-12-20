@@ -1020,9 +1020,14 @@ pub struct Hello {
     /// `SuspendGang` / `YieldLenderVram` / `RestoreLender` / `ResumeGang`.
     #[serde(skip_serializing_if = "is_zero")]
     pub step_yield: u32,
-    /// Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`) expected/verified by this worker.
+    /// Runtime-verified Strassen CUDA kernel sidecar ABI schema hash (`0x{:016x}`) read from
+    /// the actually loaded/probed sidecar library (`None` when no GPU sidecar is verified).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_schema_hash: Option<String>,
+    /// Lowercase 64-hex SHA-256 digest computed from the actual on-disk/loaded Strassen kernel
+    /// sidecar library (`libstrassen_kernels_sm*.{so,dll}` or `strassen_kernels_apple.metallib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidecar_sha256: Option<String>,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1781,6 +1786,7 @@ mod tests {
                 nccl_version: 23203,
                 step_yield: 1,
                 sidecar_schema_hash: Some("0x0123456789abcdef".into()),
+                sidecar_sha256: Some("c".repeat(64)),
             },
             ..Frame::default()
         };

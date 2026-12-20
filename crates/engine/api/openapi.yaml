@@ -1930,6 +1930,9 @@ components:
         sidecar_schema_hash:
           type: string
           description: Verified Strassen CUDA kernel sidecar ABI schema hash (`0x` + 16 lowercase hex digits).
+        sidecar_sha256:
+          type: string
+          description: Lowercase 64-hex SHA-256 digest of the active on-disk/loaded Strassen kernel sidecar library.
         gpus: {type: array, items: {$ref: '#/components/schemas/Gpu'}, description: Measured at boot.}
         gpu_problems:
           type: array

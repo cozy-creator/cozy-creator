@@ -302,6 +302,33 @@ pub(crate) fn check_strassen_sidecar_abi_with_exe(
     .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))
 }
 
+/// Probes a per-SM CUDA kernel sidecar via `<current_cozy> __cozy_runtime --check-sidecar-abi`
+/// and returns its runtime-verified `schema_hash` (`0x...`) from stdout.
+pub(crate) fn probe_strassen_sidecar_schema_hash(
+    path: &Path,
+    lib_dirs: &[&Path],
+) -> Result<Option<String>, String> {
+    let exe = platform::exe::running()
+        .or_else(|_| std::env::current_exe())
+        .map_err(|e| format!("cannot locate current cozy executable for ABI probe: {e}"))?;
+    let out = probe_command_progressing(
+        &exe,
+        &[
+            std::ffi::OsStr::new(crate::native_executor::RUNTIME_SUBCOMMAND),
+            std::ffi::OsStr::new("--check-sidecar-abi"),
+            path.as_os_str(),
+        ],
+        lib_dirs,
+    )
+    .map_err(|e| format!("sidecar ABI check failed for {}: {e}", path.display()))?;
+    Ok(out
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("schema_hash="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
+}
+
 /// Verifies a staged per-SM CUDA kernel sidecar (`libstrassen_kernels_sm*.so` /
 /// `strassen_kernels_sm*.dll`) against `abi_version`, `struct_size`, and `SIDECAR_SCHEMA_HASH`
 /// using the current multi-call `cozy` executable.
