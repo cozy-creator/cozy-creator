@@ -246,3 +246,28 @@ fn cr417_ring_zero_accept_preserves_all_committed_rows() {
         }
     }
 }
+
+#[test]
+fn packed_recurrent_snapshot_keeps_independent_views_and_widths() -> Result<()> {
+    let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen35);
+    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1 << 22)?;
+    let plan = KvCachePlan::from_config(&cfg, KvDType::F16, 128, 3, 1)?;
+    let mut owner = DecodeGraphBuffers::allocate(&ctx, &cfg, &plan, 1)?;
+    let mut sibling = DecodeGraphBuffers::allocate_with_shared_state(
+        &ctx, &cfg, &plan, 3, Some(&owner.shared_state()),
+    )?;
+    let (live, saved) = owner.recurrent_pair.as_ref().expect("missing recurrent storage");
+    assert_ne!(persistent_id(live)?, persistent_id(saved)?);
+    for (i, t) in sibling.d_gdn_states.iter_mut().chain(&mut sibling.d_gdn_conv_states).enumerate() {
+        assert_eq!(persistent_id(t)?, persistent_id(live)?);
+        assert!(ctx.to_host_f32(t)?.iter().all(|x| *x == 0.0));
+        ctx.upload_f32_into(t, &vec![i as f32 + 1.0; t.numel()])?;
+    }
+    owner.backup_gdn_states(&ctx)?;
+    sibling.clear_history(&ctx)?;
+    owner.restore_gdn_states(&ctx)?;
+    for (i, t) in sibling.d_gdn_states.iter().chain(&sibling.d_gdn_conv_states).enumerate() {
+        assert!(ctx.to_host_f32(t)?.iter().all(|x| *x == i as f32 + 1.0));
+    }
+    Ok(())
+}
