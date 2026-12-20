@@ -17,8 +17,8 @@ use strassen::diffusion::{
 use strassen::{Error, Result};
 use strassen_components::rope::flux2_4d_positions;
 
-pub use strassen::internal::ops::{AttnBackend, BenchWeightLane};
-pub use strassen::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+pub use strassen::kernels::{AttnBackend, BenchWeightLane};
+pub use strassen::models::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
 
 /// FLUX.2 variant selector for `bench_flux2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,7 +1051,7 @@ mod tests {
 
     use super::*;
     use crate::Flux2Model;
-    use strassen::internal::weights::CheckpointResolver;
+    use strassen::weights::CheckpointResolver;
 
     #[test]
     fn rope_4d_tables_have_exact_shape_and_unit_norm() {

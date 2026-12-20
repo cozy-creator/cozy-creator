@@ -9,7 +9,7 @@ use std::time::Instant;
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
-use strassen::internal::dist::UlyssesPlan;
+use strassen::dist::UlyssesPlan;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
 use strassen::nn::{
@@ -3269,7 +3269,7 @@ mod tests {
 
     use strassen::SmArch;
     use strassen::model::NoopCallbacks;
-    use strassen::internal::tensor::summarize_bf16_latent;
+    use strassen::models::summarize_bf16_latent;
 
     use super::*;
     use crate::{LTX25_PINNED_TENSOR_COUNT, LTX25_TENSORS_PER_BLOCK, Ltx25Variant};

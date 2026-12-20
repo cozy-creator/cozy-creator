@@ -3,9 +3,9 @@
 //! exact 463/463 checkpoint manifest bijection verification against `moss.json`.
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::weights::{WeightLoader, WeightManifest};
@@ -385,16 +385,16 @@ impl MossImageModel {
         let groups = manifest.to_block_group_specs();
         let pinned_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::PinnedShared)
+            .filter(|g| g.kind == strassen::models::BlockGroupKind::PinnedShared)
             .map(|g| g.tensor_keys.len())
             .sum();
         let streamed_block_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
             .count();
         let streamed_tensor_count = groups
             .iter()
-            .filter(|g| g.kind == strassen::internal::models::BlockGroupKind::StreamedBlock)
+            .filter(|g| g.kind == strassen::models::BlockGroupKind::StreamedBlock)
             .map(|g| g.tensor_keys.len())
             .sum();
 

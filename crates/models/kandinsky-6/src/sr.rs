@@ -17,8 +17,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use strassen::QuantLane;
 use strassen::ctx::StepCtx;
-use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::internal::models::{
+use strassen::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{

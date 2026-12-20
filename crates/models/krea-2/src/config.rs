@@ -3,9 +3,9 @@
 
 use strassen_components::vae::qwen_image::QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS;
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::weights::{WeightLoader, WeightManifest};

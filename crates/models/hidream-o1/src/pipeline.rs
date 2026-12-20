@@ -18,7 +18,7 @@ use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::nn::{RopeLayout, RopeTable, add_in_place, cat, copy_into};
 use strassen::noise::Noise;
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::yield_gate::StepYieldGate;

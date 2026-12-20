@@ -29,7 +29,7 @@ use strassen::adapter::{AttentionPolicy, ModelWorkload};
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
 use strassen::graph_cache::GraphKey;
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_media::image::RgbImage;

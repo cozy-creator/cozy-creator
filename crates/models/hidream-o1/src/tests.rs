@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use strassen::engine::Engine;
 use strassen::{QuantLane, SmArch};
 use strassen::DitArchitecture;
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::ctx::StepCtx;
 use strassen::weights::WeightLoader;
 use strassen_media::image::RgbImage;

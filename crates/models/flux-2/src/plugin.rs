@@ -1196,7 +1196,7 @@ impl Flux2Plugin {
                     .encode_references(&enc_ctx, &ref_slices, true)
                     .map_err(|e| ModelError::Weights(format!("FLUX.2 reference VAE encode: {e}")))?;
                 let (_ref_f32, ref_stats) =
-                    strassen::internal::tensor::summarize_bf16_latent(&encoded.tokens_bf16);
+                    strassen::models::summarize_bf16_latent(&encoded.tokens_bf16);
                 if ref_stats.non_finite > 0 {
                     return Err(ModelError::Execution(format!(
                         "FLUX.2 reference latent contains {} non-finite values",

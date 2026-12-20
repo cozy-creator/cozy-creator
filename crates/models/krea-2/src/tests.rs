@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use strassen::Error;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::tensor::{DType, StorageRef};
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};

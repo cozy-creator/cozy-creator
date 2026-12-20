@@ -30,7 +30,7 @@ use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 #[cfg(feature = "cuda")]
 use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;

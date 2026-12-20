@@ -2,8 +2,8 @@
 //! canvas/audio geometry helpers, and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::internal::models::{BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::QuantLane;
 use tensorfs::format::Component;
 

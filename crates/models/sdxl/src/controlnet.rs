@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
 
 use strassen::ctx::StepCtx;
-use strassen::internal::models::ExpectedTensor;
+use strassen::models::ExpectedTensor;
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, LinearPrologue,
     UlyssesMode,

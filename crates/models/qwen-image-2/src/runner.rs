@@ -549,7 +549,7 @@ impl QwenImage2Pipeline {
 
     pub fn new(engine: Arc<Engine>, weights: QwenImage2Weights, use_graphs: bool) -> Self {
         let model = QwenImage2Model::new(weights.config.clone());
-        let variant_label = strassen::internal::models::DitArchitecture::variant_name(&model);
+        let variant_label = strassen::models::DitArchitecture::variant_name(&model);
         Self {
             engine,
             weights,

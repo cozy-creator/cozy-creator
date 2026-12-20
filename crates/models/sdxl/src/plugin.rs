@@ -38,7 +38,7 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::nn;
 use strassen::plan::{
     DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp,

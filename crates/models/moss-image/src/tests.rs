@@ -147,7 +147,7 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert!(
         spec.ops.iter().any(|op| matches!(
             op,
-            strassen::internal::kernels::BlockKernelOp::QkRmsNormRope {
+            strassen::kernels::BlockKernelOp::QkRmsNormRope {
                 heads: 24,
                 head_dim: 128,
                 interleaved: false,

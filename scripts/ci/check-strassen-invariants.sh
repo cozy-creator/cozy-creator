@@ -139,6 +139,32 @@ if [[ "$model_checked" -eq 0 ]]; then
   fail "Expected model crate/plugin files under crates/models, found 0"
 fi
 
+# During the parallel plugin conversion, permit only the exact existing
+# imports in the remaining model crates. Duplicate uses are counted separately.
+model_internal_uses() {
+  find crates/models -type f -name '*.rs' -exec awk '
+    FNR == 1 { pending = "" }
+    {
+      sub(/\/\/.*/, "")
+      gsub(/[[:space:]]+/, "")
+      if (pending == "" && !index($0, "strassen")) next
+      pending = pending $0
+      if (pending ~ /strassen::internal([^[:alnum:]_]|$)/ ||
+          pending ~ /strassen::\{([^;]*,)?internal([^[:alnum:]_]|$)/) {
+        print FILENAME ":" pending
+        pending = ""
+      } else if (index(pending, ";") || length(pending) > 2048) {
+        pending = ""
+      }
+    }
+  ' {} + | sort
+}
+unexpected_internal="$(comm -23 <(model_internal_uses) scripts/ci/model-internal-uses.txt)"
+if [[ -n "$unexpected_internal" ]]; then
+  fail "New strassen::internal dependency in a model crate. Use a public Strassen API."
+  printf '%s\n' "$unexpected_internal" >&2
+fi
+
 # 5. Shrink-only allowlist of existing scripts/*.py files; fail loudly on any NEW .py file outside
 #    sdk/python/ (legacy e2e/ + release-gate/ suites retired in xs-274).
 allowed_scripts_py=(

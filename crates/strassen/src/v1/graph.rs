@@ -1001,6 +1001,12 @@ impl StepGraph {
     }
 }
 
+/// Declarative block scheduling and memory estimates for model authors.
+pub use crate::raw_graph::{
+    BlockGraphSpec, BlockKernelOp, BlockStreamSchedule, ResidencyMode, ScheduleVerification, VmmBudget,
+    build_block_stream_schedule, verify_multi_step_schedule, verify_schedule,
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -637,7 +637,7 @@ fn load_krea2_lora_from_checkpoint(
                 continue;
             };
             let raw = ck.read(&comp.name, &t.key).map_err(|e| {
-                strassen::internal::weights::describe_checkpoint_read_error(
+                strassen::weights::describe_checkpoint_read_error(
                     ck,
                     &comp.name,
                     Some(&format!("Krea 2 LoRA {name}")),

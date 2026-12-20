@@ -36,9 +36,9 @@ use tensorfs::store::Checkpoint;
 #[cfg(any(feature = "cuda", feature = "metal"))]
 use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
@@ -363,7 +363,7 @@ impl Flux2Config {
         let (mut max_d, mut max_s, mut has_g) = (None, None, false);
         let (mut x_hidden, mut proj_out_c) = (None, None);
         for t in &component.tensors {
-            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
             let key: &str = &key;
             if let Some(idx) = key
                 .strip_prefix("transformer_blocks.")
@@ -464,7 +464,7 @@ impl Flux2Config {
 /// Quick structural heuristic identifying a FLUX.2 transformer component.
 pub fn looks_like_flux2_component(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     has("double_stream_modulation_img.linear.weight")
         && has("single_stream_modulation.linear.weight")
@@ -2500,7 +2500,7 @@ mod tests {
 
     #[test]
     fn resolves_flux2_across_bf16_int8_fp8_and_nvfp4_with_256b_alignment() {
-        use strassen::internal::weights::{CheckpointResolver, VARENA_PART_ALIGN};
+        use strassen::weights::{CheckpointResolver, VARENA_PART_ALIGN};
         use tensorfs::format::{
             Body, ClassRef, Config, Dtype, Encoding, Header, Location, Metadata, ObjectRef, Part,
             Tensor as TfTensor, Value,

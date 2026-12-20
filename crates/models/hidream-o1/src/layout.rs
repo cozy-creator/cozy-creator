@@ -2,7 +2,7 @@
 //! patch packing/unpacking, Qwen3-VL chat template tokenization, and `get_rope_index_fix_point`
 //! (`packages/hidream-o1/hidream_o1/{__init__,model}.py`).
 
-use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+use strassen::tokenizer::{EncodeOptions, Tokenizer};
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{

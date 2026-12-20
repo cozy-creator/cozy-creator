@@ -172,9 +172,35 @@ pub mod internal {
 pub(crate) use crate::internal::metal_ffi;
 #[cfg(feature = "cuda")]
 pub(crate) use crate::internal::{cuda_errors, cuda_ffi, nccl_ffi};
-pub(crate) use crate::internal::{
-    dist, graph as raw_graph, kernels, models, ops, tensor as raw_tensor, weights as raw_weights,
-};
+pub(crate) use crate::internal::{graph as raw_graph, ops, tensor as raw_tensor, weights as raw_weights};
+
+/// Model declarations, shape metadata and lightweight diagnostics.
+pub mod models {
+    pub use crate::internal::models::{
+        BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
+    };
+    pub use crate::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
+}
+
+/// Kernel selection for model declarations. Raw dispatch stays private to the runtime.
+pub mod kernels {
+    pub use crate::internal::kernels::{BlockKernelOp, QuantLane, SmArch};
+    pub use crate::internal::ops::{AttnBackend, BenchWeightLane};
+    pub(crate) use crate::internal::kernels::*;
+}
+
+/// Tokenization shared by model loaders and text encoders.
+pub mod tokenizer {
+    pub use crate::internal::tokenizer::{
+        EncodeOptions, GgufTokenizerMetadata, Tokenizer, TokenizerKind, gguf_pre_tokenizer_regex,
+    };
+}
+
+/// Public sequence-parallel layout description.
+pub mod dist {
+    pub use crate::internal::dist::UlyssesPlan;
+    pub(crate) use crate::internal::dist::*;
+}
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;

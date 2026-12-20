@@ -883,11 +883,11 @@ pub fn load_composed_view_adapters(ck: &Checkpoint) -> Result<Qwen2AdapterStack>
         ))
     })?;
     let graph_bytes = ck
-        .asset("transformer", strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET)
+        .asset("transformer", strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET)
         .map_err(|e| {
             QwenImage2Error::Pdd(format!(
                 "composed adapter view missing `transformer/{}`: {e}",
-                strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET
+                strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET
             ))
         })?;
     let graph: ComposedAdapterGraph = serde_json::from_slice(&graph_bytes).map_err(|e| {

@@ -172,7 +172,7 @@ fn cancelling_before_or_after_staging_discards_every_tentative_token() {
 #[test]
 fn bpe_probe_uses_actual_model_tokens_eos_and_complete_decoded_json() {
     use crate::QwenTokenizer;
-    use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+    use strassen::tokenizer::{EncodeOptions, Tokenizer};
 
     // Different IDs and boundaries from the small rollback fixture. The first
     // token spans both a brace and a quote, and EOS is inside a padded vocab.
