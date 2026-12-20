@@ -50,7 +50,12 @@ impl Launch {
 
     /// Whether the program at `file` is this build: it says this version.
     fn says_this_build(&self, file: &Path) -> bool {
-        let said = Command::new(file).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output();
+        let said = crate::process::run_staged_command(
+            Command::new(file)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stderr(Stdio::null()),
+        );
         said.is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == format!("cozy {}", self.version))
     }
 }

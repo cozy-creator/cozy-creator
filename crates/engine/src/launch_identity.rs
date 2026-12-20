@@ -677,5 +677,32 @@ mod tests {
         assert_eq!(env.get("NCCL_GRAPH_REGISTER").map(String::as_str), Some("0"));
         assert_eq!(env.get("NCCL_LOCAL_REGISTER").map(String::as_str), Some("0"));
         assert_eq!(env.get("NCCL_RUNTIME_CONNECT").map(String::as_str), Some("0"));
+
+        // Every imposed seal variable (single and group) must be listed in SEALED_ENV_NAMES so
+        // Hello verification enforces it without unreported-name warnings.
+        for name in single_imposed.keys().chain(group_imposed.keys()) {
+            assert!(
+                executor_api::SEALED_ENV_NAMES.contains(&name.as_str()),
+                "Seal::imposed() key {name} missing from executor_api::SEALED_ENV_NAMES"
+            );
+        }
+
+        let reported: BTreeMap<String, String> = executor_api::SEALED_ENV_NAMES
+            .iter()
+            .map(|&name| (name.to_owned(), env.get(name).cloned().unwrap_or_default()))
+            .collect();
+        let (differ, unreported) = single_seal.mismatches(&reported);
+        assert!(differ.is_empty(), "expected no mismatches, got {differ:?}");
+        assert!(
+            unreported.is_empty(),
+            "expected no unreported sealed names, got {unreported:?}"
+        );
+
+        let mut tampered = reported;
+        tampered.insert("NCCL_GRAPH_REGISTER".into(), "1".into());
+        tampered.insert("NCCL_LOCAL_REGISTER".into(), "1".into());
+        let (differ, unreported) = single_seal.mismatches(&tampered);
+        assert_eq!(differ, vec!["NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER"]);
+        assert!(unreported.is_empty());
     }
 }

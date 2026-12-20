@@ -368,7 +368,7 @@ fn probe_command_progressing(
             cmd.env(var, joined);
         }
     }
-    let mut child = cmd.spawn()?;
+    let mut child = platform::process::spawn_staged_command(&mut cmd)?;
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
     let (status, stdout, stderr) = std::thread::scope(|scope| -> io::Result<_> {
@@ -483,7 +483,9 @@ fn glibc_needed(_: &Path) -> Option<(String, String)> {
 
 /// The release a `cozy` binary says it is (`cozy 0.10.1`): it also proves the file runs here.
 pub(crate) fn version(path: &Path) -> io::Result<String> {
-    let out = Command::new(path).arg("--version").stdin(Stdio::null()).output()?;
+    let out = platform::process::run_staged_command(
+        Command::new(path).arg("--version").stdin(Stdio::null()),
+    )?;
     let text = String::from_utf8_lossy(&out.stdout);
     match (out.status.success(), text.trim().strip_prefix("cozy ")) {
         (true, Some(version)) if !version.is_empty() => Ok(version.to_owned()),

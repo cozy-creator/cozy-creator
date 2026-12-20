@@ -4,7 +4,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::ThreadId;
 
@@ -13,19 +13,6 @@ use crate::chunk_slab::{ChunkSha256, PhysicalVmmSlab, SlabFillClaim};
 use crate::error::{Error, Result};
 use crate::manager::{GpuMemoryManager, ReclaimProtect};
 use crate::persistent::TrackedEvent;
-
-/// Eviction-protection classification for a [`WeightRegion`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum RegionClass {
-    /// Standard evictable/reclaimable weight region.
-    #[default]
-    Standard = 0,
-    /// Region whose physical pages are registered with NCCL (`ncclCommRegister` or captured
-    /// collective): NEVER unmapped by `reclaim()`, `trim_fast()`, `reclaim_regions()`, Pause,
-    /// or Tier-2 suspend until returned to [`Self::Standard`] / deregistered (`var-047`).
-    NcclRegistered = 1,
-}
 
 /// 3-state residency machine for every [`WeightRegion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -564,7 +551,6 @@ pub struct WeightRegion {
     pub(crate) granularity: usize,
     pub(crate) evict_capture_needed: AtomicBool,
     pub(crate) high_priority: AtomicBool,
-    pub(crate) region_class: AtomicU8,
     pub(crate) inner: Mutex<RegionInner>,
     pub(crate) fill_done: Condvar,
 }
@@ -601,7 +587,6 @@ impl WeightRegion {
             granularity: gran,
             evict_capture_needed: AtomicBool::new(false),
             high_priority: AtomicBool::new(false),
-            region_class: AtomicU8::new(RegionClass::Standard as u8),
             inner: Mutex::new(RegionInner {
                 state: RegionState::Unmapped,
                 pin_count: 0,
@@ -701,29 +686,12 @@ impl WeightRegion {
         self.high_priority.load(Ordering::Acquire)
     }
 
-    /// Current eviction-protection [`RegionClass`] of this region.
-    #[inline]
-    pub fn region_class(&self) -> RegionClass {
-        match self.region_class.load(Ordering::Acquire) {
-            1 => RegionClass::NcclRegistered,
-            _ => RegionClass::Standard,
-        }
-    }
-
-    /// Set the eviction-protection [`RegionClass`] of this region (`var-047`).
-    #[inline]
-    pub fn set_region_class(&self, class: RegionClass) {
-        self.region_class.store(class as u8, Ordering::Release);
-    }
-
-    /// Returns `true` if this region is protected from eviction/unmapping because it is marked
-    /// [`RegionClass::NcclRegistered`] or overlaps an active NCCL-pinned VA range (`var-047`).
+    /// Returns `true` if this region is protected from eviction/unmapping because it overlaps an
+    /// active NCCL-pinned VA range (`var-047`).
     #[inline]
     pub fn is_nccl_registered(&self) -> bool {
-        self.region_class() == RegionClass::NcclRegistered
-            || self
-                .manager
-                .is_va_range_nccl_pinned(self.base_va, self.rounded_bytes)
+        self.manager
+            .is_va_range_nccl_pinned(self.base_va, self.rounded_bytes)
     }
 
     /// Demand-use this region on `consumer_stream`:

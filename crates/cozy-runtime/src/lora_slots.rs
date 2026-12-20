@@ -226,7 +226,7 @@ pub fn extract_plugin_lora_slots<'a>(
             .copied();
 
         let strength = if let Some(s) = explicit_activation {
-            if !(s.is_finite() && s > 0.0) {
+            if !(s.is_finite() && s != 0.0) {
                 continue;
             }
             s
@@ -1478,5 +1478,45 @@ mod tests {
         assert_eq!(turbo_slots.len(), 2);
         let turbo_set = load_transformer_lora_set("FLUX.2", &turbo_slots).unwrap();
         assert_eq!(turbo_set.deltas_for("transformer_blocks.0.attn.to_q").len(), 1);
+
+        // 5. Negative finite LoRA strength (e.g. `-0.5` for anti-concepts / slider LoRAs) is
+        //    preserved with negative `effective_scale`, while `0.0`, `-0.0`, `NaN`, and `±inf`
+        //    are skipped cleanly.
+        let mut neg_act = BTreeMap::new();
+        neg_act.insert("style_lora".to_owned(), -0.5);
+        neg_act.insert("depth".to_owned(), -0.25);
+        neg_act.insert("edit_lora".to_owned(), 0.0);
+        neg_act.insert("turbo_lora".to_owned(), f32::NAN);
+        let neg_slots = extract_plugin_lora_slots(&base_ck, bound, &neg_act);
+        assert_eq!(neg_slots.len(), 2);
+        let neg_style = neg_slots
+            .iter()
+            .find(|(n, _, _)| n == "style_lora")
+            .expect("negative style_lora preserved");
+        assert!((neg_style.2 - (-0.5)).abs() < 1e-6);
+        let neg_depth = neg_slots
+            .iter()
+            .find(|(n, _, _)| n.contains("depth"))
+            .expect("negative depth preserved");
+        assert!((neg_depth.2 - (-0.25)).abs() < 1e-6);
+        let neg_set = load_transformer_lora_set("Anima", &neg_slots).unwrap();
+        let neg_k = neg_set.deltas_for("layers.0.proj.k");
+        assert_eq!(neg_k.len(), 1);
+        assert!((neg_k[0].effective_scale - (-1.0)).abs() < 1e-6); // -0.25 * alpha 8.0 / rank 2
+        let neg_model_set = load_model_lora_set("Anima", &neg_slots).unwrap();
+        let neg_v = neg_model_set.deltas_for("layers.0.proj.v");
+        assert_eq!(neg_v.len(), 1);
+        assert!((neg_v[0].effective_scale - (-0.5)).abs() < 1e-6); // -0.5 * alpha 2.0 / rank 2
+
+        for skipped in [0.0_f32, -0.0_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut act = BTreeMap::new();
+            act.insert("style_lora".to_owned(), skipped);
+            let slots = extract_plugin_lora_slots(&base_ck, bound, &act);
+            assert!(
+                slots.is_empty(),
+                "style_lora with strength {skipped:?} must be skipped, got {} slots",
+                slots.len()
+            );
+        }
     }
 }

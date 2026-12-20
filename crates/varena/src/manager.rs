@@ -27,7 +27,7 @@ use crate::regime::{
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
 use crate::weights::{
-    ActiveLoopPlan, AheadWorker, LoopPlan, RegionClass, RegionState, Source, WeightRegion,
+    ActiveLoopPlan, AheadWorker, LoopPlan, RegionState, Source, WeightRegion,
 };
 
 /// Unique identifier for a [`WeightRegion`] on a [`GpuMemoryManager`].
@@ -2908,7 +2908,7 @@ impl GpuMemoryManager {
         let mut pinned_bytes = 0usize;
         for r in &live_regions {
             reserved_bytes = reserved_bytes.saturating_add(r.rounded_bytes());
-            if r.state() == RegionState::Pinned || r.region_class() == RegionClass::NcclRegistered {
+            if r.state() == RegionState::Pinned || r.is_nccl_registered() {
                 pinned_bytes = pinned_bytes.saturating_add(r.rounded_bytes());
             }
         }

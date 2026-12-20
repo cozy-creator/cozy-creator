@@ -71,6 +71,11 @@ fn run(
         platform::process::reserve_handed()?;
     }
     let mut config = config::load(lifetime, explicit_home)?;
+    validate_allow_unpinned_kernels(
+        allow_unpinned_kernels,
+        strassen_kernels::pins::allow_unpinned_kernels_build_allowed(),
+        config.dev,
+    )?;
     config.allow_unpinned_kernels = allow_unpinned_kernels;
     config::init_logs(Some(&config.logs));
     for warning in pre_warnings.iter().chain(config.warnings.iter()) {
@@ -879,6 +884,31 @@ fn contain(engine: &std::path::Path) {
     }
 }
 
+/// Refuse `--allow-unpinned-kernels` on release/non-dev builds or when `dev = true` is not
+/// enabled in config (`cl-1446`).
+fn validate_allow_unpinned_kernels(
+    requested: bool,
+    build_allowed: bool,
+    config_dev: bool,
+) -> io::Result<()> {
+    if !requested {
+        return Ok(());
+    }
+    if !build_allowed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--allow-unpinned-kernels is only available in dev builds (debug or `--features dev-unpinned-kernels`)",
+        ));
+    }
+    if !config_dev {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--allow-unpinned-kernels requires `dev = true` in config.toml",
+        ));
+    }
+    Ok(())
+}
+
 const GIB: f64 = (1u64 << 30) as f64;
 
 #[cfg(test)]
@@ -912,5 +942,24 @@ mod tests {
                 "203.0.113.5:18443",
             ]
         );
+    }
+
+    #[test]
+    fn allow_unpinned_kernels_refused_on_release_or_non_dev_config() {
+        validate_allow_unpinned_kernels(false, false, false).unwrap();
+        validate_allow_unpinned_kernels(false, true, false).unwrap();
+        validate_allow_unpinned_kernels(true, true, true).unwrap();
+
+        let rel_no_dev = validate_allow_unpinned_kernels(true, false, false).unwrap_err();
+        assert_eq!(rel_no_dev.kind(), io::ErrorKind::InvalidInput);
+        assert!(rel_no_dev.to_string().contains("dev builds"));
+
+        let rel_with_dev = validate_allow_unpinned_kernels(true, false, true).unwrap_err();
+        assert_eq!(rel_with_dev.kind(), io::ErrorKind::InvalidInput);
+        assert!(rel_with_dev.to_string().contains("dev builds"));
+
+        let dev_build_no_cfg = validate_allow_unpinned_kernels(true, true, false).unwrap_err();
+        assert_eq!(dev_build_no_cfg.kind(), io::ErrorKind::InvalidInput);
+        assert!(dev_build_no_cfg.to_string().contains("dev = true"));
     }
 }
