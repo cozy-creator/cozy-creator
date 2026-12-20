@@ -1074,13 +1074,12 @@ pub(crate) struct Pool {
     store: Arc<Store>,
     /// This machine's memory log, in its store's `logs`.
     notes: MemoryLog,
-    /// Single zero-CUDA `Engine::NodeScheduler` authority (`cl-1443`, `cl-1444`, `cl-1445`, D2).
-    node_scheduler: Arc<crate::scheduler::NodeScheduler>,
+    /// Single node-wide host-RAM budget ledger shared across GPU lanes.
+    host_budget: Arc<crate::scheduler::HostRamBudget>,
     /// Monotonic per-GPU-lane worker incarnation counters (`scheduler-nccl.md` Finding #4).
     /// Keyed by envelope device entry (`"0"`, `"1"`, ..., or `""` for deviceless). Every
     /// Strassen worker spawn increments the covered GPU(s) (`1 -> 2 -> 3 ...`) and passes
-    /// `--worker-incarnation <n>` on argv so `NodeScheduler` and `cozy-runtime` fence stale
-    /// frames across respawns.
+    /// `--worker-incarnation <n>` on argv so `cozy-runtime` fences stale frames across respawns.
     worker_incarnations: Mutex<BTreeMap<String, u64>>,
     /// Each root's lane and each GPU's call (`scheduler::allocation`).
     allocations: Arc<crate::scheduler::allocation::Allocations>,
@@ -1165,8 +1164,7 @@ pub(crate) struct Pool {
     /// Serializes cold one-shot `Hello` capability probes without blocking non-probing cache readers.
     strassen_probe_lock: Mutex<()>,
     /// Active in-flight standalone `cozy-llama` host-RAM reservations by GPU lane (`MG-1`, D2),
-    /// paired with `NodeScheduler::host_budget` so concurrent multi-GPU LLM jobs cannot exceed
-    /// node host RAM.
+    /// paired with `HostRamBudget` so concurrent multi-GPU LLM jobs cannot exceed node host RAM.
     active_llm_lanes: Mutex<BTreeMap<usize, ActiveLlmLane>>,
     /// Memoized CPU-resident tensor byte totals (e.g. Qwen4 PLE tables) per `Plan.id`.
     llm_plan_cpu_bytes_cache: Mutex<BTreeMap<String, u64>>,
@@ -1632,89 +1630,17 @@ impl Pool {
                     api::machine::InterconnectClass::PcieSlow
                 }
             };
-            let sched_cfg = crate::scheduler::CoreConfig {
-                node_host_ram_budget_bytes:
-                    crate::scheduler::NodeScheduler::default_node_host_budget_bytes(),
-                ..Default::default()
-            };
-            let sched_root = root.join("scheduler");
-            let prior_incarnations: BTreeMap<crate::scheduler::PhysicalGpuId, u64> = {
-                let log_path = crate::scheduler::event_log::default_log_path(&sched_root);
-                if log_path.exists() {
-                    crate::scheduler::SchedulerEventLog::open_existing(&log_path)
-                        .and_then(|log| log.replay(1, None))
-                        .map(|out| {
-                            out.final_core
-                                .gpus
-                                .into_iter()
-                                .map(|(gpu, rec)| (gpu, rec.worker_incarnation))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    BTreeMap::new()
-                }
-            };
-            let node_scheduler = crate::scheduler::NodeScheduler::open(
-                &sched_root,
-                sched_cfg.clone(),
-            )
-            .or_else(|_| crate::scheduler::NodeScheduler::in_memory(sched_cfg))
-            .expect("NodeScheduler initialization");
-            let mut initial_worker_incarnations = BTreeMap::new();
-            for (ord, dev) in devices.iter().enumerate() {
-                let row = memory::row(&dev.entry, &config.inventory);
-                let uuid = row
-                    .map(|r| r.device_uuid.clone())
-                    .filter(|u| !u.is_empty())
-                    .unwrap_or_else(|| dev.entry.clone());
-                let cap_bytes = row.map(|r| r.memory_bytes).unwrap_or(0);
-                let gpu_id = crate::scheduler::PhysicalGpuId(uuid);
-                let prior = prior_incarnations.get(&gpu_id).copied().unwrap_or(0);
-                if prior > 0 {
-                    // Seed the lane counter at `prior` so the first worker spawned after Engine
-                    // restart allocates `prior + 1`, keeping both live fencing and SQLite replay
-                    // strictly monotonic across restarts.
-                    initial_worker_incarnations.insert(dev.entry.clone(), prior);
-                }
-                let bootstrap_incarnation = prior.saturating_add(1).max(1);
-                node_scheduler.apply_now(crate::scheduler::Event::WorkerRegistered {
-                    gpu: gpu_id,
-                    local_ordinal: ord as u32,
-                    worker_incarnation: bootstrap_incarnation,
-                    vram_capacity_bytes: cap_bytes,
-                });
-            }
-            let link_class = match probed_interconnect {
-                api::machine::InterconnectClass::NvSwitchFull => crate::scheduler::LinkClass::NvSwitch,
-                api::machine::InterconnectClass::NvLinkIslands { .. } => crate::scheduler::LinkClass::NvLink,
-                api::machine::InterconnectClass::PcieFast => crate::scheduler::LinkClass::PcieSameSwitch,
-                api::machine::InterconnectClass::PcieSlow => crate::scheduler::LinkClass::PcieCrossRoot,
-            };
-            for i in 0..devices.len() {
-                for j in (i + 1)..devices.len() {
-                    let ua = memory::row(&devices[i].entry, &config.inventory)
-                        .map(|r| r.device_uuid.clone())
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or_else(|| devices[i].entry.clone());
-                    let ub = memory::row(&devices[j].entry, &config.inventory)
-                        .map(|r| r.device_uuid.clone())
-                        .filter(|u| !u.is_empty())
-                        .unwrap_or_else(|| devices[j].entry.clone());
-                    node_scheduler.apply_now(crate::scheduler::Event::TopologyLink {
-                        gpu_a: crate::scheduler::PhysicalGpuId(ua),
-                        gpu_b: crate::scheduler::PhysicalGpuId(ub),
-                        link: link_class,
-                    });
-                }
-            }
+            let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(
+                crate::scheduler::HostRamBudget::default_node_host_budget_bytes(),
+            ));
+            let initial_worker_incarnations = load_worker_incarnations(root, config.zero_trace);
             Self {
                 exits: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
                 launcher,
                 root: root.to_path_buf(),
                 serving: Arc::default(),
-                node_scheduler,
+                host_budget,
                 worker_incarnations: Mutex::new(initial_worker_incarnations),
                 allocations: crate::scheduler::allocation::Allocations::new(envelope.len()),
                 nvlinked: matches!(
@@ -2120,9 +2046,9 @@ impl Pool {
         let card = self.devices.first().and_then(|d| self.inventory(&d.entry)).map(|g| g.device_name.clone());
         (card.unwrap_or_default(), self.nvlinked)
     }
-    /// Single zero-CUDA `Engine::NodeScheduler` authority (`cl-1443`, `cl-1444`, `cl-1445`, D2).
-    pub(crate) fn node_scheduler(&self) -> &Arc<crate::scheduler::NodeScheduler> {
-        &self.node_scheduler
+    /// Single node-wide host-RAM budget ledger shared across GPU lanes.
+    pub(crate) fn host_budget(&self) -> &Arc<crate::scheduler::HostRamBudget> {
+        &self.host_budget
     }
     /// Probed pairwise GPU interconnect topology (probed once at startup via NVML).
     pub(crate) fn interconnect(&self) -> api::machine::InterconnectClass {
@@ -3185,8 +3111,6 @@ impl Pool {
             generation: &member.held.record, spool: None, caller: None, calls: None,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
-            job_id: None,
-            worker_incarnation: session.effective_worker_incarnation(),
         };
         let reply = session.executor.command(
             &Command::Map(Map {
@@ -4981,7 +4905,7 @@ impl Pool {
                         candidate_gpu = *start,
                         active_llm_gpus = ?wait_lanes,
                         incoming_host_mib = incoming_llm_host_bytes >> 20,
-                        budget_mib = self.node_scheduler.host_ram_total_budget_bytes() >> 20,
+                        budget_mib = self.host_budget.total_budget_bytes() >> 20,
                         "host-ram-bound: deferring concurrent cozy-llama spawn to wait/reuse warm LLM GPU (MG-1, D2)"
                     );
                     for lane_start in wait_lanes {
@@ -5981,7 +5905,7 @@ impl Pool {
                 if llm_host_bytes > 0 {
                     self.retire_idle_cozy_llama_on_other_lanes(
                         start,
-                        self.node_scheduler.host_ram_total_budget_bytes(),
+                        self.host_budget.total_budget_bytes(),
                         llm_host_bytes,
                     );
                 }
@@ -6117,22 +6041,9 @@ impl Pool {
         self.run_on(engine, id, held, fresh, start, calls, disposition)
     }
 
-    /// Physical GPU UUID and VRAM capacity registered in `NodeScheduler` for envelope ordinal `ord`.
-    fn scheduler_gpu_identity(&self, ord: usize) -> Option<(crate::scheduler::PhysicalGpuId, u64)> {
-        let dev = self.devices.get(ord)?;
-        let row = memory::row(&dev.entry, &self.config.inventory);
-        let uuid = row
-            .map(|r| r.device_uuid.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| dev.entry.clone());
-        let cap_bytes = row.map(|r| r.memory_bytes).unwrap_or(0);
-        Some((crate::scheduler::PhysicalGpuId(uuid), cap_bytes))
-    }
-
     /// Allocate the next strictly monotonic worker incarnation (`>= 1`) for the GPU lane
     /// `(start, degree)` (`scheduler-nccl.md` Finding #4). Multi-GPU lanes advance every covered
-    /// GPU past their shared maximum so each GPU in `NodeScheduler` receives a strictly higher
-    /// incarnation.
+    /// GPU past their shared maximum so each GPU receives a strictly higher incarnation.
     fn next_worker_incarnation(&self, start: usize, degree: u32) -> io::Result<u64> {
         let keys: Vec<String> = if degree == 0 {
             vec![String::new()]
@@ -6152,41 +6063,10 @@ impl Pool {
         for key in keys {
             counters.insert(key, next);
         }
+        if !self.config.zero_trace {
+            save_worker_incarnations(&self.root, &counters);
+        }
         Ok(next)
-    }
-
-    /// Update `NodeScheduler`'s `WorkerRegistered` incarnation for every GPU in `(start, degree)`
-    /// whenever a spawned/respawned worker advances the incarnation or recovers an out-of-service
-    /// GPU, avoiding spurious stale-event rejections on the initial healthy `incarnation == 1`
-    /// bootstrap registration.
-    fn register_worker_incarnation(&self, start: usize, degree: u32, worker_incarnation: u64) {
-        if degree == 0 || worker_incarnation == 0 {
-            return;
-        }
-        let snapshot = self.node_scheduler.snapshot();
-        for offset in 0..degree as usize {
-            let ord = start + offset;
-            let Some((gpu, vram_capacity_bytes)) = self.scheduler_gpu_identity(ord) else {
-                continue;
-            };
-            let needs_register = match snapshot.gpus.get(&gpu) {
-                None => true,
-                Some(existing) => {
-                    worker_incarnation > existing.worker_incarnation
-                        || (!existing.state.is_healthy()
-                            && worker_incarnation >= existing.worker_incarnation)
-                }
-            };
-            if needs_register {
-                self.node_scheduler
-                    .apply_now(crate::scheduler::Event::WorkerRegistered {
-                        gpu,
-                        local_ordinal: ord as u32,
-                        worker_incarnation,
-                        vram_capacity_bytes,
-                    });
-            }
-        }
     }
 
     /// Launch an isolated per-GPU pure-executor worker for `plan`'s environment (`cl-1443`,
@@ -6219,9 +6099,6 @@ impl Pool {
         } else {
             assigned_incarnation.unwrap_or(0)
         };
-        if is_strassen && worker_incarnation > 0 {
-            self.register_worker_incarnation(start, plan.degree, worker_incarnation);
-        }
         if let Some(native) = held.record.native_executor.as_ref() {
             self.record_strassen_hello(native, &executor.hello);
         }
@@ -6345,7 +6222,7 @@ impl Pool {
         if llm_host_bytes > 0 {
             self.retire_idle_cozy_llama_on_other_lanes(
                 start,
-                self.node_scheduler.host_ram_total_budget_bytes(),
+                self.host_budget.total_budget_bytes(),
                 llm_host_bytes,
             );
             session.llm_host_bytes = session.llm_host_bytes.max(llm_host_bytes);
@@ -6414,8 +6291,6 @@ impl Pool {
             calls,
             host: self.host.as_deref(),
             reported_busy_without_progress: false,
-            job_id: None,
-            worker_incarnation: session.effective_worker_incarnation(),
         };
         if !session.started {
             if !load_only {
@@ -6696,15 +6571,13 @@ impl Pool {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
         }
-        let sched_job_id = self.node_scheduler.alloc_job_id();
+        let sched_job_id = self.host_budget.alloc_job_id();
         let sched_scope_id = self
-            .node_scheduler
+            .host_budget
             .scope_id_for(engine.current_vault_scope().as_deref());
         let sched_gpu_ordinals: Vec<u32> = (0..gpus.len())
             .map(|offset| (session.start + offset) as u32)
             .collect();
-        self.node_scheduler.bind_request_id(sched_job_id, id.into());
-        callbacks.job_id = Some(sched_job_id);
         let invoke_cmd = Command::Invoke(Box::new(Invoke {
             tensorfs: calls.and_then(|calls| calls.tensorfs(id)),
             // A weights output Engine uploads itself, as a commit in its lane (`publish`).
@@ -6739,7 +6612,7 @@ impl Pool {
             gpus: sched_gpu_ordinals,
             group_generation: 0,
             vram_budget: self.config.gpu_memory_limit,
-            host_ram_credit_bytes: self.node_scheduler.snapshot().host_budget.available_bytes(),
+            host_ram_credit_bytes: self.host_budget.available_bytes(),
             nccl_bootstrap: None,
         }));
         // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
@@ -6760,7 +6633,6 @@ impl Pool {
         let reply = session
             .executor
             .command_observed(&invoke_cmd, &mut callbacks, &gpu_entries);
-        callbacks.job_id = None;
         session.executor.set_immediate_kill_on_cancel(false);
         engine.set_liveness(id, None);
         drop((invoking, stoppable));
@@ -7269,6 +7141,29 @@ fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io
     }
 }
 
+/// Persisted per-lane monotonic worker incarnation counters (skipped in `zero_trace` mode).
+const WORKER_INCARNATIONS_FILE: &str = "worker-incarnations.json";
+
+fn load_worker_incarnations(root: &Path, zero_trace: bool) -> BTreeMap<String, u64> {
+    if zero_trace {
+        return BTreeMap::new();
+    }
+    match fs::read(root.join(WORKER_INCARNATIONS_FILE)) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(_) => BTreeMap::new(),
+    }
+}
+
+fn save_worker_incarnations(root: &Path, counters: &BTreeMap<String, u64>) {
+    let Ok(bytes) = serde_json::to_vec(counters) else {
+        return;
+    };
+    let tmp = root.join(format!("{WORKER_INCARNATIONS_FILE}.tmp.{}", std::process::id()));
+    if fs::write(&tmp, bytes).is_ok() {
+        let _ = fs::rename(&tmp, root.join(WORKER_INCARNATIONS_FILE));
+    }
+}
+
 /// Executor log roots are kept until disk pressure requires reclaiming them (design/liveness.md §5, cl-1376):
 /// never deleted solely because 24 h passed while plenty of disk is free.
 pub(crate) fn remove_old_executor_roots(root: &Path) {
@@ -7658,188 +7553,8 @@ struct Callbacks<'a> {
     host: Option<&'a memory::Host>,
     /// Tracks whether `busy_without_progress` was already logged for this invoke (Q19).
     reported_busy_without_progress: bool,
-    /// Machine-global `JobId` registered in `Engine::NodeScheduler` (`cl-1443`).
-    job_id: Option<executor_api::JobId>,
-    /// Effective worker incarnation for the active session (`scheduler-nccl.md` Finding #4).
-    worker_incarnation: u64,
 }
 impl Services for Callbacks<'_> {
-    fn is_yielded(&self) -> bool {
-        let Some(job_id) = self.job_id else {
-            return false;
-        };
-        self.pool
-            .node_scheduler()
-            .snapshot()
-            .preempt_rounds
-            .contains_key(&job_id)
-    }
-    fn scheduler_event(&mut self, frame: &Frame) {
-        use crate::scheduler::{CommKey, Event as SchedEvent, PhysicalGpuId};
-        use executor_api::{Event as WireEvent, ResidencyTier};
-        let sched = self.pool.node_scheduler();
-        let frame_gpu = || -> Option<PhysicalGpuId> {
-            if !frame.hello.gpu_uuid.is_empty() {
-                Some(PhysicalGpuId(frame.hello.gpu_uuid.clone()))
-            } else {
-                frame.lending_gpu.clone().filter(|g| !g.0.is_empty())
-            }
-        };
-        let fallback_inc = self.worker_incarnation.max(1);
-        let worker_inc = if frame.hello.worker_incarnation > 0 {
-            frame.hello.worker_incarnation
-        } else {
-            fallback_inc
-        };
-        let mut events = Vec::new();
-        match frame.event {
-            Some(WireEvent::ResidencyReport) => {
-                for r in &frame.gpu_residency {
-                    let vram_models = r
-                        .resident_models
-                        .iter()
-                        .filter(|m| m.tier == ResidencyTier::Gpu)
-                        .map(|m| m.construction.clone())
-                        .collect();
-                    let ram_models = r
-                        .resident_models
-                        .iter()
-                        .filter(|m| m.tier == ResidencyTier::Ram)
-                        .map(|m| m.construction.clone())
-                        .collect();
-                    events.push(SchedEvent::ResidencyUpdated {
-                        gpu: r.gpu.clone(),
-                        worker_incarnation: if r.worker_incarnation > 0 {
-                            r.worker_incarnation
-                        } else {
-                            fallback_inc
-                        },
-                        nvml_free_bytes: r.nvml_free_bytes,
-                        varena_reclaimable_bytes: r.varena_reclaimable_bytes,
-                        varena_pinned_bytes: r.varena_pinned_bytes,
-                        nccl_comm_bytes: r.nccl_comm_bytes,
-                        host_ram_used_bytes: r.host_ram_used_bytes,
-                        vram_models,
-                        ram_models,
-                    });
-                }
-            }
-            Some(WireEvent::NcclUniqueIdMinted) => {
-                let Some(gpu) = frame_gpu() else {
-                    return;
-                };
-                if frame.gang_gpus.is_empty()
-                    || frame.comm_generation == 0
-                    || frame.nccl_unique_id_b64.is_empty()
-                {
-                    return;
-                }
-                events.push(SchedEvent::NcclUniqueIdMinted {
-                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
-                    comm_generation: frame.comm_generation,
-                    rank0_gpu: gpu,
-                    worker_incarnation: worker_inc,
-                    unique_id_b64: frame.nccl_unique_id_b64.clone(),
-                });
-            }
-            Some(WireEvent::NcclCommReady) => {
-                let Some(gpu) = frame_gpu() else {
-                    return;
-                };
-                if frame.gang_gpus.is_empty() || frame.comm_generation == 0 {
-                    return;
-                }
-                events.push(SchedEvent::NcclCommReady {
-                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
-                    comm_generation: frame.comm_generation,
-                    gpu,
-                    worker_incarnation: worker_inc,
-                    comm_vram_bytes: frame.nccl_comm_bytes,
-                });
-            }
-            Some(WireEvent::NcclCommAborted) => {
-                let Some(gpu) = frame_gpu() else {
-                    return;
-                };
-                if frame.gang_gpus.is_empty() || frame.comm_generation == 0 {
-                    return;
-                }
-                events.push(SchedEvent::NcclCommAborted {
-                    gang_gpus: CommKey::new(frame.gang_gpus.clone()),
-                    comm_generation: frame.comm_generation,
-                    gpu,
-                    worker_incarnation: worker_inc,
-                });
-            }
-            Some(WireEvent::GangStepStopped) => {
-                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
-                    return;
-                };
-                events.push(SchedEvent::GangStepStopped {
-                    stamp,
-                    gpu,
-                    step_idx: frame.step_idx.unwrap_or(0),
-                    collectives_drained: frame.collectives_drained,
-                });
-            }
-            Some(WireEvent::AckYielded) => {
-                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
-                    return;
-                };
-                events.push(SchedEvent::AckYielded {
-                    stamp,
-                    gpu,
-                    freed_vram_bytes: frame.freed_vram_bytes.unwrap_or(0),
-                    post_reclaim_free_bytes: frame.post_reclaim_free_bytes.unwrap_or(0),
-                });
-            }
-            Some(WireEvent::AckNotYieldable) => {
-                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
-                    return;
-                };
-                let reason = if !frame.not_yieldable_reason.is_empty() {
-                    frame.not_yieldable_reason.clone()
-                } else {
-                    frame.detail.clone()
-                };
-                events.push(SchedEvent::AckNotYieldable {
-                    stamp,
-                    gpu,
-                    reason,
-                    eta_ms: frame.eta_ms.unwrap_or(1_500),
-                });
-            }
-            Some(WireEvent::LenderRestored) => {
-                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
-                    return;
-                };
-                events.push(SchedEvent::LenderRestored {
-                    stamp,
-                    gpu,
-                    ok: frame.restore_ok.unwrap_or(false),
-                    registration_valid: frame.registration_valid.unwrap_or(false),
-                    error: (!frame.detail.is_empty()).then(|| frame.detail.clone()),
-                });
-            }
-            Some(WireEvent::GangResumed) => {
-                let (Some(stamp), Some(gpu)) = (frame.stamp, frame_gpu()) else {
-                    return;
-                };
-                events.push(SchedEvent::GangResumed {
-                    stamp,
-                    gpu,
-                    step_idx: frame.step_idx.unwrap_or(0),
-                });
-            }
-            _ => {}
-        }
-        if !events.is_empty() {
-            for ev in events {
-                sched.apply_now(ev);
-            }
-            self.pool.allocations.notify_freed();
-        }
-    }
     fn liveness(&mut self, report: &platform::liveness::Report) {
         self.engine.set_liveness(self.id, Some(report.clone()));
         if report.busy_without_progress && !self.reported_busy_without_progress {
@@ -9804,8 +9519,6 @@ if __name__ == "__main__":
         let held = catalog.resolve(gen_id).expect("resolve generation");
         let plan = make_strassen_plan(&held, &runtime_bin, 1);
 
-        let gpu0 = crate::scheduler::PhysicalGpuId("GPU-inc-0".into());
-        let gpu1 = crate::scheduler::PhysicalGpuId("GPU-inc-1".into());
         let parse_inc_arg = |argv: &[String]| -> u64 {
             let pos = argv
                 .iter()
@@ -9817,55 +9530,15 @@ if __name__ == "__main__":
         };
 
         // Spawn & respawn 3 times on GPU lane 0: must pass --worker-incarnation 1 -> 2 -> 3
-        // alongside `__cozy_runtime` and advance NodeScheduler's WorkerRegistered incarnation.
+        // alongside `__cozy_runtime`.
         for expected in 1u64..=3 {
             let session = pool
                 .new_session(&engine, &held, &plan, 0, |_, _| Ok(()))
                 .expect("spawn strassen worker on lane 0");
             assert_eq!(session.executor.hello.worker_incarnation, expected);
             assert_eq!(session.effective_worker_incarnation(), expected);
-            let snap = pool.node_scheduler().snapshot();
-            assert_eq!(snap.gpus[&gpu0].worker_incarnation, expected);
-            assert_eq!(snap.gpus[&gpu1].worker_incarnation, 1);
-            assert_eq!(snap.stale_events_rejected, 0);
             session.executor.terminate().expect("terminate lane 0 worker");
         }
-
-        // Verify NodeScheduler fences stale residency updates from incarnation 1 once GPU 0 is at 3.
-        pool.node_scheduler()
-            .apply_now(crate::scheduler::Event::ResidencyUpdated {
-                gpu: gpu0.clone(),
-                worker_incarnation: 1,
-                nvml_free_bytes: 12 << 30,
-                varena_reclaimable_bytes: 0,
-                varena_pinned_bytes: 0,
-                nccl_comm_bytes: 0,
-                host_ram_used_bytes: 0,
-                vram_models: Default::default(),
-                ram_models: Default::default(),
-            });
-        assert_eq!(
-            pool.node_scheduler().snapshot().stale_events_rejected,
-            1,
-            "stale incarnation 1 event must be rejected once incarnation 3 is registered"
-        );
-        pool.node_scheduler()
-            .apply_now(crate::scheduler::Event::ResidencyUpdated {
-                gpu: gpu0.clone(),
-                worker_incarnation: 3,
-                nvml_free_bytes: 12 << 30,
-                varena_reclaimable_bytes: 0,
-                varena_pinned_bytes: 0,
-                nccl_comm_bytes: 0,
-                host_ram_used_bytes: 0,
-                vram_models: Default::default(),
-                ram_models: Default::default(),
-            });
-        assert_eq!(
-            pool.node_scheduler().snapshot().stale_events_rejected,
-            1,
-            "current incarnation 3 event must be accepted"
-        );
 
         // GPU lane 1 maintains its own independent monotonic incarnation counter (1 -> 2).
         for expected in 1u64..=2 {
@@ -9873,20 +9546,20 @@ if __name__ == "__main__":
                 .new_session(&engine, &held, &plan, 1, |_, _| Ok(()))
                 .expect("spawn strassen worker on lane 1");
             assert_eq!(session.executor.hello.worker_incarnation, expected);
-            assert_eq!(pool.node_scheduler().snapshot().gpus[&gpu1].worker_incarnation, expected);
+            assert_eq!(session.effective_worker_incarnation(), expected);
             session.executor.terminate().expect("terminate lane 1 worker");
         }
 
         pool.stop().expect("stop pool 1");
 
-        // Reopen Pool against the same persisted scheduler DB: next spawn on lane 0 must get 4
+        // Reopen Pool against the same pool root: next spawn on lane 0 must get 4
         // (strictly > 3, never resetting to 1 across Engine restarts).
         let reopened = Pool::new(&pool_root, make_cfg(), store).expect("reopen pool");
         let after_restart = reopened
             .new_session(&engine, &held, &plan, 0, |_, _| Ok(()))
             .expect("spawn after Engine restart");
         assert_eq!(after_restart.executor.hello.worker_incarnation, 4);
-        assert_eq!(reopened.node_scheduler().snapshot().gpus[&gpu0].worker_incarnation, 4);
+        assert_eq!(after_restart.effective_worker_incarnation(), 4);
         after_restart
             .executor
             .terminate()

@@ -1126,17 +1126,17 @@ impl Pool {
     }
 
     /// Configure simulated `(total_host_ram_bytes, live_available_host_ram_bytes)` for
-    /// deterministic multi-GPU host-RAM bounding tests (`NodeScheduler` receives the canonical
+    /// deterministic multi-GPU host-RAM bounding tests (`HostRamBudget` receives the canonical
     /// D2 75% budget ceiling `total * 3 / 4`).
     #[cfg(test)]
     pub(super) fn set_simulated_host_ram_bytes(&self, total_bytes: u64, available_bytes: u64) {
-        self.node_scheduler
-            .set_host_ram_budget_bytes(total_bytes.saturating_mul(3) / 4);
+        self.host_budget()
+            .set_budget_bytes(total_bytes.saturating_mul(3) / 4);
         *self.test_host_available_bytes.lock().unwrap() = Some(available_bytes);
     }
 
     /// Check whether admitting a standalone `cozy-llama` requiring `incoming_bytes` of host RAM
-    /// onto GPU lane `start` fits within the single node-wide `NodeScheduler::host_budget` (D2)
+    /// onto GPU lane `start` fits within the single node-wide `HostRamBudget` (D2)
     /// and live host RAM headroom (`MG-1`).
     ///
     /// - Returns `Ok(needs_retire_idle_other)` when `start` is admissible (`needs_retire_idle_other`
@@ -1194,7 +1194,7 @@ impl Pool {
             )
         };
 
-        let budget_cap = self.node_scheduler.host_ram_total_budget_bytes();
+        let budget_cap = self.host_budget().total_budget_bytes();
         // Never deadlock the sole `cozy-llama` instance on a tight-RAM host when zero other
         // `cozy-llama` processes are actively executing.
         if other_active_bytes == 0 {
@@ -1298,7 +1298,7 @@ impl Pool {
         plan: &Plan,
         incoming_bytes: u64,
     ) -> Result<LlmHostLease, Vec<usize>> {
-        let budget_cap = self.node_scheduler.host_ram_total_budget_bytes();
+        let budget_cap = self.host_budget().total_budget_bytes();
         let mut active = self.active_llm_lanes.lock().unwrap();
         let mut other_active_bytes = 0u64;
         let mut matching_env_lanes = Vec::new();
@@ -1320,11 +1320,11 @@ impl Pool {
         {
             return Err(matching_env_lanes);
         }
-        let job_id = self.node_scheduler.alloc_job_id();
-        if !self.node_scheduler.reserve_host_ram(job_id, incoming_bytes) {
+        let job_id = self.host_budget().alloc_job_id();
+        if !self.host_budget().reserve(job_id, incoming_bytes) {
             if other_active_bytes == 0 {
-                self.node_scheduler
-                    .force_reserve_host_ram(job_id, incoming_bytes);
+                self.host_budget()
+                    .force_reserve(job_id, incoming_bytes);
             } else {
                 return Err(matching_env_lanes);
             }
@@ -1358,7 +1358,7 @@ impl Pool {
                 active.remove(&start);
             }
         }
-        self.node_scheduler.release_host_ram(job_id);
+        self.host_budget().release(job_id);
     }
 }
 
@@ -2003,7 +2003,7 @@ mod tests {
         let root_sdxl = RootKey::unscoped(3);
 
         // 1. First `qwen4` request lands on GPU 1 (`prefer_high_gpu`) and reserves host RAM
-        //    in the single node-wide `NodeScheduler::host_budget`.
+        //    in the single node-wide `HostRamBudget`.
         let mut claims1 = vec![None; 2];
         let (start1, permit1) = pool
             .place_for_dispatch(
@@ -2018,8 +2018,8 @@ mod tests {
             .expect("first 23 GiB qwen4 must be admitted on 65 GiB host");
         assert_eq!(start1, 1);
         assert!(
-            pool.node_scheduler.host_ram_reserved_bytes() >= 23 * GIB,
-            "first qwen4 must reserve host RAM in NodeScheduler::host_budget"
+            pool.host_budget().reserved_bytes() >= 23 * GIB,
+            "first qwen4 must reserve host RAM in HostRamBudget"
         );
 
         // 2. Second concurrent `qwen4` request arrives while GPU 1 is busy and GPU 0 is FREE:
@@ -2086,7 +2086,7 @@ mod tests {
         );
         drop(permit1);
         assert_eq!(
-            pool.node_scheduler.host_ram_reserved_bytes(),
+            pool.host_budget().reserved_bytes(),
             0,
             "dropping Permit must release HostRamBudget reservation before waking waiters"
         );
@@ -2185,7 +2185,7 @@ mod tests {
                 .expect("cache idle qwen4 on gpu 1"),
             Disposition::Cached
         ));
-        let budget_cap = pool.node_scheduler.host_ram_total_budget_bytes();
+        let budget_cap = pool.host_budget().total_budget_bytes();
         let needed = pool.plan_llm_host_ram_bytes(&plan_qwen4, Some(&llm_exec));
         pool.retire_idle_cozy_llama_on_other_lanes(0, budget_cap, needed);
         assert!(

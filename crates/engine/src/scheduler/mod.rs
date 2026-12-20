@@ -1,25 +1,10 @@
-//! Single `Engine::NodeScheduler` authority (`cl-1443`, `cl-1444`, `cl-1445`, Owner decision D2).
-//!
-//! Architecture:
-//! - **Functional Core (`core.rs`, `types.rs`):** Pure deterministic `Core::apply(at, ev) -> Vec<Command>`
-//!   using `BTreeMap`/`BTreeSet` ONLY (zero I/O, zero `Instant::now()`, zero CUDA/libnccl).
-//! - **Replay Log (`event_log.rs`):** Append-only SQLite `(seq, tick, event)` journal +
-//!   `cozy machine replay <from-seq>` deterministic CPU replay.
-//! - **Imperative Shell (`shell.rs`):** Manages `N` permanent per-GPU pure-executor workers with
-//!   concurrent cross-worker multiplexing & EOF recovery.
-//! - **Unified Slot & Queue Authority (`allocation.rs`):** Replaces the deleted `gpu_allocation.rs`
-//!   and `queue.rs` with the exact same per-committed-slot fairness invariant (`cl-1445`).
+//! GPU slot/lane allocation, priority-fair queueing (`allocation.rs`), and the single
+//! node-wide host-RAM budget ledger (`host_budget.rs`).
 
-pub mod allocation;
-pub mod core;
-pub mod event_log;
-pub mod shell;
-pub mod types;
+pub(crate) mod allocation;
+pub mod host_budget;
 
-#[cfg(test)]
-mod tests;
-
-pub use self::core::Core;
-pub use self::event_log::{LoggedEvent, ReplayOutput, SchedulerEventLog, replay_cli, replay_from_path};
-pub use self::shell::{GpuOverlay, NodeScheduler, WorkerHandle, WorkerInboxEvent};
-pub use self::types::*;
+#[allow(unused_imports)]
+pub(crate) use self::allocation::*;
+pub use self::host_budget::HostRamBudget;
+pub use executor_api::{JobId, ScopeId};

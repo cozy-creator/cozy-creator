@@ -191,7 +191,6 @@ pub mod path {
     /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
     /// restarting the machine or disturbing active foreground runs (`ev-025`).
     pub const EVICT: &str = "/v1/evict";
-    pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
     /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
@@ -1941,25 +1940,6 @@ pub struct Queued {
     /// Scheduling priority class of this queued or running root (`cl-1443`).
     #[serde(default, skip_serializing_if = "RequestPriority::is_default")]
     pub priority: RequestPriority,
-}
-
-/// Deterministic scheduler replay summary returned by `GET /v1/scheduler/replay` (`cl-1443`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SchedulerReplayReport {
-    pub from_seq: u64,
-    pub to_seq: Option<u64>,
-    pub replayed_events: u64,
-    pub commands_emitted: u64,
-    pub final_state_sha256: String,
-    pub healthy_gpus: u32,
-    pub out_gpus: u32,
-    pub active_jobs: u32,
-    pub queued_jobs: u32,
-    pub live_nccl_comms: u32,
-    pub stale_events_rejected: u64,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub command_names: Vec<String>,
 }
 
 fn is_zero_i64(n: &i64) -> bool {

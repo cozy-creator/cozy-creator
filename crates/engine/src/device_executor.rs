@@ -66,14 +66,6 @@ fn spool(command: &Command) -> Option<(&str, &Path)> {
 
 pub(crate) trait Services {
     fn progress(&mut self, _: &Frame) {}
-    /// Option B `NodeScheduler` control/residency event emitted by a per-GPU pure-executor worker
-    /// (`cl-1443`, `cl-1444`, `cl-1445`).
-    fn scheduler_event(&mut self, _: &Frame) {}
-    /// Returns `true` while this call is legitimately paused at a Tier 2 step boundary waiting
-    /// for `Command::ResumeGang`, suppressing liveness stall false-positives (`cl-1445`).
-    fn is_yielded(&self) -> bool {
-        false
-    }
     /// Evidence-based liveness verdict for the active command (`design/liveness.md` §2, xs-254).
     fn liveness(&mut self, _: &platform::liveness::Report) {}
     fn request(
@@ -1671,11 +1663,6 @@ impl DeviceExecutor {
                             "The run was canceled and its model worker stopped.",
                         ));
                     }
-                    if services.is_yielded() {
-                        // A legitimately yielded Tier 2 background render is paused waiting for
-                        // `Command::Resume`; count as active so liveness never stall-kills it.
-                        progress_count = progress_count.saturating_add(1);
-                    }
                     let obs = sampler.sample(progress_count);
                     let report = tracker.observe(&obs, Instant::now());
                     services.liveness(&report);
@@ -1719,21 +1706,7 @@ impl DeviceExecutor {
                     | Event::AckNotYieldable
                     | Event::LenderRestored
                     | Event::GangResumed,
-                ) if !frame.malformed.is_empty() => (),
-                Some(
-                    Event::ResidencyReport
-                    | Event::NcclUniqueIdMinted
-                    | Event::NcclCommReady
-                    | Event::NcclCommAborted
-                    | Event::GangStepStopped
-                    | Event::AckYielded
-                    | Event::AckNotYieldable
-                    | Event::LenderRestored
-                    | Event::GangResumed,
-                ) => {
-                    noted_progress = true;
-                    services.scheduler_event(&frame);
-                }
+                ) => (),
                 Some(Event::Request) if outside => {
                     // A queued preflight has no current attempt's spool or child-call grants.
                     noted_progress = true;

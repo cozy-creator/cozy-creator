@@ -50,23 +50,6 @@ fn main() -> std::process::ExitCode {
         [noun, role, rest @ ..] if *noun == "machine" && *role == "serve" => {
             machine(std::iter::once(*role).chain(rest.iter().copied()).cloned())
         }
-        // Offline deterministic CPU replay of a local SQLite NodeScheduler event log (`cl-1443`).
-        [noun, role, rest @ ..]
-            if *noun == "machine"
-                && *role == "replay"
-                && rest.iter().any(|a| {
-                    a.to_str()
-                        .is_some_and(|s| s == "--log" || s.starts_with("--log="))
-                }) =>
-        {
-            let replay_args: Vec<std::ffi::OsString> = args
-                .iter()
-                .skip_while(|a| *a != "replay")
-                .skip(1)
-                .cloned()
-                .collect();
-            engine::scheduler::replay_cli(replay_args.into_iter())
-        }
         // The machine's own process opening its GPUs (cl-977); not for people.
         [noun, role, rest @ ..] if *noun == "machine" && *role == "probe-gpus" => engine::serve::probe_gpus(rest.iter().copied().cloned()),
         _ => cli::main(),
