@@ -229,6 +229,7 @@ impl ModelSession for BiRefNetSession {
     }
 
     fn release_scratch(&mut self) {
+        let _ = self.step_ctx.release_idle_run_leases();
         self.engine.release_ephemeral_buffers();
     }
 
@@ -284,6 +285,7 @@ impl BiRefNetPlugin {
             ModelError::Execution("birefnet session missing or type mismatch".into())
         })?;
 
+        let _lease_guard = session_ref.engine.idle_run_lease_guard();
         let alpha = session_ref.model.predict_alpha(&session_ref.step_ctx, &rgb_img)?;
         let peak_vram_bytes = session_ref
             .step_ctx

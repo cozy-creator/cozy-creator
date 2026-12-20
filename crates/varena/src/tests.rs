@@ -3085,3 +3085,58 @@ fn finding7_per_stream_trim_fast_reclaim_regions_and_acquire_with_reclaim() {
     drop(_cap_a);
     assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
 }
+
+#[test]
+fn protect_reclaim_regions_preserves_incoming_warm_weights_across_rungs() {
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+
+    let w_incoming = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("incoming"), None)
+        .unwrap();
+    let w_sibling = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), Some("sibling"), None)
+        .unwrap();
+
+    // Load incoming FIRST so it has an OLDER LRU sequence than sibling!
+    #[allow(unsafe_code)]
+    {
+        drop(unsafe { w_incoming.use_on(0) }.unwrap());
+        drop(unsafe { w_sibling.use_on(0) }.unwrap());
+    }
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(w_sibling.state(), RegionState::Mapped);
+
+    let last_resort_calls = Arc::new(AtomicUsize::new(0));
+    let lr_clone = Arc::clone(&last_resort_calls);
+    let _donor = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "test-last-resort-donor",
+        HookPriority::LastResort,
+        move |target| {
+            lr_clone.fetch_add(1, Ordering::AcqRel);
+            target
+        },
+    )));
+
+    // 1. Protect incoming's region: even though incoming is older LRU, ensure_free_vram MUST evict
+    //    sibling first and never touch incoming or the LastResort donor.
+    let protect = mgr.protect_regions(&[w_incoming.id()]);
+    let freed1 = mgr.ensure_free_vram(12 * MIB).unwrap();
+    assert_eq!(freed1, 4 * MIB);
+    assert_eq!(w_sibling.state(), RegionState::Unmapped);
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(last_resort_calls.load(Ordering::Acquire), 0);
+
+    // 2. Ask for even more headroom while incoming is still protected: Rung 2 & Rung 4 MUST skip
+    //    incoming and invoke the LastResort donor hook instead of wiping incoming warm weights.
+    let freed2 = mgr.ensure_free_vram(16 * MIB).unwrap();
+    assert_eq!(freed2, 4 * MIB);
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(last_resort_calls.load(Ordering::Acquire), 1);
+
+    // 3. Dropping the guard restores normal evictability.
+    drop(protect);
+    let report = mgr.reclaim(4 * MIB).unwrap();
+    assert_eq!(report.reclaimed_bytes, 4 * MIB);
+    assert_eq!(w_incoming.state(), RegionState::Unmapped);
+}

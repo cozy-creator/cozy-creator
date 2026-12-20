@@ -645,7 +645,6 @@ const fn should_restore_loaded_on_load_cancel(
     (same_weights || (multi_te_lru && old_loaded)) && !old_construction.is_empty()
 }
 
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 fn parse_cuda_device_ordinal(devices: &str) -> Option<i32> {
     let first = devices.split(',').next()?.trim();
     if first.is_empty() {
@@ -668,7 +667,10 @@ fn parse_cuda_device_ordinal(devices: &str) -> Option<i32> {
 /// - When `config_devices` is non-empty, honors it strictly (returning `None` for `"cpu"` /
 ///   `"metal"` so non-CUDA LLM calls never trigger GPU relief).
 /// - Falls back to `reclaim_device` only when `config_devices` is empty.
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
 pub(crate) fn resolve_pre_llm_cuda_device(
     config_devices: &str,
     reclaim_device: i32,
@@ -677,6 +679,36 @@ pub(crate) fn resolve_pre_llm_cuda_device(
         return parse_cuda_device_ordinal(config_devices);
     }
     (reclaim_device >= 0).then_some(reclaim_device)
+}
+
+/// Compute the per-`Start` GPU VRAM cap for `cozy-llama` by subtracting the diffusion worker's
+/// own live committed VRAM (`worker_committed_bytes`, excluding `cozy-llama`'s own
+/// `ExternalVramKind::InProcessLlmGrant` debit so we never double-subtract) from the worker's
+/// total VRAM cap (`worker_cap_bytes`).
+///
+/// - Returns `None` when no positive cap is configured (`None` or `Some(0)`).
+/// - When a positive cap is active and `worker_committed_bytes >= cap`, returns `Some(1)`
+///   (strictly non-zero 1-byte floor, NEVER `Some(0)`, because `cozy-llama` normalizes `0` to
+///   uncapped `None`) so `cozy-llama` offloads 100% of layers to CPU rather than going uncapped.
+pub(crate) fn compute_cozy_llama_start_gpu_memory_limit(
+    worker_cap_bytes: Option<u64>,
+    worker_committed_bytes: u64,
+) -> Option<u64> {
+    let cap = worker_cap_bytes.filter(|&b| b > 0)?;
+    Some(cap.saturating_sub(worker_committed_bytes).max(1))
+}
+
+/// Resolve the live per-`Start` `gpu_memory_limit` to send to `cozy-llama` for `config`,
+/// deducting the diffusion worker's own committed VRAM on `config.devices`'s CUDA ordinal from
+/// `config.gpu_memory_limit` (`GV-82`).
+pub(crate) fn effective_cozy_llama_start_gpu_memory_limit(
+    config: &LlmClientConfig,
+) -> Option<u64> {
+    let cap = config.gpu_memory_limit.filter(|&b| b > 0)?;
+    let worker_committed = parse_cuda_device_ordinal(&config.devices)
+        .map(crate::gpu_residency::worker_committed_vram_bytes_excluding_llm)
+        .unwrap_or(0);
+    compute_cozy_llama_start_gpu_memory_limit(Some(cap), worker_committed)
 }
 
 /// Compute conservative GPU VRAM bytes guaranteed to be freed by `cozy-llama` when releasing an
@@ -2192,7 +2224,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         if self.construction != config.construction {
             return false;
         }
-        if self.gpu_memory_limit != config.gpu_memory_limit.filter(|&b| b > 0) {
+        if self.gpu_memory_limit != effective_cozy_llama_start_gpu_memory_limit(config) {
             return false;
         }
         let norm_comp = config.model_component.as_deref().filter(|c| !c.is_empty());
@@ -2322,7 +2354,7 @@ impl CozyLlamaClient<LocalStream> {
                 config.max_output_bytes,
                 config.spool_root.clone(),
             )
-            .with_gpu_memory_limit(config.gpu_memory_limit);
+            .with_gpu_memory_limit(effective_cozy_llama_start_gpu_memory_limit(config));
             // Auto-spawned shared daemons and companion children are isolated to a single physical
             // GPU via `CUDA_VISIBLE_DEVICES=<phys_token>`, so inside the child the target GPU is
             // always logical `"cuda:0"` (preventing `libmtmd` GPU-0 leaks and non-zero
@@ -2389,7 +2421,7 @@ impl CozyLlamaClient<LocalStream> {
             config.max_output_bytes,
             config.spool_root.clone(),
         )
-        .with_gpu_memory_limit(config.gpu_memory_limit);
+        .with_gpu_memory_limit(effective_cozy_llama_start_gpu_memory_limit(config));
         if config.endpoint.is_none()
             && config.shared_daemon
             && resolve_child_cuda_visible_for_devices(&config.devices).is_some()
@@ -2507,7 +2539,7 @@ impl CozyLlamaClient<LocalStream> {
         if config.cancel_flag.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let desired_gpu_limit = config.gpu_memory_limit.filter(|&b| b > 0);
+        let desired_gpu_limit = effective_cozy_llama_start_gpu_memory_limit(config);
         let device_changed = cache
             .as_ref()
             .is_some_and(|c| !config.devices.is_empty() && c.devices != config.devices);
@@ -3234,6 +3266,26 @@ pub struct SharedLlmClientCache {
     pub(crate) default_pre_llm_vram_host: Arc<Mutex<Option<Arc<dyn PreLlmVramHost>>>>,
     /// Optional process-wide pipelined `PreEncodeText` cache.
     pub(crate) pre_encode_cache: Arc<Mutex<Option<Arc<crate::pre_encode::PreEncodeCache>>>>,
+    /// Scoped pre-invoke flag instructing `LlmSidecarVramDonor` (`varena` Rung 4 `LastResort` hook)
+    /// to preserve a warm matching text encoder that `server.rs` explicitly determined fits alongside
+    /// the incoming construction.
+    pub(crate) preserve_matching_te: Arc<AtomicBool>,
+}
+
+/// RAII guard preserving a matching warm text encoder inside `LlmSidecarVramDonor` while held.
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+pub(crate) struct PreserveMatchingTeGuard {
+    flag: Arc<AtomicBool>,
+    prev: bool,
+}
+
+impl Drop for PreserveMatchingTeGuard {
+    fn drop(&mut self) {
+        self.flag.store(self.prev, Ordering::Release);
+    }
 }
 
 /// RAII guard returned by [`SharedLlmClientCache::register_incoming_engine_scoped`] that removes
@@ -3278,6 +3330,21 @@ impl SharedLlmClientCache {
             pre_llm_vram_host: Arc::new(Mutex::new(None)),
             default_pre_llm_vram_host: Arc::new(Mutex::new(None)),
             pre_encode_cache: Arc::new(Mutex::new(None)),
+            preserve_matching_te: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Scoped RAII guard controlling whether `LlmSidecarVramDonor` (`varena` Rung 4 `LastResort`
+    /// hook) preserves a matching warm text encoder during pre-invoke `ensure_free_vram`.
+    #[cfg_attr(
+        not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+        allow(dead_code)
+    )]
+    pub(crate) fn preserve_matching_te_guard(&self, preserve: bool) -> PreserveMatchingTeGuard {
+        let prev = self.preserve_matching_te.swap(preserve, Ordering::AcqRel);
+        PreserveMatchingTeGuard {
+            flag: Arc::clone(&self.preserve_matching_te),
+            prev,
         }
     }
 
@@ -10071,6 +10138,71 @@ mod tests {
                 other => panic!("expected Command::Start, got {other:?}"),
             }
         }
+
+        // 3. GV-82 cap share: `Command::Start.gpu_memory_limit` sends `cap - worker_committed`
+        //    (e.g. `6 GiB - 3.5 GiB = 2.5 GiB`, floor `Some(1)` at/above cap, `Some(6 GiB)` idle).
+        let committed_3_5_gib = 3 * gib + gib / 2;
+        let expected_2_5_gib = 2 * gib + gib / 2;
+        let share_with_3_5 =
+            compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), committed_3_5_gib);
+        let share_at_cap = compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), six_gib);
+        let share_empty = compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), 0);
+        let mut gv82_client = CozyLlamaClient::from_stream_with_devices(
+            MockStartStream::new(3),
+            "cuda:0",
+            "gv82-qwen3vl",
+            DEFAULT_LLM_MAX_OUTPUT_BYTES,
+            None,
+        )
+        .with_gpu_memory_limit(share_with_3_5);
+        gv82_client.handshake(None, None, None).unwrap();
+        gv82_client.apply_gpu_memory_limit(share_at_cap).unwrap();
+        gv82_client.apply_gpu_memory_limit(share_empty).unwrap();
+        let mut gv82_reader = std::io::Cursor::new(gv82_client.stream.sent);
+        let _ = executor_api::read_frame(&mut gv82_reader).unwrap().unwrap();
+        for expected in [Some(expected_2_5_gib), Some(1), Some(six_gib)] {
+            let raw_start = executor_api::read_frame(&mut gv82_reader).unwrap().unwrap();
+            match Command::decode(&raw_start).unwrap() {
+                Command::Start(start) => assert_eq!(start.gpu_memory_limit, expected),
+                other => panic!("expected Command::Start, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn cozy_llama_start_gpu_memory_limit_subtracts_worker_committed_vram() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let six_gib = 6 * gib;
+        let committed_3_5_gib = 3 * gib + gib / 2;
+        let expected_2_5_gib = 2 * gib + gib / 2;
+
+        // Under a 6 GiB cap with 3.5 GiB committed in the worker, cozy-llama receives 2.5 GiB.
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), committed_3_5_gib),
+            Some(expected_2_5_gib)
+        );
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), 0),
+            Some(six_gib)
+        );
+        // When worker committed meets or exceeds cap, floor at Some(1) (never Some(0) / None).
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), six_gib),
+            Some(1)
+        );
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(Some(six_gib), 7 * gib),
+            Some(1)
+        );
+        // Uncapped workers remain uncapped.
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(None, committed_3_5_gib),
+            None
+        );
+        assert_eq!(
+            compute_cozy_llama_start_gpu_memory_limit(Some(0), committed_3_5_gib),
+            None
+        );
     }
 
     #[test]

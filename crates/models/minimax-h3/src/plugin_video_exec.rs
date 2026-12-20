@@ -967,6 +967,7 @@ impl ModelSession for MinimaxH3Session {
         self.video_decoder.clear_graph_state();
         self.pipeline.set_dist(None);
         self.pipeline.clear_cached_ctx();
+        let _ = self.audio_ctx.release_idle_run_leases();
         self.engine.release_ephemeral_buffers();
     }
 
@@ -3326,6 +3327,7 @@ pub fn execute_minimax_h3_on_session(
     {
         session.audio_ctx = build_audio_vae_step_ctx(&engine)?;
     }
+    let _ = session.audio_ctx.release_idle_run_leases();
 
     // 4. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order.
     let mut plan = Ref2VaPackedPlan::build(
@@ -3665,7 +3667,7 @@ pub fn execute_minimax_h3_on_session(
     ctx.set_stage_phase("decoding", "peak_decode");
     let (audio_left, audio_right) = if let Some(ref avae) = session.audio_vae {
         session.audio_ctx.begin_step();
-        let decoded_stereo = session.audio_ctx.scope(|s| {
+        let decoded_stereo_res = session.audio_ctx.scope(|s| {
             let aud_f32 = s.from_host_f32(
                 &target_audio_packed_f32,
                 [target_audio_rows, target_audio_cols],
@@ -3679,9 +3681,11 @@ pub fn execute_minimax_h3_on_session(
                 pcm_f32[..samples].to_vec(),
                 pcm_f32[samples..2 * samples].to_vec(),
             ))
-        })?;
-        session.audio_ctx.begin_step();
-        decoded_stereo
+        });
+        // Release `audio_ctx` scratch lease & auto-pins immediately after audio decode (never
+        // re-arm with `begin_step()`, which would pin H3 weights for subsequent models on the GPU).
+        let _ = session.audio_ctx.release_idle_run_leases();
+        decoded_stereo_res?
     } else {
         return Err(ModelError::Weights(
             "MiniMax-H3 Audio VAE is missing; refusing silent zero-audio fallback".into(),
@@ -4802,14 +4806,16 @@ pub fn execute_minimax_h3_upscale_on_session(
     .max(1.0) as usize;
     let silent_audio_rows: Vec<f32> = if session.audio_vae.is_some() {
         let zeros = vec![0.0_f32; silence_samples];
-        let raw = encode_audio_condition_rows(
+        let raw_res = encode_audio_condition_rows(
             session.audio_vae.as_ref(),
             &session.audio_ctx,
             &zeros,
             &zeros,
             a_channels,
             true,
-        )?;
+        );
+        let _ = session.audio_ctx.release_idle_run_leases();
+        let raw = raw_res?;
         trim_stereo_audio_latent_ticks(raw, a_channels, win_aud_latents)
     } else {
         vec![0.0_f32; 2 * win_aud_latents * a_channels]

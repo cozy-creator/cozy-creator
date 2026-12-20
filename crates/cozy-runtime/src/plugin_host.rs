@@ -2529,6 +2529,32 @@ impl PluginHost {
                     drop(returned_step_ctx);
                 }
 
+                // Release all idle scratch leases + auto-pinned weight regions across every
+                // `Engine` owned by the warm session (covering model-owned `StepCtx`s such as H3
+                // `audio_ctx`/`cached_ctx`, Ideogram/Fibo2 pipeline `step_ctx`/`vae_ctx`, and
+                // DAT2/RelayVSR/BiRefNet session `step_ctx`) while preserving fixed VAs and
+                // evictable warm weights so a second model on the same GPU never hits `Exhausted`.
+                let mut seen_engines: Vec<usize> = Vec::new();
+                for eng in lease
+                    .session
+                    .engines()
+                    .into_iter()
+                    .chain(std::iter::once(Arc::clone(&primary_engine)))
+                {
+                    let ptr = Arc::as_ptr(&eng) as usize;
+                    if seen_engines.contains(&ptr) {
+                        continue;
+                    }
+                    seen_engines.push(ptr);
+                    if let Err(err) = eng.release_all_idle_run_leases() {
+                        tracing::warn!(
+                            plugin = spec.id,
+                            error = %err,
+                            "WarmPluginRunner failed to release session idle run leases"
+                        );
+                    }
+                }
+
                 let mut peak_vram_bytes = meta.peak_vram_bytes;
                 if let Some((used, _)) = primary_engine.mem_info() {
                     peak_vram_bytes = peak_vram_bytes.max(used);

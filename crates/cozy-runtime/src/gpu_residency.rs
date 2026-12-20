@@ -721,6 +721,42 @@ pub(crate) fn local_free_vram_bytes_with_manager(
     )
 }
 
+/// Compute the diffusion worker's own committed GPU VRAM on `mgr` (VMM mapped/pending slabs +
+/// worker's own non-LLM external debits such as `LibraryBaseline`, `ModuleCode`, `GraphExec`,
+/// `NcclComm`), strictly EXCLUDING `ExternalVramKind::InProcessLlmGrant` so `cozy-llama`'s own
+/// VRAM is never double-subtracted when computing its `Start.gpu_memory_limit` share.
+#[cfg(feature = "cuda")]
+pub(crate) fn worker_committed_vram_bytes_excluding_llm_on_manager(
+    mgr: &varena::GpuMemoryManager,
+) -> u64 {
+    let tracked = mgr.tracked_resident_bytes() as u64;
+    let own_external = mgr.own_external_vram_bytes() as u64;
+    let llm_external =
+        mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant);
+    let non_llm_external = own_external.saturating_sub(llm_external);
+    tracked.saturating_add(non_llm_external)
+}
+
+/// Live diffusion-worker committed GPU VRAM on `gpu_id`, strictly excluding `cozy-llama`'s own
+/// `ExternalVramKind::InProcessLlmGrant` debit (`0` when no manager is open or on non-CUDA builds).
+pub(crate) fn worker_committed_vram_bytes_excluding_llm(gpu_id: i32) -> u64 {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return 0;
+        }
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return 0;
+        };
+        worker_committed_vram_bytes_excluding_llm_on_manager(&mgr)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
 /// Query cap-aware free GPU VRAM bytes on `gpu_id` (`min(driver_free, cap_remaining)`):
 /// ALWAYS consults an open `varena::GpuMemoryManager::free_bytes()` first so `--vram-cap` and
 /// external VRAM debits are never bypassed by reading raw NVML free memory alone (`var-048`).
@@ -824,7 +860,10 @@ pub(crate) fn try_ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> varena::
 
 /// Run a fallible reclaim action across every target GPU in `devices`, summing reclaimed bytes on
 /// success and propagating the first `varena::Error` instead of collapsing errors into `Ok(0)`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
 pub(crate) fn try_ensure_free_vram_across_devices_with(
     devices: &[i32],
     min_free_bytes: u64,
@@ -1375,6 +1414,38 @@ mod tests {
             ensure_free_vram_on_manager(&mgr, 4 * GIB)
                 .expect("after capture exit, fitting request returns Ok(0)"),
             0
+        );
+
+        // 4. `worker_committed_vram_bytes_excluding_llm_on_manager` under a 6 GiB cap with
+        //    3.5 GiB worker-committed VRAM (3.0 GiB VMM + 0.5 GiB baseline) PLUS 1.5 GiB
+        //    `InProcessLlmGrant` MUST report exactly 3.5 GiB (never double-subtracting the
+        //    sidecar's own 1.5 GiB external charge), yielding `6.0 - 3.5 = 2.5 GiB` for
+        //    `cozy-llama`'s `Start.gpu_memory_limit`!
+        let split_mgr = varena::GpuMemoryManager::with_backend_and_reserve(
+            Arc::new(SharedGpuMockBackend::new(24 * GIB_USIZE, 0)),
+            0,
+        );
+        split_mgr.set_vram_cap(Some(6 * GIB_USIZE));
+        let half_gib = GIB_USIZE / 2;
+        let worker_vmm = split_mgr
+            .alloc_persistent(3 * GIB_USIZE, 0)
+            .expect("allocate 3.0 GiB worker VMM");
+        assert_ne!(worker_vmm, 0);
+        split_mgr.record_baseline_overhead(half_gib);
+        let _ = reconcile_varena_external_llm_charge(&split_mgr, GIB + GIB / 2);
+        let committed = worker_committed_vram_bytes_excluding_llm_on_manager(&split_mgr);
+        assert_eq!(
+            committed,
+            3 * GIB + GIB / 2,
+            "worker committed VRAM must count 3.0 GiB VMM + 0.5 GiB baseline and exclude 1.5 GiB InProcessLlmGrant"
+        );
+        assert_eq!(
+            crate::llm_client::compute_cozy_llama_start_gpu_memory_limit(
+                Some(6 * GIB),
+                committed,
+            ),
+            Some(2 * GIB + GIB / 2),
+            "cozy-llama Start cap under 6 GiB cap with 3.5 GiB worker committed must be 2.5 GiB"
         );
     }
 }

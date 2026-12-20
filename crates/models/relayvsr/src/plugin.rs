@@ -510,6 +510,9 @@ impl ModelSession for RelayVsrSession {
             let _ = self.engine.sync_compute();
         }
         self.pipeline.clear_ephemera();
+        if let Some(ref mut ctx) = self.step_ctx {
+            let _ = ctx.release_idle_run_leases();
+        }
         self.step_ctx = None;
         self.engine.release_ephemeral_buffers();
     }
@@ -594,6 +597,7 @@ impl RelayVsrPlugin {
                     ModelError::Execution("relayvsr session missing or type mismatch".into())
                 })?;
 
+            let _lease_guard = session_ref.engine.idle_run_lease_guard();
             let scratch_bytes = if session_ref.engine.is_cuda() {
                 256 * 1024 * 1024
             } else {
