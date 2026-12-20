@@ -964,6 +964,8 @@ pub enum Event {
     NcclUniqueIdMinted,
     /// Worker finished nonblocking NCCL communicator init & eager connect (`cl-1444`, `var-047`).
     NcclCommReady,
+    /// Worker failed NCCL communicator init (`cl-1444`) so `NodeScheduler` releases reservations and pumps queued inits.
+    NcclInitFailed,
     /// Worker completed `ncclCommAbort` and invalidated captured collectives (`cl-1444`).
     NcclCommAborted,
     /// Step 2 of 8-step gang preemption (`cl-1445`): rank stopped at `step_idx` with drained collectives.
@@ -1351,7 +1353,7 @@ pub struct Frame {
     pub restore_ok: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_valid: Option<bool>,
-    /// `Event::NcclUniqueIdMinted` / `NcclCommReady` / `NcclCommAborted`: communicator identity.
+    /// `Event::NcclUniqueIdMinted` / `NcclCommReady` / `NcclInitFailed` / `NcclCommAborted`: communicator identity.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub comm_id: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -2344,6 +2346,22 @@ mod tests {
         )
         .expect("decode malformed leniently");
         assert!(malformed.resident_models.is_none());
+    }
+
+    #[test]
+    fn nccl_init_failed_event_frame_roundtrips() {
+        let gang = vec![PhysicalGpuId::new("GPU-1"), PhysicalGpuId::new("GPU-2")];
+        let frame = Frame {
+            event: Some(Event::NcclInitFailed), comm_id: 17, comm_generation: 3,
+            gang_gpus: gang.clone(), detail: "ncclCommInitRankConfig timeout".into(),
+            hello: Hello { gpu_uuid: "GPU-2".into(), worker_incarnation: 9, ..Hello::default() },
+            ..Frame::default()
+        };
+        let wire = serde_json::to_vec(&frame).expect("encode nccl_init_failed");
+        let json: Value = serde_json::from_slice(&wire).expect("parse json");
+        assert_eq!((&json["event"], &json["comm_id"], &json["comm_generation"], &json["gpu_uuid"], &json["worker_incarnation"]), (&Value::from("nccl_init_failed"), &Value::from(17), &Value::from(3), &Value::from("GPU-2"), &Value::from(9)));
+        let dec: Frame = serde_json::from_slice(&wire).expect("decode nccl_init_failed");
+        assert_eq!((dec.event, dec.comm_id, dec.comm_generation, dec.gang_gpus, dec.detail.as_str(), dec.hello.gpu_uuid.as_str(), dec.hello.worker_incarnation), (Some(Event::NcclInitFailed), 17, 3, gang, "ncclCommInitRankConfig timeout", "GPU-2", 9));
     }
 }
 
