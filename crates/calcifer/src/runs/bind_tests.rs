@@ -298,7 +298,7 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
 
     // 1. Array-form `references` with `role: "edit"` inside prompt object is refused.
     let mut array_edit_doc: Map<String, Value> = serde_json::from_value(json!({
-        "instructions": {
+        "prompt": {
             "text": "Change <hero>'s jacket to crimson",
             "references": [
                 {"key": "hero", "type": "image", "file": file_digest, "role": "edit"}
@@ -312,7 +312,7 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
 
     // 2. Object-form `references` with `role: "edit"` inside prompt object is refused.
     let mut obj_edit_doc: Map<String, Value> = serde_json::from_value(json!({
-        "instructions": {
+        "prompt": {
             "text": "Change <hero>'s jacket to crimson",
             "references": {
                 "hero": {"type": "image", "file": file_digest, "role": "edit"}
@@ -326,7 +326,7 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
 
     // 3. Top-level object-form `references` with `role: "edit"` is also refused.
     let mut top_obj_edit_doc: Map<String, Value> = serde_json::from_value(json!({
-        "instructions": "Change jacket to crimson",
+        "prompt": "Change jacket to crimson",
         "references": {
             "hero": {"type": "image", "file": file_digest, "role": "edit"}
         }
@@ -338,7 +338,7 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
 
     // 4. Plain `role: "reference"` (both array-form and object-form) continues to pass.
     let mut array_ref_doc: Map<String, Value> = serde_json::from_value(json!({
-        "instructions": {
+        "prompt": {
             "text": "Portrait styled like <hero>",
             "references": [
                 {"key": "hero", "type": "image", "file": file_digest, "role": "reference"}
@@ -350,7 +350,7 @@ fn sdxl_validate_refuses_array_and_object_edit_roles_while_allowing_references()
         .expect("array-form role=reference must pass on SDXL");
 
     let mut obj_ref_doc: Map<String, Value> = serde_json::from_value(json!({
-        "instructions": {
+        "prompt": {
             "text": "Portrait styled like <hero>",
             "references": {
                 "hero": {"type": "image", "file": file_digest, "role": "reference"}
@@ -405,7 +405,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         artifacts: ArtifactResolver::Mock(vec![resolved.clone()]),
     };
 
-    // 1. Named `--file a1=<handle>` bound by `"file":"a1"` inside inline `instructions:=...`.
+    // 1. Named `--file a1=<handle>` bound by `"file":"a1"` inside inline `prompt:=...`.
     let bound_named = bind(
         "_/minimax-h3-image/generate",
         None,
@@ -413,18 +413,18 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.into()],
+            vec![r#"prompt:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.into()],
             vec![FileTerm { name: Some("a1".into()), file: handle.clone() }],
         ),
     )
     .await
     .unwrap();
-    assert_eq!(bound_named.payload["instructions"]["references"][0]["file"], json!(digest.to_string()));
+    assert_eq!(bound_named.payload["prompt"]["references"][0]["file"], json!(digest.to_string()));
     assert_eq!(bound_named.files.len(), 1);
-    assert_eq!(bound_named.files[0].field, "instructions.references.0.file");
+    assert_eq!(bound_named.files[0].field, "prompt.references.0.file");
     assert!(bound_named.notes.is_empty(), "unexpected notes: {:?}", bound_named.notes);
 
-    // 2. Dotted `--file instructions.references.0.file=<handle>` merges into inline JSON without wiping sibling keys.
+    // 2. Dotted `--file prompt.references.0.file=<handle>` merges into inline JSON without wiping sibling keys.
     let bound_dotted = bind(
         "_/minimax-h3-image/generate",
         None,
@@ -432,19 +432,19 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
+            vec![r#"prompt:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
             vec![FileTerm {
-                name: Some("instructions.references.0.file".into()),
+                name: Some("prompt.references.0.file".into()),
                 file: handle.clone(),
             }],
         ),
     )
     .await
     .unwrap();
-    assert_eq!(bound_dotted.payload["instructions"]["text"], json!("make <a1> realistic"));
-    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["key"], json!("a1"));
-    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["role"], json!("edit"));
-    assert_eq!(bound_dotted.payload["instructions"]["references"][0]["file"], json!(digest.to_string()));
+    assert_eq!(bound_dotted.payload["prompt"]["text"], json!("make <a1> realistic"));
+    assert_eq!(bound_dotted.payload["prompt"]["references"][0]["key"], json!("a1"));
+    assert_eq!(bound_dotted.payload["prompt"]["references"][0]["role"], json!("edit"));
+    assert_eq!(bound_dotted.payload["prompt"]["references"][0]["file"], json!(digest.to_string()));
     assert_eq!(bound_dotted.files.len(), 1);
 
     // 2b. Empty references array and string-shorthand references both bind cleanly.
@@ -455,7 +455,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"a quiet harbor","references":[]}"#.into()],
+            vec![r#"prompt:={"text":"a quiet harbor","references":[]}"#.into()],
             vec![],
         ),
     )
@@ -470,13 +470,13 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"edit <a1>","references":["a1"]}"#.into()],
+            vec![r#"prompt:={"text":"edit <a1>","references":["a1"]}"#.into()],
             vec![FileTerm { name: Some("a1".into()), file: handle }],
         ),
     )
     .await
     .unwrap();
-    assert_eq!(bound_shorthand.payload["instructions"]["references"][0], json!(digest.to_string()));
+    assert_eq!(bound_shorthand.payload["prompt"]["references"][0], json!(digest.to_string()));
     assert_eq!(bound_shorthand.files.len(), 1);
 
     // 3. Wrong reference file name fails immediately at submit (before placement).
@@ -487,14 +487,14 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"nonexistent","role":"edit"}]}"#.into()],
+            vec![r#"prompt:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","file":"nonexistent","role":"edit"}]}"#.into()],
             vec![],
         ),
     )
     .await
     .unwrap_err();
     assert_eq!(err_wrong.code, "input_file_absent");
-    assert!(err_wrong.message.contains("instructions.references.0.file"));
+    assert!(err_wrong.message.contains("prompt.references.0.file"));
 
     // 4. Missing `file` or disallowed raw `path` locator on a non-text prompt reference fails immediately with `input_not_staged`.
     let err_missing = bind(
@@ -504,14 +504,14 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
+            vec![r#"prompt:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","role":"edit"}]}"#.into()],
             vec![],
         ),
     )
     .await
     .unwrap_err();
     assert_eq!(err_missing.code, "input_not_staged");
-    assert!(err_missing.message.contains("instructions.references.0.file"));
+    assert!(err_missing.message.contains("prompt.references.0.file"));
 
     let err_disallowed = bind(
         "_/minimax-h3-image/generate",
@@ -520,14 +520,14 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &interface,
         callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","path":"/etc/passwd","role":"edit"}]}"#.into()],
+            vec![r#"prompt:={"text":"make <a1> realistic","references":[{"key":"a1","type":"image","path":"/etc/passwd","role":"edit"}]}"#.into()],
             vec![],
         ),
     )
     .await
     .unwrap_err();
     assert_eq!(err_disallowed.code, "input_not_staged");
-    assert!(err_disallowed.message.contains("instructions.references.0.path"));
+    assert!(err_disallowed.message.contains("prompt.references.0.path"));
 
     // 5. Text-only `Type::Str` prompts (cl-944) are never falsely rejected by `validate_staged_files`.
     let anima = api::builtins::find("anima").expect("anima builtin");
@@ -544,7 +544,7 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
         &anima_iface,
         anima_callable,
         &mk_terms(
-            vec![r#"instructions:={"text":"a cat in snow","references":[{"key":"a1","type":"image","file":"ignored.png"}]}"#.into()],
+            vec![r#"prompt:={"text":"a cat in snow","references":[{"key":"a1","type":"image","file":"ignored.png"}]}"#.into()],
             vec![],
         ),
     )
@@ -557,8 +557,8 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     let orbit_callable = orbit_iface.callables.iter().find(|c| c.name == "orbit").unwrap();
     for bad in [
         vec![],
-        vec!["instructions=smooth 360 degree turn".into()],
-        vec![r#"instructions:={"text":"smooth 360 degree turn","references":[]}"#.into()],
+        vec!["prompt=smooth 360 degree turn".into()],
+        vec![r#"prompt:={"text":"smooth 360 degree turn","references":[]}"#.into()],
     ] {
         let err = bind("_/orbit/orbit", None, "", &orbit_iface, orbit_callable, &mk_terms(bad, vec![]))
             .await
@@ -569,11 +569,30 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
 }
 
 #[tokio::test]
-async fn prompt_alias_binds_to_instructions_on_minimax_h3_image_and_p_h3_image() {
+async fn prompt_binds_canonically_and_retired_instructions_and_multibeat_fail_loudly() {
     let dir = tempfile::tempdir().unwrap();
+    let make_terms = |inputs: Vec<String>, key: String| Terms {
+        input: None,
+        inputs,
+        input_text: None,
+        assets: vec![],
+        fidelities: vec![],
+        loras: vec![],
+        key,
+        paths: BTreeMap::new(),
+        digests: None,
+        clips: Clips {
+            dir: dir.path().join("clips"),
+            home: platform::paths::Home::under(dir.path()),
+        },
+        project: None,
+        artifacts: ArtifactResolver::None,
+    };
+
     for (pkg, target) in [
         ("minimax-h3-image", "_/minimax-h3-image/generate"),
         ("p-h3-image", "_/p-h3-image/generate"),
+        ("minimax-h3", "_/minimax-h3/generate"),
     ] {
         let builtin = api::builtins::find(pkg).expect("builtin exists");
         let interface = builtin.interface();
@@ -582,27 +601,56 @@ async fn prompt_alias_binds_to_instructions_on_minimax_h3_image_and_p_h3_image()
             .iter()
             .find(|c| c.name == "generate")
             .expect("generate callable");
-        let terms = Terms {
-            input: None,
-            inputs: vec!["prompt=a red fox".into()],
-            input_text: None,
-            assets: vec![],
-            fidelities: vec![],
-            loras: vec![],
-            key: format!("prompt-alias-{pkg}"),
-            paths: BTreeMap::new(),
-            digests: None,
-            clips: Clips {
-                dir: dir.path().join("clips"),
-                home: platform::paths::Home::under(dir.path()),
-            },
-            project: None,
-            artifacts: ArtifactResolver::None,
-        };
-        let bound = bind(target, None, "", &interface, callable, &terms)
-            .await
-            .unwrap();
-        assert_eq!(bound.payload["instructions"], json!("a red fox"), "{target}");
+        let bound = bind(
+            target,
+            None,
+            "",
+            &interface,
+            callable,
+            &make_terms(vec!["prompt=a red fox".into()], format!("prompt-ok-{pkg}")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bound.payload["prompt"], json!("a red fox"), "{target}");
         assert!(bound.ignored.is_empty(), "{target} ignored: {:?}", bound.ignored);
+
+        let retired = bind(
+            target,
+            None,
+            "",
+            &interface,
+            callable,
+            &make_terms(
+                vec!["instructions=a red fox".into()],
+                format!("retired-instructions-{pkg}"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(retired.code, "option_retired", "{target}: {retired:?}");
+    }
+
+    let h3 = api::builtins::find("minimax-h3").expect("minimax-h3 builtin");
+    let h3_iface = h3.interface();
+    let h3_gen = h3_iface
+        .callables
+        .iter()
+        .find(|c| c.name == "generate")
+        .expect("minimax-h3/generate");
+    for retired_key in ["summary", "beats", "soundscape", "music"] {
+        let err = bind(
+            "_/minimax-h3/generate",
+            None,
+            "",
+            &h3_iface,
+            h3_gen,
+            &make_terms(
+                vec![format!("{retired_key}=legacy")],
+                format!("retired-h3-{retired_key}"),
+            ),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "option_retired", "minimax-h3/generate must refuse {retired_key}: {err:?}");
     }
 }

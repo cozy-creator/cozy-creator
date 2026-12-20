@@ -56,7 +56,7 @@ export interface TakeDetailsData {
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value)
 
-const PRIMARY_PROMPT_KEYS = ["prompt", "text", "instructions", "caption"] as const
+const PRIMARY_PROMPT_KEYS = ["prompt", "text", "caption"] as const
 const NEGATIVE_FIELD = /^neg(ative)?(_|$)/i
 
 /** Whether a focused take can plausibly have generation details (hides the pill on pure imported assets). */
@@ -320,25 +320,6 @@ function extractOriginalPrompt(
   for (const key of PRIMARY_PROMPT_KEYS) {
     const value = fields[key]
     if (typeof value === "string" && value.trim()) return value.trim()
-  }
-
-  // 3. Multi-beat video prompts (e.g. MiniMax-H3 `beats: [{ description, ... }]`).
-  if (Array.isArray(fields.beats)) {
-    const beatTexts: string[] = []
-    for (const beat of fields.beats) {
-      if (!isPlainObject(beat)) continue
-      const text =
-        typeof beat.description === "string"
-          ? beat.description.trim()
-          : typeof beat.prompt === "string"
-            ? beat.prompt.trim()
-            : ""
-      if (text) beatTexts.push(text)
-    }
-    if (beatTexts.length === 1) return beatTexts[0]
-    if (beatTexts.length > 1) {
-      return beatTexts.map((text, index) => `Beat ${index + 1}: ${text}`).join("\n")
-    }
   }
 
   return null

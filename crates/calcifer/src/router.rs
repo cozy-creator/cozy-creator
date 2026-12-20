@@ -88,7 +88,7 @@ pub(crate) struct AutoRoutePlan {
     pub(crate) model_key: String,
     /// Concrete installed tool ID (e.g. `"flux-2/image"`, `"sdxl/image"`, `"minimax-h3/generate"`).
     pub(crate) tool: String,
-    /// Primary prompt field name declared by the chosen tool (e.g. `"instructions"`, `"prompt"`, `"summary"`).
+    /// Primary prompt field name declared by the chosen tool (e.g. `"prompt"`).
     pub(crate) prompt_field: String,
     /// Optional `models` envelope override (`{ "<primary_slot>": { "ref": ..., "lora": [...] } }`).
     pub(crate) models_override: Option<Value>,
@@ -583,7 +583,7 @@ fn format_param_ranges(fields: &[CatalogToolField], full_fields: Option<&[ToolFi
             FieldType::Prompt | FieldType::Slot | FieldType::Timeline | FieldType::Group
         ) || matches!(
             f.field.as_str(),
-            "instructions" | "prompt" | "summary" | "negative_prompt" | "seed"
+            "prompt" | "negative_prompt" | "seed"
         ) {
             continue;
         }
@@ -957,9 +957,7 @@ fn primary_slot_name(tool: &CatalogTool) -> Option<String> {
 fn is_whitelisted_param(key: &str, tool: &CatalogTool) -> bool {
     if matches!(
         key,
-        "instructions"
-            | "prompt"
-            | "summary"
+        "prompt"
             | "negative_prompt"
             | "models"
             | "lora"
@@ -1351,11 +1349,7 @@ pub(crate) fn validate_and_finalize_plan(
         .fields
         .iter()
         .find(|f| f.ty == FieldType::Prompt)
-        .or_else(|| {
-            chosen.fields.iter().find(|f| {
-                matches!(f.field.as_str(), "instructions" | "prompt" | "summary")
-            })
-        })
+        .or_else(|| chosen.fields.iter().find(|f| f.field == "prompt"))
         .map(|f| f.field.clone())
         .unwrap_or_else(|| "prompt".to_owned());
 

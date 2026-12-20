@@ -667,7 +667,7 @@ pub struct VideoProgress {
     pub segments: Vec<VideoSegmentProgress>,
 }
 
-/// One actual generated segment; a segment may overlap several authored beats.
+/// One actual generated segment of a video run.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct VideoSegmentProgress {

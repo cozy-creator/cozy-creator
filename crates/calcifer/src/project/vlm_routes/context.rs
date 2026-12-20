@@ -96,12 +96,11 @@ fn invalid_field() -> Error {
     Error::new(
         Kind::Validation,
         "prompt_field_invalid",
-        "Choose a positive prompt field on this node, such as summary, instructions or beats.0.description.",
+        "Choose a positive prompt field on this node, such as prompt.",
     )
 }
 
-/// The page edits the written text, with text-node mentions intact. A beat's description
-/// never inherits the whole node's Enhanced prompt.
+/// The page edits the written text, with text-node mentions intact.
 fn saved_field<'a>(
     written: &'a Map<String, Value>,
     fields: Option<&'a [ToolField]>,
@@ -213,13 +212,11 @@ fn workflow(asset: &Asset, schema: &Tool) -> Value {
 }
 
 /// The two prompt fields are always present in the inspection API, including
-/// when no enhanced draft exists. Beat descriptions and provenance are optional.
+/// when no enhanced draft exists. Provenance fields are optional.
 #[derive(Serialize)]
 struct ContextPrompt<'a> {
     prompt: Option<&'a str>,
     negative_prompt: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    beats: Option<&'a [String]>,
 }
 
 #[derive(Serialize)]
@@ -246,7 +243,6 @@ impl<'a> EnhancedContext<'a> {
             text: ContextPrompt {
                 prompt: draft.and_then(EnhancedPrompt::prompt_non_empty),
                 negative_prompt: draft.and_then(EnhancedPrompt::negative_non_empty),
-                beats: draft.and_then(EnhancedPrompt::beats_non_empty),
             },
             rewriter: draft.and_then(|e| e.rewriter.as_deref()),
             rewriter_label: draft.and_then(|e| e.rewriter_label.as_deref()),
@@ -321,7 +317,6 @@ fn context(
         rewriter: asset.rewriter.clone(),
         speculative: false,
         force: false,
-        beats: Vec::new(),
     };
     let tool = inputs.tool(&request);
     let mut prepared = inputs.prepare(request, tool, schema);
@@ -368,7 +363,6 @@ fn context(
         "effective": ContextPrompt {
             prompt: Some(positive.filter(|_| in_force).unwrap_or(original)),
             negative_prompt: if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None },
-            beats: enhanced.text.beats.filter(|_| in_force),
         },
         "enhancement": {
             "eligible": !matches!(auto_enh, crate::rewrite_policy::ResolvedEnhancer::Ineligible),
@@ -424,10 +418,9 @@ mod tests {
     };
 
     #[test]
-    fn enhanced_context_keeps_explicit_false_zero_and_only_nonempty_beats() {
-        let mut draft = EnhancedPrompt {
+    fn enhanced_context_keeps_explicit_false_and_zero_provenance_fields() {
+        let draft = EnhancedPrompt {
             prompt: Some("Fog lifts.".into()),
-            beats: Some(vec!["First shot".into(), "Second shot".into()]),
             rewriter: Some("native".into()),
             rewriter_label: Some("Native".into()),
             checkpoint: Some("example/model@1".into()),
@@ -439,12 +432,9 @@ mod tests {
         let view = json!(EnhancedContext::new(Some(&draft)));
         assert_eq!(view, json!({
             "prompt": "Fog lifts.", "negative_prompt": null,
-            "beats": ["First shot", "Second shot"],
             "rewriter": "native", "rewriter_label": "Native", "checkpoint": "example/model@1",
             "reused": false, "timing_ms": 0, "manual": false,
         }));
-        draft.beats = Some(vec!["  ".into()]);
-        assert!(json!(EnhancedContext::new(Some(&draft))).get("beats").is_none());
     }
 
     #[test]
@@ -472,49 +462,49 @@ mod tests {
         for (tool, field, draft, profile, rule) in [
             (
                 "minimax-h3/generate",
-                "summary",
+                "prompt",
                 "Slow crane up.",
                 "minimax-h3",
                 "pure T2VA",
             ),
             (
                 "minimax-h3/generate",
-                "summary",
+                "prompt",
                 "Follow <hero.3>.",
                 "minimax-h3",
                 "pure T2VA",
             ),
             (
                 "minimax-h3/generate",
-                "summary",
+                "prompt",
                 "Follow <hero.2>.",
                 "minimax-h3",
                 "retention_analysis:",
             ),
             (
                 "minimax-h3/generate",
-                "beats.0.description",
+                "prompt",
                 "<first-frame:hero> to <last-frame:end>",
                 "minimax-h3",
                 "role=last_frame",
             ),
             (
                 "minimax-h3/edit",
-                "summary",
+                "prompt",
                 "Follow the plate.",
                 "minimax-h3-edit",
                 "background continuity",
             ),
             (
                 "qwen-image-2/image",
-                "instructions",
+                "prompt",
                 "Relight <edit:hero>.",
                 "qwen-image-2-edit",
                 "preserving all untouched",
             ),
             (
                 "sdxl/image",
-                "instructions",
+                "prompt",
                 "A boat, no rain.",
                 "dialect-pony",
                 "NEGATIVE:",
@@ -523,16 +513,8 @@ mod tests {
             let mut fields = vec![
                 ("tool".into(), json!(tool)),
                 ("aspect_ratio".into(), json!("16:9")),
+                (field.into(), json!(draft)),
             ];
-            if field.starts_with("beats.") {
-                fields.push(("beats".into(), json!([{"description": draft}])));
-                fields.push((
-                    "enhanced".into(),
-                    json!({"minimax-h3/generate": {"prompt": "unrelated"}}),
-                ));
-            } else {
-                fields.push((field.into(), json!(draft)));
-            }
             if tool == "minimax-h3/edit" {
                 fields.push(("plate".into(), json!("<guide.1>")));
                 fields.push(("edit".into(), json!("motion_transfer")));
@@ -646,7 +628,7 @@ mod tests {
                 at: None,
                 fields: vec![
                     ("tool".into(), json!("sdxl/image")),
-                    ("instructions".into(), json!("")),
+                    ("prompt".into(), json!("")),
                     (
                         "models".into(),
                         json!({"model": {"ref": "https://example.invalid/checkpoint?token=hidden"}}),
@@ -679,7 +661,7 @@ mod tests {
                 "rev",
             )
         };
-        let saved = get("instructions").unwrap();
+        let saved = get("prompt").unwrap();
         assert_eq!(saved["schema_source"], "fallback");
         assert_eq!(saved["model_redacted"], true);
         assert!(saved["model_key"].is_null());
@@ -753,7 +735,7 @@ mod tests {
                     at: None,
                     fields: vec![
                         ("tool".into(), json!("sdxl/image")),
-                        ("instructions".into(), json!("A fox beside <hero>")),
+                        ("prompt".into(), json!("A fox beside <hero>")),
                         ("negative_prompt".into(), json!("rain")),
                         (
                             "models".into(),
@@ -777,7 +759,7 @@ mod tests {
                     at: None,
                     fields: vec![
                         ("tool".into(), json!("qwen-image-2/image")),
-                        ("instructions".into(), json!("A glass greenhouse at dusk")),
+                        ("prompt".into(), json!("A glass greenhouse at dusk")),
                     ],
                 },
                 Boxed {
@@ -807,7 +789,7 @@ mod tests {
             &doc.assets[0],
             Some(&sdxl_schema),
             Asked {
-                field: "instructions".into(),
+                field: "prompt".into(),
                 source: Source::Enhanced,
             },
             "rev",
@@ -846,7 +828,7 @@ mod tests {
         let live: RewriteHttpRequest = serde_json::from_value(json!({
             "asset": "still",
             "tool": "sdxl/image",
-            "field": "instructions",
+            "field": "prompt",
             "prompt": "masterpiece, <hero>, red fox in snow",
             "mode": "polish"
         }))
@@ -863,7 +845,7 @@ mod tests {
             &doc.assets[1],
             Some(&qwen_schema),
             Asked {
-                field: "instructions".into(),
+                field: "prompt".into(),
                 source: Source::Active,
             },
             "rev",
@@ -908,7 +890,7 @@ mod tests {
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("cozy/auto")),
                         (
-                            "instructions".into(),
+                            "prompt".into(),
                             json!("Studio portrait of <hero> in rain"),
                         ),
                         ("aspect_ratio".into(), json!("3:4")),
@@ -947,7 +929,7 @@ mod tests {
             &doc.assets[0],
             Some(&schema),
             Asked {
-                field: "instructions".into(),
+                field: "prompt".into(),
                 source: Source::Active,
             },
             "rev",
@@ -987,7 +969,7 @@ mod tests {
             &doc.assets[0],
             Some(&schema),
             Asked {
-                field: "instructions".into(),
+                field: "prompt".into(),
                 source: Source::Enhanced,
             },
             "rev",

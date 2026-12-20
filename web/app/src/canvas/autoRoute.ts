@@ -36,9 +36,7 @@ export const AUXILIARY_MODEL_SLOTS = [
 
 /** Platform / prompt fields that `buildPinSetupPatch` must never copy from `routed.params`. */
 const DISALLOWED_PIN_PARAM_KEYS = new Set([
-  "instructions",
   "prompt",
-  "summary",
   "text",
   "negative_prompt",
   "neg_prompt",
@@ -88,7 +86,7 @@ export function autoToolForKind(kind?: string | null): Tool {
   const name = makes === "video" ? "shot_1" : makes === "audio" ? "audio_1" : "image_1"
   const fields: ToolField[] = [
     {
-      field: "instructions",
+      field: "prompt",
       type: "prompt",
       label: "Prompt",
       required: true,
@@ -252,7 +250,7 @@ export interface PinSetupPatch {
  * - when no primary model slot exists, places checkpoint under `fields.models.model` and LoRAs under
  *   top-level `fields.lora`
  * - copies safe non-prompt parameters from `routed.params`
- * Never touches the user's Original `instructions` / `prompt` fields.
+ * Never touches the user's Original `prompt` field.
  */
 export function buildPinSetupPatch(
   routed: AutoRouteProvenance,

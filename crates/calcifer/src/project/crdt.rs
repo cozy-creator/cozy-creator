@@ -586,7 +586,7 @@ impl Document {
         self.heads.iter().map(ToString::to_string).collect()
     }
 
-    /// What the words at `path` of box `id` (a field, or words in it: `beats.0.description`) say once `splices`, made on them as the
+    /// What the words at `path` of box `id` (a field, or nested words in one: `prompt`) say once `splices`, made on them as the
     /// document stood at `heads`, merge with all written since: by character, as Automerge merges text, so two people typing in one
     /// prompt keep both (cl-904). Words that weren't text then (a project from before) merge from what they said then.
     pub(super) fn typed(&self, id: &str, path: &str, heads: &[String], splices: &[Splice]) -> Result<String, Error> {
@@ -2223,10 +2223,10 @@ mod tests {
             vec!["enhanced", "sdxl/image", "prompt"]
         );
         assert_eq!(
-            split_field_path("beats.0.description"),
-            vec!["beats", "0", "description"]
+            split_field_path("sections.0.description"),
+            vec!["sections", "0", "description"]
         );
-        assert_eq!(split_field_path("instructions"), vec!["instructions"]);
+        assert_eq!(split_field_path("prompt"), vec!["prompt"]);
     }
 
     #[test]
@@ -2240,7 +2240,7 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!("flux.3-klein/image")),
-                        ("instructions".into(), json!("a fox")),
+                        ("prompt".into(), json!("a fox")),
                         (
                             "enhanced".into(),
                             json!({

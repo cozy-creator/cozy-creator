@@ -30,8 +30,8 @@ A box is a name and its fields, as `POST /v1/projects/{id}/assets` writes them a
 |---|---|
 | `style`, a text asset: its words go wherever it's mentioned | `{"text": "High-quality Unreal Engine graphics, realistic and detailed."}` |
 | `kyogre_art`, a dropped file: a hidden hash, and words for what mentions it | `{"approved": "65b436d4f9a3", "description": "The original art of Kyogre."}` |
-| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "instructions": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
-| `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "summary": "<style> <kyogre> and <groudon> fight on <coast>.", "beats": [{"duration": 14, "description": "<groudon> slams the ground as in <stomp:48-120>."}], "first_frame": "<coast.2>"}` |
+| `kyogre`, made and approved: it holds that file | `{"tool": "qwen-image-2/image", "prompt": "<style> <kyogre_art> as a realistic creature, front and back on one sheet.", "aspect_ratio": "3:2", "approved": "2aee8c40753d"}` |
+| `clash`, a shot | `{"tool": "minimax-h3/generate", "lora": [{"ref": "hf://someone/wushu", "strength": 0.8}], "prompt": "<style>\n[summary]\n<kyogre> and <groudon> fight on <coast>.\n\n[detailed_description]\n<groudon> slams the ground as in <stomp:48-120>.", "duration_s": 14, "first_frame": "<coast.2>"}` |
 | `edit`, free, with no machine | `{"tool": "cozy/edit", "fps": 24, "tracks": [{"clips": ["<awaken>", {"video": "<erupt>", "in": 12, "out": 132}, {"image": "<title_card>", "frames": 48}]}]}` |
 
 ## What the platform reads
@@ -58,12 +58,12 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 | Tool | Inputs |
 |---|---|
-| A shot, `minimax-h3/generate` | `summary`, `beats` (each `description`, `duration`), `turbo`, `soundscape`, `music`, `aspect_ratio`, `first_frame`, `last_frame`, `plate` (`video`, `use_audio`), `preset`, `resolution`; on `generate`, `turbo`, on unless it says `false`, and `steps`, only with it off |
+| A shot, `minimax-h3/generate` | `prompt`, `duration_s` (`5..=15`, alias `duration`), `turbo`, `aspect_ratio`, `first_frame`, `last_frame`, `plate` (`video`, `use_audio`), `preset`, `resolution`; on `generate`, `turbo`, on unless it says `false`, and `steps`, only with it off |
 | An upscale, `minimax-h3/upscale` | `video`, `resolution` |
-| A picture, `qwen-image-2/generate_turbo`, `generate` | `instructions`, `aspect_ratio`, `megapixels`. They're one box, and its Turbo flips `tool` between them |
+| A picture, `qwen-image-2/generate_turbo`, `generate` | `prompt`, `aspect_ratio`, `megapixels`. They're one box, and its Turbo flips `tool` between them |
 | An edit or a frame, `cozy/edit`, `cozy/frame` | See below |
 
-**A shot with no `soundscape` or `music`** says `N/A` for each, which H3 reads as silence, with no warning: it's the default. Dialogue goes in a beat's text. **One beat and no `summary`** goes to the model as written, in MiniMax's own form if you like, at most 15 s here: `cozy run` takes one of any length. A package chooses its own internals, such as how many context frames H3 keeps.
+**A shot's `prompt`** accepts plain prose or MiniMax H3's official template sections (`[summary]`, `[detailed_description]`, `[overall_soundscape]`, `[non_diegetic_music]`). When `[non_diegetic_music]` is omitted, H3 emits `non_diegetic_music: N/A` so it never hallucinates unwanted music. A single shot is at most 15 s (`duration_s`). A package chooses its own internals, such as how many context frames H3 keeps.
 
 ## Mentions
 
@@ -71,7 +71,6 @@ A project's `defaults` section (nothing writes it now; a project that had one ke
 
 **By version.** `<name>` is what it stands on, approved else newest, and moves with it. `<name.2>` is version 2, whatever else happens to it. `<self.2>` is a version of the asset whose text it is, which is how a box edits its own picture. A version number is never reused, so one stays what it says when others go. Neither is a dependency: nothing waits for it and it closes no cycle. `<self>` alone is refused (`input_missing`): it would change its own input with every render. A version deleted or never made warns and is omitted so inference still runs; `reclaim` keeps every file a `<name.N>` names. Names match in any case, and a name can't end in `.` and digits or be `self`: one already in a project goes on working, and `<foo.2>` reads the asset called that.
 
-- **In a shot's `summary`:** reaches every segment. **In a beat:** only the segment holding it. H3 gets confused by extra references, so mention things only where they're needed.
 - **A package's own tags:** its tool declares them, `@app.tool(reserved=["d", "scenetrans", "cutoff"])`. In the text of an asset that function makes, each stays text in any case, and reaches it unchanged. A project naming something the same is warned at the name, and `<d>` is the tag.
 - **What can't be a name** is text, with no warning, as `<Picture 1>` and `</d>` are.
 - **A name that names nothing** emits a warning and is omitted from the bound prompt (or leaves a slot empty) so inference still runs: `<Image-1> is no longer in the project, so Cozy continued without it.`, with `did you mean <kyogre>?` when it's close (or `<Image-1> was deleted, so Cozy continued without it.`). `status` and project warnings surface it ahead of a render. Until a function is read, at its first render, its assets' are held back, because they may be its tags. An approved asset runs nothing unless you name it. An edit leaves out a clip it can't read. Only bare `<self>` (without a fixed version) is refused with `input_missing`.

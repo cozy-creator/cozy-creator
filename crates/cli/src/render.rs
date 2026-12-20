@@ -392,8 +392,7 @@ impl Project {
         if at != frame {
             output::warn(&format!("frame {frame} isn't one a pickup lands on: it picks up at {at}"));
         }
-        let own = key(&source.name) == key(&node.name);
-        Ok(Pickup { take: format!("<{}.{number}>", source.name), out_frame: at, beats_from: Some(if own { f64::from(at) / fps } else { 0.0 }) })
+        Ok(Pickup { take: format!("<{}.{number}>", source.name), out_frame: at })
     }
 
     /// One take of `name`, as the project holds it now.

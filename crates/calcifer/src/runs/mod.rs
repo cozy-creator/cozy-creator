@@ -480,51 +480,47 @@ fn extract_payload_prompt_field(
     payload: &serde_json::Map<String, serde_json::Value>,
 ) -> Option<(String, String, Vec<(String, String)>)> {
     use serde_json::Value;
-    for field in ["instructions", "prompt", "summary"] {
-        let Some(val) = payload.get(field) else {
-            continue;
-        };
-        match val {
-            Value::String(s) if !s.trim().is_empty() => {
-                return Some((field.to_owned(), s.clone(), Vec::new()));
+    let field = "prompt";
+    let val = payload.get(field)?;
+    match val {
+        Value::String(s) if !s.trim().is_empty() => {
+            Some((field.to_owned(), s.clone(), Vec::new()))
+        }
+        Value::Object(obj) => {
+            let text = obj
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return None;
             }
-            Value::Object(obj) => {
-                let text = obj
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if text.trim().is_empty() {
-                    continue;
-                }
-                let mut refs = Vec::new();
-                if let Some(arr) = obj.get("references").and_then(Value::as_array) {
-                    for item in arr {
-                        let Some(robj) = item.as_object() else {
-                            continue;
-                        };
-                        let is_image = robj
-                            .get("type")
+            let mut refs = Vec::new();
+            if let Some(arr) = obj.get("references").and_then(Value::as_array) {
+                for item in arr {
+                    let Some(robj) = item.as_object() else {
+                        continue;
+                    };
+                    let is_image = robj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_none_or(|t| t.eq_ignore_ascii_case("image"));
+                    if !is_image {
+                        continue;
+                    }
+                    if let Some(file) = robj.get("file").and_then(Value::as_str) {
+                        let role = robj
+                            .get("role")
                             .and_then(Value::as_str)
-                            .is_none_or(|t| t.eq_ignore_ascii_case("image"));
-                        if !is_image {
-                            continue;
-                        }
-                        if let Some(file) = robj.get("file").and_then(Value::as_str) {
-                            let role = robj
-                                .get("role")
-                                .and_then(Value::as_str)
-                                .unwrap_or("reference")
-                                .to_owned();
-                            refs.push((file.to_owned(), role));
-                        }
+                            .unwrap_or("reference")
+                            .to_owned();
+                        refs.push((file.to_owned(), role));
                     }
                 }
-                return Some((field.to_owned(), text.to_owned(), refs));
             }
-            _ => {}
+            Some((field.to_owned(), text.to_owned(), refs))
         }
+        _ => None,
     }
-    None
 }
 
 /// Applies automatic prompt enhancement on headless `cozy run` / API submissions (`cl-1425`,
@@ -534,8 +530,8 @@ fn extract_payload_prompt_field(
 /// Guarantees:
 /// - Skipped on `--no-enhance` / `--raw` / `rewriter: "off"`, non-Call runs (`--warm`, `quantize`),
 ///   and ineligible tools (VLM `qwen4/ask`, `qwen3.5/ask`, `upscale`, `cozy/*`, etc.).
-/// - Preserves exact bound reference files, order, edit roles, model/LoRA overrides, and beat
-///   durations. Never changes reference bytes or silently falls back on enhancer failure.
+/// - Preserves exact bound reference files, order, edit roles, and model/LoRA overrides.
+///   Never changes reference bytes or silently falls back on enhancer failure.
 async fn maybe_enhance_headless_submit(
     api: &Arc<Api>,
     ask: &RunRequest,
@@ -573,38 +569,10 @@ async fn maybe_enhance_headless_submit(
     let Some(payload_obj) = payload_val.as_object() else {
         return Ok(());
     };
-    let primary = extract_payload_prompt_field(payload_obj);
-    let beats: Vec<crate::enhance_prep::BeatDraft> = payload_obj
-        .get("beats")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|b| {
-                    let duration = b
-                        .get("duration")
-                        .and_then(Value::as_u64)
-                        .and_then(|d| u32::try_from(d).ok());
-                    let desc = match b.get("description") {
-                        Some(Value::String(s)) => s.clone(),
-                        Some(Value::Object(o)) => o
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        _ => String::new(),
-                    };
-                    crate::enhance_prep::BeatDraft {
-                        duration,
-                        description: desc,
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let has_beats = beats.iter().any(|b| !b.description.trim().is_empty());
-    if primary.is_none() && !has_beats {
+    let Some((primary_field, raw_prompt, ref_entries)) = extract_payload_prompt_field(payload_obj)
+    else {
         return Ok(());
-    }
+    };
 
     let resolved_tool = ::api::builtins::tool_of(&submit.target);
     let resolved_enh = crate::rewrite_policy::resolve_enhancer(
@@ -616,9 +584,6 @@ async fn maybe_enhance_headless_submit(
     if !resolved_enh.is_active() {
         return Ok(());
     }
-
-    let (primary_field, raw_prompt, ref_entries) =
-        primary.unwrap_or_else(|| ("summary".to_owned(), String::new(), Vec::new()));
 
     // Resolve ordered image references from staged `submit.inputs` (matching `references` order).
     let mut images = Vec::new();
@@ -715,7 +680,6 @@ async fn maybe_enhance_headless_submit(
         main_model.as_deref(),
         choice.basis_key(),
         &raw_prompt,
-        &beats,
         payload_obj.get("negative_prompt").and_then(Value::as_str),
         aspect_ratio.as_deref(),
         &image_digests,
@@ -736,21 +700,6 @@ async fn maybe_enhance_headless_submit(
         submit.agreed.clone(),
     )?;
 
-    let mut extra_video_lines = Vec::new();
-    for (k, label) in [("soundscape", "Soundscape"), ("music", "Music")] {
-        if let Some(val) = payload_obj.get(k) {
-            let txt = match val {
-                Value::String(s) => s.trim(),
-                Value::Object(o) => o.get("text").and_then(Value::as_str).unwrap_or("").trim(),
-                _ => "",
-            };
-            if !txt.is_empty() {
-                extra_video_lines.push(format!("{label}: {txt}"));
-            }
-        }
-    }
-    let extra_video_context = (!extra_video_lines.is_empty()).then(|| extra_video_lines.join("\n"));
-
     let spec = crate::enhance_prep::PrepSpec {
         key: prep_key,
         backend,
@@ -769,8 +718,6 @@ async fn maybe_enhance_headless_submit(
         images,
         image_sizes,
         labels: Vec::new(),
-        beats,
-        extra_video_context,
         cancel: Some(api.stop_signal()),
     };
 
@@ -784,24 +731,6 @@ async fn maybe_enhance_headless_submit(
                     obj.insert("text".to_owned(), Value::String(r.prompt.clone()));
                 }
                 _ => {}
-            }
-        }
-        if let (Some(enh_beats), Some(Value::Array(beat_objs))) =
-            (&r.beats, map.get_mut("beats"))
-        {
-            for (idx, bobj) in beat_objs.iter_mut().enumerate() {
-                if let (Some(enh_desc), Some(obj)) = (
-                    enh_beats.get(idx).filter(|s| !s.trim().is_empty()),
-                    bobj.as_object_mut(),
-                ) {
-                    match obj.get_mut("description") {
-                        Some(Value::String(s)) => *s = enh_desc.clone(),
-                        Some(Value::Object(dobj)) => {
-                            dobj.insert("text".to_owned(), Value::String(enh_desc.clone()));
-                        }
-                        _ => {}
-                    }
-                }
             }
         }
         if let Some(ref neg) = r.negative_prompt
@@ -852,17 +781,14 @@ fn is_auto_run_request(ask: &RunRequest) -> bool {
 }
 
 fn extract_auto_prompt(ask: &RunRequest) -> Option<String> {
-    if let Some(map) = ask.input.as_ref() {
-        for field in ["prompt", "instructions", "summary"] {
-            if let Some(text) = map
-                .get(field)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Some(text.to_owned());
-            }
-        }
+    if let Some(map) = ask.input.as_ref()
+        && let Some(text) = map
+            .get("prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(text.to_owned());
     }
     for term in &ask.terms {
         let trimmed = term.trim();
@@ -892,7 +818,7 @@ fn apply_auto_plan_to_request(ask: &mut RunRequest, plan: &crate::router::AutoRo
     for routing_hint in ["kind", "capability", "style", "max_vram_gb"] {
         input.remove(routing_hint);
     }
-    for prompt_field in ["prompt", "instructions", "summary", "negative_prompt"] {
+    for prompt_field in ["prompt", "negative_prompt"] {
         input.remove(prompt_field);
     }
     for (k, v) in &plan.params {
@@ -1051,8 +977,6 @@ fn parse_auto_request(ask: &RunRequest) -> Result<ParsedAutoAsk, Error> {
                         | "style"
                         | "max_vram_gb"
                         | "prompt"
-                        | "instructions"
-                        | "summary"
                         | "negative_prompt"
                 )
             {
@@ -2686,7 +2610,7 @@ mod tests {
             "format": "cozy.package.interface/1",
             "entrypoints": [{
                 "name": "image",
-                "request": {"fields": [{"name": "instructions", "type": {"prompt": ["image"]}}]}
+                "request": {"fields": [{"name": "prompt", "type": {"prompt": ["image"]}}]}
             }]
         });
         let mut stale_qwen = api::interface::Interface::parse(&stale_qwen_doc).unwrap();
@@ -2731,7 +2655,7 @@ mod tests {
         let plan = crate::router::AutoRoutePlan {
             model_key: "sdxl/image@person-a/pony-mix".into(),
             tool: "sdxl/image".into(),
-            prompt_field: "instructions".into(),
+            prompt_field: "prompt".into(),
             models_override: Some(serde_json::json!({
                 "model": {
                     "ref": "person-a/pony-mix",
@@ -2768,11 +2692,11 @@ mod tests {
         let input = model_auto.input.as_ref().unwrap();
         assert!(input.get("model").is_none());
         assert!(input.get("style").is_none());
-        assert!(input.get("prompt").is_none());
+        assert!(input.get("instructions").is_none());
         // Stale negative_prompt is removed when plan.negative_prompt is None.
         assert!(input.get("negative_prompt").is_none());
         assert_eq!(
-            input.get("instructions"),
+            input.get("prompt"),
             Some(&serde_json::json!("score_9, ratio=16:9, wushu_pose, martial arts fighter in rain"))
         );
         assert_eq!(input.get("steps"), Some(&serde_json::json!(28)));

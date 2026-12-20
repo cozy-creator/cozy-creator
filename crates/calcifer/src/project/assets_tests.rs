@@ -33,7 +33,7 @@ fn unavailable_tool_recovers_only_prompt_words_and_known_tools_keep_their_schema
         ("prompt".into(), json!("A street at dawn.")),
     ], ..Default::default() };
     assert_eq!(prompt_field(None, Some(&held)).as_deref(), Some("prompt"));
-    assert_eq!(prompt_field(None, None).as_deref(), Some("instructions"));
+    assert_eq!(prompt_field(None, None).as_deref(), Some("prompt"));
     assert_eq!(prompt_field(Some(tool::edit().fields), Some(&held)), None);
     let custom = tool::ToolField { field: "story".into(), ty: FieldType::Prompt, ..Default::default() };
     assert_eq!(prompt_field(Some(vec![custom]), Some(&held)).as_deref(), Some("story"));
@@ -45,8 +45,8 @@ fn unavailable_tool_recovers_only_prompt_words_and_known_tools_keep_their_schema
 #[test]
 fn rename_updates_saved_and_pending_authoring_references() {
     let fields: Map<String, Value> = serde_json::from_value(json!({
-        "summary":"Use <image.5> and <image>",
-        "beats":[{"description":"Keep <image.5:2-8> beside <self.2>","duration":12}],
+        "prompt":"Use <image.5> and <image>",
+        "tracks":[{"description":"Keep <image.5:2-8> beside <self.2>","duration":12}],
         "models":{"model":{"ref":"author/image-model@1"}}
     })).unwrap();
     let version = folder::Version { number: 7, fields: Some(fields.clone()), ..Default::default() };
@@ -61,8 +61,8 @@ fn rename_updates_saved_and_pending_authoring_references() {
     let held = lock.asset("video").unwrap();
     for version in held.on_record().chain(lock.pending.values().map(|pending| &pending.version)) {
         let updated = version.fields.as_ref().unwrap();
-        assert_eq!(updated["summary"], json!("Use <renamed_image.5> and <renamed_image>"));
-        assert_eq!(updated["beats"][0]["description"], json!("Keep <renamed_image.5:2-8> beside <self.2>"));
+        assert_eq!(updated["prompt"], json!("Use <renamed_image.5> and <renamed_image>"));
+        assert_eq!(updated["tracks"][0]["description"], json!("Keep <renamed_image.5:2-8> beside <self.2>"));
         assert_eq!(updated["models"], fields["models"]);
     }
     assert_eq!(held.versions[0].number, 7);
@@ -82,7 +82,7 @@ fn copy_and_rename_preserve_edit_mention_prefix_and_suffix() {
             Boxed {
                 id: "b".into(),
                 name: "shot".into(),
-                fields: vec![("instructions".into(), json!("Relight <edit:hero.2:0-24> using <hero>"))],
+                fields: vec![("prompt".into(), json!("Relight <edit:hero.2:0-24> using <hero>"))],
                 at: None,
             },
         ],
@@ -95,7 +95,7 @@ fn copy_and_rename_preserve_edit_mention_prefix_and_suffix() {
     };
     written.copied("shot", "shot_2", &renamed).unwrap();
     assert_eq!(
-        written.get("shot_2").unwrap().get("instructions"),
+        written.get("shot_2").unwrap().get("prompt"),
         Some(&json!("Relight <edit:hero_2.2:0-24> using <hero_2>"))
     );
 }
@@ -190,7 +190,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert_eq!(doc.assets[note].kind, "text");
     assert_eq!(doc.assets[note].text.as_deref(), Some("Some words."));
 
-    let name = make(&api, &id, json!({"name":"picture","tool":"fixture/image","kind":"image","fields":{"instructions":"Keep these words.","steps":17}})).await;
+    let name = make(&api, &id, json!({"name":"picture","tool":"fixture/image","kind":"image","fields":{"prompt":"Keep these words.","steps":17}})).await;
     let stable_id = project.folder.written().unwrap().get(&name).unwrap().id.clone();
     let doc = Doc::load(&project.folder).unwrap();
     let i = doc.find(&name).unwrap();
@@ -201,7 +201,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let held = written.get(&name).unwrap();
     assert_eq!(held.id, stable_id);
     assert_eq!(held.get(format::NODE_KIND), Some(&json!("image")));
-    assert_eq!(held.get("instructions"), Some(&json!("Keep these words.")));
+    assert_eq!(held.get("prompt"), Some(&json!("Keep these words.")));
     assert!(held.get("steps").is_none());
     assert!(held.get(format::TEXT).is_none());
     let doc = Doc::load(&project.folder).unwrap();
@@ -210,7 +210,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert!(doc.assets[i].text.is_none());
 
     // Current projects without this hint retain their old inference until an explicit edit.
-    edit(&api, &id, &name, json!({"tool":"fixture/image","fields":{"node_kind":"image","instructions":"Still image words."}})).await;
+    edit(&api, &id, &name, json!({"tool":"fixture/image","fields":{"node_kind":"image","prompt":"Still image words."}})).await;
     edit(&api, &id, &name, json!({"fields":{"node_kind":null}})).await;
     assert!(project.folder.written().unwrap().get(&name).unwrap().get(format::NODE_KIND).is_none());
     let doc = Doc::load(&project.folder).unwrap();
@@ -228,7 +228,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert_eq!(note.kind, "text");
     assert_eq!(note.node_kind.as_deref(), Some("text"));
     assert_eq!(note.tool.as_deref(), Some("fixture/text"));
-    assert_eq!(note.inputs.get("instructions"), Some(&json!("Some words.")));
+    assert_eq!(note.inputs.get("prompt"), Some(&json!("Some words.")));
     for (name, value) in [
         ("image", json!({"tool":"fixture/video","fields":{}})),
         ("image", json!({"tool":"fixture/video","fields":{"node_kind":"image"}})),
@@ -303,8 +303,8 @@ async fn typed_nodes(root: std::path::PathBuf) {
     drop(lock);
     let landing = super::super::Walk::new(&api, &series);
     let original_fields = serde_json::from_value(json!({
-        "summary":"The original summary",
-        "beats":[{"description":"The original beat","duration":12}],
+        "prompt":"The original prompt",
+        "duration_s":12,
         "models":{"model":{"ref":"author/model@1"}}
     })).unwrap();
     landing.record(None, &original.name, "image", folder::Version {
@@ -351,23 +351,23 @@ async fn typed_nodes(root: std::path::PathBuf) {
 
     // A current image remains renderable, while a reader's completed selected
     // input is independent of another generation of that image.
-    edit(&api, &series.id, &original.name, json!({"tool":"fixture/image","fields":{"instructions":"edit the current image"}})).await;
+    edit(&api, &series.id, &original.name, json!({"tool":"fixture/image","fields":{"prompt":"edit the current image"}})).await;
     let Json(history) = read(State(api.clone()), Path((series.id.clone(), original.name.clone())), Query(Asked { call: false })).await.unwrap();
     let original_request = history.versions.iter().find(|version| version.number == 2).unwrap().fields.as_ref().unwrap();
-    assert_eq!(original_request.get("summary"), Some(&json!("The original summary")));
-    assert_eq!(original_request.get("beats"), Some(&json!([{"description":"The original beat","duration":12}])));
+    assert_eq!(original_request.get("prompt"), Some(&json!("The original prompt")));
+    assert_eq!(original_request.get("duration_s"), Some(&json!(12)));
     let conn = db::open(&directory.join(db::DB)).unwrap();
     let stored = db::load(&conn, &directory.join(db::DB)).unwrap();
     assert_eq!(stored.lock.asset(&original.name).unwrap().version(2).unwrap().fields.as_ref(), Some(original_request));
     assert!(history.versions.iter().find(|version| version.number == 1).unwrap().fields.is_none(), "an import has no historical authoring request");
     let source_prompt = format!("Keep <{}.1> exactly", original.name);
-    edit(&api, &series.id, &original.name, json!({"fields":{"summary":source_prompt}})).await;
+    edit(&api, &series.id, &original.name, json!({"fields":{"prompt":source_prompt}})).await;
     let doc = Doc::load(&series.folder).unwrap();
     let lock = series.folder.lock().unwrap();
     let source_at = doc.find(&original.name).unwrap();
     let authored = doc.authoring_fields(source_at);
     let callable: api::interface::Callable = serde_json::from_value(json!({
-        "name":"image", "request":{"fields":[{"name":"summary","type":{"prompt":["image"]}}]}
+        "name":"image", "request":{"fields":[{"name":"prompt","type":{"prompt":["image"]}}]}
     })).unwrap();
     let bound = super::super::binder::bind(&super::super::binder::Call {
         name: &original.name, tool: "fixture/image", package: "fixture", title: "Fixture", callable: &callable,
@@ -375,23 +375,23 @@ async fn typed_nodes(root: std::path::PathBuf) {
         stand: &doc.stand(&lock), gone: &BTreeSet::new(), pickup: None, inline: &[],
         enhanced: doc.enhanced_in_force(source_at, &doc.stand(&lock)),
     }).unwrap();
-    assert_eq!(authored.get("summary"), Some(&json!(source_prompt)));
-    assert_eq!(bound.payload["summary"]["text"], json!(source_prompt));
-    assert!(bound.payload["summary"]["references"].is_array(), "binding genuinely produces a structured Prompt");
+    assert_eq!(authored.get("prompt"), Some(&json!(source_prompt)));
+    assert_eq!(bound.payload["prompt"]["text"], json!(source_prompt));
+    assert!(bound.payload["prompt"]["references"].is_array(), "binding genuinely produces a structured Prompt");
     drop(lock);
     let hint = make(&api, &series.id, json!({"name":"source_hint","kind":"text","fields":{"text":"reference notes"}})).await;
     landing.record(None, &original.name, "image", folder::Version {
         files: folder::Files::from([("image".to_owned(), hash.clone())]),
-        fields: Some(serde_json::from_value(json!({"summary":format!("Use <{hint}>"),"beats":[{"description":format!("Keep <{hint}>"),"duration":12}]})).unwrap()),
+        fields: Some(serde_json::from_value(json!({"prompt":format!("Use <{hint}>"),"notes":[{"description":format!("Keep <{hint}>")}]})).unwrap()),
         ..Default::default()
     }, "version", false, |_| {}).unwrap();
     let snapshot_number = series.folder.lock().unwrap().asset(&original.name).unwrap().versions.last().unwrap().number;
     super::super::rename_now(&series, &series.id, api::calcifer::project::Rename { from: hint, to: "renamed_hint".into() }).unwrap();
     let Json(history) = read(State(api.clone()), Path((series.id.clone(), original.name.clone())), Query(Asked { call: false })).await.unwrap();
     let renamed_fields = history.versions.iter().find(|version| version.number == snapshot_number).unwrap().fields.as_ref().unwrap();
-    assert_eq!(renamed_fields["summary"], json!("Use <renamed_hint>"));
-    assert_eq!(renamed_fields["beats"][0]["description"], json!("Keep <renamed_hint>"), "a history-only reference follows a node with no versions of its own");
-    let reader = make(&api, &series.id, json!({"name":"reader","tool":"fixture/video","kind":"video","fields":{"summary":format!("<{}>", original.name)}})).await;
+    assert_eq!(renamed_fields["prompt"], json!("Use <renamed_hint>"));
+    assert_eq!(renamed_fields["notes"][0]["description"], json!("Keep <renamed_hint>"), "a history-only reference follows a node with no versions of its own");
+    let reader = make(&api, &series.id, json!({"name":"reader","tool":"fixture/video","kind":"video","fields":{"prompt":format!("<{}>", original.name)}})).await;
     {
         use super::super::{AskedText, Graph, Named, Now, Turn, walker};
         let lock = series.folder.lock().unwrap();
@@ -426,8 +426,8 @@ async fn typed_nodes(root: std::path::PathBuf) {
     assert_eq!(frozen_version(), Some(1));
     series.folder.update_walk(|walk| walk.walk.asks.retain(|ask| ask.id != snapshot.id)).unwrap();
 
-    let empty = make(&api, &series.id, json!({"name":"unfinished","tool":"fixture/image","kind":"image","fields":{"instructions":"its first image"}})).await;
-    let waiting = make(&api, &series.id, json!({"name":"waiting","tool":"fixture/video","kind":"video","fields":{"summary":format!("<{}>", empty)}})).await;
+    let empty = make(&api, &series.id, json!({"name":"unfinished","tool":"fixture/image","kind":"image","fields":{"prompt":"its first image"}})).await;
+    let waiting = make(&api, &series.id, json!({"name":"waiting","tool":"fixture/video","kind":"video","fields":{"prompt":format!("<{}>", empty)}})).await;
     // Only named boxes render (cl-1192). A reader alone cannot summon
     // an unfinished dependency. Verify its turn with the real project graph.
     {
@@ -456,7 +456,7 @@ async fn typed_nodes(root: std::path::PathBuf) {
 
     // Renaming a box with non-versioned lock state (failed/tried/numbered) and recreating its old name
     // must move the lock state to the renamed box and leave the recreated box completely fresh.
-    let reused = make(&api, &series.id, json!({"name":"image_3","exact":true,"tool":"fixture/image","kind":"image","fields":{"instructions":"old prompt"}})).await;
+    let reused = make(&api, &series.id, json!({"name":"image_3","exact":true,"tool":"fixture/image","kind":"image","fields":{"prompt":"old prompt"}})).await;
     series.folder.update_lock(|lock| {
         let held = lock.asset_mut(&reused, "image");
         held.failed = Some(folder::Failed {
@@ -479,8 +479,8 @@ async fn typed_nodes(root: std::path::PathBuf) {
     let Json(person_read) = read(State(api.clone()), Path((series.id.clone(), "person_1".into())), Query(Asked { call: false })).await.unwrap();
     assert!(fresh_read.asset.failure.is_none());
     assert!(fresh_read.versions.is_empty());
-    assert!(fresh_read.asset.fields.get("instructions").is_none());
-    assert_eq!(person_read.asset.fields.get("instructions"), Some(&json!("old prompt")));
+    assert!(fresh_read.asset.fields.get("prompt").is_none());
+    assert_eq!(person_read.asset.fields.get("prompt"), Some(&json!("old prompt")));
     api.down().await.unwrap();
 }
 
@@ -499,7 +499,7 @@ fn patched_typed_splices_dot_containing_enhanced_model_key() {
                         "shot",
                         "flux.3-klein/image",
                         &Map::from_iter([
-                            ("instructions".to_owned(), json!("a fox")),
+                            ("prompt".to_owned(), json!("a fox")),
                             (
                                 "enhanced".to_owned(),
                                 json!({

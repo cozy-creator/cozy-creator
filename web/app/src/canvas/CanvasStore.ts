@@ -1906,7 +1906,7 @@ export class CanvasStore {
   }
 
   private promptOf(tool: string): string {
-    return mainText(this.tools.get().get(tool)?.fields ?? [])?.field ?? "instructions"
+    return mainText(this.tools.get().get(tool)?.fields ?? [])?.field ?? "prompt"
   }
 
   private selfOf(asset: Asset): { field: string; slot: boolean } {
@@ -3227,7 +3227,7 @@ export class CanvasStore {
         ui: {
           ...cur.ui,
           hereWords: true,
-          continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut, beats_from: cut / fps } : undefined,
+          continuing: cut ? { take: `<${cur.localName}.${number}>`, out_frame: cut } : undefined,
           continuingFps: fps,
         },
       }))
@@ -3255,7 +3255,7 @@ export class CanvasStore {
       ui: {
         ...cur.ui,
         hereWords: true,
-        continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end, beats_from: 0 },
+        continuing: { take: `<${mentionFrom(cur.localName, from, number)}>`, out_frame: end },
         continuingFps: fps,
       },
     }))

@@ -1913,7 +1913,12 @@ fn validate(
         .remedy(api::calcifer::tool::INSTRUCTION_EDIT_UNSUPPORTED_REMEDY));
     }
     for name in document.keys() {
-        if let Some(reason) = crate::project::binder::retired_option_reason(package, name) {
+        if let Some(reason) = callable
+            .retired_fields
+            .get(name)
+            .cloned()
+            .or_else(|| crate::project::binder::retired_option_reason(package, name))
+        {
             return Err(
                 Error::new(Kind::Usage, "option_retired", format!("{target}: {reason}"))
                     .remedy(api::calcifer::tool::retired_option_remedy(name)),
@@ -2370,7 +2375,7 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
             }
             vec![]
         }
-        (Type::Prompt(spec), Value::String(_)) if spec.min.unwrap_or(0) > 0 => {
+        (Type::Prompt(spec), Value::String(_)) => {
             spec.min_references_error(path, 0)
                 .map(|err| vec![format!("{err}.")])
                 .unwrap_or_default()
@@ -2518,7 +2523,7 @@ fn shape(ty: &Type, value: &Value) -> u8 {
         (Type::List(_), Value::Array(_))
         | (Type::Null, Value::Null)
         | (Type::Bool, Value::Bool(_))
-        | (Type::Str | Type::Asset(_) | Type::Tree | Type::Shape, Value::String(_))
+        | (Type::Str | Type::Prompt(_) | Type::Asset(_) | Type::Tree | Type::Shape, Value::String(_))
         | (Type::Prompt(_) | Type::Media { .. } | Type::Pickup(_), Value::Object(_))
         | (Type::Int | Type::Float | Type::Seed, Value::Number(_)) => 2,
         (Type::Literal(members), value) => {

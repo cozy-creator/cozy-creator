@@ -1223,6 +1223,8 @@ impl Planning<'_> {
                     Ok(list) => drop(checked.insert(key.clone(), list)),
                     Err(why) => self.told.error(path, why),
                 }
+            } else if let Some(reason) = api::builtins::retired_field_reason(id, key) {
+                self.told.error(path, reason);
             } else {
                 let known = tool.fields.iter().map(|field| field.field.as_str()).chain(slots.iter().map(|(slot, _)| slot.as_str())).chain([node::LORAS]);
                 let fix = node::near(key, known).map_or_else(String::new, |near| format!(". Did you mean {near}?"));
@@ -1609,7 +1611,7 @@ fn leaves(at: &str, before: &Value, after: &Value) -> Vec<(String, Value, Value)
     }
 }
 
-/// What `value` holds at `path` (`.beats.0.duration`; empty, itself).
+/// What `value` holds at `path` (`.tracks.0.clips`; empty, itself).
 fn pick<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
     path.split('.').filter(|step| !step.is_empty()).try_fold(value, |at, step| match at {
         Value::Array(items) => items.get(step.parse::<usize>().ok()?),
@@ -2098,8 +2100,8 @@ mod tests {
             "label": "Tool",
             "makes": "image",
             "fields": [
-                {"field": "summary", "type": "prompt", "label": "Summary"},
-                {"field": "instructions", "type": "prompt", "label": "Instructions"},
+                {"field": "prompt", "type": "prompt", "label": "Prompt"},
+                {"field": "secondary", "type": "prompt", "label": "Secondary"},
                 {"field": "first_frame", "type": "slot", "label": "First frame", "accept": "image"},
                 {"field": "last_frame", "type": "slot", "label": "Last frame", "accept": "image"}
             ]
@@ -2162,8 +2164,8 @@ mod tests {
 
         // 1. Same canonical edit target repeated across prompt fields is valid
         let (ok, told) = run(serde_json::from_value(json!({
-            "summary": "Relight <edit:studio> using <hero>",
-            "instructions": "Keep <EDIT:studio> crisp"
+            "prompt": "Relight <edit:studio> using <hero>",
+            "secondary": "Keep <EDIT:studio> crisp"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2172,8 +2174,8 @@ mod tests {
 
         // 1b. `<edit:self.1>` and `<edit:shot.1>` on node `shot` resolve to the same canonical edit target
         let (ok_self, told_self) = run(serde_json::from_value(json!({
-            "summary": "Relight <edit:self.1>",
-            "instructions": "Keep <edit:shot.1> crisp"
+            "prompt": "Relight <edit:self.1>",
+            "secondary": "Keep <edit:shot.1> crisp"
         }))
         .unwrap());
         assert!(ok_self.is_some());
@@ -2181,18 +2183,18 @@ mod tests {
 
         // 2. Two distinct `<edit:...>` targets across prompt fields of one node are rejected
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "Relight <edit:studio>",
-            "instructions": "Also edit <edit:hero>"
+            "prompt": "Relight <edit:studio>",
+            "secondary": "Also edit <edit:hero>"
         }))
         .unwrap());
         assert!(bad.is_none());
-        assert!(told.errors.iter().any(|e| e.path == "shot.instructions" && e.message.contains("only one asset can be edited")));
+        assert!(told.errors.iter().any(|e| e.path == "shot.secondary" && e.message.contains("only one asset can be edited")));
 
-        // A file may put instructions first. The binder still reads summary
-        // first and diagnoses the conflicting edit at instructions.
+        // A file may put secondary first. The binder still reads prompt
+        // first and diagnoses the conflicting edit at secondary.
         let (reversed, other) = run(serde_json::from_value(json!({
-            "instructions": "Also edit <edit:hero>",
-            "summary": "Relight <edit:studio>"
+            "secondary": "Also edit <edit:hero>",
+            "prompt": "Relight <edit:studio>"
         }))
         .unwrap());
         assert!(reversed.is_none());
@@ -2209,15 +2211,15 @@ mod tests {
 
         // 3. Malformed `<edit:>` is rejected as an error
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "Broken <edit:> mention"
+            "prompt": "Broken <edit:> mention"
         }))
         .unwrap());
         assert!(bad.is_none());
-        assert!(told.errors.iter().any(|e| e.path == "shot.summary" && e.message.contains("not a valid edit mention")));
+        assert!(told.errors.iter().any(|e| e.path == "shot.prompt" && e.message.contains("not a valid edit mention")));
 
         // 4. Typo `<edit:studo>` preserves `edit:` in suggestion
         let (ok, told) = run(serde_json::from_value(json!({
-            "summary": "Relight <edit:studo>"
+            "prompt": "Relight <edit:studo>"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2225,8 +2227,8 @@ mod tests {
 
         // 5. Valid `<first-frame:studio>` + `<last-frame:hero>` and idempotent repeat pass
         let (ok, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:studio> <last-frame:hero> Slow pan",
-            "instructions": "Anchor <FIRST_FRAME:studio>"
+            "prompt": "<first-frame:studio> <last-frame:hero> Slow pan",
+            "secondary": "Anchor <FIRST_FRAME:studio>"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2235,8 +2237,8 @@ mod tests {
 
         // 6. Duplicate distinct `<first-frame:...>` mentions fail
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:studio> Pan",
-            "instructions": "<first-frame:hero> Continue"
+            "prompt": "<first-frame:studio> Pan",
+            "secondary": "<first-frame:hero> Continue"
         }))
         .unwrap());
         assert!(bad.is_none());
@@ -2245,7 +2247,7 @@ mod tests {
         // 7. Conflicting explicit `first_frame` + `<first-frame:...>` fails; identical passes
         let (bad, told) = run(serde_json::from_value(json!({
             "first_frame": "<hero>",
-            "summary": "<first-frame:studio> Pan"
+            "prompt": "<first-frame:studio> Pan"
         }))
         .unwrap());
         assert!(bad.is_none());
@@ -2253,7 +2255,7 @@ mod tests {
 
         let (ok, told) = run(serde_json::from_value(json!({
             "first_frame": "<studio>",
-            "summary": "<first-frame:studio> Pan"
+            "prompt": "<first-frame:studio> Pan"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2261,28 +2263,28 @@ mod tests {
 
         // 8. Undeclared slot `<mask:studio>`, malformed `<first-frame:>`, and wrong media kinds fail
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "<mask:studio> Pan"
+            "prompt": "<mask:studio> Pan"
         }))
         .unwrap());
         assert!(bad.is_none());
         assert!(told.errors.iter().any(|e| e.message.contains("no `mask` slot")));
 
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:> Pan"
+            "prompt": "<first-frame:> Pan"
         }))
         .unwrap());
         assert!(bad.is_none());
         assert!(told.errors.iter().any(|e| e.message.contains("not a valid slot mention")));
 
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:clip> Pan"
+            "prompt": "<first-frame:clip> Pan"
         }))
         .unwrap());
         assert!(bad.is_none());
         assert!(told.errors.iter().any(|e| e.message.contains("is video, but `first_frame` requires image")));
 
         let (bad, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:notes> Pan"
+            "prompt": "<first-frame:notes> Pan"
         }))
         .unwrap());
         assert!(bad.is_none());
@@ -2290,7 +2292,7 @@ mod tests {
 
         // 9. Typo `<first-frame:studo>` preserves `first-frame:` in suggestion
         let (ok, told) = run(serde_json::from_value(json!({
-            "summary": "<first-frame:studo> Pan"
+            "prompt": "<first-frame:studo> Pan"
         }))
         .unwrap());
         assert!(ok.is_some());
@@ -2386,6 +2388,64 @@ mod tests {
         let checked = cleared.expect("clearing held retired option with null should succeed");
         assert_eq!(checked.get("keep_unchanged"), Some(&Value::Null));
         assert!(told.errors.is_empty());
+
+        // Setting retired `instructions` on qwen-image-2 fails loudly with manifest retired reason.
+        let (bad_instr, told_instr) = run(serde_json::from_value(json!({
+            "instructions": "Warm studio lighting"
+        }))
+        .unwrap());
+        assert!(bad_instr.is_none());
+        assert!(
+            told_instr
+                .errors
+                .iter()
+                .any(|e| e.path == "portrait.instructions" && e.message.contains("prompt")),
+            "{:?}",
+            told_instr.errors
+        );
+
+        // Setting any retired MiniMax-H3 multi-beat field fails loudly with manifest retired reason.
+        let h3_tool = api::builtins::tool_of("minimax-h3/generate").unwrap();
+        for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
+            let mut planning = Planning {
+                folder: &folder,
+                lock: &lock,
+                written: &written,
+                canvas: &canvas_rows,
+                document: &document,
+                tools: &tools,
+                bases: &bases,
+                names: names.clone(),
+                canonical_names: canonical_names.clone(),
+                batch_attached: HashMap::new(),
+                batch_detached: BTreeSet::new(),
+                fields: &fields,
+                force: false,
+                told: Told::default(),
+                changes: vec![],
+                conflicts: vec![],
+                kept: vec![],
+                reads: values::reads_of(""),
+                node_name: String::new(),
+                edit_target: None,
+                tool_slots: vec![],
+                slot_targets: HashMap::new(),
+                explicit_slots: HashMap::new(),
+            };
+            let block: Map<String, Value> =
+                serde_json::from_value(json!({ retired: "legacy" })).unwrap();
+            let res = planning.checked_block("shot", "minimax-h3/generate", &h3_tool, &block);
+            assert!(res.is_none(), "minimax-h3/generate must reject {retired}");
+            assert!(
+                planning
+                    .told
+                    .errors
+                    .iter()
+                    .any(|e| e.path == format!("shot.{retired}") && e.message.contains("retired")),
+                "expected retired-field refusal for minimax-h3.{retired}, got {:?}",
+                planning.told.errors
+            );
+        }
     }
 
     #[test]
@@ -2561,7 +2621,7 @@ mod tests {
                             "shot",
                             "flux.3-klein/image",
                             &Map::from_iter([
-                                ("instructions".to_owned(), json!("a fox")),
+                                ("prompt".to_owned(), json!("a fox")),
                                 (
                                     ENHANCED.to_owned(),
                                     json!({
@@ -2720,14 +2780,14 @@ mod tests {
             &json!({
                 "kind": "image",
                 "tool": "qwen-image-2/image",
-                "instructions": "a fox",
+                "prompt": "a fox",
                 "aspect_ratio": "16:9",
             }),
             &mut told,
         );
         assert_eq!(told.errors.len(), 1, "expected 1 consolidated error, got {:?}", told.errors);
         assert!(told.errors[0].message.contains("qwen-image-2/image:"));
-        assert!(told.errors[0].message.contains("instructions"));
+        assert!(told.errors[0].message.contains("prompt"));
         assert_eq!(told.errors[0].next, "cozy explain qwen-image-2/image");
 
         let mut told_multi = Told::default();

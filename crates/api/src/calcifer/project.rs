@@ -404,7 +404,7 @@ pub struct Read {
     /// The one version of it the text fixes: `<name.2>`, `<self.2>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<u32>,
-    /// Where its text says so: `summary`, `beats.0.description`, `tracks.0.clips.1`, `style` for what defaults gave it.
+    /// Where its text says so: `prompt`, `tracks.0.clips.1`, `style` for what defaults gave it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub at: Vec<String>,
     /// What it sends now, as twelve hex digits: its version's files and its box's description, or a text box's words. It moves as what's read
@@ -419,7 +419,7 @@ pub struct Read {
 pub struct Unused {
     /// As written, without its brackets: `Image1`, `amy.2`, `walk:48-120`.
     pub mention: String,
-    /// Where: `instructions`, `beats.0.description`.
+    /// Where: `prompt`.
     pub at: String,
     /// For people: `MOSS-Image doesn't support reference images`.
     pub why: String,
@@ -708,9 +708,6 @@ pub struct Pickup {
     /// `<shot_1.3>`: one of the box's own takes, or another box's.
     pub take: String,
     pub out_frame: u32,
-    /// Seconds into the box's beats where the new part starts. Absent: the tool's choice.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub beats_from: Option<f64>,
 }
 
 impl Pickup {
@@ -997,7 +994,7 @@ pub struct AssetPatch {
     pub typed: Option<Typed>,
 }
 
-/// Splices of a box's words, by where they are: a field, or words in one (`beats.0.description`), made on the project document as it
+/// Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it
 /// stood at `heads` (a read's).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]

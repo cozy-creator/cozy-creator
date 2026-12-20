@@ -33,7 +33,6 @@ import {
   isEnhancedMatchingChoice,
   isToolEnhancementEligible,
   resolveEnhancementChoice,
-  type RewriteBeatInput,
   type RewriteDoneEvent,
   type RewritePromptRequest,
   rewriterRequestValue,
@@ -153,21 +152,6 @@ function writeFieldDraftByPlace(
   }
 }
 
-function extractBeatsForRewrite(values: Record<string, unknown>): RewriteBeatInput[] {
-  const raw = values.beats
-  if (!Array.isArray(raw)) return []
-  const beats: RewriteBeatInput[] = []
-  for (const row of raw) {
-    if (typeof row !== "object" || row === null || Array.isArray(row)) continue
-    const rec = row as Record<string, unknown>
-    const description = typeof rec.description === "string" ? rec.description.trim() : ""
-    if (!description) continue
-    const duration = typeof rec.duration === "number" && Number.isFinite(rec.duration) ? rec.duration : undefined
-    beats.push(duration !== undefined ? { duration, description } : { description })
-  }
-  return beats
-}
-
 export interface PromptEditorHooks {
   editorKey: string
   value: string
@@ -283,7 +267,7 @@ function picturesRead(done: RewriteDoneEvent | null, enhancer: string): string |
  * - For the primary prompt field (`isPrimary`) on eligible generative tools, prepares an Enhanced draft in the background
  *   after a ~900ms typing pause without stealing focus/caret from Original, never overwriting manual edits, and offers an
  *   immediate `Auto / Qwen-4 / Off (Raw)` selector plus inline failure recovery (`Retry` / `Render Original`).
- * - For sub-fields (e.g. MiniMax-H3 `beats.N.description`), keeps the quiet inline Rewrite + Revert bar.
+ * - For nested sub-fields, keeps the quiet inline Rewrite + Revert bar.
  */
 export function PromptRewriteField({
   name,
@@ -472,7 +456,6 @@ export function PromptRewriteField({
       currentView.asset?.tool ? latestTools.get(currentView.asset.tool) : undefined,
     )
     const rewriterWire = rewriterRequestValue(currentChoice)
-    const beats = extractBeatsForRewrite(values)
     return {
       asset: store.servedName(name),
       ...(currentView.asset?.tool ? { tool: currentView.asset.tool } : {}),
@@ -485,7 +468,6 @@ export function PromptRewriteField({
       ...(rewriterWire && rewriterWire !== "off" ? { rewriter: rewriterWire } : {}),
       ...(opts?.speculative ? { speculative: true } : {}),
       ...(opts?.force ? { force: true } : {}),
-      ...(beats.length > 0 ? { beats } : {}),
     }
   }
 
@@ -702,7 +684,7 @@ export function PromptRewriteField({
     }
   }
 
-  // Legacy inline rewrite for non-primary sub-fields (e.g. MiniMax-H3 `beats.N.description`).
+  // Legacy inline rewrite for non-primary sub-fields.
   const startInlineRewrite = async () => {
     if (foregroundStreaming) return
     const original = value
@@ -1095,7 +1077,7 @@ export function PromptRewriteField({
     )
   }
 
-  // Non-primary sub-fields (e.g. beats.N.description): legacy inline Rewrite + Revert behavior.
+  // Non-primary sub-fields: legacy inline Rewrite + Revert behavior.
   return (
     <div
       className={`prompt-field ${framed ? "framed" : ""} ${foregroundStreaming ? "rewriting" : ""}`}

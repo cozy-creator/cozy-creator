@@ -136,7 +136,7 @@ pub struct Outcome {
     pub name: String,
     /// `created`, `configured` or `unchanged`.
     pub did: String,
-    /// What changed of it: `beats.0.description`, `approved 2`, `take 1`.
+    /// What changed of it: `prompt`, `approved 2`, `take 1`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changed: Vec<String>,
 }
@@ -144,7 +144,7 @@ pub struct Outcome {
 /// A value an apply changes.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Changed {
-    /// `shot_2.beats.0.description`, or a node's name when it's made.
+    /// `shot_2.prompt`, or a node's name when it's made.
     pub path: String,
     pub before: Value,
     pub after: Value,
@@ -436,7 +436,7 @@ pub fn explain_file(tools: &[Tool]) -> Vec<String> {
         "  hero:".to_owned(),
         "    kind: image".to_owned(),
         "    qwen-image-2/image:".to_owned(),
-        "      instructions: a fox in fresh snow".to_owned(),
+        "      prompt: a fox in fresh snow".to_owned(),
         String::new(),
     ];
     lines.extend(tool_rows(tools.iter()));

@@ -37,7 +37,7 @@ export function fromFields(fields: Record<string, unknown>): ToolField[] {
   const said = (field: ToolField) => (field.type === "words" && !negative(field) ? String(fields[field.field]).length : -1)
   const [first] = [...held].sort((a, b) => said(b) - said(a))
   if (first?.type === "words") return [{ ...first, type: "prompt" }, ...held.filter((field) => field !== first)]
-  if (!held.some((field) => field.type === "group")) return [{ field: "instructions", type: "prompt", label: "Instructions" }, ...held]
+  if (!held.some((field) => field.type === "group")) return [{ field: "prompt", type: "prompt", label: "Prompt" }, ...held]
   return held
 }
 
@@ -45,7 +45,7 @@ export function fromFields(fields: Record<string, unknown>): ToolField[] {
 const NEGATIVE = /^neg(ative)?(_|$)/i
 const negative = (field: ToolField) => NEGATIVE.test(field.field)
 
-/** A box's timed list: a list of rows with a member that adds up its length (`Total()`), as H3's beats. */
+/** A box's timed list: a list of rows with a member that adds up its length (`Total()`). */
 export const timedList = (field: ToolField) => field.type === "group" && Boolean(field.list) && Boolean(field.members?.some((member) => member.total))
 
 /** A box's main text, where it's written and a LoRA's triggers go: its first prompt, else its first words (SDXL's and Ideogram 4's `str`);
