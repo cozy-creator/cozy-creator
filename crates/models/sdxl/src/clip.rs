@@ -17,10 +17,10 @@ use tensorfs::format::Component;
 
 use strassen::adapter::{LoraAdapter, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
-use strassen::internal::models::ExpectedTensor;
+use strassen::models::ExpectedTensor;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
 use strassen::diffusion::f32_to_bf16_bits;
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 

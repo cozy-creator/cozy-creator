@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};
 use strassen_media::image::RgbImage;

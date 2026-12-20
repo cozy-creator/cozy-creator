@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver, TapeOp};
 use strassen::tensor::DType;
 use strassen::weights::{WeightLoader, WeightManifest};

@@ -27,7 +27,7 @@ use cozytensors::DirectReaderConfig;
 use cozytensors::format::{Component as CozyComponent, config_json};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+use strassen::tokenizer::{EncodeOptions, Tokenizer};
 use strassen::nn::{GgmlType, copy_into, has_ggml_ops};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
@@ -2358,7 +2358,7 @@ mod tests {
 
     #[test]
     fn c2_empty_prompt_fallback_and_tokenizer_truncation() {
-        use strassen::internal::tokenizer::GgufTokenizerMetadata;
+        use strassen::tokenizer::GgufTokenizerMetadata;
         let tok = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
             model: "gpt2".to_string(),
             pre: Some("qwen2".to_string()),

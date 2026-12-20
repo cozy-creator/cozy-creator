@@ -47,9 +47,9 @@ pub use vae::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
 use strassen::weights::{WeightLoader, WeightManifest};
 pub use strassen::diffusion::{
@@ -194,7 +194,7 @@ impl QwenImage2Config {
         let (mut txt_c, mut t_c, mut hd_norm, mut ratio_out) = (None, None, None, None);
 
         for t in &component.tensors {
-            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
             let key: &str = &key;
             if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
@@ -315,7 +315,7 @@ impl QwenImage2Config {
 
 pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     has("img_in.weight")
         && has("modulation.1.weight")
@@ -1366,7 +1366,7 @@ mod tests {
                     | "txt_in.in_layer.weight"
                     | "transformer_blocks.0.img_mlp.gate_layer.weight"
                     | "transformer_blocks.0.img_mlp.out.weight"
-            ) && let Some(alias) = strassen::internal::weights::base_layer_alias_key(&t.key)
+            ) && let Some(alias) = strassen::weights::base_layer_alias_key(&t.key)
             {
                 t.key = alias;
             }
@@ -1376,7 +1376,7 @@ mod tests {
             "must not alias .base_layer.weight without model_adapters.json"
         );
         composed.assets.insert(
-            strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
+            strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET.to_owned(),
             tensorfs::format::ObjectRef {
                 sha256: "a".repeat(64),
                 length: 2,

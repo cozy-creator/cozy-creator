@@ -107,12 +107,12 @@ use tensorfs::format::Component;
 use strassen::ctx::StepCtx;
 #[cfg(test)]
 use strassen::engine::Engine;
-use strassen::internal::graph::{
+use strassen::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_multi_step_schedule,
 };
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::nn::{
@@ -122,7 +122,7 @@ use strassen::nn::linear::PreparedInt8Input;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
-use strassen::internal::weights::CheckpointResolver;
+use strassen::weights::CheckpointResolver;
 
 use crate::scheduler::{scale_model_input_factor, sdxl_sinusoidal_embedding_bf16};
 
@@ -244,7 +244,7 @@ impl SdxlConfig {
         let (mut max_tb1, mut max_tb2, mut max_tbm) = (None, None, None);
 
         for t in &component.tensors {
-            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
             let key: &str = &key;
             match (key, t.shape.as_slice()) {
                 ("conv_in.weight", &[c0, ic, _, _]) => {
@@ -349,11 +349,11 @@ impl SdxlConfig {
 /// Quick structural check identifying an SDXL `UNet2DConditionModel` component.
 pub fn looks_like_sdxl_unet(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     has("add_embedding.linear_1.weight")
         && has("down_blocks.2.attentions.0.transformer_blocks.9.attn2.to_k.weight")
-        && strassen::internal::weights::resolve_component_tensor(component, "conv_in.weight")
+        && strassen::weights::resolve_component_tensor(component, "conv_in.weight")
             .is_some_and(|t| t.shape.len() == 4)
 }
 
@@ -2273,7 +2273,7 @@ mod tests {
     use std::io::Read;
 
     use flate2::read::ZlibDecoder;
-    use strassen::internal::graph::ResidencyMode;
+    use strassen::graph::ResidencyMode;
     use strassen::SmArch;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 

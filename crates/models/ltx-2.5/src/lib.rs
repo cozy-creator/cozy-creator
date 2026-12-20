@@ -131,12 +131,12 @@ pub use plugin::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::{
+use strassen::graph::{
     BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
     build_block_stream_schedule, verify_schedule,
 };
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::diffusion::rational_time_shift;
@@ -412,7 +412,7 @@ impl Ltx25Config {
             (false, false, false, false, false, false);
 
         for t in &component.tensors {
-            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
             let key: &str = &key;
             if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_s, _)) = rest.split_once('.')
@@ -604,7 +604,7 @@ impl Ltx25Config {
 
 pub fn looks_like_ltx25_component(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     has("audio_proj_in.weight")
         && has("transformer_blocks.0.audio_to_video_attn.to_q.weight")
@@ -1366,7 +1366,7 @@ impl DitArchitecture for Ltx25Model {
 mod tests {
     use std::collections::BTreeMap;
 
-    use strassen::internal::graph::ResidencyMode;
+    use strassen::graph::ResidencyMode;
     use tensorfs::format::{Body, ClassRef, Config, Dtype, Location, Tensor};
 
     use super::*;

@@ -17,7 +17,7 @@ use std::fs::File;
 use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
-use strassen::internal::tokenizer::{
+use strassen::tokenizer::{
     EncodeOptions, GgufTokenizerMetadata, Tokenizer, gguf_pre_tokenizer_regex,
 };
 use strassen::{Error, Result};

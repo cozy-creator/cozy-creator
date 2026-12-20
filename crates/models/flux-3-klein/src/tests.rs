@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::weights::WeightLoader;
 use strassen::{Error, QuantLane, SmArch, inspect_header_with_architecture};

@@ -15,7 +15,7 @@ use strassen::nn::{
     cat, contiguous, copy_into, euler_step_in_place, scatter_rows_in_place, to_dtype,
 };
 use strassen::noise::Noise;
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::tensor::{DType, Tensor};

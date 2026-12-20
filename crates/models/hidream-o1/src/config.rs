@@ -4,9 +4,9 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::{BlockGraphSpec, BlockKernelOp};
+use strassen::graph::{BlockGraphSpec, BlockKernelOp};
 use strassen::QuantLane;
-use strassen::internal::models::{
+use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp};
@@ -402,7 +402,7 @@ impl HiDreamO1Config {
     pub fn from_component(component: &Component) -> Result<Self> {
         let is_composed = component
             .assets
-            .contains_key(strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
+            .contains_key(strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET);
         let mut shapes: BTreeMap<&str, &[u64]> = BTreeMap::new();
         for t in &component.tensors {
             shapes.insert(t.key.as_str(), t.shape.as_slice());
@@ -412,7 +412,7 @@ impl HiDreamO1Config {
                 return Some(s);
             }
             if is_composed
-                && let Some(alias) = strassen::internal::weights::base_layer_alias_key(key)
+                && let Some(alias) = strassen::weights::base_layer_alias_key(key)
             {
                 return shapes.get(alias.as_str()).copied();
             }
@@ -600,7 +600,7 @@ impl HiDreamO1Config {
 /// Structural heuristic identifying a HiDream-O1-Image `"model"` component.
 pub fn looks_like_hidream_o1_component(component: &Component) -> bool {
     let has = |key: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, key).is_some()
+        strassen::weights::resolve_component_tensor(component, key).is_some()
     };
     has("model.x_embedder.proj1.weight")
         && has("model.t_embedder1.mlp.0.weight")

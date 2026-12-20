@@ -23,7 +23,7 @@
 
 use strassen::ctx::StepCtx;
 use strassen::graph::{StepGraph, geometry_hash};
-use strassen::internal::dist::UlyssesPlan;
+use strassen::dist::UlyssesPlan;
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
 };

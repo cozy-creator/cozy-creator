@@ -27,7 +27,7 @@ use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkloa
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
+use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;

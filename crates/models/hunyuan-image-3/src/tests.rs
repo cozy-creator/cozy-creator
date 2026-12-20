@@ -1,11 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use strassen::{QuantLane, SmArch};
-use strassen::internal::graph::VmmBudget;
-use strassen::internal::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::graph::VmmBudget;
+use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::plan::DynamicBound;
 use strassen::nn::{Attention, RopeLayout, RopeTable};
-use strassen::internal::tokenizer::Tokenizer;
+use strassen::tokenizer::Tokenizer;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::weights::WeightLoader;

@@ -37,7 +37,7 @@ use strassen::ctx::StepCtx;
 #[cfg(feature = "cuda")]
 use strassen::engine::EngineConfig;
 use strassen::engine::Engine;
-use strassen::internal::tokenizer::{EncodeOptions, Tokenizer};
+use strassen::tokenizer::{EncodeOptions, Tokenizer};
 use strassen::nn::{GGML_MATRIX_ROW_PADDING, GgmlType, copy_into};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
