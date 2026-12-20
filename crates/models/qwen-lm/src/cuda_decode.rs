@@ -1811,6 +1811,9 @@ pub struct DecodeGraphBuffers {
     pub d_ple_conv_history: Option<Tensor>,
     /// Backup PLE dilated Conv1d history (`F32 [d_ple, hist_w]`) for atomic MTP GPU rollback.
     pub d_ple_conv_history_backup: Option<Tensor>,
+    // The allocating width owns the packed views. Sibling widths can still
+    // checkpoint via individual views of the very same live and saved storage.
+    recurrent_pair: Option<(Tensor, Tensor)>,
     va_fingerprint: u64,
 }
 
@@ -2003,6 +2006,41 @@ impl DecodeGraphBuffers {
             (None, None, None)
         };
 
+        // A single D2D copy per save/restore, independent of layer count.
+        // Both banks have the same layout. Maintain 256 B alignment between
+        // layers and avoid reserving any space for non-recurrent models.
+        let mut elements = 0usize;
+        let mut ranges = Vec::new();
+        if shared.is_none() {
+            let invalid = || Error::Config("recurrent checkpoint geometry overflow".into());
+            let mut reserve = |n: usize| -> Result<usize> {
+                let offset = elements;
+                elements = offset.checked_add(n).and_then(|end| end.checked_next_multiple_of(64))
+                    .ok_or_else(invalid)?;
+                Ok(offset)
+            };
+            for layer in &cfg.layer_attention {
+                if let LayerAttentionKind::GatedDeltaNet {
+                    num_k_heads, num_v_heads, key_head_dim, value_head_dim, conv_kernel_size,
+                } = *layer {
+                    let width = num_v_heads.checked_mul(value_head_dim).ok_or_else(invalid)?;
+                    let state = width.checked_mul(key_head_dim).ok_or_else(invalid)?;
+                    let qkv = num_k_heads.checked_mul(key_head_dim)
+                        .and_then(|k| k.checked_mul(2)).and_then(|n| n.checked_add(width))
+                        .ok_or_else(invalid)?;
+                    let hist = conv_kernel_size.saturating_sub(1).max(1);
+                    let conv = qkv.checked_mul(hist).ok_or_else(invalid)?;
+                    ranges.push((reserve(state)?, state, reserve(conv)?, conv));
+                }
+            }
+        }
+        let recurrent_pair = if elements > 0 {
+            Some((ctx.alloc_persistent_zeroed([elements], DType::F32)?,
+                  ctx.alloc_persistent_zeroed([elements], DType::F32)?))
+        } else {
+            None
+        };
+
         let (
             d_gdn_states,
             d_gdn_conv_states,
@@ -2041,16 +2079,14 @@ impl DecodeGraphBuffers {
                     } => {
                         let qkv_dim = 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim;
                         let hist = conv_kernel_size.saturating_sub(1).max(1);
-                        states.push(ctx.alloc_persistent(
-                            [num_v_heads, key_head_dim, value_head_dim],
-                            DType::F32,
-                        )?);
-                        convs.push(ctx.alloc_persistent([qkv_dim, hist], DType::F32)?);
-                        states_bk.push(ctx.alloc_persistent(
-                            [num_v_heads, key_head_dim, value_head_dim],
-                            DType::F32,
-                        )?);
-                        convs_bk.push(ctx.alloc_persistent([qkv_dim, hist], DType::F32)?);
+                        let (live, saved) = recurrent_pair.as_ref().ok_or_else(||
+                            Error::Config("empty GDN checkpoint layout".into()))?;
+                        let (r, nr, c, nc) = ranges[states.len()];
+                        let state = [num_v_heads, key_head_dim, value_head_dim];
+                        states.push(live.narrow(0, r, nr)?.view(state)?);
+                        convs.push(live.narrow(0, c, nc)?.view([qkv_dim, hist])?);
+                        states_bk.push(saved.narrow(0, r, nr)?.view(state)?);
+                        convs_bk.push(saved.narrow(0, c, nc)?.view([qkv_dim, hist])?);
                     }
                     LayerAttentionKind::QsaSparseAttention {
                         indexer_dim,
@@ -2150,7 +2186,8 @@ impl DecodeGraphBuffers {
                 e.insert((mask, limit));
             }
         }
-        let mut buffers = Self {
+        let buffers = Self {
+            recurrent_pair,
             ring_masks,
             batch_m,
             n_seqs,
@@ -2186,8 +2223,9 @@ impl DecodeGraphBuffers {
             d_ple_conv_history_backup,
             va_fingerprint: fp,
         };
-        if shared.is_none() {
-            buffers.clear_history(ctx)?;
+        if shared.is_none() && let Some(mut history) = buffers.d_ple_conv_history.clone() {
+            let zeros = vec![0.0; history.numel()];
+            ctx.upload_f32_into(&mut history, &zeros)?;
         }
         Ok(buffers)
     }
@@ -2214,15 +2252,19 @@ impl DecodeGraphBuffers {
     /// Snapshot device GDN recurrent + conv states AND PLE conv history into their preallocated
     /// backup buffers (O(1) async D2D copy, used before speculative MTP batches for atomic GPU rollback).
     pub fn backup_gdn_states(&mut self, ctx: &StepCtx) -> Result<()> {
-        for (src, dst) in self.d_gdn_states.iter().zip(self.d_gdn_states_backup.iter_mut()) {
-            copy_into(ctx, src, dst)?;
-        }
-        for (src, dst) in self
-            .d_gdn_conv_states
-            .iter()
-            .zip(self.d_gdn_conv_states_backup.iter_mut())
-        {
-            copy_into(ctx, src, dst)?;
+        if let Some((live, saved)) = self.recurrent_pair.as_mut() {
+            copy_into(ctx, live, saved)?;
+        } else {
+            for (src, dst) in self.d_gdn_states.iter().zip(self.d_gdn_states_backup.iter_mut()) {
+                copy_into(ctx, src, dst)?;
+            }
+            for (src, dst) in self
+                .d_gdn_conv_states
+                .iter()
+                .zip(self.d_gdn_conv_states_backup.iter_mut())
+            {
+                copy_into(ctx, src, dst)?;
+            }
         }
         if let (Some(src), Some(dst)) = (
             self.d_ple_conv_history.as_ref(),
@@ -2235,15 +2277,19 @@ impl DecodeGraphBuffers {
 
     /// Restore device GDN recurrent + conv states AND PLE conv history from their preallocated backups.
     pub fn restore_gdn_states(&mut self, ctx: &StepCtx) -> Result<()> {
-        for (src, dst) in self.d_gdn_states_backup.iter().zip(self.d_gdn_states.iter_mut()) {
-            copy_into(ctx, src, dst)?;
-        }
-        for (src, dst) in self
-            .d_gdn_conv_states_backup
-            .iter()
-            .zip(self.d_gdn_conv_states.iter_mut())
-        {
-            copy_into(ctx, src, dst)?;
+        if let Some((live, saved)) = self.recurrent_pair.as_mut() {
+            copy_into(ctx, saved, live)?;
+        } else {
+            for (src, dst) in self.d_gdn_states_backup.iter().zip(self.d_gdn_states.iter_mut()) {
+                copy_into(ctx, src, dst)?;
+            }
+            for (src, dst) in self
+                .d_gdn_conv_states_backup
+                .iter()
+                .zip(self.d_gdn_conv_states.iter_mut())
+            {
+                copy_into(ctx, src, dst)?;
+            }
         }
         if let (Some(src), Some(dst)) = (
             self.d_ple_conv_history_backup.as_ref(),
