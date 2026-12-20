@@ -28,6 +28,8 @@ use serde_json::{Value, json};
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
+mod child_lifetime;
+
 /// Default environment variable pointing to a running `cozy-llama` IPC endpoint.
 pub const ENV_COZY_LLAMA_SOCKET: &str = "COZY_LLAMA_SOCKET";
 /// Compatibility alias environment variable for the `cozy-llama` IPC endpoint.
@@ -1957,6 +1959,7 @@ impl ExtractedHiddenStates {
 /// `kill()` + `wait()` and deleting the private socket directory.
 struct ManagedLlamaProcess {
     child: Child,
+    device: Option<i32>,
     socket_dir: PathBuf,
     #[allow(dead_code)]
     binary: PathBuf,
@@ -2002,7 +2005,11 @@ impl Drop for ManagedLlamaProcess {
         }
         if !exited {
             let _ = self.child.kill();
-            let _ = self.child.wait();
+        }
+        // wait() also returns the cached status after a successful try_wait().
+        let pid = self.child.id();
+        if let Err(e) = wait_for_cuda_release(pid, self.device, || self.child.wait().map(drop)) {
+            tracing::warn!(pid, error = %e, "companion teardown evidence incomplete");
         }
         let _ = fs::remove_dir_all(&self.socket_dir);
     }
@@ -2943,6 +2950,17 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
     let Ok(Some(exact)) = platform::process::Exact::open(&birth) else {
         return false;
     };
+    // Acquire BEFORE signalling. Once the socket disappears, an unlocked
+    // contender would otherwise start the replacement during process exit.
+    let _lock = match endpoint {
+        // Reclaim can also run inside startup itself. Never block a reclaim
+        // callback on its own startup lock or signal an unowned generation.
+        Some(ep) => match SharedDaemonSpawnLock::acquire(&ep.with_extension("lock"), Some(Duration::ZERO)) {
+            Ok(lock) => Some(lock),
+            Err(_) => return false,
+        },
+        None => None,
+    };
     #[cfg(target_os = "linux")]
     {
         let proc_dir = PathBuf::from(format!("/proc/{pid}"));
@@ -2957,9 +2975,11 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
             let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) else {
                 return false;
             };
-            let cmdline = String::from_utf8_lossy(&cmdline_bytes);
-            let ep_str = ep.to_string_lossy();
-            if ep_str.is_empty() || !cmdline.contains(ep_str.as_ref()) {
+            use std::os::unix::ffi::OsStrExt;
+            let mut args = cmdline_bytes.split(|b| *b == 0);
+            if !args.any(|a| a == b"--listen")
+                || args.next() != Some(ep.as_os_str().as_bytes())
+            {
                 return false;
             }
         }
@@ -2968,22 +2988,19 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
         if birth.ended().unwrap_or(true) {
             return false;
         }
+        if let Some(ep) = endpoint && record_daemon(ep, &birth).is_err() {
+            return false;
+        }
         if exact.kill().is_err() {
             return false;
         }
-        let exited = exact
-            .wait_for(Duration::from_secs(2))
-            .unwrap_or_else(|_| exact.ended())
-            || exact.ended();
-        if exited && let Some(ep) = endpoint {
-            let lock_path = ep.with_extension("lock");
-            if let Ok(_lock) = SharedDaemonSpawnLock::acquire(&lock_path, Some(Duration::from_secs(2)))
-                && connect_local_stream(ep).is_err()
-            {
-                let _ = fs::remove_file(ep);
-            }
+        if exact.wait().is_err() {
+            return false;
         }
-        exited
+        if let Some(ep) = endpoint && connect_local_stream(ep).is_err() {
+            let _ = fs::remove_file(ep);
+        }
+        true
     }
     #[cfg(windows)]
     {
@@ -3001,10 +3018,7 @@ pub(crate) fn terminate_shared_daemon_pid(pid: u32, endpoint: Option<&Path>) -> 
         if exact.kill().is_err() {
             return false;
         }
-        exact
-            .wait_for(Duration::from_secs(2))
-            .unwrap_or_else(|_| exact.ended())
-            || exact.ended()
+        exact.wait().is_ok()
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     {
@@ -7599,6 +7613,67 @@ impl Drop for SharedDaemonSpawnLock {
     }
 }
 
+fn record_daemon(endpoint: &Path, birth: &platform::process::Birth) -> io::Result<()> {
+    let bytes = serde_json::to_vec(birth).map_err(io::Error::other)?;
+    platform::durable::swap(&endpoint.with_extension("birth"), &bytes, 0o600)
+        .map_err(io::Error::other)
+}
+
+fn wait_for_cuda_release(
+    pid: u32,
+    device: Option<i32>,
+    wait: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    child_lifetime::wait_for_release(
+        wait,
+        || {
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            {
+                let gpu = device?;
+                // After exit a new live birth with this PID is unrelated.
+                if platform::process::Birth::of(pid).is_ok_and(|b| matches!(b.ended(), Ok(false))) {
+                    return Some(0);
+                }
+                varena::nvml_process_used_bytes(gpu, pid)
+            }
+            #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+            {
+                let _ = (pid, device);
+                None
+            }
+        },
+        || std::thread::sleep(Duration::from_millis(25)),
+    )
+}
+
+// Called only under the same per-endpoint lock as startup and termination.
+// Keep this record after a kill: a sibling may be the next process to start.
+fn wait_for_previous_daemon(endpoint: &Path, device: Option<i32>) -> io::Result<()> {
+    let path = endpoint.with_extension("birth");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    let birth: platform::process::Birth =
+        serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if birth.pid == 0 || (birth.pid == std::process::id() && !birth.ended().map_err(io::Error::other)?) {
+        return Err(io::Error::other("invalid daemon birth"));
+    }
+    wait_for_cuda_release(birth.pid, device, || {
+        if let Some(exact) = platform::process::Exact::open(&birth).map_err(io::Error::other)? {
+            exact.wait().map_err(io::Error::other)?;
+        }
+        // On Linux, pidfd_open can return EINVAL while a leader is exiting.
+        // Absence of a handle alone is not evidence of exit.
+        if !birth.ended().map_err(io::Error::other)? {
+            return Err(io::Error::other("cozy-llama has not fully exited"));
+        }
+        Ok(())
+    })?;
+    fs::remove_file(path)
+}
+
 /// Build CLI arguments for spawning a shared per-GPU `cozy-llama --multi-client` daemon.
 ///
 /// Passes `--max-loaded 1` by default (Phase 1 single-model residency), or `--max-loaded <N>
@@ -7685,16 +7760,6 @@ fn connect_or_spawn_shared_llama(
         .ok_or_else(|| Error::TextEncoder(format!("invalid shared socket path {}", socket_path.display())))?;
     ensure_private_socket_dir(parent)?;
 
-    // Fast path: warm shared daemon already listening on this GPU -> instant connect (<1 ms).
-    if let Ok(stream) = connect_local_stream(&socket_path) {
-        tracing::info!(
-            socket = %socket_path.display(),
-            devices = %config.devices,
-            "connected to warm shared per-GPU cozy-llama daemon"
-        );
-        return Ok((stream, None, Some(socket_path)));
-    }
-
     let lock_path = socket_path.with_extension("lock");
     let _lock = SharedDaemonSpawnLock::acquire(&lock_path, None).map_err(|e| {
         Error::TextEncoder(format!(
@@ -7713,6 +7778,10 @@ fn connect_or_spawn_shared_llama(
         return Ok((stream, None, Some(socket_path)));
     }
 
+    // A socket can disappear before teardown even if this caller did not
+    // request termination (idle exit, crash, kernel OOM kill).
+    wait_for_previous_daemon(&socket_path, parse_cuda_device_ordinal(&config.devices))
+        .map_err(|e| Error::TextEncoder(format!("previous cozy-llama not retired: {e}")))?;
     // Stale socket file from a previously terminated daemon: remove before binding.
     #[cfg(unix)]
     if socket_path.exists() {
@@ -7792,11 +7861,10 @@ fn connect_or_spawn_shared_llama(
     let mut last_sample = Instant::now();
     let stream = loop {
         if config.cancel_flag.is_cancelled() {
-            let _ = std::thread::Builder::new()
-                .name("cozy-llama-shared-reaper".into())
-                .spawn(move || {
-                    let _ = child.wait();
-                });
+            // Nobody has received this daemon yet. Do not detach an orphan
+            // that may bind the socket after another caller acquires the lock.
+            let _ = child.kill();
+            child.wait().map_err(Error::Io)?;
             return Err(Error::Cancelled);
         }
         let last_connect_err = match connect_local_stream(&socket_path) {
@@ -7854,6 +7922,13 @@ fn connect_or_spawn_shared_llama(
         std::thread::sleep(Duration::from_millis(25));
     };
 
+    let recorded = platform::process::Birth::of(child.id()).map_err(io::Error::other)
+        .and_then(|birth| record_daemon(&socket_path, &birth));
+    if let Err(err) = recorded {
+        let _ = child.kill();
+        child.wait().map_err(Error::Io)?;
+        return Err(Error::TextEncoder(format!("record shared cozy-llama identity: {err}")));
+    }
     // Reap the detached shared daemon asynchronously whenever it eventually exits on idle timeout
     // so this process never accumulates `<defunct>` zombie children while alive.
     let _ = std::thread::Builder::new()
@@ -7884,6 +7959,7 @@ fn spawn_companion_llama(config: &LlmClientConfig) -> Result<(LocalStream, Manag
         None,
         child_cuda_visible.as_deref(),
         config.gpu_memory_limit,
+        parse_cuda_device_ordinal(&config.devices),
     )
 }
 
@@ -7956,6 +8032,7 @@ fn spawn_companion_llama_with(
     startup_timeout: Option<Duration>,
     cuda_visible_device: Option<&str>,
     gpu_memory_limit: Option<u64>,
+    device: Option<i32>,
 ) -> Result<(LocalStream, ManagedLlamaProcess)> {
     let (socket_dir, socket_path) = create_companion_socket_dir(spool_root)?;
     let cleanup_guard = ScopedSpoolDir {
@@ -8005,6 +8082,7 @@ fn spawn_companion_llama_with(
     std::mem::forget(cleanup_guard);
     let mut managed = ManagedLlamaProcess {
         child,
+        device,
         socket_dir,
         binary: bin.to_path_buf(),
     };
@@ -8939,6 +9017,35 @@ mod tests {
             ensure_private_socket_dir(&link_path).is_err(),
             "symlink socket parent directory must be refused"
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn pro47_spawn_lock_excludes_a_second_starter_during_retirement() {
+        let dir = tempfile::tempdir().unwrap();
+        let endpoint = dir.path().join("cozy-llama-gpu0.ipc");
+        let lock = endpoint.with_extension("lock");
+        let mut child = ProcessCommand::new("sh").args(["-c", "read -r line || exit 0"])
+            .stdin(Stdio::piped()).spawn().unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let birth = platform::process::Birth::of(child.id()).unwrap();
+        let first = SharedDaemonSpawnLock::acquire(&lock, None).unwrap();
+        record_daemon(&endpoint, &birth).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let socket = endpoint.clone();
+        let waiter = std::thread::spawn(move || {
+            tx.send(()).unwrap();
+            wait_for_previous_daemon(&socket, None).unwrap();
+            drop(first);
+        });
+        rx.recv().unwrap();
+        assert!(SharedDaemonSpawnLock::acquire(&lock, Some(Duration::ZERO)).is_err());
+        drop(stdin);
+        waiter.join().unwrap();
+        child.wait().unwrap();
+        assert!(birth.ended().unwrap());
+        assert!(!endpoint.with_extension("birth").exists());
+        let _replacement = SharedDaemonSpawnLock::acquire(&lock, None).unwrap();
     }
 
     #[test]
