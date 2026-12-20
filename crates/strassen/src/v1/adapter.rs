@@ -6,14 +6,18 @@
 
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::kernels::{QuantLane, SmArch};
 use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::kernels::{QuantLane, SmArch};
+use crate::v1::ctx::StepCtx;
+use crate::v1::tensor::{DType, Tensor};
 use crate::{Error, Result};
 
 /// Quantization lane preference attached to a [`crate::v1::ctx::StepCtx`].
@@ -1835,6 +1839,12 @@ pub enum LoraTensorRole {
     /// LyCORIS LoKr factors.
     LokrW1,
     LokrW2,
+    LokrW1A,
+    LokrW1B,
+    LokrW2A,
+    LokrW2B,
+    LokrT2,
+    LokrRows,
 }
 
 /// Normalized result of parsing one raw adapter tensor key.
@@ -2029,8 +2039,21 @@ fn parse_role_suffix(key: &str) -> Option<(&str, LoraTensorRole, Option<String>,
             LoraTensorRole::HadaW2B,
             LoraFormat::LycorisLoha,
         ),
+        (".lokr_w1_a.weight", LoraTensorRole::LokrW1A, LoraFormat::LycorisLokr),
+        (".lokr_w1_b.weight", LoraTensorRole::LokrW1B, LoraFormat::LycorisLokr),
+        (".lokr_w2_a.weight", LoraTensorRole::LokrW2A, LoraFormat::LycorisLokr),
+        (".lokr_w2_b.weight", LoraTensorRole::LokrW2B, LoraFormat::LycorisLokr),
+        (".lokr_w1.weight", LoraTensorRole::LokrW1, LoraFormat::LycorisLokr),
+        (".lokr_w2.weight", LoraTensorRole::LokrW2, LoraFormat::LycorisLokr),
+        (".lokr_t2.weight", LoraTensorRole::LokrT2, LoraFormat::LycorisLokr),
+        (".lokr_w1_a", LoraTensorRole::LokrW1A, LoraFormat::LycorisLokr),
+        (".lokr_w1_b", LoraTensorRole::LokrW1B, LoraFormat::LycorisLokr),
+        (".lokr_w2_a", LoraTensorRole::LokrW2A, LoraFormat::LycorisLokr),
+        (".lokr_w2_b", LoraTensorRole::LokrW2B, LoraFormat::LycorisLokr),
         (".lokr_w1", LoraTensorRole::LokrW1, LoraFormat::LycorisLokr),
         (".lokr_w2", LoraTensorRole::LokrW2, LoraFormat::LycorisLokr),
+        (".lokr_t2", LoraTensorRole::LokrT2, LoraFormat::LycorisLokr),
+        (".lokr_rows", LoraTensorRole::LokrRows, LoraFormat::LycorisLokr),
     ] {
         if let Some(prefix) = key.strip_suffix(suffix) {
             return Some((prefix, role, None, fmt));
@@ -2226,7 +2249,8 @@ impl LoraAdapter {
 
     /// Parse a `.safetensors` buffer (BF16 / F16 / F32 tensors) into a validated [`LoraAdapter`].
     ///
-    /// Pure safe Rust with strict header & byte-range bounds checking.
+    /// Pure safe Rust backed by [`SafetensorsArchive`] with strict anti-DoS header-size,
+    /// non-overlap, and byte-range bounds checking.
     pub fn from_safetensors_bytes(
         name: impl Into<String>,
         bytes: &[u8],
@@ -2238,38 +2262,7 @@ impl LoraAdapter {
                 "safetensors adapter {name:?} has non-finite strength {strength}"
             )));
         }
-        if bytes.len() < 8 {
-            return Err(Error::Weights(format!(
-                "safetensors adapter {name:?} is truncated ({} bytes < 8-byte header length)",
-                bytes.len()
-            )));
-        }
-        let header_len_u64 = u64::from_le_bytes(
-            bytes[0..8]
-                .try_into()
-                .map_err(|_| Error::Weights("invalid safetensors header length".into()))?,
-        );
-        let header_len = usize::try_from(header_len_u64).map_err(|_| {
-            Error::Weights(format!(
-                "safetensors adapter {name:?} header length {header_len_u64} overflows usize"
-            ))
-        })?;
-        let data_start = 8usize
-            .checked_add(header_len)
-            .ok_or_else(|| Error::Weights("safetensors header length overflow".into()))?;
-        if data_start > bytes.len() {
-            return Err(Error::Weights(format!(
-                "safetensors adapter {name:?} header length {header_len} exceeds file size {}",
-                bytes.len()
-            )));
-        }
-        let header_json: Value = serde_json::from_slice(&bytes[8..data_start])?;
-        let obj = header_json.as_object().ok_or_else(|| {
-            Error::Weights(format!(
-                "safetensors adapter {name:?} header is not a JSON object"
-            ))
-        })?;
-        let payload = &bytes[data_start..];
+        let archive = SafetensorsArchive::from_bytes(bytes)?;
 
         struct PartialLayer {
             down: Option<(Vec<usize>, Vec<f32>)>,
@@ -2283,72 +2276,19 @@ impl LoraAdapter {
         let mut partials: BTreeMap<String, PartialLayer> = BTreeMap::new();
         let mut overall_format = LoraFormat::StandardLora;
 
-        for (raw_key, meta) in obj {
-            if raw_key == "__metadata__" {
-                continue;
-            }
+        for view in archive.iter() {
+            let raw_key = view.name;
             let Some(parsed) = parse_lora_key(raw_key) else {
                 continue;
             };
-            let dtype = meta
-                .get("dtype")
-                .and_then(Value::as_str)
-                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} missing dtype")))?;
-            let shape: Vec<usize> = meta
-                .get("shape")
-                .and_then(Value::as_array)
-                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} missing shape")))?
-                .iter()
-                .map(|v| {
-                    v.as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                        .ok_or_else(|| {
-                            Error::Weights(format!("tensor {raw_key:?} invalid shape dim"))
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let offsets = meta
-                .get("data_offsets")
-                .and_then(Value::as_array)
-                .ok_or_else(|| {
-                    Error::Weights(format!("tensor {raw_key:?} missing data_offsets"))
-                })?;
-            if offsets.len() != 2 {
+            if !matches!(view.dtype, DType::F32 | DType::Bf16 | DType::Fp16) {
                 return Err(Error::Weights(format!(
-                    "tensor {raw_key:?} data_offsets must have 2 elements"
+                    "tensor {raw_key:?}: unsupported safetensors LoRA dtype {} (expected F32, BF16, or F16)",
+                    view.dtype
                 )));
             }
-            let start = offsets[0]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| {
-                    Error::Weights(format!("tensor {raw_key:?} invalid start offset"))
-                })?;
-            let end = offsets[1]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| Error::Weights(format!("tensor {raw_key:?} invalid end offset")))?;
-            if start > end || end > payload.len() {
-                return Err(Error::Weights(format!(
-                    "tensor {raw_key:?} byte range [{start}..{end}) out of bounds for {} B payload",
-                    payload.len()
-                )));
-            }
-            let expected_elems: usize = shape
-                .iter()
-                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
-                .ok_or_else(|| {
-                    Error::Weights(format!(
-                        "tensor {raw_key:?} shape {shape:?} overflows usize element count"
-                    ))
-                })?;
-            let values = decode_safetensors_f32(raw_key, dtype, &payload[start..end])?;
-            if values.len() != expected_elems {
-                return Err(Error::Weights(format!(
-                    "tensor {raw_key:?} decoded {} elems != shape {shape:?} ({expected_elems})",
-                    values.len()
-                )));
-            }
+            let shape = view.shape.to_vec();
+            let values = view.to_f32_vec()?;
 
             let entry = partials
                 .entry(parsed.target_module.clone())
@@ -2411,9 +2351,15 @@ impl LoraAdapter {
                 | LoraTensorRole::HadaW2A
                 | LoraTensorRole::HadaW2B
                 | LoraTensorRole::LokrW1
-                | LoraTensorRole::LokrW2 => {
+                | LoraTensorRole::LokrW2
+                | LoraTensorRole::LokrW1A
+                | LoraTensorRole::LokrW1B
+                | LoraTensorRole::LokrW2A
+                | LoraTensorRole::LokrW2B
+                | LoraTensorRole::LokrT2
+                | LoraTensorRole::LokrRows => {
                     return Err(Error::Unsupported(format!(
-                        "adapter {name:?} tensor {raw_key:?}: {:?} baking is not yet implemented",
+                        "adapter {name:?} tensor {raw_key:?}: {:?} baking is not supported by LoraAdapter; use LokrSpec for LyCORIS LoKr adapters",
                         parsed.format
                     )));
                 }
@@ -2961,53 +2907,499 @@ fn apply_deltas_f64(
     Ok(())
 }
 
-fn decode_safetensors_f32(key: &str, dtype: &str, raw: &[u8]) -> Result<Vec<f32>> {
-    match dtype {
-        "F32" => {
-            if !raw.len().is_multiple_of(4) {
-                return Err(Error::Weights(format!(
-                    "tensor {key:?}: F32 payload length {} not divisible by 4",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| f32::from_le_bytes(b))
-                .collect())
+/// Maximum allowed safetensors JSON header length (`100 MiB`, anti-DoS cap).
+pub const MAX_SAFETENSORS_HEADER_BYTES: u64 = 100 * 1024 * 1024;
+
+#[derive(Deserialize)]
+struct RawSafetensorsEntry { dtype: String, shape: Vec<u64>, data_offsets: [u64; 2] }
+
+#[derive(Debug, Clone)]
+struct SafetensorsTensorMeta { dtype: DType, shape: Vec<usize>, start: usize, end: usize }
+
+/// Zero-copy view of one validated tensor inside a [`SafetensorsArchive`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SafetensorsTensorView<'a> {
+    pub name: &'a str,
+    pub dtype: DType,
+    pub shape: &'a [usize],
+    pub data: &'a [u8],
+}
+
+impl<'a> SafetensorsTensorView<'a> {
+    #[inline] pub fn numel(&self) -> usize { self.shape.iter().product() }
+    #[inline] pub fn byte_len(&self) -> usize { self.data.len() }
+    #[inline] pub fn as_bytes(&self) -> &'a [u8] { self.data }
+
+    /// Decode tensor elements into `Vec<f32>` across F32, BF16, F16, FP8 E4M3FN, I8, U8, I32, I64.
+    pub fn to_f32_vec(&self) -> Result<Vec<f32>> {
+        Ok(match self.dtype {
+            DType::F32 => self.data.as_chunks::<4>().0.iter().map(|&b| f32::from_le_bytes(b)).collect(),
+            DType::Bf16 => self.data.as_chunks::<2>().0.iter().map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b))).collect(),
+            DType::Fp16 => self.data.as_chunks::<2>().0.iter().map(|&b| f16_bits_to_f32(u16::from_le_bytes(b))).collect(),
+            DType::Fp8E4m3 => self.data.iter().map(|&b| fp8_e4m3_to_f32(b)).collect(),
+            DType::I8 => self.data.iter().map(|&b| f32::from(b as i8)).collect(),
+            DType::U8 => self.data.iter().map(|&b| f32::from(b)).collect(),
+            DType::I32 => self.data.as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b) as f32).collect(),
+            DType::I64 => self.data.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b) as f32).collect(),
+        })
+    }
+
+    /// Decode an `I32` tensor strictly into `Vec<i32>`.
+    pub fn to_i32_vec(&self) -> Result<Vec<i32>> {
+        if self.dtype != DType::I32 {
+            return Err(Error::Weights(format!("safetensors tensor {:?}: expected I32, got {}", self.name, self.dtype)));
         }
-        "BF16" => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(Error::Weights(format!(
-                    "tensor {key:?}: BF16 payload length {} not divisible by 2",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| bf16_bits_to_f32(u16::from_le_bytes(b)))
-                .collect())
+        Ok(self.data.as_chunks::<4>().0.iter().map(|&b| i32::from_le_bytes(b)).collect())
+    }
+
+    /// Decode an `I64` tensor strictly into `Vec<i64>`.
+    pub fn to_i64_vec(&self) -> Result<Vec<i64>> {
+        if self.dtype != DType::I64 {
+            return Err(Error::Weights(format!("safetensors tensor {:?}: expected I64, got {}", self.name, self.dtype)));
         }
-        "F16" => {
-            if !raw.len().is_multiple_of(2) {
-                return Err(Error::Weights(format!(
-                    "tensor {key:?}: F16 payload length {} not divisible by 2",
-                    raw.len()
-                )));
-            }
-            Ok(raw
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&b| f16_bits_to_f32(u16::from_le_bytes(b)))
-                .collect())
+        Ok(self.data.as_chunks::<8>().0.iter().map(|&b| i64::from_le_bytes(b)).collect())
+    }
+
+    /// Upload this tensor directly into a persistent [`Tensor`] on `ctx` preserving its exact dtype.
+    pub fn to_tensor(&self, ctx: &StepCtx) -> Result<Tensor> {
+        let mut t = ctx.alloc_persistent(self.shape, self.dtype)?;
+        ctx.upload_bytes_into(&mut t, self.data)?;
+        Ok(t)
+    }
+}
+
+/// Safe, zero-copy (borrowed slice/mmap or owned bytes) `.safetensors` archive reader supporting
+/// F32, F16, BF16, FP8 (`F8_E4M3`), I8, U8, I32, and I64 tensors with anti-DoS header-size,
+/// overflow, non-overlap, and byte-range bounds guards.
+#[derive(Debug, Clone)]
+pub struct SafetensorsArchive<'a> {
+    data: Cow<'a, [u8]>,
+    data_start: usize,
+    entries: BTreeMap<String, SafetensorsTensorMeta>,
+    metadata: Option<serde_json::Map<String, Value>>,
+}
+
+fn parse_safetensors_dtype(name: &str, raw: &str) -> Result<DType> {
+    match raw {
+        "F32" => Ok(DType::F32), "F16" => Ok(DType::Fp16), "BF16" => Ok(DType::Bf16),
+        "F8_E4M3" => Ok(DType::Fp8E4m3), "I8" => Ok(DType::I8), "U8" => Ok(DType::U8),
+        "I32" => Ok(DType::I32), "I64" => Ok(DType::I64),
+        other => Err(Error::Weights(format!("safetensors tensor {name:?}: unsupported dtype {other:?}"))),
+    }
+}
+
+impl<'a> SafetensorsArchive<'a> {
+    pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> { Self::parse_cow(Cow::Borrowed(bytes), MAX_SAFETENSORS_HEADER_BYTES) }
+    pub fn from_bytes_with_max_header(bytes: &'a [u8], max_header_bytes: u64) -> Result<Self> { Self::parse_cow(Cow::Borrowed(bytes), max_header_bytes) }
+    pub fn from_owned(bytes: Vec<u8>) -> Result<SafetensorsArchive<'static>> { SafetensorsArchive::parse_cow(Cow::Owned(bytes), MAX_SAFETENSORS_HEADER_BYTES) }
+    pub fn from_owned_with_max_header(bytes: Vec<u8>, max_header_bytes: u64) -> Result<SafetensorsArchive<'static>> { SafetensorsArchive::parse_cow(Cow::Owned(bytes), max_header_bytes) }
+    pub fn from_file(path: impl AsRef<Path>) -> Result<SafetensorsArchive<'static>> { Self::from_owned(std::fs::read(path.as_ref())?) }
+
+    fn parse_cow(data: Cow<'a, [u8]>, max_header_bytes: u64) -> Result<Self> {
+        let bytes: &[u8] = data.as_ref();
+        let hdr_len_bytes: [u8; 8] = bytes.get(..8).and_then(|s| s.try_into().ok()).ok_or_else(|| {
+            Error::Weights(format!("safetensors truncated ({} B < 8 B header prefix)", bytes.len()))
+        })?;
+        let header_len = u64::from_le_bytes(hdr_len_bytes);
+        if header_len == 0 || header_len > max_header_bytes {
+            return Err(Error::Weights(format!("safetensors header length {header_len} out of bounds (allowed 1..={max_header_bytes})")));
         }
-        other => Err(Error::Weights(format!(
-            "tensor {key:?}: unsupported safetensors LoRA dtype {other:?} (expected F32, BF16, or F16)"
-        ))),
+        let data_start_u64 = 8u64.checked_add(header_len).ok_or_else(|| Error::Weights("safetensors header length overflow".into()))?;
+        let file_len = bytes.len() as u64;
+        if data_start_u64 > file_len {
+            return Err(Error::Weights(format!("safetensors header length {header_len} exceeds file length {file_len}")));
+        }
+        let data_start = usize::try_from(data_start_u64).map_err(|_| Error::Weights("safetensors data start overflows usize".into()))?;
+        let header_str = std::str::from_utf8(&bytes[8..data_start]).map_err(|e| Error::Weights(format!("safetensors header UTF-8 error: {e}")))?;
+        let mut doc: BTreeMap<String, Value> = serde_json::from_str(header_str).map_err(|e| Error::Weights(format!("safetensors header JSON error: {e}")))?;
+        let metadata = match doc.remove("__metadata__") {
+            Some(Value::Object(map)) => Some(map),
+            Some(Value::Null) | None => None,
+            Some(_) => return Err(Error::Weights("safetensors __metadata__ must be an object or null".into())),
+        };
+
+        let payload_len = file_len - data_start_u64;
+        let mut entries = BTreeMap::new();
+        let mut spans: Vec<(u64, u64, String)> = Vec::with_capacity(doc.len());
+        for (name, val) in doc {
+            let raw: RawSafetensorsEntry = serde_json::from_value(val).map_err(|e| Error::Weights(format!("safetensors {name:?}: invalid entry: {e}")))?;
+            let dtype = parse_safetensors_dtype(&name, &raw.dtype)?;
+            let mut shape = Vec::with_capacity(raw.shape.len());
+            let mut numel = 1usize;
+            for &d in &raw.shape {
+                let dim = usize::try_from(d).map_err(|_| Error::Weights(format!("safetensors {name:?}: dim {d} overflows usize")))?;
+                numel = numel.checked_mul(dim).ok_or_else(|| Error::Weights(format!("safetensors {name:?}: shape {:?} overflows numel", raw.shape)))?;
+                shape.push(dim);
+            }
+            let expected_bytes = numel.checked_mul(dtype.byte_size()).ok_or_else(|| Error::Weights(format!("safetensors {name:?}: byte size overflow")))?;
+            let [s_u64, e_u64] = raw.data_offsets;
+            if s_u64 > e_u64 || e_u64 > payload_len {
+                return Err(Error::Weights(format!("safetensors {name:?}: offsets [{s_u64}..{e_u64}) out of bounds for {payload_len} B payload")));
+            }
+            if e_u64 - s_u64 != expected_bytes as u64 {
+                return Err(Error::Weights(format!("safetensors {name:?}: span {} != expected {expected_bytes} B for {shape:?} ({dtype})", e_u64 - s_u64)));
+            }
+            let start = usize::try_from(s_u64).map_err(|_| Error::Weights("safetensors start overflows usize".into()))?;
+            let end = usize::try_from(e_u64).map_err(|_| Error::Weights("safetensors end overflows usize".into()))?;
+            spans.push((s_u64, e_u64, name.clone()));
+            entries.insert(name, SafetensorsTensorMeta { dtype, shape, start, end });
+        }
+
+        spans.sort_unstable_by_key(|&(s, e, _)| (s, e));
+        for pair in spans.windows(2) {
+            let ((s0, e0, n0), (s1, e1, n1)) = (&pair[0], &pair[1]);
+            if e0 > s1 {
+                return Err(Error::Weights(format!("safetensors overlapping offsets: {n0:?} [{s0}..{e0}) overlaps {n1:?} [{s1}..{e1})")));
+            }
+        }
+        Ok(Self { data, data_start, entries, metadata })
+    }
+
+    #[inline] pub fn len(&self) -> usize { self.entries.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.entries.is_empty() }
+    #[inline] pub fn contains(&self, name: &str) -> bool { self.entries.contains_key(name) }
+    #[inline] pub fn metadata(&self) -> Option<&serde_json::Map<String, Value>> { self.metadata.as_ref() }
+    #[inline] pub fn metadata_str(&self, key: &str) -> Option<&str> { self.metadata.as_ref()?.get(key)?.as_str() }
+    pub fn names(&self) -> impl Iterator<Item = &str> { self.entries.keys().map(String::as_str) }
+
+    fn make_view<'b>(&'b self, name: &'b str, m: &'b SafetensorsTensorMeta) -> SafetensorsTensorView<'b> {
+        SafetensorsTensorView { name, dtype: m.dtype, shape: &m.shape, data: &self.data[self.data_start..][m.start..m.end] }
+    }
+    pub fn get(&self, name: &str) -> Option<SafetensorsTensorView<'_>> { self.entries.get_key_value(name).map(|(k, m)| self.make_view(k, m)) }
+    pub fn tensor(&self, name: &str) -> Result<SafetensorsTensorView<'_>> { self.get(name).ok_or_else(|| Error::Weights(format!("safetensors missing tensor {name:?}"))) }
+    pub fn iter(&self) -> impl Iterator<Item = SafetensorsTensorView<'_>> { self.entries.iter().map(|(k, m)| self.make_view(k, m)) }
+    pub fn read_f32(&self, name: &str) -> Result<(&[usize], Vec<f32>)> { let v = self.tensor(name)?; Ok((v.shape, v.to_f32_vec()?)) }
+    pub fn read_i32(&self, name: &str) -> Result<(&[usize], Vec<i32>)> { let v = self.tensor(name)?; Ok((v.shape, v.to_i32_vec()?)) }
+}
+
+/// Exact OCP FP8 E4M3FN (`F8_E4M3`: 1 sign, 4 exp bias=7, 3 mantissa, `0x7f`/`0xff` = NaN) to `f32`.
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let (sign, exp, mant) = (if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 }, (bits >> 3) & 0x0f, bits & 0x07);
+    if exp == 0x0f && mant == 0x07 { return f32::NAN; }
+    if exp == 0 {
+        return if mant == 0 { if (bits & 0x80) != 0 { -0.0 } else { 0.0 } } else { sign * f32::from(mant) * (1.0 / 512.0) };
+    }
+    sign * (1.0 + f32::from(mant) * 0.125) * f32::from_bits(((i32::from(exp) + 120) as u32) << 23)
+}
+
+/// One Kronecker factor in a LyCORIS LoKr layer: dense [`Self::Full`], low-rank [`Self::Decomposed`]
+/// (`a @ b`), or Tucker [`Self::Tucker`] (`einsum("ij, ki, lj -> kl", t2, a, b)`).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum LokrFactor {
+    Full { rows: usize, cols: usize, data: Vec<f32> },
+    Decomposed { rows: usize, cols: usize, rank: usize, a: Vec<f32>, b: Vec<f32> },
+    Tucker { rows: usize, cols: usize, r_out: usize, r_in: usize, a: Vec<f32>, b: Vec<f32>, t2: Vec<f32> },
+}
+
+fn checked_dim_prod(label: &str, rows: usize, cols: usize) -> Result<usize> {
+    if rows == 0 || cols == 0 { return Err(Error::Weights(format!("{label}: dims must be positive, got [{rows}, {cols}]"))); }
+    rows.checked_mul(cols).ok_or_else(|| Error::Weights(format!("{label}: [{rows}, {cols}] overflows usize")))
+}
+
+fn validate_row_indices(module: &str, full_out: usize, rows: &[usize]) -> Result<()> {
+    if rows.is_empty() { return Err(Error::Weights(format!("LoKr {module:?}: row_indices must be non-empty"))); }
+    if let Some(&bad) = rows.iter().find(|&&r| r >= full_out) {
+        return Err(Error::Weights(format!("LoKr {module:?}: row index {bad} out of bounds for {full_out}")));
+    }
+    Ok(())
+}
+
+impl LokrFactor {
+    pub fn full(rows: usize, cols: usize, data: Vec<f32>) -> Result<Self> {
+        let exp = checked_dim_prod("LoKr full factor", rows, cols)?;
+        if data.len() != exp || data.iter().any(|v| !v.is_finite()) {
+            return Err(Error::Weights(format!("LoKr full factor invalid len={} or non-finite for [{rows},{cols}]", data.len())));
+        }
+        Ok(Self::Full { rows, cols, data })
+    }
+
+    pub fn decomposed(rows: usize, cols: usize, rank: usize, a: Vec<f32>, b: Vec<f32>) -> Result<Self> {
+        let (ea, eb, _) = (checked_dim_prod("LoKr a", rows, rank)?, checked_dim_prod("LoKr b", rank, cols)?, checked_dim_prod("LoKr out", rows, cols)?);
+        if a.len() != ea || b.len() != eb || a.iter().chain(b.iter()).any(|v| !v.is_finite()) {
+            return Err(Error::Weights(format!("LoKr decomposed invalid lens ({},{}) or non-finite for [{rows},{rank}]@[{rank},{cols}]", a.len(), b.len())));
+        }
+        Ok(Self::Decomposed { rows, cols, rank, a, b })
+    }
+
+    pub fn tucker(rows: usize, cols: usize, r_out: usize, r_in: usize, a: Vec<f32>, b: Vec<f32>, t2: Vec<f32>) -> Result<Self> {
+        let (ea, eb, et, _) = (checked_dim_prod("LoKr Tucker a", rows, r_out)?, checked_dim_prod("LoKr Tucker b", cols, r_in)?, checked_dim_prod("LoKr Tucker t2", r_out, r_in)?, checked_dim_prod("LoKr Tucker out", rows, cols)?);
+        if a.len() != ea || b.len() != eb || t2.len() != et || a.iter().chain(b.iter()).chain(t2.iter()).any(|v| !v.is_finite()) {
+            return Err(Error::Weights(format!("LoKr Tucker invalid lens ({},{},{}) or non-finite", a.len(), b.len(), t2.len())));
+        }
+        Ok(Self::Tucker { rows, cols, r_out, r_in, a, b, t2 })
+    }
+
+    #[inline] pub fn rows(&self) -> usize { match self { Self::Full { rows, .. } | Self::Decomposed { rows, .. } | Self::Tucker { rows, .. } => *rows } }
+    #[inline] pub fn cols(&self) -> usize { match self { Self::Full { cols, .. } | Self::Decomposed { cols, .. } | Self::Tucker { cols, .. } => *cols } }
+    #[inline] pub fn decomposed_rank(&self) -> Option<usize> {
+        match self { Self::Full { .. } => None, Self::Decomposed { rank, .. } => Some(*rank), Self::Tucker { r_out, .. } => Some(*r_out) }
+    }
+
+    /// Materialize this factor as row-major `[rows, cols]` in `f64` for exact Kronecker expansion.
+    pub fn materialize_f64(&self) -> Result<Vec<f64>> {
+        match self {
+            Self::Full { rows, cols, data } => {
+                if data.len() != checked_dim_prod("LoKr full", *rows, *cols)? { return Err(Error::Weights("LoKr full len mismatch".into())); }
+                Ok(data.iter().map(|&v| f64::from(v)).collect())
+            }
+            Self::Decomposed { rows, cols, rank, a, b } => {
+                let (ea, eb, eo) = (checked_dim_prod("LoKr a", *rows, *rank)?, checked_dim_prod("LoKr b", *rank, *cols)?, checked_dim_prod("LoKr out", *rows, *cols)?);
+                if a.len() != ea || b.len() != eb { return Err(Error::Weights("LoKr decomposed len mismatch".into())); }
+                let mut out = vec![0.0_f64; eo];
+                for r in 0..*rows {
+                    let dst = &mut out[r * cols..(r + 1) * cols];
+                    for k in 0..*rank {
+                        let av = f64::from(a[r * rank + k]);
+                        for (d, &bv) in dst.iter_mut().zip(&b[k * cols..(k + 1) * cols]) { *d += av * f64::from(bv); }
+                    }
+                }
+                Ok(out)
+            }
+            Self::Tucker { rows, cols, r_out, r_in, a, b, t2 } => {
+                let (ea, eb, et) = (checked_dim_prod("Tucker a", *rows, *r_out)?, checked_dim_prod("Tucker b", *cols, *r_in)?, checked_dim_prod("Tucker t2", *r_out, *r_in)?);
+                let (em, eo) = (checked_dim_prod("Tucker mid", *rows, *r_in)?, checked_dim_prod("Tucker out", *rows, *cols)?);
+                if a.len() != ea || b.len() != eb || t2.len() != et { return Err(Error::Weights("LoKr Tucker len mismatch".into())); }
+                let mut mid = vec![0.0_f64; em];
+                for r in 0..*rows {
+                    let dst = &mut mid[r * r_in..(r + 1) * r_in];
+                    for i in 0..*r_out {
+                        let av = f64::from(a[r * r_out + i]);
+                        for (d, &tv) in dst.iter_mut().zip(&t2[i * r_in..(i + 1) * r_in]) { *d += av * f64::from(tv); }
+                    }
+                }
+                let mut out = vec![0.0_f64; eo];
+                for r in 0..*rows {
+                    let m_row = &mid[r * r_in..(r + 1) * r_in];
+                    for (c, slot) in out[r * cols..(r + 1) * cols].iter_mut().enumerate() {
+                        *slot = m_row.iter().zip(&b[c * r_in..(c + 1) * r_in]).map(|(&m, &bv)| m * f64::from(bv)).sum();
+                    }
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
+/// One validated LyCORIS LoKr layer computing `ΔW = (alpha / rank) * kron(W1, W2)[row_indices, :]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LokrLayer {
+    pub target_module: String,
+    pub w1: LokrFactor,
+    pub w2: LokrFactor,
+    pub alpha: Option<f32>,
+    pub row_indices: Option<Vec<usize>>,
+}
+
+impl LokrLayer {
+    pub fn new(target_module: impl Into<String>, w1: LokrFactor, w2: LokrFactor, alpha: Option<f32>, row_indices: Option<Vec<usize>>) -> Result<Self> {
+        let target_module = canonicalize_module_key(&target_module.into());
+        if alpha.is_some_and(|a| !a.is_finite()) { return Err(Error::Weights(format!("LoKr {target_module:?}: non-finite alpha"))); }
+        let full_out = checked_dim_prod("LoKr out_features", w1.rows(), w2.rows())?;
+        let _ = checked_dim_prod("LoKr in_features", w1.cols(), w2.cols())?;
+        if let Some(ref rows) = row_indices { validate_row_indices(&target_module, full_out, rows)?; }
+        Ok(Self { target_module, w1, w2, alpha, row_indices })
+    }
+
+    pub fn with_row_indices(mut self, rows: Vec<usize>) -> Result<Self> {
+        let full_out = checked_dim_prod("LoKr out_features", self.w1.rows(), self.w2.rows())?;
+        validate_row_indices(&self.target_module, full_out, &rows)?;
+        self.row_indices = Some(rows);
+        Ok(self)
+    }
+
+    #[inline] pub fn effective_rank(&self) -> usize { self.w2.decomposed_rank().or_else(|| self.w1.decomposed_rank()).unwrap_or(1) }
+    #[inline] pub fn intrinsic_scale(&self) -> f32 { let r = self.effective_rank() as f32; self.alpha.unwrap_or(r) / r }
+    pub fn out_features(&self) -> Result<usize> {
+        match &self.row_indices { Some(r) => Ok(r.len()), None => checked_dim_prod("LoKr out", self.w1.rows(), self.w2.rows()) }
+    }
+    pub fn in_features(&self) -> Result<usize> { checked_dim_prod("LoKr in", self.w1.cols(), self.w2.cols()) }
+
+    /// Accumulate `strength * (alpha / rank) * kron(W1, W2)[row_indices, :]` into row-major `f64` `acc`.
+    pub fn accumulate_into_f64(&self, acc: &mut [f64], out_features: usize, in_features: usize, strength: f32) -> Result<()> {
+        if !strength.is_finite() { return Err(Error::Weights(format!("LoKr {:?}: non-finite strength {strength}", self.target_module))); }
+        let ((a, b), (c, d)) = ((self.w1.rows(), self.w1.cols()), (self.w2.rows(), self.w2.cols()));
+        let (full_out, in_f, out_f) = (checked_dim_prod("LoKr full_out", a, c)?, checked_dim_prod("LoKr in_f", b, d)?, self.out_features()?);
+        if out_f != out_features || in_f != in_features || acc.len() != checked_dim_prod("LoKr acc", out_features, in_features)? {
+            return Err(Error::Weights(format!("LoKr {:?} [{out_f},{in_f}] shape/len mismatch for [{out_features},{in_features}]", self.target_module)));
+        }
+        if strength == 0.0 { return Ok(()); }
+        let (m1, m2) = (self.w1.materialize_f64()?, self.w2.materialize_f64()?);
+        let scale = f64::from(self.intrinsic_scale()) * f64::from(strength);
+        if !scale.is_finite() { return Err(Error::Weights(format!("LoKr {:?}: non-finite scale", self.target_module))); }
+        let mut accum_row = |dst_r: usize, src_r: usize| {
+            let (i, k) = (src_r / c, src_r % c);
+            let out_row = &mut acc[dst_r * in_f..(dst_r + 1) * in_f];
+            let w2_row = &m2[k * d..(k + 1) * d];
+            for j in 0..b {
+                let s_w1 = scale * m1[i * b + j];
+                for (dst, &w2v) in out_row[j * d..(j + 1) * d].iter_mut().zip(w2_row) { *dst += s_w1 * w2v; }
+            }
+        };
+        if let Some(ref rows) = self.row_indices {
+            validate_row_indices(&self.target_module, full_out, rows)?;
+            for (dst_r, &src_r) in rows.iter().enumerate() { accum_row(dst_r, src_r); }
+        } else {
+            for src_r in 0..full_out { accum_row(src_r, src_r); }
+        }
+        Ok(())
+    }
+
+    pub fn delta_f32(&self) -> Result<Vec<f32>> { self.scaled_delta_f32(1.0) }
+    pub fn scaled_delta_f32(&self, strength: f32) -> Result<Vec<f32>> {
+        let (out_f, in_f) = (self.out_features()?, self.in_features()?);
+        let mut acc = vec![0.0_f64; checked_dim_prod("LoKr dense delta", out_f, in_f)?];
+        self.accumulate_into_f64(&mut acc, out_f, in_f, strength)?;
+        Ok(acc.into_iter().map(|v| v as f32).collect())
+    }
+
+    /// Materialize `ΔW = (alpha / rank) * kron(W1, W2)` into a persistent `[out, in]` [`Tensor`].
+    pub fn materialize_delta_tensor(&self, ctx: &StepCtx, dtype: DType) -> Result<Tensor> { self.materialize_scaled_delta_tensor(ctx, dtype, 1.0) }
+    pub fn materialize_scaled_delta_tensor(&self, ctx: &StepCtx, dtype: DType, strength: f32) -> Result<Tensor> {
+        let (out_f, in_f, delta) = (self.out_features()?, self.in_features()?, self.scaled_delta_f32(strength)?);
+        match dtype {
+            DType::F32 => ctx.from_host_f32(&delta, [out_f, in_f]),
+            DType::Bf16 => ctx.from_host_f32_as_bf16(&delta, [out_f, in_f]),
+            DType::Fp16 => ctx.from_host_f32_as_fp16(&delta, [out_f, in_f]),
+            other => Err(Error::Unsupported(format!("LokrLayer::materialize_delta_tensor unsupported dtype {other}"))),
+        }
+    }
+}
+
+/// Apply `strength * (alpha / rank) * kron(W1, W2)[row_indices, :]` in-place onto a row-major
+/// `[out_features, in_features]` FP32 weight buffer using `f64` accumulation.
+pub fn apply_lokr_delta(weight_f32: &mut [f32], out_features: usize, in_features: usize, layer: &LokrLayer, strength: f32) -> Result<()> {
+    if weight_f32.len() != checked_dim_prod("apply_lokr_delta", out_features, in_features)? {
+        return Err(Error::Weights(format!("apply_lokr_delta {:?}: weight len {} != [{out_features},{in_features}]", layer.target_module, weight_f32.len())));
+    }
+    let mut acc: Vec<f64> = weight_f32.iter().map(|&v| f64::from(v)).collect();
+    layer.accumulate_into_f64(&mut acc, out_features, in_features, strength)?;
+    for (dst, v) in weight_f32.iter_mut().zip(acc) { *dst = v as f32; }
+    Ok(())
+}
+
+/// Parsed collection of LyCORIS LoKr layers loaded from a [`SafetensorsArchive`].
+#[derive(Debug, Clone, Default)]
+pub struct LokrSpec {
+    pub name: String,
+    pub strength: f32,
+    layers: BTreeMap<String, LokrLayer>,
+    underscore_index: HashMap<String, String>,
+}
+
+impl LokrSpec {
+    pub fn new(name: impl Into<String>, strength: f32, layer_list: Vec<LokrLayer>) -> Result<Self> {
+        let name = name.into();
+        if !strength.is_finite() { return Err(Error::Weights(format!("LoKr {name:?}: non-finite strength"))); }
+        let (mut layers, mut underscore_index) = (BTreeMap::new(), HashMap::new());
+        for layer in layer_list {
+            underscore_index.insert(layer.target_module.replace('.', "_"), layer.target_module.clone());
+            layers.insert(layer.target_module.clone(), layer);
+        }
+        Ok(Self { name, strength, layers, underscore_index })
+    }
+
+    pub fn from_archive(name: impl Into<String>, archive: &SafetensorsArchive<'_>, strength: f32) -> Result<Self> {
+        Self::from_archive_filtered(name, archive, strength, None)
+    }
+
+    pub fn from_safetensors_bytes(name: impl Into<String>, bytes: &[u8], strength: f32) -> Result<Self> {
+        Self::from_archive(name, &SafetensorsArchive::from_bytes(bytes)?, strength)
+    }
+
+    pub fn from_archive_filtered(name: impl Into<String>, archive: &SafetensorsArchive<'_>, strength: f32, prefix: Option<&str>) -> Result<Self> {
+        let name = name.into();
+        if !strength.is_finite() { return Err(Error::Weights(format!("LoKr {name:?}: non-finite strength"))); }
+        #[derive(Default)]
+        struct PartialLokr {
+            w1: Option<(Vec<usize>, Vec<f32>)>, w2: Option<(Vec<usize>, Vec<f32>)>,
+            w1_a: Option<(Vec<usize>, Vec<f32>)>, w1_b: Option<(Vec<usize>, Vec<f32>)>,
+            w2_a: Option<(Vec<usize>, Vec<f32>)>, w2_b: Option<(Vec<usize>, Vec<f32>)>,
+            t2: Option<(Vec<usize>, Vec<f32>)>, rows: Option<Vec<usize>>,
+        }
+        let (mut partials, mut alphas): (BTreeMap<String, PartialLokr>, BTreeMap<String, f32>) = (BTreeMap::new(), BTreeMap::new());
+        for view in archive.iter() {
+            let eff_key = match prefix { Some(p) if !p.is_empty() => match view.name.strip_prefix(p) { Some(r) => r, None => continue }, _ => view.name };
+            let Some(parsed) = parse_lora_key(eff_key) else { continue };
+            match parsed.role {
+                LoraTensorRole::Alpha => {
+                    let vals = view.to_f32_vec()?;
+                    if vals.len() != 1 || !vals[0].is_finite() { return Err(Error::Weights(format!("LoKr {name:?} {:?}: invalid scalar alpha", view.name))); }
+                    alphas.insert(parsed.target_module, vals[0]);
+                }
+                LoraTensorRole::LokrRows => {
+                    if view.shape.len() != 1 { return Err(Error::Weights(format!("LoKr {name:?} {:?}: lokr_rows must be 1D", view.name))); }
+                    let rows = view.to_i32_vec()?.into_iter().map(|r| usize::try_from(r).map_err(|_| Error::Weights(format!("LoKr {name:?} {:?}: negative row {r}", view.name)))).collect::<Result<Vec<_>>>()?;
+                    partials.entry(parsed.target_module).or_default().rows = Some(rows);
+                }
+                LoraTensorRole::LokrW1 | LoraTensorRole::LokrW2 | LoraTensorRole::LokrW1A | LoraTensorRole::LokrW1B | LoraTensorRole::LokrW2A | LoraTensorRole::LokrW2B | LoraTensorRole::LokrT2 => {
+                    let vals = view.to_f32_vec()?;
+                    if vals.iter().any(|v| !v.is_finite()) { return Err(Error::Weights(format!("LoKr {name:?} {:?}: non-finite value", view.name))); }
+                    let e = partials.entry(parsed.target_module).or_default();
+                    let slot = match parsed.role {
+                        LoraTensorRole::LokrW1 => &mut e.w1, LoraTensorRole::LokrW2 => &mut e.w2,
+                        LoraTensorRole::LokrW1A => &mut e.w1_a, LoraTensorRole::LokrW1B => &mut e.w1_b,
+                        LoraTensorRole::LokrW2A => &mut e.w2_a, LoraTensorRole::LokrW2B => &mut e.w2_b,
+                        LoraTensorRole::LokrT2 => &mut e.t2, _ => unreachable!(),
+                    };
+                    if slot.is_some() { return Err(Error::Weights(format!("LoKr {name:?}: duplicate tensor {:?}", view.name))); }
+                    *slot = Some((view.shape.to_vec(), vals));
+                }
+                _ => {}
+            }
+        }
+        let mut layers = Vec::with_capacity(partials.len());
+        for (target, p) in partials {
+            let w1 = assemble_lokr_factor(&name, &target, "w1", p.w1, p.w1_a, p.w1_b, None)?;
+            let w2 = assemble_lokr_factor(&name, &target, "w2", p.w2, p.w2_a, p.w2_b, p.t2)?;
+            layers.push(LokrLayer::new(target.clone(), w1, w2, alphas.get(&target).copied(), p.rows)?);
+        }
+        Self::new(name, strength, layers)
+    }
+
+    #[inline] pub fn len(&self) -> usize { self.layers.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.layers.is_empty() }
+    #[inline] pub fn layers(&self) -> &BTreeMap<String, LokrLayer> { &self.layers }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &LokrLayer)> { self.layers.iter().map(|(k, v)| (k.as_str(), v)) }
+    pub fn get(&self, module_key: &str) -> Option<&LokrLayer> {
+        let canon = canonicalize_module_key(module_key);
+        self.layers.get(&canon).or_else(|| self.layers.get(self.underscore_index.get(&canon.replace('.', "_"))?))
+    }
+
+    pub fn bake_f32_weight(&self, module_key: &str, base: &[f32], out_features: usize, in_features: usize) -> Result<Vec<f32>> {
+        let mut out = base.to_vec();
+        if self.strength != 0.0 && let Some(layer) = self.get(module_key) {
+            apply_lokr_delta(&mut out, out_features, in_features, layer, self.strength)?;
+        }
+        Ok(out)
+    }
+
+    pub fn bake_bf16_weight(&self, module_key: &str, base_le_bytes: &[u8], out_features: usize, in_features: usize) -> Result<Vec<u8>> {
+        let expected_bytes = checked_dim_prod("LoKr bake bf16", checked_dim_prod("LoKr elems", out_features, in_features)?, 2)?;
+        if base_le_bytes.len() != expected_bytes { return Err(Error::Weights(format!("LoKr bake {module_key:?}: bf16 len {} != {expected_bytes}", base_le_bytes.len()))); }
+        let Some(layer) = (self.strength != 0.0).then(|| self.get(module_key)).flatten() else { return Ok(base_le_bytes.to_vec()); };
+        let mut acc: Vec<f64> = base_le_bytes.as_chunks::<2>().0.iter().map(|&b| f64::from(bf16_bits_to_f32(u16::from_le_bytes(b)))).collect();
+        layer.accumulate_into_f64(&mut acc, out_features, in_features, self.strength)?;
+        let mut out = Vec::with_capacity(expected_bytes);
+        for v in acc { out.extend_from_slice(&f32_to_bf16_bits(v as f32).to_le_bytes()); }
+        Ok(out)
+    }
+}
+
+fn assemble_lokr_factor(
+    adapter_name: &str, module: &str, label: &str,
+    full: Option<(Vec<usize>, Vec<f32>)>, a: Option<(Vec<usize>, Vec<f32>)>,
+    b: Option<(Vec<usize>, Vec<f32>)>, t2: Option<(Vec<usize>, Vec<f32>)>,
+) -> Result<LokrFactor> {
+    match (full, a, b, t2) {
+        (Some((s, d)), None, None, None) if s.len() == 2 => LokrFactor::full(s[0], s[1], d),
+        (None, Some((sa, da)), Some((sb, db)), None) if sa.len() == 2 && sb.len() == 2 && sa[1] == sb[0] => {
+            LokrFactor::decomposed(sa[0], sb[1], sa[1], da, db)
+        }
+        (None, Some((sa, da)), Some((sb, db)), Some((st, dt))) if sa.len() == 2 && sb.len() == 2 && st.len() == 2 && sa[1] == st[0] && sb[1] == st[1] => {
+            LokrFactor::tucker(sa[0], sb[0], st[0], st[1], da, db, dt)
+        }
+        _ => Err(Error::Weights(format!("LoKr {adapter_name:?} {module:?}.{label}: invalid or mismatched factor combination"))),
     }
 }
 
@@ -5202,5 +5594,131 @@ mod tests {
         tracker.commit_revert(plan_nvme.strategy);
         assert_eq!(tracker.stats().nvme_clean_refreshes, 1);
         assert_eq!(tracker.stats().in_place_unbakes, 0);
+    }
+
+    #[test]
+    fn safetensors_archive_roundtrips_all_dtypes_and_rejects_malformed_inputs() {
+        let f32_vals = [1.5f32, -2.25, 0.0, 4.0];
+        let bf16_b: Vec<u8> = f32_vals.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
+        let f16_b: Vec<u8> = f32_vals.iter().flat_map(|&v| f32_to_f16_bits(v).to_le_bytes()).collect();
+        let f32_b: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i32_b: Vec<u8> = [-7i32, 42].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let i64_b: Vec<u8> = [-1024i64, 9001].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (fp8_b, i8_b, u8_b) = ([0x38u8, 0xbe, 0x01, 0x7e], [(-3i8) as u8, 5u8], [0u8, 255u8]);
+
+        let mut hdr_map = serde_json::Map::new();
+        hdr_map.insert("__metadata__".into(), serde_json::json!({ "format": "pt" }));
+        let mut payload = Vec::new();
+        for (n, dt, sh, raw) in [
+            ("t_f32", "F32", vec![2, 2], f32_b.as_slice()), ("t_bf16", "BF16", vec![4], bf16_b.as_slice()),
+            ("t_f16", "F16", vec![4], f16_b.as_slice()), ("t_fp8", "F8_E4M3", vec![4], fp8_b.as_slice()),
+            ("t_i8", "I8", vec![2], i8_b.as_slice()), ("t_u8", "U8", vec![2], u8_b.as_slice()),
+            ("t_i32", "I32", vec![2], i32_b.as_slice()), ("t_i64", "I64", vec![2], i64_b.as_slice()),
+        ] {
+            let s = payload.len();
+            payload.extend_from_slice(raw);
+            hdr_map.insert(n.into(), serde_json::json!({ "dtype": dt, "shape": sh, "data_offsets": [s, payload.len()] }));
+        }
+        let hdr = serde_json::to_vec(&Value::Object(hdr_map)).unwrap();
+        let mut buf = (hdr.len() as u64).to_le_bytes().to_vec();
+        buf.extend_from_slice(&hdr);
+        buf.extend_from_slice(&payload);
+
+        let arch = SafetensorsArchive::from_bytes(&buf).unwrap();
+        assert_eq!((arch.len(), arch.metadata_str("format")), (8, Some("pt")));
+        assert_eq!(arch.tensor("t_f32").unwrap().to_f32_vec().unwrap(), f32_vals);
+        assert_eq!(arch.tensor("t_bf16").unwrap().to_f32_vec().unwrap(), f32_vals);
+        assert_eq!(arch.tensor("t_f16").unwrap().to_f32_vec().unwrap(), f32_vals);
+        assert_eq!(arch.tensor("t_fp8").unwrap().to_f32_vec().unwrap(), vec![1.0, -1.75, 1.0 / 512.0, 448.0]);
+        assert_eq!(arch.tensor("t_i8").unwrap().to_f32_vec().unwrap(), vec![-3.0, 5.0]);
+        assert_eq!(arch.tensor("t_u8").unwrap().to_f32_vec().unwrap(), vec![0.0, 255.0]);
+        assert_eq!(arch.tensor("t_i32").unwrap().to_i32_vec().unwrap(), vec![-7, 42]);
+        assert_eq!(arch.tensor("t_i64").unwrap().to_i64_vec().unwrap(), vec![-1024, 9001]);
+        assert!(fp8_e4m3_to_f32(0x7f).is_nan());
+        let ctx = StepCtx::new(64 * 1024);
+        let owned = SafetensorsArchive::from_owned(buf).unwrap();
+        assert_eq!(ctx.to_host_f32(&owned.tensor("t_bf16").unwrap().to_tensor(&ctx).unwrap()).unwrap(), f32_vals);
+
+        assert!(SafetensorsArchive::from_bytes(&[1, 2, 3]).is_err());
+        for bad_len in [0u64, 128, MAX_SAFETENSORS_HEADER_BYTES + 1, u64::MAX] {
+            let mut bad = bad_len.to_le_bytes().to_vec();
+            bad.extend_from_slice(b"{}");
+            assert!(SafetensorsArchive::from_bytes(&bad).is_err(), "len {bad_len}");
+        }
+        let mk = |h: &str, d: &[u8]| [((h.len() as u64).to_le_bytes()).as_slice(), h.as_bytes(), d].concat();
+        assert!(SafetensorsArchive::from_bytes(&mk(r#"{"w":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#, &[0; 4])).is_err());
+        assert!(SafetensorsArchive::from_bytes(&mk(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},"b":{"dtype":"F32","shape":[2],"data_offsets":[4,12]}}"#, &[0; 12])).is_err());
+    }
+
+    #[test]
+    fn lokr_layer_direct_factorized_tucker_alpha_and_tensor_materialization_parity() {
+        let f32_b = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let (w1, w2) = (vec![1.0f32, -2.0, 0.5, 3.0], vec![0.25f32, -0.5, 1.0, 2.0, 0.75, -1.25]);
+
+        // 1. Direct (w1 [2, 2], w2 [2, 3]) with alpha = 0.5 -> [4, 6]
+        let direct = LokrLayer::new("blocks.0.mlp.fc1", LokrFactor::full(2, 2, w1.clone()).unwrap(), LokrFactor::full(2, 3, w2.clone()).unwrap(), Some(0.5), None).unwrap();
+        let d_direct = direct.delta_f32().unwrap();
+        for i in 0..2 { for k in 0..2 { for j in 0..2 { for l in 0..3 {
+            let exp = (0.5 * f64::from(w1[i * 2 + j]) * f64::from(w2[k * 3 + l])) as f32;
+            assert!((d_direct[(i * 2 + k) * 6 + j * 3 + l] - exp).abs() < 1e-6);
+        }}}}
+
+        // 2. Factorized (w1_a @ w1_b, w2_a @ w2_b) + alpha + strength via LokrSpec + apply_lokr_delta
+        let (w1_a, w1_b) = (vec![1.0f32, 0.5, -1.0, 2.0], vec![0.5f32, -1.5, 2.0, 0.25]);
+        let (w2_a, w2_b) = (vec![0.25f32, 0.5, -0.75, 1.0], vec![1.0f32, 2.0, -1.0, 0.5, -0.5, 1.5]);
+        let (alpha, strength) = (1.0f32, 0.8f32);
+        let st = build_safetensors(&[
+            ("diffusion_model.blocks.2.mlp.fc2.lokr_w1_a.weight", "F32", vec![2, 2], f32_b(&w1_a)),
+            ("diffusion_model.blocks.2.mlp.fc2.lokr_w1_b.weight", "F32", vec![2, 2], f32_b(&w1_b)),
+            ("diffusion_model.blocks.2.mlp.fc2.lokr_w2_a", "F32", vec![2, 2], f32_b(&w2_a)),
+            ("diffusion_model.blocks.2.mlp.fc2.lokr_w2_b", "F32", vec![2, 3], f32_b(&w2_b)),
+            ("diffusion_model.blocks.2.mlp.fc2.alpha", "F32", vec![1], f32_b(&[alpha])),
+            ("diffusion_model.blocks.0.attn.to_q.alpha", "F32", vec![1], f32_b(&[4.0])),
+        ]);
+        let spec = LokrSpec::from_safetensors_bytes("orb_lokr", &st, strength).unwrap();
+        let layer = spec.get("blocks.2.mlp.fc2").unwrap();
+        assert_eq!((spec.len(), layer.effective_rank(), layer.intrinsic_scale()), (1, 2, 0.5));
+        let orig_base: Vec<f32> = (0..24).map(|i| (i as f32 - 10.0) * 0.1).collect();
+        let mut baked = orig_base.clone();
+        apply_lokr_delta(&mut baked, 4, 6, layer, strength).unwrap();
+        let mm = |a: &[f32], b: &[f32], m: usize, k: usize, n: usize| -> Vec<f64> {
+            (0..m * n).map(|idx| (0..k).map(|p| f64::from(a[(idx / n) * k + p]) * f64::from(b[p * n + (idx % n)])).sum()).collect()
+        };
+        let (m1, m2, sc) = (mm(&w1_a, &w1_b, 2, 2, 2), mm(&w2_a, &w2_b, 2, 2, 3), f64::from(strength) * f64::from(alpha / 2.0));
+        for i in 0..2 { for k in 0..2 { for j in 0..2 { for l in 0..3 {
+            let idx = (i * 2 + k) * 6 + j * 3 + l;
+            let exp = (f64::from(orig_base[idx]) + sc * m1[i * 2 + j] * m2[k * 3 + l]) as f32;
+            assert!((baked[idx] - exp).abs() < 1e-5);
+        }}}}
+
+        // 3. Tucker core `t2` + `materialize_delta_tensor` in F32 & BF16
+        let (t2, tw2_a, tw2_b) = (vec![1.0f32, 0.5, -0.25, 2.0], vec![1.0f32, -0.5, 0.25, 1.5], vec![0.5f32, 1.0, -1.0, 0.25, 2.0, -0.5]);
+        let st_t = build_safetensors(&[
+            ("blocks.3.proj.lokr_w1", "F32", vec![2, 2], f32_b(&w1)), ("blocks.3.proj.lokr_w2_a", "F32", vec![2, 2], f32_b(&tw2_a)),
+            ("blocks.3.proj.lokr_w2_b", "F32", vec![3, 2], f32_b(&tw2_b)), ("blocks.3.proj.lokr_t2", "F32", vec![2, 2], f32_b(&t2)),
+            ("blocks.3.proj.alpha", "F32", vec![1], f32_b(&[2.0])),
+        ]);
+        let t_layer = LokrSpec::from_safetensors_bytes("tucker", &st_t, 1.0).unwrap().get("blocks.3.proj").unwrap().clone();
+        let got_t = t_layer.delta_f32().unwrap();
+        let mut ref_w2 = [0.0_f64; 6];
+        for k in 0..2 { for l in 0..3 { for i in 0..2 { for j in 0..2 {
+            ref_w2[k * 3 + l] += f64::from(t2[i * 2 + j]) * f64::from(tw2_a[k * 2 + i]) * f64::from(tw2_b[l * 2 + j]);
+        }}}}
+        for i in 0..2 { for k in 0..2 { for j in 0..2 { for l in 0..3 {
+            assert!((got_t[(i * 2 + k) * 6 + j * 3 + l] - (f64::from(w1[i * 2 + j]) * ref_w2[k * 3 + l]) as f32).abs() < 1e-5);
+        }}}}
+        let ctx = StepCtx::new(64 * 1024);
+        let (t_f32, t_bf16) = (t_layer.materialize_delta_tensor(&ctx, DType::F32).unwrap(), t_layer.materialize_delta_tensor(&ctx, DType::Bf16).unwrap());
+        assert_eq!((t_f32.shape(), t_bf16.dtype(), ctx.to_host_f32(&t_f32).unwrap()), (&[4, 6][..], DType::Bf16, got_t));
+
+        // 4. Row selection (`lokr_rows`), BF16 baking, and malformed factor guards
+        let sliced = direct.with_row_indices(vec![2, 0]).unwrap();
+        let d_sliced = sliced.delta_f32().unwrap();
+        assert_eq!((d_sliced.len(), &d_sliced[0..6], &d_sliced[6..12]), (12, &d_direct[12..18], &d_direct[0..6]));
+        let base_bf16: Vec<u8> = orig_base.iter().flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes()).collect();
+        let baked_bf16 = spec.bake_bf16_weight("blocks.2.mlp.fc2", &base_bf16, 4, 6).unwrap();
+        assert_eq!(baked_bf16.len(), 48);
+        assert!(LokrFactor::full(0, 2, vec![]).is_err());
+        assert!(LokrLayer::new("bad", LokrFactor::full(2, 2, w1).unwrap(), LokrFactor::full(2, 3, w2).unwrap(), Some(f32::NAN), None).is_err());
     }
 }

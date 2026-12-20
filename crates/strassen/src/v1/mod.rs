@@ -15,10 +15,12 @@
 //! - [`nn`]: PyTorch-familiar neural network layers (`Linear`, `Conv2d`, `Conv3d`, `Conv1d`,
 //!   `ConvTranspose1d`, `RMSNorm`, `LayerNorm`, `GroupNorm`, `LayerScale`, `AdalnTable`,
 //!   `RopeTable`, `Attention`, and activations/spatial ops).
-//! - [`graph`]: [`graph::StepGraph`] warmup -> capture -> replay state machine with
-//!   live `CUgraphExec` capture/replay, geometry-hash invalidation, and capture-mode guards.
+//! - [`graph`]: [`graph::StepGraph`] and bounded-LRU [`graph::RegimeStepGraphCache`] warmup ->
+//!   capture -> replay state machines with live `CUgraphExec` capture/replay, structural signature
+//!   invalidation, and capture-mode guards.
 //! - [`adapter`]: `#[non_exhaustive]` [`adapter::QuantPolicy`], [`adapter::AttentionPolicy`],
-//!   and generic [`adapter::LoraSet`] / [`adapter::LoraAdapter`] rank-merge baking & hot-swap.
+//!   zero-copy [`adapter::SafetensorsArchive`], LyCORIS [`adapter::LokrLayer`]/[`adapter::LokrSpec`],
+//!   and generic [`adapter::LoraSet`]/[`adapter::LoraAdapter`] rank-merge baking & hot-swap.
 //! - [`model`]: shared [`model::RunCallbacks`] / [`model::NoopCallbacks`] inference callback contract.
 
 #![forbid(unsafe_code)]

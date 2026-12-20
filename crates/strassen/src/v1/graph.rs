@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -1087,6 +1088,180 @@ impl StepGraph {
                 Ok(GraphRunOutcome::Replayed)
             }
         }
+    }
+}
+
+/// Default bounded-LRU regime capacity for [`RegimeStepGraphCache`] (covers Dense/Sparse ×
+/// Cond/Uncond video regimes concurrently without recapture).
+pub const DEFAULT_REGIME_CACHE_CAPACITY: usize = 4;
+
+fn add_graph_stats(dst: &mut GraphStats, src: GraphStats) {
+    dst.warmups += src.warmups; dst.captures += src.captures; dst.replays += src.replays;
+    dst.eager_runs += src.eager_runs; dst.invalidations += src.invalidations;
+    dst.capture_fallbacks += src.capture_fallbacks; dst.lru_evictions += src.lru_evictions;
+}
+
+#[derive(Debug, Clone)]
+struct RegimeSlot { graph: StepGraph, last_used_tick: u64 }
+
+/// Bounded-LRU multi-regime [`StepGraph`] cache (`strassen::graph::RegimeStepGraphCache`).
+///
+/// Each regime key `K` (e.g., dense vs sparse attention, cond vs uncond CFG, stage 1 vs stage 2)
+/// owns a dedicated [`StepGraph`] with its own CUDA slot namespace so switching regimes preserves
+/// captured CUDA graphs. Structural changes in `io_tensors` ([`io_tensors_sig`]) or [`StepCtx`]
+/// state auto-invalidate only the affected regime; `Engine::dry_run()` and active
+/// [`StepVerifier`](crate::plan::StepVerifier) runs bypass eagerly without mutating warm slots.
+#[derive(Debug, Clone)]
+pub struct RegimeStepGraphCache<K: Eq + Hash + Clone> {
+    enabled: bool,
+    max_regimes: usize,
+    base_slot_namespace: u16,
+    next_ns_offset: u16,
+    free_namespaces: Vec<u16>,
+    lru_tick: u64,
+    regimes: HashMap<K, RegimeSlot>,
+    archived_stats: GraphStats,
+    regime_evictions: u64,
+}
+
+impl<K: Eq + Hash + Clone> Default for RegimeStepGraphCache<K> {
+    fn default() -> Self { Self::new(true) }
+}
+
+impl<K: Eq + Hash + Clone> RegimeStepGraphCache<K> {
+    /// Create a regime cache with the default capacity ([`DEFAULT_REGIME_CACHE_CAPACITY`] = 4).
+    pub fn new(enabled: bool) -> Self { Self::with_base_namespace_and_capacity(enabled, 0, DEFAULT_REGIME_CACHE_CAPACITY) }
+    /// Create a regime cache with an explicit bounded LRU capacity (clamped to `>= 1`).
+    pub fn with_capacity(enabled: bool, max_regimes: usize) -> Self { Self::with_base_namespace_and_capacity(enabled, 0, max_regimes) }
+    /// Create a regime cache anchored at `base_slot_namespace` with bounded capacity `max_regimes`.
+    pub fn with_base_namespace_and_capacity(enabled: bool, base_slot_namespace: u16, max_regimes: usize) -> Self {
+        Self {
+            enabled, max_regimes: max_regimes.max(1), base_slot_namespace, next_ns_offset: 0,
+            free_namespaces: Vec::new(), lru_tick: 0, regimes: HashMap::new(),
+            archived_stats: GraphStats::default(), regime_evictions: 0,
+        }
+    }
+
+    #[inline] pub fn is_enabled(&self) -> bool { self.enabled }
+    #[inline] pub fn max_regimes(&self) -> usize { self.max_regimes }
+    #[inline] pub fn len(&self) -> usize { self.regimes.len() }
+    #[inline] pub fn is_empty(&self) -> bool { self.regimes.is_empty() }
+    #[inline] pub fn contains(&self, regime: &K) -> bool { self.regimes.contains_key(regime) }
+    #[inline] pub fn get(&self, regime: &K) -> Option<&StepGraph> { self.regimes.get(regime).map(|s| &s.graph) }
+    #[inline] pub fn regime_state(&self, regime: &K) -> Option<GraphState> { self.get(regime).and_then(|g| g.state_of(0, 0)) }
+    #[inline] pub fn regime_slot_namespace(&self, regime: &K) -> Option<u16> { self.get(regime).map(StepGraph::slot_namespace) }
+    #[inline] pub fn regime_evictions(&self) -> u64 { self.regime_evictions }
+
+    #[inline]
+    fn next_tick(&mut self) -> u64 { self.lru_tick = self.lru_tick.wrapping_add(1); self.lru_tick }
+
+    fn alloc_namespace(&mut self) -> u16 {
+        if let Some(ns) = self.free_namespaces.pop() { return ns; }
+        let ns = self.base_slot_namespace.wrapping_add(self.next_ns_offset);
+        self.next_ns_offset = self.next_ns_offset.wrapping_add(1);
+        ns
+    }
+
+    fn evict_one_lru(&mut self, engine: &Engine) -> bool {
+        let Some(victim_key) = self.regimes.iter().min_by_key(|(_, s)| s.last_used_tick).map(|(k, _)| k.clone()) else {
+            return false;
+        };
+        if let Some(mut victim) = self.regimes.remove(&victim_key) {
+            victim.graph.clear_and_destroy(engine);
+            add_graph_stats(&mut self.archived_stats, victim.graph.stats());
+            self.archived_stats.lru_evictions += 1;
+            self.regime_evictions += 1;
+            self.free_namespaces.push(victim.graph.slot_namespace());
+            return true;
+        }
+        false
+    }
+
+    /// Look up or allocate the dedicated [`StepGraph`] for `regime`, touching LRU recency and
+    /// evicting the LRU regime (destroying its GPU graph slots on `engine`) when at capacity.
+    pub fn get_or_insert_mut(&mut self, engine: &Engine, regime: K) -> &mut StepGraph {
+        let tick = self.next_tick();
+        if !self.regimes.contains_key(&regime) {
+            while self.regimes.len() >= self.max_regimes && self.evict_one_lru(engine) {}
+            let ns = self.alloc_namespace();
+            self.regimes.insert(regime.clone(), RegimeSlot {
+                graph: StepGraph::with_slot_namespace(self.enabled, ns),
+                last_used_tick: tick,
+            });
+        }
+        let slot = self.regimes.get_mut(&regime).expect("regime slot present");
+        slot.last_used_tick = tick;
+        &mut slot.graph
+    }
+
+    /// Execute one graphed step under `regime` keyed by `io_tensors` ([`io_tensors_sig`]) and
+    /// [`StepCtx`] structural state, preserving captured graphs across regime switches.
+    pub fn run_regime(&mut self, ctx: &mut StepCtx, regime: K, io_tensors: &[&Tensor], f: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
+        self.run_regime_block(ctx, regime, 0, 0, io_tensors, f)
+    }
+
+    /// Execute one `(block_id, phase_id)` unit inside `regime`'s dedicated [`StepGraph`].
+    pub fn run_regime_block(&mut self, ctx: &mut StepCtx, regime: K, block_id: usize, phase_id: u16, io_tensors: &[&Tensor], mut f: impl FnMut(&mut StepCtx) -> Result<()>) -> Result<GraphRunOutcome> {
+        ctx.check_cancelled()?;
+        ctx.ensure_scratch_slab_materialized()?;
+        if !self.enabled || ctx.engine().is_metal() || ctx.engine().is_dry_run() || ctx.has_step_verifier() {
+            f(ctx)?;
+            self.archived_stats.eager_runs += 1;
+            crate::v1::telemetry::inc_graph_eager();
+            return Ok(GraphRunOutcome::Eager);
+        }
+        let geom = io_tensors_sig("", io_tensors);
+        let graph = self.get_or_insert_mut(ctx.engine(), regime);
+        graph.run(ctx, GraphKey::new(block_id, phase_id, geom), f)
+    }
+
+    /// Evict least-recently-used regimes down to `target_regimes`, destroying their GPU slots.
+    pub fn trim(&mut self, engine: &Engine, target_regimes: usize) -> usize {
+        let mut evicted = 0;
+        while self.regimes.len() > target_regimes && self.evict_one_lru(engine) { evicted += 1; }
+        evicted
+    }
+
+    /// Evict every regime other than `keep` (destroying their GPU slots on `engine`).
+    pub fn evict_except(&mut self, engine: &Engine, keep: &K) -> usize {
+        let victims: Vec<K> = self.regimes.keys().filter(|k| *k != keep).cloned().collect();
+        let count = victims.len();
+        for key in victims {
+            if let Some(mut slot) = self.regimes.remove(&key) {
+                slot.graph.clear_and_destroy(engine);
+                add_graph_stats(&mut self.archived_stats, slot.graph.stats());
+                self.free_namespaces.push(slot.graph.slot_namespace());
+            }
+        }
+        count
+    }
+
+    /// Deterministically invalidate and clear all cached regimes (archiving counters and resetting
+    /// namespace allocation). Prefer [`Self::destroy_all`] when an [`Engine`] is available.
+    pub fn clear(&mut self) {
+        for (_, mut slot) in self.regimes.drain() {
+            slot.graph.invalidate_all();
+            add_graph_stats(&mut self.archived_stats, slot.graph.stats());
+        }
+        self.free_namespaces.clear();
+        self.next_ns_offset = 0;
+    }
+
+    /// Destroy all captured GPU graph slots on `engine` and clear every cached regime cleanly.
+    pub fn destroy_all(&mut self, engine: &Engine) {
+        for (_, mut slot) in self.regimes.drain() {
+            slot.graph.clear_and_destroy(engine);
+            add_graph_stats(&mut self.archived_stats, slot.graph.stats());
+        }
+        self.free_namespaces.clear();
+        self.next_ns_offset = 0;
+    }
+
+    /// Aggregate statistics summed deterministically across all live and evicted/cleared regimes.
+    pub fn stats(&self) -> StepGraphStats {
+        let mut total = self.archived_stats;
+        for slot in self.regimes.values() { add_graph_stats(&mut total, slot.graph.stats()); }
+        total
     }
 }
 
@@ -2579,5 +2754,91 @@ mod tests {
         for other in [io_tensors_sig("sparse", &[&t1]), io_tensors_sig("denoise", &[&t2]), io_tensors_sig("denoise", &[&t_f32]), io_tensors_sig("denoise", &[&t_t])] {
             assert_ne!(io_tensors_sig("denoise", &[&t1]), other);
         }
+    }
+
+    #[test]
+    fn regime_step_graph_cache_preserves_slots_evicts_lru_and_invalidates_structurally() {
+        use crate::v1::adapter::{AttentionBackend, AttentionPolicy};
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        enum Regime { Dense, Sparse, Uncond }
+
+        let mut ctx = StepCtx::new(64 * 1024);
+        let (x1, x2) = (ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap(), ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap());
+        let mut cache: RegimeStepGraphCache<Regime> = RegimeStepGraphCache::with_capacity(true, 2);
+        assert_eq!((cache.max_regimes(), cache.len(), cache.is_empty()), (2, 0, true));
+
+        let (mut dense_runs, mut sparse_runs) = (0usize, 0usize);
+        for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured, GraphRunOutcome::Replayed] {
+            ctx.begin_step();
+            assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x1], |c| { dense_runs += 1; c.scope(|s| s.alloc([8, 16], DType::Bf16).map(|_| ())) }).unwrap(), exp);
+            ctx.begin_step();
+            assert_eq!(cache.run_regime(&mut ctx, Regime::Sparse, &[&x1], |c| { sparse_runs += 1; c.scope(|s| s.alloc([8, 16], DType::Bf16).map(|_| ())) }).unwrap(), exp);
+        }
+        assert_eq!((dense_runs, sparse_runs, cache.len(), cache.regime_state(&Regime::Dense), cache.regime_state(&Regime::Sparse)), (2, 2, 2, Some(GraphState::Captured), Some(GraphState::Captured)));
+        assert_ne!(cache.regime_slot_namespace(&Regime::Dense), cache.regime_slot_namespace(&Regime::Sparse));
+        let st = cache.stats();
+        assert_eq!((st.warmups, st.captures, st.replays, st.invalidations), (2, 2, 2, 0));
+
+        // Touch Dense so Sparse becomes LRU, then insert Uncond -> Sparse evicted, Dense stays Captured!
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x1], |_| panic!("must replay")).unwrap(), GraphRunOutcome::Replayed);
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Uncond, &[&x1], |_| Ok(())).unwrap(), GraphRunOutcome::Warmup);
+        assert_eq!((cache.len(), cache.contains(&Regime::Dense), cache.contains(&Regime::Sparse), cache.contains(&Regime::Uncond), cache.regime_evictions(), cache.stats().lru_evictions), (2, true, false, true, 1, 1));
+        assert_eq!(cache.regime_state(&Regime::Dense), Some(GraphState::Captured));
+
+        // io_tensors_sig change (x1 -> x2) & CtxStructuralSig (AttentionPolicy) change both re-warm!
+        let (mut rewarmed_io, mut rewarmed_sig) = (false, false);
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x2], |c| { assert!(!c.is_capturing()); rewarmed_io = true; Ok(()) }).unwrap(), GraphRunOutcome::Warmup);
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x2], |_| Ok(())).unwrap(), GraphRunOutcome::Captured);
+        ctx.replace_attn_policy(AttentionPolicy::auto().with_backend(AttentionBackend::Cudnn));
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x2], |c| { assert!(!c.is_capturing()); rewarmed_sig = true; Ok(()) }).unwrap(), GraphRunOutcome::Warmup);
+        assert!(rewarmed_io && rewarmed_sig);
+
+        assert_eq!(cache.evict_except(ctx.engine(), &Regime::Dense), 1);
+        assert_eq!((cache.len(), cache.contains(&Regime::Dense)), (1, true));
+        cache.destroy_all(ctx.engine());
+        assert!(cache.is_empty() && cache.stats().captures >= 3 && cache.stats().replays >= 3);
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, Regime::Dense, &[&x1], |_| Ok(())).unwrap(), GraphRunOutcome::Warmup);
+        assert_eq!(cache.regime_slot_namespace(&Regime::Dense), Some(0));
+        cache.clear();
+        assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn regime_step_graph_cache_bypasses_dry_run_and_step_verifier_without_evicting_warm_slots() {
+        use crate::kernels::SmArch;
+        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, StepVerifier};
+        use crate::v1::nn;
+
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
+        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        let mut dry_cache: RegimeStepGraphCache<&str> = RegimeStepGraphCache::new(true);
+        assert_eq!(dry_cache.max_regimes(), DEFAULT_REGIME_CACHE_CAPACITY);
+        assert_eq!(dry_cache.run_regime(&mut dry_ctx, "dense", &[&dry_x], |c| nn::silu(c, &dry_x).map(|_| ())).unwrap(), GraphRunOutcome::Eager);
+        assert!(dry_cache.is_empty() && dry_cache.stats().eager_runs == 1);
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        let mut ctx = StepCtx::new(64 * 1024);
+        let x = ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
+        let mut cache: RegimeStepGraphCache<&str> = RegimeStepGraphCache::new(true);
+        for exp in [GraphRunOutcome::Warmup, GraphRunOutcome::Captured] {
+            ctx.begin_step();
+            assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), exp);
+        }
+        ctx.attach_step_verifier(StepVerifier::new(&tape, &plan));
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |c| c.scope(|s| nn::silu(s, &x).map(|_| ()))).unwrap(), GraphRunOutcome::Eager);
+        assert!(ctx.finish_step_verification().is_ok());
+        ctx.begin_step();
+        assert_eq!(cache.run_regime(&mut ctx, "dense", &[&x], |_| panic!("must replay")).unwrap(), GraphRunOutcome::Replayed);
+        let st = cache.stats();
+        assert_eq!((st.warmups, st.captures, st.replays, st.eager_runs), (1, 1, 1, 1));
     }
 }

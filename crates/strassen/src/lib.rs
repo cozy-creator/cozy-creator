@@ -99,7 +99,7 @@ pub use crate::custom_kernel::{
     CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
 };
 pub use crate::engine::{Engine, EngineConfig};
-pub use crate::graph::{StepGraph, StepGraphStats, io_tensors_sig};
+pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
 pub use crate::internal::kernels::{QuantLane, SmArch};
 pub use crate::internal::models::{DenoiseGeometry, DitArchitecture};
 pub use crate::tensor::{DType, Layout, Tensor};
@@ -113,13 +113,16 @@ pub use crate::yield_gate::{
 
 /// Convenient prelude of core `strassen` types and traits.
 pub mod prelude {
-    pub use crate::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy};
+    pub use crate::adapter::{
+        AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
+        SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
+    };
     pub use crate::ctx::{Scope, StepCtx};
     pub use crate::custom_kernel::{
         CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
     };
     pub use crate::engine::{Engine, EngineConfig};
-    pub use crate::graph::{StepGraph, StepGraphStats, io_tensors_sig};
+    pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
     pub use crate::internal::kernels::{QuantLane, SmArch};
     pub use crate::model::RunCallbacks;
     pub use crate::nn::{PrefixKvCache, PrefixKvCacheSpec, PrefixKvPlacement};
