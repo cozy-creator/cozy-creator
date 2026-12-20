@@ -188,18 +188,16 @@ struct WanKeyframeGeomKey {
 /// `cuGraphExecDestroy` always runs before freeing any device VAs baked into the graphs.
 #[derive(Debug)]
 struct WanKeyframeState {
-    graphs: HashMap<usize, StepGraph>,
+    graphs: HashMap<(usize, usize), StepGraph>,
     key: WanKeyframeGeomKey,
     x: Tensor,
-    /// Up to `context - 1` fixed-VA GPU ring slots (`[slot][block_idx] -> (k, v)`), populated only
-    /// when `key.storage_mode == WanKvRingStorageMode::GpuResident`.
-    prev_slots: Vec<Vec<(Tensor, Tensor)>>,
-    /// Fixed-VA GPU output buffer for the current keyframe's unrotated `(k, v)` per block,
-    /// populated only when `key.storage_mode == WanKvRingStorageMode::GpuResident`.
-    cur_slot: Vec<(Tensor, Tensor)>,
-    /// Up to `context - 1` host-RAM ring slots (`[slot][block_idx] -> (k_bytes, v_bytes)`),
-    /// populated only when `key.storage_mode == WanKvRingStorageMode::HostStreamed`.
-    prev_host_slots: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
+    /// Up to `context` fixed-VA GPU ring slots (`[slot][block_idx] -> (k, v)`), indexed directly
+    /// by `f % context` to match upstream `KvRingCache::slots()` order bit-for-bit (populated
+    /// only when `key.storage_mode == WanKvRingStorageMode::GpuResident`).
+    ring_slots: Vec<Vec<(Tensor, Tensor)>>,
+    /// Up to `context` host-RAM ring slots (`[slot][block_idx] -> (k_bytes, v_bytes)`), indexed
+    /// by `f % context` (populated only when `key.storage_mode == WanKvRingStorageMode::HostStreamed`).
+    host_slots: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Fixed-VA 1-frame query RoPE tables per `num_slots` (invariant for `num_slots in 1..4`,
     /// updated in-place only when `q_rel` changes so warm runs do zero RoPE H2D syncs).
     q_ropes: HashMap<usize, RopeTable>,
@@ -209,11 +207,6 @@ struct WanKeyframeState {
     k_ropes: HashMap<usize, RopeTable>,
     /// Last temporal frame indices materialized into `k_ropes[&num_slots]`.
     k_rope_frames: HashMap<usize, Vec<usize>>,
-    /// Global keyframe indices currently stored in `prev_slots[0..prev_frame_ids.len()]` (or
-    /// `prev_host_slots` in `HostStreamed` mode).
-    prev_frame_ids: Vec<usize>,
-    /// Ring cursor for overwriting the oldest entry in `prev_slots` / `prev_host_slots` once full.
-    next_evict_slot: usize,
     /// Global keyframe counter within the active video stream.
     count: usize,
 }
@@ -267,24 +260,17 @@ impl WanKeyframeCache {
         self.state.as_ref().map(|st| st.key.storage_mode)
     }
 
-    /// Total logical bytes currently held in persistent GPU ring KV tensors (`cur_slot` +
-    /// `prev_slots`). Always `0` in [`WanKvRingStorageMode::HostStreamed`] mode.
+    /// Total logical bytes currently held in persistent GPU ring KV tensors (`ring_slots`).
+    /// Always `0` in [`WanKvRingStorageMode::HostStreamed`] mode.
     pub fn persistent_gpu_kv_bytes(&self) -> u64 {
         let Some(ref st) = self.state else {
             return 0;
         };
-        let cur: u64 = st
-            .cur_slot
-            .iter()
-            .map(|(k, v)| (k.byte_len() as u64).saturating_add(v.byte_len() as u64))
-            .sum();
-        let prev: u64 = st
-            .prev_slots
+        st.ring_slots
             .iter()
             .flat_map(|slot| slot.iter())
             .map(|(k, v)| (k.byte_len() as u64).saturating_add(v.byte_len() as u64))
-            .sum();
-        cur.saturating_add(prev)
+            .sum()
     }
 
     /// Total host-RAM bytes currently stored in host-streamed ring KV slots (`0` in `GpuResident`
@@ -293,7 +279,7 @@ impl WanKeyframeCache {
         let Some(ref st) = self.state else {
             return 0;
         };
-        st.prev_host_slots
+        st.host_slots
             .iter()
             .flat_map(|slot| slot.iter())
             .map(|(k, v)| (k.len() as u64).saturating_add(v.len() as u64))
@@ -309,11 +295,9 @@ impl WanKeyframeCache {
     /// Drop host-RAM ring KV buffers while retaining `static_prompt` and GPU `x` for warm invokes.
     pub fn release_host_ring(&mut self) {
         if let Some(ref mut st) = self.state {
-            st.prev_host_slots.clear();
-            st.prev_host_slots.shrink_to_fit();
+            st.host_slots.clear();
+            st.host_slots.shrink_to_fit();
             if st.key.storage_mode == WanKvRingStorageMode::HostStreamed {
-                st.prev_frame_ids.clear();
-                st.next_evict_slot = 0;
                 st.count = 0;
             }
         }
@@ -325,12 +309,10 @@ impl WanKeyframeCache {
     /// buffers so idle host RAM is not pinned between videos.
     pub fn reset_stream(&mut self) {
         if let Some(ref mut st) = self.state {
-            st.prev_frame_ids.clear();
-            st.next_evict_slot = 0;
             st.count = 0;
             if st.key.storage_mode == WanKvRingStorageMode::HostStreamed {
-                st.prev_host_slots.clear();
-                st.prev_host_slots.shrink_to_fit();
+                st.host_slots.clear();
+                st.host_slots.shrink_to_fit();
             }
         }
     }
@@ -349,26 +331,32 @@ impl WanKeyframeCache {
 
     /// Return aggregate `StepGraph` statistics for `num_slots` (`1..=context`), if allocated.
     pub fn graph_stats(&self, num_slots: usize) -> Option<GraphStats> {
-        self.state
-            .as_ref()
-            .and_then(|st| st.graphs.get(&num_slots))
-            .map(StepGraph::stats)
+        self.state.as_ref().and_then(|st| {
+            st.graphs
+                .get(&(num_slots, num_slots.saturating_sub(1)))
+                .or_else(|| st.graphs.iter().find(|((ns, _), _)| *ns == num_slots).map(|(_, g)| g))
+                .map(StepGraph::stats)
+        })
     }
 
     /// Return the unique `StepGraph` slot namespace assigned to `num_slots`, if allocated.
     pub fn slot_namespace(&self, num_slots: usize) -> Option<u16> {
-        self.state
-            .as_ref()
-            .and_then(|st| st.graphs.get(&num_slots))
-            .map(StepGraph::slot_namespace)
+        self.state.as_ref().and_then(|st| {
+            st.graphs
+                .get(&(num_slots, num_slots.saturating_sub(1)))
+                .or_else(|| st.graphs.iter().find(|((ns, _), _)| *ns == num_slots).map(|(_, g)| g))
+                .map(StepGraph::slot_namespace)
+        })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_state(
         &mut self,
         ctx: &StepCtx,
         cfg: &WanVsrConfig,
         key: WanKeyframeGeomKey,
         num_slots: usize,
+        write_slot: usize,
         q_rel: usize,
         k_frames: &[usize],
     ) -> Result<()> {
@@ -376,6 +364,7 @@ impl WanKeyframeCache {
             Some(st) => st.key != key,
             None => true,
         };
+        let seq_len = key.ph * key.pw;
         if needs_rebuild {
             if self.state.is_some() {
                 if ctx.engine().is_cuda() {
@@ -389,12 +378,35 @@ impl WanKeyframeCache {
                 }
                 self.state = None;
             }
-            let seq_len = key.ph * key.pw;
             let x = ctx.alloc_persistent([key.batch, seq_len, cfg.dim], key.dtype)?;
-            let cur_slot = if key.storage_mode == WanKvRingStorageMode::GpuResident {
-                let mut slots = Vec::with_capacity(cfg.num_layers);
+            self.state = Some(WanKeyframeState {
+                graphs: HashMap::new(),
+                key,
+                x,
+                ring_slots: if key.storage_mode == WanKvRingStorageMode::GpuResident {
+                    Vec::with_capacity(self.context)
+                } else {
+                    Vec::new()
+                },
+                host_slots: if key.storage_mode == WanKvRingStorageMode::HostStreamed {
+                    Vec::with_capacity(self.context)
+                } else {
+                    Vec::new()
+                },
+                q_ropes: HashMap::new(),
+                q_rope_frames: HashMap::new(),
+                k_ropes: HashMap::new(),
+                k_rope_frames: HashMap::new(),
+                count: 0,
+            });
+        }
+
+        let st = self.state.as_mut().expect("WanKeyframeState ensured");
+        if key.storage_mode == WanKvRingStorageMode::GpuResident {
+            while st.ring_slots.len() <= write_slot {
+                let mut slot_kv = Vec::with_capacity(cfg.num_layers);
                 for _ in 0..cfg.num_layers {
-                    slots.push((
+                    slot_kv.push((
                         ctx.alloc_persistent(
                             [key.batch, seq_len, cfg.num_heads, cfg.head_dim],
                             key.dtype,
@@ -405,37 +417,9 @@ impl WanKeyframeCache {
                         )?,
                     ));
                 }
-                slots
-            } else {
-                Vec::new()
-            };
-            let max_prev = self.context.saturating_sub(1);
-            self.state = Some(WanKeyframeState {
-                graphs: HashMap::new(),
-                key,
-                x,
-                prev_slots: if key.storage_mode == WanKvRingStorageMode::GpuResident {
-                    Vec::with_capacity(max_prev)
-                } else {
-                    Vec::new()
-                },
-                cur_slot,
-                prev_host_slots: if key.storage_mode == WanKvRingStorageMode::HostStreamed {
-                    Vec::with_capacity(max_prev)
-                } else {
-                    Vec::new()
-                },
-                q_ropes: HashMap::new(),
-                q_rope_frames: HashMap::new(),
-                k_ropes: HashMap::new(),
-                k_rope_frames: HashMap::new(),
-                prev_frame_ids: Vec::with_capacity(max_prev),
-                next_evict_slot: 0,
-                count: 0,
-            });
+                st.ring_slots.push(slot_kv);
+            }
         }
-
-        let st = self.state.as_mut().expect("WanKeyframeState ensured");
         // In HostStreamed mode, avoid retaining stale multi-slot RoPE tables / StepGraphs across
         // ring depths (1..=context) so only the active `num_slots` RoPE tables occupy VRAM.
         if key.storage_mode == WanKvRingStorageMode::HostStreamed {
@@ -443,7 +427,7 @@ impl WanKeyframeCache {
             st.q_rope_frames.retain(|&s, _| s == num_slots);
             st.k_ropes.retain(|&s, _| s == num_slots);
             st.k_rope_frames.retain(|&s, _| s == num_slots);
-            st.graphs.retain(|&s, _| s == num_slots);
+            st.graphs.retain(|&(s, _), _| s == num_slots);
         }
         if let std::collections::hash_map::Entry::Vacant(e) = st.q_ropes.entry(num_slots) {
             let qr = ctx.scope(|s| {
@@ -461,8 +445,15 @@ impl WanKeyframeCache {
             e.insert(kr);
             st.k_rope_frames.insert(num_slots, k_frames.to_vec());
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = st.graphs.entry(num_slots) {
-            let offset = u16::try_from(num_slots.saturating_sub(1)).map_err(|_| {
+        if let std::collections::hash_map::Entry::Vacant(e) = st.graphs.entry((num_slots, write_slot)) {
+            let raw_off = num_slots
+                .saturating_sub(1)
+                .checked_mul(self.context)
+                .and_then(|v| v.checked_add(write_slot))
+                .ok_or_else(|| {
+                    Error::Schedule("WanKeyframeCache namespace offset overflow".into())
+                })?;
+            let offset = u16::try_from(raw_off).map_err(|_| {
                 Error::Schedule("WanKeyframeCache num_slots exceeds u16 namespace range".into())
             })?;
             let ns = WAN_KEYFRAME_NS_BASE.checked_add(offset).ok_or_else(|| {
@@ -475,62 +466,10 @@ impl WanKeyframeCache {
         Ok(())
     }
 
-    fn advance_ring(&mut self, ctx: &StepCtx, cfg: &WanVsrConfig, seq_len: usize) -> Result<()> {
-        let max_prev = self.context.saturating_sub(1);
-        let st = self.state.as_mut().expect("WanKeyframeState present");
-        let f = st.count;
-        if max_prev > 0 {
-            match st.key.storage_mode {
-                WanKvRingStorageMode::GpuResident => {
-                    if st.prev_frame_ids.len() < max_prev {
-                        let slot_idx = st.prev_frame_ids.len();
-                        if st.prev_slots.len() <= slot_idx {
-                            let mut slot_kv = Vec::with_capacity(cfg.num_layers);
-                            for _ in 0..cfg.num_layers {
-                                slot_kv.push((
-                                    ctx.alloc_persistent(
-                                        [st.key.batch, seq_len, cfg.num_heads, cfg.head_dim],
-                                        st.key.dtype,
-                                    )?,
-                                    ctx.alloc_persistent(
-                                        [st.key.batch, seq_len, cfg.num_heads, cfg.head_dim],
-                                        st.key.dtype,
-                                    )?,
-                                ));
-                            }
-                            st.prev_slots.push(slot_kv);
-                        }
-                        for (dst, src) in st.prev_slots[slot_idx].iter_mut().zip(st.cur_slot.iter())
-                        {
-                            nn::copy_into(ctx, &src.0, &mut dst.0)?;
-                            nn::copy_into(ctx, &src.1, &mut dst.1)?;
-                        }
-                        st.prev_frame_ids.push(f);
-                    } else {
-                        let target = st.next_evict_slot;
-                        for (dst, src) in st.prev_slots[target].iter_mut().zip(st.cur_slot.iter()) {
-                            nn::copy_into(ctx, &src.0, &mut dst.0)?;
-                            nn::copy_into(ctx, &src.1, &mut dst.1)?;
-                        }
-                        st.prev_frame_ids[target] = f;
-                        st.next_evict_slot = (target + 1) % max_prev;
-                    }
-                }
-                WanKvRingStorageMode::HostStreamed => {
-                    // Per-block unrotated `(k_cur, v_cur)` bytes were already written directly
-                    // into `prev_host_slots[write_slot]` during the block pass; commit metadata.
-                    if st.prev_frame_ids.len() < max_prev {
-                        st.prev_frame_ids.push(f);
-                    } else {
-                        let target = st.next_evict_slot;
-                        st.prev_frame_ids[target] = f;
-                        st.next_evict_slot = (target + 1) % max_prev;
-                    }
-                }
-            }
+    fn advance_ring(&mut self) {
+        if let Some(ref mut st) = self.state {
+            st.count += 1;
         }
-        st.count += 1;
-        Ok(())
     }
 }
 
@@ -1385,10 +1324,11 @@ impl WanVsr {
             dtype,
             storage_mode,
         };
-        let (f, prev_count, k_frames, q_rel) = {
+        let (num_slots, write_slot, k_frames, q_rel) = {
             let existing = cache.state.as_ref().filter(|st| st.key == geom_key);
             let f = existing.map_or(0, |st| st.count);
-            let prev_ids: &[usize] = existing.map_or(&[], |st| st.prev_frame_ids.as_slice());
+            let num_slots = (f + 1).min(cache.context);
+            let write_slot = f % cache.context;
             let origin =
                 f.saturating_sub(self.config.temporal_rope_training_frames.saturating_sub(1));
             let q_rel = f.checked_sub(origin).ok_or_else(|| {
@@ -1396,21 +1336,20 @@ impl WanVsr {
                     "WanVsr::keyframe_cached temporal RoPE underflow: frame={f} < origin={origin}"
                 ))
             })?;
-            let mut k_frames: Vec<usize> = Vec::with_capacity(prev_ids.len() + 1);
-            for &prev_f in prev_ids {
-                let rel = prev_f.checked_sub(origin).ok_or_else(|| {
+            // Match upstream `KvRingCache::slots()` slot order (`slot = f % context`) bit-for-bit.
+            let mut k_frames: Vec<usize> = Vec::with_capacity(num_slots);
+            for slot in 0..num_slots {
+                let slot_frame = f - ((f - slot) % cache.context);
+                let rel = slot_frame.checked_sub(origin).ok_or_else(|| {
                     Error::Config(format!(
-                        "WanVsr::keyframe_cached temporal RoPE underflow: prev={prev_f} < origin={origin}"
+                        "WanVsr::keyframe_cached temporal RoPE underflow: slot={slot_frame} < origin={origin}"
                     ))
                 })?;
                 k_frames.push(rel);
             }
-            k_frames.push(q_rel);
-            (f, prev_ids.len(), k_frames, q_rel)
+            (num_slots, write_slot, k_frames, q_rel)
         };
-        let _ = f;
-        let num_slots = prev_count + 1;
-        cache.ensure_state(ctx, &self.config, geom_key, num_slots, q_rel, &k_frames)?;
+        cache.ensure_state(ctx, &self.config, geom_key, num_slots, write_slot, q_rel, &k_frames)?;
 
         // 1. Ensure static prompt KV, per-block static AdaLN modulations, and final output
         //    modulations exist for `(batch, dtype)` ONCE so even keyframe 0 of the first run
@@ -1587,7 +1526,6 @@ impl WanVsr {
                 .static_prompt
                 .as_ref()
                 .expect("static_prompt ensured above");
-            let max_prev = cache.context.saturating_sub(1);
             let st = cache.state.as_mut().expect("WanKeyframeState ensured");
             let cross_kv = &static_prompt.cross_kv;
             let block_mods = &static_prompt.block_mods;
@@ -1601,32 +1539,28 @@ impl WanVsr {
                 ph,
                 pw,
                 num_slots,
+                write_slot,
                 dim,
                 self.config.num_layers,
             ]);
 
-            let write_slot = if prev_count < max_prev {
-                prev_count
-            } else {
-                st.next_evict_slot
-            };
             if storage_mode == WanKvRingStorageMode::HostStreamed
-                && max_prev > 0
-                && st.prev_host_slots.len() <= write_slot
+                && cache.context > 1
+                && st.host_slots.len() <= write_slot
             {
-                st.prev_host_slots.resize_with(write_slot + 1, || {
+                st.host_slots.resize_with(write_slot + 1, || {
                     vec![(Vec::new(), Vec::new()); self.config.num_layers]
                 });
             }
 
             let state_x = &mut st.x;
-            let prev_slots = &st.prev_slots;
-            let cur_slot = &mut st.cur_slot;
-            let prev_host_slots = &mut st.prev_host_slots;
+            let ring_slots = &mut st.ring_slots;
+            let host_slots = &mut st.host_slots;
+            let keep_host_ring = cache.context > 1;
             let q_rope = st.q_ropes.get(&num_slots).expect("q_rope ensured");
             let k_rope = st.k_ropes.get(&num_slots).expect("k_rope ensured");
             let graph = if storage_mode == WanKvRingStorageMode::GpuResident {
-                Some(st.graphs.get_mut(&num_slots).expect("graph ensured"))
+                Some(st.graphs.get_mut(&(num_slots, write_slot)).expect("graph ensured"))
             } else {
                 None
             };
@@ -1642,24 +1576,27 @@ impl WanVsr {
 
                         let (mut k_all, v_all) = match storage_mode {
                             WanKvRingStorageMode::GpuResident => {
-                                nn::copy_into(bs, &k_cur, &mut cur_slot[block_idx].0)?;
-                                nn::copy_into(bs, &v_cur, &mut cur_slot[block_idx].1)?;
-                                if prev_count == 0 {
+                                nn::copy_into(bs, &k_cur, &mut ring_slots[write_slot][block_idx].0)?;
+                                nn::copy_into(bs, &v_cur, &mut ring_slots[write_slot][block_idx].1)?;
+                                if num_slots == 1 {
                                     (k_cur, v_cur)
                                 } else {
                                     let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
                                     let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                                    for slot in prev_slots.iter().take(prev_count) {
-                                        k_parts.push(&slot[block_idx].0);
-                                        v_parts.push(&slot[block_idx].1);
+                                    for slot_idx in 0..num_slots {
+                                        if slot_idx == write_slot {
+                                            k_parts.push(&k_cur);
+                                            v_parts.push(&v_cur);
+                                        } else {
+                                            k_parts.push(&ring_slots[slot_idx][block_idx].0);
+                                            v_parts.push(&ring_slots[slot_idx][block_idx].1);
+                                        }
                                     }
-                                    k_parts.push(&k_cur);
-                                    v_parts.push(&v_cur);
                                     (nn::cat(bs, &k_parts, 1)?, nn::cat(bs, &v_parts, 1)?)
                                 }
                             }
                             WanKvRingStorageMode::HostStreamed => {
-                                let (k_all, v_all) = if prev_count == 0 {
+                                let (k_all, v_all) = if num_slots == 1 {
                                     (k_cur, v_cur)
                                 } else if batch == 1 {
                                     let total_seq = num_slots.checked_mul(seq_len).ok_or_else(
@@ -1674,63 +1611,69 @@ impl WanVsr {
                                         bs.alloc([1, total_seq, heads, head_dim], dtype)?;
                                     let v_buf =
                                         bs.alloc([1, total_seq, heads, head_dim], dtype)?;
-                                    for (slot_idx, slot) in
-                                        prev_host_slots.iter().take(prev_count).enumerate()
-                                    {
-                                        let (ref hk, ref hv) = slot[block_idx];
+                                    for slot_idx in 0..num_slots {
                                         let mut kd =
                                             k_buf.narrow(1, slot_idx * seq_len, seq_len)?;
                                         let mut vd =
                                             v_buf.narrow(1, slot_idx * seq_len, seq_len)?;
-                                        upload_raw_kv_bytes_into(bs, &mut kd, hk, dtype)?;
-                                        upload_raw_kv_bytes_into(bs, &mut vd, hv, dtype)?;
+                                        if slot_idx == write_slot {
+                                            nn::copy_into(bs, &k_cur, &mut kd)?;
+                                            nn::copy_into(bs, &v_cur, &mut vd)?;
+                                        } else {
+                                            let (ref hk, ref hv) = host_slots[slot_idx][block_idx];
+                                            upload_raw_kv_bytes_into(bs, &mut kd, hk, dtype)?;
+                                            upload_raw_kv_bytes_into(bs, &mut vd, hv, dtype)?;
+                                        }
                                     }
-                                    let mut kd_cur =
-                                        k_buf.narrow(1, prev_count * seq_len, seq_len)?;
-                                    let mut vd_cur =
-                                        v_buf.narrow(1, prev_count * seq_len, seq_len)?;
-                                    nn::copy_into(bs, &k_cur, &mut kd_cur)?;
-                                    nn::copy_into(bs, &v_cur, &mut vd_cur)?;
                                     (k_buf, v_buf)
                                 } else {
-                                    let mut uploaded: Vec<(Tensor, Tensor)> =
-                                        Vec::with_capacity(prev_count);
-                                    for slot in prev_host_slots.iter().take(prev_count) {
-                                        let (ref hk, ref hv) = slot[block_idx];
-                                        let mut kt =
-                                            bs.alloc([batch, seq_len, heads, head_dim], dtype)?;
-                                        let mut vt =
-                                            bs.alloc([batch, seq_len, heads, head_dim], dtype)?;
-                                        upload_raw_kv_bytes_into(bs, &mut kt, hk, dtype)?;
-                                        upload_raw_kv_bytes_into(bs, &mut vt, hv, dtype)?;
-                                        uploaded.push((kt, vt));
+                                    let mut uploaded: Vec<Option<(Tensor, Tensor)>> =
+                                        Vec::with_capacity(num_slots);
+                                    for slot_idx in 0..num_slots {
+                                        if slot_idx == write_slot {
+                                            uploaded.push(None);
+                                        } else {
+                                            let (ref hk, ref hv) = host_slots[slot_idx][block_idx];
+                                            let mut kt = bs.alloc(
+                                                [batch, seq_len, heads, head_dim],
+                                                dtype,
+                                            )?;
+                                            let mut vt = bs.alloc(
+                                                [batch, seq_len, heads, head_dim],
+                                                dtype,
+                                            )?;
+                                            upload_raw_kv_bytes_into(bs, &mut kt, hk, dtype)?;
+                                            upload_raw_kv_bytes_into(bs, &mut vt, hv, dtype)?;
+                                            uploaded.push(Some((kt, vt)));
+                                        }
                                     }
                                     let mut k_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
                                     let mut v_parts: Vec<&Tensor> = Vec::with_capacity(num_slots);
-                                    for (kt, vt) in &uploaded {
-                                        k_parts.push(kt);
-                                        v_parts.push(vt);
+                                    for entry in &uploaded {
+                                        if let Some((kt, vt)) = entry {
+                                            k_parts.push(kt);
+                                            v_parts.push(vt);
+                                        } else {
+                                            k_parts.push(&k_cur);
+                                            v_parts.push(&v_cur);
+                                        }
                                     }
-                                    k_parts.push(&k_cur);
-                                    v_parts.push(&v_cur);
                                     (nn::cat(bs, &k_parts, 1)?, nn::cat(bs, &v_parts, 1)?)
                                 };
 
-                                // Save unrotated current `(k, v)` to host RAM strictly AFTER
-                                // reading `prev_host_slots[write_slot][block_idx]` and BEFORE
+                                // Save unrotated current `(k, v)` to host RAM strictly BEFORE
                                 // `k_rope.apply_in_place` mutates `k_all`.
-                                if max_prev > 0 {
-                                    prev_host_slots[write_slot][block_idx] =
-                                        (Vec::new(), Vec::new());
-                                    let (k_src, v_src) = if prev_count == 0 {
+                                if keep_host_ring {
+                                    host_slots[write_slot][block_idx] = (Vec::new(), Vec::new());
+                                    let (k_src, v_src) = if num_slots == 1 {
                                         (k_all.clone(), v_all.clone())
                                     } else {
                                         (
-                                            k_all.narrow(1, prev_count * seq_len, seq_len)?,
-                                            v_all.narrow(1, prev_count * seq_len, seq_len)?,
+                                            k_all.narrow(1, write_slot * seq_len, seq_len)?,
+                                            v_all.narrow(1, write_slot * seq_len, seq_len)?,
                                         )
                                     };
-                                    prev_host_slots[write_slot][block_idx] = (
+                                    host_slots[write_slot][block_idx] = (
                                         download_contiguous_kv_bytes(bs, &k_src)?,
                                         download_contiguous_kv_bytes(bs, &v_src)?,
                                     );
@@ -1783,8 +1726,8 @@ impl WanVsr {
             return Err(err);
         }
 
-        // 5. Advance ring buffer (async D2D copy of `cur_slot` -> next `prev_slots` entry).
-        cache.advance_ring(ctx, &self.config, seq_len)?;
+        // 5. Commit keyframe count (ring slot `f % context` was already written inline).
+        cache.advance_ring();
 
         // 6. Final output modulation (using precomputed `out_shift`/`out_scale`), unpatchify, and
         //    one-step denoising (`noise - velocity`).
@@ -1867,12 +1810,13 @@ mod tests {
         for dtype in [DType::F32, DType::Bf16] {
             let gpu_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 24 * (1u64 << 30));
             let tight_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 512);
-            let load = |e: &Arc<Engine>| {
-                WanVsr::load(&WeightLoader::synthetic_on(Arc::clone(e), QuantLane::Bf16, 77), &cfg)
-                    .unwrap()
+            // Load synthetic CPU weights without coupling the loader's 512 MiB default activation
+            // reserve to `tight_eng`'s 512 B KV-mode trigger budget; `ctx_host` still executes
+            // against `tight_eng` (`512 B`) to exercise `HostStreamed` selection and parity.
+            let load = || {
+                WanVsr::load(&WeightLoader::synthetic(QuantLane::Bf16, 77), &cfg).unwrap()
             };
-            let (mut wan_gpu, mut wan_host, mut wan_eager) =
-                (load(&gpu_eng), load(&tight_eng), load(&gpu_eng));
+            let (mut wan_gpu, mut wan_host, mut wan_eager) = (load(), load(), load());
             let mut ctx_gpu = StepCtx::with_engine(Arc::clone(&gpu_eng), 8 * 1024 * 1024).unwrap();
             let mut ctx_host =
                 StepCtx::with_engine(Arc::clone(&tight_eng), 8 * 1024 * 1024).unwrap();

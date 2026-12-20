@@ -32,9 +32,7 @@ use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-#[cfg(feature = "cuda")]
-use strassen::plan::{DevicePrepPlan, OfflineUnknownResolver};
-use strassen::plan::{DryRunTape, DynamicBound};
+use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver};
 use strassen::tensor::{DType, Layout};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
@@ -536,14 +534,14 @@ fn run_relayvsr_dry_run_step(
     Ok(())
 }
 
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one RelayVSR temporal window
+/// Fallibly record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one RelayVSR temporal window
 /// (`WanVSR::keyframe` + `FlashVSR::condition` + `FlashVSR::decode`) under `Engine::dry_run`.
-pub fn build_relayvsr_dry_run_tape(
+pub fn try_build_relayvsr_dry_run_tape(
     cfg: &RelayVsrConfig,
     width: usize,
     height: usize,
     window_size: usize,
-) -> DryRunTape {
+) -> Result<DryRunTape> {
     strassen_model::record_dry_run_tape("relayvsr", SmArch::Sm89, 1, 0, |ctx| {
         let wan_loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
             .with_vram_budget(u64::MAX, 0);
@@ -561,7 +559,28 @@ pub fn build_relayvsr_dry_run_tape(
             DType::Bf16,
         )
     })
-    .expect("RelayVsrPlugin Engine::dry_run step")
+}
+
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one RelayVSR temporal window
+/// (`WanVSR::keyframe` + `FlashVSR::condition` + `FlashVSR::decode`) under `Engine::dry_run`.
+pub fn build_relayvsr_dry_run_tape(
+    cfg: &RelayVsrConfig,
+    width: usize,
+    height: usize,
+    window_size: usize,
+) -> DryRunTape {
+    try_build_relayvsr_dry_run_tape(cfg, width, height, window_size)
+        .expect("RelayVsrPlugin Engine::dry_run step")
+}
+
+/// Compute the streaming activation reserve for `WanVSR`'s weight-streaming window from a real
+/// Stage-1 [`DryRunTape`], excluding `DynamicBound::KvGrowthBound` (the 6.04 GB full-ring bound)
+/// because [`WanKeyframeCache`] budgets the KV ring independently via `select_wan_kv_ring_storage_mode`
+/// (`perf-quality-gpu.md` §4 finding 6).
+fn wan_streaming_activation_reserve_bytes(cfg: &RelayVsrConfig) -> Result<u64> {
+    let tape = try_build_relayvsr_dry_run_tape(cfg, 512, 512, crate::DEFAULT_WINDOW_SIZE)?;
+    let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
+    Ok(plan.activation_peak_bytes.max(128 * 1024 * 1024))
 }
 
 /// Deterministic [`GraphKey`] for RelayVSR's temporal-window `StepGraph` cache.
@@ -1084,10 +1103,9 @@ impl ModelPlugin for RelayVsrPlugin {
             };
             cfg.validate()?;
 
-            // Derive activation reserve from Stage-1 DryRunTape rather than a hand-rolled constant.
-            let tape = build_relayvsr_dry_run_tape(&cfg, 512, 512, crate::DEFAULT_WINDOW_SIZE);
-            let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-            let act_reserve = plan.max_rank_peak_bytes().max(128 * 1024 * 1024);
+            // Derive streaming activation reserve from Stage-1 DryRunTape without inflating load
+            // by the 6.04 GB KvGrowthBound (KV ring is budgeted separately via HostStreamed fallback).
+            let act_reserve = wan_streaming_activation_reserve_bytes(&cfg)?;
 
             let quant_policy = weights
                 .resource::<QuantPolicy>("quant_policy")
@@ -1236,6 +1254,20 @@ mod tests {
             "RelayVSR canonical dry-run peak must scale monotonically with resolution ({} vs {})",
             canon_large.max_rank_peak_bytes(),
             canon_small.max_rank_peak_bytes()
+        );
+        // Load-time streaming activation reserve excludes the 6.04 GB KvGrowthBound and propagates
+        // errors cleanly via `?` rather than panicking (perf-quality-gpu.md §4 finding 6).
+        let load_reserve = wan_streaming_activation_reserve_bytes(&canon)
+            .expect("canonical RelayVSR activation reserve");
+        assert!(
+            load_reserve >= 128 * 1024 * 1024 && load_reserve < 2 * (1u64 << 30),
+            "WanVSR load-time activation reserve must stay bounded below 2 GiB (not 6.04 GB KV bound), got {load_reserve}"
+        );
+        let mut bad_cfg = cfg.clone();
+        bad_cfg.wan.num_layers = 0;
+        assert!(
+            try_build_relayvsr_dry_run_tape(&bad_cfg, 64, 64, 8).is_err(),
+            "try_build_relayvsr_dry_run_tape must return Err cleanly on invalid config"
         );
 
         let mut slots = WeightSlots::new();

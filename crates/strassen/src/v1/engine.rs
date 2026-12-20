@@ -2286,23 +2286,46 @@ impl Engine {
         self.engine_persistent_alloc_bytes.load(Ordering::Acquire)
     }
 
-    /// Query real `cudnn-frontend` workspace bytes for a parsed Stage 1 `vendor_plan_tag` (zero GPU alloc).
+    /// Query real `cudnn-frontend` workspace bytes for a parsed Stage 1 `vendor_plan_tag` (zero GPU alloc),
+    /// falling back deterministically to Strassen's `im2col` / depthwise scratch formula for F32/grouped
+    /// or cuDNN-declined convolutions (`d1-tape-verifier.md` N3).
     #[cfg(feature = "cuda")]
     pub(crate) fn query_vendor_plan_workspace(&self, tag: &crate::toolkit::plan::ParsedVendorPlanTag) -> std::result::Result<Option<u64>, String> {
         let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
         let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
-        use crate::toolkit::plan::ParsedVendorPlanTag;
-        let res = match *tag {
-            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, is_f16 } =>
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, is_f16),
-            ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, is_f16 } => {
-                if groups != 1 { return Err(format!("cuDNN Conv2d does not support groups={groups}")); }
-                cuda.ops.conv2d_workspace_bytes(n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, is_nhwc, is_f16)
+        use crate::toolkit::plan::{ParsedVendorPlanTag, cuda_conv2d_fallback_workspace_bytes, cuda_conv3d_fallback_workspace_bytes};
+        match *tag {
+            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, dtype } => {
+                let is_f16 = match dtype {
+                    DType::Bf16 => false,
+                    DType::Fp16 => true,
+                    other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")),
+                };
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, is_f16).map_err(|e| e.to_string())
             }
-            ParsedVendorPlanTag::Conv3d { n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc } =>
-                cuda.ops.conv3d_workspace_bytes(n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc),
-        };
-        res.map_err(|e| e.to_string())
+            ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
+                if groups != 1 || dtype == DType::F32 {
+                    return cuda_conv2d_fallback_workspace_bytes(tag).map(Some);
+                }
+                let is_f16 = dtype == DType::Fp16;
+                match cuda.ops.conv2d_workspace_bytes(n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, is_nhwc, is_f16) {
+                    Ok(Some(bytes)) => Ok(Some(bytes)),
+                    Ok(None) | Err(_) => cuda_conv2d_fallback_workspace_bytes(tag).map(Some),
+                }
+            }
+            ParsedVendorPlanTag::Conv3d { n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype, is_ndhwc } => {
+                let dtype_code = match dtype {
+                    DType::Bf16 => 0,
+                    DType::F32 => 1,
+                    DType::Fp16 => 2,
+                    other => return Err(format!("unsupported CUDA Conv3d dtype `{other}`")),
+                };
+                match cuda.ops.conv3d_workspace_bytes(n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc) {
+                    Ok(Some(bytes)) => Ok(Some(bytes)),
+                    Ok(None) | Err(_) => cuda_conv3d_fallback_workspace_bytes(tag).map(Some),
+                }
+            }
+        }
     }
 
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine

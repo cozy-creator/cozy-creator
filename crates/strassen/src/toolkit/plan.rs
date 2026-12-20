@@ -467,23 +467,50 @@ impl WorkspaceResolver for MapWorkspaceResolver {
 }
 
 /// Parsed descriptor for `sdpa:` / `conv2d:` / `conv3d:` `vendor_plan_tag` strings emitted by
-/// `StepCtx` dry runs (`#5083`) and queried against `cudnn-frontend` by [`CudaWorkspaceResolver`].
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+/// `StepCtx` dry runs (`#5083`) and resolved by [`CudaWorkspaceResolver`] / [`MetalWorkspaceResolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParsedVendorPlanTag {
-    Sdpa { b: i32, sq: i32, sk: i32, hq: i32, hkv: i32, d: i32, causal: bool, is_f16: bool },
+    Sdpa { b: i32, sq: i32, sk: i32, hq: i32, hkv: i32, d: i32, causal: bool, dtype: DType },
     Conv2d {
         n: i32, ci: i32, hi: i32, wi: i32, co: i32, kh: i32, kw: i32,
-        sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_nhwc: bool, is_f16: bool,
+        sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_nhwc: bool, dtype: DType,
     },
     Conv3d {
         n: i32, ci: i32, ti: i32, hi: i32, wi: i32, co: i32, kt: i32, kh: i32, kw: i32,
         st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32,
-        dlt: i32, dlh: i32, dlw: i32, dtype_code: i32, is_ndhwc: bool,
+        dlt: i32, dlh: i32, dlw: i32, dtype: DType, is_ndhwc: bool,
     },
 }
 
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn parse_plan_dtype(raw: &str, kind: &str) -> std::result::Result<DType, String> {
+    match raw {
+        "bf16" => Ok(DType::Bf16),
+        "fp16" | "f16" => Ok(DType::Fp16),
+        "f32" | "fp32" => Ok(DType::F32),
+        other => Err(format!("unsupported {kind} dtype `{other}`")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn conv2d_output_hw_checked(
+    hi: i32, wi: i32, kh: i32, kw: i32, sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32,
+) -> std::result::Result<(u64, u64), String> {
+    if hi <= 0 || wi <= 0 || kh <= 0 || kw <= 0 || sh <= 0 || sw <= 0 || ph < 0 || pw < 0 || dh <= 0 || dw <= 0 {
+        return Err("non-positive conv2d geometry or negative padding".into());
+    }
+    let (hi, wi, kh, kw, sh, sw, ph, pw, dh, dw) = (
+        hi as u64, wi as u64, kh as u64, kw as u64, sh as u64, sw as u64, ph as u64, pw as u64, dh as u64, dw as u64,
+    );
+    let eff_kh = dh.checked_mul(kh - 1).and_then(|v| v.checked_add(1)).ok_or("conv2d eff_kh overflow")?;
+    let eff_kw = dw.checked_mul(kw - 1).and_then(|v| v.checked_add(1)).ok_or("conv2d eff_kw overflow")?;
+    let h_num = hi.checked_add(ph.checked_mul(2).ok_or("conv2d pad_h overflow")?).ok_or("conv2d h_num overflow")?;
+    let w_num = wi.checked_add(pw.checked_mul(2).ok_or("conv2d pad_w overflow")?).ok_or("conv2d w_num overflow")?;
+    if h_num < eff_kh || w_num < eff_kw {
+        return Err(format!("conv2d kernel ({eff_kh}x{eff_kw}) exceeds padded input ({h_num}x{w_num})"));
+    }
+    Ok(((h_num - eff_kh) / sh + 1, (w_num - eff_kw) / sw + 1))
+}
+
 pub(crate) fn parse_vendor_plan_tag(tag: &str) -> std::result::Result<ParsedVendorPlanTag, String> {
     let (kind, body) = tag.split_once(':').ok_or_else(|| format!("missing `<kind>:` prefix in `{tag}`"))?;
     let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
@@ -501,35 +528,286 @@ pub(crate) fn parse_vendor_plan_tag(tag: &str) -> std::result::Result<ParsedVend
                 return Err(format!("invalid sdpa dims in `{tag}`"));
             }
             let causal = match req("causal")? { "0" => false, "1" => true, o => return Err(format!("invalid causal `{o}`")) };
-            let is_f16 = match req("dtype")? { "bf16" => false, "fp16" => true, o => return Err(format!("unsupported sdpa dtype `{o}`")) };
-            Ok(ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, is_f16 })
+            let dtype = parse_plan_dtype(req("dtype")?, "sdpa")?;
+            Ok(ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, dtype })
         }
         "conv2d" => {
             let is_nhwc = match req("layout")? { "nhwc" => true, "nchw" => false, o => return Err(format!("invalid layout `{o}`")) };
-            let is_f16 = match req("dtype")? { "bf16" => false, "fp16" => true, o => return Err(format!("unsupported conv2d dtype `{o}`")) };
-            Ok(ParsedVendorPlanTag::Conv2d {
-                n: r_i32("n")?, ci: r_i32("ci")?, hi: r_i32("hi")?, wi: r_i32("wi")?, co: r_i32("co")?,
-                kh: r_i32("kh")?, kw: r_i32("kw")?, sh: r_i32("sh")?, sw: r_i32("sw")?,
-                ph: r_i32("ph")?, pw: r_i32("pw")?, dh: r_i32("dh")?, dw: r_i32("dw")?, groups: r_i32("g")?,
-                is_nhwc, is_f16,
-            })
+            let dtype = parse_plan_dtype(req("dtype")?, "conv2d")?;
+            let (n, ci, hi, wi, co, kh, kw) = (r_i32("n")?, r_i32("ci")?, r_i32("hi")?, r_i32("wi")?, r_i32("co")?, r_i32("kh")?, r_i32("kw")?);
+            let (sh, sw, ph, pw, dh, dw, groups) = (r_i32("sh")?, r_i32("sw")?, r_i32("ph")?, r_i32("pw")?, r_i32("dh")?, r_i32("dw")?, r_i32("g")?);
+            if n <= 0 || ci <= 0 || co <= 0 || groups <= 0 || ci % groups != 0 || co % groups != 0 {
+                return Err(format!("invalid conv2d channels/groups in `{tag}`"));
+            }
+            conv2d_output_hw_checked(hi, wi, kh, kw, sh, sw, ph, pw, dh, dw)?;
+            Ok(ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype })
         }
         "conv3d" => {
             let is_ndhwc = match req("layout")? { "ndhwc" => true, "ncdhw" => false, o => return Err(format!("invalid layout `{o}`")) };
-            let dtype_code = match req("dtype")? { "bf16" => 0, "f32" => 1, "fp16" => 2, o => return Err(format!("unsupported conv3d dtype `{o}`")) };
-            Ok(ParsedVendorPlanTag::Conv3d {
-                n: r_i32("n")?, ci: r_i32("ci")?, ti: r_i32("ti")?, hi: r_i32("hi")?, wi: r_i32("wi")?, co: r_i32("co")?,
-                kt: r_i32("kt")?, kh: r_i32("kh")?, kw: r_i32("kw")?, st: r_i32("st")?, sh: r_i32("sh")?, sw: r_i32("sw")?,
-                ptl: r_i32("ptl")?, ptr: r_i32("ptr")?, ph: r_i32("ph")?, pw: r_i32("pw")?,
-                dlt: o_i32("dlt", 1)?, dlh: o_i32("dlh", 1)?, dlw: o_i32("dlw", 1)?, dtype_code, is_ndhwc,
-            })
+            let dtype = parse_plan_dtype(req("dtype")?, "conv3d")?;
+            let (n, ci, ti, hi, wi, co) = (r_i32("n")?, r_i32("ci")?, r_i32("ti")?, r_i32("hi")?, r_i32("wi")?, r_i32("co")?);
+            let (kt, kh, kw, st, sh, sw) = (r_i32("kt")?, r_i32("kh")?, r_i32("kw")?, r_i32("st")?, r_i32("sh")?, r_i32("sw")?);
+            let (ptl, ptr, ph, pw) = (r_i32("ptl")?, r_i32("ptr")?, r_i32("ph")?, r_i32("pw")?);
+            let (dlt, dlh, dlw) = (o_i32("dlt", 1)?, o_i32("dlh", 1)?, o_i32("dlw", 1)?);
+            if n <= 0 || ci <= 0 || ti <= 0 || hi <= 0 || wi <= 0 || co <= 0 || kt <= 0 || kh <= 0 || kw <= 0
+                || st <= 0 || sh <= 0 || sw <= 0 || ptl < 0 || ptr < 0 || ph < 0 || pw < 0 || dlt <= 0 || dlh <= 0 || dlw <= 0
+            {
+                return Err(format!("invalid conv3d dims in `{tag}`"));
+            }
+            Ok(ParsedVendorPlanTag::Conv3d { n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype, is_ndhwc })
         }
         other => Err(format!("unknown vendor plan kind `{other}`")),
     }
 }
 
+const CONV_IM2COL_SUBBUF_ALIGN: u64 = 256;
+
+/// Exact strip-tiled FP32 `im2col` minimum scratch `(min_col, min_out)` matching
+/// `cuda_ffi::conv2d_f32_im2col_min_scratch_bytes` for one output row strip.
+pub(crate) fn conv2d_f32_im2col_fallback_scratch(
+    n: u64, ci_g: u64, co_g: u64, kh: u64, kw: u64, w_out: u64,
+) -> std::result::Result<(u64, u64), String> {
+    let k_dim = ci_g.checked_mul(kh).and_then(|v| v.checked_mul(kw)).ok_or("conv2d_f32 k_dim overflow")?;
+    let min_col = n.checked_mul(w_out).and_then(|v| v.checked_mul(k_dim)).and_then(|v| v.checked_mul(4)).ok_or("conv2d_f32 im2col overflow")?;
+    let min_out = n.checked_mul(w_out).and_then(|v| v.checked_mul(co_g)).and_then(|v| v.checked_mul(4)).ok_or("conv2d_f32 out overflow")?;
+    Ok((min_col, min_out))
+}
+
+/// Exact strip-tiled BF16/FP16 `im2col` minimum scratch `(min_col, min_out)` matching
+/// `cuda_ffi::conv2d_im2col_min_scratch_bytes` (including 8-aligned sub-buffers).
+pub(crate) fn conv2d_f16_im2col_fallback_scratch(
+    n: u64, ci_g: u64, co_g: u64, kh: u64, kw: u64, w_out: u64,
+) -> std::result::Result<(u64, u64), String> {
+    let k_dim = ci_g.checked_mul(kh).and_then(|v| v.checked_mul(kw)).ok_or("conv2d k_dim overflow")?;
+    let k_pad = k_dim.next_multiple_of(8);
+    let n_pad = co_g.next_multiple_of(8);
+    let raw_col_row = n.checked_mul(w_out).and_then(|v| v.checked_mul(k_dim)).and_then(|v| v.checked_mul(2)).ok_or("conv2d im2col row overflow")?;
+    let pad_col_row = n.checked_mul(w_out).and_then(|v| v.checked_mul(k_pad)).and_then(|v| v.checked_mul(2)).ok_or("conv2d pad col overflow")?;
+    let packed_out_row = n.checked_mul(w_out).and_then(|v| v.checked_mul(co_g)).and_then(|v| v.checked_mul(2)).ok_or("conv2d out row overflow")?;
+    let pad_out_row = n.checked_mul(w_out).and_then(|v| v.checked_mul(n_pad)).and_then(|v| v.checked_mul(2)).ok_or("conv2d pad out overflow")?;
+    let (needs_k_pad, needs_n_pad) = (k_pad != k_dim, n_pad != co_g);
+    let min_col = if needs_k_pad || needs_n_pad {
+        let w_pad = n_pad.checked_mul(k_pad).and_then(|v| v.checked_mul(2)).ok_or("conv2d w_pad overflow")?;
+        let w_pad_aligned = w_pad.checked_add(CONV_IM2COL_SUBBUF_ALIGN - 1).map(|v| v & !(CONV_IM2COL_SUBBUF_ALIGN - 1)).ok_or("conv2d w_pad align overflow")?;
+        if needs_k_pad {
+            w_pad_aligned.checked_add(raw_col_row).and_then(|v| v.checked_add(pad_col_row)).and_then(|v| v.checked_add(CONV_IM2COL_SUBBUF_ALIGN)).ok_or("conv2d pad im2col overflow")?
+        } else {
+            w_pad_aligned.checked_add(raw_col_row).ok_or("conv2d im2col scratch overflow")?
+        }
+    } else {
+        raw_col_row
+    };
+    let min_out = if needs_n_pad {
+        pad_out_row.checked_add(packed_out_row).and_then(|v| v.checked_add(CONV_IM2COL_SUBBUF_ALIGN)).ok_or("conv2d pad out scratch overflow")?
+    } else {
+        packed_out_row
+    };
+    Ok((min_col, min_out))
+}
+
+/// Deterministic CUDA fallback workspace bytes for `Conv2d` (`depthwise_conv2d`, FP32 strip-tiled
+/// `im2col + cuBLASLt`, or BF16/FP16 `im2col` fallback when cuDNN declines, `d1-tape-verifier.md` N3).
+pub(crate) fn cuda_conv2d_fallback_workspace_bytes(tag: &ParsedVendorPlanTag) -> std::result::Result<u64, String> {
+    let &ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } = tag else {
+        return Err("expected Conv2d tag".into());
+    };
+    let (h_out, w_out) = conv2d_output_hw_checked(hi, wi, kh, kw, sh, sw, ph, pw, dh, dw)?;
+    let (n, ci, hi, wi, co, kh, kw, groups) = (n as u64, ci as u64, hi as u64, wi as u64, co as u64, kh as u64, kw as u64, groups as u64);
+    let elem = dtype.byte_size() as u64;
+    let x_bytes = n.checked_mul(ci).and_then(|v| v.checked_mul(hi)).and_then(|v| v.checked_mul(wi)).and_then(|v| v.checked_mul(elem)).ok_or("conv2d x_bytes overflow")?;
+    let y_bytes = n.checked_mul(co).and_then(|v| v.checked_mul(h_out)).and_then(|v| v.checked_mul(w_out)).and_then(|v| v.checked_mul(elem)).ok_or("conv2d y_bytes overflow")?;
+
+    // Live CUDA depthwise conv runs `StrassenConvVaeOps::depthwise_conv2d` directly (0 im2col scratch).
+    if groups > 1 && groups == ci && groups == co {
+        return Ok(if is_nhwc { x_bytes.saturating_add(y_bytes) } else { 0 });
+    }
+    let (ci_g, co_g) = (ci / groups, co / groups);
+    match dtype {
+        DType::F32 => {
+            let (min_col, min_out) = conv2d_f32_im2col_fallback_scratch(n, ci_g, co_g, kh, kw, w_out)?;
+            let mut ws = min_col.checked_add(min_out).ok_or("conv2d_f32 scratch sum overflow")?;
+            if is_nhwc {
+                // `forward_cuda` F32 NHWC allocates `x_nchw` + `y_nchw` + `y_nhwc`.
+                ws = ws.saturating_add(x_bytes).saturating_add(y_bytes.saturating_mul(2));
+            }
+            Ok(ws)
+        }
+        DType::Bf16 | DType::Fp16 => {
+            let mut ws = if dh == 1 && dw == 1 {
+                let (min_col, min_out) = conv2d_f16_im2col_fallback_scratch(n, ci_g, co_g, kh, kw, w_out)?;
+                min_col.checked_add(min_out).ok_or("conv2d im2col scratch sum overflow")?
+            } else {
+                // Dilated BF16/FP16 fallback casts x/w/y to F32 + strip-tiled F32 im2col.
+                let (min_col, min_out) = conv2d_f32_im2col_fallback_scratch(n, ci_g, co_g, kh, kw, w_out)?;
+                let x_f32 = n.saturating_mul(ci).saturating_mul(hi).saturating_mul(wi).saturating_mul(4);
+                let w_f32 = co.saturating_mul(ci_g).saturating_mul(kh).saturating_mul(kw).saturating_mul(4);
+                let y_f32 = n.saturating_mul(co).saturating_mul(h_out).saturating_mul(w_out).saturating_mul(4);
+                min_col.saturating_add(min_out).saturating_add(x_f32).saturating_add(w_f32).saturating_add(y_f32).saturating_add(y_bytes)
+            };
+            if is_nhwc {
+                ws = ws.saturating_add(x_bytes).saturating_add(y_bytes);
+            }
+            Ok(ws)
+        }
+        other => Err(format!("unsupported CUDA Conv2d fallback dtype `{other}`")),
+    }
+}
+
+/// Deterministic CUDA fallback workspace bytes for `Conv3d` when cuDNN declines (direct `conv3d_{f32,bf16,f16}`
+/// or BF16 temporal unrolling onto strip-tiled `im2col`).
+pub(crate) fn cuda_conv3d_fallback_workspace_bytes(tag: &ParsedVendorPlanTag) -> std::result::Result<u64, String> {
+    let &ParsedVendorPlanTag::Conv3d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dlh, dlw, dtype, .. } = tag else {
+        return Err("expected Conv3d tag".into());
+    };
+    let (_, w_out) = conv2d_output_hw_checked(hi, wi, kh, kw, sh, sw, ph, pw, dlh, dlw)?;
+    match dtype {
+        DType::Bf16 => {
+            let (min_col, min_out) = conv2d_f16_im2col_fallback_scratch(n as u64, ci as u64, co as u64, kh as u64, kw as u64, w_out)?;
+            Ok(min_col.saturating_add(min_out))
+        }
+        DType::F32 | DType::Fp16 => Ok(0),
+        other => Err(format!("unsupported CUDA Conv3d fallback dtype `{other}`")),
+    }
+}
+
+/// Deterministic Apple Metal workspace bytes for `Conv2d` matching `Conv2d::forward_metal`
+/// (`im2col` matrix `[N * H_out * W_out, (C_in / g) * Kh * Kw]` plus layout transpose buffer).
+pub(crate) fn metal_conv2d_workspace_bytes(tag: &ParsedVendorPlanTag) -> std::result::Result<u64, String> {
+    let &ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } = tag else {
+        return Err("expected Conv2d tag".into());
+    };
+    let (h_out, w_out) = conv2d_output_hw_checked(hi, wi, kh, kw, sh, sw, ph, pw, dh, dw)?;
+    let (n, ci, hi, wi, co, kh, kw, groups) = (n as u64, ci as u64, hi as u64, wi as u64, co as u64, kh as u64, kw as u64, groups as u64);
+    let elem = dtype.byte_size() as u64;
+    let m_rows = n.checked_mul(h_out).and_then(|v| v.checked_mul(w_out)).ok_or("metal conv2d m_rows overflow")?;
+    let k_cols = (ci / groups).checked_mul(kh).and_then(|v| v.checked_mul(kw)).ok_or("metal conv2d k_cols overflow")?;
+    let col_bytes = m_rows.checked_mul(k_cols).and_then(|v| v.checked_mul(elem)).ok_or("metal conv2d im2col overflow")?;
+    let layout_bytes = if is_nhwc {
+        n.checked_mul(ci).and_then(|v| v.checked_mul(hi)).and_then(|v| v.checked_mul(wi)).and_then(|v| v.checked_mul(elem)).ok_or("metal conv2d x_nchw overflow")?
+    } else {
+        m_rows.checked_mul(co).and_then(|v| v.checked_mul(elem)).ok_or("metal conv2d out_nhwc overflow")?
+    };
+    col_bytes.checked_add(layout_bytes).ok_or_else(|| "metal conv2d workspace overflow".into())
+}
+
+/// Shared CUDA workspace decision tree used by [`CudaWorkspaceResolver`] and deterministic tests:
+/// - `conv2d:` with `dtype=f32` or `groups != 1`: resolves deterministically via Strassen's
+///   `depthwise_conv2d` / strip-tiled `im2col` formula (never calls cuDNN, never returns `Unknown`).
+/// - `conv2d:` with `bf16`/`fp16` and `groups == 1`: queries cuDNN first and falls back to
+///   strip-tiled `im2col` workspace when cuDNN declines (`Ok(None)` / `Err`).
+/// - `conv3d:`: queries cuDNN first and falls back to direct/temporal-unroll workspace on decline.
+/// - `sdpa:`: queries cuDNN for `bf16`/`fp16` (fail-closed: never fabricates `0`; rejects `f32`).
+pub(crate) fn resolve_cuda_vendor_workspace_with<F>(
+    query: &WorkspaceQuery,
+    query_cudnn: F,
+) -> WorkspaceResolution
+where
+    F: FnOnce(&ParsedVendorPlanTag) -> std::result::Result<Option<u64>, String>,
+{
+    let unk = |reason: String| WorkspaceResolution::Unknown { reason };
+    let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
+        Ok(p) => p,
+        Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
+    };
+    match parsed {
+        ParsedVendorPlanTag::Conv2d { groups, dtype, .. } if groups != 1 || dtype == DType::F32 => {
+            match cuda_conv2d_fallback_workspace_bytes(&parsed) {
+                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
+                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+            }
+        }
+        ParsedVendorPlanTag::Conv2d { .. } => match query_cudnn(&parsed) {
+            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+            Ok(None) | Err(_) => match cuda_conv2d_fallback_workspace_bytes(&parsed) {
+                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
+                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+            },
+        },
+        ParsedVendorPlanTag::Conv3d { .. } => match query_cudnn(&parsed) {
+            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+            Ok(None) | Err(_) => match cuda_conv3d_fallback_workspace_bytes(&parsed) {
+                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
+                Err(err) => unk(format!("CUDA Conv3d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+            },
+        },
+        ParsedVendorPlanTag::Sdpa { dtype, .. } => {
+            if !matches!(dtype, DType::Bf16 | DType::Fp16) {
+                return unk(format!("CUDA SDPA requires bf16 or fp16, got `{dtype}` in `{}`", query.vendor_plan_tag));
+            }
+            match query_cudnn(&parsed) {
+                Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+                Ok(None) => unk(format!("cuDNN unavailable or declined `{}`", query.vendor_plan_tag)),
+                Err(err) => unk(format!("cuDNN query failed for `{}`: {err}", query.vendor_plan_tag)),
+            }
+        }
+    }
+}
+
+/// Deterministic CUDA fallback [`WorkspaceResolver`] for tapes whose ops run strictly on
+/// Strassen's non-cuDNN CUDA fallback kernels (e.g. FP32 / depthwise `Conv2d` in `upscale-dat2`
+/// and `face-swap`), failing closed (`Unknown`) on `sdpa:` or any tag requiring live cuDNN.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CudaFallbackWorkspaceResolver;
+
+impl CudaFallbackWorkspaceResolver {
+    /// Returns `true` when every `vendor_plan_tag` in `tape` is deterministically handled by
+    /// Strassen's non-cuDNN CUDA fallback kernels (FP32 / grouped `conv2d:`) without needing
+    /// a live cuDNN query.
+    pub fn covers_tape_without_cudnn(tape: &DryRunTape) -> bool {
+        let mut saw_tag = false;
+        for op in &tape.ops {
+            let Some(ref tag) = op.vendor_plan_tag else { continue };
+            saw_tag = true;
+            match parse_vendor_plan_tag(tag) {
+                Ok(ParsedVendorPlanTag::Conv2d { groups, dtype, .. })
+                    if groups != 1 || dtype == DType::F32 => {}
+                _ => return false,
+            }
+        }
+        saw_tag
+    }
+}
+
+impl WorkspaceResolver for CudaFallbackWorkspaceResolver {
+    fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
+        resolve_cuda_vendor_workspace_with(query, |_| Ok(None))
+    }
+}
+
+/// Deterministic Apple Metal [`WorkspaceResolver`] (`d1-tape-verifier.md` N7): resolves Metal
+/// tiled threadgroup `sdpa:` (`0 B`, `d <= 256`, `bf16`/`fp16`/`f32`), Metal `im2col` + layout
+/// `conv2d:`, and `conv3d:` without refusing valid Metal tapes via [`OfflineUnknownResolver`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MetalWorkspaceResolver;
+
+impl WorkspaceResolver for MetalWorkspaceResolver {
+    fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
+        let unk = |reason: String| WorkspaceResolution::Unknown { reason };
+        let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
+            Ok(p) => p,
+            Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
+        };
+        match parsed {
+            ParsedVendorPlanTag::Sdpa { d, .. } => {
+                if d > 256 {
+                    unk(format!("Metal SDPA supports head_dim <= 256, got {d} in `{}`", query.vendor_plan_tag))
+                } else {
+                    // Metal flash/tiled SDPA uses threadgroup memory (0 B extra device workspace).
+                    WorkspaceResolution::Resolved(0)
+                }
+            }
+            ParsedVendorPlanTag::Conv2d { .. } => match metal_conv2d_workspace_bytes(&parsed) {
+                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
+                Err(err) => unk(format!("Metal Conv2d workspace calculation failed for `{}`: {err}", query.vendor_plan_tag)),
+            },
+            ParsedVendorPlanTag::Conv3d { .. } => WorkspaceResolution::Resolved(0),
+        }
+    }
+}
+
 /// Live Stage 2 [`WorkspaceResolver`] querying real `cudnn-frontend` workspace bytes from a CUDA
-/// [`crate::v1::engine::Engine`] with zero GPU allocation (fail-closed: never fabricates `0`).
+/// [`crate::v1::engine::Engine`] with zero GPU allocation, falling back to Strassen's exact
+/// `im2col` / depthwise scratch formula for F32/grouped/declined convs (fail-closed on SDPA).
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]
 pub struct CudaWorkspaceResolver { engine: std::sync::Arc<crate::v1::engine::Engine> }
@@ -542,19 +820,12 @@ impl CudaWorkspaceResolver {
 #[cfg(feature = "cuda")]
 impl WorkspaceResolver for CudaWorkspaceResolver {
     fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
-        let unk = |reason: String| WorkspaceResolution::Unknown { reason };
         if !self.engine.is_cuda() {
-            return unk(format!("CudaWorkspaceResolver requires a live CUDA Engine for `{}` (op `{}`)", query.vendor_plan_tag, query.op_name));
+            return WorkspaceResolution::Unknown {
+                reason: format!("CudaWorkspaceResolver requires a live CUDA Engine for `{}` (op `{}`)", query.vendor_plan_tag, query.op_name),
+            };
         }
-        let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
-            Ok(p) => p,
-            Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
-        };
-        match self.engine.query_vendor_plan_workspace(&parsed) {
-            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
-            Ok(None) => unk(format!("cuDNN unavailable or declined `{}`", query.vendor_plan_tag)),
-            Err(err) => unk(format!("cuDNN query failed for `{}`: {err}", query.vendor_plan_tag)),
-        }
+        resolve_cuda_vendor_workspace_with(query, |parsed| self.engine.query_vendor_plan_workspace(parsed))
     }
 }
 
@@ -1662,16 +1933,58 @@ mod tests {
     #[test]
     fn vendor_plan_tag_parser_covers_sdpa_conv2d_conv3d_and_fails_closed() {
         assert_eq!(parse_vendor_plan_tag("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=1,dtype=bf16").unwrap(),
-            ParsedVendorPlanTag::Sdpa { b: 1, sq: 4096, sk: 4096, hq: 24, hkv: 8, d: 128, causal: true, is_f16: false });
+            ParsedVendorPlanTag::Sdpa { b: 1, sq: 4096, sk: 4096, hq: 24, hkv: 8, d: 128, causal: true, dtype: DType::Bf16 });
+        assert_eq!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=f32").unwrap(),
+            ParsedVendorPlanTag::Sdpa { b: 1, sq: 16, sk: 16, hq: 8, hkv: 8, d: 128, causal: false, dtype: DType::F32 });
         assert_eq!(parse_vendor_plan_tag("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nhwc,dtype=fp16").unwrap(),
-            ParsedVendorPlanTag::Conv2d { n: 1, ci: 16, hi: 32, wi: 32, co: 32, kh: 3, kw: 3, sh: 1, sw: 1, ph: 1, pw: 1, dh: 1, dw: 1, groups: 1, is_nhwc: true, is_f16: true });
+            ParsedVendorPlanTag::Conv2d { n: 1, ci: 16, hi: 32, wi: 32, co: 32, kh: 3, kw: 3, sh: 1, sw: 1, ph: 1, pw: 1, dh: 1, dw: 1, groups: 1, is_nhwc: true, dtype: DType::Fp16 });
+        assert_eq!(parse_vendor_plan_tag("conv2d:n=1,ci=180,hi=64,wi=64,co=180,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=180,layout=nchw,dtype=f32").unwrap(),
+            ParsedVendorPlanTag::Conv2d { n: 1, ci: 180, hi: 64, wi: 64, co: 180, kh: 3, kw: 3, sh: 1, sw: 1, ph: 1, pw: 1, dh: 1, dw: 1, groups: 180, is_nhwc: false, dtype: DType::F32 });
         assert_eq!(parse_vendor_plan_tag("conv3d:n=1,ci=8,ti=4,hi=16,wi=16,co=16,kt=3,kh=3,kw=3,st=1,sh=1,sw=1,ptl=2,ptr=0,ph=1,pw=1,layout=ndhwc,dtype=f32").unwrap(),
-            ParsedVendorPlanTag::Conv3d { n: 1, ci: 8, ti: 4, hi: 16, wi: 16, co: 16, kt: 3, kh: 3, kw: 3, st: 1, sh: 1, sw: 1, ptl: 2, ptr: 0, ph: 1, pw: 1, dlt: 1, dlh: 1, dlw: 1, dtype_code: 1, is_ndhwc: true });
+            ParsedVendorPlanTag::Conv3d { n: 1, ci: 8, ti: 4, hi: 16, wi: 16, co: 16, kt: 3, kh: 3, kw: 3, st: 1, sh: 1, sw: 1, ptl: 2, ptr: 0, ph: 1, pw: 1, dlt: 1, dlh: 1, dlw: 1, dtype: DType::F32, is_ndhwc: true });
         assert!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=7,hkv=3,d=128,causal=0,dtype=bf16").is_err());
-        assert!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=f32").is_err());
+        assert!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=i8").is_err());
+        assert!(parse_vendor_plan_tag("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=5,layout=nchw,dtype=f32").is_err());
         assert!(parse_vendor_plan_tag("unknown:foo=1").is_err());
+
+        // CUDA SDPA still fails closed on dtype=f32 (CUDA SDPA requires BF16/FP16), while F32 +
+        // depthwise Conv2d resolve deterministically without Unknowns (N3).
+        let q = |op_name: &str, tag: &str, dtype: DType| WorkspaceQuery {
+            op_index: 0, op_name: op_name.into(), vendor_plan_tag: tag.into(),
+            input_shapes: vec![], output_shapes: vec![], dtype,
+        };
+        assert!(matches!(
+            CudaFallbackWorkspaceResolver.resolve_workspace(&q("sdpa", "sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=f32", DType::F32)),
+            WorkspaceResolution::Unknown { .. }
+        ));
+        assert!(matches!(
+            CudaFallbackWorkspaceResolver.resolve_workspace(&q("sdpa", "sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=bf16", DType::Bf16)),
+            WorkspaceResolution::Unknown { .. }
+        ));
+        let dw_tag = "conv2d:n=1,ci=180,hi=64,wi=64,co=180,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=180,layout=nchw,dtype=f32";
+        assert_eq!(
+            CudaFallbackWorkspaceResolver.resolve_workspace(&q("conv2d", dw_tag, DType::F32)),
+            WorkspaceResolution::Resolved(0)
+        );
+        let f32_tag = "conv2d:n=1,ci=180,hi=64,wi=64,co=64,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nchw,dtype=f32";
+        let expected_f32_ws = (64 * (180 * 9) * 4) + (64 * 64 * 4);
+        assert_eq!(
+            CudaFallbackWorkspaceResolver.resolve_workspace(&q("conv2d", f32_tag, DType::F32)),
+            WorkspaceResolution::Resolved(expected_f32_ws)
+        );
+        // BF16 Conv2d falls back to exact strip-tiled im2col when cuDNN declines (Ok(None)).
+        let bf16_tag = "conv2d:n=1,ci=3,hi=64,wi=64,co=128,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nchw,dtype=bf16";
+        let resolved_bf16 = resolve_cuda_vendor_workspace_with(&q("conv2d", bf16_tag, DType::Bf16), |_| Ok(None));
+        let (min_col, min_out) = conv2d_f16_im2col_fallback_scratch(1, 3, 128, 3, 3, 64).unwrap();
+        assert_eq!(resolved_bf16, WorkspaceResolution::Resolved(min_col + min_out));
         #[cfg(feature = "cuda")]
         {
+            // Verify bit-exact parity with cuda_ffi's strip-tiled im2col scratch helpers!
+            let (ffi_f32_c, ffi_f32_o) = crate::cuda_ffi::conv2d_f32_im2col_min_scratch_bytes(1, 180, 64, 3, 3, 64).unwrap();
+            assert_eq!((ffi_f32_c as u64) + (ffi_f32_o as u64), expected_f32_ws);
+            let (ffi_bf16_c, ffi_bf16_o) = crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(1, 3, 128, 3, 3, 64).unwrap();
+            assert_eq!((ffi_bf16_c as u64, ffi_bf16_o as u64), (min_col, min_out));
+
             let resolver = CudaWorkspaceResolver::new(&crate::v1::engine::Engine::cpu(crate::kernels::SmArch::Sm89));
             let mut tape = DryRunTape::new("cpu-fail-closed");
             tape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], DType::Bf16).with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
@@ -1679,6 +1992,45 @@ mod tests {
             assert_eq!(plan.unknowns.len(), 1);
             assert!(matches!(plan.check_admission(&[DeviceRankCapacity { rank: 0, total_bytes: Some(24 << 30), usable_bytes: Some(20 << 30) }]), Err(AdmissionError::UnresolvedUnknowns { .. })));
         }
+    }
+
+    #[test]
+    fn metal_workspace_resolver_resolves_sdpa_conv2d_conv3d_without_unknowns() {
+        let mut tape = DryRunTape::new("metal-dit-and-conv");
+        tape.record_op(
+            TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], DType::Bf16)
+                .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"),
+        );
+        tape.record_op(
+            TapeOp::new("sdpa_f32", vec![], vec![vec![1, 16, 4, 64]], DType::F32)
+                .with_vendor_plan("sdpa:b=1,sq=16,sk=16,hq=4,hkv=4,d=64,causal=1,dtype=f32"),
+        );
+        tape.record_op(
+            TapeOp::new("conv2d_f32", vec![], vec![vec![1, 64, 32, 32]], DType::F32)
+                .with_vendor_plan("conv2d:n=1,ci=16,hi=32,wi=32,co=64,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nchw,dtype=f32"),
+        );
+        tape.record_op(
+            TapeOp::new("conv2d_dw", vec![], vec![vec![1, 64, 32, 32]], DType::F32)
+                .with_vendor_plan("conv2d:n=1,ci=64,hi=32,wi=32,co=64,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=64,layout=nchw,dtype=f32"),
+        );
+        tape.record_op(
+            TapeOp::new("conv3d", vec![], vec![vec![1, 16, 4, 16, 16]], DType::Bf16)
+                .with_vendor_plan("conv3d:n=1,ci=8,ti=4,hi=16,wi=16,co=16,kt=3,kh=3,kw=3,st=1,sh=1,sw=1,ptl=2,ptr=0,ph=1,pw=1,layout=ndhwc,dtype=bf16"),
+        );
+
+        let plan = DevicePrepPlan::prepare(&tape, &MetalWorkspaceResolver, 1);
+        assert!(plan.unknowns.is_empty(), "MetalWorkspaceResolver must resolve all valid sdpa/conv2d/conv3d tags, got {:?}", plan.unknowns);
+        assert!(plan.vendor_workspace_bytes > 0, "Metal Conv2d im2col scratch must be budgeted");
+        assert!(plan.check_admission(&[DeviceRankCapacity { rank: 0, total_bytes: Some(16 << 30), usable_bytes: Some(12 << 30) }]).is_ok());
+
+        // Oversized head_dim > 256 still fails closed on Metal.
+        let mut bad = DryRunTape::new("metal-bad-sdpa");
+        bad.record_op(
+            TapeOp::new("sdpa", vec![], vec![vec![1, 16, 4, 512]], DType::Bf16)
+                .with_vendor_plan("sdpa:b=1,sq=16,sk=16,hq=4,hkv=4,d=512,causal=0,dtype=bf16"),
+        );
+        let bad_plan = DevicePrepPlan::prepare(&bad, &MetalWorkspaceResolver, 1);
+        assert_eq!(bad_plan.unknowns.len(), 1);
     }
 
     #[test]
