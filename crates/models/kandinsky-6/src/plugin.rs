@@ -39,12 +39,12 @@ use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig
 use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen::{QuantLane, StepYieldGate};
 use strassen_media::mux::{Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig};
 use strassen_model::{
     CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    QUANT_POLICY_RESOURCE_KEY, Result, RunCtx, TextEncodeRequest, UlyssesDriver, WeightSlots,
+    Result, RunCtx, TextEncodeRequest, UlyssesDriver, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -935,97 +935,13 @@ fn rgb8_frames_to_5d_tensor(
     width: u32,
     height: u32,
 ) -> Result<Tensor> {
-    let t = frames.len();
-    let w = width as usize;
-    let h = height as usize;
-    let hw = w * h;
-    let thw = t * hw;
-    let mut ncthw = vec![0.0f32; 3 * thw];
-    for (ti, rgb) in frames.iter().enumerate() {
-        for y in 0..h {
-            for x in 0..w {
-                let src = (y * w + x) * 3;
-                let dst = ti * hw + y * w + x;
-                ncthw[dst] = f32::from(rgb[src]) / 127.5 - 1.0;
-                ncthw[thw + dst] = f32::from(rgb[src + 1]) / 127.5 - 1.0;
-                ncthw[2 * thw + dst] = f32::from(rgb[src + 2]) / 127.5 - 1.0;
-            }
-        }
-    }
-    let tensor = if ctx.engine().is_cuda() {
-        ctx.from_host_f32_as_bf16(&ncthw, [1, 3, t, h, w])?
-    } else {
-        ctx.from_host_f32(&ncthw, [1, 3, t, h, w])?
-    };
-    Ok(tensor)
-}
-
-fn packed_rgb8_to_5d_tensor(
-    ctx: &StepCtx,
-    packed_rgb: &[u8],
-    frame_count: usize,
-    snapped_frames: usize,
-    width: u32,
-    height: u32,
-) -> Result<Tensor> {
-    let w = width as usize;
-    let h = height as usize;
-    let hw = w
-        .checked_mul(h)
-        .ok_or_else(|| ModelError::InvalidInput("VSR frame spatial size overflow".into()))?;
-    let frame_bytes = hw
-        .checked_mul(3)
-        .ok_or_else(|| ModelError::InvalidInput("VSR RGB8 frame byte size overflow".into()))?;
-    let thw = snapped_frames
-        .checked_mul(hw)
-        .ok_or_else(|| ModelError::InvalidInput("VSR temporal tensor size overflow".into()))?;
-    let total_elems = thw
-        .checked_mul(3)
-        .ok_or_else(|| ModelError::InvalidInput("VSR tensor element count overflow".into()))?;
-    let mut ncthw = vec![0.0f32; total_elems];
-    for ti in 0..snapped_frames {
-        let src_idx = ti.min(frame_count.saturating_sub(1));
-        let rgb = &packed_rgb[src_idx * frame_bytes..(src_idx + 1) * frame_bytes];
-        for y in 0..h {
-            for x in 0..w {
-                let src = (y * w + x) * 3;
-                let dst = ti * hw + y * w + x;
-                ncthw[dst] = f32::from(rgb[src]) / 127.5 - 1.0;
-                ncthw[thw + dst] = f32::from(rgb[src + 1]) / 127.5 - 1.0;
-                ncthw[2 * thw + dst] = f32::from(rgb[src + 2]) / 127.5 - 1.0;
-            }
-        }
-    }
-    let tensor = if ctx.engine().is_cuda() {
-        ctx.from_host_f32_as_bf16(&ncthw, [1, 3, snapped_frames, h, w])?
-    } else {
-        ctx.from_host_f32(&ncthw, [1, 3, snapped_frames, h, w])?
-    };
-    Ok(tensor)
-}
-
-#[cfg(feature = "cuda")]
-fn find_opt_comp(
-    primary: &Arc<Checkpoint>,
-    weights: &WeightSlots,
-    slot_keys: &[&str],
-    comp_names: &[&str],
-) -> Option<(Arc<Checkpoint>, String)> {
-    for &sk in slot_keys {
-        if let Some(ckpt) = weights.checkpoint(sk) {
-            for &name in comp_names {
-                if ckpt.header().component(name).is_some() {
-                    return Some((Arc::clone(ckpt), name.to_owned()));
-                }
-            }
-        }
-    }
-    for &name in comp_names {
-        if primary.header().component(name).is_some() {
-            return Some((Arc::clone(primary), name.to_owned()));
-        }
-    }
-    None
+    strassen_model::media::rgb8_video_tensor(
+        ctx,
+        strassen_model::media::RgbFrames::Separate(frames),
+        frames.len(),
+        width,
+        height,
+    )
 }
 
 #[cfg(feature = "cuda")]
@@ -1141,35 +1057,17 @@ fn load_kandinsky6_ti2va_dit(
                 "Kandinsky 6.0 requires primary `transformer` checkpoint slot".into(),
             )
         })?;
-    let quant_policy = weights
-        .resource::<QuantPolicy>(QUANT_POLICY_RESOURCE_KEY)
-        .map(|p| (*p).clone())
-        .unwrap_or_else(QuantPolicy::auto);
+    let quant_policy = weights.quant_policy();
     let dit_comp = primary
         .component("transformer")
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let dit_cfg =
         Kandinsky6Config::from_component(dit_comp).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(engine),
-        primary,
-        "transformer",
-        quant_policy,
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+    let dit_loader = open_component_loader(engine, &primary, "transformer", quant_policy)?
+        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
     let dit = Kandinsky6Dit::load(&dit_cfg, dit_loader.clone()).map_err(map_k6_err)?;
     let dit_lane = dit_loader.dominant_lane();
     Ok((dit, dit_lane))
-}
-
-fn build_kandinsky6_follower_weights(
-    primary: Arc<Checkpoint>,
-    quant_policy: QuantPolicy,
-) -> WeightSlots {
-    let mut weights = WeightSlots::new();
-    weights.insert_checkpoint("transformer", primary, Some("transformer".to_owned()));
-    weights.insert_resource(QUANT_POLICY_RESOURCE_KEY, Arc::new(quant_policy));
-    weights
 }
 
 /// DiT-only follower [`ModelSession`] cached on GPUs `1..P-1` during multi-GPU Ulysses Sequence
@@ -1302,7 +1200,7 @@ impl Kandinsky6MultiRankDriver for UlyssesKandinsky6Driver {
             move |_rank: usize, f_dev: i32, f_pg: Arc<ProcessGroup>| -> Result<()> {
                 let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
                     let fw =
-                        build_kandinsky6_follower_weights(Arc::clone(&primary_f), qp_for_f.clone());
+                        WeightSlots::transformer_follower(Arc::clone(&primary_f), qp_for_f.clone());
                     Kandinsky6Plugin::new().load_follower_session(f_eng, &fw)
                 };
                 let mut run_on_sess = |sess: &mut dyn ModelSession| -> Result<()> {
@@ -1501,20 +1399,14 @@ impl Kandinsky6Session {
             let is_sr_mode = mode_tag.as_deref() == Some("sr") || is_sr_checkpoint;
 
             if is_sr_mode {
-                let quant_policy = weights
-                    .resource::<QuantPolicy>(QUANT_POLICY_RESOURCE_KEY)
-                    .map(|p| (*p).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
+                let quant_policy = weights.quant_policy();
                 if !is_sr_checkpoint {
                     return Err(ModelError::InvalidInput(
                         "Kandinsky 6.0 `upscale` requires a Kandinsky-6.0-VSR-2.0 checkpoint (`Kandinsky6SRTransformer3DModel`), not a base TI2VA checkpoint"
                             .into(),
                     ));
                 }
-                let (vae_ck, vae_name) = find_opt_comp(
-                    &primary,
-                    weights,
-                    &["vae", "video_vae"],
+                let (vae_ck, vae_name) = weights.find_component(&primary, &["vae", "video_vae"],
                     &["vae", "video_vae"],
                 )
                 .ok_or_else(|| {
@@ -1523,10 +1415,7 @@ impl Kandinsky6Session {
                             .into(),
                     )
                 })?;
-                let lu_pair = find_opt_comp(
-                    &primary,
-                    weights,
-                    &["latent_upscaler", "latent_upsampler"],
+                let lu_pair = weights.find_component(&primary, &["latent_upscaler", "latent_upsampler"],
                     &[KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT],
                 );
                 let tiling_scale = weights
@@ -1539,13 +1428,8 @@ impl Kandinsky6Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let dit_cfg = Kandinsky6SRConfig::from_component(dit_comp)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let dit_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&primary),
-                    "transformer",
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                let dit_loader = open_component_loader(&engine, &primary, "transformer", quant_policy)?
+                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
                 let dit = Kandinsky6SRTransformer3DModel::load(&dit_cfg, dit_loader.clone())
                     .map_err(map_k6_err)?;
                 let dit_lane = dit_loader.dominant_lane();
@@ -1555,12 +1439,8 @@ impl Kandinsky6Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let vae_cfg = Kandinsky6SRVaeConfig::from_component(vae_comp)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let vae_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    vae_ck,
-                    &vae_name,
-                    QuantPolicy::force_bf16(),
-                )?;
+                let vae_loader =
+                    open_component_loader(&engine, &vae_ck, &vae_name, QuantPolicy::force_bf16())?;
                 let vae = Kandinsky6SRVAE::load(&vae_cfg, vae_loader).map_err(map_k6_err)?;
 
                 let latent_upscaler = if let Some((ck, name)) = lu_pair {
@@ -1575,12 +1455,8 @@ impl Kandinsky6Session {
                             "Kandinsky 6.0 VSR latent_upscaler has neither x2 nor x4 weights; falling back to bilinear + K-VAE"
                         );
                     }
-                    let lu_loader = WeightLoader::from_checkpoint_live(
-                        Arc::clone(&engine),
-                        ck,
-                        &name,
-                        QuantPolicy::force_bf16(),
-                    )?;
+                    let lu_loader =
+                        open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
                     let bank = Kandinsky6SRLatentUpscalerBank::load_for_scale(
                         &lu_cfg,
                         &lu_loader,
@@ -1605,10 +1481,7 @@ impl Kandinsky6Session {
             }
 
             // TI2VA path: fail fast on missing `vae` and CLIP `tokenizer_2` before allocating GPU VRAM.
-            let (vvae_ck, vvae_name) = find_opt_comp(
-                &primary,
-                weights,
-                &["vae", "video_vae"],
+            let (vvae_ck, vvae_name) = weights.find_component(&primary, &["vae", "video_vae"],
                 &["vae", "video_vae"],
             )
             .ok_or_else(|| {
@@ -1617,12 +1490,9 @@ impl Kandinsky6Session {
                         .into(),
                 )
             })?;
-            let avae_pair = find_opt_comp(&primary, weights, &["audio_vae"], &["audio_vae"]);
-            let voc_pair = find_opt_comp(&primary, weights, &["vocoder"], &["vocoder"]);
-            let clip_pair = find_opt_comp(
-                &primary,
-                weights,
-                &["text_encoder_2", "clip"],
+            let avae_pair = weights.find_component(&primary, &["audio_vae"], &["audio_vae"]);
+            let voc_pair = weights.find_component(&primary, &["vocoder"], &["vocoder"]);
+            let clip_pair = weights.find_component(&primary, &["text_encoder_2", "clip"],
                 &["text_encoder_2", "clip"],
             );
             let tok2_slot = weights.checkpoint("tokenizer_2").map(Arc::clone);
@@ -1652,12 +1522,8 @@ impl Kandinsky6Session {
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
             let vvae_cfg = HunyuanVideoVaeConfig::from_component(vvae_comp)
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
-            let vvae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                vvae_ck,
-                &vvae_name,
-                QuantPolicy::force_bf16(),
-            )?;
+            let vvae_loader =
+                open_component_loader(&engine, &vvae_ck, &vvae_name, QuantPolicy::force_bf16())?;
             let video_vae =
                 AutoencoderKLHunyuanVideo::load(&vvae_cfg, vvae_loader).map_err(map_k6_err)?;
 
@@ -1670,12 +1536,8 @@ impl Kandinsky6Session {
                     MmaudioVaeConfig::from_component(avae_comp, audio_vae_scaling_factor)
                         .map_err(|e| ModelError::Weights(e.to_string()))?;
                 mel = load_mel_converter_from_checkpoint(&ck, &name);
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    ck,
-                    &name,
-                    QuantPolicy::force_bf16(),
-                )?;
+                let loader =
+                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
                 Some(MmaudioVae::load(&avae_cfg, loader).map_err(map_k6_err)?)
             } else {
                 None
@@ -1687,12 +1549,8 @@ impl Kandinsky6Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let voc_cfg = MmaudioVocoderConfig::from_component(voc_comp)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    ck,
-                    &name,
-                    QuantPolicy::force_bf16(),
-                )?;
+                let loader =
+                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
                 Some(MmaudioBigVganVocoder::load(&voc_cfg, loader).map_err(map_k6_err)?)
             } else {
                 None
@@ -1704,12 +1562,8 @@ impl Kandinsky6Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let clip_cfg = ClipTextConfig::from_component(clip_comp)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    ck,
-                    &name,
-                    QuantPolicy::force_bf16(),
-                )?;
+                let loader =
+                    open_component_loader(&engine, &ck, &name, QuantPolicy::force_bf16())?;
                 let enc = ClipTextEncoder::load(&clip_cfg, loader).map_err(map_k6_err)?;
                 (Some(enc), clip_tok)
             } else {
@@ -2021,10 +1875,9 @@ impl Kandinsky6Plugin {
             }
             let actual_frames = decoded.frame_count;
             let snapped = snap_video_frames(actual_frames as u32) as usize;
-            let video_t = packed_rgb8_to_5d_tensor(
+            let video_t = strassen_model::media::rgb8_video_tensor(
                 &step_ctx,
-                &decoded.data,
-                actual_frames,
+                strassen_model::media::RgbFrames::Packed(&decoded.data, actual_frames),
                 snapped,
                 decoded.width,
                 decoded.height,

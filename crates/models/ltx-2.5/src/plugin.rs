@@ -37,14 +37,14 @@ use strassen::model::RunCallbacks;
 use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen::{DenoiseGeometry, StepYieldGate};
 use strassen_media::mux::{
     Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
 };
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, LoadedAdapterSlot, ModelError, ModelPlugin,
-    ModelSession, PrepareMeta, PreparedInvocation, QUANT_POLICY_RESOURCE_KEY, Result, RunCtx,
+    ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     RunProgressSink, TextEncodeRequest, UlyssesDriver, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
@@ -1170,35 +1170,13 @@ fn rgb8_frames_to_5d_tensor(
     width: u32,
     height: u32,
 ) -> Result<Tensor> {
-    let w = width as usize;
-    let h = height as usize;
-    let hw = w * h;
-    let fhw = num_frames * hw;
-    if rgb.len() != fhw * 3 {
-        return Err(ModelError::InvalidInput(format!(
-            "rgb8_frames_to_5d_tensor byte len {} != {num_frames} * {h} * {w} * 3",
-            rgb.len()
-        )));
-    }
-    let mut ncthw = vec![0.0f32; 3 * fhw];
-    for f in 0..num_frames {
-        let frame_px_base = f * hw;
-        for y in 0..h {
-            for x in 0..w {
-                let px_idx = frame_px_base + y * w + x;
-                let src = px_idx * 3;
-                ncthw[px_idx] = f32::from(rgb[src]) / 127.5 - 1.0;
-                ncthw[fhw + px_idx] = f32::from(rgb[src + 1]) / 127.5 - 1.0;
-                ncthw[2 * fhw + px_idx] = f32::from(rgb[src + 2]) / 127.5 - 1.0;
-            }
-        }
-    }
-    let t = if ctx.engine().is_cuda() {
-        ctx.from_host_f32_as_bf16(&ncthw, [1, 3, num_frames, h, w])?
-    } else {
-        ctx.from_host_f32(&ncthw, [1, 3, num_frames, h, w])?
-    };
-    Ok(t)
+    strassen_model::media::rgb8_video_tensor(
+        ctx,
+        strassen_model::media::RgbFrames::Packed(rgb, num_frames),
+        num_frames,
+        width,
+        height,
+    )
 }
 
 fn prepare_conditioning_still_tensor(
@@ -1811,23 +1789,11 @@ fn find_required_companion(
     comp_names: &[&str],
     label: &str,
 ) -> Result<(Arc<Checkpoint>, String)> {
-    for &sk in slot_keys {
-        if let Some(ckpt) = weights.checkpoint(sk) {
-            for &name in comp_names {
-                if ckpt.header().component(name).is_some() {
-                    return Ok((Arc::clone(ckpt), name.to_owned()));
-                }
-            }
-        }
-    }
-    for &name in comp_names {
-        if primary.header().component(name).is_some() {
-            return Ok((Arc::clone(primary), name.to_owned()));
-        }
-    }
-    Err(ModelError::Weights(format!(
-        "LTX-2.5 is missing required `{label}` component ({comp_names:?}) in Load.models"
-    )))
+    weights.find_component(primary, slot_keys, comp_names).ok_or_else(|| {
+        ModelError::Weights(format!(
+            "LTX-2.5 is missing required `{label}` component ({comp_names:?}) in Load.models"
+        ))
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -1844,34 +1810,16 @@ fn load_ltx25_dit_pipeline(
                 "LTX-2.5 requires primary `transformer` checkpoint slot".into(),
             )
         })?;
-    let quant_policy = weights
-        .resource::<QuantPolicy>(QUANT_POLICY_RESOURCE_KEY)
-        .map(|p| (*p).clone())
-        .unwrap_or_else(QuantPolicy::auto);
+    let quant_policy = weights.quant_policy();
     let dit_comp = primary
         .component("transformer")
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let dit_cfg =
         Ltx25Config::from_component(dit_comp).map_err(|e| ModelError::Weights(e.to_string()))?;
-    let dit_loader = WeightLoader::from_checkpoint_live(
-        Arc::clone(&engine),
-        primary,
-        "transformer",
-        quant_policy,
-    )?
-    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+    let dit_loader = open_component_loader(&engine, &primary, "transformer", quant_policy)?
+        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
     let dit_weights = Ltx25Weights::load(&dit_cfg, &dit_loader)?;
     Ok(Ltx25Pipeline::new(engine, dit_weights, use_graphs))
-}
-
-fn build_ltx25_follower_weights(
-    primary: Arc<Checkpoint>,
-    quant_policy: QuantPolicy,
-) -> WeightSlots {
-    let mut weights = WeightSlots::new();
-    weights.insert_checkpoint("transformer", primary, Some("transformer".to_owned()));
-    weights.insert_resource(QUANT_POLICY_RESOURCE_KEY, Arc::new(quant_policy));
-    weights
 }
 
 /// DiT-only follower [`ModelSession`] cached on GPUs `1..P-1` during multi-GPU Ulysses Sequence
@@ -1997,7 +1945,7 @@ impl UlyssesLtx25Driver {
         let follower_fn = Arc::new(
             move |_rank: usize, f_dev: i32, f_pg: Arc<ProcessGroup>| -> Result<()> {
                 let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
-                    let fw = build_ltx25_follower_weights(Arc::clone(&primary_f), driver_qp.clone());
+                    let fw = WeightSlots::transformer_follower(Arc::clone(&primary_f), driver_qp.clone());
                     Ltx25Plugin::new().load_follower_session(f_eng, &fw)
                 };
                 let step_ref = Arc::clone(&follower_step);
@@ -2178,46 +2126,16 @@ impl Ltx25Session {
                 })?;
 
             // Fail fast on ALL 5 required companions BEFORE allocating 22B DiT GPU VRAM.
-            let (conn_ck, conn_name) = find_required_companion(
-                &primary,
-                weights,
-                &["connectors", "text_connectors"],
-                &["connectors", "text_connectors"],
-                "connectors",
-            )?;
-            let (up_ck, up_name) = find_required_companion(
-                &primary,
-                weights,
-                &["latent_upsampler", "upsampler"],
-                &["latent_upsampler", "upsampler"],
-                "latent_upsampler",
-            )?;
-            let (vvae_ck, vvae_name) = find_required_companion(
-                &primary,
-                weights,
-                &["vae", "video_vae"],
-                &["vae", "video_vae"],
-                "video_vae",
-            )?;
-            let (avae_ck, avae_name) = find_required_companion(
-                &primary,
-                weights,
-                &["audio_vae"],
-                &["audio_vae"],
-                "audio_vae",
-            )?;
-            let (voc_ck, voc_name) = find_required_companion(
-                &primary,
-                weights,
-                &["vocoder"],
-                &["vocoder"],
-                "vocoder",
-            )?;
+            let companion = |names: &[&str], label: &str| {
+                find_required_companion(&primary, weights, names, names, label)
+            };
+            let (conn_ck, conn_name) = companion(&["connectors", "text_connectors"], "connectors")?;
+            let (up_ck, up_name) = companion(&["latent_upsampler", "upsampler"], "latent_upsampler")?;
+            let (vvae_ck, vvae_name) = companion(&["vae", "video_vae"], "video_vae")?;
+            let (avae_ck, avae_name) = companion(&["audio_vae"], "audio_vae")?;
+            let (voc_ck, voc_name) = companion(&["vocoder"], "vocoder")?;
 
-            let quant_policy = weights
-                .resource::<QuantPolicy>(QUANT_POLICY_RESOURCE_KEY)
-                .map(|p| (*p).clone())
-                .unwrap_or_else(QuantPolicy::auto);
+            let quant_policy = weights.quant_policy();
 
             let pipeline = load_ltx25_dit_pipeline(Arc::clone(&engine), weights, true)?;
 
@@ -2227,12 +2145,8 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let conn_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                conn_ck,
-                &conn_name,
-                quant_policy,
-            )?;
+            let conn_loader =
+                open_component_loader(&engine, &conn_ck, &conn_name, quant_policy)?;
             let connectors =
                 Ltx25TextConnectors::load(conn_cfg, &conn_loader).map_err(map_ltx_err)?;
 
@@ -2242,12 +2156,8 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let up_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                up_ck,
-                &up_name,
-                QuantPolicy::force_bf16(),
-            )?;
+            let up_loader =
+                open_component_loader(&engine, &up_ck, &up_name, QuantPolicy::force_bf16())?;
             let upsampler =
                 LTX2LatentUpsamplerModel::load(up_cfg, &up_loader).map_err(map_ltx_err)?;
 
@@ -2257,12 +2167,8 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let vvae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                vvae_ck,
-                &vvae_name,
-                QuantPolicy::force_bf16(),
-            )?;
+            let vvae_loader =
+                open_component_loader(&engine, &vvae_ck, &vvae_name, QuantPolicy::force_bf16())?;
             let video_vae =
                 AutoencoderKLLTX2Video::load(vvae_cfg, &vvae_loader).map_err(map_ltx_err)?;
 
@@ -2272,12 +2178,8 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let avae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                avae_ck,
-                &avae_name,
-                QuantPolicy::force_bf16(),
-            )?;
+            let avae_loader =
+                open_component_loader(&engine, &avae_ck, &avae_name, QuantPolicy::force_bf16())?;
             let audio_vae =
                 AutoencoderKLLTX2Audio::load(avae_cfg, &avae_loader).map_err(map_ltx_err)?;
 
@@ -2287,12 +2189,8 @@ impl Ltx25Session {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .map_err(map_ltx_err)?;
-            let voc_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                voc_ck,
-                &voc_name,
-                QuantPolicy::force_bf16(),
-            )?;
+            let voc_loader =
+                open_component_loader(&engine, &voc_ck, &voc_name, QuantPolicy::force_bf16())?;
             let vocoder = LTX2VocoderWithBWE::load(voc_cfg, &voc_loader).map_err(map_ltx_err)?;
 
             Ok(Self {
@@ -3203,7 +3101,7 @@ impl Ltx25Plugin {
                 }
                 let mut build = |f_eng: Arc<Engine>| -> Result<Box<dyn ModelSession>> {
                     let fw =
-                        build_ltx25_follower_weights(Arc::clone(&warm_primary), warm_qp.clone());
+                        WeightSlots::transformer_follower(Arc::clone(&warm_primary), warm_qp.clone());
                     Ltx25Plugin::new().load_follower_session(f_eng, &fw)
                 };
                 let mut prime_loras = |sess: &mut dyn ModelSession| -> Result<()> {

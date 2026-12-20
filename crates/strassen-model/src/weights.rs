@@ -158,6 +158,43 @@ impl WeightSlots {
         self
     }
 
+    /// Search named companions in caller priority order, then the embedded components.
+    pub fn find_component(
+        &self,
+        primary: &Arc<Checkpoint>,
+        slots: &[&str],
+        components: &[&str],
+    ) -> Option<(Arc<Checkpoint>, String)> {
+        slots
+            .iter()
+            .filter_map(|slot| self.checkpoint(slot))
+            .chain(std::iter::once(primary))
+            .find_map(|ck| {
+                components
+                    .iter()
+                    .copied()
+                    .find(|name| ck.header().component(name).is_some())
+                    .map(|name| (Arc::clone(ck), name.to_owned()))
+            })
+    }
+
+    pub fn quant_policy(&self) -> strassen::adapter::QuantPolicy {
+        self.resource::<strassen::adapter::QuantPolicy>(QUANT_POLICY_RESOURCE_KEY)
+            .map(|p| (*p).clone())
+            .unwrap_or_else(strassen::adapter::QuantPolicy::auto)
+    }
+
+    /// A follower only needs the transformer and the request's quantization policy.
+    pub fn transformer_follower(
+        checkpoint: Arc<Checkpoint>,
+        policy: strassen::adapter::QuantPolicy,
+    ) -> Self {
+        let mut weights = Self::new();
+        weights.insert_checkpoint("transformer", checkpoint, Some("transformer".into()));
+        weights.insert_resource(QUANT_POLICY_RESOURCE_KEY, Arc::new(policy));
+        weights
+    }
+
     /// Attach a checkpoint path placeholder (useful for offline tests or lazy slots).
     pub fn insert_path(&mut self, slot_name: impl Into<String>, path: PathBuf) -> &mut Self {
         let name = slot_name.into();
