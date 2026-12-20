@@ -134,13 +134,17 @@ impl ExecutionImpl {
     }
 }
 
-/// An immutable model revision includes the model name and revision. The execution
-/// implementation distinguishes decode mode, draft count and KV format.
+/// An immutable model revision includes the model name and revision. Any external
+/// draft checkpoint is bound by its immutable `draft_identity` (content SHA-256).
+/// The execution implementation distinguishes decode mode, draft count and KV format.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QualificationKey {
     pub model_revision: String,
     pub weight_encoding: String,
+    /// Immutable SHA-256 / content fingerprint of any external draft checkpoint (`--draft-model`).
+    #[serde(default)]
+    pub draft_identity: Option<String>,
     pub gpu_arch: String,
     pub os: TargetPlatform,
     pub memory_regime: MemoryRegime,
@@ -148,10 +152,11 @@ pub struct QualificationKey {
 }
 
 impl QualificationKey {
-    fn axes(&self) -> (&str, &str, &str, TargetPlatform, &str, (u8, usize, i32, bool)) {
+    fn axes(&self) -> (&str, &str, Option<&str>, &str, TargetPlatform, &str, (u8, usize, i32, bool)) {
         (
             &self.model_revision,
             &self.weight_encoding,
+            self.draft_identity.as_deref(),
             &self.gpu_arch,
             self.os,
             self.memory_regime.as_str(),
@@ -160,6 +165,11 @@ impl QualificationKey {
     }
 
     fn supported(&self) -> bool {
+        let draft_ok = self.draft_identity.as_deref().is_none_or(|id| {
+            !id.trim().is_empty()
+                && !id.starts_with("synthetic:")
+                && self.execution_impl.checkpoint_has_mtp
+        });
         matches!(
             self.os,
             TargetPlatform::LinuxCuda | TargetPlatform::WindowsCuda | TargetPlatform::MacOsMetal
@@ -169,6 +179,7 @@ impl QualificationKey {
                 .split_once('@')
                 .is_some_and(|(name, rev)| !name.trim().is_empty() && !rev.trim().is_empty())
             && !self.weight_encoding.trim().is_empty()
+            && draft_ok
             && !self.gpu_arch.trim().is_empty()
             && self.execution_impl.mode.draft_len() <= crate::MAX_MTP_DRAFT_STEPS
     }

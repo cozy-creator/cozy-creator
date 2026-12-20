@@ -10,11 +10,11 @@ use cozy_model_catalog::models::{qwen3, qwen3_5, qwen3_6, qwen4};
 use cozy_plugin_spec::{InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, StagedInputs, TextArtifact};
 use cozytensors::{Header, format::Component as CozyComponent};
 use serde_json::{Map, Value, json};
-use strassen::{DenoiseGeometry, Error, QuantLane, WeightLoader, adapter::{InferenceProfile, parse_lora_key}, ctx::StepCtx, engine::Engine, nn::has_ggml_ops, tokenizer::{EncodeOptions, Tokenizer}};
+use strassen::{DType, DenoiseGeometry, Error, WeightLoader, adapter::{InferenceProfile, parse_lora_key}, ctx::StepCtx, engine::Engine, nn::{add_in_place, copy_into, gelu_tanh, has_ggml_ops, mul, row_softmax_in_place, sigmoid_mul, silu, swiglu_split}, tokenizer::{EncodeOptions, Tokenizer}};
 use strassen_media::{image::decode_image_file_rgb, mux::Mp4Reader, resize::{RoundingMode, resize_lanczos3_rgb8}};
 use strassen_model::{ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult, RunCtx, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WarmSessionKeySpec, WeightSlots};
 use tensorfs::store::Checkpoint;
-use crate::{TokEnv, build_tok_env, validate_json_value, chat_format::{ENCODE_ONLY_GEMMA4_DETAIL, H3ImagePeAssets, PromptTextSegment, StopStreamBuffer, ThinkStreamFilter, format_chat_segments, is_encode_only_gemma4_unified, llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed, strip_thinking, tokenize_prompt_segments}, config::{LayerAttentionKind, LayerFfnKind, QwenArch, QwenLmConfig}, cuda_decode::{DecodeGenerateRequest, GgmlWeightBank, QwenDecodeSession}, kv_cache::{DeviceKvCache, KvCachePlan, KvDType}, lora::{COMPOSED_ADAPTER_GRAPH_ASSET, LlmLoraAdapter, LlmLoraSet}, model::QwenLmModel, moe_stream::{MemoryRegime, StreamedExpertRuntime}, mtp::MtpSpeculativeDecoder, state_machine::{DecodeStepMode, GrammarState, SamplingParams}, te_service::{DEFAULT_MEDIA_MARKER, LoadedVisionTower, load_vision_from_tensorfs_checkpoint, resolve_cozytensors_config_and_kv, select_llm_component}, tokenizer::{GgufValue, QwenTokenizer}, vision::{VisionPrefillInjection, VisionRgbImage, VisionTower, gemma4v::preprocess_gemma4v_images, preprocess_still_images}};
+use crate::{TokEnv, build_tok_env, validate_json_value, chat_format::{ENCODE_ONLY_GEMMA4_DETAIL, H3ImagePeAssets, PromptTextSegment, StopStreamBuffer, ThinkStreamFilter, filter_thinking_text, format_chat_segments, is_encode_only_gemma4_unified, llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed, tokenize_prompt_segments}, config::{LayerAttentionKind, LayerFfnKind, QwenArch}, cuda_decode::{DecodeGenerateRequest, DecodeGraphBuffers, GgmlWeightBank, QwenDecodeSession}, kv_cache::{DeviceKvCache, KvCachePlan, KvDType}, lora::{COMPOSED_ADAPTER_GRAPH_ASSET, LlmLoraAdapter, LlmLoraSet}, model::QwenLmModel, moe_stream::{MemoryRegime, StreamedExpertRuntime}, mtp::{MtpDisableReason, MtpSpeculativeDecoder}, state_machine::{DecodeStepMode, GrammarState, SamplingParams}, te_service::{DEFAULT_MEDIA_MARKER, LoadedVisionTower, load_vision_from_tensorfs_checkpoint, resolve_cozytensors_config_and_kv, select_llm_component}, tokenizer::{GgufValue, QwenTokenizer}, vision::{VisionPrefillInjection, VisionRgbImage, VisionTower, gemma4v::{Gemma4VisionConfig, preprocess_gemma4v_images}, preprocess_still_images, vision_config_from_cozy_component}};
 
 /// Default captioning question matching `qwen3` / `qwen3.5` / `qwen3.6` / `qwen4` packages.
 pub const DEFAULT_CAPTION_PROMPT: &str = "Say what this shows, in one or two plain sentences, for someone who can't see it: who or what it is and how it looks. Say only what you can see.";
@@ -43,7 +43,7 @@ pub fn looks_like_qwen_lm_component(header: &Header) -> bool {
 pub enum NativeLlmResponseKind { AskTexts, SingleText }
 impl NativeLlmResponseKind { pub const fn as_str(self) -> &'static str { match self { Self::AskTexts => "ask_texts", Self::SingleText => "single_text" } } }
 
-#[derive(Clone, Debug, PartialEq, Eq)] struct MediaRef { raw: String, field_key: String, resolved: Option<PathBuf> }
+#[derive(Clone, Debug, PartialEq, Eq)] struct MediaRef { raw: String, field_key: String, resolved: Option<PathBuf>, dims: Option<(u32, u32)> }
 #[derive(Clone, Debug, PartialEq, Eq)] enum NamedRef { Image { name: String, asset: MediaRef }, Video { name: String, asset: MediaRef } }
 #[derive(Clone, Debug, PartialEq, Eq)] struct LlmTurn { text: String, images: Vec<MediaRef>, videos: Vec<MediaRef>, refs: Vec<NamedRef> }
 #[derive(Clone, Debug, Default, PartialEq)] struct VideoParams { fps: Option<f64>, min_frames: Option<usize>, max_frames: Option<usize>, max_edge: Option<u32>, video_end: Option<f64> }
@@ -71,7 +71,7 @@ fn parse_media_ref(val: &Value, key: &str) -> ModelResult<MediaRef> {
     let lc = raw.to_ascii_lowercase();
     if lc.starts_with("data:") { return Err(bad(format!("`{key}` does not accept inline data URIs; stage media via Invoke.inputs"))); }
     if raw.is_empty() || raw.len() > 256 || raw.bytes().any(|b| b == 0 || b.is_ascii_control()) || ["file:", "http://", "https://", "blob:"].iter().any(|p| lc.starts_with(p)) || raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.starts_with('~') { return Err(bad(format!("`{key}` must be a staged media ref id"))); }
-    Ok(MediaRef { raw: raw.to_owned(), field_key: key.to_owned(), resolved: None })
+    Ok(MediaRef { raw: raw.to_owned(), field_key: key.to_owned(), resolved: None, dims: None })
 }
 fn parse_media_list(val: Option<&Value>, pfx: &str) -> ModelResult<Vec<MediaRef>> {
     let Some(v) = val.filter(|v| !v.is_null()) else { return Ok(Vec::new()); };
@@ -154,12 +154,33 @@ impl NativeLlmRequest {
         Ok(Self { entrypoint: ep, response_kind, turns, system, thinking, is_qwen4, reasoning_effort, max_tokens, temperature, top_p, top_k, presence_penalty, seed, stop, video, n_ctx, schema })
     }
     pub fn turn_count(&self) -> usize { self.turns.len() }
+    /// Derive honest Stage-1 dry-run [`DenoiseGeometry`] from prompt text, `max_tokens`, `n_ctx`, and media.
+    pub fn plan_geometry(&self) -> DenoiseGeometry {
+        let (mut best_toks, mut best_vis, def_edge, def_vf) = (0usize, (0u32, 0u32, 0u32, 0u32), self.video.max_edge.unwrap_or(1024).min(MAX_EDGE), self.video.max_frames.unwrap_or(8).max(1) as u32);
+        for t in &self.turns {
+            let (mut ni, mut nv, mut mw, mut mh) = (t.images.len() as u32, t.videos.len() as u32, 0u32, 0u32);
+            let mut obs = |a: &MediaRef| { if let Some((w, h)) = a.dims { mw = mw.max(w.min(def_edge)); mh = mh.max(h.min(def_edge)); } };
+            t.images.iter().chain(&t.videos).for_each(&mut obs);
+            for r in &t.refs { match r { NamedRef::Image { asset, .. } => { ni += 1; obs(asset); } NamedRef::Video { asset, .. } => { nv += 1; obs(asset); } } }
+            let frames = ni.saturating_add(nv.saturating_mul(def_vf));
+            let (w, h, vt) = if frames > 0 {
+                let (w, h) = (if mw > 0 { mw } else { def_edge }, if mh > 0 { mh } else { def_edge });
+                (w, h, ((w.div_ceil(28).max(1) as u64) * (h.div_ceil(28).max(1) as u64) * frames as u64).clamp(1, u32::MAX as u64) as u32)
+            } else { (0, 0, 0) };
+            let est = self.system.len().saturating_add(t.text.len()).div_ceil(3).max(1) + 64;
+            best_toks = best_toks.max((est + vt as usize + self.max_tokens as usize + 64).max(self.n_ctx.unwrap_or(0) as usize));
+            if vt > best_vis.3 || (vt == best_vis.3 && frames > best_vis.2) { best_vis = (w, h, frames, vt); }
+        }
+        DenoiseGeometry::new(best_vis.0, best_vis.1, best_vis.2, 1, best_toks.clamp(1, u32::MAX as usize) as u32, best_vis.3)
+    }
     fn resolve_staged(&mut self, staged: &StagedInputs) -> ModelResult<()> {
         let res = |a: &mut MediaRef, kind: MediaKind| -> ModelResult<()> {
             if a.resolved.is_some() { return Ok(()); }
             let e = staged.get(&a.field_key).or_else(|| staged.get(&a.raw)).ok_or_else(|| bad(format!("unresolved staged {} `{}`", kind.as_str(), a.raw)))?;
             if e.kind != kind { return Err(bad(format!("staged `{}` kind mismatch", a.raw))); }
-            a.resolved = Some(e.path().ok_or_else(|| bad(format!("staged `{}` missing path", a.raw)))?.to_path_buf()); Ok(())
+            a.resolved = Some(e.path().ok_or_else(|| bad(format!("staged `{}` missing path", a.raw)))?.to_path_buf());
+            if let (Some(w), Some(h)) = (e.width, e.height) && w > 0 && h > 0 { a.dims = Some((w, h)); }
+            Ok(())
         };
         for t in &mut self.turns {
             t.images.iter_mut().try_for_each(|a| res(a, MediaKind::Image))?;
@@ -213,19 +234,36 @@ pub struct NativeLlmSession {
     model: Arc<QwenLmModel>, bank: Option<Arc<GgmlWeightBank>>, tokenizer: QwenTokenizer, add_bos: bool,
     tok_env: OnceLock<TokEnv>, vision: Option<LoadedVisionTower>, h3_pe_assets: Option<H3ImagePeAssets>,
     default_system_prompt: Option<String>, streamed_runtime: Option<StreamedExpertRuntime>,
-    mtp_decoder: Option<MtpSpeculativeDecoder>, memory_regime: MemoryRegime,
+    mtp_decoder: Option<MtpSpeculativeDecoder>, mtp_downgrade_reason: Option<String>, memory_regime: MemoryRegime,
     decode_session: Option<QwenDecodeSession>, lora: Option<Arc<LlmLoraSet>>, active_adapter_keys: Vec<(String, String)>,
 }
 impl std::fmt::Debug for NativeLlmSession {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("NativeLlmSession").field("arch", &self.model.config.arch).field("regime", &self.memory_regime).finish() }
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_struct("NativeLlmSession").field("arch", &self.model.config.arch).field("regime", &self.memory_regime).field("mtp_downgrade_reason", &self.mtp_downgrade_reason).finish() }
+}
+
+fn init_mtp_with_explicit_downgrade(model: &QwenLmModel, bank: Option<&GgmlWeightBank>, steps: usize, regime: MemoryRegime) -> (Option<MtpSpeculativeDecoder>, Option<String>) {
+    match MtpSpeculativeDecoder::new(model, bank, steps, regime) {
+        Ok(dec) if dec.is_enabled() => (Some(dec), None),
+        Ok(dec) => {
+            let reason = match dec.disabled_reason() {
+                Some(MtpDisableReason::DisabledForStreamedExperts) => { tracing::warn!(arch = ?model.config.arch, regime = %regime.as_str(), steps, reason = "disabled_for_streamed_experts", "MTP downgraded"); "disabled_for_streamed_experts".into() }
+                Some(MtpDisableReason::NoMtpWeightsInCheckpoint) => { if model.config.mtp.is_some() { tracing::warn!(arch = ?model.config.arch, regime = %regime.as_str(), steps, reason = "no_mtp_weights_in_checkpoint", "MTP config present without weights; downgraded"); } "no_mtp_weights_in_checkpoint".into() }
+                Some(MtpDisableReason::RequestedZeroSteps) => "requested_zero_steps".into(),
+                None => { tracing::warn!(arch = ?model.config.arch, regime = %regime.as_str(), steps, "MTP inactive; downgraded"); "mtp_inactive".into() }
+            };
+            (None, Some(reason))
+        }
+        Err(err) => { tracing::warn!(arch = ?model.config.arch, regime = %regime.as_str(), steps, error = %err, "MTP init failed; downgrading to undrafted decode"); (None, Some(format!("init_error: {err}"))) }
+    }
 }
 
 impl NativeLlmSession {
     pub fn from_parts(engine: Arc<Engine>, model: Arc<QwenLmModel>, bank: Option<Arc<GgmlWeightBank>>, tokenizer: QwenTokenizer, add_bos: bool) -> Self {
-        Self { engine, checkpoint: None, primary_sha256: String::new(), component_name: "model".into(), model, bank, tokenizer, add_bos, tok_env: OnceLock::new(), vision: None, h3_pe_assets: None, default_system_prompt: None, streamed_runtime: None, mtp_decoder: None, memory_regime: MemoryRegime::Resident, decode_session: None, lora: None, active_adapter_keys: Vec::new() }
+        Self { engine, checkpoint: None, primary_sha256: String::new(), component_name: "model".into(), model, bank, tokenizer, add_bos, tok_env: OnceLock::new(), vision: None, h3_pe_assets: None, default_system_prompt: None, streamed_runtime: None, mtp_decoder: None, mtp_downgrade_reason: None, memory_regime: MemoryRegime::Resident, decode_session: None, lora: None, active_adapter_keys: Vec::new() }
     }
     #[inline] pub fn is_vision_loaded(&self) -> bool { self.vision.is_some() }
     #[inline] pub fn memory_regime(&self) -> MemoryRegime { self.memory_regime }
+    #[inline] pub fn mtp_downgrade_reason(&self) -> Option<&str> { self.mtp_downgrade_reason.as_deref() }
 
     /// Load a warm [`NativeLlmSession`] from the primary checkpoint bound in `weights`.
     pub fn load_from_weights(engine: Arc<Engine>, weights: &WeightSlots) -> ModelResult<Self> {
@@ -250,8 +288,8 @@ impl NativeLlmSession {
         for (i, l) in model.layers.iter_mut().enumerate() { if l.layer_scalar.is_none() { l.layer_scalar = bank.layer_scalar(i); } }
         if has_ggml_ops(&ctx) { let _ = bank.fuse_qkv_projections(&ctx, &model.config)?; }
         let streamed_runtime = host_experts.map(|s| StreamedExpertRuntime::new(&ctx, plan.clone(), s)).transpose()?;
-        let mtp_decoder = MtpSpeculativeDecoder::new(&model, Some(&bank), 2, plan.regime).ok().filter(MtpSpeculativeDecoder::is_enabled);
-        Ok(Self { engine, checkpoint: Some(Arc::clone(ckpt)), primary_sha256: ckpt.id().sha256.clone(), component_name: comp.name.clone(), model: Arc::new(model), bank: Some(Arc::new(bank)), tokenizer, add_bos, tok_env: OnceLock::new(), vision: None, h3_pe_assets: H3ImagePeAssets::load(ckpt), default_system_prompt: load_checkpoint_system_prompt(ckpt), streamed_runtime, mtp_decoder, memory_regime: plan.regime, decode_session: None, lora: None, active_adapter_keys: Vec::new() })
+        let (mtp_decoder, mtp_downgrade_reason) = init_mtp_with_explicit_downgrade(&model, Some(&bank), 2, plan.regime);
+        Ok(Self { engine, checkpoint: Some(Arc::clone(ckpt)), primary_sha256: ckpt.id().sha256.clone(), component_name: comp.name.clone(), model: Arc::new(model), bank: Some(Arc::new(bank)), tokenizer, add_bos, tok_env: OnceLock::new(), vision: None, h3_pe_assets: H3ImagePeAssets::load(ckpt), default_system_prompt: load_checkpoint_system_prompt(ckpt), streamed_runtime, mtp_decoder, mtp_downgrade_reason, memory_regime: plan.regime, decode_session: None, lora: None, active_adapter_keys: Vec::new() })
     }
 
     fn sync_adapters(&mut self, ctx: &StepCtx, weights: &WeightSlots) -> ModelResult<()> {
@@ -290,6 +328,7 @@ impl NativeLlmSession {
         self.sync_adapters(step_ctx, weights)?;
         let (mut artifacts, mut texts) = (Vec::with_capacity(req.turns.len()), Vec::with_capacity(req.turns.len()));
         let (mut p_sum, mut c_sum, mut pf_ms, mut dc_ms, mut tot_ms, mut ttft0) = (0u32, 0u32, 0.0, 0.0, 0.0, 0.0);
+        let (mut first_int0, mut first_vis0, mut final_tok0, mut replays_sum, mut readback_sum) = (None, None, 0.0, 0u64, 0u64);
         let (mut last_finish, eos_ids, primary_eos) = ("stop".to_owned(), self.tokenizer.eos_token_ids().to_vec(), primary_eos_id(&self.tokenizer, self.model.config.arch));
         for (idx, turn) in req.turns.iter().enumerate() {
             if cancel.load(Ordering::Acquire) { return Err(ModelError::Cancelled); }
@@ -305,26 +344,28 @@ impl NativeLlmSession {
                 sampling: SamplingParams { temperature: if req.temperature < 1e-3 { 0.0 } else { req.temperature }, top_k: req.top_k.map_or(0, |k| k as usize), top_p: req.top_p, presence_penalty: req.presence_penalty.unwrap_or(0.0), frequency_penalty: 0.0, seed: u64::from(sanitize_llm_seed(req.seed.wrapping_add(idx as u32))) },
             };
             let (df, di) = match req.response_kind { NativeLlmResponseKind::AskTexts => ("texts", (idx + 1) as u32), NativeLlmResponseKind::SingleText => ("text", 0u32) };
-            let (mut sbuf, mut tfilt, mut raw, mut n_gen) = (StopStreamBuffer::new(&req.stop), ThinkStreamFilter::new(req.entrypoint != "generate" && req.thinking), String::new(), 0u32);
-            let (mut hit_eos, mut hit_stop, mut cancelled, mut first_tok) = (false, false, false, None);
-            let mut emit = |c: &str| { if !c.is_empty() { raw.push_str(c); let v = tfilt.push(c); if !v.is_empty() && let Some(s) = on_delta.as_deref_mut() { s(df, di, &v); } } };
+            let (mut sbuf, mut tfilt, mut raw, mut n_gen) = (StopStreamBuffer::new(&req.stop), (req.entrypoint != "generate").then(|| ThinkStreamFilter::new(req.thinking)), String::new(), 0u32);
+            let (mut hit_eos, mut hit_stop, mut cancelled, mut first_int, mut first_vis) = (false, false, false, None, None);
+            let mut emit_vis = |v: &str| { if !v.is_empty() { first_vis.get_or_insert_with(Instant::now); if let Some(s) = on_delta.as_deref_mut() { s(df, di, v); } } };
+            let mut emit = |c: &str| { if !c.is_empty() { raw.push_str(c); match tfilt.as_mut() { Some(f) => { let v = f.push(c); emit_vis(&v); } None => emit_vis(c) } } };
             let out = self.decode_session.as_mut().expect("decode session").generate_streaming(step_ctx, &self.model, self.bank.as_deref(), &ids, vis.as_ref(), self.streamed_runtime.as_mut(), if use_mtp { self.mtp_decoder.as_mut() } else { None }, &gen_req, |tok| {
                 if cancel.load(Ordering::Acquire) { cancelled = true; return Ok(false); }
+                first_int.get_or_insert_with(Instant::now);
                 if eos_ids.contains(&tok) { hit_eos = true; return Ok(false); }
-                if first_tok.is_none() { first_tok = Some(Instant::now()); }
                 n_gen = n_gen.saturating_add(1);
                 let bytes = token_piece_bytes(&self.tokenizer, tok);
                 if !bytes.is_empty() { let (chunk, stopped) = sbuf.push_bytes(&bytes); emit(&chunk); if stopped { hit_stop = true; return Ok(false); } }
                 Ok(true)
             })?;
-            emit(&sbuf.finish()); let _ = tfilt.finish();
+            emit(&sbuf.finish());
+            if let Some(f) = tfilt.as_mut() { let tail = f.finish(); emit_vis(&tail); }
             if cancelled { return Err(ModelError::Cancelled); }
             let final_text = if req.entrypoint == "generate" { raw } else { postprocess_vlm(req.thinking, &raw) };
             let reason = if hit_eos || out.stopped_on_eos || hit_stop { "stop" } else { "length" }.to_owned();
-            let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let ttft = first_tok.map_or(ms, |t| t.duration_since(t0).as_secs_f64() * 1000.0);
-            if idx == 0 { ttft0 = ttft; }
-            pf_ms += ttft; dc_ms += (ms - ttft).max(0.0); tot_ms += ms; p_sum = p_sum.saturating_add(ids.len() as u32); c_sum = c_sum.saturating_add(n_gen); last_finish = reason.clone();
+            let (ms, fi_ms, fv_ms) = (t0.elapsed().as_secs_f64() * 1000.0, first_int.map(|t| t.duration_since(t0).as_secs_f64() * 1000.0), first_vis.map(|t| t.duration_since(t0).as_secs_f64() * 1000.0));
+            if idx == 0 { ttft0 = fv_ms.or(fi_ms).unwrap_or(ms); first_int0 = fi_ms; first_vis0 = fv_ms; final_tok0 = ms; }
+            replays_sum = replays_sum.saturating_add(out.graph_replays); readback_sum = readback_sum.saturating_add(out.host_readback_bytes);
+            pf_ms += fi_ms.unwrap_or(ms); dc_ms += (ms - fi_ms.unwrap_or(ms)).max(0.0); tot_ms += ms; p_sum = p_sum.saturating_add(ids.len() as u32); c_sum = c_sum.saturating_add(n_gen); last_finish = reason.clone();
             texts.push(final_text.clone());
             artifacts.push(OutputArtifact::Text(TextArtifact { text: final_text, finish_reason: Some(reason), prompt_tokens: Some(ids.len() as u32), completion_tokens: Some(n_gen) }));
         }
@@ -337,10 +378,13 @@ impl NativeLlmSession {
             if req.response_kind == NativeLlmResponseKind::AskTexts { if vals.len() == 1 { extra.insert("json".into(), vals[0].clone()); } extra.insert("jsons".into(), Value::Array(vals)); }
             else if let Some(first) = vals.into_iter().next() { extra.insert("json".into(), first); }
         }
+        let mtp_active = self.mtp_decoder.as_ref().is_some_and(MtpSpeculativeDecoder::is_enabled);
+        let mtp_steps = self.mtp_decoder.as_ref().map_or(0, MtpSpeculativeDecoder::active_steps);
         extra.extend([
             ("response_kind".into(), json!(req.response_kind.as_str())), ("finish_reason".into(), json!(last_finish)),
             ("usage".into(), json!({"prompt_tokens": p_sum, "completion_tokens": c_sum, "total_tokens": p_sum + c_sum})),
-            ("timing".into(), json!({"ttft_ms": ttft0, "prefill_ms": pf_ms, "decode_ms": dc_ms, "total_ms": tot_ms, "prompt_tok_per_s": if pf_ms > 0.0 { f64::from(p_sum) / (pf_ms / 1000.0) } else { 0.0 }, "decode_tok_per_s": if dc_ms > 0.0 { f64::from(c_sum) / (dc_ms / 1000.0) } else { 0.0 }})),
+            ("mtp".into(), json!({"enabled": mtp_active, "active_steps": mtp_steps, "downgrade_reason": self.mtp_downgrade_reason})),
+            ("timing".into(), json!({"ttft_ms": ttft0, "first_internal_token_ms": first_int0, "first_visible_delta_ms": first_vis0, "final_token_ms": final_tok0, "prefill_ms": pf_ms, "decode_ms": dc_ms, "total_ms": tot_ms, "prompt_tok_per_s": if pf_ms > 0.0 { f64::from(p_sum) / (pf_ms / 1000.0) } else { 0.0 }, "decode_tok_per_s": if dc_ms > 0.0 { f64::from(c_sum) / (dc_ms / 1000.0) } else { 0.0 }, "graph_replays": replays_sum, "host_readback_bytes": readback_sum})),
         ]);
         Ok((ModelOutput::Multi { artifacts }, extra, self.engine.mem_info().map_or(0, |(u, _)| u)))
     }
@@ -436,9 +480,17 @@ impl ModelPlugin for NativeLlmPlugin {
     fn prepare(&self, ep: &str, payload: Value, meta: &PrepareMeta) -> ModelResult<PreparedInvocation> {
         if meta.encode_only { return Err(bad(format!("encode_only_checkpoint: {ENCODE_ONLY_GEMMA4_DETAIL}"))); }
         let r = NativeLlmRequest::from_payload(&meta.application, ep, &payload)?;
-        Ok(PreparedInvocation::new(r.entrypoint.clone(), r))
+        let geom = r.plan_geometry();
+        let mut prep = PreparedInvocation::new(r.entrypoint.clone(), r);
+        prep.geometry = Some(geom);
+        Ok(prep)
     }
-    fn resolve_staged_prepared(&self, p: &mut PreparedInvocation, s: &StagedInputs) -> ModelResult<()> { p.request_mut::<NativeLlmRequest>()?.resolve_staged(s) }
+    fn resolve_staged_prepared(&self, p: &mut PreparedInvocation, s: &StagedInputs) -> ModelResult<()> {
+        let req = p.request_mut::<NativeLlmRequest>()?;
+        req.resolve_staged(s)?;
+        p.geometry = Some(req.plan_geometry());
+        Ok(())
+    }
     fn run_prepared(&self, ctx: &mut RunCtx<'_>, p: PreparedInvocation) -> ModelResult<ModelOutput> { self.run_prepared_with_sink(ctx, p, None) }
     fn run(&self, ctx: &mut RunCtx<'_>, inp: Self::Inputs) -> ModelResult<ModelOutput> {
         let mut staged = ctx.staged_inputs().clone();
@@ -451,17 +503,84 @@ impl ModelPlugin for NativeLlmPlugin {
         self.run_prepared(ctx, prep)
     }
     fn dry_run_step(&self, ctx: &mut StepCtx, geom: &DenoiseGeometry, weights: &WeightSlots) -> ModelResult<()> {
-        let raw = primary_checkpoint(weights).ok().and_then(|ck| select_llm_component(ck, weights.component_name("model")).ok().and_then(|c| resolve_cozytensors_config_and_kv(ck, c, true).ok()).map(|(cfg, _)| cfg)).unwrap_or_else(|| QwenLmConfig::tiny_for_arch(QwenArch::Qwen3));
-        let seq = (geom.text_tokens as usize).clamp(1, 256);
-        let _kv = DeviceKvCache::allocate(ctx, KvCachePlan::from_config(&raw, KvDType::F16, seq.max(64), 1, 1)?)?;
-        let (nl, inter) = (raw.num_hidden_layers.max(1), raw.intermediate_size.max(raw.hidden_size));
-        let mut c = QwenLmConfig { vocab_size: raw.vocab_size, hidden_size: raw.hidden_size, num_hidden_layers: nl, num_attention_heads: raw.num_attention_heads, num_key_value_heads: raw.num_key_value_heads, head_dim: raw.head_dim, intermediate_size: inter, rms_norm_eps: raw.rms_norm_eps, rope_theta: raw.rope_theta, max_position_embeddings: raw.max_position_embeddings.max(64), ..QwenLmConfig::tiny_for_arch(QwenArch::Qwen3) };
-        c.layer_attention = vec![LayerAttentionKind::FullAttention { head_dim: raw.head_dim, num_kv_heads: raw.num_key_value_heads, sliding_window: None, rope_theta: raw.rope_theta, rotary_dim: raw.head_dim, proportional_rope: false, shared_kv_source_layer: None }; nl];
-        c.layer_ffn = vec![LayerFfnKind::DenseSwiGlu { intermediate_size: inter }; nl];
-        let model = QwenLmModel::load(c, &WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0))?;
-        let h = model.forward_prefill_with_vision(ctx, &(0..seq).map(|i| (i % model.config.vocab_size.max(1)) as u32).collect::<Vec<_>>(), None)?;
-        let _ = model.lm_head_forward(ctx, &model.final_norm.forward(ctx, &h)?)?; Ok(())
+        let ck = primary_checkpoint(weights)?;
+        if is_encode_only_gemma4_unified(ck) { return Err(bad(format!("encode_only_checkpoint: {ENCODE_ONLY_GEMMA4_DETAIL}"))); }
+        let comp = select_llm_component(ck, weights.component_name("model"))?;
+        let (cfg, _) = resolve_cozytensors_config_and_kv(ck, comp, true)?;
+        cfg.validate()?;
+        let seq = geom.text_tokens as usize;
+        if seq == 0 || seq > cfg.max_position_embeddings { return Err(bad(format!("invalid dry-run context {seq} for max_position_embeddings {}", cfg.max_position_embeddings))); }
+        let kv_plan = KvCachePlan::from_config(&cfg, KvDType::F16, seq, 1, 1)?;
+        let (_kv, _bufs) = (DeviceKvCache::allocate(ctx, kv_plan.clone())?, DecodeGraphBuffers::allocate(ctx, &cfg, &kv_plan, 1)?);
+        let qwen_vis = cfg.vision.clone().or_else(|| vision_config_from_cozy_component(comp).ok()).or_else(|| ck.header().components().iter().find_map(|c| vision_config_from_cozy_component(c).ok()));
+        let gemma_vis = resolve_dry_run_gemma4_vision(ck, comp);
+        let has_vis = qwen_vis.is_some() || gemma_vis.is_some();
+        if geom.reference_tokens > 0 && !has_vis { return Err(bad("multimodal dry-run requested for text-only checkpoint without vision tower config")); }
+        if geom.reference_tokens > 0 || (geom.frames > 0 && geom.width > 0 && geom.height > 0 && has_vis) { record_vision_dry_run(ctx, geom, qwen_vis.as_ref(), gemma_vis.as_ref())?; }
+        let (d, hc) = (cfg.hidden_size, cfg.hyper_connection_count.max(1));
+        let mut hidden = ctx.alloc([seq, hc * d], DType::F32)?;
+        for (attn, ffn) in cfg.layer_attention.iter().zip(&cfg.layer_ffn) {
+            ctx.scope(|s| {
+                match *attn {
+                    LayerAttentionKind::FullAttention { head_dim, num_kv_heads, .. } => {
+                        let (qd, kvd) = (cfg.num_attention_heads * head_dim, num_kv_heads * head_dim);
+                        let (q, k, v, mut ao, mut kt) = (s.alloc([seq, qd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?, s.alloc([seq, qd], DType::F32)?, s.alloc([seq, kvd], DType::F32)?);
+                        copy_into(s, &q, &mut ao)?; copy_into(s, &k, &mut kt)?; add_in_place(s, &mut kt, &v)?;
+                        if cfg.output_gated_attention { let g = s.alloc([seq, qd], DType::F32)?; let _ = sigmoid_mul(s, &ao, &g)?; }
+                    }
+                    LayerAttentionKind::GatedDeltaNet { num_k_heads, num_v_heads, key_head_dim, value_head_dim, .. } => {
+                        let _ = silu(s, &s.alloc([seq, 2 * num_k_heads * key_head_dim + num_v_heads * value_head_dim], DType::F32)?)?;
+                        let (gs, mut go) = (s.alloc([num_v_heads, key_head_dim, value_head_dim], DType::F32)?, s.alloc([num_v_heads, key_head_dim, value_head_dim], DType::F32)?);
+                        copy_into(s, &gs, &mut go)?;
+                    }
+                    LayerAttentionKind::QsaSparseAttention { head_dim, num_kv_heads, indexer_dim, pool_size, .. } => {
+                        let (q, mut ao) = (s.alloc([seq, cfg.num_attention_heads * head_dim], DType::F32)?, s.alloc([seq, cfg.num_attention_heads * head_dim], DType::F32)?); copy_into(s, &q, &mut ao)?;
+                        let mut scores = s.alloc([seq, seq.div_ceil(pool_size.max(1)).max(1)], DType::F32)?; row_softmax_in_place(s, &mut scores)?;
+                        let (ik, mut it) = (s.alloc([seq, indexer_dim.max(num_kv_heads * head_dim)], DType::F32)?, s.alloc([seq, indexer_dim.max(num_kv_heads * head_dim)], DType::F32)?); copy_into(s, &ik, &mut it)?;
+                    }
+                }
+                match *ffn {
+                    LayerFfnKind::DenseSwiGlu { intermediate_size: i } => { let _ = swiglu_split(s, &s.alloc([seq, i], DType::F32)?, &s.alloc([seq, i], DType::F32)?)?; }
+                    LayerFfnKind::DenseGeGlu { intermediate_size: i } => { let a = gelu_tanh(s, &s.alloc([seq, i], DType::F32)?)?; let _ = mul(s, &a, &s.alloc([seq, i], DType::F32)?)?; }
+                    LayerFfnKind::MoeSwiGlu { num_experts, top_k, expert_intermediate_size: ei, shared_expert_intermediate_size } => {
+                        let mut router = s.alloc([seq, num_experts], DType::F32)?; row_softmax_in_place(s, &mut router)?;
+                        let rows = seq.saturating_mul(top_k.max(1));
+                        let (ri, mut ro) = (s.alloc([rows, d], DType::F32)?, s.alloc([rows, d], DType::F32)?); copy_into(s, &ri, &mut ro)?;
+                        let _ = swiglu_split(s, &s.alloc([rows, ei], DType::F32)?, &s.alloc([rows, ei], DType::F32)?)?;
+                        if let Some(sh) = shared_expert_intermediate_size { let _ = swiglu_split(s, &s.alloc([seq, sh], DType::F32)?, &s.alloc([seq, sh], DType::F32)?)?; }
+                    }
+                }
+                let mut delta = s.alloc([seq, hc * d], DType::F32)?; copy_into(s, &hidden, &mut delta)?; add_in_place(s, &mut hidden, &delta)
+            })?;
+        }
+        ctx.scope(|s| { let mut lo = s.alloc([1, cfg.vocab_size], DType::F32)?; copy_into(s, &s.alloc([1, cfg.vocab_size], DType::F32)?, &mut lo) })?;
+        Ok(())
     }
+}
+
+fn resolve_dry_run_gemma4_vision(ck: &Checkpoint, comp: &CozyComponent) -> Option<Gemma4VisionConfig> {
+    let parse = |c: &CozyComponent| Gemma4VisionConfig::from_cozytensors_config(&c.config.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), Some(70), false, false).ok();
+    parse(comp).or_else(|| ck.header().components().iter().find_map(parse))
+}
+
+fn record_vision_dry_run(ctx: &StepCtx, geom: &DenoiseGeometry, qv: Option<&crate::config::VisionTowerConfig>, gv: Option<&Gemma4VisionConfig>) -> ModelResult<()> {
+    let (n_patches, patch_in, vh, vinter, merged, out_h, geglu) = if let Some(v) = qv {
+        let (f, ps, m) = (geom.frames.max(1) as usize, v.patch_size.max(1), v.spatial_merge_size.max(1));
+        let np = (f.div_ceil(v.temporal_patch_size.max(1)) * ((geom.height as usize).max(ps * m) / ps) * ((geom.width as usize).max(ps * m) / ps)).max((geom.reference_tokens as usize) * m * m).max(m * m);
+        (np, v.patch_in_features(), v.hidden_size, v.intermediate_size, np.div_ceil(m * m).max(1), v.out_hidden_size, false)
+    } else if let Some(g) = gv {
+        let (f, ps, p) = (geom.frames.max(1) as usize, g.patch_size.max(1), g.pooling_kernel_size.max(1));
+        let np = (f * ((geom.height as usize).max(ps) / ps) * ((geom.width as usize).max(ps) / ps)).max((geom.reference_tokens as usize) * p * p).max(p * p);
+        (np, g.patch_in_features(), g.hidden_size, g.intermediate_size, np.div_ceil(p * p).max(1), g.out_hidden_size, true)
+    } else { return Ok(()); };
+    ctx.scope(|s| {
+        let (pa, mut pb) = (s.alloc([n_patches, patch_in], DType::F32)?, s.alloc([n_patches, patch_in], DType::F32)?); copy_into(s, &pa, &mut pb)?;
+        let (qa, mut qb) = (s.alloc([n_patches, 3 * vh], DType::F32)?, s.alloc([n_patches, 3 * vh], DType::F32)?); copy_into(s, &qa, &mut qb)?;
+        if geglu { let (g, u) = (s.alloc([n_patches, vinter], DType::F32)?, s.alloc([n_patches, vinter], DType::F32)?); let a = gelu_tanh(s, &g)?; let _ = mul(s, &a, &u)?; }
+        else { let m = s.alloc([n_patches, vinter], DType::F32)?; let _ = gelu_tanh(s, &m)?; }
+        let (po, mut pc) = (s.alloc([merged, out_h], DType::F32)?, s.alloc([merged, out_h], DType::F32)?); copy_into(s, &po, &mut pc)
+    })?;
+    Ok(())
 }
 
 fn primary_checkpoint(w: &WeightSlots) -> ModelResult<&Arc<Checkpoint>> { w.checkpoint("model").or_else(|| w.checkpoint("llm")).or_else(|| w.checkpoint("text_encoder")).ok_or_else(|| ModelError::Weights("required checkpoint slot `model` is not bound".into())) }
@@ -475,8 +594,8 @@ fn load_qwen_tokenizer(ck: &Checkpoint, comp: &CozyComponent, arch: QwenArch, kv
     Err(ModelError::Weights(format!("component `{}` missing tokenizer.json and GGUF tokenizer metadata", comp.name)))
 }
 fn primary_eos_id(tok: &QwenTokenizer, arch: QwenArch) -> Option<u32> { (if arch == QwenArch::Gemma4 { &["<turn|>", "<eos>"][..] } else { &["<|im_end|>", "<|endoftext|>"][..] }).iter().find_map(|t| tok.token_to_id(t)).or_else(|| tok.eos_token_id()) }
-fn token_piece_bytes(tok: &QwenTokenizer, id: u32) -> Vec<u8> { let inner = tok.inner(); if inner.is_special_token(id) && !inner.id_to_token(id).is_some_and(|s| matches!(s, "<think>" | "</think>" | "<|channel>" | "<channel|>")) { Vec::new() } else { inner.decode_token_bytes(id).unwrap_or_default() } }
-fn postprocess_vlm(thinking: bool, raw: &str) -> String { if !thinking { if ["<think>", "</think>", "<|channel>thought", "<channel|>"].iter().any(|t| raw.contains(t)) { strip_thinking(raw).to_owned() } else { raw.to_owned() } } else if raw.contains("</think>") || raw.contains("<channel|>") { strip_thinking(raw).to_owned() } else { String::new() } }
+fn token_piece_bytes(tok: &QwenTokenizer, id: u32) -> Vec<u8> { let inner = tok.inner(); if inner.is_special_token(id) && !inner.id_to_token(id).is_some_and(|s| matches!(s, "<think>" | "</think>" | "<|channel>" | "<channel|>" | "<|thought|>" | "<|/thought|>" | "<unused94>" | "<unused95>")) { Vec::new() } else { inner.decode_token_bytes(id).unwrap_or_default() } }
+fn postprocess_vlm(thinking: bool, raw: &str) -> String { filter_thinking_text(thinking, raw) }
 fn fit_resize(rgb: Vec<u8>, w: u32, h: u32, lim: u32, step: u32) -> ModelResult<VisionRgbImage> {
     let m = w.max(h);
     let (mut dw, mut dh) = if m <= lim || m == 0 { (w, h) } else { let s = f64::from(lim) / f64::from(m); ((f64::from(w) * s).round().max(1.0) as u32, (f64::from(h) * s).round().max(1.0) as u32) };
@@ -515,6 +634,7 @@ fn tokenize_with_media(tok: &Tokenizer, segs: &[PromptTextSegment], add_bos: boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::QwenLmConfig;
     use cozytensors::format::{Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor};
     use strassen::SmArch; use strassen_model::LocalRunHarness; use tensorfs::store::{ReadOnlyStore, StoreWriter};
     fn meta(app: &str) -> PrepareMeta { PrepareMeta { application: app.into(), ..PrepareMeta::default() } }
@@ -578,24 +698,92 @@ mod tests {
     }
     #[test] fn synthetic_cpu_e2e_dry_run_streaming_and_schema_validation() {
         let p = NativeLlmPlugin;
-        assert!(!p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::image(64, 64), &WeightSlots::new()).unwrap().ops.is_empty());
+        // A5b: dry_run_step fails closed on missing checkpoint / empty WeightSlots (no silent BF16 fallback!).
+        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::image(64, 64), &WeightSlots::new()).is_err());
         let (engine, tok) = (Engine::cpu(SmArch::Sm120), test_tokenizer());
         let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3); cfg.vocab_size = tok.vocab_size();
-        let model = Arc::new(QwenLmModel::load(cfg, &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17)).unwrap());
+        let model = Arc::new(QwenLmModel::load(cfg, &WeightLoader::synthetic_on(Arc::clone(&engine), strassen::QuantLane::Bf16, 17)).unwrap());
         let sess = NativeLlmSession::from_parts(Arc::clone(&engine), model, None, tok, false);
         assert!(sess.handles_own_adapters() && !sess.is_vision_loaded());
         let mut harness = LocalRunHarness::new().with_engine(engine).with_session(Box::new(sess));
         let mut ctx = harness.ctx().unwrap();
         let prep = p.prepare("ask", json!({"prompts": [{"text": "hello"}, {"text": "world"}], "max_tokens": 3, "stop": ["STOP"]}), &meta("qwen4:app")).unwrap();
+        assert!(prep.geometry.is_some_and(|g| g.text_tokens >= 68 && g.frames == 0 && g.reference_tokens == 0));
         let mut deltas = Vec::new();
         let ModelOutput::Multi { artifacts } = p.run_prepared_with_sink(&mut ctx, prep, Some(&mut |f, i, d| deltas.push((f.to_owned(), i, d.to_owned())))).unwrap() else { panic!("expected Multi") };
         assert_eq!(artifacts.len(), 2); assert!(artifacts.iter().all(|a| matches!(a, OutputArtifact::Text(_))));
+        // Q3: concatenated streamed visible deltas per turn MUST equal final returned text verbatim!
+        for (i, art) in artifacts.iter().enumerate() {
+            let OutputArtifact::Text(t) = art else { panic!("expected Text") };
+            let joined: String = deltas.iter().filter(|(_, idx, _)| *idx == (i + 1) as u32).map(|(_, _, d)| d.as_str()).collect();
+            assert_eq!(joined, t.text, "turn {i}: streamed visible deltas diverged from final text");
+        }
         assert_eq!(ctx.run_meta().extra_doc_fields["response_kind"], json!("ask_texts"));
-        assert!(ctx.run_meta().extra_doc_fields["usage"]["completion_tokens"].as_u64().unwrap() > 0 && ctx.run_meta().extra_doc_fields.contains_key("timing"));
+        assert!(ctx.run_meta().extra_doc_fields["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+        let timing = &ctx.run_meta().extra_doc_fields["timing"];
+        for k in ["first_internal_token_ms", "first_visible_delta_ms", "final_token_ms", "graph_replays", "host_readback_bytes"] {
+            assert!(timing.get(k).is_some(), "missing timing field {k}");
+        }
+        let fi = timing["first_internal_token_ms"].as_f64().unwrap();
+        let ft = timing["final_token_ms"].as_f64().unwrap();
+        assert!(fi >= 0.0 && fi <= ft);
+        if let Some(fv) = timing["first_visible_delta_ms"].as_f64() { assert!(fv >= fi && fv <= ft); }
+        assert!(timing["host_readback_bytes"].as_u64().unwrap() > 0);
         assert!(!deltas.is_empty() && deltas.iter().all(|(f, i, _)| f == "texts" && (*i == 1 || *i == 2)));
         let bad_s = p.prepare("generate", json!({"prompt": "hello", "max_tokens": 2, "schema": {"type": "object", "required": ["k"]}}), &meta("")).unwrap();
         assert!(p.run_prepared(&mut ctx, bad_s).unwrap_err().to_string().contains("schema_validation_failed"));
         drop(ctx);
         assert!(harness.sink.text_deltas.starts_with(&deltas) && harness.sink.text_deltas.len() > deltas.len());
+    }
+
+    #[test] fn q2_mtp_init_downgrade_is_explicitly_recorded() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp);
+        let model = QwenLmModel::load(cfg, &WeightLoader::synthetic_on(engine, strassen::QuantLane::Bf16, 5)).unwrap();
+        let (dec_s, r_s) = init_mtp_with_explicit_downgrade(&model, None, 2, MemoryRegime::StreamedExperts);
+        assert!(dec_s.is_none() && r_s.as_deref() == Some("disabled_for_streamed_experts"));
+        let (dec_err, r_err) = init_mtp_with_explicit_downgrade(&model, None, 99, MemoryRegime::Resident);
+        assert!(dec_err.is_none() && r_err.as_deref().is_some_and(|s| s.starts_with("init_error:")));
+    }
+
+    #[test] fn a5b_dry_run_honest_planning_short_vs_16k_dense_vs_moe_text_vs_vision() {
+        use strassen::plan::{DevicePrepPlan, OfflineUnknownResolver};
+        let p = NativeLlmPlugin;
+        let tmp = std::env::temp_dir().join(format!("qwen_lm_a5b_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut w = StoreWriter::open_exclusive(&tmp).unwrap();
+        let mut make_slots = |v: Value| -> WeightSlots {
+            let mut cfg = Config::new();
+            for (k, val) in v.as_object().unwrap() { cfg.insert(k.clone(), val.clone()); }
+            let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("cozy", "1", "Qwen"), config: cfg, tensors: vec![], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap();
+            let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
+            let mut slots = WeightSlots::new(); slots.insert_checkpoint("model", ck, Some("model".into())); slots
+        };
+        let plan_for = |slots: &WeightSlots, g: DenoiseGeometry| {
+            let t = p.build_dry_run_tape(SmArch::Sm120, 1, 0, &g, slots).unwrap();
+            assert!(!t.ops.is_empty()); DevicePrepPlan::prepare(&t, &OfflineUnknownResolver, 1)
+        };
+
+        // Fail closed on unknown arch & multimodal request against text-only checkpoint.
+        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::new(0, 0, 0, 1, 256, 0), &make_slots(json!({"model_type": "unknown_arch"}))).is_err());
+        let dense = make_slots(json!({"model_type": "qwen3", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768}));
+        let (p_short, p_16k) = (plan_for(&dense, DenoiseGeometry::new(0, 0, 0, 1, 256, 0)), plan_for(&dense, DenoiseGeometry::new(0, 0, 0, 1, 16384, 0)));
+        assert!(p_16k.persistent_state_bytes > p_short.persistent_state_bytes && p_16k.activation_peak_bytes > p_short.activation_peak_bytes && p_16k.per_rank_total_bytes[0] > p_short.per_rank_total_bytes[0]);
+        assert!(p.build_dry_run_tape(SmArch::Sm120, 1, 0, &DenoiseGeometry::new(1024, 1024, 1, 1, 2048, 512), &dense).is_err());
+
+        // Dense vs Hybrid GDN + MoE (same hidden size & layer count).
+        let moe = make_slots(json!({"model_type": "qwen3_5_moe", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768, "num_experts": 64, "num_experts_per_tok": 8, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512, "linear_num_key_heads": 4, "linear_num_value_heads": 8, "linear_key_head_dim": 64, "linear_value_head_dim": 64, "linear_conv_kernel_dim": 4}));
+        let mid = DenoiseGeometry::new(0, 0, 0, 1, 1024, 0);
+        let (p_dm, p_mm) = (plan_for(&dense, mid), plan_for(&moe, mid));
+        assert!(p_mm.activation_peak_bytes > p_dm.activation_peak_bytes && p_mm.op_count > p_dm.op_count);
+
+        // Text-only vs Vision-attached on a Qwen3-VL checkpoint via real `prepare()`.
+        let vlm = make_slots(json!({"model_type": "qwen3_vl", "vocab_size": 32768, "hidden_size": 512, "num_hidden_layers": 4, "num_attention_heads": 8, "num_key_value_heads": 4, "head_dim": 64, "intermediate_size": 1024, "max_position_embeddings": 32768, "vision_config": {"in_channels": 3, "patch_size": 14, "temporal_patch_size": 2, "spatial_merge_size": 2, "hidden_size": 1024, "out_hidden_size": 512, "depth": 4, "num_heads": 16, "intermediate_size": 4096}}));
+        let g_txt = p.prepare("ask", json!({"prompt": "describe", "max_tokens": 256}), &meta("qwen3_5:app")).unwrap().geometry.unwrap();
+        let g_vis = p.prepare("ask", json!({"prompt": "describe", "images": ["img0"], "max_tokens": 256}), &meta("qwen3_5:app")).unwrap().geometry.unwrap();
+        assert!(g_vis.reference_tokens > 0 && g_vis.text_tokens > g_txt.text_tokens);
+        let (p_txt, p_vis) = (plan_for(&vlm, g_txt), plan_for(&vlm, g_vis));
+        assert!(p_vis.activation_peak_bytes > p_txt.activation_peak_bytes && p_vis.per_rank_total_bytes[0] > p_txt.per_rank_total_bytes[0]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

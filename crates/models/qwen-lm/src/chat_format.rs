@@ -158,34 +158,101 @@ impl StopStreamBuffer {
         std::mem::take(&mut self.pending_text)
     }
 }
+const THOUGHT_PAIRS: &[(&str, &str)] = &[
+    ("<think>", "</think>"), ("<|channel>thought", "<channel|>"),
+    ("<|thought|>", "<|/thought|>"), ("<unused94>thought", "<unused95>"),
+];
+const THOUGHT_CLOSES: &[&str] = &["</think>", "<channel|>", "<|/thought|>", "<unused95>"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThinkState { InitThink, Span(&'static str), Visible(bool) }
+impl Default for ThinkState { fn default() -> Self { Self::Visible(false) } }
+
+/// Chunk-boundary-invariant streaming thought filter for both `thinking=true` and `thinking=false`.
+/// Suppresses Qwen `<think>...</think>` and Gemma `<|channel>thought...<channel|>`,
+/// `<|thought|>...<|/thought|>`, and `<unused94>thought...<unused95>` spans even when split across
+/// arbitrary token/chunk boundaries so `concat(push(..), finish()) == filter_thinking_text(thinking, raw)`.
 #[derive(Debug, Default)]
-pub struct ThinkStreamFilter { thinking: bool, in_think: bool, pending: String, trim_leading_ws: bool }
-impl ThinkStreamFilter {
-    pub fn new(thinking: bool) -> Self { Self { thinking, in_think: thinking, pending: String::new(), trim_leading_ws: false } }
-    pub fn push(&mut self, delta: &str) -> String {
-        if !self.thinking { return delta.to_owned(); }
-        if !self.in_think {
-            if !self.trim_leading_ws { return delta.to_owned(); }
-            let t = delta.trim_start();
-            if t.is_empty() { return String::new(); }
-            self.trim_leading_ws = false;
-            return t.to_owned();
-        }
-        self.pending.push_str(delta);
-        let Some((idx, len)) = [("</think>", 8usize), ("<channel|>", 10usize)].into_iter().filter_map(|(t, l)| self.pending.find(t).map(|i| (i, l))).min_by_key(|&(i, _)| i) else { return String::new(); };
-        let after = self.pending[idx + len..].to_owned();
-        self.pending.clear(); self.in_think = false;
-        let trimmed = after.trim_start();
-        if trimmed.is_empty() { self.trim_leading_ws = true; String::new() } else { trimmed.to_owned() }
-    }
-    pub fn finish(&mut self) -> String { if self.in_think { self.in_think = false; self.pending.clear(); } String::new() }
+pub struct ThinkStreamFilter { state: ThinkState, pending: String, emitted_any: bool, last_ws: bool }
+
+fn find_open(s: &str) -> Option<(usize, &'static str, &'static str)> { THOUGHT_PAIRS.iter().filter_map(|&(o, c)| s.find(o).map(|i| (i, o, c))).min_by_key(|&(i, _, _)| i) }
+fn open_prefix_tail(s: &str) -> usize {
+    let st = s.ceil_char_boundary(s.len().saturating_sub(17));
+    s.as_bytes()[st..].iter().enumerate().find_map(|(r, &b)| (b == b'<').then(|| { let t = &s[st + r..]; THOUGHT_PAIRS.iter().any(|&(o, _)| o.starts_with(t) && t.len() < o.len()).then_some(t.len()) }).flatten()).unwrap_or(0)
 }
+fn trim_pending_tail(p: &mut String, keep: usize) { if p.len() > keep { let d = p.ceil_char_boundary(p.len() - keep); p.drain(..d); } }
+
+impl ThinkStreamFilter {
+    pub fn new(thinking: bool) -> Self { Self { state: if thinking { ThinkState::InitThink } else { ThinkState::Visible(false) }, pending: String::new(), emitted_any: false, last_ws: false } }
+    fn emit(&mut self, out: &mut String, text: &str) { if !text.is_empty() { out.push_str(text); self.emitted_any = true; self.last_ws = text.chars().next_back().is_some_and(char::is_whitespace); } }
+    pub fn push(&mut self, delta: &str) -> String {
+        if delta.is_empty() { return String::new(); }
+        self.pending.push_str(delta);
+        let mut out = String::new();
+        loop {
+            match self.state {
+                ThinkState::InitThink => if let Some((i, l)) = THOUGHT_CLOSES.iter().filter_map(|&c| self.pending.find(c).map(|i| (i, c.len()))).min_by_key(|&(i, _)| i) {
+                    self.pending.drain(..i + l); self.state = ThinkState::Visible(true);
+                } else { trim_pending_tail(&mut self.pending, 11); break; }
+                ThinkState::Span(close) => if let Some(i) = self.pending.find(close) {
+                    self.pending.drain(..i + close.len()); self.state = ThinkState::Visible(!self.emitted_any || self.last_ws);
+                } else { trim_pending_tail(&mut self.pending, close.len().saturating_sub(1)); break; }
+                ThinkState::Visible(trim_ws) => {
+                    if trim_ws {
+                        let n = self.pending.len() - self.pending.trim_start().len();
+                        if n > 0 { self.pending.drain(..n); }
+                        if self.pending.is_empty() { break; }
+                        self.state = ThinkState::Visible(false);
+                    }
+                    if !self.emitted_any {
+                        let ws = self.pending.len() - self.pending.trim_start().len();
+                        if ws == self.pending.len() { break; }
+                        let rest = &self.pending[ws..];
+                        if let Some((_, o, c)) = find_open(rest).filter(|&(i, _, _)| i == 0) { self.pending.drain(..ws + o.len()); self.state = ThinkState::Span(c); continue; }
+                        if THOUGHT_PAIRS.iter().any(|&(o, _)| o.starts_with(rest) && rest.len() < o.len()) { break; }
+                    }
+                    if let Some((i, o, c)) = find_open(&self.pending) {
+                        let before = self.pending[..i].to_owned(); self.emit(&mut out, &before);
+                        self.pending.drain(..i + o.len()); self.state = ThinkState::Span(c);
+                    } else {
+                        let end = self.pending.len() - open_prefix_tail(&self.pending);
+                        if end > 0 { let chunk: String = self.pending.drain(..end).collect(); self.emit(&mut out, &chunk); }
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+    pub fn finish(&mut self) -> String {
+        match self.state {
+            ThinkState::InitThink | ThinkState::Span(_) => { self.pending.clear(); self.state = ThinkState::Visible(false); String::new() }
+            ThinkState::Visible(trim_ws) => {
+                let r = std::mem::take(&mut self.pending);
+                let tail = if trim_ws { r.trim_start().to_owned() } else { r };
+                if !tail.is_empty() { self.emitted_any = true; self.last_ws = tail.chars().next_back().is_some_and(char::is_whitespace); }
+                tail
+            }
+        }
+    }
+}
+
+/// Apply [`ThinkStreamFilter`] atomically to `raw`, guaranteeing exact equality with streamed deltas.
+pub fn filter_thinking_text(thinking: bool, raw: &str) -> String {
+    let mut f = ThinkStreamFilter::new(thinking);
+    let mut out = f.push(raw); out.push_str(&f.finish()); out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SplitThinking<'a> { pub thought: &'a str, pub answer: &'a str }
 pub fn split_thinking(text: &str) -> SplitThinking<'_> {
     if let Some((b, a)) = text.split_once("</think>") { return SplitThinking { thought: b.split_once("<think>").map_or(b, |(_, i)| i).trim(), answer: a.trim() }; }
     if let Some((b, a)) = text.split_once("<channel|>") { return SplitThinking { thought: b.split_once("<|channel>thought").or_else(|| b.split_once("<|channel>")).map_or(b, |(_, i)| i).trim(), answer: a.trim() }; }
-    if let Some((_, i)) = text.split_once("<think>").or_else(|| text.split_once("<|channel>thought")) { return SplitThinking { thought: i.trim(), answer: "" }; }
+    if let Some((b, a)) = text.split_once("<|/thought|>") { return SplitThinking { thought: b.split_once("<|thought|>").map_or(b, |(_, i)| i).trim(), answer: a.trim() }; }
+    if let Some((b, a)) = text.split_once("<unused95>") { return SplitThinking { thought: b.split_once("<unused94>thought").or_else(|| b.split_once("<unused94>")).map_or(b, |(_, i)| i).trim(), answer: a.trim() }; }
+    if let Some((_, i)) = text.split_once("<think>").or_else(|| text.split_once("<|channel>thought")).or_else(|| text.split_once("<|thought|>")).or_else(|| text.split_once("<unused94>thought")) {
+        return SplitThinking { thought: i.trim(), answer: "" };
+    }
     SplitThinking { thought: "", answer: text.trim() }
 }
 pub fn strip_thinking(text: &str) -> &str { split_thinking(text).answer }
@@ -229,5 +296,43 @@ mod tests {
         let g_ck = put_ck("gemma4", &[(H3_IMAGE_PE_T2I_SYSTEM_ASSET, b" T2I sys "), (H3_IMAGE_PE_T2I_TASK_ASSET, b"T: {}"), (H3_IMAGE_PE_EDIT_TASK_ASSET, b"E: ")]);
         assert!(is_encode_only_gemma4_unified(&u_ck) && load_checkpoint_system_prompt(&u_ck).as_deref() == Some("Be brief.") && !is_encode_only_gemma4_unified(&g_ck) && H3ImagePeAssets::load(&g_ck).unwrap().t2i_system == "T2I sys");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn q3_think_stream_filter_split_markers_exact_equality_qwen_and_gemma() {
+        for &(thinking, raw, expected) in &[
+            (false, "<think>hidden plan</think>\n\nVisible answer.", "Visible answer."),
+            (false, "  \n<think>leading ws hidden</think> ok", "ok"),
+            (false, "Before <think>mid-stream secret</think> after", "Before after"),
+            (false, "A<think>x</think> B <think>y</think> C", "A B C"),
+            (false, "<think>unclosed secret thought", ""),
+            (false, "Visible <think>unclosed tail", "Visible "),
+            (false, "<|thought|>gemma secret<|/thought|>\nHello Gemma!", "Hello Gemma!"),
+            (false, "<|channel>thought\ngemma channel secret<channel|> Answer 42", "Answer 42"),
+            (false, "<unused94>thought\nraw gemma secret<unused95>\nDone.", "Done."),
+            (false, "Hi <|thought|>secret<|/thought|> there <unused94>thought\nhidden<unused95>!", "Hi there !"),
+            (false, "Check 1 < 2 and <not_think> and tail <th", "Check 1 < 2 and <not_think> and tail <th"),
+            (false, "Check <|other> tag and <unused94>not_thought", "Check <|other> tag and <unused94>not_thought"),
+            (true, "initial reasoning</think>\n\nFinal reply", "Final reply"),
+            (true, "gemma reasoning<|/thought|> Reply", "Reply"),
+            (true, "gemma unused<unused95>\nReply", "Reply"),
+            (true, "first</think> ok <think>second</think> end", "ok end"),
+            (true, "never closed reasoning", ""),
+        ] {
+            let atomic = filter_thinking_text(thinking, raw);
+            assert_eq!(atomic, expected, "thinking={thinking} raw={raw:?}");
+            for step in [1usize, 2, 3, 5, 7] {
+                let (mut f, mut out, mut i) = (ThinkStreamFilter::new(thinking), String::new(), 0);
+                while i < raw.len() {
+                    let next = raw.ceil_char_boundary((i + step).min(raw.len()));
+                    let piece = f.push(&raw[i..next]);
+                    assert!(!piece.contains("secret") && !piece.contains("hidden"), "leaked thought: {piece:?}");
+                    out.push_str(&piece); i = next;
+                }
+                out.push_str(&f.finish());
+                assert_eq!(out, atomic, "thinking={thinking} step={step} raw={raw:?}");
+            }
+        }
+        assert_eq!((strip_thinking("<|thought|>a<|/thought|> b "), strip_thinking("<unused94>thought\na<unused95> b ")), ("b", "b"));
     }
 }

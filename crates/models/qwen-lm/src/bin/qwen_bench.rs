@@ -28,16 +28,16 @@ use std::time::Instant;
 use cozytensors::format::{Component as CozyComponent, config_json};
 use cozytensors::{Checkpoint, DirectReaderConfig};
 use qwen_lm::{
-    ChatTemplateMode, DecodeStageProfile, DecodeStepMode, DeterministicHashTokenizer,
-    ExpertSlabFormat, GgmlWeightBank, GgufTensorMeta, GgufValue, GrammarState,
-    HostExpertSlab, HostExpertStore, HostPleDType, HostPleStats, HostPleTable, KvDType,
-    LayerFfnKind, QualificationKey, MAX_MTP_DRAFT_STEPS, MemoryRegime,
-    MtpDisableReason, MtpParityComparison, MtpSpeculativeDecoder, NativeLlmSelector,
-    NativeTextEncoderConfig, NativeTextEncoderService, PLE_AUTO_HOST_MIN_BYTES, PromptTokenizer,
+    ChatTemplateMode, DecodeGenerateRequest, DecodeStageProfile, DecodeStepMode,
+    DeterministicHashTokenizer, ExpertSlabFormat, GgmlWeightBank, GgufTensorMeta, GgufValue,
+    GrammarState, HostExpertSlab, HostExpertStore, HostPleDType, HostPleStats, HostPleTable,
+    KvDType, LayerFfnKind, MAX_MTP_DRAFT_STEPS, MemoryRegime, MtpDisableReason,
+    MtpParityComparison, MtpSpeculativeDecoder, NativeLlmSelector, NativeTextEncoderConfig,
+    NativeTextEncoderService, PLE_AUTO_HOST_MIN_BYTES, PromptTokenizer, QualificationKey,
     QwenArch, QwenDecodeSession, QwenLmConfig, QwenLmModel, QwenTokenizer, SamplingParams,
-    SelectionDecision, StreamedExpertPlan, StreamedExpertRuntime, StreamedExpertStats,
-    TargetPlatform, WeightResidencyClass, canonicalize_qwen_tensor_key,
-    classify_weight_key, parse_gguf_header, sample_canonical,
+    SelectionDecision, StopStreamBuffer, StreamedExpertPlan, StreamedExpertRuntime,
+    StreamedExpertStats, TargetPlatform, ThinkStreamFilter, WeightResidencyClass,
+    canonicalize_qwen_tensor_key, classify_weight_key, parse_gguf_header, sample_canonical,
 };
 use qwen_lm::selector::{ContextProof, StockBaseline};
 use strassen::graph::GraphRunOutcome;
@@ -137,10 +137,14 @@ struct DecodeReport {
     prefill_tok_s: f64,
     session_init_ms: f64,
     ttft_ms: f64,
+    first_internal_token_ms: Option<f64>,
+    first_visible_delta_ms: Option<f64>,
+    final_token_ms: f64,
     decode_tok_s: f64,
     decode_ms_per_tok: f64,
     graph_captures: u64,
     graph_replays: u64,
+    host_readback_bytes: u64,
     graph_segments: usize,
     graph_has_eager_segments: bool,
     graph_max_abs_diff: Option<f32>,
@@ -148,6 +152,8 @@ struct DecodeReport {
     verification_replays_by_width: Option<BTreeMap<usize, u64>>,
     load_ms: f64,
     peak_vram_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_identity: Option<String>,
     mtp_enabled: bool,
     mtp_steps: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -175,6 +181,11 @@ struct ContextDecodeGate {
     measurement: ContextProof,
     session_init_ms: f64,
     prefill_ms: f64,
+    first_internal_token_ms: Option<f64>,
+    first_visible_delta_ms: Option<f64>,
+    final_token_ms: f64,
+    graph_replays: u64,
+    host_readback_bytes: u64,
     first_token: u32,
     prompt_text: Option<String>,
     decode_tokens: usize,
@@ -229,6 +240,8 @@ struct QualifyReport {
     load_ms: f64,
     swap_ms: Option<f64>,
     load_peak_vram_mib: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    draft_identity: Option<String>,
     legacy_baseline_tok_s: Option<f64>,
     d3_proof: Option<qwen_lm::D3QualificationProof>,
     ctx_1k: ContextDecodeGate,
@@ -1180,6 +1193,24 @@ fn load_from_gguf_with_options(
         gguf_vocab,
         streamed_experts,
     })
+}
+
+/// Compute an immutable `sha256:<64-hex>` content fingerprint for an external `--draft-model` checkpoint.
+fn compute_draft_identity(draft_path: &Path) -> Result<String> {
+    if !draft_path.exists() { return Err(Error::Config(format!("draft model path does not exist: '{}'", draft_path.display()))); }
+    if draft_path.is_dir() || draft_path.extension().and_then(|e| e.to_str()) == Some("cozytensors") {
+        let ck = if draft_path.is_dir() { Checkpoint::open_folder(draft_path, None) } else { Checkpoint::open_file(draft_path) }
+            .map_err(|e| Error::Weights(format!("open draft cozytensors failed: {e}")))?;
+        let cbor = ck.header().to_cbor().map_err(|e| Error::Weights(format!("encode draft header failed: {e}")))?;
+        return Ok(format!("sha256:{}", cozytensors::sha256::hex(&cozytensors::sha256::digest(&cbor))));
+    }
+    let (mut file, mut hasher, mut buf) = (File::open(draft_path).map_err(Error::Io)?, cozytensors::sha256::Sha256::new(), vec![0u8; 1 << 20]);
+    loop {
+        let n = file.read(&mut buf).map_err(Error::Io)?;
+        if n == 0 { break; }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("sha256:{}", cozytensors::sha256::hex(&hasher.finish())))
 }
 
 /// Load a standalone `--mtp-only` draft GGUF (or `.cozytensors`) into a [`GgmlWeightBank`] for
@@ -2155,11 +2186,14 @@ fn decoder_for(
     steps: usize,
     regime: MemoryRegime,
 ) -> Result<MtpSpeculativeDecoder> {
+    let has_external_draft = draft_bank.is_some();
     let decoder = MtpSpeculativeDecoder::new_with_draft(model, bank, draft_bank, steps, regime)?;
-    if steps > 0 && synthetic && decoder.disabled_reason() == Some(MtpDisableReason::NoMtpWeightsInCheckpoint) {
+    if steps > 0 && synthetic && !has_external_draft
+        && decoder.disabled_reason() == Some(MtpDisableReason::NoMtpWeightsInCheckpoint)
+    {
         return MtpSpeculativeDecoder::with_synthetic_carry_fallback(steps, regime);
     }
-    if !synthetic && steps > 0 && regime.allows_mtp()
+    if (!synthetic || has_external_draft) && steps > 0 && regime.allows_mtp()
         && (!decoder.is_enabled() || decoder.weights().is_none() || decoder.active_steps() != steps)
     {
         return Err(Error::Config(format!("requested MTP unavailable: {:?}", decoder.disabled_reason())));
@@ -2244,6 +2278,52 @@ fn verify_graph(
 }
 
 
+struct StreamedRunMetrics {
+    generated: Vec<u32>, prefill_s: f64, ttft_ms: f64, first_internal_token_ms: Option<f64>,
+    first_visible_delta_ms: Option<f64>, final_token_ms: f64, decode_s: f64, peak_vram_mib: f64,
+    graph_replays: u64, graph_replays_by_width: BTreeMap<usize, u64>, host_readback_bytes: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_shared_streaming_timed(
+    engine: &Arc<Engine>, ctx: &mut StepCtx, session: &mut QwenDecodeSession, model: &QwenLmModel,
+    bank: Option<&GgmlWeightBank>, prompt_tokens: &[u32], limit: usize, eos: Option<u32>, params: SamplingParams,
+    mut streamed_runtime: Option<&mut StreamedExpertRuntime>, mut mtp_decoder: Option<&mut MtpSpeculativeDecoder>,
+    measured: bool, mut token_bytes: impl FnMut(u32) -> Vec<u8>,
+) -> Result<StreamedRunMetrics> {
+    if let Some(d) = mtp_decoder.as_deref_mut() { d.reset_stats(); }
+    if let Some(rt) = streamed_runtime.as_deref_mut() { rt.reset_stats(false); }
+    let (samples, rb0, mut pctx) = (if measured { VramSamples::start(engine)? } else { None }, session.host_readback_bytes(), Some(begin_prefill_ctx(engine, ctx)?));
+    engine.sync_compute()?;
+    let (t_req, mut probe, prefill) = (Instant::now(), Some(stream::NativeProbe::start(prompt_tokens, limit).map_err(Error::Io)?), Instant::now());
+    let ptoks = probe.as_ref().expect("probe").prompt.clone();
+    let logits = session.prefill_prompt_with_regime(pctx.as_ref().expect("pctx"), model, bank, &ptoks, bank.and_then(GgmlWeightBank::host_ple), streamed_runtime.as_deref_mut())?;
+    engine.sync_compute()?;
+    let prefill_s = prefill.elapsed().as_secs_f64().max(1e-9);
+    let gen_req = DecodeGenerateRequest { max_new_tokens: limit, eos_token_id: eos, stop_sequence: None, draft_override: None, sampling: params };
+    let (mut sbuf, mut tfilt, mut ttft_ms, mut fi_ms, mut fv_ms, mut dec_t0) = (StopStreamBuffer::new(&[]), ThinkStreamFilter::new(false), 0.0, None, None, None);
+    let out = session.decode_streaming_from_logits(ctx, model, bank, logits, streamed_runtime, mtp_decoder, &gen_req, |tok| {
+        if let Some(p) = probe.take() {
+            ttft_ms = p.emit(tok).map_err(Error::Io)?.as_secs_f64() * 1000.0; fi_ms = Some(ttft_ms);
+            if let Some(pc) = pctx.take() { drop(pc); let _ = engine.trim_device_graph_mempool(); }
+            dec_t0 = Some(Instant::now());
+        }
+        let b = token_bytes(tok);
+        if !b.is_empty() { let (c, _) = sbuf.push_bytes(&b); if !tfilt.push(&c).is_empty() && fv_ms.is_none() { fv_ms = Some(t_req.elapsed().as_secs_f64() * 1000.0); } }
+        Ok(true)
+    })?;
+    if let Some(pc) = pctx.take() { finish_prefill_ctx(engine, pc, ctx); }
+    let rem = sbuf.finish();
+    if (!tfilt.push(&rem).is_empty() || !tfilt.finish().is_empty()) && fv_ms.is_none() { fv_ms = Some(t_req.elapsed().as_secs_f64() * 1000.0); }
+    engine.sync_compute()?;
+    Ok(StreamedRunMetrics {
+        generated: out.generated_tokens, prefill_s, ttft_ms, first_internal_token_ms: fi_ms, first_visible_delta_ms: fv_ms,
+        final_token_ms: t_req.elapsed().as_secs_f64() * 1000.0, decode_s: dec_t0.map_or(1e-9, |s| s.elapsed().as_secs_f64().max(1e-9)),
+        peak_vram_mib: VramSamples::finish(samples, engine)?, graph_replays: out.graph_replays,
+        graph_replays_by_width: out.graph_replays_by_width, host_readback_bytes: session.host_readback_bytes().saturating_sub(rb0),
+    })
+}
+
 fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let vram_cap_bytes = args.vram_cap_mib.map(|m| m.saturating_mul(1048576));
     let effective_vram_gib = args
@@ -2263,7 +2343,10 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
             force_host_ple: args.host_ple,
         },
     )?;
-
+    let (draft_bank, draft_identity) = match args.draft_model.as_deref() {
+        Some(p) => (Some(load_draft_gguf_bank(&ctx, p, &bundle.model.config)?), Some(compute_draft_identity(p)?)),
+        None => (None, None),
+    };
     engine.sync_compute()?;
     let load_ms = load.elapsed().as_secs_f64() * 1000.0;
     let effective_prompt = if args.chat {
@@ -2274,11 +2357,6 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let tokenized = bundle.tokenizer.tokenize(&effective_prompt, 4096)?;
     let prompt_tokens = tokenized.input_ids;
     let bank_ref = bundle.ggml_bank.as_ref();
-    let draft_bank = args
-        .draft_model
-        .as_deref()
-        .map(|p| load_draft_gguf_bank(&ctx, p, &bundle.model.config))
-        .transpose()?;
     let grammar = args.json_schema.then(|| json_grammar(&bundle)).transpose()?;
 
     // Resolve MemoryRegime (`StreamedExperts` if VRAM cap triggered expert offloading, else `HostPle`
@@ -2359,84 +2437,20 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     engine.sync_compute()?;
     let session_init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
     let params = SamplingParams::default();
-    let mut run = |ctx: &mut StepCtx, session: &mut QwenDecodeSession, limit: usize, measured: bool| -> Result<_> {
-        mtp_decoder.reset_stats();
-        if let Some(rt) = &mut streamed_runtime { rt.reset_stats(false); }
-        let samples = if measured { VramSamples::start(&engine)? } else { None };
-        let prefill_ctx = begin_prefill_ctx(&engine, ctx)?;
-        engine.sync_compute()?;
-        let request = stream::NativeProbe::start(&prompt_tokens, limit).map_err(Error::Io)?;
-        let prefill = Instant::now();
-        let mut logits = session.prefill_prompt_with_regime(
-            &prefill_ctx, &bundle.model, bank_ref, &request.prompt,
-            bank_ref.and_then(GgmlWeightBank::host_ple), streamed_runtime.as_mut(),
-        )?;
-        engine.sync_compute()?;
-        let prefill_tok_s = prompt_tokens.len() as f64 / prefill.elapsed().as_secs_f64().max(1e-9);
-        let sample = |s: &mut QwenDecodeSession, values: &[f32]| -> Result<u32> {
-            let state = &mut s.session.decode;
-            let mask = state.grammar.as_mut().map(GrammarState::next_mask)
-                .transpose().map_err(|e| Error::Runtime(e.to_string()))?;
-            Ok(sample_canonical(values, mask.as_ref(), &state.penalty_histogram, &[], params, state.pos_c))
-        };
-        let mut anchor = sample(session, &logits)?;
-        let mut generated = vec![anchor];
-        let ttft_ms = request.emit(anchor).map_err(Error::Io)?.as_secs_f64() * 1000.0;
-        finish_prefill_ctx(&engine, prefill_ctx, ctx);
-        let start = Instant::now();
-        while generated.len() < limit && Some(anchor) != eos {
-            let (committed, stop, next_token) = if let Some(rt) = &mut streamed_runtime {
-                let (step, next) = session.step_streamed_token(
-                    ctx, &bundle.model, bank_ref, rt, anchor, eos,
-                )?;
-                logits = next;
-                (vec![step.committed_token], step.hit_eos, None)
-            } else if mtp_decoder.is_enabled() && grammar.is_none()
-                && params == SamplingParams::greedy() && engine.is_cuda()
-                && strassen::nn::has_ggml_ops(ctx) && let Some(bank) = bank_ref
-            {
-                let (step, next) = mtp_decoder.step_greedy(
-                    ctx, session, &bundle.model, bank, anchor, eos,
-                )?;
-                (step.committed_tokens, step.hit_eos, Some(next))
-            } else if mtp_decoder.is_enabled() {
-                let (step, next) = mtp_decoder.step_from_logits(
-                    ctx, session, &bundle.model, bank_ref, &logits, params, eos, None,
-                )?;
-                logits = next;
-                (step.committed_tokens, step.hit_eos, None)
-            } else if session.can_use_device_greedy_argmax(params) {
-                let (step, tok) = session.step_greedy_token(ctx, &bundle.model, bank_ref, anchor, eos)?;
-                (step.committed_tokens, step.hit_eos, Some(tok))
-            } else {
-                let (step, next) = session.step_from_logits(
-                    ctx, &bundle.model, bank_ref, &logits, params, eos, None,
-                )?;
-                logits = next;
-                (step.committed_tokens, step.hit_eos, None)
-            };
-            if committed.first() != Some(&anchor) {
-                return Err(Error::Runtime("committed anchor differed from emitted token".into()));
-            }
-            generated.extend(committed[1..].iter().take(limit - generated.len()));
-            if stop || generated.len() == limit { break; }
-            anchor = match next_token {
-                Some(tok) => tok,
-                None => sample(session, &logits)?,
-            };
-            generated.push(anchor);
-        }
-        engine.sync_compute()?;
-        let seconds = start.elapsed().as_secs_f64().max(1e-9);
-        let peak = VramSamples::finish(samples, &engine)?;
-        Ok((generated, prefill_tok_s, ttft_ms, seconds, peak))
+    let tok_bytes = |tok: u32| -> Vec<u8> {
+        if let Some(qt) = bundle.qwen_tokenizer.as_ref() {
+            let inner = qt.inner();
+            if inner.is_special_token(tok) && !inner.id_to_token(tok).is_some_and(|s| matches!(s, "<think>" | "</think>" | "<|channel>" | "<channel|>" | "<|thought|>" | "<|/thought|>" | "<unused94>" | "<unused95>")) { Vec::new() }
+            else { inner.decode_token_bytes(tok).unwrap_or_default() }
+        } else { decode_token_ids(&[tok], None, bundle.gguf_vocab.as_deref()).into_bytes() }
     };
     if args.warmup > 0 {
-        let _ = run(&mut ctx, &mut session, args.warmup.saturating_add(1), false)?;
+        let _ = run_shared_streaming_timed(&engine, &mut ctx, &mut session, &bundle.model, bank_ref, &prompt_tokens, args.warmup.saturating_add(1), eos, params, streamed_runtime.as_mut(), mtp_decoder.is_enabled().then_some(&mut mtp_decoder), false, &tok_bytes)?;
         session.reset(&ctx, &bundle.model, grammar.clone())?;
     }
-    let (generated, prefill_tok_s, ttft_ms, decode_s, peak_vram_mib) =
-        run(&mut ctx, &mut session, args.max_tokens, true)?;
+    let m = run_shared_streaming_timed(&engine, &mut ctx, &mut session, &bundle.model, bank_ref, &prompt_tokens, args.max_tokens, eos, params, streamed_runtime.as_mut(), mtp_decoder.is_enabled().then_some(&mut mtp_decoder), true, &tok_bytes)?;
+    let (generated, prefill_tok_s, ttft_ms, first_internal_token_ms, first_visible_delta_ms, final_token_ms, decode_s, peak_vram_mib, timed_replays, host_readback_bytes) =
+        (m.generated, prompt_tokens.len() as f64 / m.prefill_s, m.ttft_ms, m.first_internal_token_ms, m.first_visible_delta_ms, m.final_token_ms, m.decode_s, m.peak_vram_mib, m.graph_replays, m.host_readback_bytes);
     let measured = generated.len().saturating_sub(1) as f64;
     let decode_tok_s = measured / decode_s;
     let decode_ms_per_tok = if measured == 0.0 { 0.0 } else { 1000.0 * decode_s / measured };
@@ -2489,10 +2503,14 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         prefill_tok_s,
         session_init_ms,
         ttft_ms,
+        first_internal_token_ms,
+        first_visible_delta_ms,
+        final_token_ms,
         decode_tok_s,
         decode_ms_per_tok,
         graph_captures: stats.step.captures,
-        graph_replays: stats.step.replays,
+        graph_replays: timed_replays,
+        host_readback_bytes,
         graph_segments: reported_segments,
         graph_has_eager_segments: stats.any_eager_segments || streamed_stats.is_some(),
         graph_max_abs_diff: verification.as_ref().map(|v| v.max_abs_diff),
@@ -2500,6 +2518,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         verification_replays_by_width: verification.map(|v| v.replays_by_width),
         load_ms,
         peak_vram_mib,
+        draft_identity,
         mtp_enabled: mtp_decoder.is_enabled(),
         mtp_steps: mtp_decoder.active_steps(),
         mtp_accept_rate,
@@ -2561,98 +2580,45 @@ fn measure_context_decode_gate(
     sess.warm_nextn_with_draft(model, bank, decoder.draft_bank())?;
     let params = SamplingParams::greedy();
     let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
-    // Warm KV/decode buffers and CUDA graphs ONCE per context length using a short prefix, then
-    // reset KV position to 0 so `NativeProbe::start` measures warm-session streamed TTFT
-    // (matching `llama-server` slot reuse) while reporting `session_init_ms` separately.
-    let step_once = |ctx: &mut StepCtx, sess: &mut QwenDecodeSession, decoder: &mut MtpSpeculativeDecoder,
-                     tok: &mut u32, logits: &mut Vec<f32>| -> Result<(Vec<u32>, usize, GraphRunOutcome)> {
-        if decoder.is_enabled() && cuda && let Some(weights) = bank {
-            let (step, next) = decoder.step_greedy(ctx, sess, model, weights, *tok, None)?;
-            *tok = next;
-            Ok((step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome))
-        } else if decoder.is_enabled() {
-            let (step, next) = decoder.step_from_logits(ctx, sess, model, bank, logits, params, None, None)?;
-            *logits = next;
-            *tok = sample_canonical(logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c);
-            Ok((step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome))
-        } else {
-            let (step, next) = sess.step_greedy_token(ctx, model, bank, *tok, None)?;
-            *tok = next;
-            Ok((step.committed_tokens, 1, step.graph_outcome.step_outcome))
-        }
-    };
     {
         let warm_prefill_ctx = begin_prefill_ctx(engine, ctx)?;
-        let mut warm_logits = sess.prefill_prompt(&warm_prefill_ctx, model, bank, &prompt[..prompt.len().min(8)])?;
+        let warm_logits = sess.prefill_prompt(&warm_prefill_ctx, model, bank, &prompt[..prompt.len().min(8)])?;
         finish_prefill_ctx(engine, warm_prefill_ctx, ctx);
-        let mut warm_tok = sample_canonical(
-            &warm_logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
-        );
-        for _ in 0..args.warmup.max(4) {
-            let _ = step_once(ctx, &mut sess, decoder, &mut warm_tok, &mut warm_logits)?;
-        }
+        let warm_req = DecodeGenerateRequest { max_new_tokens: args.warmup.max(4).saturating_mul(args.mtp_steps + 1) + 1, eos_token_id: None, stop_sequence: None, draft_override: None, sampling: params };
+        let _ = sess.decode_streaming_from_logits(ctx, model, bank, warm_logits, None, decoder.is_enabled().then_some(&mut *decoder), &warm_req, |_| Ok(true))?;
         sess.reset(ctx, model, None)?;
         decoder.reset_stats();
     }
-    let prefill_ctx = begin_prefill_ctx(engine, ctx)?;
     engine.sync_compute()?;
     let session_init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
-    let request = stream::NativeProbe::start(&prompt, args.max_tokens).map_err(Error::Io)?;
-    let prefill = Instant::now();
-    let mut logits = sess.prefill_prompt(&prefill_ctx, model, bank, &request.prompt)?;
-    engine.sync_compute()?;
-    let pre_s = prefill.elapsed().as_secs_f64().max(1e-9);
-    let mut tok = sample_canonical(
-        &logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
-    );
-    // Match b13235 server-common.h::n_gen_steps(). Emit the first token from
-    // the prompt logits. Decode throughput counts only subsequent tokens.
-    let mut generated = Vec::with_capacity(args.max_tokens);
-    generated.push(tok);
-    let ttft = request.emit(tok).map_err(Error::Io)?;
-    finish_prefill_ctx(engine, prefill_ctx, ctx);
-    let mut timed = GraphVerification::default();
-    let start = Instant::now();
-    while generated.len() < args.max_tokens {
-        let anchor = tok;
-        let (committed, width, outcome) = step_once(ctx, &mut sess, decoder, &mut tok, &mut logits)?;
-        if committed.first() != Some(&anchor) {
-            return Err(Error::Runtime("committed anchor differed from emitted token".into()));
-        }
-        // committed[0] was already emitted. Each verified suffix token and the
-        // next sampled anchor are new, subject to the requested output limit.
-        let remaining = args.max_tokens - generated.len();
-        generated.extend(committed[1..].iter().copied().chain([tok]).take(remaining));
-        timed.observe(width, cuda, outcome);
-    }
-    engine.sync_compute()?;
-    let secs = start.elapsed().as_secs_f64().max(1e-9);
-    let decode_tokens = generated.len() - 1;
+    let m = run_shared_streaming_timed(
+        engine, ctx, &mut sess, model, bank, &prompt, args.max_tokens, None, params, None,
+        decoder.is_enabled().then_some(&mut *decoder), false,
+        |tok| tokenizer.map_or_else(|| tok.to_string().into_bytes(), |qt| qt.inner().decode_token_bytes(tok).unwrap_or_default()),
+    )?;
+    let generated = m.generated;
+    let decode_tokens = generated.len().saturating_sub(1);
     let stats = sess.graph_cache.stats();
+    let timed = GraphVerification { max_abs_diff: 0.0, mean_abs_diff: 0.0, replays_by_width: m.graph_replays_by_width };
     let width = args.mtp_steps + 1;
     let passed = decoder.active_steps() == args.mtp_steps && verify.passed(width)
-        && timed.passed(width) && stats.max_captured_segments == 1 && !stats.any_eager_segments;
+        && timed.passed(width) && stats.max_captured_segments == 1 && !stats.any_eager_segments
+        && (!cuda || stats.step.replays > 0);
     Ok(ContextDecodeGate {
         measurement: ContextProof {
-            prompt_tokens: prompt.len(),
-            generated_tokens: generated.len(),
-            prompt_ids_sha256: digest(&prompt)?,
-            generated_ids_sha256: digest(&generated)?,
-            streamed_ttft: true,
-            ttft_ms: ttft.as_secs_f64() * 1000.0,
-            prefill_tok_s: prompt.len() as f64 / pre_s,
-            decode_tok_s: decode_tokens as f64 / secs,
+            prompt_tokens: prompt.len(), generated_tokens: generated.len(),
+            prompt_ids_sha256: digest(&prompt)?, generated_ids_sha256: digest(&generated)?,
+            streamed_ttft: true, ttft_ms: m.ttft_ms,
+            prefill_tok_s: prompt.len() as f64 / m.prefill_s, decode_tok_s: decode_tokens as f64 / m.decode_s,
             peak_vram_mib: VramSamples::finish(samples, engine)?,
-            graph_segments: stats.max_captured_segments,
-            graph_has_eager_segments: stats.any_eager_segments,
-            graph_replays_by_width: verify.replays_by_width,
-            timed_replays_by_width: timed.replays_by_width,
-            graph_max_abs_diff: verify.max_abs_diff,
-            graph_mean_abs_diff: verify.mean_abs_diff,
+            graph_segments: stats.max_captured_segments, graph_has_eager_segments: stats.any_eager_segments,
+            graph_replays_by_width: verify.replays_by_width, timed_replays_by_width: timed.replays_by_width,
+            graph_max_abs_diff: verify.max_abs_diff, graph_mean_abs_diff: verify.mean_abs_diff,
         },
-        first_token: generated[0], session_init_ms, prefill_ms: pre_s * 1000.0, decode_tokens,
-        prompt_text: tokenizer.map(|t| t.decode(&prompt, false)),
-        passed,
+        first_token: generated[0], session_init_ms, prefill_ms: m.prefill_s * 1000.0,
+        first_internal_token_ms: m.first_internal_token_ms, first_visible_delta_ms: m.first_visible_delta_ms,
+        final_token_ms: m.final_token_ms, graph_replays: m.graph_replays, host_readback_bytes: m.host_readback_bytes,
+        decode_tokens, prompt_text: tokenizer.map(|t| t.decode(&prompt, false)), passed,
     })
 }
 
@@ -2676,16 +2642,17 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
     if bundle.streamed_experts.is_some() {
         return Err(Error::Config("streamed expert routing cannot qualify as a monolithic replay".into()));
     }
+    // Q2: external draft checkpoint loading & content identity MUST sit INSIDE the load timer
+    // and peak VRAM sampling boundary!
+    let (draft_bank, draft_identity) = match args.draft_model.as_deref() {
+        Some(p) => (Some(load_draft_gguf_bank(&ctx, p, &bundle.model.config)?), Some(compute_draft_identity(p)?)),
+        None => (None, None),
+    };
     engine.sync_compute()?;
     let load_ms = load.elapsed().as_secs_f64() * 1000.0;
     let swap_ms = swap.map(|t| t.elapsed().as_secs_f64() * 1000.0);
     let load_peak_vram_mib = VramSamples::finish(samples, &engine)?;
     let bank_ref = bundle.ggml_bank.as_ref();
-    let draft_bank = args
-        .draft_model
-        .as_deref()
-        .map(|p| load_draft_gguf_bank(&ctx, p, &bundle.model.config))
-        .transpose()?;
     let seed = bundle.tokenizer.tokenize("The quick brown fox jumps over the lazy dog in Rust.", 128)?.input_ids;
     if seed.is_empty() || seed.iter().any(|&x| x as usize >= bundle.model.config.vocab_size) {
         return Err(Error::Config("invalid qualification prompt tokens".into()));
@@ -2694,6 +2661,9 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
     let mut mtp_dec = decoder_for(
         &bundle.model, bank_ref, draft_bank.clone(), bundle.is_synthetic, args.mtp_steps, base_regime,
     )?;
+    if args.mtp_steps > 0 && base_regime.allows_mtp() && (!mtp_dec.is_enabled() || mtp_dec.active_steps() != args.mtp_steps) {
+        return Err(Error::Config(format!("qualification requested --mtp-steps {} under {:?} but MTP downgraded ({:?})", args.mtp_steps, base_regime, mtp_dec.disabled_reason())));
+    }
     let mut measure = |len| measure_context_decode_gate(
         &engine, &mut ctx, &bundle.model, bank_ref, &seed, len, args, &mut mtp_dec, bundle.qwen_tokenizer.as_ref(),
     );
@@ -2918,6 +2888,9 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
         proof_capacity,
         true,
     )?;
+    if args.mtp_steps > 0 && base_regime.allows_mtp() && (!mtp_comparison.mtp_enabled || mtp_comparison.active_steps != args.mtp_steps) {
+        return Err(Error::Config(format!("qualification requested --mtp-steps {} but MTP ran disabled ({:?})", args.mtp_steps, mtp_comparison.disabled_reason)));
+    }
 
     // This bounded-slot fixture uses plain synthetic experts. It is never evidence of a
     // real checkpoint fitting a given cap. Real qualification measures the loaded regime.
@@ -3036,6 +3009,7 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
             args.model_revision.clone().unwrap_or_default()
         },
         weight_encoding: weight_encoding(&bundle),
+        draft_identity: draft_identity.clone(),
         gpu_arch: if engine.is_cuda() { format!("{:?}", engine.arch()) } else { "cpu".into() },
         os: match (engine.is_cuda(), std::env::consts::OS) {
             (true, "windows") => TargetPlatform::WindowsCuda,
@@ -3097,7 +3071,7 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
         quant: bundle.quant,
         device: device_label,
         memory_regime: base_regime.as_str().to_owned(),
-        load_ms, swap_ms, load_peak_vram_mib,
+        load_ms, swap_ms, load_peak_vram_mib, draft_identity,
         legacy_baseline_tok_s: args.llama_cpp_tok_s, d3_proof,
         ctx_1k,
         ctx_16k,
@@ -3612,10 +3586,14 @@ mod tests {
             "prefill_tok_s",
             "session_init_ms",
             "ttft_ms",
+            "first_internal_token_ms",
+            "first_visible_delta_ms",
+            "final_token_ms",
             "decode_tok_s",
             "decode_ms_per_tok",
             "graph_captures",
             "graph_replays",
+            "host_readback_bytes",
             "graph_segments",
             "graph_has_eager_segments",
             "graph_max_abs_diff",
@@ -3769,86 +3747,40 @@ mod tests {
         }
     }
 
+    fn write_tiny_qwen3_gguf(path: &Path, vocab: usize) {
+        let mut buf = Vec::new();
+        let ps = |b: &mut Vec<u8>, s: &str| { b.extend_from_slice(&(s.len() as u64).to_le_bytes()); b.extend_from_slice(s.as_bytes()); };
+        let mut data = Vec::new();
+        let specs: [(&str, Vec<u64>, usize); 13] = [
+            ("token_embd.weight", vec![16, vocab as u64], vocab * 16), ("output_norm.weight", vec![16], 16),
+            ("blk.0.attn_norm.weight", vec![16], 16), ("blk.0.ffn_norm.weight", vec![16], 16),
+            ("blk.0.attn_q.weight", vec![16, 16], 256), ("blk.0.attn_k.weight", vec![16, 16], 256),
+            ("blk.0.attn_v.weight", vec![16, 16], 256), ("blk.0.attn_output.weight", vec![16, 16], 256),
+            ("blk.0.attn_q_norm.weight", vec![8], 8), ("blk.0.attn_k_norm.weight", vec![8], 8),
+            ("blk.0.ffn_gate.weight", vec![16, 32], 512), ("blk.0.ffn_up.weight", vec![16, 32], 512), ("blk.0.ffn_down.weight", vec![32, 16], 512),
+        ];
+        buf.extend_from_slice(b"GGUF"); buf.extend_from_slice(&3u32.to_le_bytes()); buf.extend_from_slice(&13u64.to_le_bytes()); buf.extend_from_slice(&7u64.to_le_bytes());
+        ps(&mut buf, "general.architecture"); buf.extend_from_slice(&8u32.to_le_bytes()); ps(&mut buf, "qwen3");
+        for (k, v) in [("qwen3.block_count", 1u32), ("qwen3.embedding_length", 16), ("qwen3.attention.head_count", 2), ("qwen3.attention.head_count_kv", 2), ("qwen3.attention.key_length", 8), ("qwen3.feed_forward_length", 32)] {
+            ps(&mut buf, k); buf.extend_from_slice(&4u32.to_le_bytes()); buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for (idx, (name, dims, n)) in specs.iter().enumerate() {
+            while !data.len().is_multiple_of(32) { data.push(0); }
+            let off = data.len() as u64;
+            ps(&mut buf, name); buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &dm in dims { buf.extend_from_slice(&dm.to_le_bytes()); }
+            buf.extend_from_slice(&0u32.to_le_bytes()); buf.extend_from_slice(&off.to_le_bytes());
+            for j in 0..*n { let v = if name.contains("norm") { 1.0_f32 } else { (((idx * 31 + j) as f32) * 0.11).sin() * 0.05 }; data.extend_from_slice(&v.to_le_bytes()); }
+        }
+        while !buf.len().is_multiple_of(32) { buf.push(0); }
+        buf.extend_from_slice(&data); fs::write(path, &buf).expect("write temp gguf");
+    }
+
     #[test]
     fn load_from_gguf_f32_norms_and_tied_embeddings_smoke() {
-        fn push_gguf_str(buf: &mut Vec<u8>, s: &str) {
-            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
-            buf.extend_from_slice(s.as_bytes());
-        }
-        fn push_kv_str(buf: &mut Vec<u8>, k: &str, v: &str) {
-            push_gguf_str(buf, k);
-            buf.extend_from_slice(&8u32.to_le_bytes());
-            push_gguf_str(buf, v);
-        }
-        fn push_kv_u32(buf: &mut Vec<u8>, k: &str, v: u32) {
-            push_gguf_str(buf, k);
-            buf.extend_from_slice(&4u32.to_le_bytes());
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-
-        let (vocab, d, inter, n_heads, n_kv, hd) = (32usize, 16usize, 32usize, 2usize, 2usize, 8usize);
-        let tensor_specs: Vec<(&str, Vec<u64>, u32, usize)> = vec![
-            // F32 norms + F32 matrices (valid GGUF v3 layout without output.weight -> tied embeddings!)
-            ("token_embd.weight", vec![d as u64, vocab as u64], 0, vocab * d),
-            ("output_norm.weight", vec![d as u64], 0, d),
-            ("blk.0.attn_norm.weight", vec![d as u64], 0, d),
-            ("blk.0.ffn_norm.weight", vec![d as u64], 0, d),
-            ("blk.0.attn_q.weight", vec![d as u64, (n_heads * hd) as u64], 0, n_heads * hd * d),
-            ("blk.0.attn_k.weight", vec![d as u64, (n_kv * hd) as u64], 0, n_kv * hd * d),
-            ("blk.0.attn_v.weight", vec![d as u64, (n_kv * hd) as u64], 0, n_kv * hd * d),
-            ("blk.0.attn_output.weight", vec![(n_heads * hd) as u64, d as u64], 0, d * n_heads * hd),
-            ("blk.0.attn_q_norm.weight", vec![hd as u64], 0, hd),
-            ("blk.0.attn_k_norm.weight", vec![hd as u64], 0, hd),
-            ("blk.0.ffn_gate.weight", vec![d as u64, inter as u64], 0, inter * d),
-            ("blk.0.ffn_up.weight", vec![d as u64, inter as u64], 0, inter * d),
-            ("blk.0.ffn_down.weight", vec![inter as u64, d as u64], 0, d * inter),
-        ];
-
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"GGUF");
-        buf.extend_from_slice(&3u32.to_le_bytes()); // version 3
-        buf.extend_from_slice(&(tensor_specs.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&7u64.to_le_bytes()); // 7 KV entries
-        push_kv_str(&mut buf, "general.architecture", "qwen3");
-        push_kv_u32(&mut buf, "qwen3.block_count", 1);
-        push_kv_u32(&mut buf, "qwen3.embedding_length", d as u32);
-        push_kv_u32(&mut buf, "qwen3.attention.head_count", n_heads as u32);
-        push_kv_u32(&mut buf, "qwen3.attention.head_count_kv", n_kv as u32);
-        push_kv_u32(&mut buf, "qwen3.attention.key_length", hd as u32);
-        push_kv_u32(&mut buf, "qwen3.feed_forward_length", inter as u32);
-
-        let mut data = Vec::new();
-        for (idx, (name, dims, gtype, n_elems)) in tensor_specs.iter().enumerate() {
-            while !data.len().is_multiple_of(32) {
-                data.push(0);
-            }
-            let offset = data.len() as u64;
-            push_gguf_str(&mut buf, name);
-            buf.extend_from_slice(&(dims.len() as u32).to_le_bytes());
-            for &dim in dims {
-                buf.extend_from_slice(&dim.to_le_bytes());
-            }
-            buf.extend_from_slice(&gtype.to_le_bytes());
-            buf.extend_from_slice(&offset.to_le_bytes());
-            for j in 0..*n_elems {
-                let v = if name.contains("norm") {
-                    1.0_f32
-                } else {
-                    (((idx * 31 + j) as f32) * 0.11).sin() * 0.05
-                };
-                data.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        while !buf.len().is_multiple_of(32) {
-            buf.push(0);
-        }
-        buf.extend_from_slice(&data);
-
-        let path = std::env::temp_dir().join(format!(
-            "qwen_bench_tied_test_{}.gguf",
-            std::process::id()
-        ));
-        fs::write(&path, &buf).expect("write temp gguf");
+        let vocab = 32usize;
+        let path = std::env::temp_dir().join(format!("qwen_bench_tied_test_{}.gguf", std::process::id()));
+        write_tiny_qwen3_gguf(&path, vocab);
 
         let engine = Engine::cpu(SmArch::Sm120);
         let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
@@ -4073,7 +4005,8 @@ mod tests {
         assert!(!rep.all_gates_passed);
         assert!(!rep.ctx_1k.passed && !rep.ctx_16k.passed);
         assert_eq!(rep.ctx_1k.measurement.graph_replays_by_width.get(&3), Some(&0));
-        assert!(rep.ctx_1k.measurement.ttft_ms > rep.ctx_1k.prefill_ms);
+        assert!(rep.ctx_1k.measurement.ttft_ms > rep.ctx_1k.prefill_ms && rep.ctx_1k.host_readback_bytes > 0);
+        assert!(rep.ctx_1k.first_internal_token_ms.is_some_and(|fi| fi <= rep.ctx_1k.final_token_ms) && rep.ctx_1k.first_visible_delta_ms.is_some_and(|fv| fv <= rep.ctx_1k.final_token_ms));
         assert!(rep.ctx_1k.session_init_ms.is_finite() && rep.ctx_1k.session_init_ms > 0.0);
         assert!(rep.ctx_16k.session_init_ms.is_finite() && rep.ctx_16k.session_init_ms > 0.0);
         assert_eq!(rep.ctx_1k.decode_tokens, 3);
@@ -4258,5 +4191,33 @@ mod tests {
             json_value_to_gguf_value(&primes),
             GgufValue::U64Array(vec![1_000_000_007, 35_184_372_088_777, 17_592_186_044_423])
         );
+    }
+
+    #[test]
+    fn q2_draft_identity_changes_on_single_byte_and_qualify_rejects_silent_mtp_downgrade() {
+        let dir = std::env::temp_dir().join(format!("qwen_bench_q2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (da, db) = (dir.join("draft_a.gguf"), dir.join("draft_b.gguf"));
+        fs::write(&da, b"GGUF\x03\x00\x00\x00draft-weights-v1").unwrap();
+        fs::write(&db, b"GGUF\x03\x00\x00\x00draft-weights-v2").unwrap();
+        let (ia, ib) = (compute_draft_identity(&da).unwrap(), compute_draft_identity(&db).unwrap());
+        assert!(ia.starts_with("sha256:") && ia.len() == 71 && ia != ib && ia == compute_draft_identity(&da).unwrap());
+
+        // Write a minimal valid tokenizer.json + Qwen3 GGUF without MTP weights (vocab=64).
+        let mut vocab = serde_json::Map::new();
+        for (i, ch) in " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.".chars().enumerate() {
+            vocab.insert(if ch == ' ' { "\u{0120}".into() } else { ch.to_string() }, serde_json::json!(i));
+        }
+        fs::write(dir.join("tokenizer.json"), serde_json::to_vec(&serde_json::json!({
+            "added_tokens": [], "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "use_regex": false},
+            "decoder": {"type": "ByteLevel"}, "model": {"type": "BPE", "vocab": vocab, "merges": []}
+        })).unwrap()).unwrap();
+        let no_mtp = dir.join("no_mtp.gguf");
+        write_tiny_qwen3_gguf(&no_mtp, 64);
+        let Command::Qualify(qargs) = parse_args(&s(&["qualify", "--model", no_mtp.to_str().unwrap(), "--mtp-steps", "2", "--ctx-short", "8", "--ctx-long", "16", "--max-tokens", "4", "--warmup", "1", "--cpu"])).unwrap() else { panic!() };
+        let err = run_qualify(&qargs).unwrap_err().to_string();
+        assert!(err.contains("MTP"), "expected loud MTP downgrade failure, got: {err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

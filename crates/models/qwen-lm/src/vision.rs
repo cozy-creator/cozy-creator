@@ -989,7 +989,7 @@ fn vision_config_from_gguf(h: &GgufFileHeader) -> Result<VisionTowerConfig> {
     })
 }
 
-fn vision_config_from_cozy_component(comp: &CozyComponent) -> Result<VisionTowerConfig> {
+pub(crate) fn vision_config_from_cozy_component(comp: &CozyComponent) -> Result<VisionTowerConfig> {
     let vc = comp.config.get("vision_config").and_then(Json::as_object).ok_or_else(|| Error::Weights("missing vision_config".into()))?;
     let u = |ks: &[&str]| ks.iter().find_map(|k| vc.get(*k).and_then(Json::as_u64)).map(|v| v as usize);
     let req = |ks: &[&str]| u(ks).ok_or_else(|| Error::Weights(format!("vision_config missing `{}`", ks[0])));
