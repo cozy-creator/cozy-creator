@@ -20,6 +20,11 @@ pub mod plugin;
 pub mod preview;
 pub mod text_encoder;
 pub mod weights;
+pub mod session;
+pub mod vram;
+
+pub use crate::session::{GraphSessionState, VmmDenoiseSession};
+pub use crate::vram::run_vae_with_oom_retry;
 
 pub use crate::ctx::{
     BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, InvokeMeta, LocalRunHarness,
