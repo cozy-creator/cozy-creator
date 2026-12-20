@@ -806,6 +806,47 @@ impl GpuLayerBudget {
         }
     }
 
+    /// Count the actual GGUF tensor bytes on the CPU for this placement.
+    /// A retry can move whole blocks or only routed experts onto the host.
+    #[cfg(any(feature = "llama", test))]
+    fn cpu_offload_bytes(
+        &self,
+        plan: &crate::loader::GgufMetadataPlan,
+        ngl: i32,
+        moe_cpu_layers: usize,
+    ) -> u64 {
+        let first_gpu = self.n_layers.saturating_sub(usize::try_from(ngl).unwrap_or(usize::MAX));
+        let experts = &self.all_moe_layers[..moe_cpu_layers.min(self.all_moe_layers.len())];
+        plan.tensors.iter().filter(|t| {
+            if is_ple_embedding_tensor(&t.llama_name) {
+                return self.place_ple_on_cpu || ngl == 0;
+            }
+            if let Some(layer) = crate::loader::parse_gguf_block_index(&t.llama_name) {
+                return layer < first_gpu || (routed_moe_expert_block_index(&t.llama_name).is_some()
+                    && experts.binary_search(&layer).is_ok());
+            }
+            // Input embedding and output head stay on the host in a partial split.
+            ngl >= 0 && (ngl as usize) <= self.n_layers
+        }).fold(0u64, |n, t| n.saturating_add(t.nbytes))
+    }
+
+    #[cfg(feature = "llama")]
+    fn admit_llm_attempt(
+        &self,
+        plan: &crate::loader::GgufMetadataPlan,
+        ngl: i32,
+        moe_cpu_layers: usize,
+        borrowed_ple: u64,
+    ) -> Result<(), EngineError> {
+        if cfg!(target_os = "linux") {
+            let cpu = self.cpu_offload_bytes(plan, ngl, moe_cpu_layers)
+                .saturating_sub(borrowed_ple.min(self.ple_cpu_bytes));
+            let host = varena::ledger::host::budget();
+            executor_api::admit_llm_offload(cpu, 0, host.room().min(varena::ledger::host::admission(&host)))?;
+        }
+        Ok(())
+    }
+
     /// Build the routed-expert CPU override regex for a retry attempt (`None` on CPU-only or
     /// when `moe_cpu_layers == 0`).
     pub fn moe_override_pattern_for_attempt(
@@ -989,6 +1030,9 @@ pub fn compute_grown_n_ctx(
 /// Errors returned by the `libllama` inference engine.
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    // Never classify a placement refusal as a corrupt GGUF (ModelLoad).
+    #[error("{0}")]
+    InsufficientHostRam(#[from] executor_api::LlmHostShortfall),
     #[error("loader error: {0}")]
     Loader(#[from] crate::loader::LoadError),
     #[error("model load failed: {0}")]
@@ -4073,6 +4117,7 @@ pub mod live {
                     plan,
                 );
 
+                budget.admit_llm_attempt(plan, attempt_ngl, attempt_moe_cpu_layers, 0)?;
                 let t_model = Instant::now();
                 let gguf = loader::live::build_gguf_context(plan)?;
                 let async_cuda_device =
@@ -4336,6 +4381,12 @@ pub mod live {
                 } else {
                     None
                 };
+                let borrowed = if borrowed_cpu_buft.is_some() {
+                    pinned_weights.pageable_byte_len() as u64
+                } else {
+                    0
+                };
+                budget.admit_llm_attempt(plan, attempt_ngl, attempt_moe_cpu_layers, borrowed)?;
                 let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
                     &attempt_cfg,
                     budget.place_ple_on_cpu,
@@ -4566,6 +4617,7 @@ pub mod live {
                     plan,
                 );
 
+                budget.admit_llm_attempt(plan, attempt_ngl, attempt_moe_cpu_layers, 0)?;
                 let owned_mparams = OwnedModelParams::new_with_borrowed_cpu_buft(
                     &attempt_cfg,
                     budget.place_ple_on_cpu,
@@ -8241,6 +8293,17 @@ mod tests {
             dynamic_max_n_ctx(Some(262_144), Some(131_072), kv_4k, None, 4096),
             131_072
         );
+    }
+
+    #[test]
+    fn pro46_rechecks_cached_gguf_cpu_bytes_after_each_step_down() {
+        let gib = 1u64 << 30;
+        let plan = synthetic_layer_plan("qwen3vl", 64, gib / 2, gib, 8, 128);
+        let budget = GpuLayerBudget::from_plan(&plan, &EngineConfig::default(), Some(6 * gib));
+        assert_eq!(budget.cpu_offload_bytes(&plan, 10, 0), 28 * gib);
+        assert_eq!(budget.cpu_offload_bytes(&plan, 0, 0), 33 * gib);
+        let cpu = budget.cpu_offload_bytes(&plan, budget.planned_ngl, 0);
+        assert!(executor_api::admit_llm_offload(cpu, 0, (32 * gib) as i64).is_err());
     }
 
     #[test]
