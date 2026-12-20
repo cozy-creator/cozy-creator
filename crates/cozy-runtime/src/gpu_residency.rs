@@ -398,6 +398,15 @@ impl GpuDeviceResidency {
             .any(|m| m.active_leases > 0)
     }
 
+    pub fn has_active_lease(&self, name: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .models
+            .get(name)
+            .is_some_and(|m| m.active_leases > 0)
+    }
+
     pub fn acquire_model_lease(self: &Arc<Self>, name: &str) -> ModelLeaseGuard {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let entry = st

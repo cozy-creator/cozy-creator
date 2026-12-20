@@ -1142,6 +1142,24 @@ pub type ConditionedDenoiseOutput = (
     strassen::ctx::StepTelemetry,
 );
 
+/// Report monotonic global step progress across multi-stage / tiled LTX-2.5 denoising passes
+/// (`step_offset + step_idx + 1` out of `step_offset + num_steps`) so Stage 1 -> Stage 2 ->
+/// epilogue transitions never jump `stage_fraction` backwards.
+#[inline]
+pub(crate) fn report_step_progress(
+    cb: &mut dyn RunCallbacks,
+    step_offset: usize,
+    step_idx: usize,
+    num_steps: usize,
+    sigma_now: f64,
+) {
+    cb.on_progress(
+        step_offset.saturating_add(step_idx).saturating_add(1),
+        step_offset.saturating_add(num_steps),
+        sigma_now,
+    );
+}
+
 impl Ltx25Pipeline {
     pub fn variant(&self) -> &str {
         &self.variant_label
@@ -2131,7 +2149,7 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            report_step_progress(cb, step_offset, step_idx, num_steps, sigma_now);
             if let Some(ref gate) = active_yield_gate
                 && step_idx + 1 < num_steps
             {
@@ -2708,7 +2726,7 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            report_step_progress(cb, step_offset, step_idx, num_steps, sigma_now);
             if let Some(ref gate) = active_yield_gate
                 && step_idx + 1 < num_steps
             {
@@ -3204,7 +3222,7 @@ impl Ltx25Pipeline {
                 ))));
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
-            cb.on_progress(step_idx + 1, num_steps, sigma_now);
+            report_step_progress(cb, step_offset, step_idx, num_steps, sigma_now);
             if let Some(ref gate) = active_yield_gate
                 && step_idx + 1 < num_steps
             {

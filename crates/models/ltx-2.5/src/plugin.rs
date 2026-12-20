@@ -4144,6 +4144,28 @@ mod tests {
         assert_eq!(sink.progress_events.len(), 2);
         assert_eq!(sink.progress_events[0], (1, 12, Some(0.95)));
 
+        // Multi-stage (8 + 3 = 11) and 2-piece retake (2 × 11 = 22) progress must stay monotonic.
+        let mut two_stage_sink = RecordingProgressSink::default();
+        {
+            let mut cbs = RunCtxCallbacks { sink: &mut two_stage_sink, step_offset: 0, total_steps: 11, cancel: Arc::clone(&cancel), yield_gate: None };
+            for i in 0..8 { crate::runner::report_step_progress(&mut cbs, 0, i, 8, 0.9); }
+            for i in 0..3 { crate::runner::report_step_progress(&mut cbs, 8, i, 3, 0.3); }
+        }
+        assert_eq!(
+            two_stage_sink.progress_events.iter().map(|&(d, t, _)| (d, t)).collect::<Vec<_>>(),
+            (1..=11).map(|d| (d, 11)).collect::<Vec<_>>()
+        );
+        let mut retake_sink = RecordingProgressSink::default();
+        for piece in 0..2 {
+            let mut cbs = RunCtxCallbacks { sink: &mut retake_sink, step_offset: piece * 11, total_steps: 22, cancel: Arc::clone(&cancel), yield_gate: None };
+            for i in 0..8 { crate::runner::report_step_progress(&mut cbs, 0, i, 8, 0.5); }
+            for i in 0..3 { crate::runner::report_step_progress(&mut cbs, 8, i, 3, 0.25); }
+        }
+        assert_eq!(
+            retake_sink.progress_events.iter().map(|&(d, t, _)| (d, t)).collect::<Vec<_>>(),
+            (1..=22).map(|d| (d, 22)).collect::<Vec<_>>()
+        );
+
         let mut taps = TapRecorder::enabled();
         taps.record_f32("gemma_prompt_embeds", None, vec![1, 4, 8], &[0.1_f32; 32]);
         taps.record_f32("decoded_video", None, vec![1, 3, 9, 32, 32], &[0.5_f32; 64]);

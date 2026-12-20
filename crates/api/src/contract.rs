@@ -249,11 +249,16 @@ fn fields(
             } else {
                 kinds.join("|")
             };
-            let max_hint = spec.max.map_or_else(String::new, |m| format!(" (max {m})"));
+            let bounds_hint = match (spec.min.filter(|&m| m > 0), spec.max) {
+                (Some(min), Some(max)) => format!(" (min {min}, max {max})"),
+                (Some(min), None) => format!(" (min {min})"),
+                (None, Some(max)) => format!(" (max {max})"),
+                (None, None) => String::new(),
+            };
             let _ = writeln!(out, "{indent}  text: str");
             let _ = writeln!(
                 out,
-                "{indent}  references: list[{{key: str, type: {kind_hint}, file: <name|sha256:...>, role: reference|edit}}]{max_hint}"
+                "{indent}  references: list[{{key: str, type: {kind_hint}, file: <name|sha256:...>, role: reference|edit}}]{bounds_hint}"
             );
         }
         if let Some(nested) = members(&field.ty)

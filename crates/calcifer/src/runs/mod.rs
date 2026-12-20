@@ -2289,12 +2289,15 @@ fn merge_builtin_callable_into(builtin_callable: &Callable, callable: &mut Calla
         {
             if let (api::interface::Type::Prompt(dst_spec), api::interface::Type::Prompt(src_spec)) =
                 (&mut existing.ty, &field.ty)
-                && dst_spec.labels.is_empty()
-                && !src_spec.labels.is_empty()
             {
-                dst_spec.labels = src_spec.labels.clone();
-                dst_spec.promote_edit_to_front = src_spec.promote_edit_to_front;
-                dst_spec.normalize_dots = src_spec.normalize_dots;
+                if dst_spec.labels.is_empty() && !src_spec.labels.is_empty() {
+                    dst_spec.labels = src_spec.labels.clone();
+                    dst_spec.promote_edit_to_front = src_spec.promote_edit_to_front;
+                    dst_spec.normalize_dots = src_spec.normalize_dots;
+                }
+                if dst_spec.min.is_none() {
+                    dst_spec.min = src_spec.min;
+                }
             }
             if !existing.extra.contains_key("aliases")
                 && let Some(aliases) = field.extra.get("aliases")

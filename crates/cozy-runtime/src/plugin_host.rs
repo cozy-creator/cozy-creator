@@ -1189,8 +1189,13 @@ impl TextEncoderService for LlmClientTextEncoder<'_> {
                 Ok(())
             };
 
+            let has_visual = queries
+                .iter()
+                .any(crate::llm_client::query_has_visual_inputs);
             let batch_res = match (self.cache, needs_live_llm) {
-                (Some(cache), true) => cache.with_checked_out_routed(&eff, encode_missing),
+                (Some(cache), true) => {
+                    cache.with_checked_out_routed_visual(&eff, has_visual, encode_missing)
+                }
                 (Some(cache), false) => cache.with_checked_out(|c| encode_missing(c, &self.cfg)),
                 (None, _) => {
                     let mut local_client = None;

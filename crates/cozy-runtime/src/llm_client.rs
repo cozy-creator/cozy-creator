@@ -581,6 +581,42 @@ pub(crate) fn required_llm_vram_bytes(stored_weight_bytes: u64, total_vram_bytes
     }
 }
 
+/// Live free GPU VRAM (`3 GiB`) ensured before multimodal requests lazily attach `cozy-llama`'s
+/// deferred `mmproj` (`~1.55 GiB` Qwen3-VL-32B ViT + `1 GiB` safety headroom) so it runs on GPU.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) const MMPROJ_PRE_ENCODE_HEADROOM_BYTES: u64 = 3 * 1024 * 1024 * 1024;
+
+#[inline]
+pub(crate) fn query_has_visual_inputs(query: &LlmHiddenStateQuery) -> bool {
+    !query.images.is_empty()
+        || query.references.iter().any(|r| matches!(r, LlmRefMedia::Image(_) | LlmRefMedia::Video(_)))
+}
+
+/// Live free VRAM target before `cozy-llama` load/encode (covering both cold/switched loads and
+/// already-loaded `defer_mmproj = true` multimodal requests).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) fn compute_pre_llm_relief_target_bytes(
+    needs_load: bool,
+    has_visual_inputs: bool,
+    mmproj_loaded: bool,
+    stored_weight_bytes: Option<u64>,
+    effective_total_vram_bytes: u64,
+) -> u64 {
+    let clamp_usable = |raw: u64| -> u64 {
+        if effective_total_vram_bytes > 0 {
+            raw.min(effective_total_vram_bytes.saturating_sub(crate::server::MIN_DRIVER_OVERHEAD_BYTES))
+        } else {
+            raw
+        }
+    };
+    if needs_load {
+        let Some(stored) = stored_weight_bytes.filter(|&b| b > 0) else { return 0; };
+        let raw = required_llm_vram_bytes(stored, 0);
+        return clamp_usable(if has_visual_inputs { raw.saturating_add(MMPROJ_PRE_ENCODE_HEADROOM_BYTES) } else { raw });
+    }
+    if has_visual_inputs && !mmproj_loaded { clamp_usable(MMPROJ_PRE_ENCODE_HEADROOM_BYTES) } else { 0 }
+}
+
 /// Determine whether executing `config` against `client` will require `cozy-llama` to load weights
 /// onto GPU, and whether an existing differently-weighted construction in `cozy-llama` will be
 /// released first.
@@ -2122,6 +2158,9 @@ pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     spool_root: Option<PathBuf>,
     started: bool,
     loaded: bool,
+    /// Tracks whether this loaded construction has already served a visual request (initializing
+    /// deferred `mmproj` on `cozy-llama`), reset on unload/reload/cap change.
+    mmproj_loaded: bool,
     loaded_snapshot: Option<PathBuf>,
     loaded_store: Option<PathBuf>,
     loaded_component: Option<String>,
@@ -2269,6 +2308,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             }
         }
         self.loaded = false;
+        self.mmproj_loaded = false;
         self.loaded_snapshot = None;
         self.loaded_store = None;
         self.loaded_component = None;
@@ -2580,6 +2620,7 @@ impl CozyLlamaClient<LocalStream> {
             if needs_load {
                 let old_construction = client.construction.clone();
                 let old_loaded = client.loaded;
+                let old_mmproj_loaded = client.mmproj_loaded;
                 let same_weights = client.loaded
                     && client.loaded_weights_fingerprint.is_some()
                     && client.loaded_weights_fingerprint == config.weights_fingerprint
@@ -2613,6 +2654,9 @@ impl CozyLlamaClient<LocalStream> {
                 };
                 client.construction = config.construction.clone();
                 client.loaded = false;
+                if !same_weights {
+                    client.mmproj_loaded = false;
+                }
                 match demote_res.and_then(|()| {
                     client.handshake_inner_with_lora(
                         config.model_snapshot.as_deref(),
@@ -2655,7 +2699,9 @@ impl CozyLlamaClient<LocalStream> {
                                 // leaked or orphaned.
                                 client.construction = old_construction;
                                 client.loaded = true;
+                                client.mmproj_loaded = old_mmproj_loaded;
                             } else {
+                                client.mmproj_loaded = false;
                                 client.loaded_snapshot = None;
                                 client.loaded_store = None;
                                 client.loaded_component = None;
@@ -3063,6 +3109,38 @@ pub(crate) fn should_demote_incoming_vmm_for_llm(
     }
     let critical_floor = MIN_PARTIAL_OFFLOAD_FREE_BYTES.max(needed_llm_bytes / 4);
     effective_free_bytes < critical_floor
+}
+
+/// Max unpinned incoming-VMM shortfall (`6 GiB`) Tier 3 still evicts on a low-RAM host when
+/// doing so closes the gap to full GPU offload (`effective_free + unpinned >= needed`).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+pub(crate) const SMALL_FULL_OFFLOAD_SHORTFALL_MAX_BYTES: u64 = 6 * 1024 * 1024 * 1024;
+
+/// Request-aware Tier-3 gate: preserves [`should_demote_incoming_vmm_for_llm`] while allowing
+/// multimodal queries (preventing 160 s CPU `mmproj` fallback) and modest `<= 6 GiB` shortfalls
+/// that unlock full GPU offload.
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+#[inline]
+pub(crate) fn should_demote_incoming_vmm_for_llm_request(
+    effective_free_bytes: u64,
+    needed_llm_bytes: u64,
+    unpinned_incoming_vmm_bytes: u64,
+    pinned_backing_available: bool,
+    has_visual_inputs: bool,
+) -> bool {
+    if should_demote_incoming_vmm_for_llm(
+        effective_free_bytes,
+        needed_llm_bytes,
+        unpinned_incoming_vmm_bytes,
+        pinned_backing_available,
+    ) || (has_visual_inputs && effective_free_bytes < needed_llm_bytes)
+    {
+        return true;
+    }
+    let shortfall = needed_llm_bytes.saturating_sub(effective_free_bytes);
+    shortfall > 0
+        && shortfall <= SMALL_FULL_OFFLOAD_SHORTFALL_MAX_BYTES
+        && effective_free_bytes.saturating_add(unpinned_incoming_vmm_bytes) >= needed_llm_bytes
 }
 
 /// Execute the ordered 4-tier pre-LLM VRAM relief ladder when live free VRAM (plus any VRAM
@@ -4082,30 +4160,24 @@ impl SharedLlmClientCache {
     /// sufficient live GPU VRAM for `config` if `cozy-llama` will load a new model onto GPU
     /// (preventing `#4371`'s `initial_available_vram = free.min(cap)` from silently offloading
     /// large prompt expanders / text encoders onto CPU when a warm DiT/VAE still occupies VRAM).
-    pub fn with_checked_out_for<T>(
-        &self,
-        config: &LlmClientConfig,
-        f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T,
-    ) -> T {
+    pub fn with_checked_out_for<T>(&self, config: &LlmClientConfig, f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T) -> T {
+        self.with_checked_out_for_visual(config, false, f)
+    }
+
+    /// Variant of [`Self::with_checked_out_for`] signaling visual inputs needing GPU `mmproj` headroom.
+    pub fn with_checked_out_for_visual<T>(&self, config: &LlmClientConfig, has_visual_inputs: bool, f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T) -> T {
         let mut guard = self.checkout();
-        guard.multi_te_max_loaded = if config.is_multi_te_lru() {
-            config.shared_daemon_max_loaded.unwrap_or(1).max(1) as usize
-        } else {
-            1
-        };
-        self.ensure_vram_for_llm_load(guard.as_mut().as_ref(), config);
+        guard.multi_te_max_loaded = if config.is_multi_te_lru() { config.shared_daemon_max_loaded.unwrap_or(1).max(1) as usize } else { 1 };
+        self.ensure_vram_for_llm_load_inner(guard.as_mut().as_ref(), config, has_visual_inputs);
         f(guard.as_mut())
     }
 
-    /// Run `f` with exclusive RAII checkout of this per-GPU worker's [`CozyLlamaClient`]
-    /// (Option B: `Engine::NodeScheduler` owns all cross-GPU placement; `cozy-runtime` is a
-    /// pure per-GPU executor).
-    pub fn with_checked_out_routed<T>(
-        &self,
-        config: &LlmClientConfig,
-        f: impl FnOnce(&mut Option<CozyLlamaClient>, &LlmClientConfig) -> T,
-    ) -> T {
-        self.with_checked_out_for(config, |slot| f(slot, config))
+    pub fn with_checked_out_routed<T>(&self, config: &LlmClientConfig, f: impl FnOnce(&mut Option<CozyLlamaClient>, &LlmClientConfig) -> T) -> T {
+        self.with_checked_out_for_visual(config, false, |slot| f(slot, config))
+    }
+
+    pub fn with_checked_out_routed_visual<T>(&self, config: &LlmClientConfig, has_visual_inputs: bool, f: impl FnOnce(&mut Option<CozyLlamaClient>, &LlmClientConfig) -> T) -> T {
+        self.with_checked_out_for_visual(config, has_visual_inputs, |slot| f(slot, config))
     }
 
     /// Extract BF16 hidden states for `(config, query)`, checking [`crate::pre_encode::PreEncodeCache`]
@@ -4173,7 +4245,7 @@ impl SharedLlmClientCache {
         } else {
             None
         };
-        let hs = self.with_checked_out_routed(config, |c, cfg| {
+        let hs = self.with_checked_out_routed_visual(config, query_has_visual_inputs(query), |c, cfg| {
             if client_needs_gpu_load(c.as_ref(), cfg).0 {
                 let stage = loading_text_encoder_stage(cfg);
                 emit(&stage);
@@ -4188,18 +4260,21 @@ impl SharedLlmClientCache {
         Ok(hs)
     }
 
-    /// Ensure GPU VRAM has room for `config` before `cozy-llama` loads it. No-op when:
-    /// - the requested model (or same `weights_fingerprint`) is already loaded in `cozy-llama`,
-    /// - `live_free + will_release_old_llm >= required_llm_vram_bytes`, or
+    /// Ensure GPU VRAM has room for `config` (and for deferred `mmproj` initialization on
+    /// multimodal queries) before `cozy-llama` loads or encodes. No-op when:
+    /// - the requested model is already loaded and no deferred `mmproj` headroom is required,
+    /// - `live_free + will_release_old_llm >= needed_llm_bytes`, or
     /// - running on CPU / non-CUDA builds.
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-    fn ensure_vram_for_llm_load(
+    fn ensure_vram_for_llm_load_inner(
         &self,
         cached_client: Option<&CozyLlamaClient>,
         config: &LlmClientConfig,
+        has_visual_inputs: bool,
     ) {
         let (needs_load, will_release_old) = client_needs_gpu_load(cached_client, config);
-        if !needs_load {
+        let mmproj_loaded = cached_client.is_some_and(|c| c.mmproj_loaded);
+        if !needs_load && !(has_visual_inputs && !mmproj_loaded) {
             return;
         }
         let Some(dev) =
@@ -4207,16 +4282,15 @@ impl SharedLlmClientCache {
         else {
             return;
         };
-        let Some(stored_bytes) = estimate_config_llm_weight_bytes(config) else {
-            return;
-        };
-        let total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
+        let stored_bytes = needs_load.then(|| estimate_config_llm_weight_bytes(config)).flatten();
+        let mut total_vram = self.vram_budget_bytes.load(Ordering::Acquire);
+        if total_vram == 0 { total_vram = varena::query_nvml_total_bytes(dev).unwrap_or(0); }
         let effective_vram = match config.gpu_memory_limit.filter(|&b| b > 0) {
             Some(limit) if total_vram > 0 => total_vram.min(limit),
             Some(limit) => limit,
             None => total_vram,
         };
-        let needed_llm_bytes = required_llm_vram_bytes(stored_bytes, effective_vram);
+        let needed_llm_bytes = compute_pre_llm_relief_target_bytes(needs_load, has_visual_inputs, mmproj_loaded, stored_bytes, effective_vram);
         if needed_llm_bytes == 0 {
             return;
         }
@@ -4231,7 +4305,9 @@ impl SharedLlmClientCache {
         let llm_nvml = (llm_pid != 0)
             .then(|| varena::nvml_process_used_bytes(dev, llm_pid))
             .flatten();
-        let will_release_llm_bytes = if will_release_old {
+        let will_release_llm_bytes = if !needs_load {
+            0
+        } else if will_release_old {
             releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml)
         } else if config.is_multi_te_lru()
             && cached_client.is_some_and(CozyLlamaClient::is_shared_daemon)
@@ -4295,11 +4371,12 @@ impl SharedLlmClientCache {
                 None => 0,
             },
             |effective_free| {
-                let allow = should_demote_incoming_vmm_for_llm(
+                let allow = should_demote_incoming_vmm_for_llm_request(
                     effective_free,
                     needed_llm_bytes,
                     unpinned_incoming_vmm_bytes,
                     pinned_backing_available,
+                    has_visual_inputs,
                 );
                 if !allow {
                     tracing::info!(
@@ -4358,7 +4435,9 @@ impl SharedLlmClientCache {
             tracing::info!(
                 device = dev,
                 construction = %config.construction,
-                stored_llm_mib = stored_bytes >> 20,
+                needs_load,
+                has_visual_inputs,
+                stored_llm_mib = stored_bytes.unwrap_or(0) >> 20,
                 needed_llm_mib = needed_llm_bytes >> 20,
                 will_release_llm_mib = will_release_llm_bytes >> 20,
                 free_before_mib = stats.free_before_bytes >> 20,
@@ -4368,16 +4447,17 @@ impl SharedLlmClientCache {
                 siblings_demoted = stats.siblings_demoted,
                 incoming_vmm_freed_mib = stats.incoming_vmm_freed_bytes >> 20,
                 device_idle_freed_mib = stats.device_idle_freed_bytes >> 20,
-                "pre-LLM VRAM relief freed GPU headroom before cozy-llama load (preserving full GPU offload)"
+                "pre-LLM VRAM relief freed GPU headroom before cozy-llama load/encode (preserving full GPU offload)"
             );
         }
     }
 
     #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-    fn ensure_vram_for_llm_load(
+    fn ensure_vram_for_llm_load_inner(
         &self,
         _cached_client: Option<&CozyLlamaClient>,
         _config: &LlmClientConfig,
+        _has_visual_inputs: bool,
     ) {
     }
 
@@ -4638,6 +4718,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             spool_root,
             started: false,
             loaded: false,
+            mmproj_loaded: false,
             loaded_snapshot: None,
             loaded_store: None,
             loaded_component: None,
@@ -4702,6 +4783,7 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
         // Re-verify residency on next `Load` (`reused: true` if still resident and within cap,
         // or fresh partial/full reload if `Start` evicted oversized weights).
         self.loaded = false;
+        self.mmproj_loaded = false;
         Ok(())
     }
 
@@ -4862,6 +4944,11 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 )));
             }
             self.loaded = true;
+            if self.loaded_snapshot.as_deref() != Some(snapshot)
+                || self.loaded_component.as_deref() != model_component.filter(|c| !c.is_empty())
+            {
+                self.mmproj_loaded = false;
+            }
             self.loaded_snapshot = Some(snapshot.to_path_buf());
             self.loaded_store = model_store.map(Path::to_path_buf);
             self.loaded_component = model_component
@@ -5092,6 +5179,9 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
             }
         }
 
+        if query_has_visual_inputs(query) {
+            self.mmproj_loaded = true;
+        }
         Ok(parsed)
     }
 
@@ -5126,6 +5216,9 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
+        }
+        if query_has_visual_inputs(query) {
+            self.mmproj_loaded = true;
         }
         Ok(parsed)
     }
@@ -6290,7 +6383,7 @@ pub fn resolve_hidden_states_f32_cached(
             None
         };
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+            Some(slot) => slot.with_checked_out_routed_visual(&eff, query_has_visual_inputs(query), |c, cfg| {
                 if client_needs_gpu_load(c.as_ref(), cfg).0 {
                     CozyLlamaClient::ensure_loaded_cached(c, cfg)?;
                 }
@@ -6388,7 +6481,7 @@ pub fn resolve_fibo2_bundles_cached_with_stage(
             None
         };
         let raw = match client_cache {
-            Some(slot) => slot.with_checked_out_routed(&eff, |c, cfg| {
+            Some(slot) => slot.with_checked_out_routed_visual(&eff, query_has_visual_inputs(&query), |c, cfg| {
                 if client_needs_gpu_load(c.as_ref(), cfg).0 {
                     let stage = loading_text_encoder_stage(cfg);
                     emit(&stage);
@@ -9499,6 +9592,17 @@ mod tests {
             needed_h100 - (18 * gib + 922 * mib)
         );
         assert!(stats_inv2.free_after_bytes >= needed_h100);
+
+        // 5. Real-GPU RTX 5090 `orbit/orbit` (`washuu`): 32,607 MiB VRAM, 4,906 MiB warm H3.
+        let (rtx5090_vram, warm_h3) = (32_607 * mib, 4_906 * mib);
+        let fresh_target = compute_pre_llm_relief_target_bytes(true, true, false, Some(26 * gib), rtx5090_vram);
+        assert_eq!(fresh_target, rtx5090_vram - crate::server::MIN_DRIVER_OVERHEAD_BYTES);
+        assert!(should_demote_incoming_vmm_for_llm_request(rtx5090_vram - warm_h3, fresh_target, warm_h3, false, true));
+        assert!(!should_demote_incoming_vmm_for_llm_request(free_5090, needed_5090, incoming_5090, false, false));
+        // Already-loaded `qwen3-vl-32b` (`defer_mmproj=true`): multimodal needs 3 GiB for GPU mmproj.
+        assert_eq!(compute_pre_llm_relief_target_bytes(false, true, false, None, rtx5090_vram), MMPROJ_PRE_ENCODE_HEADROOM_BYTES);
+        assert_eq!(compute_pre_llm_relief_target_bytes(false, true, true, None, rtx5090_vram), 0);
+        assert_eq!(compute_pre_llm_relief_target_bytes(false, false, false, None, rtx5090_vram), 0);
     }
 
     #[test]

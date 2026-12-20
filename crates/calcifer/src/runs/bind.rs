@@ -1946,7 +1946,13 @@ fn validate(
     for field in &callable.request.fields {
         match document.get_mut(&field.name) {
             None if field.wire == Wire::Required => missing.push(describe::signature(field)),
-            None => {}
+            None => {
+                if let Type::Prompt(spec) = field.ty.plain()
+                    && let Some(err) = spec.min_references_error(&field.name, 0)
+                {
+                    problems.push(format!("{err}."));
+                }
+            }
             Some(value) => problems.extend(check_field(field, value, &field.name, &mut ignored)),
         }
     }
@@ -2338,7 +2344,7 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
         // Structured prompts can also arrive directly, bypassing the project's mention binder.
         (Type::Prompt(spec), Value::Object(prompt)) => {
             let refs: Vec<_> = match prompt.get("references") {
-                None | Some(Value::Null) => return vec![],
+                None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(items)) => items.iter().collect(),
                 Some(Value::Object(items)) => items.values().collect(),
                 _ => return vec![format!("{path}.references must be a list or a map of attachments.")],
@@ -2346,13 +2352,28 @@ fn check(ty: &Type, value: &mut Value, path: &str, ignored: &mut Vec<String>) ->
             if let Some(max) = spec.max && refs.len() > max {
                 return vec![format!("{path} takes at most {max} references, got {}.", refs.len())];
             }
+            let mut matching_media = 0usize;
             for item in refs {
+                if item.is_null() {
+                    continue;
+                }
                 let kind = item.get("type").and_then(Value::as_str).unwrap_or("image");
                 if !spec.kinds().iter().any(|t| t == kind || (t == "file" && MEDIA.contains(&kind))) {
                     return vec![format!("{path} does not accept {kind} references.")];
                 }
+                if !kind.eq_ignore_ascii_case("text") {
+                    matching_media += 1;
+                }
+            }
+            if let Some(err) = spec.min_references_error(path, matching_media) {
+                return vec![format!("{err}.")];
             }
             vec![]
+        }
+        (Type::Prompt(spec), Value::String(_)) if spec.min.unwrap_or(0) > 0 => {
+            spec.min_references_error(path, 0)
+                .map(|err| vec![format!("{err}.")])
+                .unwrap_or_default()
         }
         (Type::Media { .. } | Type::Pickup(_), Value::Object(_)) => vec![],
         // A prompt where only words go: the Runtime takes its text and leaves its files out, saying so (cl-944).

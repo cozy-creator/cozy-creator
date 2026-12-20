@@ -551,6 +551,21 @@ async fn cl1421_inline_prompt_references_bind_attached_files_and_refuse_unstaged
     .await
     .unwrap();
     assert!(bound_str.files.is_empty());
+
+    // 6. `orbit/orbit` requires >= 1 image reference (`PromptSpec.min = 1`) at bind time.
+    let orbit_iface = api::builtins::find("orbit").expect("orbit builtin").interface();
+    let orbit_callable = orbit_iface.callables.iter().find(|c| c.name == "orbit").unwrap();
+    for bad in [
+        vec![],
+        vec!["instructions=smooth 360 degree turn".into()],
+        vec![r#"instructions:={"text":"smooth 360 degree turn","references":[]}"#.into()],
+    ] {
+        let err = bind("_/orbit/orbit", None, "", &orbit_iface, orbit_callable, &mk_terms(bad, vec![]))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "request_payload_invalid");
+        assert!(err.message.contains("requires at least 1 image reference"), "{}", err.message);
+    }
 }
 
 #[tokio::test]

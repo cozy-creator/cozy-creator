@@ -175,6 +175,9 @@ pub struct PromptSpec {
     /// Media kinds accepted as prompt mentions (`["image"]`, `["audio", "image", "video"]`, ...).
     #[serde(default)]
     pub kinds: Vec<String>,
+    /// Minimum number of bound media references required (e.g. `1` for `orbit/orbit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<usize>,
     /// Maximum number of bound references kept; overflow references are dropped with one warning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<usize>,
@@ -194,6 +197,7 @@ impl Default for PromptSpec {
     fn default() -> Self {
         Self {
             kinds: Vec::new(),
+            min: None,
             max: None,
             promote_edit_to_front: true,
             normalize_dots: false,
@@ -230,8 +234,28 @@ impl PromptSpec {
             .any(|rule| rule.template.trim() == "<{name}>")
     }
 
-    /// Validate all label rule templates on this prompt spec.
+    /// Return a user-facing validation error if `count` is below `self.min`.
+    pub fn min_references_error(&self, path: &str, count: usize) -> Option<String> {
+        let min = self.min.filter(|&m| m > 0)?;
+        if count >= min {
+            return None;
+        }
+        let kinds = if self.kinds.is_empty() {
+            "media".to_owned()
+        } else {
+            self.kinds.join("/")
+        };
+        let noun = if min == 1 { "reference" } else { "references" };
+        Some(format!("{path} requires at least {min} {kinds} {noun}, got {count}"))
+    }
+
+    /// Validate all label rule templates and min/max reference bounds on this prompt spec.
     pub fn validate(&self) -> Result<(), String> {
+        if let (Some(min), Some(max)) = (self.min, self.max)
+            && min > max
+        {
+            return Err(format!("prompt min references ({min}) exceeds max ({max})"));
+        }
         for rule in &self.labels {
             rule.validate_placeholders()?;
         }
@@ -1404,6 +1428,7 @@ mod tests {
     fn label_rendering_supports_all_placeholders_and_dot_normalization() {
         let spec = PromptSpec {
             kinds: vec!["image".into()],
+            min: None,
             max: Some(4),
             promote_edit_to_front: true,
             normalize_dots: false,
