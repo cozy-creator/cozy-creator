@@ -6970,6 +6970,29 @@ struct GraphBatch {
     device_hidden: Vec<Vec<f32>>,
 }
 
+fn checked_winners(bytes: &[u8], width: usize, vocab: usize) -> Result<Vec<u32>> {
+    if width == 0 || width.checked_mul(4) != Some(bytes.len()) {
+        return Err(Error::Runtime("invalid verification winner count".into()));
+    }
+    bytes.chunks_exact(4).map(|b| {
+        let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        if (id as usize) < vocab {
+            Ok(id)
+        } else {
+            Err(Error::Runtime("invalid verification token ID".into()))
+        }
+    }).collect()
+}
+
+#[test]
+fn compact_winners_reject_truncated_and_invalid_rows() {
+    let bytes: Vec<_> = [7u32, 0, 131_072].into_iter().flat_map(u32::to_le_bytes).collect();
+    assert_eq!(checked_winners(&bytes, 3, 151_936).unwrap(), [7, 0, 131_072]);
+    assert!(checked_winners(&bytes, 2, 151_936).is_err());
+    assert!(checked_winners(&bytes[..11], 3, 151_936).is_err());
+    assert!(checked_winners(&bytes, 3, 131_072).is_err());
+}
+
 pub(crate) enum Prediction<L> {
     Scores(L),
     Greedy(u32),
@@ -7685,11 +7708,7 @@ impl QwenDecodeSession {
             let d = model.config.hidden_size;
             let (winners, flat_logits) = if winners_only {
                 let bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
-                let ids: Vec<_> = bytes.chunks_exact(4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
-                if bytes.len() != 4 * m || ids.iter().any(|&id| id as usize >= vocab) {
-                    return Err(Error::Runtime("invalid verification winner buffer".into()));
-                }
+                let ids = checked_winners(&bytes, m, vocab)?;
                 (Some(ids), Vec::new())
             } else {
                 (None, ctx.to_host_f32(&bufs.d_logits)?)
