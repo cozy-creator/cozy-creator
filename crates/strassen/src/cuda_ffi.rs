@@ -9241,6 +9241,7 @@ impl StrassenKernelOps {
         k: i32,
         sms: i32,
         config: i32,
+        workspace: &DeviceBuf,
         stream: StreamHandle,
     ) -> Result<()> {
         let func = self.sidecar.quant().fp8_gemm.ok_or_else(|| {
@@ -9250,7 +9251,8 @@ impl StrassenKernelOps {
             )
         })?;
         let bias_ptr = bias.map_or(std::ptr::null(), |p| p as *const c_void);
-        // SAFETY: Caller supplies valid FP8 E4M3 / F32 / BF16-or-FP16 device pointers and live stream.
+        // SAFETY: Caller supplies valid FP8 E4M3 / F32 / BF16-or-FP16 device pointers,
+        // stream-owned workspace, and live stream.
         check_cu("gemm_fp8_tma", unsafe {
             func(
                 q as *const c_void,
@@ -9266,6 +9268,8 @@ impl StrassenKernelOps {
                 k,
                 sms,
                 config,
+                workspace.ptr() as *mut c_void,
+                workspace.bytes(),
                 stream.raw(),
             )
         })

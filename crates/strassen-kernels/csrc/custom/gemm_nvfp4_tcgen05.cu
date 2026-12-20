@@ -362,12 +362,9 @@ __global__ void __launch_bounds__(128, 4) gemm_nvfp4_tcgen05_swizzle_scales_kern
 }
 
 #ifdef _MSC_VER
-// MSVC Win64 C2719-safe by-value staging carrier for 128-byte-aligned `CUtensorMap` params
-// (matches `strassen_win_gemm_fp8.cu`, zero raw allocations, 100% CUDA Graph safe).
-constexpr size_t kParamRingSlots = 256;
-constexpr size_t kParamSlotBytes = 4096;
-__device__ alignas(128) unsigned char g_nvfp4_sm100_param_ring[kParamRingSlots][kParamSlotBytes];
-
+// MSVC Win64 C2719-safe by-value staging carrier for 128-byte-aligned `CUtensorMap` params.
+// Stages into a 256-byte-aligned slice inside the caller-supplied `varena` workspace
+// (zero device globals, zero raw allocations, zero host sync, 100% CUDA Graph safe).
 template <typename Kernel>
 struct alignas(8) MsvcSafeParams {
     static constexpr size_t kCopyBytes =
@@ -378,7 +375,7 @@ struct alignas(8) MsvcSafeParams {
 template <typename Kernel>
 __global__ void stage_nvfp4_tcgen05_params_kernel(
     typename Kernel::Params* __restrict__ dst_global,
-    MsvcSafeParams<Kernel> raw_params) {
+    const __grid_constant__ MsvcSafeParams<Kernel> raw_params) {
     auto* dst = reinterpret_cast<uint64_t*>(dst_global);
     const auto* src = reinterpret_cast<const uint64_t*>(raw_params.storage);
     constexpr int kWords = static_cast<int>(MsvcSafeParams<Kernel>::kCopyBytes / sizeof(uint64_t));
@@ -409,25 +406,6 @@ void strassen_nvfp4_sm100_msvc_tma_kernel(const typename Kernel::Params* __restr
 #endif
     Kernel op;
     op(*params_ptr, smem_buf);
-}
-
-inline cudaError_t acquire_param_slot(int device, void** out_slot) {
-    static std::atomic<void*> ring_bases[64] = {};
-    static std::atomic<uint32_t> ring_cursors[64] = {};
-    const int dev_idx = device & 63;
-    void* base = ring_bases[dev_idx].load(std::memory_order_acquire);
-    if (base == nullptr) {
-        const cudaError_t e = cudaGetSymbolAddress(&base, g_nvfp4_sm100_param_ring);
-        if (e != cudaSuccess) {
-            return e;
-        }
-        ring_bases[dev_idx].store(base, std::memory_order_release);
-    }
-    const uint32_t slot =
-        ring_cursors[dev_idx].fetch_add(1u, std::memory_order_relaxed) &
-        static_cast<uint32_t>(kParamRingSlots - 1u);
-    *out_slot = static_cast<unsigned char*>(base) + static_cast<size_t>(slot) * kParamSlotBytes;
-    return cudaSuccess;
 }
 #endif
 
@@ -608,6 +586,8 @@ struct Sm100Nvfp4Gemm {
         int k,
         void* cutlass_ws,
         size_t cutlass_ws_avail,
+        void* msvc_params_slot,
+        size_t msvc_params_bytes,
         cudaStream_t stream) {
         int device = 0;
         const cudaError_t dev_err = cudaGetDevice(&device);
@@ -640,11 +620,17 @@ struct Sm100Nvfp4Gemm {
             alignof(MsvcSafeParams<Kernel>) <= 8,
             "MsvcSafeParams must remain <= 8-byte aligned to avoid MSVC C2719");
         static_assert(
-            MsvcSafeParams<Kernel>::kCopyBytes <= kParamSlotBytes,
-            "Kernel::Params exceeds static 128-byte-aligned ring slot capacity");
+            sizeof(void*) + MsvcSafeParams<Kernel>::kCopyBytes <= 4096u,
+            "stage_nvfp4_tcgen05_params_kernel parameters exceed 4 KiB CUDA kernel parameter limit");
         static_assert(
-            (kParamSlotBytes % 128u) == 0u,
-            "Param ring slot stride must preserve 128-byte TMA alignment");
+            (kWorkspaceAlign % 128u) == 0u,
+            "Workspace alignment must preserve 128-byte TMA alignment");
+
+        if (msvc_params_slot == nullptr ||
+            msvc_params_bytes < align_up(sizeof(typename Kernel::Params), 128u) ||
+            (reinterpret_cast<uintptr_t>(msvc_params_slot) & 127u) != 0u) {
+            return cudaErrorInvalidValue;
+        }
 
         static std::atomic<uint64_t> configured{0};
         const uint64_t bit = uint64_t{1} << (device & 63);
@@ -659,12 +645,7 @@ struct Sm100Nvfp4Gemm {
             configured.fetch_or(bit, std::memory_order_relaxed);
         }
 
-        void* raw_slot = nullptr;
-        const cudaError_t slot_err = acquire_param_slot(device, &raw_slot);
-        if (slot_err != cudaSuccess) {
-            return slot_err;
-        }
-        auto* d_params = static_cast<typename Kernel::Params*>(raw_slot);
+        auto* d_params = static_cast<typename Kernel::Params*>(msvc_params_slot);
 
         MsvcSafeParams<Kernel> carrier{};
         std::memcpy(carrier.storage, &params, sizeof(params));
@@ -675,6 +656,9 @@ struct Sm100Nvfp4Gemm {
             return stage_err;
         }
 
+        // Omit PDL (`cudaLaunchAttributeProgrammaticStreamSerialization`) so hardware guarantees
+        // `stage_nvfp4_tcgen05_params_kernel` completes before `strassen_nvfp4_sm100_msvc_tma_kernel`
+        // reads `d_params`.
         cudaLaunchAttribute attributes[1];
         attributes[0].id = cudaLaunchAttributeClusterDimension;
         attributes[0].val.clusterDim = {
@@ -691,6 +675,12 @@ struct Sm100Nvfp4Gemm {
             strassen_nvfp4_sm100_msvc_tma_kernel<Kernel>,
             static_cast<const typename Kernel::Params*>(d_params));
 #else
+        (void)msvc_params_slot;
+        (void)msvc_params_bytes;
+        static_assert(
+            sizeof(typename Kernel::Params) <= 4096u,
+            "Kernel::Params exceeds 4 KiB CUDA kernel parameter limit");
+
         static std::atomic<uint64_t> configured{0};
         const uint64_t bit = uint64_t{1} << (device & 63);
         if (!(configured.load(std::memory_order_relaxed) & bit)) {
@@ -728,6 +718,8 @@ struct WorkspaceLayout {
     size_t sfb_off = 0;
     size_t cutlass_off = 0;
     size_t cutlass_bytes = 0;
+    size_t msvc_params_off = 0;
+    size_t msvc_params_bytes = 0;
     size_t total_bytes = 0;
 };
 
@@ -745,9 +737,20 @@ inline WorkspaceLayout compute_workspace_layout(int m, int n, int k) {
     wl.sfb_off = wl.sfa_off + sfa_bytes;
     wl.cutlass_off = wl.sfb_off + sfb_bytes;
     wl.cutlass_bytes = cutlass_bytes;
+    wl.msvc_params_off = wl.cutlass_off + cutlass_bytes;
+#ifdef _MSC_VER
+    constexpr size_t kBf16Params = align_up(
+        sizeof(typename Sm100Nvfp4Gemm<cutlass::bfloat16_t>::Kernel::Params), kWorkspaceAlign);
+    constexpr size_t kFp16Params = align_up(
+        sizeof(typename Sm100Nvfp4Gemm<cutlass::half_t>::Kernel::Params), kWorkspaceAlign);
+    wl.msvc_params_bytes = kBf16Params > kFp16Params ? kBf16Params : kFp16Params;
+#else
+    wl.msvc_params_bytes = 0u;
+#endif
     // Reserve 256B alignment slack so even a 16B-aligned caller pointer can be internally
     // aligned to 256B without exceeding `total_bytes`.
-    wl.total_bytes = align_up(wl.cutlass_off + cutlass_bytes + kWorkspaceAlign, kWorkspaceAlign);
+    wl.total_bytes =
+        align_up(wl.msvc_params_off + wl.msvc_params_bytes + kWorkspaceAlign, kWorkspaceAlign);
     return wl;
 }
 
@@ -827,7 +830,7 @@ cudaError_t run_sm100_nvfp4_gemm(
     const uintptr_t raw_ws = reinterpret_cast<uintptr_t>(workspace);
     const uintptr_t aligned_ws = (raw_ws + (kWorkspaceAlign - 1u)) & ~(kWorkspaceAlign - 1u);
     const size_t align_pad = static_cast<size_t>(aligned_ws - raw_ws);
-    if (align_pad + wl.cutlass_off + wl.cutlass_bytes > workspace_bytes) {
+    if (align_pad + wl.msvc_params_off + wl.msvc_params_bytes > workspace_bytes) {
         return cudaErrorInvalidValue;
     }
 
@@ -836,6 +839,8 @@ cudaError_t run_sm100_nvfp4_gemm(
     uint8_t* sfa = ws_base + wl.sfa_off;
     uint8_t* sfb_ws = ws_base + wl.sfb_off;
     void* cutlass_ws = (wl.cutlass_bytes > 0u) ? static_cast<void*>(ws_base + wl.cutlass_off) : nullptr;
+    void* msvc_params_slot =
+        (wl.msvc_params_bytes > 0u) ? static_cast<void*>(ws_base + wl.msvc_params_off) : nullptr;
 
     // 1. Dynamic BF16/FP16 activation -> NVFP4 E2M1 + pre-swizzled 128x4 `SfAtom` SFA.
     {
@@ -865,7 +870,7 @@ cudaError_t run_sm100_nvfp4_gemm(
     // 3. CUTLASS v4.9.0 `sm_100a` `tcgen05` 1SM NVFP4 GEMM + fused `w_scale_2` + `bias` EVT.
     return Sm100Nvfp4Gemm<Out>::launch_gemm(
         a_q, w, sfa, sfb_ptr, w_scale_2, bias, out, m, n, k,
-        cutlass_ws, wl.cutlass_bytes, stream);
+        cutlass_ws, wl.cutlass_bytes, msvc_params_slot, wl.msvc_params_bytes, stream);
 }
 
 }  // namespace

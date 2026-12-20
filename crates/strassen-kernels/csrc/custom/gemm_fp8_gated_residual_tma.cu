@@ -75,7 +75,6 @@ inline CUresult encode_tiled(
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
 
 #include "export.h"
@@ -116,16 +115,15 @@ inline int resolve_sm_count(int device, int sms) {
 }
 
 #ifdef _MSC_VER
-// MSVC Win64 C2719-safe by-value staging carrier for 128-byte-aligned `CUtensorMap` params
-// (matches `strassen_win_gemm_fp8.cu`, zero `cudaMalloc`, 100% CUDA Graph safe, partitioned into
-// 16 disjoint per-stream slices with GPU event-fenced LRU eviction, ST-8).
-constexpr size_t kParamRingSlots = 256;
-constexpr size_t kParamSlotBytes = 2048;
-constexpr size_t kParamStreamSlices = 16;
-constexpr size_t kParamSlotsPerStream = kParamRingSlots / kParamStreamSlices;
-static_assert(kParamStreamSlices * kParamSlotsPerStream == kParamRingSlots,
-              "Param ring must divide evenly into per-stream slices");
-__device__ alignas(128) unsigned char g_evt_sm120_param_ring[kParamRingSlots][kParamSlotBytes];
+// MSVC Win64 C2719-safe by-value staging carrier for 128-byte-aligned `CUtensorMap` params.
+// Stages into a 256-byte-aligned slice at the front of the caller-supplied `varena` workspace
+// (zero device globals, zero mutexes, zero host sync, 100% CUDA Graph capture/replay safe).
+constexpr size_t kMsvcParamAlign = 256u;
+
+template <typename Kernel>
+constexpr size_t msvc_param_slot_bytes() {
+    return (sizeof(typename Kernel::Params) + kMsvcParamAlign - 1u) & ~(kMsvcParamAlign - 1u);
+}
 
 template <typename Kernel>
 struct alignas(8) MsvcSafeParams {
@@ -137,7 +135,7 @@ struct alignas(8) MsvcSafeParams {
 template <typename Kernel>
 __global__ void stage_gemm_evt_params_kernel(
     typename Kernel::Params* __restrict__ dst_global,
-    MsvcSafeParams<Kernel> raw_params) {
+    const __grid_constant__ MsvcSafeParams<Kernel> raw_params) {
     auto* dst = reinterpret_cast<uint64_t*>(dst_global);
     const auto* src = reinterpret_cast<const uint64_t*>(raw_params.storage);
     constexpr int kWords = static_cast<int>(MsvcSafeParams<Kernel>::kCopyBytes / sizeof(uint64_t));
@@ -168,147 +166,6 @@ void strassen_evt_msvc_tma_kernel(const typename Kernel::Params* __restrict__ pa
 #endif
     Kernel op;
     op(*params_ptr, smem_buf);
-}
-
-inline bool stream_is_capturing(cudaStream_t stream) {
-    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-    return cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-           cap_status != cudaStreamCaptureStatusNone;
-}
-
-struct StreamParamSlice {
-    bool occupied = false;
-    cudaStream_t stream = nullptr;
-    uint32_t cursor = 0;
-    uint64_t last_used = 0;
-    cudaEvent_t done_event = nullptr;
-};
-
-struct DeviceParamRingState {
-    std::mutex mu;
-    void* base = nullptr;
-    uint64_t tick = 0;
-    StreamParamSlice slices[kParamStreamSlices];
-};
-
-inline DeviceParamRingState& param_ring_state(int device) {
-    static DeviceParamRingState states[64];
-    return states[device & 63];
-}
-
-inline cudaError_t acquire_param_slot(
-    int device,
-    cudaStream_t stream,
-    bool capturing,
-    void** out_slot,
-    int* out_slice_idx) {
-    auto& ring = param_ring_state(device);
-    std::lock_guard<std::mutex> lock(ring.mu);
-    if (ring.base == nullptr) {
-        void* sym_base = nullptr;
-        const cudaError_t e = cudaGetSymbolAddress(&sym_base, g_evt_sm120_param_ring);
-        if (e != cudaSuccess) {
-            return e;
-        }
-        ring.base = sym_base;
-    }
-
-    int chosen = -1;
-    for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
-        if (ring.slices[i].occupied && ring.slices[i].stream == stream) {
-            chosen = i;
-            break;
-        }
-    }
-    if (chosen < 0) {
-        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
-            if (!ring.slices[i].occupied) {
-                chosen = i;
-                ring.slices[i].occupied = true;
-                ring.slices[i].stream = stream;
-                ring.slices[i].cursor = 0;
-                break;
-            }
-        }
-    }
-    if (chosen < 0) {
-        uint64_t best_tick = ~uint64_t{0};
-        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
-            auto& sl = ring.slices[i];
-            if (sl.done_event != nullptr && cudaEventQuery(sl.done_event) == cudaSuccess &&
-                sl.last_used < best_tick) {
-                best_tick = sl.last_used;
-                chosen = i;
-            }
-        }
-        if (chosen >= 0) {
-            ring.slices[chosen].stream = stream;
-            ring.slices[chosen].cursor = 0;
-        }
-    }
-    if (chosen < 0) {
-        if (capturing) {
-            return cudaErrorNotSupported;
-        }
-        int lru_with_event = -1;
-        uint64_t best_event_tick = ~uint64_t{0};
-        int lru_any = 0;
-        uint64_t best_any_tick = ~uint64_t{0};
-        for (int i = 0; i < static_cast<int>(kParamStreamSlices); ++i) {
-            const auto& sl = ring.slices[i];
-            if (sl.last_used < best_any_tick) {
-                best_any_tick = sl.last_used;
-                lru_any = i;
-            }
-            if (sl.done_event != nullptr && sl.last_used < best_event_tick) {
-                best_event_tick = sl.last_used;
-                lru_with_event = i;
-            }
-        }
-        if (lru_with_event >= 0) {
-            const cudaError_t wait_err =
-                cudaStreamWaitEvent(stream, ring.slices[lru_with_event].done_event, 0);
-            if (wait_err != cudaSuccess) {
-                return wait_err;
-            }
-            chosen = lru_with_event;
-        } else {
-            const cudaError_t sync_err = cudaDeviceSynchronize();
-            if (sync_err != cudaSuccess) {
-                return sync_err;
-            }
-            chosen = lru_any;
-        }
-        ring.slices[chosen].stream = stream;
-        ring.slices[chosen].cursor = 0;
-    }
-
-    auto& sl = ring.slices[chosen];
-    sl.last_used = ++ring.tick;
-    const uint32_t local_slot = sl.cursor++ & static_cast<uint32_t>(kParamSlotsPerStream - 1u);
-    const size_t global_slot =
-        static_cast<size_t>(chosen) * kParamSlotsPerStream + static_cast<size_t>(local_slot);
-    *out_slot = static_cast<unsigned char*>(ring.base) + global_slot * kParamSlotBytes;
-    *out_slice_idx = chosen;
-    return cudaSuccess;
-}
-
-inline void record_param_slot_done(int device, int slice_idx, cudaStream_t stream, bool capturing) {
-    if (capturing || slice_idx < 0 || slice_idx >= static_cast<int>(kParamStreamSlices)) {
-        return;
-    }
-    auto& ring = param_ring_state(device);
-    std::lock_guard<std::mutex> lock(ring.mu);
-    auto& sl = ring.slices[slice_idx];
-    if (!sl.occupied || sl.stream != stream) {
-        return;
-    }
-    if (sl.done_event == nullptr) {
-        (void)cudaEventCreateWithFlags(&sl.done_event, cudaEventDisableTiming);
-    }
-    if (sl.done_event != nullptr) {
-        (void)cudaEventRecord(sl.done_event, stream);
-    }
 }
 #endif
 
@@ -476,7 +333,14 @@ struct Sm120Fp8EvtResGate {
             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
             static_cast<int64_t>(N), static_cast<int64_t>(N), M, N, K, device, sms);
         const size_t raw = Gemm::get_workspace_size(args);
-        return (raw + 255u) & ~size_t{255u};
+        const size_t cutlass_ws = (raw + 255u) & ~size_t{255u};
+#ifdef _MSC_VER
+        // Reserve 256B alignment slack + 256B-aligned Kernel::Params staging slice at the front of
+        // the caller-supplied workspace so Win64 MSVC avoids C2719 with zero device globals.
+        return kMsvcParamAlign + msvc_param_slot_bytes<Kernel>() + cutlass_ws;
+#else
+        return cutlass_ws;
+#endif
     }
 
     static cudaError_t run(
@@ -512,28 +376,42 @@ struct Sm120Fp8EvtResGate {
         }
 
         const size_t needed = Gemm::get_workspace_size(args);
-        if (needed > 0) {
-            if (workspace == nullptr || workspace_bytes_avail < needed) {
-                return cudaErrorInvalidValue;
-            }
-            const cutlass::Status init_st = Kernel::initialize_workspace(args, workspace, stream);
-            if (init_st != cutlass::Status::kSuccess) {
-                return cudaErrorUnknown;
-            }
-        }
-
-        auto params = Kernel::to_underlying_arguments(args, workspace);
 
 #ifdef _MSC_VER
         static_assert(
             alignof(MsvcSafeParams<Kernel>) <= 8,
             "MsvcSafeParams must remain <= 8-byte aligned to avoid MSVC C2719");
         static_assert(
-            MsvcSafeParams<Kernel>::kCopyBytes <= kParamSlotBytes,
-            "Kernel::Params exceeds static 128-byte-aligned ring slot capacity");
+            sizeof(void*) + MsvcSafeParams<Kernel>::kCopyBytes <= 4096u,
+            "stage_gemm_evt_params_kernel parameters exceed 4 KiB CUDA kernel parameter limit");
         static_assert(
-            (kParamSlotBytes % 128u) == 0u,
-            "Param ring slot stride must preserve 128-byte TMA alignment");
+            (kMsvcParamAlign % 128u) == 0u,
+            "MSVC param staging alignment must preserve 128-byte TMA alignment");
+
+        constexpr size_t kParamBytes = msvc_param_slot_bytes<Kernel>();
+        if (workspace == nullptr) {
+            return cudaErrorInvalidValue;
+        }
+        const uintptr_t raw_ws = reinterpret_cast<uintptr_t>(workspace);
+        const uintptr_t aligned_ws = (raw_ws + (kMsvcParamAlign - 1u)) & ~(kMsvcParamAlign - 1u);
+        const size_t align_pad = static_cast<size_t>(aligned_ws - raw_ws);
+        if (workspace_bytes_avail < align_pad + kParamBytes ||
+            (workspace_bytes_avail - align_pad - kParamBytes) < needed) {
+            return cudaErrorInvalidValue;
+        }
+
+        auto* d_params = reinterpret_cast<typename Kernel::Params*>(aligned_ws);
+        void* cutlass_ws = (needed > 0)
+            ? reinterpret_cast<void*>(aligned_ws + kParamBytes)
+            : nullptr;
+        if (needed > 0) {
+            const cutlass::Status init_st = Kernel::initialize_workspace(args, cutlass_ws, stream);
+            if (init_st != cutlass::Status::kSuccess) {
+                return cudaErrorUnknown;
+            }
+        }
+
+        auto params = Kernel::to_underlying_arguments(args, cutlass_ws);
 
         static std::atomic<uint64_t> configured{0};
         const uint64_t bit = uint64_t{1} << (device & 63);
@@ -548,25 +426,17 @@ struct Sm120Fp8EvtResGate {
             configured.fetch_or(bit, std::memory_order_relaxed);
         }
 
-        const bool capturing = stream_is_capturing(stream);
-        void* raw_slot = nullptr;
-        int slice_idx = -1;
-        const cudaError_t slot_err =
-            acquire_param_slot(device, stream, capturing, &raw_slot, &slice_idx);
-        if (slot_err != cudaSuccess) {
-            return slot_err;
-        }
-        auto* d_params = static_cast<typename Kernel::Params*>(raw_slot);
-
         MsvcSafeParams<Kernel> carrier{};
         std::memcpy(carrier.storage, &params, sizeof(params));
         stage_gemm_evt_params_kernel<Kernel><<<1, 32, 0, stream>>>(d_params, carrier);
         const cudaError_t stage_err = cudaGetLastError();
         if (stage_err != cudaSuccess) {
-            record_param_slot_done(device, slice_idx, stream, capturing);
             return stage_err;
         }
 
+        // Omit PDL (`cudaLaunchAttributeProgrammaticStreamSerialization`) so hardware guarantees
+        // `stage_gemm_evt_params_kernel` completes before `strassen_evt_msvc_tma_kernel` reads
+        // `d_params`.
         cudaLaunchAttribute attributes[1];
         attributes[0].id = cudaLaunchAttributeClusterDimension;
         attributes[0].val.clusterDim = {
@@ -578,13 +448,27 @@ struct Sm120Fp8EvtResGate {
             stream,
             attributes,
             1};
-        const cudaError_t launch_err = cudaLaunchKernelEx(
+        return cudaLaunchKernelEx(
             &config,
             strassen_evt_msvc_tma_kernel<Kernel>,
             static_cast<const typename Kernel::Params*>(d_params));
-        record_param_slot_done(device, slice_idx, stream, capturing);
-        return launch_err;
 #else
+        static_assert(
+            sizeof(typename Kernel::Params) <= 4096u,
+            "Kernel::Params exceeds 4 KiB CUDA kernel parameter limit");
+
+        if (needed > 0) {
+            if (workspace == nullptr || workspace_bytes_avail < needed) {
+                return cudaErrorInvalidValue;
+            }
+            const cutlass::Status init_st = Kernel::initialize_workspace(args, workspace, stream);
+            if (init_st != cutlass::Status::kSuccess) {
+                return cudaErrorUnknown;
+            }
+        }
+
+        auto params = Kernel::to_underlying_arguments(args, workspace);
+
         static std::atomic<uint64_t> configured{0};
         const uint64_t bit = uint64_t{1} << (device & 63);
         if (!(configured.load(std::memory_order_relaxed) & bit)) {

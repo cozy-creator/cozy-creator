@@ -162,6 +162,8 @@ struct TmaGemm {
         args.hw_info.device_id = device;
         args.hw_info.sm_count = sms;
         if (!Kernel::can_implement(args)) return cudaErrorNotSupported;
+        static_assert(sizeof(typename Kernel::Params) <= 4096u,
+                      "Kernel::Params exceeds 4 KiB CUDA kernel parameter limit");
         auto params = Kernel::to_underlying_arguments(args, nullptr);
         cudaLaunchAttribute attributes[2];
         attributes[0].id = cudaLaunchAttributeClusterDimension;
