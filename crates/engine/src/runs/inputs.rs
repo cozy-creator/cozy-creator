@@ -127,6 +127,8 @@ pub(super) fn validate_request_inputs(
         if let Some(val) = obj.get(&field.name) {
             let mut cloned = val.clone();
             check_value(&field.ty, &mut cloned, &field.name, &staged, false, &mut ignored)?;
+        } else if let Type::Prompt(spec) = field.ty.plain() {
+            check_prompt_min_references(spec, None, &field.name)?;
         }
     }
     Ok(())
@@ -151,6 +153,8 @@ pub(super) fn validate_and_strip_request(
     for field in &schema.fields {
         if let Some(val) = obj.get_mut(&field.name) {
             check_value(&field.ty, val, &field.name, &staged, true, &mut ignored)?;
+        } else if let Type::Prompt(spec) = field.ty.plain() {
+            check_prompt_min_references(spec, None, &field.name)?;
         }
     }
 
@@ -228,6 +232,9 @@ fn check_value(
     ignored: &mut Vec<String>,
 ) -> Result<(), Refused> {
     if value.is_null() {
+        if let Type::Prompt(spec) = ty {
+            check_prompt_min_references(spec, None, path)?;
+        }
         return Ok(());
     }
     match ty {
@@ -276,8 +283,8 @@ fn check_value(
             }
             _ => Err(not_staged(path)),
         },
-        Type::Prompt(_) => match value {
-            Value::String(_) => Ok(()),
+        Type::Prompt(spec) => match value {
+            Value::String(_) => check_prompt_min_references(spec, Some(value), path),
             Value::Object(obj) => {
                 if let Some(refs_val) = obj.get_mut("references") {
                     check_prompt_references(refs_val, &format!("{path}.references"), staged, strip, ignored)?;
@@ -292,9 +299,9 @@ fn check_value(
                         }
                     });
                 }
-                Ok(())
+                check_prompt_min_references(spec, Some(value), path)
             }
-            _ => Ok(()),
+            _ => check_prompt_min_references(spec, Some(value), path),
         },
         Type::Str => {
             // Calcifer may pass a structured prompt object `{text, references}` into a `Type::Str`
@@ -413,6 +420,46 @@ fn check_value(
         | Type::Model
         | Type::Unknown => Ok(()),
     }
+}
+
+fn prompt_ref_matches_kinds(item: &Value, kinds: &[String]) -> bool {
+    match item {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Object(obj) => {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("image");
+            if kind.eq_ignore_ascii_case("text") {
+                return false;
+            }
+            if kinds.is_empty() {
+                return true;
+            }
+            kinds.iter().any(|k| {
+                k.eq_ignore_ascii_case(kind)
+                    || (k == "file" && matches!(kind, "image" | "video" | "audio" | "file"))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn check_prompt_min_references(
+    spec: &api::interface::PromptSpec,
+    value: Option<&Value>,
+    path: &str,
+) -> Result<(), Refused> {
+    if spec.min.unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let count = match value.and_then(Value::as_object).and_then(|o| o.get("references")) {
+        Some(Value::Array(items)) => items.iter().filter(|i| prompt_ref_matches_kinds(i, spec.kinds())).count(),
+        Some(Value::Object(map)) => map.values().filter(|i| prompt_ref_matches_kinds(i, spec.kinds())).count(),
+        _ => 0,
+    };
+    if let Some(message) = spec.min_references_error(path, count) {
+        return Err(Refused { code: "invalid_request", message, locked: None });
+    }
+    Ok(())
 }
 
 fn check_prompt_references(
@@ -603,5 +650,28 @@ mod tests {
         let err = validate_and_strip_request(&entry, &mut bad_tree, &staged).unwrap_err();
         assert_eq!(err.code, "input_not_staged");
         assert!(err.message.contains("dataset"));
+    }
+
+    #[test]
+    fn refuses_orbit_missing_subject_image_at_admission_before_weight_load() {
+        let orbit_iface = api::builtins::find_by_application("orbit:app")
+            .expect("orbit builtin")
+            .interface_value();
+        let entry = api::interface::entrypoint(&orbit_iface, "orbit").expect("orbit entrypoint");
+        for bad in [
+            json!({}),
+            json!({"instructions": "smooth 360 degree turn"}),
+            json!({"instructions": {"text": "smooth 360 degree turn", "references": []}}),
+            json!({"instructions": {"text": "text only", "references": [{"type": "text", "key": "note"}]}}),
+        ] {
+            let err = validate_request_inputs(entry, &bad, &[]).unwrap_err();
+            assert_eq!(err.code, "invalid_request", "payload={bad}");
+            assert!(err.message.contains("requires at least 1 image reference"), "{}", err.message);
+            assert_eq!(validate_and_strip_request(entry, &mut bad.clone(), &[]).unwrap_err().code, "invalid_request");
+        }
+        let img = sample_input("instructions.references.0.file", 'e');
+        let mut valid = json!({"instructions": {"text": "Turn <hero>", "references": [{"key": "hero", "type": "image", "file": img.digest}]}});
+        validate_request_inputs(entry, &valid, std::slice::from_ref(&img)).unwrap();
+        assert!(validate_and_strip_request(entry, &mut valid, &[img]).unwrap().is_empty());
     }
 }

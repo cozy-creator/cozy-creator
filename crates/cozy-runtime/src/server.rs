@@ -44,7 +44,7 @@ use crate::llm_client::{
     CancelFlag, LlmClientConfig, ModelNeedRelay, SharedLlmClientCache,
 };
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, WarmLoadedTeEntry};
+use crate::llm_client::{CozyLlamaClient, LlmMemorySnapshot, PreLlmVramHost, WarmLoadedTeEntry};
 #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
 use crate::llm_client::{
     SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES, shared_daemon_socket_path,
@@ -94,6 +94,74 @@ pub const DEFAULT_VRAM_BUDGET_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 /// Engine's `ChildCall` broker (for example in standalone socket mode or contract tests).
 pub type BuiltinHandler =
     Arc<dyn Fn(&str, &str) -> std::result::Result<String, String> + Send + Sync>;
+
+/// Pre-LLM VRAM host wired onto [`SharedLlmClientCache`] during GPU invokes (Tier 1/2 relief).
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+struct ServerPreLlmVramHost {
+    siblings: Vec<(String, Arc<ConstructionWarmCache>)>,
+    vram_authority: Arc<GpuMemoryAuthority>,
+    #[cfg(any(feature = "cuda", feature = "metal"))]
+    shared_flux2_vae: SharedFlux2VaeCache,
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    worker_state: Arc<WorkerState>,
+}
+
+#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+impl PreLlmVramHost for ServerPreLlmVramHost {
+    fn trim_ephemeral_pools(&self, device: i32) -> u64 {
+        #[cfg(feature = "cuda")]
+        { crate::gpu_residency::trim_gpu_fast(device) }
+        #[cfg(not(feature = "cuda"))]
+        { let _ = device; 0 }
+    }
+
+    fn demote_idle_siblings_until(&self, device: i32, should_stop: &dyn Fn() -> bool) -> usize {
+        if should_stop() { return 0; }
+        let dev_ctx = self.vram_authority.device(device);
+        let mut candidates: Vec<(u64, &Arc<ConstructionWarmCache>)> = self
+            .siblings
+            .iter()
+            .filter_map(|(name, cache)| {
+                let on_dev = cache.cached_key().is_some_and(|k| k.device == device);
+                let leased = cache.is_leased() || dev_ctx.as_ref().is_some_and(|ctx| ctx.has_active_lease(name));
+                (on_dev && !leased && cache.residency() == Some(WarmResidency::Gpu))
+                    .then(|| (cache.last_used_seq().unwrap_or(0), cache))
+            })
+            .collect();
+        candidates.sort_by_key(|(seq, _)| *seq);
+
+        let mut demoted = 0usize;
+        for (_seq, cache) in candidates {
+            if should_stop() { return demoted; }
+            #[cfg(any(feature = "cuda", feature = "metal"))]
+            let outcome = cache.demote_to_ram_or_evict(WarmRunner::supports_host_ram_demotion, WarmRunner::demote);
+            #[cfg(not(any(feature = "cuda", feature = "metal")))]
+            let outcome = cache.demote_to_ram_or_evict(|_| true, |_| {});
+            if outcome.is_changed() {
+                demoted += 1;
+                #[cfg(feature = "cuda")]
+                let _ = crate::gpu_residency::trim_gpu_fast(device);
+            }
+        }
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        if !should_stop() && self.worker_state.ulysses_runtime().demote_follower_device(device) {
+            demoted += 1;
+            let _ = crate::gpu_residency::trim_gpu_fast(device);
+        }
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        if !should_stop() && self.shared_flux2_vae.count_on_device(device) > 0 {
+            for entry in self.shared_flux2_vae.take_device(device) {
+                let _ = entry.engine.release_ephemeral_buffers_reporting();
+                let _ = entry.engine.reclaim_own_vmm_weights();
+                drop(entry);
+                demoted += 1;
+            }
+            #[cfg(feature = "cuda")]
+            let _ = crate::gpu_residency::trim_gpu_fast(device);
+        }
+        demoted
+    }
+}
 
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Clone)]
@@ -6283,6 +6351,18 @@ impl ExecutorSession {
                     effective_total_vram,
                     incoming_engines,
                 );
+                let sibling_caches: Vec<(String, Arc<ConstructionWarmCache>)> = self
+                    .constructions
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != invoke.construction.as_str())
+                    .map(|(name, loaded)| (name.clone(), Arc::clone(&loaded.warm_runner)))
+                    .collect();
+                invoke_llm_cache.set_pre_llm_vram_host(Some(Arc::new(ServerPreLlmVramHost {
+                    siblings: sibling_caches,
+                    vram_authority: Arc::clone(&self.vram_authority),
+                    shared_flux2_vae: self.shared_flux2_vae.clone(),
+                    worker_state: Arc::clone(&self.worker_state),
+                })));
                 let leases: Vec<_> = target_devs
                     .iter()
                     .map(|&d| {
@@ -18125,5 +18205,47 @@ mod tests {
             !donor2.should_short_circuit_reclaim_with_probe(2 * GIB_U64, |_| Some(4 * GIB_U64)),
             "dropping preserve_matching_te guard must restore normal donor reclaimability"
         );
+    }
+
+    #[cfg(not(any(feature = "cuda", feature = "metal")))]
+    #[test]
+    fn server_pre_llm_vram_host_demotes_idle_siblings_lru_and_skips_active_leases() {
+        let authority = Arc::new(GpuMemoryAuthority::new());
+        let dev0 = authority.get_or_create_device(0, 32 * 1024 * 1024 * 1024);
+        let key = |fam: &'static str, dev: i32| {
+            crate::warm_cache::WarmRunnerKey::new(fam, dev, "sha", "vae", strassen::adapter::QuantPolicy::auto())
+        };
+        let (older_h3, newer_img, active_leased, other_gpu) = (
+            Arc::new(ConstructionWarmCache::new()),
+            Arc::new(ConstructionWarmCache::new()),
+            Arc::new(ConstructionWarmCache::new()),
+            Arc::new(ConstructionWarmCache::new()),
+        );
+        older_h3.insert(key("minimax-h3", 0), ());
+        newer_img.insert(key("minimax-h3-image", 0), ());
+        active_leased.insert(key("ltx25", 0), ());
+        other_gpu.insert(key("flux2", 1), ());
+
+        let _lease = dev0.acquire_model_lease("ltx-active");
+        let host = ServerPreLlmVramHost {
+            siblings: vec![
+                ("ltx-active".into(), Arc::clone(&active_leased)),
+                ("h3-image".into(), Arc::clone(&newer_img)),
+                ("minimax-h3".into(), Arc::clone(&older_h3)),
+                ("flux-gpu1".into(), Arc::clone(&other_gpu)),
+            ],
+            vram_authority: Arc::clone(&authority),
+        };
+        // Stop once oldest LRU (`minimax-h3`) is demoted; never touch active lease or GPU 1.
+        assert_eq!(
+            host.demote_idle_siblings_until(0, &|| older_h3.residency() == Some(WarmResidency::HostRam)),
+            1
+        );
+        assert_eq!(older_h3.residency(), Some(WarmResidency::HostRam));
+        assert_eq!(newer_img.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(host.demote_idle_siblings_until(0, &|| false), 1);
+        assert_eq!(newer_img.residency(), Some(WarmResidency::HostRam));
+        assert_eq!(active_leased.residency(), Some(WarmResidency::Gpu));
+        assert_eq!(other_gpu.residency(), Some(WarmResidency::Gpu));
     }
 }
