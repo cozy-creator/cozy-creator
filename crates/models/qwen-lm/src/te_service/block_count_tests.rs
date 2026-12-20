@@ -70,3 +70,18 @@ fn standalone_draft_width_does_not_shorten_backbone() {
     assert_eq!(chat.num_hidden_layers, 32);
     assert_eq!(chat.mtp.unwrap().max_draft_tokens, 3);
 }
+
+#[test]
+fn gguf_draft_only_projection_does_not_set_base_geometry() {
+    let data = metadata("qwen35", 32, 1);
+    let kv = json_map_to_gguf_kv(data.as_object().unwrap());
+    let draft = GgufTensorMeta {
+        name: "blk.32.attn_q_norm.weight".into(),
+        dims_ggml: vec![128],
+        ggml_type: 0,
+        offset: 0,
+    };
+    let cfg = QwenLmConfig::from_gguf_kv(&kv, &[embedding(), draft]).unwrap();
+    assert_eq!(cfg.head_dim, 16);
+    assert_eq!(cfg.mtp.unwrap().max_draft_tokens, 3);
+}
