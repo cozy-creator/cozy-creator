@@ -254,15 +254,7 @@ impl BiRefNetPlugin {
             return Err(ModelError::Cancelled);
         }
 
-        let resolved = req.image.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged image `{}` was not resolved", req.image.id()))
-        })?;
-        let path = resolved.path().ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "staged image `{}` has no backing file path",
-                req.image.id()
-            ))
-        })?;
+        let path = strassen_model::media::staged_image_path(&req.image)?;
         let (iw, ih, irgb) = decode_image_file_rgb(path).map_err(|e| {
             ModelError::Execution(format!("decode birefnet input {}: {e}", path.display()))
         })?;

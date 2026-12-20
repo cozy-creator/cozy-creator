@@ -855,11 +855,9 @@ impl ModelPlugin for HiDreamO1Plugin {
         let req = match canonical_ep {
             "generate_turbo" => {
                 // Keep direct invocation step overrides outside the public Turbo schema.
-                let steps = normalized.as_object_mut()
-                    .and_then(|o| o.remove("steps").or_else(|| o.remove("num_inference_steps")))
-                    .filter(|v| !v.is_null())
-                    .map(|v| v.as_i64().ok_or_else(|| ModelError::InvalidInput("steps must be an integer".into())))
-                    .transpose()?;
+                let steps = strassen_model::prepare::take_wire_field(
+                    &mut normalized, canonical_ep, "steps", &["num_inference_steps"],
+                )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
                 consume_generate_turbo_inputs(parsed, steps, used_instructions_key, meta)?
             }

@@ -1174,15 +1174,7 @@ impl FaceIdentityPlugin {
     }
 
     fn decode_staged_rgb(media: &StagedMedia) -> Result<RgbImage> {
-        let resolved = media.resolved().ok_or_else(|| {
-            ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-        })?;
-        let path = resolved.path().ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "staged image `{}` has no backing file path",
-                media.id()
-            ))
-        })?;
+        let path = strassen_model::media::staged_image_path(media)?;
         let (w, h, rgb) = decode_image_file_rgb(path).map_err(|e| {
             ModelError::Execution(format!(
                 "decode face-identity input {}: {e}",
@@ -1521,10 +1513,11 @@ impl ModelPlugin for FaceIdentityPlugin {
         let req = match ep {
             FaceIdentityEntrypoint::ExtractFaces => {
                 // A single source is still accepted by the direct runtime entrypoint.
-                let single = payload.as_object_mut().and_then(|obj| obj.remove("image"))
-                    .filter(|v| !v.is_null())
-                    .map(|v| StagedMedia::from_wire_value("image", v))
-                    .transpose()?;
+                let single = strassen_model::prepare::take_wire_field::<Value>(
+                    &mut payload, FaceExtractInputs::ENTRYPOINT, "image", &[],
+                )?
+                .map(|v| StagedMedia::from_wire_value("image", v))
+                .transpose()?;
                 consume_extract_inputs(FaceExtractInputs::from_wire_value(payload)?, single)?
             }
             FaceIdentityEntrypoint::RefineFaces => {
