@@ -90,8 +90,8 @@ pub mod scheduler {
 pub mod toolkit;
 pub use toolkit::{diffusion, graph_cache, noise, plan, quant_cache};
 pub use v1::{
-    adapter, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor, weights,
-    yield_gate,
+    adapter, chunking, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor,
+    weights, yield_gate,
 };
 
 pub use crate::ctx::StepCtx;
@@ -117,10 +117,12 @@ pub mod prelude {
         AttentionPolicy, InferenceProfile, LokrFactor, LokrLayer, LokrSpec, LoraSet, QuantPolicy,
         SafetensorsArchive, SafetensorsTensorView, apply_lokr_delta,
     };
+    pub use crate::chunking::{ChunkBudget, StripePlan};
     pub use crate::ctx::{Scope, StepCtx};
     pub use crate::custom_kernel::{
         CustomKernelFormat, CustomKernelModule, KernelArg, LaunchConfig,
     };
+    pub use crate::dist::{SequenceShard, UlyssesScratch};
     pub use crate::engine::{Engine, EngineConfig};
     pub use crate::graph::{RegimeStepGraphCache, StepGraph, StepGraphStats, io_tensors_sig};
     pub use crate::internal::kernels::{QuantLane, SmArch};
@@ -208,10 +210,11 @@ pub mod tokenizer {
     };
 }
 
-/// Public sequence-parallel layout description.
+/// Public sequence-parallel layout, sequence sharding, and Ulysses All-to-All scratch helpers.
 pub mod dist {
     pub use crate::internal::dist::UlyssesPlan;
     pub(crate) use crate::internal::dist::*;
+    pub use crate::v1::dist::*;
 }
 
 use serde::{Deserialize, Serialize};
