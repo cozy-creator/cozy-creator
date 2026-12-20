@@ -73,8 +73,9 @@ use crate::model::{
     rms_norm_match_weight_dtype,
 };
 use crate::moe_stream::{
-    HostPleDType, HostPleTable, MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertRuntime,
-    moe_routing_from_fp32_logits,
+    ExpertSlabFormat, HostExpertSlab, HostExpertStore, HostPleDType, HostPleTable, MemoryRegime,
+    PLE_AUTO_HOST_MIN_BYTES, StreamedExpertPlan, StreamedExpertRuntime, WeightResidencyClass,
+    classify_weight_key, moe_routing_from_fp32_logits,
 };
 use crate::prefill::{LayerCapture, PrefillExtractSpec};
 use crate::rope::{build_layer_rope_table_with_layout, build_proportional_rope_freqs_f32};
@@ -800,26 +801,53 @@ impl GgmlWeightBank {
         )
     }
 
-    /// Variant of [`Self::load_from_cozytensors_with_reader`] with explicit `force_host_ple`
-    /// control (`MemoryRegime::HostPle`, `cr-421`).
-    pub fn load_from_cozytensors_with_regime<R>(
-        ctx: &StepCtx,
-        header: &Header,
-        component: &str,
-        post_block_norms: bool,
-        force_host_ple: bool,
-        mut read_location: R,
-    ) -> Result<Self>
-    where
-        R: FnMut(&Location, &mut [u8]) -> Result<()>,
-    {
-        let comp = header.component(component).ok_or_else(|| {
-            Error::Weights(format!(
-                "GgmlWeightBank: cozytensors header missing component {component:?}"
-            ))
-        })?;
-        let mut bank = Self::new();
-        let mut ple_scale: Option<f32> = None;
+    pub fn load_from_cozytensors_with_regime<R: FnMut(&Location, &mut [u8]) -> Result<()>>(
+        ctx: &StepCtx, header: &Header, component: &str, post_block_norms: bool, force_host_ple: bool, read_location: R,
+    ) -> Result<Self> {
+        Self::load_from_cozytensors_inner(ctx, header, component, post_block_norms, force_host_ple, false, read_location).map(|(b, _)| b)
+    }
+
+    /// Load a `cozytensors/1` component while planning [`MemoryRegime`] (`Resident`/`HostPle`/`StreamedExperts`) from wire sizes and `vram_budget_bytes`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_from_cozytensors_with_streamed_plan<R: FnMut(&Location, &mut [u8]) -> Result<()>>(
+        ctx: &StepCtx, header: &Header, component: &str, cfg: &QwenLmConfig,
+        kv_and_scratch_reserve_bytes: usize, vram_budget_bytes: Option<usize>, force_host_ple: bool, read_location: R,
+    ) -> Result<(Self, StreamedExpertPlan, Option<HostExpertStore>)> {
+        let comp = header.component(component).ok_or_else(|| Error::Weights(format!("missing component {component:?}")))?;
+        let (mut backbone, mut ple, mut routed, mut slots) = (0usize, 0usize, 0usize, BTreeMap::<usize, usize>::new());
+        for wire in &comp.tensors {
+            if is_gemma4_audio_tensor_key(&wire.key) || is_vision_or_mmproj_tensor_key(&wire.key) { continue; }
+            let layout = ExecLayout::validate_canonical(wire).map_err(|e| Error::Weights(e.to_string()))?;
+            let wb = match layout {
+                ExecLayout::Ggml(_) => ExecLayout::ggml_placement(wire).map_err(|e| Error::Weights(e.to_string()))?.data_bytes as usize,
+                ExecLayout::Plain(_) => match &wire.body { Body::Data(l) => l.length as usize, _ => 0 },
+                ExecLayout::Fp8Rowwise | ExecLayout::Nvfp4 => match &wire.body { Body::Encoded { parts, .. } => parts.iter().map(|p| p.length as usize).sum(), _ => 0 },
+                _ => 0,
+            };
+            let ck = canonicalize_qwen_tensor_key(&wire.key, cfg.post_block_norms);
+            match classify_weight_key(&ck) {
+                WeightResidencyClass::HostPleTable => ple += wb,
+                WeightResidencyClass::ResidentBackbone => backbone += wb,
+                WeightResidencyClass::StreamedRoutedExpert => {
+                    routed += wb;
+                    if wire.shape.len() == 3 && wire.shape[0] > 0 && let Some(li) = parse_moe_layer_idx(&ck) {
+                        let pad = if matches!(layout, ExecLayout::Ggml(_)) { GGML_MATRIX_ROW_PADDING * if ck.ends_with("gate_up_proj.weight") { 2 } else { 1 } } else { 0 };
+                        *slots.entry(li).or_insert(0) += wb / (wire.shape[0] as usize) + pad;
+                    }
+                }
+            }
+        }
+        let plan = StreamedExpertPlan::compute(cfg, backbone, ple, routed, slots.values().copied().max().unwrap_or(0), kv_and_scratch_reserve_bytes, vram_budget_bytes)?;
+        let (bank, store) = Self::load_from_cozytensors_inner(ctx, header, component, cfg.post_block_norms, force_host_ple || plan.regime != MemoryRegime::Resident, plan.regime == MemoryRegime::StreamedExperts, read_location)?;
+        Ok((bank, plan, store))
+    }
+
+    fn load_from_cozytensors_inner<R: FnMut(&Location, &mut [u8]) -> Result<()>>(
+        ctx: &StepCtx, header: &Header, component: &str, post_block_norms: bool,
+        force_host_ple: bool, stream_routed_experts: bool, mut read_location: R,
+    ) -> Result<(Self, Option<HostExpertStore>)> {
+        let comp = header.component(component).ok_or_else(|| Error::Weights(format!("GgmlWeightBank: cozytensors header missing component {component:?}")))?;
+        let (mut bank, mut ple_scale, mut pending_experts) = (Self::new(), None, BTreeMap::<usize, PendingCozyExperts>::new());
 
         for wire in &comp.tensors {
             // Skip Gemma-4 audio tensors and vision/mmproj tensors on LM cold load
@@ -954,6 +982,12 @@ impl GgmlWeightBank {
                         }
                         let half_shape = vec![n_exp, inter, cols];
                         let gtype = ggml_quant_to_type(placement.quant);
+                        if stream_routed_experts && let Some(li) = parse_moe_layer_idx(&canonical_key) {
+                            let entry = pending_experts.entry(li).or_default();
+                            entry.gate = Some((gate_raw, Some(gtype), None, n_exp, inter, cols));
+                            entry.up = Some((up_raw, Some(gtype), None, n_exp, inter, cols));
+                            continue;
+                        }
                         bank.register_ggml_raw_owned(
                             ctx,
                             format!("{prefix}.mlp.experts.gate_proj.weight"),
@@ -968,6 +1002,11 @@ impl GgmlWeightBank {
                             gtype,
                             up_raw,
                         )?;
+                        continue;
+                    }
+
+                    if stream_routed_experts && logical_shape.len() == 3 && let Some(li) = parse_moe_layer_idx(&canonical_key) && is_stacked_expert_proj_key(&canonical_key) {
+                        stash_pending_expert(&mut pending_experts, li, &canonical_key, buf, Some(ggml_quant_to_type(placement.quant)), None, &logical_shape);
                         continue;
                     }
 
@@ -1063,6 +1102,12 @@ impl GgmlWeightBank {
                             );
                         }
                         let half_shape = vec![n_exp, inter, cols];
+                        if stream_routed_experts && let Some(li) = parse_moe_layer_idx(&canonical_key) {
+                            let entry = pending_experts.entry(li).or_default();
+                            entry.gate = Some((gate_raw, None, Some(dt), n_exp, inter, cols));
+                            entry.up = Some((up_raw, None, Some(dt), n_exp, inter, cols));
+                            continue;
+                        }
                         for (k, bytes) in [
                             (format!("{prefix}.mlp.experts.gate_proj.weight"), gate_raw),
                             (format!("{prefix}.mlp.experts.up_proj.weight"), up_raw),
@@ -1072,6 +1117,11 @@ impl GgmlWeightBank {
                             copy_into(ctx, &host, &mut dev)?;
                             bank.register_plain_tensor(k, half_shape.clone(), dev)?;
                         }
+                        continue;
+                    }
+
+                    if stream_routed_experts && logical_shape.len() == 3 && let Some(li) = parse_moe_layer_idx(&canonical_key) && is_stacked_expert_proj_key(&canonical_key) {
+                        stash_pending_expert(&mut pending_experts, li, &canonical_key, buf, None, Some(dt), &logical_shape);
                         continue;
                     }
 
@@ -1221,7 +1271,8 @@ impl GgmlWeightBank {
             }
         }
 
-        Ok(bank)
+        let store = if stream_routed_experts { Some(assemble_pending_expert_store(pending_experts)?) } else { None };
+        Ok((bank, store))
     }
 
     /// Look up a validated 2D GGML matrix `[expected_rows, expected_cols]`.
@@ -2093,7 +2144,7 @@ impl DecodeGraphBuffers {
         let mut fattn_parallel_blocks_by_hd = BTreeMap::new();
         let mut max_ws_bytes = 0usize;
         let mut fattn_parallel_blocks = 1i32;
-        if ctx.engine().is_cuda() && has_ggml_ops(ctx) {
+        if has_ggml_ops(ctx) {
             for (layer_idx, attn) in cfg.layer_attention.iter().enumerate() {
                 let (hd, n_kv) = match *attn {
                     LayerAttentionKind::FullAttention {
@@ -2748,8 +2799,7 @@ pub(crate) fn embed_tokens_cuda_or_plain(
 ) -> Result<Tensor> {
     let seq_len = token_ids.len();
     let d = model.config.hidden_size;
-    if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
+    if has_ggml_ops(ctx)
         && let Some((emb_u8, emb_type, _)) =
             bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
     {
@@ -2782,8 +2832,7 @@ fn prefill_linear_proj(ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, 
 fn prefill_linear_proj_with_lora(
     ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear, x_2d: &Tensor, lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
-    let mut out = if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
+    let mut out = if has_ggml_ops(ctx)
         && let Some(b) = bank
         && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
@@ -2812,8 +2861,7 @@ fn decode_linear_proj_into_with_lora(
     x_f32: &Tensor, x_q8_1: &Tensor, dst_f32: &mut Tensor, fusion: Option<GgmlMmvqFusion<'_>>, lora: Option<&LlmLoraSet>,
 ) -> Result<()> {
     let m = x_f32.dim(0)?;
-    if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
+    if has_ggml_ops(ctx)
         && let Some(b) = bank
         && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
@@ -2842,8 +2890,7 @@ fn decode_linear_proj_with_lora(
     x_f32: &Tensor, x_q8_1: &Tensor, fusion: Option<GgmlMmvqFusion<'_>>, lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let m = x_f32.dim(0)?;
-    let mut dst_f32 = if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
+    let mut dst_f32 = if has_ggml_ops(ctx)
         && let Some(b) = bank
         && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
@@ -3065,8 +3112,7 @@ fn prefill_into_device_kv_cuda(
         };
         let mut logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj_with_lora(s, Some(bank), "lm_head.weight", lm_head, &normed, eff_lora)?
-        } else if s.engine().is_cuda()
-            && has_ggml_ops(s)
+        } else if has_ggml_ops(s)
             && let Some((emb_u8, emb_type, _)) =
                 bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
         {
@@ -3165,7 +3211,7 @@ fn prefill_cuda_impl_with_vision_lora(
     // Optional Gemma-4 E2B Per-Layer Input precomputation (`[seq_len, L, d_ple]`).
     let gemma4_ple_inputs: Option<Tensor> = if let Some(ref gple) = model.gemma4_ple {
         let total_ple = gple.num_layers * gple.d_ple;
-        let tok_2d = if ctx.engine().is_cuda() && has_ggml_ops(ctx)
+        let tok_2d = if has_ggml_ops(ctx)
             && let Some((u8_t, ty, _)) = bank.get_ggml_matrix("model.embed_tokens_per_layer.weight", gple.vocab_size, total_ple)?
         {
             let ids_dev = ctx.from_host_i32(&token_ids.iter().map(|&t| t as i32).collect::<Vec<_>>(), [seq_len])?;
@@ -3673,7 +3719,7 @@ fn prefill_hc_mix_cuda(
     let hc_dim = hc * hidden;
     let hc_lr = hc_block.up.in_features;
     let inv_hc = 1.0_f32 / (hc as f32);
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     let x_f32 = if orig_dtype == DType::F32 {
         res_hc.clone()
@@ -3862,7 +3908,7 @@ fn prefill_ple_hc_cuda(
     let n_heads = ple_cfg.num_heads.max(1);
     let d_head = ple_cfg.embd_dim;
     let concat_dim = n_heads * d_head;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     // 1. Gather `[seq_len * n_heads, d_head]` rows and CONCATENATE into `[seq_len, n_heads * d_head]`.
     let emb_f32 = if let Some(staged_tbl) = staged_table_dev {
@@ -4035,7 +4081,7 @@ fn prefill_qsa_attn_cuda(
     let sa = format!("model.layers.{layer_idx}.self_attn");
     let q_out_dim = full.q_proj.out_features;
     let kv_dim = full.num_kv_heads * full.head_dim;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
     let eps = model.config.rms_norm_eps;
     let add_one = model.config.zero_centered_rmsnorm;
     let kpool = qsa.pool_size.max(1);
@@ -4332,7 +4378,7 @@ fn prefill_full_attn_cuda(
     let sa = format!("model.layers.{layer_idx}.self_attn");
     let q_out_dim = full.q_proj.out_features;
     let kv_dim = full.num_kv_heads * full.head_dim;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     let (q_raw, fused_kv_raw): (Tensor, Option<(Tensor, Tensor)>) = if use_cuda_ggml
         && full.shared_kv_source_layer.is_none()
@@ -4598,8 +4644,7 @@ fn prefill_gdn_cuda(
     // On CUDA with vendored ggml ops + matching shapes (`s_v in {16,32,64,128}`, `qkv_dim % 128 == 0`,
     // `dk == dv`), execute chunked Tensor Core MMA GDN prefill (`ggml_ssm_conv` + `gdn_decay_gate` +
     // `ggml_gdn_step`) with ZERO host round-trips!
-    if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
+    if has_ggml_ops(ctx)
         && dk == dv
         && matches!(dv, 16 | 32 | 64 | 128)
         && qkv_dim.is_multiple_of(128)
@@ -4941,7 +4986,7 @@ fn forward_moe_dense_or_ggml(
     let x_2d = x.view([seq_len, hidden])?;
     let n_experts = moe.experts.len();
     let inter = moe.experts[0].gate_proj.out_features;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
     let gate_stack = format!("{layer_prefix}.mlp.experts.gate_proj.weight");
     let up_stack = format!("{layer_prefix}.mlp.experts.up_proj.weight");
     let down_stack = format!("{layer_prefix}.mlp.experts.down_proj.weight");
@@ -5008,7 +5053,7 @@ fn forward_moe_per_expert_fallback(
     stacked_ggml: Option<((&Tensor, GgmlType, usize), (&Tensor, GgmlType, usize), (&Tensor, GgmlType, usize))>,
 ) -> Result<Tensor> {
     let n_experts = moe.experts.len();
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
     let routing = if use_cuda_ggml
         && let Some(b) = bank
         && let Some((rw_u8, rw_type, _)) =
@@ -5144,7 +5189,7 @@ fn forward_moe_streamed_cuda_or_host(
 ) -> Result<Tensor> {
     let x_2d = x.view([seq_len, hidden])?;
     let n_experts = moe.experts.len();
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
     let routing = if use_cuda_ggml
         && let Some(b) = bank
         && let Some((rw_u8, rw_type, _)) =
@@ -5679,7 +5724,7 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
     let has_hc = model.config.has_hyper_connections();
     let eps = model.config.rms_norm_eps;
     let add_one = model.config.zero_centered_rmsnorm;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
     if use_cuda_ggml {
         validate_decode_layers(&model.config, bank, streamed.is_some())?;
     }
@@ -6644,7 +6689,7 @@ fn decode_full_attn_graph_layer(
     let has_owned_kv = full.shared_kv_source_layer.is_none()
         && full.k_proj.is_some()
         && (full.v_proj.is_some() || full.k_eq_v);
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     // ONE unbroken `ctx.scope`: QKV (fused when available) -> Q/K norm + in-place dynamic `d_pos`
     // RoPE -> GPU `ggml_kv_scatter` -> optional GPU `ggml_qsa_sparse_mask` -> `ggml_fattn_vec_graph`
@@ -7193,7 +7238,7 @@ fn decode_gdn_graph_layer(
     let dk = gdn.spec.key_head_dim;
     let dv = gdn.spec.value_head_dim;
     let la = format!("{layer_prefix}.linear_attn");
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     // ONE unbroken `ctx.scope`: QKV/Z/A/B projections -> `ggml_ssm_conv_state` -> L2-norm ->
     // GPU `gdn_decay_gate` (`g` + `beta`) -> `ggml_gdn_step` -> gated head RMSNorm -> O-proj ->
@@ -7535,7 +7580,7 @@ fn decode_moe_graph_layer(
     let n_experts = moe.experts.len();
     let top_k = moe.top_k;
     let inter = moe.experts[0].gate_proj.out_features;
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     let (Some(moe_logits), Some(moe_weights), Some(moe_ids)) = (
         bufs.d_moe_logits.as_mut(),
@@ -7898,7 +7943,7 @@ fn decode_moe_streamed_cuda_layer(
     let m = bufs.batch_m;
     let d = moe.router_weight.shape[1];
     let n_experts = moe.experts.len();
-    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let use_cuda_ggml = has_ggml_ops(ctx);
 
     // Segment A: router logits + explicit host readback of top-k IDs & weights!
     let router_key = format!("{layer_prefix}.mlp.gate.weight");
@@ -9600,7 +9645,7 @@ impl QwenDecodeSession {
         _model: &QwenLmModel,
         weights: Option<&GgmlWeightBank>,
     ) -> Result<bool> {
-        let cuda = ctx.engine().is_cuda() && has_ggml_ops(ctx) && weights.is_some();
+        let cuda = has_ggml_ops(ctx) && weights.is_some();
         let state = &self.session.decode;
         if state.is_overrun() || (state.pos_c != 0 && state.device_owned != cuda) {
             return Err(Error::Config("decode requires an intact prefix on the same backend".into()));
@@ -10608,141 +10653,74 @@ impl QwenDecodeSession {
         Ok(prof)
     }
 
-    /// Complete end-to-end prompt prefill + decode loop driven by [`DecodeStateMachine`].
-    pub fn generate(
-        &mut self,
-        ctx: &mut StepCtx,
-        model: &QwenLmModel,
-        weights: Option<&GgmlWeightBank>,
-        prompt_tokens: &[u32],
-        req: &DecodeGenerateRequest,
+    pub fn generate(&mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>, prompt_tokens: &[u32], req: &DecodeGenerateRequest) -> Result<DecodeGenerateOutput> {
+        self.generate_streaming(ctx, model, weights, prompt_tokens, None, None, None, req, |_| Ok(true))
+    }
+
+    /// End-to-end prefill + streaming decode invoking `on_token(tok)` (`Ok(false)` stops). Enforces
+    /// `SingleStepOverlap`/`HostSyncMtp` (never `DeviceCommitMtp`) when `grammar.is_some()`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_streaming<F: FnMut(u32) -> Result<bool>>(
+        &mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
+        prompt_tokens: &[u32], vision: Option<&VisionPrefillInjection>, mut streamed: Option<&mut StreamedExpertRuntime>,
+        mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest, on_token: F,
     ) -> Result<DecodeGenerateOutput> {
-        let mut cur_logits = self.prefill_prompt(ctx, model, weights, prompt_tokens)?;
-        let prompt_end = self.session.decode.pos_c;
-        let mut generated = Vec::new();
-        let mut total_steps = 0usize;
-        let mut total_accepted_drafts = 0usize;
-        let mut total_rejected_drafts = 0usize;
-        let mut stopped_on_eos = false;
-        let mut stopped_on_overrun = false;
+        let cur_logits = self.prefill_prompt_with_regime_and_vision(ctx, model, weights, prompt_tokens, weights.and_then(GgmlWeightBank::host_ple), streamed.as_deref_mut(), vision)?;
+        self.decode_streaming_from_logits(ctx, model, weights, cur_logits, streamed, mtp, req, on_token)
+    }
 
-        if self.can_use_device_greedy_argmax(req.sampling) && req.draft_override.is_none() {
-            let mut next_tok = sample_canonical(
-                &cur_logits,
-                None,
-                &self.session.decode.penalty_histogram,
-                &[],
-                req.sampling,
-                self.session.decode.pos_c,
-            );
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_streaming_from_logits<F: FnMut(u32) -> Result<bool>>(
+        &mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
+        mut cur_logits: Vec<f32>, mut streamed: Option<&mut StreamedExpertRuntime>,
+        mut mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest, mut on_token: F,
+    ) -> Result<DecodeGenerateOutput> {
+        if self.session.decode.grammar.is_some() && matches!(self.session.decode.step_mode, DecodeStepMode::DeviceCommitMtp { .. }) {
+            return Err(Error::Config(StateMachineError::GrammarRequiresHostSync { mode: self.session.decode.step_mode }.to_string()));
+        }
+        let (prompt_end, mut generated, mut total_steps, mut acc, mut rej, mut eos, mut overrun) = (self.session.decode.pos_c, Vec::new(), 0usize, 0usize, 0usize, false, false);
+        if streamed.is_none() && mtp.as_deref().is_none_or(|d| !d.is_enabled()) && self.can_use_device_greedy_argmax(req.sampling) && req.draft_override.is_none() {
+            let mut next_tok = sample_canonical(&cur_logits, None, &self.session.decode.penalty_histogram, &[], req.sampling, self.session.decode.pos_c);
             while generated.len() < req.max_new_tokens {
-                let (summary, argmax_next) =
-                    self.step_greedy_token(ctx, model, weights, next_tok, req.eos_token_id)?;
-                total_steps += 1;
-                let tok = summary.committed_tokens[0];
-                next_tok = argmax_next;
-                generated.push(tok);
-                if let Some(ref stop_seq) = req.stop_sequence
-                    && !stop_seq.is_empty()
-                    && generated.ends_with(stop_seq)
-                {
-                    break;
-                }
-                if req.eos_token_id == Some(tok) || summary.hit_eos {
-                    stopped_on_eos = true;
-                    break;
-                }
+                let (st, argmax_next) = self.step_greedy_token(ctx, model, weights, next_tok, req.eos_token_id)?;
+                total_steps += 1; let tok = st.committed_tokens[0]; next_tok = argmax_next; generated.push(tok);
+                let hit_eos = req.eos_token_id == Some(tok) || st.hit_eos; if hit_eos { eos = true; }
+                let keep = on_token(tok)?;
+                if hit_eos || !keep || req.stop_sequence.as_ref().is_some_and(|s| !s.is_empty() && generated.ends_with(s)) { break; }
             }
-            if !self.session.decode.is_overrun() {
-                self.session
-                    .decode
-                    .flush_recurrent()
-                    .map_err(|e| Error::Runtime(format!("final flush_recurrent failed: {e}")))?;
-            }
-            return Ok(DecodeGenerateOutput {
-                generated_tokens: generated,
-                total_steps,
-                total_accepted_drafts,
-                total_rejected_drafts,
-                stopped_on_eos,
-                stopped_on_overrun,
-                graph_stats: self.graph_cache.stats(),
-            });
-        }
-
-        let mut step_idx = 0usize;
-        'generating: while generated.len() < req.max_new_tokens {
-            let draft_ov = req
-                .draft_override
-                .as_ref()
-                .and_then(|list| list.get(step_idx))
-                .map(Vec::as_slice);
-            let (summary, next_logits) = self.step_from_logits(
-                ctx,
-                model,
-                weights,
-                &cur_logits,
-                req.sampling,
-                req.eos_token_id,
-                draft_ov,
-            )?;
-            total_steps += 1;
-            step_idx += 1;
-            total_accepted_drafts += summary.accepted_drafts;
-            total_rejected_drafts += summary.rejected_drafts;
-            cur_logits = next_logits;
-
-            for (tok_idx, &tok) in summary.committed_tokens.iter().enumerate() {
-                if generated.len() >= req.max_new_tokens {
-                    // Accepted run exceeded requested max_new_tokens -> host-owned Overrun!
-                    self.session
-                        .decode
-                        .mark_overrun(prompt_end + generated.len());
-                    stopped_on_overrun = true;
-                    break;
-                }
-                generated.push(tok);
-                if let Some(ref stop_seq) = req.stop_sequence
-                    && !stop_seq.is_empty()
-                    && generated.ends_with(stop_seq)
-                {
-                    if tok_idx + 1 < summary.committed_tokens.len() {
-                        self.session
-                            .decode
-                            .mark_overrun(prompt_end + generated.len());
-                        stopped_on_overrun = true;
+        } else {
+            let mut step_idx = 0usize;
+            'generating: while generated.len() < req.max_new_tokens {
+                let ov = req.draft_override.as_ref().and_then(|l| l.get(step_idx)).map(Vec::as_slice);
+                let (committed, step_eos) = if let Some(rt) = streamed.as_deref_mut() {
+                    let mask = self.session.decode.grammar.as_mut().map(GrammarState::next_mask).transpose().map_err(|e| Error::Runtime(format!("grammar mask failed: {e}")))?;
+                    let tok = sample_canonical(&cur_logits, mask.as_ref(), &self.session.decode.penalty_histogram, &[], req.sampling, self.session.decode.pos_c);
+                    let (st, next) = self.step_streamed_token(ctx, model, weights, rt, tok, req.eos_token_id)?;
+                    cur_logits = next; (vec![st.committed_token], st.hit_eos)
+                } else if let Some(dec) = mtp.as_deref_mut().filter(|d| d.is_enabled()) {
+                    let (st, next) = dec.step_from_logits(ctx, self, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
+                    acc += st.drafts_accepted; rej += st.drafts_rejected; cur_logits = next; (st.committed_tokens, st.hit_eos)
+                } else {
+                    let (st, next) = self.step_from_logits(ctx, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
+                    acc += st.accepted_drafts; rej += st.rejected_drafts; cur_logits = next; (st.committed_tokens, st.hit_eos)
+                };
+                total_steps += 1; step_idx += 1;
+                for (i, &tok) in committed.iter().enumerate() {
+                    if generated.len() >= req.max_new_tokens { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; break 'generating; }
+                    generated.push(tok);
+                    let hit_eos = req.eos_token_id == Some(tok); if hit_eos { eos = true; }
+                    let keep = on_token(tok)?;
+                    if hit_eos { break 'generating; }
+                    if !keep || req.stop_sequence.as_ref().is_some_and(|s| !s.is_empty() && generated.ends_with(s)) {
+                        if i + 1 < committed.len() { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; }
+                        break 'generating;
                     }
-                    break 'generating;
                 }
-                if req.eos_token_id == Some(tok) {
-                    stopped_on_eos = true;
-                    break;
-                }
-            }
-            if stopped_on_eos || stopped_on_overrun || summary.hit_eos {
-                if summary.hit_eos {
-                    stopped_on_eos = true;
-                }
-                break;
+                if eos || overrun || step_eos { if step_eos { eos = true; } break; }
             }
         }
-
-        if !self.session.decode.is_overrun() {
-            self.session
-                .decode
-                .flush_recurrent()
-                .map_err(|e| Error::Runtime(format!("final flush_recurrent failed: {e}")))?;
-        }
-
-        Ok(DecodeGenerateOutput {
-            generated_tokens: generated,
-            total_steps,
-            total_accepted_drafts,
-            total_rejected_drafts,
-            stopped_on_eos,
-            stopped_on_overrun,
-            graph_stats: self.graph_cache.stats(),
-        })
+        if !self.session.decode.is_overrun() { self.session.decode.flush_recurrent().map_err(|e| Error::Runtime(format!("final flush_recurrent failed: {e}")))?; }
+        Ok(DecodeGenerateOutput { generated_tokens: generated, total_steps, total_accepted_drafts: acc, total_rejected_drafts: rej, stopped_on_eos: eos, stopped_on_overrun: overrun, graph_stats: self.graph_cache.stats() })
     }
 
     /// Execute one explicit split-at-routing decode step under [`MemoryRegime::StreamedExperts`].
@@ -11390,6 +11368,28 @@ impl QwenDecodeSession {
         self.last_committed_token = snapshot.committed_tokens.last().copied();
         Ok(())
     }
+}
+
+type PendingExpertStack = (Vec<u8>, Option<GgmlType>, Option<DType>, usize, usize, usize);
+#[derive(Default)]
+struct PendingCozyExperts { gate: Option<PendingExpertStack>, up: Option<PendingExpertStack>, down: Option<PendingExpertStack> }
+fn parse_moe_layer_idx(k: &str) -> Option<usize> { k.strip_prefix("model.layers.")?.split('.').next()?.parse().ok() }
+fn is_stacked_expert_proj_key(k: &str) -> bool { k.ends_with(".mlp.experts.gate_proj.weight") || k.ends_with(".mlp.experts.up_proj.weight") || k.ends_with(".mlp.experts.down_proj.weight") }
+fn stash_pending_expert(map: &mut BTreeMap<usize, PendingCozyExperts>, li: usize, k: &str, buf: Vec<u8>, gt: Option<GgmlType>, dt: Option<DType>, sh: &[usize]) {
+    let (e, rec) = (map.entry(li).or_default(), (buf, gt, dt, sh[0], sh[1], sh[2]));
+    if k.ends_with(".gate_proj.weight") { e.gate = Some(rec); } else if k.ends_with(".up_proj.weight") { e.up = Some(rec); } else if k.ends_with(".down_proj.weight") { e.down = Some(rec); }
+}
+fn assemble_pending_expert_store(pending: BTreeMap<usize, PendingCozyExperts>) -> Result<HostExpertStore> {
+    let mut store = HostExpertStore::new();
+    for (layer_idx, p) in pending {
+        let (Some((gr, gt, gd, n, inter, hidden)), Some((ur, ut, ud, nu, _, _)), Some((dr, dt, dd, nd, _, _))) = (p.gate, p.up, p.down) else { return Err(Error::Weights(format!("StreamedExperts layer {layer_idx} missing expert stack"))); };
+        let stride = |r, c, ty: Option<GgmlType>, d: Option<DType>| match (ty, d) { (Some(g), _) => Ok(r * g.row_bytes(c)?), (None, Some(x)) => Ok(r * c * x.byte_size()), _ => Err(Error::Weights("missing expert dtype".into())) };
+        let (gs, us, ds) = (stride(inter, hidden, gt, gd)?, stride(inter, hidden, ut, ud)?, stride(hidden, inter, dt, dd)?);
+        if nu != n || nd != n || gr.len() < n * gs || ur.len() < n * us || dr.len() < n * ds { return Err(Error::Weights(format!("StreamedExperts layer {layer_idx} truncated expert stack"))); }
+        let format = match (gt, ut, dt) { (Some(a), Some(b), Some(c)) => ExpertSlabFormat::Ggml { gate_type: a, up_type: b, down_type: c }, _ => ExpertSlabFormat::Plain { dtype: gd.unwrap_or(DType::F32) } };
+        for eid in 0..n { store.insert(HostExpertSlab { layer_idx, expert_id: eid, inter, hidden, format, gate_bytes: gr[eid * gs..(eid + 1) * gs].to_vec(), up_bytes: ur[eid * us..(eid + 1) * us].to_vec(), down_bytes: dr[eid * ds..(eid + 1) * ds].to_vec() }); }
+    }
+    Ok(store)
 }
 
 #[inline]
@@ -12508,5 +12508,22 @@ mod pr_l3b_qwen4_faithful_tests {
                 max_diff(&logits_cuda_bulk, &logits_inc)
             );
         }
+    }
+
+    #[test]
+    fn streaming_generation_callback_stop_and_grammar_mode_guard() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(crate::QwenArch::Qwen3);
+        let model = QwenLmModel::load(cfg.clone(), &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 7)).unwrap();
+        let mut sess = QwenDecodeSession::new(&ctx, &model, "stream", 91, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
+        let (mut seen, req) = (Vec::new(), DecodeGenerateRequest { max_new_tokens: 6, sampling: SamplingParams { temperature: 0.7, top_p: 0.9, top_k: 8, presence_penalty: 1.0, frequency_penalty: 0.0, seed: 42 }, ..Default::default() });
+        let out = sess.generate_streaming(&mut ctx, &model, None, &[1, 2], None, None, None, &req, |t| { seen.push(t); Ok(seen.len() < 2) }).unwrap();
+        assert_eq!((out.generated_tokens.len(), out.generated_tokens), (2, seen));
+        let mut dev = QwenDecodeSession::new(&ctx, &model, "dev", 92, DecodeStepMode::DeviceCommitMtp { draft_len: 1 }, KvDType::F16, 32, None, false).unwrap();
+        let g = GrammarState::json_probe(None, cfg.vocab_size, 2).unwrap();
+        assert!(dev.set_grammar(Some(g.clone())).is_err());
+        dev.session.decode.grammar = Some(g);
+        assert!(dev.generate_streaming(&mut ctx, &model, None, &[1], None, None, None, &req, |_| Ok(true)).is_err());
     }
 }

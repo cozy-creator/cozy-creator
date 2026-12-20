@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "ffmpeg")]
 use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 #[cfg(feature = "ffmpeg")]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(feature = "ffmpeg")]
 use std::sync::mpsc::{self, Receiver, SyncSender};
 #[cfg(feature = "ffmpeg")]
@@ -33,6 +33,8 @@ use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "ffmpeg")]
+use crate::image::RgbImage;
 use crate::{MediaError, Result};
 
 /// Default shot-cut picture block-mean MAD threshold (`0.08`).
@@ -779,18 +781,25 @@ pub fn ffmpeg_input_args(
 /// Spawn `cmd`, read at most `max_stdout_bytes` from stdout (never unbounded `.output()`), drain
 /// stderr concurrently with a tail cap, and verify exit status.
 #[cfg(feature = "ffmpeg")]
-pub(crate) fn run_ffmpeg_stdout_bounded(
+pub(crate) fn run_ffmpeg_stdout_bounded(cmd: Command, max_stdout_bytes: u64, context: &str) -> Result<Vec<u8>> {
+    run_ffmpeg_stdout_bounded_cancellable(cmd, max_stdout_bytes, None, context)
+}
+
+#[cfg(feature = "ffmpeg")]
+fn run_ffmpeg_stdout_bounded_cancellable(
     mut cmd: Command,
     max_stdout_bytes: u64,
+    cancel: Option<&AtomicBool>,
     context: &str,
 ) -> Result<Vec<u8>> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(MediaError::Runtime(format!("{context} cancelled"))); }
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| MediaError::Runtime(format!("failed to invoke {context}: {e}")))?;
-    let stdout = child
+    let mut stdout = child
         .stdout
         .take()
         .ok_or_else(|| MediaError::Runtime(format!("{context} missing piped stdout")))?;
@@ -799,25 +808,15 @@ pub(crate) fn run_ffmpeg_stdout_bounded(
         .take()
         .ok_or_else(|| MediaError::Runtime(format!("{context} missing piped stderr")))?;
     let stderr_handle = spawn_stderr_drain(stderr);
-
-    let mut out = Vec::new();
-    let limit = max_stdout_bytes.saturating_add(1);
-    let read_res = stdout.take(limit).read_to_end(&mut out);
-    if (out.len() as u64) > max_stdout_bytes {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_handle.join();
-        return Err(MediaError::Geometry(format!(
-            "image_too_large: {context} output exceeded bounded limit of {max_stdout_bytes} bytes"
-        )));
-    }
-    if let Err(e) = read_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = stderr_handle.join();
-        return Err(MediaError::Runtime(format!(
-            "failed reading {context} stdout: {e}"
-        )));
+    let (mut out, mut chunk) = (Vec::new(), [0u8; 64 * 1024]);
+    let abort = |child: &mut Child, h: JoinHandle<Vec<u8>>, err: MediaError| { let _ = child.kill(); let _ = child.wait(); let _ = h.join(); Err(err) };
+    loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return abort(&mut child, stderr_handle, MediaError::Runtime(format!("{context} cancelled"))); }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => { out.extend_from_slice(&chunk[..n]); if (out.len() as u64) > max_stdout_bytes { return abort(&mut child, stderr_handle, MediaError::Geometry(format!("image_too_large: {context} output exceeded bounded limit of {max_stdout_bytes} bytes"))); } }
+            Err(e) => return abort(&mut child, stderr_handle, MediaError::Runtime(format!("failed reading {context} stdout: {e}"))),
+        }
     }
 
     let status = child
@@ -2409,6 +2408,40 @@ impl Mp4Reader {
         Self::probe_and_read_video_frames_rgb8(path, start_frame, max_frames).map(|(_, v)| v)
     }
 
+    /// Sample RGB8 video keyframes via hardened `ffprobe` (`Self::probe`) + `ffmpeg`
+    /// (`-protocol_whitelist file`, `-max_pixels 200000000`, `fps`/`scale`, even `temporal_patch=2`, cancel).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_video_frames_rgb8(
+        path: &Path, fps: Option<f64>, min_frames: Option<usize>, max_frames: Option<usize>,
+        max_edge: Option<u32>, video_end: Option<f64>, cancel: Option<&AtomicBool>,
+    ) -> Result<(Vec<RgbImage>, Vec<f64>)> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(MediaError::Runtime("ffmpeg video sample cancelled".into())); }
+        let (req_fps, limit) = (fps.unwrap_or(2.0), max_edge.unwrap_or(1024));
+        if !req_fps.is_finite() || req_fps <= 0.0 || !(2..=4096).contains(&limit) || video_end.is_some_and(|e| !e.is_finite() || e <= 0.0) {
+            return Err(MediaError::Config("invalid sample_video_frames_rgb8 parameters".into()));
+        }
+        let min_f = min_frames.unwrap_or(2).clamp(2, 768);
+        let max_f = max_frames.unwrap_or(64).clamp(min_f, 768);
+        let probe = Self::probe(path)?;
+        let eff_dur = match (probe.duration_secs.filter(|d| d.is_finite() && *d > 0.0), video_end) { (Some(d), Some(e)) => Some(d.min(e)), (Some(d), None) => Some(d), (None, e) => e };
+        let sample_fps = eff_dur.map_or(req_fps, |dur| (((dur * req_fps).round().max(1.0) as usize).clamp(min_f, max_f) as f64) / dur).clamp(1e-4, 30.0);
+        let vf = format!("fps={sample_fps:.6},scale='if(gt(iw,ih),min(iw,{limit}),-2)':'if(gt(iw,ih),-2,min(ih,{limit}))'");
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-loglevel", "error", "-nostdin"]).args(ffmpeg_input_args(path, false, true)?);
+        if let Some(end) = video_end { cmd.args(["-t", &format!("{end:.6}")]); }
+        cmd.args(["-vf", &vf, "-frames:v", &max_f.to_string(), "-f", "image2pipe", "-vcodec", "pam", "-pix_fmt", "rgb24", "pipe:1"]);
+        let max_stdout = (u64::from(limit) * u64::from(limit) * 3 + 256).saturating_mul(max_f as u64).min(2_147_483_648);
+        let raw = run_ffmpeg_stdout_bounded_cancellable(cmd, max_stdout, cancel, "ffmpeg video sample")?;
+        let label = path.display().to_string();
+        let dec = parse_pam_rgb24_stream(&raw, probe.width.min(limit), probe.height.min(limit), &label)?;
+        if dec.frame_count == 0 { return Err(MediaError::Runtime(format!("ffmpeg decoded 0 video frames for {label}"))); }
+        let mut frames: Vec<RgbImage> = (0..dec.frame_count).map(|i| RgbImage::new(dec.width as usize, dec.height as usize, dec.frame(i).expect("frame").to_vec())).collect::<Result<_>>()?;
+        while frames.len() < min_f { frames.push(frames.last().expect("non-empty").clone()); }
+        if !frames.len().is_multiple_of(2) { if frames.len() < max_f { frames.push(frames.last().expect("non-empty").clone()); } else { frames.pop(); } }
+        let ts = (0..frames.len()).map(|i| i as f64 / sample_fps).collect();
+        Ok((frames, ts))
+    }
+
     /// Decode the audio track as planar stereo F32 PCM resampled to `sample_rate` Hz
     /// (returns empty vectors if the file has no audio track).
     pub fn read_audio_stereo_f32(
@@ -2891,5 +2924,12 @@ mod tests {
 
         let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025")).unwrap();
         assert!(bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).and_then(|()| bw.finish().map(|_| ())).is_err());
+
+        // 5. Hardened video frame sampling: scale, even temporal_patch=2 alignment, timestamps, cancel.
+        let (sampled, ts) = Mp4Reader::sample_video_frames_rgb8(&orbit_path, Some(10.0), Some(2), Some(6), Some(32), Some(0.5), None).unwrap();
+        assert!(sampled.len() >= 2 && sampled.len() <= 6 && sampled.len().is_multiple_of(2) && sampled.len() == ts.len());
+        assert!(sampled.iter().all(|f| f.width <= 32 && f.height <= 32) && ts.windows(2).all(|p| p[1] > p[0]));
+        let cancelled = AtomicBool::new(true);
+        assert!(Mp4Reader::sample_video_frames_rgb8(&orbit_path, Some(4.0), Some(2), Some(4), Some(32), None, Some(&cancelled)).is_err());
     }
 }

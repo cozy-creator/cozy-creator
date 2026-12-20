@@ -1054,6 +1054,10 @@ impl Tokenizer {
         &self.special
     }
 
+    pub fn is_special_token(&self, id: u32) -> bool {
+        self.special_token_ids.contains(&id)
+    }
+
     pub fn default_max_length(&self) -> Option<usize> {
         self.default_max_length
     }
@@ -1213,138 +1217,50 @@ impl Tokenizer {
         }
     }
 
-    /// Decode token IDs back into a UTF-8 string.
-    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String {
-        let mut raw_pieces: Vec<(u32, &str)> = Vec::new();
-        for &id in ids {
-            if skip_special_tokens && self.special_token_ids.contains(&id) {
-                continue;
+    pub fn decode_token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let piece = self.id_to_token.get(&id)?.as_str();
+        if self.added_token_ids.contains(&id) { return Some(piece.as_bytes().to_vec()); }
+        match (self.kind, self.decoder_mode) {
+            (TokenizerKind::ByteLevelBpe, DecoderMode::ByteLevel) => {
+                if let Some(b) = parse_hex_byte_token(piece) { return Some(vec![b]); }
+                let (body, eow) = self.end_of_word_suffix.as_deref().and_then(|s| piece.strip_suffix(s).map(|b| (b, true))).unwrap_or((piece, false));
+                let mut out = Vec::with_capacity(body.len() + usize::from(eow));
+                for ch in body.chars() { if let Some(&b) = self.byte_decoder.get(&ch) { out.push(b); } else { let mut buf = [0u8; 4]; out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes()); } }
+                if eow { out.push(b' '); }
+                Some(out)
             }
-            if let Some(tok) = self.id_to_token.get(&id) {
-                raw_pieces.push((id, tok.as_str()));
-            }
-        }
-
-        match self.kind {
-            TokenizerKind::ByteLevelBpe => match self.decoder_mode {
-                DecoderMode::ByteLevel => {
-                    let mut bytes = Vec::new();
-                    for (id, piece) in raw_pieces {
-                        if self.added_token_ids.contains(&id) {
-                            bytes.extend_from_slice(piece.as_bytes());
-                            continue;
-                        }
-                        if let Some(b) = parse_hex_byte_token(piece) {
-                            bytes.push(b);
-                            continue;
-                        }
-                        let (body, had_eow) = match self.end_of_word_suffix.as_deref() {
-                            Some(suffix) => match piece.strip_suffix(suffix) {
-                                Some(stripped) => (stripped, true),
-                                None => (piece, false),
-                            },
-                            None => (piece, false),
-                        };
-                        for ch in body.chars() {
-                            if let Some(&b) = self.byte_decoder.get(&ch) {
-                                bytes.push(b);
-                            } else {
-                                let mut buf = [0u8; 4];
-                                bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                            }
-                        }
-                        if had_eow {
-                            bytes.push(b' ');
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    if self.end_of_word_suffix.is_some() {
-                        text.trim_end_matches(' ').to_owned()
-                    } else {
-                        text.into_owned()
-                    }
-                }
-                DecoderMode::Metaspace {
-                    replacement,
-                    strip_leading_space,
-                } => {
-                    let mut bytes = Vec::new();
-                    for (id, piece) in raw_pieces {
-                        if self.added_token_ids.contains(&id) {
-                            bytes.extend_from_slice(piece.as_bytes());
-                        } else if let Some(b) = parse_hex_byte_token(piece) {
-                            bytes.push(b);
-                        } else {
-                            let replaced = piece.replace(replacement, " ");
-                            bytes.extend_from_slice(replaced.as_bytes());
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&bytes);
-                    if strip_leading_space {
-                        text.strip_prefix(' ').unwrap_or(&text).to_owned()
-                    } else {
-                        text.into_owned()
-                    }
-                }
-                DecoderMode::Plain => {
-                    let strs: Vec<&str> = raw_pieces.into_iter().map(|(_, s)| s).collect();
-                    let joined = strs.concat();
-                    if let Some(ref suffix) = self.end_of_word_suffix {
-                        joined.replace(suffix, " ").trim_end().to_owned()
-                    } else {
-                        strs.join(" ")
-                    }
-                }
-            },
-            TokenizerKind::WordPiece => {
-                let mut out = String::new();
-                for (_, piece) in raw_pieces {
-                    if !self.continuing_subword_prefix.is_empty()
-                        && let Some(rest) = piece.strip_prefix(&self.continuing_subword_prefix)
-                    {
-                        out.push_str(rest);
-                    } else {
-                        if !out.is_empty() {
-                            out.push(' ');
-                        }
-                        out.push_str(piece);
-                    }
-                }
-                out
-            }
-            TokenizerKind::Unigram => {
-                let (replacement, strip_leading_space) = match self.decoder_mode {
-                    DecoderMode::Metaspace {
-                        replacement,
-                        strip_leading_space,
-                    } => (replacement, strip_leading_space),
-                    _ => ('▁', true),
-                };
-                let mut bytes = Vec::new();
-                for (id, piece) in raw_pieces {
-                    if self.added_token_ids.contains(&id) {
-                        bytes.extend_from_slice(piece.as_bytes());
-                    } else if let Some(b) = parse_hex_byte_token(piece) {
-                        bytes.push(b);
-                    } else {
-                        let replaced = piece.replace(replacement, " ");
-                        bytes.extend_from_slice(replaced.as_bytes());
-                    }
-                }
-                let text = String::from_utf8_lossy(&bytes);
-                if strip_leading_space {
-                    text.strip_prefix(' ').unwrap_or(&text).to_owned()
-                } else {
-                    text.into_owned()
-                }
-            }
-            TokenizerKind::Whitespace => raw_pieces
-                .into_iter()
-                .map(|(_, s)| s)
-                .collect::<Vec<_>>()
-                .join(" "),
+            (TokenizerKind::ByteLevelBpe | TokenizerKind::Unigram, DecoderMode::Metaspace { replacement, .. }) =>
+                Some(parse_hex_byte_token(piece).map_or_else(|| piece.replace(replacement, " ").into_bytes(), |b| vec![b])),
+            (TokenizerKind::Unigram, _) => Some(parse_hex_byte_token(piece).map_or_else(|| piece.replace('▁', " ").into_bytes(), |b| vec![b])),
+            (TokenizerKind::ByteLevelBpe, DecoderMode::Plain) => Some(parse_hex_byte_token(piece).map_or_else(|| self.end_of_word_suffix.as_deref().map_or_else(|| piece.as_bytes().to_vec(), |s| piece.replace(s, " ").into_bytes()), |b| vec![b])),
+            (TokenizerKind::WordPiece, _) => Some((!self.continuing_subword_prefix.is_empty()).then(|| piece.strip_prefix(&self.continuing_subword_prefix)).flatten().unwrap_or(piece).as_bytes().to_vec()),
+            (TokenizerKind::Whitespace, _) => Some(piece.as_bytes().to_vec()),
         }
     }
+
+    pub fn decode_bytes(&self, ids: &[u32], skip_special: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let word_join = matches!(self.kind, TokenizerKind::Whitespace) || (self.kind == TokenizerKind::ByteLevelBpe && self.decoder_mode == DecoderMode::Plain && self.end_of_word_suffix.is_none());
+        for &id in ids {
+            if skip_special && self.special_token_ids.contains(&id) { continue; }
+            let Some(tb) = self.decode_token_bytes(id) else { continue };
+            if self.kind == TokenizerKind::WordPiece {
+                let p = self.id_to_token.get(&id).map_or("", String::as_str);
+                if !(!self.continuing_subword_prefix.is_empty() && p.starts_with(&self.continuing_subword_prefix)) && !bytes.is_empty() { bytes.push(b' '); }
+            } else if word_join && !bytes.is_empty() { bytes.push(b' '); }
+            bytes.extend_from_slice(&tb);
+        }
+        match (self.kind, self.decoder_mode) {
+            (TokenizerKind::ByteLevelBpe, DecoderMode::ByteLevel) if self.end_of_word_suffix.is_some() => while bytes.last() == Some(&b' ') { bytes.pop(); },
+            (TokenizerKind::ByteLevelBpe, DecoderMode::Plain) if self.end_of_word_suffix.is_some() => while bytes.last().is_some_and(u8::is_ascii_whitespace) { bytes.pop(); },
+            (TokenizerKind::ByteLevelBpe | TokenizerKind::Unigram, DecoderMode::Metaspace { strip_leading_space: true, .. })
+            | (TokenizerKind::Unigram, DecoderMode::ByteLevel | DecoderMode::Plain) if bytes.first() == Some(&b' ') => { bytes.remove(0); }
+            _ => {}
+        }
+        bytes
+    }
+
+    pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String { String::from_utf8_lossy(&self.decode_bytes(ids, skip_special_tokens)).into_owned() }
 
     fn encode_text_segment(&self, text: &str, out: &mut Vec<u32>) {
         if text.is_empty() {
@@ -4328,5 +4244,15 @@ mod tests {
         })
         .unwrap();
         assert_eq!(tok_all_normal.encode(chat), expected_chat);
+    }
+
+    #[test]
+    fn decode_token_bytes_and_decode_bytes_preserve_split_utf8_and_hex_fallback() {
+        let ((enc, _), rocket) = (build_gpt2_byte_tables(), "🚀".as_bytes());
+        let sym = |bs: &[u8]| bs.iter().map(|&b| enc[b as usize]).collect::<String>();
+        let tok = Tokenizer::from_json_value(&serde_json::json!({"added_tokens":[{"id":0,"content":"<|im_end|>","special":true}],"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":false},"decoder":{"type":"ByteLevel"},"model":{"type":"BPE","vocab":{"<|im_end|>":0,sym(&rocket[..2]):1,sym(&rocket[2..]):2},"merges":[]}})).unwrap();
+        assert_eq!((tok.decode_token_bytes(1).as_deref(), tok.decode_token_bytes(2).as_deref(), tok.decode_bytes(&[1, 2, 0], true), tok.decode_bytes(&[1, 2, 0], false), tok.is_special_token(0), tok.is_special_token(1)), (Some(&rocket[..2]), Some(&rocket[2..]), rocket.to_vec(), [rocket, b"<|im_end|>"].concat(), true, false));
+        let spm = Tokenizer::from_gguf_metadata(&GgufTokenizerMetadata { model: "gemma4".into(), tokens: vec!["<eos>".into(), "▁hi".into(), "<0xC3>".into(), "<0xA9>".into()], token_types: vec![3, 1, 6, 6], eos_token_id: Some(0), add_space_prefix: Some(true), ..GgufTokenizerMetadata::default() }).unwrap();
+        assert_eq!((spm.decode_token_bytes(1).as_deref(), spm.decode_token_bytes(2).as_deref(), spm.decode_token_bytes(3).as_deref(), spm.decode_bytes(&[1, 2, 3, 0], true)), (Some(b" hi".as_slice()), Some(&[0xC3][..]), Some(&[0xA9][..]), "hié".as_bytes().to_vec()));
     }
 }
