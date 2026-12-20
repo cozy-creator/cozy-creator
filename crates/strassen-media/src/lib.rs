@@ -22,10 +22,13 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod aspect;
+pub mod async_mux;
+pub mod audio;
 pub mod edit_frame;
 pub mod edit_preserve;
 pub mod fit;
 pub mod image;
+pub mod image_ops;
 pub mod mask;
 pub mod mux;
 pub mod rational;
@@ -105,8 +108,13 @@ pub use mask::{
     dilate_mask_separable_f32, downsample_mask_area_f32, feather_inpaint_mask_f32,
     gaussian_blur_mask_separable_f32,
 };
+pub use async_mux::{MuxedMp4Info, verify_mux_counts};
+#[cfg(feature = "ffmpeg")]
+pub use async_mux::AsyncVideoMuxer;
+pub use audio::{AudioInput, DEFAULT_RESAMPLE_LOWPASS_FILTER_WIDTH, DEFAULT_RESAMPLE_ROLLOFF, KAISER_DEFAULT_BETA, LogMelConfig, ResampleWindow, StftPadMode, bessel_i0, decode_audio_stereo_f32, fft_radix2_in_place, fft_radix2_in_place_f64, hann_window_periodic, kaiser_sinc_filter1d, parse_wav_sample_rate, resample_waveform, resample_waveform_with_params, slaney_mel_filterbank, stft_magnitude, waveform_to_log_mel_f32};
+pub use image_ops::{CroppedFaceTile, PadCropBox, PaddedTileCropConfig, RimBackdrop, apply_inpaint_mask_rgba8, bf16_ncthw_bytes_imagenet_to_rgb8, bf16_ncthw_to_rgb8, classify_rim_backdrop, composite_feathered_tile_rgba8, crop_face_tile_with_padding, crop_rgba8, feather_mask_f32, resize_bicubic_rgb8, resize_lanczos_reflect_pad_center_crop_rgb8, thumb_psnr_db};
 pub use mux::{
-    AudioCrossfadePhase, AudioSpliceSide, ShotCutConfig, blend_rgb8_frame,
+    AudioCrossfadePhase, AudioSpliceSide, DecodedAudioStereoF32, ShotCutConfig, blend_rgb8_frame,
     crossfade_audio_equal_power, crossfade_audio_planar, crossfade_audio_stereo_f32,
     crossfade_video_frames_rgb8, detect_shot_cuts, detect_shot_cuts_with_config,
     find_shot_cut_near, nearest_shot_cut, splice_audio_crossfade_stereo_f32, splice_audio_waveform,
@@ -114,7 +122,7 @@ pub use mux::{
 };
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
-    DecodedAudioStereoF32, DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
+    DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
     ffmpeg_picture_demuxer, ffprobe_available, splice_mp4_packet_copy,

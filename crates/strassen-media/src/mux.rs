@@ -698,7 +698,7 @@ pub(crate) fn reject_if_symlink(path: &Path) -> Result<()> {
 /// Atomically create a brand-new regular file with `platform::durable::open_nofollow`
 /// and `create_new(true)`, refusing symlinks and pre-existing files.
 #[cfg(feature = "ffmpeg")]
-fn create_new_file_no_follow(path: &Path) -> Result<File> {
+pub(crate) fn create_new_file_no_follow(path: &Path) -> Result<File> {
     validate_local_path_no_nul(path)?;
     reject_if_symlink(path)?;
 
@@ -868,7 +868,7 @@ fn comparable_path_key(path: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(feature = "ffmpeg")]
-struct TempDirGuard {
+pub(crate) struct TempDirGuard {
     path: PathBuf,
 }
 
@@ -876,7 +876,7 @@ struct TempDirGuard {
 impl TempDirGuard {
     /// Atomically create a private (`0o700` on Unix) temporary working directory under `parent`,
     /// retrying on `AlreadyExists` to defeat predictable-filename symlink pre-creation races.
-    fn create_private(parent: &Path, tag: &str) -> Result<Self> {
+    pub(crate) fn create_private(parent: &Path, tag: &str) -> Result<Self> {
         let pid = std::process::id();
         for _ in 0..1024 {
             let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -900,7 +900,7 @@ impl TempDirGuard {
         )))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -2138,8 +2138,7 @@ impl DecodedVideoRgb8 {
     }
 }
 
-/// Decoded planar stereo F32 PCM returned by [`Mp4Reader::read_audio_stereo_f32`].
-#[cfg(feature = "ffmpeg")]
+/// Decoded planar stereo F32 PCM returned by audio decoders.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecodedAudioStereoF32 {
     pub sample_rate: u32,
