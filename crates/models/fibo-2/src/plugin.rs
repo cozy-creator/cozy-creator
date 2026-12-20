@@ -36,7 +36,7 @@ use strassen::scheduler::f32_to_bf16_bits;
 use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::media::{ImageOutputFormat, SourceImage, encode_image_rgba};
+use strassen_components::media::SourceImage;
 use strassen_components::vae::autoencoder_kl::Flux2Vae;
 use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
 use strassen_media::edit_frame::{
@@ -48,6 +48,9 @@ use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_media::resize::{RoundingMode, resize_lanczos3_plane_u8};
+use strassen_model::NormalizedModelPlugin;
+use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
+use strassen_model::media::decode_staged_image_rgb;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result, RunCtx, SlotPool, TextEncodeRequest, TextEncodeRgbImage, WeightSlots,
@@ -331,24 +334,6 @@ pub fn assemble_fibo2_bundles_from_15_layers_f32(
 }
 
 // ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Temporary wire shim for `fibo-2/generate` (flattens catalog [`GenerateInput`]).
-// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs:11975` stops passing `width`/`height`.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures."
-)]
-pub struct Fibo2GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-}
-
-// ============================================================================
 // Normalized Internal Request & 4-Entry Text Bundle LRU Cache
 // ============================================================================
 
@@ -363,12 +348,6 @@ pub enum Fibo2NoiseSource {
     SplitMix64,
     /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
     TorchCpu,
-}
-
-#[derive(Debug, Clone)]
-struct PreparedReference {
-    media: StagedMedia,
-    is_edit: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -389,7 +368,7 @@ struct NormalizedFibo2Request {
     render_text_images: bool,
     edit_frame: Option<EditFrame>,
     mask: Option<StagedMedia>,
-    references: Vec<PreparedReference>,
+    references: Vec<StagedMedia>,
     has_edit_target: bool,
     rmbg3_mode: Option<Rmbg3OutputMode>,
     output_format: ImageFormat,
@@ -399,8 +378,7 @@ struct NormalizedFibo2Request {
 impl NormalizedFibo2Request {
     fn resolve_staged(&mut self, staged: &StagedInputs) -> Result<()> {
         for (i, r) in self.references.iter_mut().enumerate() {
-            r.media
-                .resolve(&format!("images[{i}]"), MediaKind::Image, staged)?;
+            r.resolve(&format!("images[{i}]"), MediaKind::Image, staged)?;
         }
         if let Some(ref mut m) = self.mask {
             m.resolve("mask", MediaKind::Image, staged)?;
@@ -497,58 +475,16 @@ impl Fibo2BundleCache {
 // Wire Parsing Helpers
 // ============================================================================
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
-fn collect_references(
-    prompt: PromptInput,
-) -> Result<(String, Vec<PreparedReference>, bool)> {
-    let mut out = Vec::new();
-    let mut edit_idx: Option<usize> = None;
-
-    for r in prompt.references {
-        let is_edit =
-            parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            media: r.media,
-            is_edit,
-        });
-    }
-
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-        edit_idx = Some(0);
-    }
-
-    if out.len() > FIBO2_MAX_EDIT_PICTURES {
+fn collect_references(mut prompt: PromptInput) -> Result<(String, Vec<StagedMedia>, bool)> {
+    if prompt.references.len() > FIBO2_MAX_EDIT_PICTURES {
         return Err(ModelError::InvalidInput(format!(
-            "Fibo 2.0 edits at most {FIBO2_MAX_EDIT_PICTURES} pictures; this request has {}",
-            out.len()
+            "Fibo 2.0 supports at most {limit} reference images (got {})",
+            prompt.references.len(), limit = FIBO2_MAX_EDIT_PICTURES
         )));
     }
-
-    Ok((prompt.text, out, edit_idx.is_some()))
+    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?;
+    let images = prompt.references.into_iter().map(|r| r.media).collect();
+    Ok((prompt.text, images, edit.is_some()))
 }
 
 fn convert_catalog_edit_frame(
@@ -708,14 +644,11 @@ fn normalize_fibo2(
 }
 
 fn consume_generate_inputs(
-    inputs: Fibo2GenerateInputs,
+    inputs: GenerateInput,
+    width: Option<u32>,
+    height: Option<u32>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFibo2Request> {
-    let Fibo2GenerateInputsFields {
-        catalog,
-        width,
-        height,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         aspect_ratio,
@@ -726,7 +659,7 @@ fn consume_generate_inputs(
         negative_prompt,
         edit_frame,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_fibo2(
         "generate",
         CommonFibo2Fields {
@@ -853,10 +786,7 @@ fn consume_rmbg3_inputs(inputs: RemoveBackgroundInput) -> Result<NormalizedFibo2
         render_text_images: false,
         edit_frame: None,
         mask: None,
-        references: vec![PreparedReference {
-            media: image,
-            is_edit: false,
-        }],
+        references: vec![image],
         has_edit_target: false,
         rmbg3_mode: Some(rmbg_mode),
         output_format: fmt,
@@ -875,26 +805,6 @@ fn resolve_caption(raw_prompt: &str, edit_images: &[RgbImage]) -> Result<String>
         ));
     }
     Ok(raw_prompt.to_owned())
-}
-
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
 }
 
 fn to_encode_rgb(img: &RgbImage) -> Result<TextEncodeRgbImage> {
@@ -1147,7 +1057,7 @@ impl Fibo2Plugin {
         let mut edit_images = Vec::with_capacity(req.references.len());
         let mut bound_refs = Vec::with_capacity(req.references.len());
         for (idx, r) in req.references.iter().enumerate() {
-            let (w, h, rgb, digest) = decode_staged_image_rgb(&r.media)?;
+            let (w, h, rgb, digest) = decode_staged_image_rgb(r)?;
             edit_images.push(
                 RgbImage::new(w as usize, h as usize, rgb)
                     .map_err(|e| ModelError::InvalidInput(format!("edit image: {e}")))?,
@@ -1357,10 +1267,6 @@ impl Fibo2Plugin {
         let pass1_rows = (pass1_h / FIBO2_PIXEL_STRIDE) as usize;
         let pass1_cols = (pass1_w / FIBO2_PIXEL_STRIDE) as usize;
         let num_images = req.num_images.max(1);
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
         let cancel_arc = Arc::clone(ctx.cancellation());
         let yield_gate_arc = ctx.yield_gate().cloned();
         let mut artifacts = Vec::with_capacity(num_images as usize);
@@ -1490,34 +1396,12 @@ impl Fibo2Plugin {
                 };
             final_out_dims = (final_w, final_h);
 
-            if ctx.tap_enabled() {
-                let img_f32: Vec<f32> = final_rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-                ctx.tap_f32(
-                    "image",
-                    None,
-                    vec![final_h as usize, final_w as usize, 4],
-                    &img_f32,
-                );
-                let mut rgb8 = Vec::with_capacity((final_w as usize) * (final_h as usize) * 3);
-                for px in final_rgba.as_chunks::<4>().0 {
-                    rgb8.extend_from_slice(&px[..3]);
-                }
-                ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-            }
-
-            let encoded = encode_image_rgba(&final_rgba, final_w, final_h, media_format)
-                .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
+            let artifact = emit_rgba8_image_with_taps(
+                ctx, &final_rgba, final_w, final_h, req.output_format,
+                Some(img_seed), Some(req.prompt_text.clone()), false, ImageTaps::Every,
+            )?;
             ctx.set_stage("decoding");
             ctx.progress((img_idx as usize) + 1, num_images as usize);
-
-            let artifact = ctx.emit_image(
-                encoded,
-                req.output_format,
-                final_w,
-                final_h,
-                Some(img_seed),
-                Some(req.prompt_text.clone()),
-            )?;
             artifacts.push(artifact);
         }
 
@@ -1544,7 +1428,7 @@ impl Fibo2Plugin {
 }
 
 impl ModelPlugin for Fibo2Plugin {
-    type Inputs = Fibo2GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &FIBO2_SPEC
@@ -1614,14 +1498,11 @@ impl ModelPlugin for Fibo2Plugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
 
         let req = if is_rmbg3_request(&meta.application, entrypoint) {
-            let inputs = RemoveBackgroundInput::from_wire_value(normalized_payload)?;
+            let mut data = if payload.is_null() { json!({}) } else { payload };
+            strassen_model::normalize_reference_maps(&mut data);
+            let inputs = RemoveBackgroundInput::from_wire_value(data)?;
             consume_rmbg3_inputs(inputs)?
         } else {
             let ep_name = match entrypoint {
@@ -1635,11 +1516,7 @@ impl ModelPlugin for Fibo2Plugin {
                     )));
                 }
             };
-            if let Some(obj) = normalized_payload.as_object() {
-                for k in obj.keys() {
-                    self.spec().check_retired_field(Some(ep_name), k)?;
-                }
-            }
+            let mut normalized_payload = self.normalize_request(ep_name, payload)?;
             let explicit_mp_present = normalized_payload
                 .as_object()
                 .and_then(|o| o.get("megapixels"))
@@ -1647,8 +1524,10 @@ impl ModelPlugin for Fibo2Plugin {
 
             match ep_name {
                 "generate" => {
-                    let inputs = Fibo2GenerateInputs::from_wire_value(normalized_payload)?;
-                    consume_generate_inputs(inputs, meta)?
+                    let width = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
+                    let height = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
+                    let inputs = GenerateInput::from_wire_value(normalized_payload)?;
+                    consume_generate_inputs(inputs, width, height, meta)?
                 }
                 "generate_turbo" => {
                     let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
@@ -1698,16 +1577,12 @@ impl ModelPlugin for Fibo2Plugin {
         let adjustments = req.adjustments.clone();
         let turbo = req.turbo;
         Ok(PreparedInvocation {
-            entrypoint: req.entrypoint.clone(),
-            request: Box::new(req),
             features,
             geometry: Some(geometry),
             adjustments,
             text_pre_encode: None,
             turbo,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(req.entrypoint.clone(), req)
         })
     }
 
@@ -1716,13 +1591,7 @@ impl ModelPlugin for Fibo2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedFibo2Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput("Fibo2Plugin received mismatched prepared request".into())
-            })?;
-        req.resolve_staged(staged)
+        prepared.request_mut::<NormalizedFibo2Request>()?.resolve_staged(staged)
     }
 
     fn run_prepared(
@@ -1730,18 +1599,12 @@ impl ModelPlugin for Fibo2Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedFibo2Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput("Fibo2Plugin received mismatched prepared request".into())
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedFibo2Request>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, &meta)?;
+        let mut req = consume_generate_inputs(inputs, None, None, &meta)?;
         req.resolve_staged(ctx.staged_inputs())?;
         self.execute_normalized(ctx, req)
     }
