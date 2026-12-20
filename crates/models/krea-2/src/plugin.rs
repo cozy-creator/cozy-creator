@@ -2699,6 +2699,7 @@ mod plugin_tests {
             block_count: 28,
             residency_mode: Some(json!("vmm")),
             single_image_output: false,
+            encode_only: false,
         };
 
         // 1. Retired `keep_unchanged` fails loudly.

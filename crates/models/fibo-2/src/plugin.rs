@@ -1576,6 +1576,7 @@ mod plugin_tests {
             block_count: 44,
             residency_mode: Some(json!("vmm")),
             single_image_output: false,
+            encode_only: false,
         };
 
         // 1. Default `generate`: 4 MP (2048x2048), 50 steps, guidance 5.0.
@@ -1595,6 +1596,7 @@ mod plugin_tests {
             block_count: 44,
             residency_mode: None,
             single_image_output: true,
+            encode_only: false,
         };
         let prep_rmbg = plugin
             .prepare(

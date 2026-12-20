@@ -1960,6 +1960,7 @@ mod plugin_tests {
             block_count: 32,
             residency_mode: Some(json!("vmm")),
             single_image_output: false,
+            encode_only: false,
         };
 
         // 1. Default `generate`: 4 MP (2048x2048), 40 steps, `qwen_image_2` pre_encode.

@@ -1671,6 +1671,7 @@ mod tests {
             block_count: 34,
             residency_mode: Some(json!("vmm")),
             single_image_output: false,
+            encode_only: false,
         };
 
         let prep = plugin

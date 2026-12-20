@@ -403,13 +403,17 @@ impl ModelSession for NativeLlmSession {
 pub struct NativeLlmPlugin;
 impl NativeLlmPlugin {
     /// Execute a prepared invocation with an optional streaming text-delta hook (`PR-L7c`).
-    pub fn run_prepared_with_sink(&self, ctx: &mut RunCtx<'_>, prepared: PreparedInvocation, on_delta: Option<TextDeltaSink<'_>>) -> ModelResult<ModelOutput> {
+    pub fn run_prepared_with_sink(&self, ctx: &mut RunCtx<'_>, prepared: PreparedInvocation, mut on_delta: Option<TextDeltaSink<'_>>) -> ModelResult<ModelOutput> {
         let req = prepared.into_request::<NativeLlmRequest>()?;
         ctx.ensure_session::<NativeLlmSession>(self)?;
         let (weights, cancel) = (ctx.weights(), Arc::clone(ctx.cancellation()));
         let (out, extra, peak) = {
-            let (step_ctx, sess_opt, _) = ctx.run_parts_mut();
-            sess_opt.and_then(|s| s.as_any_mut().downcast_mut::<NativeLlmSession>()).ok_or_else(|| ModelError::Execution("missing NativeLlmSession".into()))?.execute_request(step_ctx, weights, &cancel, &req, on_delta)?
+            let (step_ctx, sess_opt, progress) = ctx.run_parts_mut();
+            let mut forward = |f: &str, i: u32, d: &str| {
+                progress.on_text_delta(f, i, d);
+                if let Some(cb) = on_delta.as_deref_mut() { cb(f, i, d); }
+            };
+            sess_opt.and_then(|s| s.as_any_mut().downcast_mut::<NativeLlmSession>()).ok_or_else(|| ModelError::Execution("missing NativeLlmSession".into()))?.execute_request(step_ctx, weights, &cancel, &req, Some(&mut forward))?
         };
         let meta = ctx.run_meta_mut();
         meta.prompt = req.turns.first().map(|t| t.text.clone()).unwrap_or_default();
@@ -429,7 +433,11 @@ impl ModelPlugin for NativeLlmPlugin {
     fn warm_session_key(&self, _: &PreparedInvocation, w: &WeightSlots, _: InferenceProfile) -> Option<WarmSessionKeySpec> { primary_checkpoint(w).ok().map(|ck| WarmSessionKeySpec::new().with_primary_sha(ck.id().sha256.clone())) }
     fn load_session(&self, e: Arc<Engine>, w: &WeightSlots) -> ModelResult<Box<dyn ModelSession>> { Ok(Box::new(NativeLlmSession::load_from_weights(e, w)?)) }
     fn load_session_for(&self, e: Arc<Engine>, w: &WeightSlots, _: Option<&WarmSessionKeySpec>) -> ModelResult<Box<dyn ModelSession>> { self.load_session(e, w) }
-    fn prepare(&self, ep: &str, payload: Value, meta: &PrepareMeta) -> ModelResult<PreparedInvocation> { let r = NativeLlmRequest::from_payload(&meta.application, ep, &payload)?; Ok(PreparedInvocation::new(r.entrypoint.clone(), r)) }
+    fn prepare(&self, ep: &str, payload: Value, meta: &PrepareMeta) -> ModelResult<PreparedInvocation> {
+        if meta.encode_only { return Err(bad(format!("encode_only_checkpoint: {ENCODE_ONLY_GEMMA4_DETAIL}"))); }
+        let r = NativeLlmRequest::from_payload(&meta.application, ep, &payload)?;
+        Ok(PreparedInvocation::new(r.entrypoint.clone(), r))
+    }
     fn resolve_staged_prepared(&self, p: &mut PreparedInvocation, s: &StagedInputs) -> ModelResult<()> { p.request_mut::<NativeLlmRequest>()?.resolve_staged(s) }
     fn run_prepared(&self, ctx: &mut RunCtx<'_>, p: PreparedInvocation) -> ModelResult<ModelOutput> { self.run_prepared_with_sink(ctx, p, None) }
     fn run(&self, ctx: &mut RunCtx<'_>, inp: Self::Inputs) -> ModelResult<ModelOutput> {
@@ -548,6 +556,8 @@ mod tests {
         let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("t", "1", "M"), config: cfg, tensors: vec![], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap();
         let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
         let mut slots = WeightSlots::new(); slots.insert_checkpoint("model", ck, Some("model".into()));
+        let enc_meta = PrepareMeta { encode_only: true, ..meta("qwen4:app") };
+        assert!(p.prepare("ask", json!({"prompt": "hi"}), &enc_meta).unwrap_err().to_string().contains("encode_only_checkpoint"));
         let prep = p.prepare("ask", json!({"prompt": "hi"}), &meta("qwen4:app")).unwrap();
         assert!(p.validate_before_load(&prep, &slots).unwrap_err().to_string().contains(ENCODE_ONLY_GEMMA4_DETAIL));
         assert!(NativeLlmSession::load_from_weights(Engine::cpu(SmArch::Sm120), &slots).unwrap_err().to_string().contains("encode_only_checkpoint"));
@@ -585,5 +595,7 @@ mod tests {
         assert!(!deltas.is_empty() && deltas.iter().all(|(f, i, _)| f == "texts" && (*i == 1 || *i == 2)));
         let bad_s = p.prepare("generate", json!({"prompt": "hello", "max_tokens": 2, "schema": {"type": "object", "required": ["k"]}}), &meta("")).unwrap();
         assert!(p.run_prepared(&mut ctx, bad_s).unwrap_err().to_string().contains("schema_validation_failed"));
+        drop(ctx);
+        assert!(harness.sink.text_deltas.starts_with(&deltas) && harness.sink.text_deltas.len() > deltas.len());
     }
 }

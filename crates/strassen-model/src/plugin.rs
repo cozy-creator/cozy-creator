@@ -118,6 +118,7 @@ pub struct PrepareMeta {
     pub block_count: usize,
     pub residency_mode: Option<Value>,
     pub single_image_output: bool,
+    pub encode_only: bool,
 }
 
 /// Validated, pre-parsed invocation returned by [`ModelPlugin::prepare`] before staged media

@@ -874,6 +874,7 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
         block_count: 43,
         residency_mode: None,
         single_image_output: false,
+        encode_only: false,
     };
 
     // 1. Default generate (Base) vs generate_turbo vs image vs upscale.

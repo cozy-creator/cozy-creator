@@ -50,7 +50,7 @@ use crate::media_io::{
 };
 use crate::server::{
     GeneratedImage, OutputSchema, send_progress_frame, send_stage_frame,
-    send_stage_frame_with_phase,
+    send_stage_frame_with_phase, send_text_delta,
 };
 use crate::warm_cache::{ConstructionWarmCache, WarmAdapterKey};
 #[cfg(any(feature = "cuda", feature = "metal"))]
@@ -161,6 +161,8 @@ impl PluginRegistry {
             .expect("built-in MinimaxH3ImagePlugin registration must never collide");
         reg.register(minimax_h3::PH3ImagePlugin::new())
             .expect("built-in PH3ImagePlugin registration must never collide");
+        reg.register(qwen_lm::NativeLlmPlugin)
+            .expect("built-in NativeLlmPlugin registration must never collide");
         reg
     }
 
@@ -659,6 +661,13 @@ pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
         if let Some(model) = try_resolve_non_dit_component(comp)? {
             return Ok(model);
         }
+    }
+    if qwen_lm::looks_like_qwen_lm_component(header) {
+        let comp = header.component("model")
+            .or_else(|| header.components().iter().find(|c| !c.tensors.is_empty() && !c.name.eq_ignore_ascii_case("vision")))
+            .or_else(|| header.components().first());
+        let variant = comp.and_then(|c| c.config.get("general.architecture").or_else(|| c.config.get("model_type")).and_then(Value::as_str)).unwrap_or("llm");
+        return Ok(ResolvedCheckpoint::non_dit("llm", variant, comp.map_or("model", |c| c.name.as_str())));
     }
     let names: Vec<String> = header
         .components()
@@ -1334,6 +1343,17 @@ impl RunProgressSink for IpcRunProgressSink<'_> {
         }
     }
 
+    fn on_text_delta(&mut self, output: &str, index: u32, delta: &str) {
+        if delta.is_empty() || self.cancel.load(Ordering::Acquire) || self.io_error.is_some() {
+            return;
+        }
+        if let Err(err) = send_text_delta(&mut self.writer, &self.request_id, output, index, delta)
+        {
+            self.cancel.store(true, Ordering::Release);
+            self.io_error = Some(err);
+        }
+    }
+
     fn wants_previews(&self) -> bool {
         self.previews_enabled
     }
@@ -1624,6 +1644,7 @@ impl PluginHost {
             block_count: meta.block_count,
             residency_mode: meta.residency_mode.clone(),
             single_image_output: matches!(meta.output_schema, Some(OutputSchema::Single(_))),
+            encode_only: meta.encode_only,
         };
         let mut invocation = plugin
             .prepare_wire(effective_entrypoint, sanitized, &plugin_meta)
@@ -2686,6 +2707,17 @@ fn convert_plugin_output(
             })
         }
         ModelOutput::Multi { artifacts } => {
+            if !artifacts.is_empty() && artifacts.iter().all(|a| matches!(a, cozy_plugin_spec::OutputArtifact::Text(_))) {
+                let texts: Vec<String> = artifacts.into_iter().filter_map(|a| match a {
+                    cozy_plugin_spec::OutputArtifact::Text(t) => Some(t.text),
+                    _ => None,
+                }).collect();
+                return Ok(if meta.extra_doc_fields.get("response_kind").and_then(Value::as_str) == Some("ask_texts") {
+                    AppOutputs::TextBatch { texts, extra_doc_fields: meta.extra_doc_fields, peak_vram_bytes }
+                } else {
+                    AppOutputs::Text { text: texts.into_iter().next().unwrap_or_default(), extra_doc_fields: meta.extra_doc_fields, peak_vram_bytes }
+                });
+            }
             if meta.image_collection_result {
                 let media_type = emitted_images
                     .first()
@@ -3065,6 +3097,7 @@ mod tests {
             block_count: 48,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let ltx_prep = host
             .prepare_request("ltx25", "generate", &json!({"prompt": "ocean waves at dawn"}), &ltx_meta)
@@ -3080,6 +3113,7 @@ mod tests {
             block_count: 32,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let k6_prep = host
             .prepare_request("kandinsky-6", "generate", &json!({"prompt": "a violin solo"}), &k6_meta)
@@ -3096,6 +3130,7 @@ mod tests {
             block_count: 43,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let mut payload = json!({
             "prompt": "a ceramic teapot on a wooden desk",
@@ -3251,6 +3286,7 @@ mod tests {
             block_count: 56,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let mut dev_payload = json!({
             "prompt": "a lantern on a wooden pier",
@@ -3318,6 +3354,7 @@ mod tests {
             block_count: 32,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let klein_prep = host
             .prepare_request("flux2", "generate", &json!({"prompt": "a cabin"}), &klein_meta)
@@ -3421,6 +3458,7 @@ mod tests {
             block_count: 34,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
 
         // 1. Plain T2I: zero companion LoRA activations, strips `edit_frame` with `"ignored"`,
@@ -3621,6 +3659,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         assert!(
             host.prepare_request(
@@ -3689,6 +3728,7 @@ mod tests {
             block_count: 50,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let h3_t2va = host
             .prepare_request(
@@ -3731,6 +3771,7 @@ mod tests {
             block_count: 50,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let orbit_prep = host
             .prepare_request(
@@ -3754,6 +3795,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         let mh3_prep = host
             .prepare_request(
@@ -3784,6 +3826,7 @@ mod tests {
             block_count: 1,
             residency_mode: None,
             output_schema: None,
+            encode_only: false,
         };
         let ph3_prep = host
             .prepare_request(
@@ -3873,6 +3916,7 @@ mod tests {
             block_count: 13,
             residency_mode: Some(json!("vmm")),
             output_schema: None,
+            encode_only: false,
         };
         let sdxl_prep = host
             .prepare_request(
@@ -4536,5 +4580,43 @@ mod tests {
             Vec::new(), Vec::new(), Vec::new(),
             strassen_model::RunArtifactMeta::default(), 42, false,
         ).is_err());
+    }
+
+    #[test]
+    fn default_builtin_registers_native_llm_slugs_text_batch_and_delta_frames() {
+        let host = PluginHost::default_builtin();
+        for key in ["_/qwen4", "qwen4", "_/qwen-4", "qwen-4", "_/qwen3", "qwen3", "_/qwen3.5", "qwen3.5", "_/qwen3.6", "qwen3.6", "llm"] {
+            let p = host.resolve(key).unwrap_or_else(|| panic!("expected `{key}` -> NativeLlmPlugin"));
+            assert_eq!((p.plugin_spec().id, p.plugin_spec().family), ("_/qwen4", "llm"));
+        }
+        for slug in ["qwen3", "qwen3.5", "qwen3.6", "qwen4"] {
+            let b = api::builtins::find(slug).unwrap();
+            assert_eq!(b.runtime, api::builtins::BuiltinRuntime::Llm);
+            host.registry().validate_package_interface(slug, &b.interface_value()).unwrap();
+        }
+        let txt = |s: &str| cozy_plugin_spec::OutputArtifact::Text(cozy_plugin_spec::TextArtifact {
+            text: s.into(), finish_reason: Some("stop".into()), prompt_tokens: Some(4), completion_tokens: Some(2),
+        });
+        let mut ask_meta = strassen_model::RunArtifactMeta::default();
+        ask_meta.extra_doc_fields.insert("response_kind".into(), json!("ask_texts"));
+        let batch_out = convert_plugin_output(ModelOutput::Multi { artifacts: vec![txt("one"), txt("two")] }, Vec::new(), Vec::new(), Vec::new(), ask_meta, 128, false).unwrap();
+        assert_eq!(batch_out.peak_vram_bytes(), 128);
+        assert!(matches!(batch_out, AppOutputs::TextBatch { ref texts, .. } if texts == &vec!["one".to_owned(), "two".to_owned()]));
+        let mut single_meta = strassen_model::RunArtifactMeta::default();
+        single_meta.extra_doc_fields.insert("response_kind".into(), json!("single_text"));
+        let single_out = convert_plugin_output(ModelOutput::Multi { artifacts: vec![txt("only")] }, Vec::new(), Vec::new(), Vec::new(), single_meta, 64, false).unwrap();
+        assert!(matches!(single_out, AppOutputs::Text { ref text, .. } if text == "only"));
+
+        let mut wire = Vec::new();
+        let mut sink = IpcRunProgressSink::new("req-llm", &mut wire, Arc::new(AtomicBool::new(false)));
+        sink.on_text_delta("texts", 1, "hello ");
+        sink.on_text_delta("texts", 1, "");
+        assert!(sink.take_io_error().is_none());
+        drop(sink);
+        let mut cur = std::io::Cursor::new(wire);
+        let val: Value = serde_json::from_slice(&crate::server::read_frame(&mut cur).unwrap().unwrap()).unwrap();
+        assert_eq!((&val["event"], &val["kind"], &val["request_id"]), (&json!("progress"), &json!("text"), &json!("req-llm")));
+        assert_eq!(val["text"], json!({"output": "texts", "index": 1, "delta": "hello "}));
+        assert!(crate::server::read_frame(&mut cur).unwrap().is_none());
     }
 }

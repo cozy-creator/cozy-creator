@@ -58,6 +58,7 @@ metal = [
     "strassen/metal",
     "strassen-components/metal",
     "strassen-model/metal",
+    "qwen-lm/metal",
     "sdxl/metal",
     "flux-2/metal",
 ]
