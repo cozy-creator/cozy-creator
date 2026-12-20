@@ -870,16 +870,16 @@ impl NcclWorld {
         // SAFETY: `comms` and `devices` both have length `ndev` and valid alignment.
         let rc = unsafe { (lib.nccl_comm_init_all)(comms.as_mut_ptr(), ndev, devices.as_ptr()) };
         if rc != NCCL_SUCCESS {
-            for comm in &mut comms {
-                if !comm.is_null() {
-                    // SAFETY: Clean up any partially initialized communicators on error.
-                    let _ = unsafe { (lib.nccl_comm_destroy)(*comm) };
-                    *comm = std::ptr::null_mut();
-                }
-            }
+            unwind_nccl_comms(lib, &mut comms);
             return Err(Error::Kernel(format!(
                 "ncclCommInitAll(ndev={ndev}, devices={devices:?}) failed with ncclResult {rc}: {}",
                 lib.error_string(rc)
+            )));
+        }
+        if let Some(rank) = comms.iter().position(|comm| comm.is_null()) {
+            unwind_nccl_comms(lib, &mut comms);
+            return Err(Error::Kernel(format!(
+                "ncclCommInitAll(ndev={ndev}, devices={devices:?}) returned null communicator for rank {rank}"
             )));
         }
 
@@ -887,14 +887,10 @@ impl NcclWorld {
         // collective and peer P2P channels and allocates its buffers up front before plan admission
         // (`var-047`).
         if config.warmup_exchange && devices.len() > 1 {
-            if let Err(err) = run_warmup_exchange(lib, devices, &comms, &managers) {
-                for comm in &mut comms {
-                    if !comm.is_null() {
-                        // SAFETY: Clean up communicators if warm-up exchange fails.
-                        let _ = unsafe { (lib.nccl_comm_destroy)(*comm) };
-                        *comm = std::ptr::null_mut();
-                    }
-                }
+            if let Err(err) = run_warmup_exchange(lib, devices, &mut comms, &managers) {
+                // Defensive idempotent unwind in case `run_warmup_exchange` returned before
+                // nulling every communicator in `comms` (e.g. driver load failure).
+                unwind_nccl_comms(lib, &mut comms);
                 return Err(err);
             }
         }
@@ -1583,6 +1579,574 @@ impl<'a> NcclRankComm<'a> {
     }
 }
 
+/// Abort (falling back to destroy when `ncclCommAbort` is unavailable) every non-null communicator
+/// in `comms`, nulling each slot in place so no communicator is ever reused or double-freed.
+///
+/// Strictly scoped to `comms` so disjoint healthy cliques are never affected.
+fn abort_nccl_comms(lib: &NcclLib, comms: &mut [NcclComm]) {
+    for comm in comms.iter_mut() {
+        if !comm.is_null() {
+            let raw = *comm;
+            *comm = std::ptr::null_mut();
+            if let Some(abort_fn) = lib.nccl_comm_abort {
+                // SAFETY: `raw` is exclusively owned by this failing init group and nulled above;
+                // `ncclCommAbort` tears down errored/partial communicators without hanging.
+                let _ = unsafe { abort_fn(raw) };
+            } else {
+                // SAFETY: Fallback cleanup when `ncclCommAbort` is unavailable; handle nulled above.
+                let _ = unsafe { (lib.nccl_comm_destroy)(raw) };
+            }
+        }
+    }
+}
+
+/// Revoke and abort (falling back to destroy) every non-null communicator in `comms`, nulling each
+/// slot in place. Strictly scoped to `comms` so disjoint healthy cliques are never affected.
+fn unwind_nccl_comms(lib: &NcclLib, comms: &mut [NcclComm]) {
+    if let Some(revoke_fn) = lib.nccl_comm_revoke {
+        for &comm in comms.iter() {
+            if !comm.is_null() {
+                // SAFETY: `comm` is an exclusively owned non-null communicator handle in this
+                // failing init group; revoking unblocks any pending/partial group state before abort.
+                let _ = unsafe { revoke_fn(comm, NCCL_REVOKE_DEFAULT) };
+            }
+        }
+    }
+    abort_nccl_comms(lib, comms);
+}
+
+/// Operations required to validate, execute, drain, and unwind an NCCL clique warm-up exchange.
+///
+/// Implemented by [`CudaNcclWarmupOps`] for live CUDA + NCCL execution and by deterministic CPU
+/// fault-injection mocks in unit tests so the exact same validation, group-launch, drain, and
+/// unwind state machine is verified without GPU hardware.
+trait WarmupOps {
+    type CtxGuard;
+
+    fn nranks(&self) -> usize;
+    fn validate_comm(&self, rank: usize) -> Result<()>;
+    fn retain_context(&mut self, rank: usize) -> Result<()>;
+    fn push_context(&mut self, rank: usize) -> Result<Self::CtxGuard>;
+    fn pop_context(&mut self, rank: usize, guard: Self::CtxGuard) -> Result<()>;
+    fn create_stream(&mut self, rank: usize) -> Result<()>;
+    fn alloc_buffer(&mut self, rank: usize, buf_bytes: usize) -> Result<()>;
+    fn validate_rank_ready(&self, rank: usize) -> Result<()>;
+    fn group_start(&mut self) -> Result<()>;
+    fn group_end(&mut self) -> Result<()>;
+    fn enqueue_all_reduce(&mut self, rank: usize) -> Result<()>;
+    fn enqueue_send(&mut self, rank: usize, peer: usize) -> Result<()>;
+    fn enqueue_recv(&mut self, rank: usize, peer: usize) -> Result<()>;
+    fn synchronize_stream(&mut self, rank: usize) -> Result<()>;
+    fn revoke_group(&mut self) -> bool;
+    fn unwind_group(&mut self);
+    fn release_resources(&mut self);
+}
+
+struct CudaNcclWarmupOps<'a> {
+    lib: &'a NcclLib,
+    driver: &'a crate::cuda_ffi::CudaDriver,
+    devices: &'a [c_int],
+    comms: &'a mut [NcclComm],
+    managers: &'a [Option<Arc<varena::GpuMemoryManager>>],
+    retained_ctxs: Vec<Option<crate::cuda_ffi::CuContext>>,
+    streams: Vec<Option<CuStream>>,
+    temp_bufs: Vec<Option<u64>>,
+    revoked_group: bool,
+    unwound_group: bool,
+}
+
+impl<'a> CudaNcclWarmupOps<'a> {
+    fn new(
+        lib: &'a NcclLib,
+        driver: &'a crate::cuda_ffi::CudaDriver,
+        devices: &'a [c_int],
+        comms: &'a mut [NcclComm],
+        managers: &'a [Option<Arc<varena::GpuMemoryManager>>],
+    ) -> Self {
+        let nranks = devices.len();
+        Self {
+            lib,
+            driver,
+            devices,
+            comms,
+            managers,
+            retained_ctxs: vec![None; nranks],
+            streams: vec![None; nranks],
+            temp_bufs: vec![None; nranks],
+            revoked_group: false,
+            unwound_group: false,
+        }
+    }
+    fn rank_launch_handles(&self, rank: usize) -> Result<(NcclComm, u64, CuStream)> {
+        let comm = self.comms[rank];
+        if comm.is_null() {
+            return Err(Error::Kernel(format!(
+                "NCCL warm-up null communicator for rank {rank}"
+            )));
+        }
+        let ptr = self.temp_bufs[rank]
+            .ok_or_else(|| Error::Kernel(format!("NCCL warm-up missing buffer for rank {rank}")))?;
+        let stream = self.streams[rank]
+            .ok_or_else(|| Error::Kernel(format!("NCCL warm-up missing stream for rank {rank}")))?;
+        Ok((comm, ptr, stream))
+    }
+}
+
+impl<'a> WarmupOps for CudaNcclWarmupOps<'a> {
+    type CtxGuard = crate::cuda_ffi::CtxPushGuard<'a>;
+
+    fn nranks(&self) -> usize {
+        self.devices.len()
+    }
+
+    fn validate_comm(&self, rank: usize) -> Result<()> {
+        let Some(&comm) = self.comms.get(rank) else {
+            return Err(Error::Config(format!(
+                "NCCL warm-up rank {rank} out of bounds for {} communicators",
+                self.comms.len()
+            )));
+        };
+        if comm.is_null() {
+            return Err(Error::Kernel(format!(
+                "NCCL warm-up encountered null communicator handle at rank {rank} (device {})",
+                self.devices[rank]
+            )));
+        }
+        Ok(())
+    }
+
+    fn retain_context(&mut self, rank: usize) -> Result<()> {
+        let dev = self.devices[rank];
+        let ctx = self.driver.device_primary_ctx_retain(dev)?;
+        if ctx.is_null() {
+            // SAFETY: Balances `device_primary_ctx_retain(dev)` if a broken driver returned null.
+            let _ = unsafe { self.driver.device_primary_ctx_release(dev) };
+            return Err(Error::Kernel(format!(
+                "cuDevicePrimaryCtxRetain returned null context for rank {rank} (device {dev})"
+            )));
+        }
+        self.retained_ctxs[rank] = Some(ctx);
+        Ok(())
+    }
+
+    fn push_context(&mut self, rank: usize) -> Result<Self::CtxGuard> {
+        let ctx = self.retained_ctxs[rank].ok_or_else(|| {
+            Error::Kernel(format!(
+                "NCCL warm-up missing retained CUDA context for rank {rank} (device {})",
+                self.devices[rank]
+            ))
+        })?;
+        let driver: &'a crate::cuda_ffi::CudaDriver = self.driver;
+        // SAFETY: `ctx` is a non-null primary context retained in `self.retained_ctxs[rank]` and
+        // released only in `release_resources` / `Drop`, strictly after every `CtxPushGuard` drops.
+        unsafe { driver.ctx_push_current(ctx) }
+    }
+
+    fn pop_context(&mut self, _rank: usize, guard: Self::CtxGuard) -> Result<()> {
+        drop(guard);
+        Ok(())
+    }
+
+    fn create_stream(&mut self, rank: usize) -> Result<()> {
+        let stream = self
+            .driver
+            .stream_create(crate::cuda_ffi::CU_STREAM_NON_BLOCKING)?;
+        if stream.is_null() {
+            return Err(Error::Kernel(format!(
+                "cuStreamCreate returned null warm-up stream for rank {rank} (device {})",
+                self.devices[rank]
+            )));
+        }
+        self.streams[rank] = Some(stream);
+        Ok(())
+    }
+
+    fn alloc_buffer(&mut self, rank: usize, buf_bytes: usize) -> Result<()> {
+        let mgr = self.managers[rank].as_ref().ok_or_else(|| {
+            Error::CudaUnavailable(format!(
+                "NCCL warm-up requires varena::GpuMemoryManager on rank {rank} (device {})",
+                self.devices[rank]
+            ))
+        })?;
+        let stream = self.streams[rank].ok_or_else(|| {
+            Error::Kernel(format!(
+                "NCCL warm-up missing validated stream before buffer allocation for rank {rank} (device {})",
+                self.devices[rank]
+            ))
+        })?;
+        let ptr = mgr
+            .alloc_persistent(buf_bytes, stream as usize as u64)
+            .map_err(crate::cuda_ffi::varena_bridge::map_varena_err)?;
+        if ptr == 0 {
+            return Err(Error::Kernel(format!(
+                "NCCL warm-up allocated null device buffer for rank {rank} (device {})",
+                self.devices[rank]
+            )));
+        }
+        self.temp_bufs[rank] = Some(ptr);
+        Ok(())
+    }
+
+    fn validate_rank_ready(&self, rank: usize) -> Result<()> {
+        let _ = self.rank_launch_handles(rank)?;
+        if self
+            .retained_ctxs
+            .get(rank)
+            .copied()
+            .flatten()
+            .is_none_or(|c| c.is_null())
+            || self
+                .streams
+                .get(rank)
+                .copied()
+                .flatten()
+                .is_none_or(|s| s.is_null())
+            || self
+                .temp_bufs
+                .get(rank)
+                .copied()
+                .flatten()
+                .is_none_or(|p| p == 0)
+        {
+            return Err(Error::Kernel(format!(
+                "NCCL warm-up rank {rank} failed precondition validation (device {})",
+                self.devices[rank]
+            )));
+        }
+        Ok(())
+    }
+
+    fn group_start(&mut self) -> Result<()> {
+        self.lib.group_start()
+    }
+
+    fn group_end(&mut self) -> Result<()> {
+        self.lib.group_end()
+    }
+
+    fn enqueue_all_reduce(&mut self, rank: usize) -> Result<()> {
+        let (comm, ptr, stream) = self.rank_launch_handles(rank)?;
+        // SAFETY: `ptr` is a live `buf_bytes`-byte buffer on `self.devices[rank]`, `comm` is a
+        // validated non-null communicator, `stream` is a validated non-blocking stream on
+        // `self.devices[rank]`, and `rank`'s primary CUDA context is currently pushed.
+        let rc = unsafe {
+            (self.lib.nccl_all_reduce)(
+                ptr as *const c_void,
+                ptr as *mut c_void,
+                1,
+                NcclDataType::Uint8 as c_int,
+                NcclRedOp::Sum as c_int,
+                comm,
+                stream,
+            )
+        };
+        self.lib.check("ncclAllReduce(warmup)", rc)
+    }
+
+    fn enqueue_send(&mut self, rank: usize, peer: usize) -> Result<()> {
+        let (comm, ptr, stream) = self.rank_launch_handles(rank)?;
+        let send_ptr = (ptr + rank as u64) as *const c_void;
+        // SAFETY: `send_ptr` (`ptr + rank`) is strictly within `[ptr, ptr + buf_bytes)` and
+        // disjoint from every `recv_ptr` (`ptr + peer`, `peer != rank`), `comm` and `stream` are
+        // validated on `self.devices[rank]`, and `rank`'s primary CUDA context is currently pushed.
+        let rc = unsafe {
+            (self.lib.nccl_send)(
+                send_ptr,
+                1,
+                NcclDataType::Uint8 as c_int,
+                peer as c_int,
+                comm,
+                stream,
+            )
+        };
+        self.lib.check("ncclSend(warmup)", rc)
+    }
+
+    fn enqueue_recv(&mut self, rank: usize, peer: usize) -> Result<()> {
+        let (comm, ptr, stream) = self.rank_launch_handles(rank)?;
+        let recv_ptr = (ptr + peer as u64) as *mut c_void;
+        // SAFETY: `recv_ptr` (`ptr + peer`) is strictly within `[ptr, ptr + buf_bytes)` and
+        // disjoint from `send_ptr` (`ptr + rank`), `comm` and `stream` are validated on
+        // `self.devices[rank]`, and `rank`'s primary CUDA context is currently pushed.
+        let rc = unsafe {
+            (self.lib.nccl_recv)(
+                recv_ptr,
+                1,
+                NcclDataType::Uint8 as c_int,
+                peer as c_int,
+                comm,
+                stream,
+            )
+        };
+        self.lib.check("ncclRecv(warmup)", rc)
+    }
+
+    fn synchronize_stream(&mut self, rank: usize) -> Result<()> {
+        let stream = self.streams[rank].ok_or_else(|| {
+            Error::Kernel(format!(
+                "NCCL warm-up missing stream during drain for rank {rank}"
+            ))
+        })?;
+        // SAFETY: `stream` is a live validated warm-up stream owned by `self.devices[rank]`, and
+        // `rank`'s primary CUDA context is currently pushed on this thread.
+        unsafe { self.driver.stream_synchronize(stream) }
+    }
+
+    fn revoke_group(&mut self) -> bool {
+        let Some(revoke_fn) = self.lib.nccl_comm_revoke else {
+            return false;
+        };
+        if !self.revoked_group {
+            self.revoked_group = true;
+            for &comm in self.comms.iter() {
+                if !comm.is_null() {
+                    // SAFETY: `comm` is an exclusively owned non-null communicator belonging
+                    // strictly to this failing warm-up group; revoking signals NCCL to abort any
+                    // queued partial group work without affecting disjoint cliques.
+                    let _ = unsafe { revoke_fn(comm, NCCL_REVOKE_DEFAULT) };
+                }
+            }
+        }
+        true
+    }
+
+    fn unwind_group(&mut self) {
+        if self.unwound_group {
+            return;
+        }
+        self.unwound_group = true;
+        if !self.revoked_group {
+            let _ = self.revoke_group();
+        }
+        abort_nccl_comms(self.lib, self.comms);
+    }
+
+    fn release_resources(&mut self) {
+        let nranks = self.devices.len();
+        // 1. Free and trim temporary warm-up buffers while each rank's warm-up stream is still live.
+        for rank in 0..nranks {
+            if let Some(ptr) = self.temp_bufs[rank].take()
+                && let Some(ref mgr) = self.managers[rank]
+            {
+                let stream_u64 = self.streams[rank].map_or(0, |s| s as usize as u64);
+                let _ = mgr.free_persistent(ptr, stream_u64);
+                let _ = mgr.trim_fast_on_stream(stream_u64);
+            }
+        }
+        // 2. Destroy temporary warm-up streams while each rank's primary context is still retained.
+        for rank in 0..nranks {
+            if let Some(stream) = self.streams[rank].take()
+                && let Some(ctx) = self.retained_ctxs[rank]
+            {
+                // SAFETY: `ctx` is still retained for `self.devices[rank]`, and `stream` was
+                // created on `ctx` and is no longer referenced after drain or communicator unwind.
+                if let Ok(_guard) = unsafe { self.driver.ctx_push_current(ctx) } {
+                    // SAFETY: `ctx` is current on this thread and `stream` is exclusively owned here.
+                    let _ = unsafe { self.driver.stream_destroy(stream) };
+                }
+            }
+        }
+        // 3. Release retained primary CUDA contexts last (after all streams on them are destroyed).
+        for rank in 0..nranks {
+            if self.retained_ctxs[rank].take().is_some() {
+                // SAFETY: Balances `device_primary_ctx_retain(self.devices[rank])` from Phase 0.
+                let _ = unsafe { self.driver.device_primary_ctx_release(self.devices[rank]) };
+            }
+        }
+    }
+}
+
+impl Drop for CudaNcclWarmupOps<'_> {
+    fn drop(&mut self) {
+        self.release_resources();
+    }
+}
+
+fn run_warmup_group_phase<O, F>(ops: &mut O, first_err: &mut Option<Error>, mut enqueue_rank: F)
+where
+    O: WarmupOps,
+    F: FnMut(&mut O, usize, &mut bool) -> Result<()>,
+{
+    let record_err = |slot: &mut Option<Error>, err: Error| {
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    };
+
+    if let Err(err) = ops.group_start() {
+        record_err(first_err, err);
+        return;
+    }
+
+    let nranks = ops.nranks();
+    let mut enqueued_any = false;
+    let mut phase_failed = false;
+
+    for rank in 0..nranks {
+        let guard = match ops.push_context(rank) {
+            Ok(g) => g,
+            Err(err) => {
+                record_err(first_err, err);
+                phase_failed = true;
+                break;
+            }
+        };
+        let enqueue_res = enqueue_rank(ops, rank, &mut enqueued_any);
+        let pop_res = ops.pop_context(rank, guard);
+        if let Err(err) = enqueue_res {
+            record_err(first_err, err);
+            phase_failed = true;
+        }
+        if let Err(err) = pop_res {
+            record_err(first_err, err);
+            phase_failed = true;
+        }
+        if phase_failed {
+            break;
+        }
+    }
+
+    if !phase_failed {
+        if let Err(err) = ops.group_end() {
+            record_err(first_err, err);
+        }
+    } else if !enqueued_any {
+        // Failed before any rank enqueued an NCCL operation into this group: balance `group_start`
+        // cleanly with zero launches.
+        if let Err(err) = ops.group_end() {
+            record_err(first_err, err);
+        }
+    } else {
+        // At least one rank already enqueued an NCCL operation into this open group. Never launch
+        // an unmatched partial group on live communicators (which wedges healthy peers waiting on
+        // missing ranks): revoke THIS group's communicators first, and only call `group_end` when
+        // revocation is supported so NCCL aborts the partial group and resets group depth cleanly.
+        if ops.revoke_group() {
+            let _ = ops.group_end();
+        }
+    }
+}
+
+fn run_warmup_exchange_with_ops<O: WarmupOps>(ops: &mut O) -> Result<()> {
+    let nranks = ops.nranks();
+    if nranks <= 1 {
+        return Ok(());
+    }
+    let buf_bytes = nranks.max(256);
+
+    let mut first_err: Option<Error> = None;
+    let record_err = |slot: &mut Option<Error>, err: Error| {
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    };
+
+    // Phase 0: Validate EVERY rank's communicator, CUDA context (retain + push + pop), dedicated
+    // non-blocking stream, and temporary device buffer BEFORE launching any grouped NCCL operation.
+    for rank in 0..nranks {
+        if let Err(err) = ops.validate_comm(rank) {
+            record_err(&mut first_err, err);
+            break;
+        }
+        if let Err(err) = ops.retain_context(rank) {
+            record_err(&mut first_err, err);
+            break;
+        }
+        let guard = match ops.push_context(rank) {
+            Ok(g) => g,
+            Err(err) => {
+                record_err(&mut first_err, err);
+                break;
+            }
+        };
+        let stream_res = ops.create_stream(rank);
+        let pop_res = ops.pop_context(rank, guard);
+        if let Err(err) = stream_res {
+            record_err(&mut first_err, err);
+        }
+        if let Err(err) = pop_res {
+            record_err(&mut first_err, err);
+        }
+        if first_err.is_some() {
+            break;
+        }
+        if let Err(err) = ops.alloc_buffer(rank, buf_bytes) {
+            record_err(&mut first_err, err);
+            break;
+        }
+        if let Err(err) = ops.validate_rank_ready(rank) {
+            record_err(&mut first_err, err);
+            break;
+        }
+    }
+
+    // Phase 1: 1-byte collective `ncclAllReduce` warm-up across all ranks.
+    if first_err.is_none() {
+        run_warmup_group_phase(ops, &mut first_err, |ops, rank, enqueued_any| {
+            ops.enqueue_all_reduce(rank)?;
+            *enqueued_any = true;
+            Ok(())
+        });
+    }
+
+    // Phase 2: Grouped pairwise 1-byte `ncclSend`/`ncclRecv` across every `(rank, peer)` pair so
+    // NCCL connects all P2P channels (required by Ulysses All-to-All, not just Ring/Tree
+    // collective neighbors) before `ncclCommMemStats` / `cuMemGetInfo` accounting.
+    if first_err.is_none() {
+        run_warmup_group_phase(ops, &mut first_err, |ops, rank, enqueued_any| {
+            for peer in (0..nranks).filter(|&p| p != rank) {
+                ops.enqueue_send(rank, peer)?;
+                *enqueued_any = true;
+                ops.enqueue_recv(rank, peer)?;
+                *enqueued_any = true;
+            }
+            Ok(())
+        });
+    }
+
+    // Phase 3: Drain EVERY rank's warm-up stream and propagate any push, sync, or pop failure
+    // cleanly (never discard synchronization errors!). Stop on the first drain error so we do not
+    // hang synchronizing peer streams whose partner faulted.
+    if first_err.is_none() {
+        for rank in 0..nranks {
+            let guard = match ops.push_context(rank) {
+                Ok(g) => g,
+                Err(err) => {
+                    record_err(&mut first_err, err);
+                    break;
+                }
+            };
+            let sync_res = ops.synchronize_stream(rank);
+            let pop_res = ops.pop_context(rank, guard);
+            if let Err(err) = sync_res {
+                record_err(&mut first_err, err);
+            }
+            if let Err(err) = pop_res {
+                record_err(&mut first_err, err);
+            }
+            if first_err.is_some() {
+                break;
+            }
+        }
+    }
+
+    // On any failure, unwind/abort THIS group's communicators BEFORE releasing temporary warm-up
+    // buffers/streams so no in-flight kernel can access freed memory and no peer remains wedged.
+    if first_err.is_some() {
+        ops.unwind_group();
+    }
+
+    // Always free temporary buffers, destroy temporary streams, and release retained contexts so
+    // `cuMemGetInfo` fallback delta reflects ONLY NCCL's retained comm memory on success and zero
+    // resources leak on failure.
+    ops.release_resources();
+
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
+}
+
 /// Execute a tiny 1-byte `ncclAllReduce` plus grouped pairwise `ncclSend`/`ncclRecv` warm-up
 /// exchange across all newly initialized ranks (`nranks > 1`) so NCCL connects all collective and
 /// point-to-point peer channels and allocates its per-peer/per-channel buffers up front before
@@ -1590,158 +2154,30 @@ impl<'a> NcclRankComm<'a> {
 fn run_warmup_exchange(
     lib: &NcclLib,
     devices: &[c_int],
-    comms: &[NcclComm],
+    comms: &mut [NcclComm],
     managers: &[Option<Arc<varena::GpuMemoryManager>>],
 ) -> Result<()> {
-    let Ok(driver) = crate::cuda_ffi::CudaDriver::load() else {
-        return Ok(());
-    };
     let nranks = devices.len();
-    let buf_bytes = nranks.max(256);
-    let mut temp_bufs: Vec<(usize, u64)> = Vec::with_capacity(nranks);
-    for (idx, mgr_opt) in managers.iter().enumerate() {
-        let Some(mgr) = mgr_opt else {
-            // Free any already-allocated temp buffers cleanly.
-            for (prev_idx, ptr) in temp_bufs {
-                if let Some(ref prev_mgr) = managers[prev_idx] {
-                    let _ = prev_mgr.free_persistent(ptr, 0);
-                    let _ = prev_mgr.trim_fast();
-                }
-            }
-            return Ok(());
-        };
-        let ptr = match mgr.alloc_persistent(buf_bytes, 0) {
-            Ok(p) => p,
-            Err(err) => {
-                for (prev_idx, prev_ptr) in temp_bufs {
-                    if let Some(ref prev_mgr) = managers[prev_idx] {
-                        let _ = prev_mgr.free_persistent(prev_ptr, 0);
-                        let _ = prev_mgr.trim_fast();
-                    }
-                }
-                return Err(crate::cuda_ffi::varena_bridge::map_varena_err(err));
-            }
-        };
-        temp_bufs.push((idx, ptr));
+    if nranks <= 1 {
+        return Ok(());
     }
-
-    struct RetainedPrimaryCtx<'a> {
-        driver: &'a crate::cuda_ffi::CudaDriver,
-        dev: c_int,
-        ctx: crate::cuda_ffi::CuContext,
+    if comms.len() != nranks || managers.len() != nranks {
+        unwind_nccl_comms(lib, comms);
+        return Err(Error::Config(format!(
+            "NCCL warm-up rank count mismatch: devices={nranks}, comms={}, managers={}",
+            comms.len(),
+            managers.len()
+        )));
     }
-    impl Drop for RetainedPrimaryCtx<'_> {
-        fn drop(&mut self) {
-            // SAFETY: Balances `device_primary_ctx_retain(self.dev)` on construction.
-            let _ = unsafe { self.driver.device_primary_ctx_release(self.dev) };
-        }
-    }
-
-    let mut retained_ctxs: Vec<RetainedPrimaryCtx<'_>> = Vec::with_capacity(nranks);
-    let mut ctx_retain_err: Option<Error> = None;
-    for &(idx, _) in &temp_bufs {
-        let dev = devices[idx];
-        match driver.device_primary_ctx_retain(dev) {
-            Ok(ctx) => retained_ctxs.push(RetainedPrimaryCtx {
-                driver: &driver,
-                dev,
-                ctx,
-            }),
-            Err(err) => {
-                ctx_retain_err = Some(err);
-                break;
-            }
-        }
-    }
-
-    let mut group_err: Option<Error> = ctx_retain_err;
-    let record = |slot: &mut Option<Error>, res: Result<()>| {
-        if let Err(err) = res && slot.is_none() {
-            *slot = Some(err);
+    let driver = match crate::cuda_ffi::CudaDriver::load() {
+        Ok(d) => d,
+        Err(err) => {
+            unwind_nccl_comms(lib, comms);
+            return Err(err);
         }
     };
-
-    if group_err.is_none() {
-        // Phase 1: 1-byte collective `ncclAllReduce` warm-up across all ranks.
-        if let Err(err) = lib.group_start() {
-            group_err = Some(err);
-        } else {
-            for (rank_pos, &(idx, ptr)) in temp_bufs.iter().enumerate() {
-                // SAFETY: `retained_ctxs[rank_pos].ctx` is a live primary context for `devices[idx]`.
-                if let Ok(_guard) = unsafe { driver.ctx_push_current(retained_ctxs[rank_pos].ctx) } {
-                    // SAFETY: `ptr` is a live `buf_bytes`-byte buffer on `devices[idx]`, `comms[idx]`
-                    // is live, and `null_mut()` is the default CUDA stream.
-                    let rc = unsafe {
-                        (lib.nccl_all_reduce)(
-                            ptr as *const c_void,
-                            ptr as *mut c_void,
-                            1,
-                            NcclDataType::Uint8 as c_int,
-                            NcclRedOp::Sum as c_int,
-                            comms[idx],
-                            std::ptr::null_mut(),
-                        )
-                    };
-                    record(&mut group_err, lib.check("ncclAllReduce(warmup)", rc));
-                }
-            }
-            record(&mut group_err, lib.group_end());
-        }
-    }
-
-    // Phase 2: Grouped pairwise 1-byte `ncclSend`/`ncclRecv` across every `(idx, peer)` pair when
-    // `nranks > 1` so NCCL connects all P2P channels (required by Ulysses All-to-All, not just
-    // Ring/Tree collective neighbors) before `ncclCommMemStats` accounting.
-    if group_err.is_none() && nranks > 1 {
-        if let Err(err) = lib.group_start() {
-            group_err = Some(err);
-        } else {
-            for (rank_pos, &(idx, ptr)) in temp_bufs.iter().enumerate() {
-                // SAFETY: `retained_ctxs[rank_pos].ctx` is a live primary context for `devices[idx]`.
-                if let Ok(_guard) = unsafe { driver.ctx_push_current(retained_ctxs[rank_pos].ctx) } {
-                    let send_ptr = (ptr + idx as u64) as *const c_void;
-                    for peer in (0..nranks).filter(|&p| p != idx) {
-                        let recv_ptr = (ptr + peer as u64) as *mut c_void;
-                        // SAFETY: `send_ptr` (`ptr + idx`) and `recv_ptr` (`ptr + peer`) are
-                        // strictly within `[ptr, ptr + buf_bytes)` and disjoint; every send
-                        // `(idx -> peer)` has a matching recv `(peer <- idx)` in this group.
-                        let send_rc = unsafe {
-                            (lib.nccl_send)(send_ptr, 1, NcclDataType::Uint8 as c_int, peer as c_int, comms[idx], std::ptr::null_mut())
-                        };
-                        record(&mut group_err, lib.check("ncclSend(warmup)", send_rc));
-                        // SAFETY: Same in-bounds disjoint buffer and matched peer-group invariant.
-                        let recv_rc = unsafe {
-                            (lib.nccl_recv)(recv_ptr, 1, NcclDataType::Uint8 as c_int, peer as c_int, comms[idx], std::ptr::null_mut())
-                        };
-                        record(&mut group_err, lib.check("ncclRecv(warmup)", recv_rc));
-                    }
-                }
-            }
-            record(&mut group_err, lib.group_end());
-        }
-    }
-
-    // Drain warm-up exchange on every device and immediately free + trim the temporary buffers so
-    // `cuMemGetInfo` fallback delta reflects ONLY NCCL's own retained comm memory.
-    for (rank_pos, &(idx, ptr)) in temp_bufs.iter().enumerate() {
-        if let Some(retained) = retained_ctxs.get(rank_pos) {
-            // SAFETY: Primary context retained for `devices[idx]`.
-            if let Ok(_guard) = unsafe { driver.ctx_push_current(retained.ctx) } {
-                // SAFETY: Context is current on this init thread; synchronizes warm-up exchange.
-                let _ = unsafe { driver.ctx_synchronize() };
-            }
-        }
-        if let Some(ref mgr) = managers[idx] {
-            let _ = mgr.free_persistent(ptr, 0);
-            let _ = mgr.trim_fast();
-        }
-    }
-    drop(retained_ctxs);
-
-    match group_err {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+    let mut ops = CudaNcclWarmupOps::new(lib, &driver, devices, comms, managers);
+    run_warmup_exchange_with_ops(&mut ops)
 }
 
 fn validate_device_list(devices: &[c_int]) -> Result<()> {
@@ -1947,5 +2383,709 @@ mod tests {
             matches!(err, Error::Unsupported(ref msg) if msg.contains("Linux-only")),
             "expected Unsupported Linux-only error, got {err:?}"
         );
+    }
+
+    type RankCallHook = Box<dyn FnMut(usize, usize) -> Result<()>>;
+    type RankHook = Box<dyn FnMut(usize) -> Result<()>>;
+    type PeerHook = Box<dyn FnMut(usize, usize) -> Result<()>>;
+
+    #[derive(Debug, Clone)]
+    struct MockCommState {
+        gang: String,
+        device: c_int,
+        rank: usize,
+        world_size: usize,
+        revoked: bool,
+        aborted: bool,
+        all_reduce_enqueued: usize,
+        send_enqueued: usize,
+        recv_enqueued: usize,
+        all_reduce_launched: usize,
+        p2p_launched: usize,
+        stream_synced: usize,
+        stream_live: bool,
+        buffer_live: bool,
+        ctx_retained: bool,
+    }
+
+    #[derive(Debug)]
+    struct PublishedMockClique {
+        comm_ids: Vec<u64>,
+        _slot_guard: LiveCommSlotGuard,
+    }
+
+    struct MockFabric {
+        limiter: Arc<LiveCommLimiter>,
+        next_comm_id: u64,
+        comms: BTreeMap<u64, MockCommState>,
+        published_cliques: BTreeMap<String, PublishedMockClique>,
+        group_depth: usize,
+        open_group_comms: Vec<u64>,
+        open_group_is_p2p: bool,
+        group_start_calls: usize,
+        group_end_calls: usize,
+        launched_complete_groups: usize,
+        launched_partial_groups: usize,
+        revoked_group_unwinds: usize,
+        active_ctx_stack: Vec<c_int>,
+    }
+
+    impl MockFabric {
+        fn new(max_live_comms_per_gpu: usize) -> Self {
+            Self {
+                limiter: LiveCommLimiter::new(max_live_comms_per_gpu),
+                next_comm_id: 1,
+                comms: BTreeMap::new(),
+                published_cliques: BTreeMap::new(),
+                group_depth: 0,
+                open_group_comms: Vec::new(),
+                open_group_is_p2p: false,
+                group_start_calls: 0,
+                group_end_calls: 0,
+                launched_complete_groups: 0,
+                launched_partial_groups: 0,
+                revoked_group_unwinds: 0,
+                active_ctx_stack: Vec::new(),
+            }
+        }
+
+        fn init_and_publish_clique(
+            &mut self,
+            gang: &str,
+            devices: &[c_int],
+            hooks: MockWarmupHooks,
+        ) -> Result<Vec<u64>> {
+            validate_device_list(devices)?;
+            let slot_guard = self.limiter.try_acquire(devices, None)?;
+            let mut comm_ids = Vec::with_capacity(devices.len());
+            for (rank, &device) in devices.iter().enumerate() {
+                let id = self.next_comm_id;
+                self.next_comm_id += 1;
+                self.comms.insert(
+                    id,
+                    MockCommState {
+                        gang: gang.to_owned(),
+                        device,
+                        rank,
+                        world_size: devices.len(),
+                        revoked: false,
+                        aborted: false,
+                        all_reduce_enqueued: 0,
+                        send_enqueued: 0,
+                        recv_enqueued: 0,
+                        all_reduce_launched: 0,
+                        p2p_launched: 0,
+                        stream_synced: 0,
+                        stream_live: false,
+                        buffer_live: false,
+                        ctx_retained: false,
+                    },
+                );
+                comm_ids.push(id);
+            }
+
+            if devices.len() > 1 {
+                let warmup_res = {
+                    let mut ops =
+                        MockWarmupOps::new(self, devices.to_vec(), comm_ids.clone(), hooks);
+                    run_warmup_exchange_with_ops(&mut ops)
+                };
+                // On `Err`, `slot_guard` drops here without publishing `gang` into `published_cliques`.
+                warmup_res?;
+            }
+
+            self.published_cliques.insert(
+                gang.to_owned(),
+                PublishedMockClique {
+                    comm_ids: comm_ids.clone(),
+                    _slot_guard: slot_guard,
+                },
+            );
+            Ok(comm_ids)
+        }
+
+        fn gang_comms(&self, gang: &str) -> Vec<&MockCommState> {
+            self.comms.values().filter(|c| c.gang == gang).collect()
+        }
+
+        fn assert_failed_gang_unwound(
+            &self,
+            gang: &str,
+            devices: &[c_int],
+            expect_revoked: bool,
+        ) {
+            assert!(!self.published_cliques.contains_key(gang));
+            assert_eq!(self.launched_partial_groups, 0);
+            assert!(self.active_ctx_stack.is_empty());
+            for &dev in devices {
+                assert_eq!(self.limiter.live_count(dev), 0);
+            }
+            let comms = self.gang_comms(gang);
+            assert_eq!(comms.len(), devices.len());
+            for st in comms {
+                assert!(st.aborted);
+                assert_eq!(st.revoked, expect_revoked);
+                assert!(!st.buffer_live && !st.stream_live && !st.ctx_retained);
+            }
+        }
+    }
+
+    struct MockWarmupHooks {
+        supports_revoke: bool,
+        on_push: Option<RankCallHook>,
+        on_pop: Option<RankCallHook>,
+        on_all_reduce: Option<RankHook>,
+        on_send: Option<PeerHook>,
+        on_recv: Option<PeerHook>,
+        on_drain_sync: Option<RankHook>,
+    }
+
+    impl Default for MockWarmupHooks {
+        fn default() -> Self {
+            Self {
+                supports_revoke: true,
+                on_push: None,
+                on_pop: None,
+                on_all_reduce: None,
+                on_send: None,
+                on_recv: None,
+                on_drain_sync: None,
+            }
+        }
+    }
+
+    struct MockCtxGuard {
+        device: c_int,
+    }
+
+    struct MockWarmupOps<'a> {
+        fabric: &'a mut MockFabric,
+        devices: Vec<c_int>,
+        comm_ids: Vec<u64>,
+        hooks: MockWarmupHooks,
+        push_counts: Vec<usize>,
+        pop_counts: Vec<usize>,
+        unwound: bool,
+    }
+
+    impl<'a> MockWarmupOps<'a> {
+        fn new(
+            fabric: &'a mut MockFabric,
+            devices: Vec<c_int>,
+            comm_ids: Vec<u64>,
+            hooks: MockWarmupHooks,
+        ) -> Self {
+            let nranks = devices.len();
+            Self {
+                fabric,
+                devices,
+                comm_ids,
+                hooks,
+                push_counts: vec![0; nranks],
+                pop_counts: vec![0; nranks],
+                unwound: false,
+            }
+        }
+
+        fn assert_group_launch_ready(&self, rank: usize) -> u64 {
+            assert!(self.fabric.group_depth > 0);
+            assert_eq!(
+                self.fabric.active_ctx_stack.last().copied(),
+                Some(self.devices[rank])
+            );
+            let id = self.comm_ids[rank];
+            let st = &self.fabric.comms[&id];
+            assert!(st.ctx_retained && st.stream_live && st.buffer_live);
+            assert!(!st.aborted && !st.revoked);
+            id
+        }
+    }
+
+    impl WarmupOps for MockWarmupOps<'_> {
+        type CtxGuard = MockCtxGuard;
+
+        fn nranks(&self) -> usize {
+            self.devices.len()
+        }
+
+        fn validate_comm(&self, rank: usize) -> Result<()> {
+            let id = self
+                .comm_ids
+                .get(rank)
+                .ok_or_else(|| Error::Config(format!("mock rank {rank} missing comm id")))?;
+            let st = self
+                .fabric
+                .comms
+                .get(id)
+                .ok_or_else(|| Error::Kernel(format!("mock rank {rank} comm {id} missing")))?;
+            if st.aborted {
+                return Err(Error::Kernel(format!("mock comm {id} already aborted")));
+            }
+            Ok(())
+        }
+
+        fn retain_context(&mut self, rank: usize) -> Result<()> {
+            self.fabric.comms.get_mut(&self.comm_ids[rank]).unwrap().ctx_retained = true;
+            Ok(())
+        }
+
+        fn push_context(&mut self, rank: usize) -> Result<Self::CtxGuard> {
+            assert!(self.fabric.comms[&self.comm_ids[rank]].ctx_retained);
+            let call_idx = self.push_counts[rank];
+            self.push_counts[rank] += 1;
+            if let Some(ref mut hook) = self.hooks.on_push {
+                hook(rank, call_idx)?;
+            }
+            let device = self.devices[rank];
+            self.fabric.active_ctx_stack.push(device);
+            Ok(MockCtxGuard { device })
+        }
+
+        fn pop_context(&mut self, rank: usize, guard: Self::CtxGuard) -> Result<()> {
+            assert_eq!(self.fabric.active_ctx_stack.pop(), Some(guard.device));
+            let call_idx = self.pop_counts[rank];
+            self.pop_counts[rank] += 1;
+            if let Some(ref mut hook) = self.hooks.on_pop {
+                hook(rank, call_idx)?;
+            }
+            Ok(())
+        }
+
+        fn create_stream(&mut self, rank: usize) -> Result<()> {
+            assert_eq!(
+                self.fabric.active_ctx_stack.last().copied(),
+                Some(self.devices[rank])
+            );
+            self.fabric.comms.get_mut(&self.comm_ids[rank]).unwrap().stream_live = true;
+            Ok(())
+        }
+
+        fn alloc_buffer(&mut self, rank: usize, buf_bytes: usize) -> Result<()> {
+            assert!(buf_bytes >= self.devices.len());
+            let st = self.fabric.comms.get_mut(&self.comm_ids[rank]).unwrap();
+            assert!(st.stream_live);
+            st.buffer_live = true;
+            Ok(())
+        }
+
+        fn validate_rank_ready(&self, rank: usize) -> Result<()> {
+            let st = &self.fabric.comms[&self.comm_ids[rank]];
+            if !st.ctx_retained || !st.stream_live || !st.buffer_live || st.aborted {
+                return Err(Error::Kernel(format!("mock rank {rank} not ready")));
+            }
+            Ok(())
+        }
+
+        fn group_start(&mut self) -> Result<()> {
+            self.fabric.group_depth += 1;
+            self.fabric.group_start_calls += 1;
+            Ok(())
+        }
+
+        fn group_end(&mut self) -> Result<()> {
+            assert!(self.fabric.group_depth > 0);
+            self.fabric.group_depth -= 1;
+            self.fabric.group_end_calls += 1;
+            let queued = std::mem::take(&mut self.fabric.open_group_comms);
+            let is_p2p = self.fabric.open_group_is_p2p;
+            self.fabric.open_group_is_p2p = false;
+            if !queued.is_empty() {
+                let mut unique_ids = Vec::new();
+                for id in queued {
+                    if !unique_ids.contains(&id) {
+                        unique_ids.push(id);
+                    }
+                }
+                if unique_ids.iter().all(|id| self.fabric.comms[id].revoked) {
+                    self.fabric.revoked_group_unwinds += 1;
+                } else if unique_ids.len() < self.fabric.comms[&unique_ids[0]].world_size {
+                    self.fabric.launched_partial_groups += 1;
+                } else {
+                    self.fabric.launched_complete_groups += 1;
+                    for id in unique_ids {
+                        let st = self.fabric.comms.get_mut(&id).unwrap();
+                        if is_p2p {
+                            st.p2p_launched += 1;
+                        } else {
+                            st.all_reduce_launched += 1;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn enqueue_all_reduce(&mut self, rank: usize) -> Result<()> {
+            let id = self.assert_group_launch_ready(rank);
+            if let Some(ref mut hook) = self.hooks.on_all_reduce {
+                hook(rank)?;
+            }
+            self.fabric.comms.get_mut(&id).unwrap().all_reduce_enqueued += 1;
+            self.fabric.open_group_is_p2p = false;
+            self.fabric.open_group_comms.push(id);
+            Ok(())
+        }
+
+        fn enqueue_send(&mut self, rank: usize, peer: usize) -> Result<()> {
+            let id = self.assert_group_launch_ready(rank);
+            assert!(peer != rank && peer < self.devices.len());
+            if let Some(ref mut hook) = self.hooks.on_send {
+                hook(rank, peer)?;
+            }
+            self.fabric.comms.get_mut(&id).unwrap().send_enqueued += 1;
+            self.fabric.open_group_is_p2p = true;
+            self.fabric.open_group_comms.push(id);
+            Ok(())
+        }
+
+        fn enqueue_recv(&mut self, rank: usize, peer: usize) -> Result<()> {
+            let id = self.assert_group_launch_ready(rank);
+            assert!(peer != rank && peer < self.devices.len());
+            if let Some(ref mut hook) = self.hooks.on_recv {
+                hook(rank, peer)?;
+            }
+            self.fabric.comms.get_mut(&id).unwrap().recv_enqueued += 1;
+            self.fabric.open_group_is_p2p = true;
+            self.fabric.open_group_comms.push(id);
+            Ok(())
+        }
+
+        fn synchronize_stream(&mut self, rank: usize) -> Result<()> {
+            assert_eq!(self.fabric.group_depth, 0);
+            assert_eq!(
+                self.fabric.active_ctx_stack.last().copied(),
+                Some(self.devices[rank])
+            );
+            let id = self.comm_ids[rank];
+            {
+                let st = self.fabric.comms.get_mut(&id).unwrap();
+                assert!(st.ctx_retained && st.stream_live && st.buffer_live && !st.aborted);
+                st.stream_synced += 1;
+            }
+            if let Some(ref mut hook) = self.hooks.on_drain_sync {
+                hook(rank)?;
+            }
+            Ok(())
+        }
+
+        fn revoke_group(&mut self) -> bool {
+            if !self.hooks.supports_revoke {
+                return false;
+            }
+            for &id in &self.comm_ids {
+                if let Some(st) = self.fabric.comms.get_mut(&id) {
+                    st.revoked = true;
+                }
+            }
+            true
+        }
+
+        fn unwind_group(&mut self) {
+            if self.unwound {
+                return;
+            }
+            self.unwound = true;
+            if self.hooks.supports_revoke {
+                let _ = self.revoke_group();
+            }
+            for &id in &self.comm_ids {
+                if let Some(st) = self.fabric.comms.get_mut(&id) {
+                    st.aborted = true;
+                }
+            }
+        }
+
+        fn release_resources(&mut self) {
+            for &id in &self.comm_ids {
+                if let Some(st) = self.fabric.comms.get_mut(&id) {
+                    st.buffer_live = false;
+                    st.stream_live = false;
+                    st.ctx_retained = false;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s4_warmup_happy_path_validates_launches_drains_and_publishes() {
+        let mut fabric = MockFabric::new(2);
+        let comm_ids = fabric
+            .init_and_publish_clique("gang-ok", &[0, 1], MockWarmupHooks::default())
+            .expect("healthy 2-GPU clique warm-up must succeed");
+
+        assert_eq!(fabric.published_cliques["gang-ok"].comm_ids, comm_ids);
+        assert_eq!(fabric.limiter.live_count(0), 1);
+        assert_eq!(fabric.limiter.live_count(1), 1);
+        assert_eq!((fabric.group_start_calls, fabric.group_end_calls), (2, 2));
+        assert_eq!(fabric.launched_complete_groups, 2);
+        assert_eq!(fabric.launched_partial_groups, 0);
+        assert_eq!(fabric.group_depth, 0);
+        assert!(fabric.active_ctx_stack.is_empty());
+
+        for (expected_rank, &id) in comm_ids.iter().enumerate() {
+            let st = &fabric.comms[&id];
+            assert_eq!((st.gang.as_str(), st.device, st.rank), ("gang-ok", expected_rank as c_int, expected_rank));
+            assert!(!st.revoked && !st.aborted);
+            assert_eq!((st.all_reduce_enqueued, st.send_enqueued, st.recv_enqueued), (1, 1, 1));
+            assert_eq!((st.all_reduce_launched, st.p2p_launched, st.stream_synced), (1, 1, 1));
+            assert!(!st.buffer_live && !st.stream_live && !st.ctx_retained);
+        }
+    }
+
+    #[test]
+    fn s4_failed_second_rank_pregroup_context_push_aborts_before_any_group_and_prevents_publication()
+    {
+        let mut fabric = MockFabric::new(2);
+        let hooks = MockWarmupHooks {
+            on_push: Some(Box::new(|rank, call_idx| {
+                if rank == 1 && call_idx == 0 {
+                    return Err(Error::DeviceFault("injected rank-1 pre-group push".into()));
+                }
+                Ok(())
+            })),
+            ..MockWarmupHooks::default()
+        };
+
+        let err = fabric
+            .init_and_publish_clique("gang-pregroup-fail", &[0, 1], hooks)
+            .expect_err("failed rank-1 pre-group context push must abort clique init");
+        assert!(matches!(err, Error::DeviceFault(ref m) if m.contains("rank-1 pre-group")));
+        assert_eq!((fabric.group_start_calls, fabric.group_end_calls), (0, 0));
+        assert_eq!(fabric.launched_complete_groups, 0);
+        assert_eq!(fabric.group_depth, 0);
+        fabric.assert_failed_gang_unwound("gang-pregroup-fail", &[0, 1], true);
+        assert!(fabric.gang_comms("gang-pregroup-fail").iter().all(|c| {
+            c.all_reduce_enqueued == 0 && c.send_enqueued == 0 && c.recv_enqueued == 0 && c.stream_synced == 0
+        }));
+    }
+
+    #[test]
+    fn s4_failed_second_rank_ingroup_context_push_never_launches_partial_group_and_unwinds() {
+        for (phase_name, fail_push_idx, expected_complete_groups) in [
+            ("allreduce-phase", 1usize, 0usize),
+            ("pairwise-phase", 2usize, 1usize),
+        ] {
+            for supports_revoke in [true, false] {
+                let mut fabric = MockFabric::new(2);
+                let hooks = MockWarmupHooks {
+                    supports_revoke,
+                    on_push: Some(Box::new(move |rank, call_idx| {
+                        if rank == 1 && call_idx == fail_push_idx {
+                            return Err(Error::DeviceFault(format!(
+                                "injected rank-1 {phase_name} push failure"
+                            )));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                };
+
+                let err = fabric
+                    .init_and_publish_clique(phase_name, &[0, 1], hooks)
+                    .expect_err("failed rank-1 in-group push must return Err");
+                assert!(matches!(err, Error::DeviceFault(ref m) if m.contains(phase_name)));
+                assert_eq!(fabric.launched_complete_groups, expected_complete_groups);
+                if supports_revoke {
+                    assert_eq!(fabric.revoked_group_unwinds, 1);
+                    assert_eq!(fabric.group_depth, 0);
+                } else {
+                    assert_eq!(fabric.revoked_group_unwinds, 0);
+                    assert_eq!(fabric.group_end_calls, expected_complete_groups);
+                }
+                fabric.assert_failed_gang_unwound(phase_name, &[0, 1], supports_revoke);
+                assert!(fabric.gang_comms(phase_name).iter().all(|c| c.stream_synced == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn s4_failed_ingroup_launch_or_context_pop_aborts_cleanly_and_prevents_publication() {
+        // Subcase 1: `ncclAllReduce` fails on rank 1 after rank 0 already enqueued.
+        let mut fabric = MockFabric::new(2);
+        let err = fabric
+            .init_and_publish_clique(
+                "allreduce-err",
+                &[0, 1],
+                MockWarmupHooks {
+                    on_all_reduce: Some(Box::new(|rank| {
+                        if rank == 1 {
+                            return Err(Error::Kernel("injected rank-1 ncclAllReduce".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("rank-1 ncclAllReduce error must abort init");
+        assert!(matches!(err, Error::Kernel(ref m) if m.contains("ncclAllReduce")));
+        assert_eq!((fabric.revoked_group_unwinds, fabric.group_depth), (1, 0));
+        fabric.assert_failed_gang_unwound("allreduce-err", &[0, 1], true);
+
+        // Subcase 2: `cuCtxPopCurrent` fails on rank 0 inside Phase 1 (after rank 0 enqueued).
+        let mut fabric = MockFabric::new(2);
+        let err = fabric
+            .init_and_publish_clique(
+                "pop-err",
+                &[0, 1],
+                MockWarmupHooks {
+                    on_pop: Some(Box::new(|rank, call_idx| {
+                        if rank == 0 && call_idx == 1 {
+                            return Err(Error::DeviceFault("injected rank-0 context pop".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("in-group context pop error must abort init");
+        assert!(matches!(err, Error::DeviceFault(ref m) if m.contains("context pop")));
+        assert_eq!((fabric.revoked_group_unwinds, fabric.group_depth), (1, 0));
+        fabric.assert_failed_gang_unwound("pop-err", &[0, 1], true);
+        let rank1 = fabric.gang_comms("pop-err").into_iter().find(|c| c.rank == 1).unwrap();
+        assert_eq!(rank1.all_reduce_enqueued, 0);
+
+        // Subcase 3: `ncclRecv` fails on rank 1 inside Phase 2 pairwise exchange.
+        let mut fabric = MockFabric::new(2);
+        let err = fabric
+            .init_and_publish_clique(
+                "recv-err",
+                &[0, 1],
+                MockWarmupHooks {
+                    on_recv: Some(Box::new(|rank, _peer| {
+                        if rank == 1 {
+                            return Err(Error::Kernel("injected rank-1 ncclRecv".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("rank-1 ncclRecv error must abort init");
+        assert!(matches!(err, Error::Kernel(ref m) if m.contains("ncclRecv")));
+        assert_eq!(fabric.launched_complete_groups, 1);
+        assert_eq!((fabric.revoked_group_unwinds, fabric.group_depth), (1, 0));
+        fabric.assert_failed_gang_unwound("recv-err", &[0, 1], true);
+    }
+
+    #[test]
+    fn s4_failed_drain_sync_propagates_error_unwinds_and_prevents_publication() {
+        // Subcase 1: `cuStreamSynchronize` fails on rank 1 of a 3-GPU clique `[0, 1, 2]`.
+        let mut fabric = MockFabric::new(2);
+        let err = fabric
+            .init_and_publish_clique(
+                "gang-drain-fail",
+                &[0, 1, 2],
+                MockWarmupHooks {
+                    on_drain_sync: Some(Box::new(|rank| {
+                        if rank == 1 {
+                            return Err(Error::DeviceFault("injected rank-1 stream drain".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("failed drain sync must propagate Err and refuse publication");
+        assert!(matches!(err, Error::DeviceFault(ref m) if m.contains("rank-1 stream drain")));
+        assert_eq!((fabric.launched_complete_groups, fabric.group_depth), (2, 0));
+        fabric.assert_failed_gang_unwound("gang-drain-fail", &[0, 1, 2], true);
+        let comms = fabric.gang_comms("gang-drain-fail");
+        assert_eq!(comms.iter().find(|c| c.rank == 0).unwrap().stream_synced, 1);
+        assert_eq!(comms.iter().find(|c| c.rank == 1).unwrap().stream_synced, 1);
+        assert_eq!(comms.iter().find(|c| c.rank == 2).unwrap().stream_synced, 0);
+
+        // Subcase 2: context push fails during Phase 3 drain (`call_idx == 3`) on rank 1.
+        let mut fabric = MockFabric::new(2);
+        let err = fabric
+            .init_and_publish_clique(
+                "gang-drain-push-fail",
+                &[0, 1],
+                MockWarmupHooks {
+                    on_push: Some(Box::new(|rank, call_idx| {
+                        if rank == 1 && call_idx == 3 {
+                            return Err(Error::DeviceFault("injected rank-1 drain push".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("failed drain context push must propagate Err");
+        assert!(matches!(err, Error::DeviceFault(ref m) if m.contains("drain push")));
+        fabric.assert_failed_gang_unwound("gang-drain-push-fail", &[0, 1], true);
+    }
+
+    #[test]
+    fn s4_disjoint_healthy_gang_survives_failed_push_and_failed_drain_unwinds() {
+        let mut fabric = MockFabric::new(2);
+
+        // 1. Initialize and publish healthy Gang A on GPUs [0, 1].
+        let gang_a_ids = fabric
+            .init_and_publish_clique("gang-a", &[0, 1], MockWarmupHooks::default())
+            .expect("healthy Gang A must initialize and publish");
+
+        // 2. Fail Gang B on disjoint GPUs [2, 3] with a second-rank in-group context push error.
+        let err_b = fabric
+            .init_and_publish_clique(
+                "gang-b",
+                &[2, 3],
+                MockWarmupHooks {
+                    on_push: Some(Box::new(|rank, call_idx| {
+                        if rank == 1 && call_idx == 1 {
+                            return Err(Error::DeviceFault("injected gang-b rank-1 push".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("Gang B failed rank-1 push must return Err");
+        assert!(matches!(err_b, Error::DeviceFault(ref m) if m.contains("gang-b")));
+        assert_eq!(fabric.group_depth, 0);
+        fabric.assert_failed_gang_unwound("gang-b", &[2, 3], true);
+
+        // Gang A on [0, 1] must remain 100% live, published, unrevoked, and unaborted.
+        assert!(fabric.published_cliques.contains_key("gang-a"));
+        assert_eq!((fabric.limiter.live_count(0), fabric.limiter.live_count(1)), (1, 1));
+        assert!(gang_a_ids.iter().all(|id| {
+            let st = &fabric.comms[id];
+            st.gang == "gang-a" && !st.revoked && !st.aborted
+        }));
+
+        // 3. Fail Gang C on disjoint GPUs [2, 3] with a second-rank drain synchronization error.
+        let err_c = fabric
+            .init_and_publish_clique(
+                "gang-c",
+                &[2, 3],
+                MockWarmupHooks {
+                    on_drain_sync: Some(Box::new(|rank| {
+                        if rank == 1 {
+                            return Err(Error::DeviceFault("injected gang-c rank-1 drain".into()));
+                        }
+                        Ok(())
+                    })),
+                    ..MockWarmupHooks::default()
+                },
+            )
+            .expect_err("Gang C failed drain sync must return Err");
+        assert!(matches!(err_c, Error::DeviceFault(ref m) if m.contains("gang-c")));
+        assert_eq!(fabric.group_depth, 0);
+        fabric.assert_failed_gang_unwound("gang-c", &[2, 3], true);
+        assert!(fabric.published_cliques.contains_key("gang-a"));
+        assert_eq!((fabric.limiter.live_count(0), fabric.limiter.live_count(1)), (1, 1));
+        assert!(gang_a_ids.iter().all(|id| !fabric.comms[id].revoked && !fabric.comms[id].aborted));
+
+        // 4. Healthy Gang D on [2, 3] initializes cleanly, proving slots & group depth recovered.
+        let gang_d_ids = fabric
+            .init_and_publish_clique("gang-d", &[2, 3], MockWarmupHooks::default())
+            .expect("healthy Gang D on [2, 3] must succeed after earlier unwinds");
+        assert!(fabric.published_cliques.contains_key("gang-a"));
+        assert!(fabric.published_cliques.contains_key("gang-d"));
+        for dev in 0..4 {
+            assert_eq!(fabric.limiter.live_count(dev), 1);
+        }
+        assert!(gang_a_ids.iter().chain(gang_d_ids.iter()).all(|id| {
+            !fabric.comms[id].revoked && !fabric.comms[id].aborted
+        }));
     }
 }
