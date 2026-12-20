@@ -15,21 +15,27 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::backend::{SLAB_GRANULARITY, VmmBackend, align_up};
 use crate::error::{Error, Result};
 
 /// Reference-counted owner of a recorded CUDA event handle (`CUevent`).
 ///
-/// Guarantees `backend.destroy_event(handle)` executes **exclusively** in `Drop` once the last
-/// holder releases its `Arc<TrackedEvent>` — eliminating use-after-destroy races between off-lock
-/// `sync_event` / `query_event` / `stream_wait_event` and concurrent completion polling.
+/// Guarantees:
+/// - `backend.destroy_event(handle)` executes **exclusively** in `Drop` once the last holder
+///   releases its `Arc<TrackedEvent>` — eliminating use-after-destroy races between off-lock
+///   `sync_event` / `query_event` / `stream_wait_event` and concurrent completion polling.
+/// - Sticky failure semantics: once any driver operation fails (or an off-lock waiter unwinds
+///   before reconciling), `failed` becomes permanently `true` and wins over any prior or
+///   concurrent `completed` poll.
 pub(crate) struct TrackedEvent {
     backend: Arc<dyn VmmBackend>,
     handle: u64,
     completed: AtomicBool,
+    failed: AtomicBool,
+    fault: Mutex<Option<Error>>,
 }
 
 impl TrackedEvent {
@@ -38,34 +44,103 @@ impl TrackedEvent {
             backend,
             handle,
             completed: AtomicBool::new(false),
+            failed: AtomicBool::new(false),
+            fault: Mutex::new(None),
         })
     }
 
-    pub(crate) fn query(&self) -> Result<bool> {
+    pub(crate) fn record_failure(&self, err: Error) -> Error {
+        {
+            let mut slot = self.fault.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(err.clone());
+            }
+        }
+        self.failed.store(true, Ordering::Release);
+        err
+    }
+
+    pub(crate) fn sticky_error(&self) -> Option<Error> {
+        if !self.failed.load(Ordering::Acquire) {
+            return None;
+        }
+        self.fault
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .or_else(|| Some(Error::Poisoned("tracked GPU event failed".into())))
+    }
+
+    pub(crate) fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn is_completed(&self) -> bool {
+        !self.failed.load(Ordering::Acquire)
+            && self.completed.load(Ordering::Acquire)
+            && !self.failed.load(Ordering::Acquire)
+    }
+
+    fn check_ready_or_fault(&self) -> Result<bool> {
+        if let Some(err) = self.sticky_error() {
+            return Err(err);
+        }
         if self.completed.load(Ordering::Acquire) {
+            if let Some(err) = self.sticky_error() {
+                return Err(err);
+            }
             return Ok(true);
         }
-        let done = self.backend.query_event(self.handle)?;
-        if done {
-            self.completed.store(true, Ordering::Release);
+        Ok(false)
+    }
+
+    pub(crate) fn query(&self) -> Result<bool> {
+        if self.check_ready_or_fault()? {
+            return Ok(true);
         }
-        Ok(done)
+        match self.backend.query_event(self.handle) {
+            Ok(done) => {
+                if done {
+                    self.completed.store(true, Ordering::Release);
+                }
+                if let Some(err) = self.sticky_error() {
+                    return Err(err);
+                }
+                Ok(done)
+            }
+            Err(err) => Err(self.record_failure(err)),
+        }
     }
 
     pub(crate) fn sync(&self) -> Result<()> {
-        if self.completed.load(Ordering::Acquire) {
+        if self.check_ready_or_fault()? {
             return Ok(());
         }
-        self.backend.sync_event(self.handle)?;
-        self.completed.store(true, Ordering::Release);
-        Ok(())
+        match self.backend.sync_event(self.handle) {
+            Ok(()) => {
+                self.completed.store(true, Ordering::Release);
+                if let Some(err) = self.sticky_error() {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => Err(self.record_failure(err)),
+        }
     }
 
     pub(crate) fn stream_wait(&self, stream: u64) -> Result<()> {
-        if self.completed.load(Ordering::Acquire) {
+        if self.check_ready_or_fault()? {
             return Ok(());
         }
-        self.backend.stream_wait_event(stream, self.handle)
+        match self.backend.stream_wait_event(stream, self.handle) {
+            Ok(()) => {
+                if let Some(err) = self.sticky_error() {
+                    return Err(err);
+                }
+                Ok(())
+            }
+            Err(err) => Err(self.record_failure(err)),
+        }
     }
 }
 
@@ -149,6 +224,19 @@ struct PendingFree {
     /// fence event was deferred until capture ends (avoiding `CUDA_ERROR_CAPTURED_EVENT`).
     deferred_streams: Vec<u64>,
     streams: Vec<u64>,
+    /// Number of off-lock `sync_event` waiters currently in flight on this retirement.
+    /// While `> 0`, concurrent `poll`/`trim` may record completion on `TrackedEvent`, but MUST
+    /// NOT finalize, recycle, or unmap this retirement until all waiters reconcile under lock.
+    waiters_in_flight: usize,
+    /// Sticky failure latch: once any fence operation fails or a waiter abandons/unwinds,
+    /// failure permanently wins over any prior or concurrent completion poll.
+    failed: bool,
+}
+
+/// Selected retirement entry checked out under the pool lock for off-lock synchronization.
+pub(crate) struct PendingWaitEntry {
+    pub(crate) pending_id: u64,
+    pub(crate) events: Vec<Arc<TrackedEvent>>,
 }
 
 /// Allocation whose GPU stream fence failed `record_event`/`query_event`/`sync_event`.
@@ -180,9 +268,10 @@ pub struct PersistentPoolStats {
 
 /// Internal state of the 2 MiB [`PersistentPool`], protected by `GpuMemoryManager`'s state lock.
 ///
-/// NOTE: Never calls `backend.sync_event(...)` while locked! Rung 2 extracts pending event
-/// handles via [`Self::collect_pending_events`], synchronizes them strictly off-lock, then calls
-/// [`Self::finish_synced_and_unmap`].
+/// NOTE: Never calls `backend.sync_event(...)` while locked! Rung 4 checks out pending
+/// retirements via [`Self::begin_pending_waits_excluding`] (incrementing `waiters_in_flight`
+/// under lock), synchronizes them strictly off-lock, then reconciles via
+/// [`Self::reconcile_pending_waits`] (or [`Self::abort_pending_waits`] on unwind).
 pub(crate) struct PersistentPool {
     granularity: usize,
     next_slab_id: u64,
@@ -488,6 +577,8 @@ impl PersistentPool {
                     events,
                     deferred_streams,
                     streams,
+                    waiters_in_flight: 0,
+                    failed: false,
                 });
                 Ok(())
             }
@@ -571,13 +662,13 @@ impl PersistentPool {
         first_err
     }
 
-    fn is_pending_nccl_pinned(
-        &self,
+    fn is_kind_nccl_pinned(
+        slabs: &HashMap<u64, SmallSlab>,
         kind: &PendingKind,
         is_nccl_pinned: &impl Fn(u64, usize) -> bool,
     ) -> bool {
         match kind {
-            PendingKind::Small { slab_id, slot_idx } => self.slabs.get(slab_id).is_some_and(|s| {
+            PendingKind::Small { slab_id, slot_idx } => slabs.get(slab_id).is_some_and(|s| {
                 let ptr = s.va + (*slot_idx * s.slot_size) as u64;
                 is_nccl_pinned(ptr, s.slot_size)
             }),
@@ -589,7 +680,8 @@ impl PersistentPool {
 
     /// **Rung 1 (zero-sync)**: flush any post-capture deferred frees, poll every pending event
     /// non-blockingly, recycle completed slots, and unmap empty 2 MiB slabs / completed large
-    /// ranges (skipping NCCL-pinned VA ranges or capturing streams).
+    /// ranges (skipping NCCL-pinned VA ranges, capturing streams, or retirements with an active
+    /// off-lock waiter in flight).
     pub(crate) fn poll_and_unmap_free(
         &mut self,
         backend: &Arc<dyn VmmBackend>,
@@ -598,22 +690,42 @@ impl PersistentPool {
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
     ) -> (usize, Option<Error>) {
         let err0 = self.flush_deferred_fences(backend, &is_stream_capturing);
-        let (freed, err1) =
-            self.finish_synced_and_unmap(backend, &[], &[], excluded_streams, is_nccl_pinned);
+        let empty = HashSet::new();
+        let (freed, err1, _dropped) = self.reconcile_pending_waits(
+            backend,
+            &empty,
+            &empty,
+            &empty,
+            excluded_streams,
+            is_nccl_pinned,
+        );
         (freed, err0.or(err1))
     }
 
-    /// **Rung 4 (step A, under lock)**: collect pending `(pending_id, tracked_event, approx_bytes)`
-    /// tuples excluding capturing/deferred streams and NCCL-pinned ranges so the caller can call
-    /// `ev.sync()` strictly **outside** the `state` Mutex with guaranteed handle liveness!
-    pub(crate) fn collect_pending_events_excluding(
-        &self,
+    /// **Rung 4 (step A, under lock)**: select pending retirements covering up to `target_bytes`
+    /// (excluding capturing/deferred streams, failed entries, and NCCL-pinned ranges) and mark
+    /// every selected retirement with `waiters_in_flight += 1` BEFORE releasing the pool lock.
+    ///
+    /// Callers MUST reconcile every returned entry via [`Self::reconcile_pending_waits`] or
+    /// fail/quarantine them via [`Self::abort_pending_waits`] on unwind so `waiters_in_flight`
+    /// can never leak.
+    pub(crate) fn begin_pending_waits_excluding(
+        &mut self,
+        target_bytes: usize,
         excluded_streams: &HashSet<u64>,
         is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> Vec<(u64, Arc<TrackedEvent>, usize)> {
-        let mut out = Vec::new();
-        for entry in &self.pending {
-            if !entry.deferred_streams.is_empty() {
+    ) -> Vec<PendingWaitEntry> {
+        if target_bytes == 0 {
+            return Vec::new();
+        }
+        let mut selected = Vec::new();
+        let mut approx_selected_bytes = 0usize;
+
+        for entry in &mut self.pending {
+            if approx_selected_bytes >= target_bytes {
+                break;
+            }
+            if entry.failed || !entry.deferred_streams.is_empty() || entry.events.is_empty() {
                 continue;
             }
             if !excluded_streams.is_empty()
@@ -621,41 +733,101 @@ impl PersistentPool {
             {
                 continue;
             }
-            if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
+            if Self::is_kind_nccl_pinned(&self.slabs, &entry.kind, &is_nccl_pinned) {
                 continue;
             }
             let approx_bytes = match &entry.kind {
                 PendingKind::Small { slab_id, .. } => self
                     .slabs
                     .get(slab_id)
-                    .map_or(self.granularity, |s| s.physical_bytes),
+                    .map_or(self.granularity, |s| s.slot_size),
                 PendingKind::Large { physical_bytes, .. } => *physical_bytes,
             };
-            for ev in &entry.events {
-                out.push((entry.id, Arc::clone(ev), approx_bytes));
-            }
+            entry.waiters_in_flight = entry.waiters_in_flight.saturating_add(1);
+            selected.push(PendingWaitEntry {
+                pending_id: entry.id,
+                events: entry.events.clone(),
+            });
+            approx_selected_bytes = approx_selected_bytes.saturating_add(approx_bytes);
         }
-        out
+        selected
     }
 
-    /// **Rung 4 (step C, re-locked after off-lock sync)**: mark synced `(pending_id, event)` pairs
-    /// complete, release their references, quarantine any entry whose fence failed `sync_event` or
-    /// `query_event`, and unmap every verified-completed 2 MiB slab / large allocation (skipping
-    /// any NCCL-registered VA ranges or capturing streams).
-    pub(crate) fn finish_synced_and_unmap(
+    /// **Unwind / abort safety (under lock)**: called from the off-lock waiter's `Drop` guard if
+    /// the waiter exits without reconciling. Decrements `waiters_in_flight`, latches `failed =
+    /// true`, permanently quarantines every affected retirement, and returns drained events so
+    /// their `destroy_event` calls execute strictly off-lock.
+    pub(crate) fn abort_pending_waits(
         &mut self,
-        backend: &Arc<dyn VmmBackend>,
-        synced_events: &[(u64, Arc<TrackedEvent>)],
-        failed_events: &[(u64, Arc<TrackedEvent>)],
-        excluded_streams: &HashSet<u64>,
-        is_nccl_pinned: impl Fn(u64, usize) -> bool,
-    ) -> (usize, Option<Error>) {
+        failed_ids: &HashSet<u64>,
+    ) -> Vec<Arc<TrackedEvent>> {
         let pending = std::mem::take(&mut self.pending);
         let mut remaining = Vec::with_capacity(pending.len());
+        let mut dropped_events = Vec::new();
+        for mut entry in pending {
+            if failed_ids.contains(&entry.id) {
+                entry.waiters_in_flight = entry.waiters_in_flight.saturating_sub(1);
+                entry.failed = true;
+                dropped_events.append(&mut entry.events);
+                self.quarantine(entry.kind);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        self.pending = remaining;
+        dropped_events
+    }
+
+    /// **Rung 4 (step C, re-locked after off-lock sync)** & **Rung 1 poll**:
+    /// - Decrements `waiters_in_flight` for every entry in `waited_ids`.
+    /// - Latches `failed = true` and permanently quarantines any entry whose wait failed, whose
+    ///   `TrackedEvent` carries a sticky failure, or whose `query()` fails. Failure permanently
+    ///   wins over any prior or concurrent `completed` poll.
+    /// - Never finalizes, recycles, or unmaps any retirement while `waiters_in_flight > 0` or
+    ///   once `failed == true`.
+    /// - Returns `(freed_bytes, first_err, dropped_events)` so callers can drop drained
+    ///   `TrackedEvent`s off-lock.
+    pub(crate) fn reconcile_pending_waits(
+        &mut self,
+        backend: &Arc<dyn VmmBackend>,
+        waited_ids: &HashSet<u64>,
+        synced_ids: &HashSet<u64>,
+        failed_ids: &HashSet<u64>,
+        excluded_streams: &HashSet<u64>,
+        is_nccl_pinned: impl Fn(u64, usize) -> bool,
+    ) -> (usize, Option<Error>, Vec<Arc<TrackedEvent>>) {
+        let pending = std::mem::take(&mut self.pending);
+        let mut remaining = Vec::with_capacity(pending.len());
+        let mut dropped_events = Vec::new();
         let mut freed = 0usize;
         let mut first_err: Option<Error> = None;
 
         for mut entry in pending {
+            if waited_ids.contains(&entry.id) {
+                entry.waiters_in_flight = entry.waiters_in_flight.saturating_sub(1);
+                if failed_ids.contains(&entry.id) {
+                    entry.failed = true;
+                }
+            }
+
+            if !entry.failed {
+                for ev in &entry.events {
+                    if let Some(err) = ev.sticky_error() {
+                        entry.failed = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if entry.failed {
+                dropped_events.append(&mut entry.events);
+                self.quarantine(entry.kind);
+                continue;
+            }
+
             if !entry.deferred_streams.is_empty()
                 || (!excluded_streams.is_empty()
                     && entry.streams.iter().any(|s| excluded_streams.contains(s)))
@@ -663,55 +835,63 @@ impl PersistentPool {
                 remaining.push(entry);
                 continue;
             }
-            let entry_id = entry.id;
-            let mut still_pending = Vec::new();
-            let mut fence_failed = false;
-            for ev in entry.events.drain(..) {
-                if fence_failed {
+
+            let mut all_completed = true;
+            let entry_synced = synced_ids.contains(&entry.id);
+            for ev in &entry.events {
+                if let Some(err) = ev.sticky_error() {
+                    entry.failed = true;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    break;
+                }
+                if entry_synced && ev.is_completed() {
                     continue;
                 }
-                if failed_events
-                    .iter()
-                    .any(|(id, f)| *id == entry_id && Arc::ptr_eq(f, &ev))
-                {
-                    still_pending.clear();
-                    fence_failed = true;
-                } else if synced_events
-                    .iter()
-                    .any(|(id, s)| *id == entry_id && Arc::ptr_eq(s, &ev))
-                {
-                    // Drop `ev` from this entry; underlying handle destroys only when all holders drop.
-                } else {
-                    match ev.query() {
-                        Ok(true) => {}
-                        Ok(false) => still_pending.push(ev),
-                        Err(err) => {
-                            still_pending.clear();
-                            if first_err.is_none() {
-                                first_err = Some(err);
-                            }
-                            fence_failed = true;
+                match ev.query() {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        all_completed = false;
+                    }
+                    Err(err) => {
+                        entry.failed = true;
+                        if first_err.is_none() {
+                            first_err = Some(err);
                         }
+                        break;
                     }
                 }
             }
-            if fence_failed {
+
+            if entry.failed {
+                dropped_events.append(&mut entry.events);
                 self.quarantine(entry.kind);
-            } else if still_pending.is_empty() {
-                if self.is_pending_nccl_pinned(&entry.kind, &is_nccl_pinned) {
-                    entry.events = Vec::new();
+            } else if all_completed && entry.waiters_in_flight == 0 {
+                dropped_events.append(&mut entry.events);
+                if Self::is_kind_nccl_pinned(&self.slabs, &entry.kind, &is_nccl_pinned) {
                     remaining.push(entry);
                 } else {
                     freed = freed.saturating_add(self.finalize_pending_kind(backend, entry.kind));
                 }
             } else {
-                entry.events = still_pending;
+                if entry.waiters_in_flight == 0 {
+                    let mut still_pending = Vec::new();
+                    for ev in entry.events.drain(..) {
+                        if ev.is_completed() {
+                            dropped_events.push(ev);
+                        } else {
+                            still_pending.push(ev);
+                        }
+                    }
+                    entry.events = still_pending;
+                }
                 remaining.push(entry);
             }
         }
         self.pending = remaining;
         freed = freed.saturating_add(self.unmap_empty_small_slabs(backend, &is_nccl_pinned));
-        (freed, first_err)
+        (freed, first_err, dropped_events)
     }
 
     fn finalize_pending_kind(&mut self, backend: &Arc<dyn VmmBackend>, kind: PendingKind) -> usize {

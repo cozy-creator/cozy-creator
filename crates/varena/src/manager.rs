@@ -20,7 +20,7 @@ use crate::backend::{
 use crate::chunk_slab::{ChunkSha256, ChunkSlabPool, SlabPoolStats};
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
-use crate::persistent::{PersistentPool, PersistentPoolStats, TrackedEvent};
+use crate::persistent::{PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
     FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeDecision, RegimeInput,
     select_regime as select_regime_pure,
@@ -430,6 +430,106 @@ impl Drop for StreamVmmOpGuard<'_> {
             }
         }
         cv.notify_all();
+    }
+}
+
+/// RAII guard for off-lock `PersistentPool` event synchronization in Rung 4.
+///
+/// Marks every selected retirement with `waiters_in_flight += 1` under the pool lock before
+/// releasing it, preventing any concurrent `poll`/`trim` from finalizing, recycling, or unmapping
+/// the retirement while the off-lock wait is in flight. If dropped without reconciling (e.g.
+/// panic/unwind during `sync_event`), marks every affected retirement and its `TrackedEvent`s
+/// failed, permanently quarantines them, poisons the manager, and decrements `waiters_in_flight`
+/// without leaking.
+struct PersistentWaitGuard<'a> {
+    manager: &'a GpuMemoryManager,
+    excluded_streams: &'a HashSet<u64>,
+    entries: Vec<PendingWaitEntry>,
+    reconciled: bool,
+}
+
+impl<'a> PersistentWaitGuard<'a> {
+    fn begin(
+        manager: &'a GpuMemoryManager,
+        target_bytes: usize,
+        excluded_streams: &'a HashSet<u64>,
+    ) -> Self {
+        let entries = {
+            let mut st = manager.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persistent.begin_pending_waits_excluding(
+                target_bytes,
+                excluded_streams,
+                |va, len| manager.is_va_range_nccl_pinned(va, len),
+            )
+        };
+        Self {
+            manager,
+            excluded_streams,
+            entries,
+            reconciled: false,
+        }
+    }
+
+    fn reconcile(
+        mut self,
+        synced_ids: &HashSet<u64>,
+        failed_ids: &HashSet<u64>,
+    ) -> (usize, Option<Error>) {
+        self.reconciled = true;
+        if self.entries.is_empty() {
+            return (0, None);
+        }
+        let waited_ids: HashSet<u64> = self.entries.iter().map(|e| e.pending_id).collect();
+        let (pool_freed, mut finish_err, dropped_events) = {
+            let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persistent.reconcile_pending_waits(
+                &self.manager.backend,
+                &waited_ids,
+                synced_ids,
+                failed_ids,
+                self.excluded_streams,
+                |va, len| self.manager.is_va_range_nccl_pinned(va, len),
+            )
+        };
+        if finish_err.is_none() {
+            'outer: for entry in &self.entries {
+                for ev in &entry.events {
+                    if let Some(err) = ev.sticky_error() {
+                        finish_err = Some(err);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        drop(dropped_events);
+        self.entries.clear();
+        (pool_freed, finish_err)
+    }
+}
+
+impl Drop for PersistentWaitGuard<'_> {
+    fn drop(&mut self) {
+        if self.reconciled || self.entries.is_empty() {
+            return;
+        }
+        let err = Error::Poisoned(
+            "off-lock persistent event wait aborted before reconciliation".into(),
+        );
+        let mut failed_ids = HashSet::with_capacity(self.entries.len());
+        for entry in &self.entries {
+            failed_ids.insert(entry.pending_id);
+            for ev in &entry.events {
+                let _ = ev.record_failure(err.clone());
+            }
+        }
+        self.manager.mark_poisoned(&err);
+        let dropped_events = {
+            let mut st = self.manager.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.persistent.abort_pending_waits(&failed_ids)
+        };
+        drop(dropped_events);
+        self.entries.clear();
+        self.reconciled = true;
     }
 }
 
@@ -2376,67 +2476,49 @@ impl GpuMemoryManager {
         let mut evicted = 0usize;
         let mut first_err: Option<Error> = None;
 
-        // Step A (under lock): snapshot pending PersistentPool events (excluding capturing
-        // streams and NCCL-pinned VA ranges).
-        let pool_events = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.persistent
-                .collect_pending_events_excluding(excluded_streams, |va, len| {
-                    self.is_va_range_nccl_pinned(va, len)
-                })
-        };
+        // Step A (under lock): select pending PersistentPool retirements up to `target_bytes`
+        // (excluding capturing streams and NCCL-pinned VA ranges) and mark every selected
+        // retirement with `waiters_in_flight += 1` BEFORE releasing the lock.
+        // `PersistentWaitGuard` guarantees unwind safety: if dropped without reconciling, it
+        // marks affected retirements failed, quarantines them permanently, and poisons the
+        // manager without leaking `waiters_in_flight`.
+        let wait_guard = PersistentWaitGuard::begin(self, target_bytes, excluded_streams);
 
-        // Step B (STRICTLY OFF-LOCK): sync ONLY enough individual PersistentPool events to cover
-        // `target_bytes`, holding `Arc<TrackedEvent>` so concurrent polls cannot destroy a handle
-        // mid-sync, NEVER calling `ctx_synchronize()` and NEVER ignoring sync errors (`var-045`).
-        let mut synced_pool: Vec<(u64, Arc<TrackedEvent>)> = Vec::new();
-        let mut failed_pool: Vec<(u64, Arc<TrackedEvent>)> = Vec::new();
-        let mut synced_entries: HashSet<u64> = HashSet::new();
-        let mut approx_synced_bytes = 0usize;
+        // Step B (STRICTLY OFF-LOCK): sync each selected retirement's events while holding
+        // `Arc<TrackedEvent>` so concurrent polls cannot destroy a handle mid-sync and cannot
+        // finalize/unmap while `waiters_in_flight > 0`. Never calls `ctx_synchronize()` and
+        // never ignores sync errors (`var-045`).
+        let mut synced_ids: HashSet<u64> = HashSet::new();
+        let mut failed_ids: HashSet<u64> = HashSet::new();
 
-        for (pending_id, ev, approx_bytes) in pool_events {
-            if approx_synced_bytes >= target_bytes && !synced_entries.contains(&pending_id) {
-                break;
-            }
-            match ev.sync() {
-                Ok(()) => {
-                    synced_pool.push((pending_id, ev));
-                    if synced_entries.insert(pending_id) {
-                        approx_synced_bytes = approx_synced_bytes.saturating_add(approx_bytes);
-                    }
-                }
-                Err(err) => {
-                    failed_pool.push((pending_id, ev));
+        for entry in &wait_guard.entries {
+            let mut entry_failed = false;
+            for ev in &entry.events {
+                if let Err(err) = ev.sync() {
+                    entry_failed = true;
                     self.mark_poisoned(&err);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                    break;
                 }
+            }
+            if entry_failed {
+                failed_ids.insert(entry.pending_id);
+            } else {
+                synced_ids.insert(entry.pending_id);
             }
         }
 
-        if !synced_pool.is_empty() || !failed_pool.is_empty() {
-            let (pool_freed, finish_err) = {
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.persistent.finish_synced_and_unmap(
-                    &self.backend,
-                    &synced_pool,
-                    &failed_pool,
-                    excluded_streams,
-                    |va, len| self.is_va_range_nccl_pinned(va, len),
-                )
-            };
-            drop(synced_pool);
-            drop(failed_pool);
-            if pool_freed > 0 {
-                self.account_persistent_sub(pool_freed);
-                freed = freed.saturating_add(pool_freed);
-            }
-            if let Some(err) = finish_err {
-                self.mark_poisoned(&err);
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+        let (pool_freed, finish_err) = wait_guard.reconcile(&synced_ids, &failed_ids);
+        if pool_freed > 0 {
+            self.account_persistent_sub(pool_freed);
+            freed = freed.saturating_add(pool_freed);
+        }
+        if let Some(err) = finish_err {
+            self.mark_poisoned(&err);
+            if first_err.is_none() {
+                first_err = Some(err);
             }
         }
 
