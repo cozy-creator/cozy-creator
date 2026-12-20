@@ -799,7 +799,7 @@ impl ModelPlugin for HiDreamO1Plugin {
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let req = consume_generate_inputs(inputs, false, &meta)?;
+        let req = consume_generate_inputs(inputs, &meta)?;
         let mut prepared = PreparedInvocation::new(GenerateInput::ENTRYPOINT, req);
         self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
         self.run_prepared(ctx, prepared)
