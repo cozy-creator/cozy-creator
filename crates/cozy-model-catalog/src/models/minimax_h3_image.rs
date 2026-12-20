@@ -341,7 +341,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "MiniMax-H3-Image PE",
             description: "MiniMax-H3-Image native prompt expander",
-            model_ref: "minimaxai/minimax-h3-image-pe@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["expander"],
             i2i_slots: &["expander"],

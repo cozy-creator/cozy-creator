@@ -389,7 +389,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "LTX-2.5 Gemma-4 Upsampler",
             description: "LTX-2.5 native Gemma-4-12B video prompt upsampler",
-            model_ref: "lightricks/ltx-2.5-dev@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["text_encoder"],
             i2i_slots: &["text_encoder"],

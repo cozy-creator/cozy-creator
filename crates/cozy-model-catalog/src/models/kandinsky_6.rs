@@ -282,7 +282,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "Kandinsky 6.0 Expander",
             description: "Kandinsky 6.0 native Qwen2.5-VL-7B prompt expander",
-            model_ref: "kandinskylab/kandinsky-6.0-lite@0.1.0",
             target: "qwen3.5/ask",
             t2i_slots: &["text_encoder"],
             i2i_slots: &["text_encoder"],

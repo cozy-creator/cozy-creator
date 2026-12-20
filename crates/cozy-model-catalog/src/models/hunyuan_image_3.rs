@@ -370,7 +370,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "HunyuanImage 3.0 Think",
             description: "HunyuanImage 3.0 native think & recaption",
-            model_ref: "tencent/hunyuan-image-3.0-instruct@0.1.0",
             target: "hunyuan-image-3/think",
             t2i_slots: &["model", "full"],
             i2i_slots: &["model", "full"],

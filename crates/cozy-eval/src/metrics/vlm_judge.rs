@@ -517,29 +517,7 @@ pub fn build_viescore_prompt(item: &EvalItem) -> String {
     build_viescore_prompt_with_refs(item, item.all_reference_paths().len())
 }
 
-/// Remove `<think>...</think>` reasoning blocks (case-insensitive, including any unclosed trailing
-/// `<think>` section) before JSON extraction.
-pub fn strip_think_blocks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut rest = raw;
-    loop {
-        let lower = rest.to_ascii_lowercase();
-        let Some(start) = lower.find("<think>") else {
-            out.push_str(rest);
-            break;
-        };
-        out.push_str(&rest[..start]);
-        let after_open = &rest[start + "<think>".len()..];
-        let after_open_lower = after_open.to_ascii_lowercase();
-        if let Some(end) = after_open_lower.find("</think>") {
-            rest = &after_open[end + "</think>".len()..];
-        } else {
-            // Unclosed think block at end of output: drop the incomplete reasoning tail.
-            break;
-        }
-    }
-    out.trim().to_owned()
-}
+pub use api::prompt_compiler::strip_think_blocks;
 
 /// Collect all candidate balanced `{ ... }` JSON objects from `text`, trying fenced code blocks
 /// first and then scanning the full string so non-JSON `{ref1}` tokens in preambles are skipped.

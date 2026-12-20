@@ -292,7 +292,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "P-H3-Image Upsampler",
             description: "P-H3-Image native Qwen3.5-9B prompt upsampler",
-            model_ref: "prunaai/p-h3-image@0.2.1",
             target: "qwen3.5/ask",
             t2i_slots: &["expander"],
             i2i_slots: &["expander"],

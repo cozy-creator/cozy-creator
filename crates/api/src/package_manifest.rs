@@ -551,8 +551,6 @@ pub struct NativeRewriterConfig {
     pub label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub model_ref: String,
     #[serde(default = "default_native_target")]
     pub target: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -656,7 +654,6 @@ impl From<&cozy_plugin_spec::NativeRewriterSpec> for NativeRewriterConfig {
         Self {
             label: spec.label.to_owned(),
             description: spec.description.to_owned(),
-            model_ref: spec.model_ref.to_owned(),
             target: if spec.target.is_empty() {
                 default_native_target()
             } else {

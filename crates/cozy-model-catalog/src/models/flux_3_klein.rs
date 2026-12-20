@@ -684,7 +684,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         native_rewriter: Some(NativeRewriterSpec {
             label: "FLUX.3 Klein Upsampler",
             description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
-            model_ref: "black-forest-labs/flux-3-klein-upsampler@0.2.0",
             target: "qwen3.5/ask",
             t2i_slots: &["expander"],
             i2i_slots: &["expander"],
