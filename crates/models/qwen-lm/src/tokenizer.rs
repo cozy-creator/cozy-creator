@@ -41,6 +41,7 @@ pub enum GgufValue {
     StrArray(Vec<String>),
     I32Array(Vec<i32>),
     F32Array(Vec<f32>),
+    BoolArray(Vec<bool>),
     Other,
 }
 
@@ -107,6 +108,13 @@ impl GgufValue {
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match self {
             Self::F32Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool_slice(&self) -> Option<&[bool]> {
+        match self {
+            Self::BoolArray(a) => Some(a.as_slice()),
             _ => None,
         }
     }
@@ -206,6 +214,8 @@ fn should_keep_array_key(key: &str) -> bool {
     ) || key.ends_with(".rope.dimension_sections")
         || key.ends_with(".attention.head_count_kv")
         || key.ends_with(".attention.head_count")
+        || key.ends_with(".attention.sliding_window_pattern")
+        || key.ends_with(".feed_forward_length")
 }
 
 fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Result<GgufValue> {
@@ -255,6 +265,12 @@ fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Resu
                     arr.push(f32::from_bits(read_u32(r)?));
                 }
                 Ok(GgufValue::F32Array(arr))
+            } else if keep_array && elem_type == 7 {
+                let mut arr = Vec::with_capacity(count_usize);
+                for _ in 0..count_usize {
+                    arr.push(read_u8(r)? != 0);
+                }
+                Ok(GgufValue::BoolArray(arr))
             } else {
                 for _ in 0..count {
                     skip_gguf_scalar(r, elem_type)?;
@@ -417,8 +433,17 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
         "token_embd.weight" => return "model.embed_tokens.weight".to_owned(),
         "output_norm.weight" => return "model.norm.weight".to_owned(),
         "output.weight" => return "lm_head.weight".to_owned(),
+        "per_layer_token_embd.weight" if post_block_norms => {
+            return "model.embed_tokens_per_layer.weight".to_owned();
+        }
         "per_layer_token_embd.weight" | "engram_embd.weight" => {
             return "model.ple_embed.weight".to_owned();
+        }
+        "per_layer_model_proj.weight" => {
+            return "model.per_layer_model_projection.weight".to_owned();
+        }
+        "per_layer_proj_norm.weight" => {
+            return "model.per_layer_projection_norm.weight".to_owned();
         }
         _ => {}
     }
@@ -471,6 +496,11 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
             "ple_conv.weight" | "engram_conv.weight" => "ple.conv.weight",
             "ple_gate.weight" | "engram_gate.weight" => "ple.gate_proj.weight",
             "ple_out.weight" | "engram_out.weight" => "ple.out_proj.weight",
+            // Gemma-4 E2B Per-Layer Input + residual output scale.
+            "inp_gate.weight" => "per_layer_input_gate.weight",
+            "proj.weight" => "per_layer_projection.weight",
+            "post_norm.weight" => "post_per_layer_input_norm.weight",
+            "layer_output_scale.weight" | "layer_output_scale" => "layer_scalar",
             other => other,
         };
         return format!("model.layers.{idx}.{mapped}");
@@ -481,6 +511,17 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
 // ============================================================================
 // 3. `QwenTokenizer`: Unified HF `tokenizer.json` + Standalone GGUF Embedded BPE
 // ============================================================================
+
+/// Returns `true` when `token` is a SentencePiece / Gemma-4 byte-fallback token (`<0x00>`..`<0xFF>`).
+pub fn is_byte_fallback_token(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 6 && b[0] == b'<' && b[1] == b'0' && b[2] == b'x' && b[3].is_ascii_hexdigit() && b[4].is_ascii_hexdigit() && b[5] == b'>'
+}
+
+/// Parse a SentencePiece / Gemma-4 `<0x00>`..`<0xFF>` byte-fallback token into its raw byte.
+pub fn parse_byte_fallback_token(token: &str) -> Option<u8> {
+    is_byte_fallback_token(token).then(|| u8::from_str_radix(&token[3..5], 16).ok()).flatten()
+}
 
 /// Pure-Rust tokenizer for `qwen-lm` backed by Strassen's `cr-418` HF-parity BPE + `Split`-regex
 /// engine, loadable directly from either HuggingFace `tokenizer.json` OR standalone `.gguf` files.
@@ -505,6 +546,18 @@ impl QwenTokenizer {
             && resolved.tokens.iter().any(|t| t == "<|im_start|>")
         {
             resolved.pre = Some("qwen2".to_owned());
+        }
+        // Normalize Gemma-4 / SentencePiece `<0x00>`..`<0xFF>` byte-fallback tokens to
+        // `LLAMA_TOKEN_TYPE_BYTE` (`6`) so byte fallback is active and never treated as literal text.
+        if resolved.tokens.iter().any(|t| is_byte_fallback_token(t)) {
+            if resolved.token_types.len() < resolved.tokens.len() {
+                resolved.token_types.resize(resolved.tokens.len(), 1);
+            }
+            for (idx, tok) in resolved.tokens.iter().enumerate() {
+                if is_byte_fallback_token(tok) {
+                    resolved.token_types[idx] = 6;
+                }
+            }
         }
         let inner = Tokenizer::from_gguf_metadata(&resolved)?;
         let options = EncodeOptions {
@@ -648,10 +701,29 @@ impl QwenTokenizer {
         self.inner.encode(text)
     }
 
-    /// Decode token IDs back into a UTF-8 string.
-    #[inline]
+    /// Decode token IDs back into a UTF-8 string, handling Gemma-4 `<0x00>`..`<0xFF>` byte-fallback tokens.
     pub fn decode(&self, ids: &[u32], skip_special_tokens: bool) -> String {
-        self.inner.decode(ids, skip_special_tokens)
+        if !ids.iter().any(|&id| self.inner.id_to_token(id).is_some_and(is_byte_fallback_token)) {
+            return self.inner.decode(ids, skip_special_tokens);
+        }
+        let (mut out_bytes, mut span_start) = (Vec::new(), 0usize);
+        let flush = |start: usize, end: usize, dst: &mut Vec<u8>| {
+            if start >= end { return; }
+            let chunk = self.inner.decode(&ids[start..end], skip_special_tokens);
+            if start > 0 && !chunk.starts_with(' ') && self.inner.id_to_token(ids[start]).is_some_and(|t| t.starts_with('▁')) {
+                dst.push(b' ');
+            }
+            dst.extend_from_slice(chunk.as_bytes());
+        };
+        for (idx, &id) in ids.iter().enumerate() {
+            if let Some(byte) = self.inner.id_to_token(id).and_then(parse_byte_fallback_token) {
+                flush(span_start, idx, &mut out_bytes);
+                out_bytes.push(byte);
+                span_start = idx + 1;
+            }
+        }
+        flush(span_start, ids.len(), &mut out_bytes);
+        String::from_utf8_lossy(&out_bytes).into_owned()
     }
 }
 
@@ -675,5 +747,40 @@ impl PromptTokenizer for QwenTokenizer {
             input_ids: encoded.input_ids,
             attention_mask: encoded.attention_mask,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemma4_byte_fallback_decoding_and_tensor_mapping() {
+        for ok in ["<0x00>", "<0x0A>", "<0xFF>", "<0xab>"] { assert!(is_byte_fallback_token(ok)); }
+        for bad in ["<0x+A>", "<0x1>", "<0x123>"] { assert!(!is_byte_fallback_token(bad)); }
+        assert_eq!((parse_byte_fallback_token("<0x0A>"), parse_byte_fallback_token("<0xFF>")), (Some(0x0A), Some(0xFF)));
+
+        let tok = QwenTokenizer::from_gguf_metadata(&GgufTokenizerMetadata {
+            model: "gemma4".into(), pre: Some("gemma4".into()),
+            tokens: ["<bos>", "▁hello", "<0x0A>", "<0xC3>", "<0xA9>", "<0xFF>", "▁world"].map(str::to_owned).to_vec(),
+            token_types: vec![3, 1, 4, 6, 6, 6, 1], bos_token_id: Some(0), add_space_prefix: Some(true),
+            ..GgufTokenizerMetadata::default()
+        }).unwrap();
+        assert_eq!(tok.decode(&[2], true), "\n");
+        assert_eq!(tok.decode(&[3, 4], true), "é");
+        assert_eq!(tok.decode(&[5], true), "\u{FFFD}");
+        assert_eq!(tok.decode(&[1, 2, 3, 4, 6], true), "hello\né world");
+
+        for (gguf, want) in [
+            ("per_layer_token_embd.weight", "model.embed_tokens_per_layer.weight"),
+            ("per_layer_model_proj.weight", "model.per_layer_model_projection.weight"),
+            ("per_layer_proj_norm.weight", "model.per_layer_projection_norm.weight"),
+            ("blk.7.inp_gate.weight", "model.layers.7.per_layer_input_gate.weight"),
+            ("blk.7.proj.weight", "model.layers.7.per_layer_projection.weight"),
+            ("blk.7.post_norm.weight", "model.layers.7.post_per_layer_input_norm.weight"),
+            ("blk.7.layer_output_scale.weight", "model.layers.7.layer_scalar"),
+        ] {
+            assert_eq!(map_gguf_tensor_name_with_options(gguf, true), want);
+        }
     }
 }

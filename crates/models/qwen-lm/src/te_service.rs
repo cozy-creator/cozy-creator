@@ -37,9 +37,12 @@ use strassen_model::{
 };
 use tensorfs::store::Checkpoint;
 
-use crate::config::{LayerAttentionKind, LayerFfnKind, MropeLayout, PleConfig, QwenArch, QwenLmConfig};
-use crate::cuda_decode::{GgmlWeightBank, LoadedWeightFormat, prefill_selected_cuda};
+use crate::config::{LayerAttentionKind, QwenArch, QwenLmConfig};
+use crate::cuda_decode::{
+    GgmlWeightBank, LoadedWeightFormat, parse_layer_scalar_index, prefill_selected_cuda,
+};
 use crate::model::QwenLmModel;
+use crate::model::gemma4_ple::is_gemma4_audio_tensor_key;
 use crate::prefill::{
     HiddenStatePacking, LayerCapture, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
 };
@@ -476,6 +479,10 @@ impl NativeTextEncoderService {
         if uses_gguf_keys {
             cfg.zero_centered_rmsnorm = false;
         }
+        if cfg.arch == QwenArch::Mistral3 {
+            // HF `.cozytensors` Mistral-3 is NeoX split-half; GGUF Mistral-3 permutes Q/K to Norm.
+            cfg.rope_is_neox = !uses_gguf_keys;
+        }
 
         let (tokenizer, _) = resolve_cozytensors_tokenizer(ckpt, comp, cfg.arch, gguf_kv.as_ref())?;
 
@@ -504,9 +511,30 @@ impl NativeTextEncoderService {
             )?
         };
         bank.tie_lm_head_to_embed_tokens_if_missing();
+        if cfg.arch == QwenArch::Gemma4 && !cfg.attention_k_eq_v {
+            let missing_global_v = cfg.layer_attention.iter().enumerate().any(|(i, attn)| {
+                matches!(
+                    attn,
+                    LayerAttentionKind::FullAttention {
+                        sliding_window: None,
+                        shared_kv_source_layer: None,
+                        ..
+                    }
+                ) && bank.get(&format!("model.layers.{i}.self_attn.k_proj.weight")).is_some()
+                    && bank.get(&format!("model.layers.{i}.self_attn.v_proj.weight")).is_none()
+            });
+            if missing_global_v {
+                cfg.attention_k_eq_v = true;
+            }
+        }
 
         let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
-        let model = QwenLmModel::load(cfg, &loader)?;
+        let mut model = QwenLmModel::load(cfg, &loader)?;
+        for (i, layer) in model.layers.iter_mut().enumerate() {
+            if layer.layer_scalar.is_none() {
+                layer.layer_scalar = bank.layer_scalar(i);
+            }
+        }
         if engine.is_cuda() && has_ggml_ops(&ctx) {
             let _ = bank.fuse_qkv_projections(&ctx, &model.config)?;
         }
@@ -532,6 +560,10 @@ impl NativeTextEncoderService {
 
         let mut cfg = resolve_gguf_config(gguf_path, &header.kv, &header.tensors)?;
         cfg.zero_centered_rmsnorm = false;
+        if cfg.arch == QwenArch::Mistral3 {
+            // GGUF Mistral-3 Q/K rows are permuted into Norm interleaved order.
+            cfg.rope_is_neox = false;
+        }
 
         let (add_bos_kv, add_eos_kv) = (
             header
@@ -583,6 +615,7 @@ impl NativeTextEncoderService {
                 || meta.name.starts_with("mm.")
                 || meta.name.starts_with("mtp.")
                 || meta.name.starts_with("visual.")
+                || is_gemma4_audio_tensor_key(&meta.name)
             {
                 continue;
             }
@@ -653,6 +686,8 @@ impl NativeTextEncoderService {
                 && shape[1] == 1
             {
                 shape = vec![shape[0], shape[2]];
+            } else if canonical_key.ends_with(".layer_scalar") && shape.is_empty() {
+                shape = vec![1];
             }
 
             if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
@@ -681,13 +716,23 @@ impl NativeTextEncoderService {
                 let mut dev = ctx.alloc_persistent(shape.as_slice(), dt)?;
                 let host = Tensor::from_host_bytes(raw, shape.as_slice(), dt)?;
                 copy_into(&ctx, &host, &mut dev)?;
+                if let Some(layer_idx) = parse_layer_scalar_index(&canonical_key)
+                    && let Some(&scalar) = ctx.to_host_f32(&dev)?.first()
+                {
+                    bank.record_layer_scalar(layer_idx, scalar);
+                }
                 bank.register_plain_tensor(canonical_key, shape, dev)?;
             }
         }
         bank.tie_lm_head_to_embed_tokens_if_missing();
 
         let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
-        let model = QwenLmModel::load(cfg, &loader)?;
+        let mut model = QwenLmModel::load(cfg, &loader)?;
+        for (i, layer) in model.layers.iter_mut().enumerate() {
+            if layer.layer_scalar.is_none() {
+                layer.layer_scalar = bank.layer_scalar(i);
+            }
+        }
         if engine.is_cuda() && has_ggml_ops(&ctx) {
             let _ = bank.fuse_qkv_projections(&ctx, &model.config)?;
         }
@@ -1420,27 +1465,7 @@ impl TextEncoderService for NativeTextEncoderService {
 }
 
 /// Detect model-config features that `prefill_hidden_states_cuda` does not execute identically yet.
-fn cuda_ggml_prefill_unsupported_reason(cfg: &QwenLmConfig, seq_len: usize) -> Option<&'static str> {
-    if cfg.attention_temperature_beta.is_some() {
-        return Some("attention_temperature_beta (Mistral3 Llama-4 log-position scaling)");
-    }
-    for attn in &cfg.layer_attention {
-        if let LayerAttentionKind::FullAttention {
-            proportional_rope,
-            sliding_window,
-            ..
-        } = *attn
-        {
-            if proportional_rope {
-                return Some("proportional_rope (Gemma4 full-attention proportional RoPE)");
-            }
-            if let Some(win) = sliding_window
-                && seq_len > win
-            {
-                return Some("sliding_window attention mask when seq_len > sliding_window");
-            }
-        }
-    }
+fn cuda_ggml_prefill_unsupported_reason(_cfg: &QwenLmConfig, _seq_len: usize) -> Option<&'static str> {
     None
 }
 
@@ -1554,6 +1579,8 @@ fn json_value_to_gguf_value(val: &serde_json::Value) -> GgufValue {
                         .filter_map(|v| v.as_i64().and_then(|x| i32::try_from(x).ok()))
                         .collect(),
                 )
+            } else if arr.iter().all(|v| v.is_boolean()) {
+                GgufValue::BoolArray(arr.iter().filter_map(serde_json::Value::as_bool).collect())
             } else if arr.iter().all(|v| v.as_f64().is_some()) {
                 GgufValue::F32Array(
                     arr.iter()
@@ -1605,293 +1632,18 @@ fn qwen_config_from_gguf_kv(
         .get("general.architecture")
         .and_then(GgufValue::as_str)
         .ok_or_else(|| Error::Unsupported("GGUF metadata missing `general.architecture`".into()))?;
-    // The chat and encoder readers must agree about the target backbone.
-    // Keep the encoder-only Gemma/Mistral special cases below.
-    if arch_str.to_ascii_lowercase().starts_with("qwen") {
-        let mut cfg = QwenLmConfig::from_gguf_kv(kv, tensors)?;
-        cfg.mtp = None;
-        return Ok(cfg);
-    }
-    let get_u = |suffix: &str| -> Option<usize> {
-        kv.get(&format!("{arch_str}.{suffix}"))
-            .and_then(GgufValue::as_usize)
-    };
-    let get_f = |suffix: &str| -> Option<f64> {
-        kv.get(&format!("{arch_str}.{suffix}"))
-            .and_then(GgufValue::as_f64)
-    };
-    let get_u_or_first_pos = |suffix: &str| -> Option<usize> {
-        let key = format!("{arch_str}.{suffix}");
-        kv.get(&key).and_then(|v| {
-            v.as_usize().or_else(|| {
-                v.as_i32_slice()
-                    .and_then(|arr| arr.iter().copied().find(|&x| x > 0).map(|x| x as usize))
-            })
-        })
-    };
-
     let arch_lc = arch_str.to_ascii_lowercase();
-    let has_gdn = tensors.iter().any(|t| t.name.ends_with(".ssm_conv1d.weight"));
-    let has_qsa = tensors.iter().any(|t| {
-        t.name.ends_with(".attn_indexer_q.weight") || t.name.ends_with(".qsa_indexer_q.weight")
-    });
-    let has_ple = tensors
-        .iter()
-        .any(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight");
-    let num_experts = get_u("expert_count").unwrap_or(0);
-
-    let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
-        QwenArch::Qwen4Exp
-    } else if has_gdn && num_experts > 0 {
-        QwenArch::Qwen35Moe
-    } else if has_gdn || arch_lc.starts_with("qwen35") || arch_lc.starts_with("qwen3_5") {
-        QwenArch::Qwen35
-    } else if matches!(
-        arch_lc.as_str(),
-        "qwen3vl" | "qwen3_vl" | "qwen3-vl" | "qwen3vlmoe"
-    ) || arch_lc.starts_with("qwen3vl")
-        || arch_lc.starts_with("qwen3_vl")
-    {
-        QwenArch::Qwen3Vl
-    } else if matches!(
-        arch_lc.as_str(),
-        "qwen2vl" | "qwen25vl" | "qwen2_vl" | "qwen2_5_vl"
-    ) || arch_lc.starts_with("qwen2vl")
-        || arch_lc.starts_with("qwen25vl")
-    {
-        QwenArch::Qwen25Vl
-    } else if arch_lc.starts_with("qwen3") {
-        QwenArch::Qwen3
-    } else if arch_lc.starts_with("gemma4") || arch_lc == "gemma4" {
-        QwenArch::Gemma4
-    } else if arch_lc.contains("mistral3") || arch_lc.contains("ministral3") {
-        QwenArch::Mistral3
-    } else {
+    let supported = arch_lc.starts_with("qwen")
+        || arch_lc.starts_with("gemma4")
+        || arch_lc.contains("mistral3")
+        || arch_lc.contains("ministral3");
+    if !supported {
         return Err(Error::Unsupported(format!(
             "GGUF architecture {arch_str:?} is not supported by NativeTextEncoderService"
         )));
-    };
-
-    let num_hidden_layers = get_u("block_count")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
-    let hidden_size = get_u("embedding_length")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
-    let num_attention_heads = get_u_or_first_pos("attention.head_count")
-        .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.attention.head_count")))?;
-    let head_dim = get_u("attention.key_length")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".attn_q_norm.weight"))
-                .and_then(|t| t.dims_ggml.first().copied())
-        })
-        .unwrap_or(hidden_size / num_attention_heads.max(1));
-    let num_key_value_heads = get_u_or_first_pos("attention.head_count_kv")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".attn_k.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied())
-                .filter(|&k_out| head_dim > 0 && k_out.is_multiple_of(head_dim))
-                .map(|k_out| k_out / head_dim)
-        })
-        .unwrap_or(num_attention_heads);
-    let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
-    let max_position_embeddings = get_u("context_length").unwrap_or(32_768);
-    let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
-    let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
-    let vocab_size = kv
-        .get("tokenizer.ggml.tokens")
-        .and_then(GgufValue::as_str_slice)
-        .map(<[String]>::len)
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name == "token_embd.weight")
-                .and_then(|t| t.dims_ggml.get(1).copied())
-        })
-        .ok_or_else(|| Error::Config("GGUF missing vocab_size".into()))?;
-
-    let has_lm_head = tensors.iter().any(|t| t.name == "output.weight");
-    let has_q_norm = tensors.iter().any(|t| t.name.ends_with(".attn_q_norm.weight"));
-    let has_q_bias = tensors.iter().any(|t| t.name.ends_with(".attn_q.bias"));
-    let top_k = get_u("expert_used_count").unwrap_or(0);
-    let expert_inter = get_u("expert_feed_forward_length")
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".ffn_gate_exps.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied())
-        })
-        .or_else(|| {
-            tensors
-                .iter()
-                .find(|t| t.name.ends_with(".ffn_gate_up_exps.weight"))
-                .and_then(|t| t.dims_ggml.get(1).copied().map(|n| n / 2))
-        })
-        .unwrap_or(intermediate_size);
-    let shared_inter = get_u("expert_shared_feed_forward_length").or_else(|| {
-        tensors
-            .iter()
-            .find(|t| t.name.ends_with(".ffn_gate_shexp.weight"))
-            .and_then(|t| t.dims_ggml.get(1).copied())
-    });
-
-    let output_gated = tensors
-        .iter()
-        .find(|t| t.name.ends_with(".attn_q.weight"))
-        .is_some_and(|t| t.dims_ggml.get(1).copied() == Some(num_attention_heads * head_dim * 2));
-
-    let ssm_conv_k = get_u("ssm.conv_kernel").unwrap_or(4);
-    let ssm_state_size = get_u("ssm.state_size").unwrap_or(128);
-    let ssm_group_count = get_u("ssm.group_count").unwrap_or(16);
-    let ssm_time_step_rank = get_u("ssm.time_step_rank").unwrap_or(32);
-    let ssm_inner_size = get_u("ssm.inner_size").unwrap_or(ssm_time_step_rank * ssm_state_size);
-    let v_head_dim = ssm_inner_size / ssm_time_step_rank.max(1);
-    let rotary_dim = get_u("rope.dimension_count").unwrap_or(head_dim);
-    let qsa_pool_size = get_u("qsa.pool_size")
-        .or_else(|| get_u("attention.qsa_pool_size"))
-        .unwrap_or(16);
-    let qsa_top_k_blocks = get_u("qsa.top_k_blocks")
-        .or_else(|| get_u("attention.qsa_top_k_blocks"))
-        .unwrap_or(4);
-
-    let mut layer_attention = Vec::with_capacity(num_hidden_layers);
-    let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
-    for i in 0..num_hidden_layers {
-        let is_gdn = tensors
-            .iter()
-            .any(|t| t.name == format!("blk.{i}.ssm_conv1d.weight"));
-        let qsa_tensor = tensors.iter().find(|t| {
-            t.name == format!("blk.{i}.attn_indexer_q.weight")
-                || t.name == format!("blk.{i}.qsa_indexer_q.weight")
-        });
-        if is_gdn {
-            layer_attention.push(LayerAttentionKind::GatedDeltaNet {
-                num_k_heads: ssm_group_count,
-                num_v_heads: ssm_time_step_rank,
-                key_head_dim: ssm_state_size,
-                value_head_dim: v_head_dim,
-                conv_kernel_size: ssm_conv_k,
-            });
-        } else if let Some(qt) = qsa_tensor {
-            let indexer_dim = qt.dims_ggml.get(1).copied().unwrap_or(head_dim);
-            layer_attention.push(LayerAttentionKind::QsaSparseAttention {
-                head_dim,
-                num_kv_heads: num_key_value_heads,
-                rope_theta,
-                rotary_dim,
-                indexer_dim,
-                pool_size: qsa_pool_size,
-                top_k_blocks: qsa_top_k_blocks,
-            });
-        } else {
-            layer_attention.push(LayerAttentionKind::FullAttention {
-                head_dim,
-                num_kv_heads: num_key_value_heads,
-                sliding_window: get_u("attention.sliding_window"),
-                rope_theta,
-                rotary_dim,
-                proportional_rope: false,
-                shared_kv_source_layer: None,
-            });
-        }
-        let is_moe = num_experts > 0
-            && tensors.iter().any(|t| {
-                t.name == format!("blk.{i}.ffn_gate_exps.weight")
-                    || t.name == format!("blk.{i}.ffn_gate_up_exps.weight")
-            });
-        if is_moe {
-            layer_ffn.push(LayerFfnKind::MoeSwiGlu {
-                num_experts,
-                top_k: top_k.max(1),
-                expert_intermediate_size: expert_inter,
-                shared_expert_intermediate_size: shared_inter,
-            });
-        } else if matches!(arch, QwenArch::Gemma4) {
-            layer_ffn.push(LayerFfnKind::DenseGeGlu { intermediate_size });
-        } else {
-            layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
-        }
     }
-
-    let ple = tensors
-        .iter()
-        .find(|t| t.name == "per_layer_token_embd.weight" || t.name == "engram_embd.weight")
-        .and_then(|t| {
-            let embd_dim = t.dims_ggml.first().copied()?;
-            let table_rows = t.dims_ggml.get(1).copied()?;
-            let conv_kernel_size = tensors
-                .iter()
-                .find(|c| {
-                    c.name.ends_with(".ple_conv.weight") || c.name.ends_with(".engram_conv.weight")
-                })
-                .and_then(|c| c.dims_ggml.first().copied())
-                .unwrap_or(4);
-            Some(PleConfig {
-                embd_dim,
-                table_rows,
-                ngram_size: get_u("ple.ngram_size").unwrap_or(3),
-                num_heads: get_u("ple.head_count").unwrap_or(4),
-                conv_kernel_size,
-                eos_token_id: kv
-                    .get("tokenizer.ggml.eos_token_id")
-                    .and_then(GgufValue::as_u32)
-                    .unwrap_or(151_645),
-                image_token_id: None,
-            })
-        });
-
-    let mut cfg = QwenLmConfig::tiny_for_arch(arch);
-    cfg.arch = arch;
-    cfg.vocab_size = vocab_size;
-    cfg.hidden_size = hidden_size;
-    cfg.intermediate_size = intermediate_size;
-    cfg.num_hidden_layers = num_hidden_layers;
-    cfg.num_attention_heads = num_attention_heads;
-    cfg.num_key_value_heads = num_key_value_heads;
-    cfg.head_dim = head_dim;
-    cfg.rms_norm_eps = rms_norm_eps;
-    cfg.rope_theta = rope_theta;
-    cfg.max_position_embeddings = max_position_embeddings;
-    cfg.has_lm_head = has_lm_head;
-    cfg.use_qkv_bias = has_q_bias;
-    cfg.use_qk_norm = has_q_norm;
-    cfg.output_gated_attention = output_gated;
-    cfg.zero_centered_rmsnorm = false;
-    cfg.post_block_norms = matches!(arch, QwenArch::Gemma4)
-        && tensors
-            .iter()
-            .any(|t| t.name.ends_with(".post_ffw_norm.weight"));
-    cfg.gdn_chunk_size = 64;
-    cfg.mrope_layout = MropeLayout::None;
-    cfg.mrope_section = [0, 0, 0];
-    if let Some(sections) = kv
-        .get(&format!("{arch_str}.rope.dimension_sections"))
-        .and_then(GgufValue::as_i32_slice)
-        && sections.len() >= 3
-        && sections[..3].iter().any(|&v| v > 0)
-    {
-        cfg.mrope_section = [
-            sections[0].max(0) as usize,
-            sections[1].max(0) as usize,
-            sections[2].max(0) as usize,
-        ];
-        cfg.mrope_layout = if matches!(
-            arch,
-            QwenArch::Qwen3Vl | QwenArch::Qwen35 | QwenArch::Qwen35Moe | QwenArch::Qwen4Exp
-        ) {
-            MropeLayout::Interleaved
-        } else {
-            MropeLayout::Contiguous
-        };
-    }
-    cfg.layer_attention = layer_attention;
-    cfg.layer_ffn = layer_ffn;
-    cfg.ple = ple;
+    let mut cfg = QwenLmConfig::from_gguf_kv(kv, tensors)?;
     cfg.mtp = None;
-    cfg.vision = None;
-    cfg.validate()?;
     Ok(cfg)
 }
 
@@ -2690,6 +2442,19 @@ mod tests {
         let mask = out.image_pad_mask.expect("return_image_pad_mask requested");
         assert_eq!(mask.len(), out.token_count);
         assert_eq!(mask.iter().filter(|&&b| b).count(), 1);
+    }
+
+    #[test]
+    fn te_service_support_gate_accepts_mistral3_and_gemma4_beyond_sliding_window() {
+        let mut m3 = QwenLmConfig::tiny_for_arch(QwenArch::Mistral3);
+        m3.attention_temperature_beta = Some(0.1);
+        assert_eq!(cuda_ggml_prefill_unsupported_reason(&m3, 64), None);
+
+        let mut g4 = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+        g4.attention_k_eq_v = true;
+        g4.final_logit_softcapping = Some(30.0);
+        g4.gemma4_ple_dim = Some(8);
+        assert_eq!(cuda_ggml_prefill_unsupported_reason(&g4, 64), None);
     }
 }
 

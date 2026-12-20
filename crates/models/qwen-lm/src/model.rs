@@ -7,20 +7,24 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "gemma4_ple.rs"]
+pub mod gemma4_ple;
+
 use strassen::ctx::StepCtx;
 use strassen::nn::{
-    AttnSpec, Attention, Linear, RMSNorm, UlyssesMode, add_in_place,
+    AttnSpec, Attention, Linear, RMSNorm, RopeLayout, UlyssesMode, UnaryOp, add_in_place,
     broadcast_channel_add_in_place, contiguous, copy_into, embedding_lookup, gelu_tanh,
     moe_combine_scatter_add, moe_gather_rows, moe_route_topk, mul, scale_in_place, sigmoid_mul,
-    swiglu_split, to_dtype,
+    swiglu_split, to_dtype, unary,
 };
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};
 
-use crate::config::{LayerAttentionKind, LayerFfnKind, PleConfig, QwenLmConfig};
+use crate::config::{LayerAttentionKind, LayerFfnKind, PleConfig, QwenArch, QwenLmConfig};
 use crate::gdn::{GatedDeltaNetLayer, GdnSpec};
-use crate::rope::build_layer_rope_table;
+use crate::model::gemma4_ple::{Gemma4PleGlobal, Gemma4PleLayer};
+use crate::rope::build_layer_rope_table_with_layout;
 use crate::state_machine::ple_ngram_hash;
 use crate::vision::QwenVisionTower;
 
@@ -34,6 +38,10 @@ pub struct FullAttentionLayer {
     pub o_proj: Linear,
     pub q_norm: Option<RMSNorm>,
     pub k_norm: Option<RMSNorm>,
+    /// Gemma-4 parameterless RMSNorm applied to V after `v_proj` (or after K=V reuse).
+    pub v_norm: Option<RMSNorm>,
+    /// Gemma-4 global full-attention K=V tying (`v_proj` omitted; V reuses pre-norm K).
+    pub k_eq_v: bool,
     pub attn: Attention,
     pub num_heads: usize,
     pub num_kv_heads: usize,
@@ -120,6 +128,10 @@ pub struct QwenDecoderLayer {
     pub attention: DecoderAttention,
     pub ffn: DecoderFfn,
     pub ple_proj: Option<PleLayerProjection>,
+    /// Optional Gemma-4 E2B Per-Layer Input per-block weights (`inp_gate`, `proj`, `post_norm`).
+    pub gemma4_ple: Option<Gemma4PleLayer>,
+    /// Optional Gemma-4 per-block residual output scalar (`blk.{bid}.layer_output_scale.weight` / `layer_scalar`).
+    pub layer_scalar: Option<f32>,
 }
 
 /// Unified read-only Strassen model serving all Qwen2.5-VL / Qwen3 / Qwen3-VL / Qwen3.5 /
@@ -133,6 +145,8 @@ pub struct QwenLmModel {
     pub lm_head: Option<Linear>,
     pub vision: Option<QwenVisionTower>,
     pub ple_table: Option<WeightTensor>,
+    /// Optional Gemma-4 E2B Per-Layer Input global embedding/projection/norm weights.
+    pub gemma4_ple: Option<Gemma4PleGlobal>,
 }
 
 fn load_rms_norm(
@@ -310,8 +324,16 @@ impl QwenLmModel {
                     };
                     let kv_out = num_kv_heads * head_dim;
                     let q_proj = load_linear(&sa, "q_proj", d, q_out, config.use_qkv_bias)?;
+                    let k_eq_v = config.attention_k_eq_v
+                        && sliding_window.is_none()
+                        && shared_kv_source_layer.is_none();
                     let (k_proj, v_proj) = if shared_kv_source_layer.is_some() {
                         (None, None)
+                    } else if k_eq_v {
+                        (
+                            Some(load_linear(&sa, "k_proj", d, kv_out, config.use_qkv_bias)?),
+                            None,
+                        )
                     } else {
                         (
                             Some(load_linear(&sa, "k_proj", d, kv_out, config.use_qkv_bias)?),
@@ -331,6 +353,11 @@ impl QwenLmModel {
                     } else {
                         (None, None)
                     };
+                    let v_norm = if config.use_v_norm && shared_kv_source_layer.is_none() {
+                        Some(RMSNorm::no_affine(*head_dim, eps))
+                    } else {
+                        None
+                    };
                     DecoderAttention::Full(Box::new(FullAttentionLayer {
                         q_proj,
                         k_proj,
@@ -338,6 +365,8 @@ impl QwenLmModel {
                         o_proj,
                         q_norm,
                         k_norm,
+                        v_norm,
+                        k_eq_v,
                         attn: Attention::gqa(config.num_attention_heads, *num_kv_heads, *head_dim)?,
                         num_heads: config.num_attention_heads,
                         num_kv_heads: *num_kv_heads,
@@ -392,6 +421,8 @@ impl QwenLmModel {
                         o_proj: sa.linear("o_proj", config.num_attention_heads * head_dim, d)?,
                         q_norm: Some(load_rms_norm(&sa, "q_norm", *head_dim, eps, zc)?),
                         k_norm: Some(load_rms_norm(&sa, "k_norm", *head_dim, eps, zc)?),
+                        v_norm: None,
+                        k_eq_v: false,
                         attn: Attention::gqa(config.num_attention_heads, *num_kv_heads, *head_dim)?,
                         num_heads: config.num_attention_heads,
                         num_kv_heads: *num_kv_heads,
@@ -488,6 +519,20 @@ impl QwenLmModel {
                 None
             };
 
+            let gemma4_ple = if let Some(d_ple) = config.gemma4_ple_dim {
+                Some(Gemma4PleLayer::load(d, d_ple, eps, &lg)?)
+            } else {
+                None
+            };
+            let layer_scalar = if config.arch == QwenArch::Gemma4 {
+                lg.tensor_dtype("layer_scalar", [1], DType::F32)
+                    .ok()
+                    .and_then(|wt| wt.host_f32())
+                    .and_then(|vals| vals.first().copied())
+            } else {
+                None
+            };
+
             layers.push(QwenDecoderLayer {
                 layer_idx: i,
                 input_layernorm,
@@ -497,6 +542,8 @@ impl QwenLmModel {
                 attention,
                 ffn,
                 ple_proj,
+                gemma4_ple,
+                layer_scalar,
             });
         }
 
@@ -516,6 +563,11 @@ impl QwenLmModel {
         } else {
             None
         };
+        let gemma4_ple = if let Some(d_ple) = config.gemma4_ple_dim {
+            Some(Gemma4PleGlobal::load(&config, d_ple, &lm)?)
+        } else {
+            None
+        };
 
         Ok(Self {
             config,
@@ -525,7 +577,24 @@ impl QwenLmModel {
             lm_head,
             vision,
             ple_table,
+            gemma4_ple,
         })
+    }
+
+    /// Project post-final-norm hidden states `[M, hidden_size]` into vocabulary logits
+    /// `[M, vocab_size]`, applying `final_logit_softcapping` (`softcap * tanh(x / softcap)`) when set.
+    pub fn lm_head_forward(&self, ctx: &StepCtx, h_final_2d: &Tensor) -> Result<Tensor> {
+        let mut logits = if let Some(ref lm_head) = self.lm_head {
+            linear_forward_match_weight_dtype(ctx, lm_head, h_final_2d)?
+        } else {
+            let h_f32 = to_dtype(ctx, h_final_2d, DType::F32)?;
+            let emb_f32 = to_dtype(ctx, self.embed_tokens.as_tensor(), DType::F32)?;
+            strassen::nn::bmm_nt_f32(ctx, &h_f32, &emb_f32)?
+        };
+        if let Some(softcap) = self.config.final_logit_softcapping {
+            apply_logit_softcapping(ctx, &mut logits, softcap, None)?;
+        }
+        Ok(logits)
     }
 
     /// Embed `token_ids` into `[1, seq_len, hidden_size]` (applying Gemma4 `sqrt(hidden_size)`
@@ -611,6 +680,31 @@ impl QwenLmModel {
             ffn_out
         };
         add_in_place(ctx, h, &ffn_resid)?;
+
+        // 4. Optional Gemma-4 E2B Per-Layer Input residual injection.
+        if let (Some(gple), Some(lple)) = (&self.gemma4_ple, &layer.gemma4_ple) {
+            let h0_2d = self
+                .embed_tokens_forward(ctx, token_ids)?
+                .view([seq_len, hidden])?;
+            let all_ple = gple.compute_per_layer_inputs(ctx, token_ids, &h0_2d)?;
+            let ple_l = gple.slice_layer(ctx, &all_ple, layer.layer_idx)?;
+            let ple_delta = lple
+                .forward_residual(ctx, &h.view([seq_len, hidden])?, &ple_l)?
+                .view([1, seq_len, hidden])?;
+            let ple_cast = if ple_delta.dtype() == h.dtype() {
+                ple_delta
+            } else {
+                to_dtype(ctx, &ple_delta, h.dtype())?
+            };
+            add_in_place(ctx, h, &ple_cast)?;
+        }
+
+        // 5. Optional Gemma-4 per-block output scalar (`layer_scalar`).
+        if let Some(scalar) = layer.layer_scalar
+            && scalar != 1.0
+        {
+            scale_in_place(ctx, h, scalar)?;
+        }
         Ok(())
     }
 
@@ -646,7 +740,12 @@ impl QwenLmModel {
             )
         };
 
-        let rope = build_layer_rope_table(
+        let rope_layout = if self.config.rope_is_neox {
+            RopeLayout::SplitHalf
+        } else {
+            RopeLayout::Interleaved
+        };
+        let rope = build_layer_rope_table_with_layout(
             ctx,
             seq_len,
             full.head_dim,
@@ -656,6 +755,7 @@ impl QwenLmModel {
             self.config.mrope_layout,
             self.config.mrope_section,
             positions_3d,
+            rope_layout,
         )?;
 
         let norm_needs_separate = |n: Option<&RMSNorm>, dt: DType| {
@@ -696,14 +796,24 @@ impl QwenLmModel {
                 .k_proj
                 .as_ref()
                 .ok_or_else(|| Error::Config(format!("layer {layer_idx} missing k_proj")))?;
-            let v_proj = full
-                .v_proj
-                .as_ref()
-                .ok_or_else(|| Error::Config(format!("layer {layer_idx} missing v_proj")))?;
-            let mut k = linear_forward_match_weight_dtype(ctx, k_proj, &x_2d)?
-                .view([1, seq_len, full.num_kv_heads, full.head_dim])?;
-            let v = linear_forward_match_weight_dtype(ctx, v_proj, &x_2d)?
-                .view([1, seq_len, full.num_kv_heads, full.head_dim])?;
+            let k_raw = linear_forward_match_weight_dtype(ctx, k_proj, &x_2d)?;
+            let mut k = k_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?;
+            let mut v = if full.k_eq_v || full.v_proj.is_none() {
+                if full.v_norm.is_some() {
+                    k_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?
+                } else {
+                    let mut v_copy = ctx.alloc_like(&k)?;
+                    copy_into(ctx, &k, &mut v_copy)?;
+                    v_copy
+                }
+            } else {
+                let v_proj = full.v_proj.as_ref().expect("checked above");
+                linear_forward_match_weight_dtype(ctx, v_proj, &x_2d)?
+                    .view([1, seq_len, full.num_kv_heads, full.head_dim])?
+            };
+            if let Some(ref vn) = full.v_norm {
+                v = rms_norm_match_weight_dtype(ctx, vn, &v)?;
+            }
             let sep_q = norm_needs_separate(full.q_norm.as_ref(), q.dtype());
             let sep_k = norm_needs_separate(full.k_norm.as_ref(), k.dtype());
             if sep_q
@@ -848,7 +958,11 @@ fn forward_moe_mlp(
 
 /// Build an additive causal sliding-window bias `[seq_len, seq_len]` masking keys strictly older
 /// than `window` steps (`-1e9` outside the causal window).
-fn build_sliding_window_bias(ctx: &StepCtx, seq_len: usize, window: usize) -> Result<Tensor> {
+pub(crate) fn build_sliding_window_bias(
+    ctx: &StepCtx,
+    seq_len: usize,
+    window: usize,
+) -> Result<Tensor> {
     let mut vals = vec![0.0_f32; seq_len * seq_len];
     let w = window.max(1);
     for i in 0..seq_len {
@@ -858,6 +972,38 @@ fn build_sliding_window_bias(ctx: &StepCtx, seq_len: usize, window: usize) -> Re
         }
     }
     ctx.from_host_f32(&vals, [seq_len, seq_len])
+}
+
+/// Mistral-3 Llama-4 style log-position query temperature scale.
+#[inline]
+pub fn mistral_attention_temp_scale(pos: usize, beta: f32, floor_scale: f32) -> f32 {
+    1.0_f32 + beta * (((pos as f32) / floor_scale.max(1.0)).floor() + 1.0_f32).ln()
+}
+
+/// Apply Gemma-4 final logit softcapping (`softcap * tanh(x / softcap)`) in-place on host F32.
+#[inline]
+pub fn apply_logit_softcapping_host(logits: &mut [f32], softcap: f32) {
+    if softcap <= 0.0 { return; }
+    let inv = 1.0_f32 / softcap;
+    for v in logits { *v = softcap * (*v * inv).tanh(); }
+}
+
+/// Graph-safe FP32 logit softcapping via `softcap * (2 * sigmoid(2x / softcap) - 1)`.
+pub fn apply_logit_softcapping(ctx: &StepCtx, logits: &mut Tensor, softcap: f32, neg_one: Option<&Tensor>) -> Result<()> {
+    if softcap <= 0.0 || logits.numel() == 0 { return Ok(()); }
+    let (orig_dtype, numel) = (logits.dtype(), logits.numel());
+    ctx.scope(|s| {
+        let mut f32_buf = if orig_dtype == DType::F32 { contiguous(s, logits)? } else { to_dtype(s, logits, DType::F32)? };
+        scale_in_place(s, &mut f32_buf, 2.0_f32 / softcap)?;
+        let mut t = unary(s, &f32_buf, UnaryOp::TwoSigmoid)?;
+        let owned;
+        let no = match neg_one { Some(n) => n, None => { owned = s.from_host_f32(&[-1.0_f32], [1, 1])?; &owned } };
+        broadcast_channel_add_in_place(s, &mut t.view([1, 1, 1, numel])?, no)?;
+        scale_in_place(s, &mut t, softcap)?;
+        let shaped = t.view(logits.dim_vec())?;
+        let out = if orig_dtype == DType::F32 { shaped } else { to_dtype(s, &shaped, orig_dtype)? };
+        copy_into(s, &out, logits)
+    })
 }
 
 /// Apply Mistral3 Llama-4 log-position attention temperature scaling to `q` (`[1, S, H, D]`):
@@ -873,10 +1019,8 @@ fn apply_mistral_temperature_scaling(
     let dtype = q.dtype();
     let mut vals = ctx.to_host_f32(q)?;
     let row_elems = vals.len() / seq_len.max(1);
-    let denom = floor_scale.max(1.0);
     for pos in 0..seq_len {
-        let bucket = ((pos as f32) / denom).floor();
-        let scale = 1.0_f32 + beta * (bucket + 1.0_f32).ln();
+        let scale = mistral_attention_temp_scale(pos, beta, floor_scale);
         let base = pos * row_elems;
         for v in &mut vals[base..base + row_elems] {
             *v *= scale;
@@ -1009,4 +1153,73 @@ fn forward_ple_prefill(
     let gated = sigmoid_mul(ctx, &ple_t, &gate)?;
     let out_2d = linear_forward_match_weight_dtype(ctx, &ple_proj.out_proj, &gated)?;
     out_2d.view([1, seq_len, hidden])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use strassen::{QuantLane, SmArch, engine::Engine};
+    use super::*;
+
+    fn run_layer(ctx: &StepCtx, m: &QwenLmModel, idx: usize, ids: &[u32]) -> Vec<f32> {
+        let mut h = m.embed_tokens_forward(ctx, ids).unwrap();
+        let mut sk = vec![None; m.layers.len()];
+        m.forward_layer_prefill(ctx, &m.layers[idx], &mut h, ids, None, &mut sk).unwrap();
+        ctx.to_host_f32(&h).unwrap()
+    }
+
+    #[test]
+    fn gemma4_v_norm_k_eq_v_layer_scalar_softcap_and_mistral3_parity() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 1 << 22).unwrap();
+        let ids = [1u32, 3, 5, 7];
+
+        // 1. final_logit_softcapping: 30.0 * tanh(x / 30.0).
+        let raw = vec![-120.0_f32, -30.0, -5.0, 0.0, 15.0, 30.0, 200.0];
+        let mut host = raw.clone();
+        apply_logit_softcapping_host(&mut host, 30.0);
+        let mut t = ctx.from_host_f32(&raw, [1, raw.len()]).unwrap();
+        apply_logit_softcapping(&ctx, &mut t, 30.0, None).unwrap();
+        for ((&x, &h), g) in raw.iter().zip(&host).zip(ctx.to_host_f32(&t).unwrap()) {
+            let exp = 30.0_f32 * (x / 30.0_f32).tanh();
+            assert!((h - exp).abs() < 1e-6 && (g - exp).abs() < 1e-5);
+        }
+
+        // 2. v_norm + layer_scalar.
+        let cfg_vn = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+        let mut cfg_no = cfg_vn.clone();
+        cfg_no.use_v_norm = false;
+        let m_vn = QwenLmModel::load(cfg_vn, &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11)).unwrap();
+        let m_no = QwenLmModel::load(cfg_no, &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11)).unwrap();
+        let (v_vn, v_no) = (run_layer(&ctx, &m_vn, 0, &ids), run_layer(&ctx, &m_no, 0, &ids));
+        assert_ne!(v_vn, v_no);
+        let mut m_sc = m_vn.clone();
+        m_sc.layers[0].layer_scalar = Some(0.25);
+        for (a, b) in v_vn.iter().zip(run_layer(&ctx, &m_sc, 0, &ids)) {
+            assert!((a * 0.25 - b).abs() < 1e-2);
+        }
+
+        // 3. k_eq_v omits v_proj on global layer 1 and matches explicit v_proj = k_proj bit-for-bit.
+        let mut cfg_kev = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+        cfg_kev.attention_k_eq_v = true;
+        let m_kev = QwenLmModel::load(cfg_kev, &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 17)).unwrap();
+        let mut m_exp = m_kev.clone();
+        if let DecoderAttention::Full(ref f0) = m_kev.layers[0].attention { assert!(!f0.k_eq_v && f0.v_proj.is_some()); }
+        if let DecoderAttention::Full(ref mut f1) = m_exp.layers[1].attention {
+            assert!(f1.k_eq_v && f1.v_proj.is_none());
+            f1.v_proj = f1.k_proj.clone();
+            f1.k_eq_v = false;
+        }
+        assert_eq!(run_layer(&ctx, &m_kev, 1, &ids), run_layer(&ctx, &m_exp, 1, &ids));
+
+        // 4. Mistral-3 attention_temperature_beta + HF NeoX vs GGUF Norm RoPE.
+        assert!((mistral_attention_temp_scale(729, 0.1, 730.0) - 1.0).abs() < 1e-7);
+        assert!((mistral_attention_temp_scale(730, 0.1, 730.0) - (1.0 + 0.1 * 2.0_f32.ln())).abs() < 1e-6);
+        let cfg_neox = QwenLmConfig::tiny_for_arch(QwenArch::Mistral3);
+        let mut cfg_norm = cfg_neox.clone();
+        cfg_norm.rope_is_neox = false;
+        let m_neox = QwenLmModel::load(cfg_neox, &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 23)).unwrap();
+        let m_norm = QwenLmModel::load(cfg_norm, &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 23)).unwrap();
+        assert_ne!(run_layer(&ctx, &m_neox, 0, &[2, 4, 6, 8, 10]), run_layer(&ctx, &m_norm, 0, &[2, 4, 6, 8, 10]));
+    }
 }

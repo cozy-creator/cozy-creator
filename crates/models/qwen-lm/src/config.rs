@@ -8,7 +8,7 @@
 //! - [`QwenArch::Qwen35Moe`] (`qwen3_5_moe`: hybrid GDN + full attention + top-k MoE + shared expert)
 //! - [`QwenArch::Qwen4Exp`] (`qwen4exp`: hybrid GDN + QSA sparse attention + MoE + PLE n-gram conv + MTP)
 //! - [`QwenArch::Mistral3`] (`mistral3`: FLUX.2 [dev] GQA + optional sliding window + `llama_4_scaling_beta` + SwiGLU)
-//! - [`QwenArch::Gemma4`] (`gemma4`: LTX-2.5 dual head dims + SWA/full + shared KV + 4x zero-centered RMSNorm + GeGLU)
+//! - [`QwenArch::Gemma4`] (`gemma4`: LTX-2.5 dual head dims + SWA/full + shared KV + 4x standard RMSNorm + GeGLU)
 
 #![forbid(unsafe_code)]
 
@@ -102,17 +102,22 @@ impl QwenArch {
             | "Gemma4TextModel"
             | "Gemma4Model"
             | "gemma4"
-            | "gemma4_text" => Some(Self::Gemma4),
+            | "gemma4_text"
+            | "gemma4_unified"
+            | "gemma4_unified_text" => Some(Self::Gemma4),
             _ => None,
         }
     }
 
     /// Whether this architecture uses zero-centered `(1 + weight)` RMSNorm scaling.
+    /// Gemma-4 uses standard `weight` RMSNorm (matching `crates/llm/src/loader.rs`).
     pub const fn uses_zero_centered_rmsnorm(self) -> bool {
-        matches!(
-            self,
-            Self::Qwen35 | Self::Qwen35Moe | Self::Qwen4Exp | Self::Gemma4
-        )
+        matches!(self, Self::Qwen35 | Self::Qwen35Moe | Self::Qwen4Exp)
+    }
+
+    /// Whether this architecture applies parameterless RMSNorm to V after `v_proj` (Gemma-4).
+    pub const fn uses_v_norm(self) -> bool {
+        matches!(self, Self::Gemma4)
     }
 
     /// Whether this architecture uses per-head Q/K RMSNorm in attention layers.
@@ -294,11 +299,24 @@ pub struct QwenLmConfig {
     pub mrope_section: [usize; 3],
     pub zero_centered_rmsnorm: bool,
     pub use_qk_norm: bool,
+    /// Parameterless RMSNorm applied to V after `v_proj` (Gemma-4).
+    pub use_v_norm: bool,
+    /// Gemma-4 global full-attention K=V tying (`v_proj` omitted; V reuses pre-norm K).
+    pub attention_k_eq_v: bool,
     pub use_qkv_bias: bool,
     pub output_gated_attention: bool,
     pub post_block_norms: bool,
     pub scale_embeddings: bool,
     pub has_lm_head: bool,
+    /// Optional final logit softcapping (`softcap * tanh(logits / softcap)`, e.g. Gemma-4 `30.0`).
+    pub final_logit_softcapping: Option<f32>,
+    /// Optional Gemma-4 E2B Per-Layer Input width (`hidden_size_per_layer_input`, e.g. `256`).
+    pub gemma4_ple_dim: Option<usize>,
+    /// Optional Gemma-4 E2B Per-Layer Input vocab rows (defaults to `vocab_size` when `None`).
+    pub gemma4_ple_vocab_size: Option<usize>,
+    /// RoPE pairing layout: `true` = NeoX split-half (HF checkpoints, Qwen, Gemma-4),
+    /// `false` = Norm interleaved (GGUF Mistral-3 with row-permuted Q/K weights).
+    pub rope_is_neox: bool,
     /// Optional Mistral3 Llama-4 style log-position attention temperature scaling beta.
     pub attention_temperature_beta: Option<f32>,
     /// Floor scale for Mistral3 attention temperature scaling (default `730.0` / `8192.0`).
@@ -495,6 +513,23 @@ impl QwenLmConfig {
         let attention_temperature_beta = full_rope
             .and_then(|rp| rp.get("llama_4_scaling_beta").and_then(Value::as_f64))
             .map(|v| v as f32);
+        let attention_temperature_floor = full_rope
+            .and_then(|rp| {
+                rp.get("floor_scale")
+                    .or_else(|| rp.get("llama_4_scaling_original_max_position_embeddings"))
+                    .or_else(|| rp.get("original_max_position_embeddings"))
+                    .and_then(Value::as_f64)
+            })
+            .filter(|&v| v > 0.0)
+            .unwrap_or(730.0) as f32;
+        let attention_k_eq_v = get("attention_k_eq_v")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let final_logit_softcapping = opt_f64(&["final_logit_softcapping"])
+            .filter(|&v| v > 0.0)
+            .map(|v| v as f32);
+        let gemma4_ple_dim = opt_usize(&["hidden_size_per_layer_input"]).filter(|&v| v > 0);
+        let gemma4_ple_vocab_size = opt_usize(&["vocab_size_per_layer_input"]).filter(|&v| v > 0);
 
         let layer_types_json = get("layer_types").and_then(Value::as_array);
         let mut layer_attention = Vec::with_capacity(num_hidden_layers);
@@ -718,13 +753,19 @@ impl QwenLmConfig {
             mrope_section,
             zero_centered_rmsnorm: arch.uses_zero_centered_rmsnorm(),
             use_qk_norm: arch.uses_qk_norm(),
+            use_v_norm: arch.uses_v_norm(),
+            attention_k_eq_v,
             use_qkv_bias: arch.uses_qkv_bias(),
             output_gated_attention: arch.uses_output_gated_attention(),
             post_block_norms: arch.uses_post_block_norms(),
             scale_embeddings: arch.scales_token_embeddings(),
             has_lm_head: true,
+            final_logit_softcapping,
+            gemma4_ple_dim,
+            gemma4_ple_vocab_size,
+            rope_is_neox: true,
             attention_temperature_beta,
-            attention_temperature_floor: 730.0,
+            attention_temperature_floor,
             layer_attention,
             layer_ffn,
             vision: None,
@@ -811,7 +852,7 @@ impl QwenLmConfig {
                     .map(|k_out| k_out / head_dim)
             })
             .unwrap_or(num_attention_heads);
-        let intermediate_size = get_u("feed_forward_length").unwrap_or(hidden_size * 4);
+        let intermediate_size = get_u_or_first_pos("feed_forward_length").unwrap_or(hidden_size * 4);
         let max_position_embeddings = get_u("context_length").unwrap_or(32_768);
         let rope_theta = get_f("rope.freq_base").unwrap_or(1_000_000.0);
         let rms_norm_eps = get_f("attention.layer_norm_rms_epsilon").unwrap_or(1e-6) as f32;
@@ -906,7 +947,11 @@ impl QwenLmConfig {
             });
 
         let arch_lc = arch_str.to_ascii_lowercase();
-        let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
+        let arch = if arch_lc.starts_with("gemma") {
+            QwenArch::Gemma4
+        } else if arch_lc.contains("mistral") {
+            QwenArch::Mistral3
+        } else if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
             QwenArch::Qwen4Exp
         } else if matches!(arch_lc.as_str(), "qwen35moe" | "qwen3_5_moe" | "qwen36moe" | "qwen3_6_moe" | "qwen3.6_moe")
             || (has_gdn && num_experts > 0)
@@ -928,10 +973,6 @@ impl QwenLmConfig {
             || arch_lc.starts_with("qwen25vl")
         {
             QwenArch::Qwen25Vl
-        } else if arch_lc.starts_with("gemma") {
-            QwenArch::Gemma4
-        } else if arch_lc.contains("mistral") {
-            QwenArch::Mistral3
         } else {
             QwenArch::Qwen3
         };
@@ -1000,81 +1041,86 @@ impl QwenLmConfig {
         let qsa_top_k_blocks = get_u("qsa.top_k_blocks")
             .or_else(|| get_u("attention.qsa_top_k_blocks"))
             .unwrap_or(4);
-        let kv_heads_per_layer = kv
-            .get(&format!("{arch_str}.attention.head_count_kv"))
-            .and_then(GgufValue::as_i32_slice);
+        let kv_heads_per_layer = kv.get(&format!("{arch_str}.attention.head_count_kv")).and_then(GgufValue::as_i32_slice);
+        let ff_per_layer = kv.get(&format!("{arch_str}.feed_forward_length")).and_then(GgufValue::as_i32_slice);
+        let swa_pattern = kv.get(&format!("{arch_str}.attention.sliding_window_pattern")).and_then(GgufValue::as_bool_slice);
+        let sw_window = get_u("attention.sliding_window");
+        let shared_kv_layers = get_u("attention.shared_kv_layers").unwrap_or(0).min(num_hidden_layers.saturating_sub(2));
+        let first_shared = num_hidden_layers.saturating_sub(shared_kv_layers);
+        let (head_dim_swa, swa_theta) = (get_u("attention.key_length_swa").unwrap_or(head_dim), get_f("rope.freq_base_swa").unwrap_or(10_000.0));
+        let rotary_dim_swa = get_u("rope.dimension_count_swa").unwrap_or(head_dim_swa).min(head_dim_swa).max(2) & !1;
+        let has_rope_freqs = tensors.iter().any(|t| t.name == "rope_freqs.weight");
         let has_blk_tensors = tensors.iter().any(|t| t.name.starts_with("blk."));
 
         let mut layer_attention = Vec::with_capacity(num_hidden_layers);
         let mut layer_ffn = Vec::with_capacity(num_hidden_layers);
+        let (mut last_swa, mut last_full, mut detected_k_eq_v) = (None, None, false);
         for i in 0..num_hidden_layers {
             let is_gdn = if has_blk_tensors {
-                tensors.iter().any(|t| {
-                    t.name == format!("blk.{i}.ssm_conv1d.weight")
-                        || t.name == format!("blk.{i}.ssm_a")
-                        || t.name == format!("blk.{i}.ssm_a.weight")
-                })
+                tensors.iter().any(|t| t.name == format!("blk.{i}.ssm_conv1d.weight") || t.name == format!("blk.{i}.ssm_a") || t.name == format!("blk.{i}.ssm_a.weight"))
             } else if let Some(arr) = kv_heads_per_layer {
                 arr.get(i).copied() == Some(0)
             } else {
                 has_gdn && (i + 1) % full_attn_interval != 0
             };
-            let qsa_tensor = tensors.iter().find(|t| {
-                t.name == format!("blk.{i}.attn_indexer_q.weight")
-                    || t.name == format!("blk.{i}.qsa_indexer_q.weight")
-            });
+            let qsa_tensor = tensors.iter().find(|t| t.name == format!("blk.{i}.attn_indexer_q.weight") || t.name == format!("blk.{i}.qsa_indexer_q.weight"));
+            let layer_kv_heads = kv_heads_per_layer.and_then(|a| a.get(i).copied()).filter(|&v| v > 0).map_or(num_key_value_heads, |v| v as usize);
             if is_gdn {
                 layer_attention.push(LayerAttentionKind::GatedDeltaNet {
-                    num_k_heads: ssm_group_count,
-                    num_v_heads: ssm_time_step_rank,
-                    key_head_dim: ssm_state_size,
-                    value_head_dim: v_head_dim,
-                    conv_kernel_size: ssm_conv_k,
+                    num_k_heads: ssm_group_count, num_v_heads: ssm_time_step_rank,
+                    key_head_dim: ssm_state_size, value_head_dim: v_head_dim, conv_kernel_size: ssm_conv_k,
                 });
             } else if let Some(qt) = qsa_tensor {
-                let indexer_dim = qt.dims_ggml.get(1).copied().unwrap_or(head_dim);
                 layer_attention.push(LayerAttentionKind::QsaSparseAttention {
-                    head_dim,
-                    num_kv_heads: num_key_value_heads,
-                    rope_theta,
-                    rotary_dim,
-                    indexer_dim,
-                    pool_size: qsa_pool_size,
-                    top_k_blocks: qsa_top_k_blocks,
+                    head_dim, num_kv_heads: num_key_value_heads, rope_theta, rotary_dim,
+                    indexer_dim: qt.dims_ggml.get(1).copied().unwrap_or(head_dim),
+                    pool_size: qsa_pool_size, top_k_blocks: qsa_top_k_blocks,
+                });
+            } else if arch == QwenArch::Gemma4 {
+                let is_swa = swa_pattern.and_then(|a| a.get(i).copied()).unwrap_or_else(|| sw_window.is_some() && (i + 1) % 6 != 0);
+                let shared_src = if shared_kv_layers > 0 && i >= first_shared {
+                    if is_swa { last_swa } else { last_full }
+                } else {
+                    if is_swa { last_swa = Some(i); } else { last_full = Some(i); }
+                    None
+                };
+                if !is_swa && shared_src.is_none() && has_blk_tensors
+                    && tensors.iter().any(|t| t.name == format!("blk.{i}.attn_k.weight"))
+                    && !tensors.iter().any(|t| t.name == format!("blk.{i}.attn_v.weight"))
+                {
+                    detected_k_eq_v = true;
+                }
+                let (hd, sw, theta, rdim, prop) = if is_swa {
+                    (head_dim_swa, sw_window, swa_theta, rotary_dim_swa, false)
+                } else {
+                    let r = if has_rope_freqs { (head_dim / 4).max(2).min(head_dim) & !1 } else { rotary_dim };
+                    (head_dim, None, rope_theta, r, has_rope_freqs)
+                };
+                layer_attention.push(LayerAttentionKind::FullAttention {
+                    head_dim: hd, num_kv_heads: layer_kv_heads, sliding_window: sw,
+                    rope_theta: theta, rotary_dim: rdim, proportional_rope: prop, shared_kv_source_layer: shared_src,
                 });
             } else {
-                let layer_kv_heads = kv_heads_per_layer
-                    .and_then(|arr| arr.get(i).copied())
-                    .filter(|&v| v > 0)
-                    .map_or(num_key_value_heads, |v| v as usize);
                 layer_attention.push(LayerAttentionKind::FullAttention {
-                    head_dim,
-                    num_kv_heads: layer_kv_heads,
-                    sliding_window: None,
-                    rope_theta,
-                    rotary_dim,
-                    proportional_rope: false,
-                    shared_kv_source_layer: None,
+                    head_dim, num_kv_heads: layer_kv_heads, sliding_window: sw_window,
+                    rope_theta, rotary_dim, proportional_rope: false, shared_kv_source_layer: None,
                 });
             }
 
-            let is_moe = num_experts > 0
-                && (!has_blk_tensors
-                    || tensors.iter().any(|t| {
-                        t.name == format!("blk.{i}.ffn_gate_exps.weight")
-                            || t.name == format!("blk.{i}.ffn_gate_up_exps.weight")
-                            || t.name == format!("blk.{i}.ffn_down_exps.weight")
-                    }));
-            if is_moe {
-                layer_ffn.push(LayerFfnKind::MoeSwiGlu {
-                    num_experts,
-                    top_k: top_k.min(num_experts).max(1),
-                    expert_intermediate_size: expert_inter,
-                    shared_expert_intermediate_size: shared_inter,
-                });
+            let layer_inter = ff_per_layer.and_then(|a| a.get(i).copied()).filter(|&v| v > 0).map_or(intermediate_size, |v| v as usize);
+            let is_moe = num_experts > 0 && (!has_blk_tensors || tensors.iter().any(|t| {
+                t.name == format!("blk.{i}.ffn_gate_exps.weight") || t.name == format!("blk.{i}.ffn_gate_up_exps.weight") || t.name == format!("blk.{i}.ffn_down_exps.weight")
+            }));
+            layer_ffn.push(if is_moe {
+                LayerFfnKind::MoeSwiGlu {
+                    num_experts, top_k: top_k.min(num_experts).max(1),
+                    expert_intermediate_size: expert_inter, shared_expert_intermediate_size: shared_inter,
+                }
+            } else if arch == QwenArch::Gemma4 {
+                LayerFfnKind::DenseGeGlu { intermediate_size: layer_inter }
             } else {
-                layer_ffn.push(LayerFfnKind::DenseSwiGlu { intermediate_size });
-            }
+                LayerFfnKind::DenseSwiGlu { intermediate_size: layer_inter }
+            });
         }
 
         let ple = tensors
@@ -1115,7 +1161,8 @@ impl QwenLmConfig {
                         .get("tokenizer.ggml.image_token_id")
                         .and_then(GgufValue::as_u32),
                 })
-            });
+            })
+            .filter(|_| arch != QwenArch::Gemma4);
 
         let draft_width = get_u("mtp.draft_tokens");
         let mtp = if nextn > 0 || has_mtp_tensors || get_u("mtp.block_count").unwrap_or(0) > 0
@@ -1157,6 +1204,14 @@ impl QwenLmConfig {
         cfg.has_lm_head = has_lm_head;
         cfg.use_qkv_bias = has_q_bias;
         cfg.use_qk_norm = has_q_norm;
+        cfg.use_v_norm = arch.uses_v_norm();
+        cfg.attention_k_eq_v = detected_k_eq_v || kv.get(&format!("{arch_str}.attention.k_eq_v")).and_then(GgufValue::as_bool).unwrap_or(false);
+        cfg.final_logit_softcapping = get_f("final_logit_softcapping").filter(|&v| v > 0.0).map(|v| v as f32);
+        cfg.gemma4_ple_dim = (arch == QwenArch::Gemma4).then(|| get_u("embedding_length_per_layer_input").filter(|&v| v > 0)).flatten();
+        cfg.gemma4_ple_vocab_size = None;
+        cfg.rope_is_neox = !matches!(arch, QwenArch::Mistral3);
+        cfg.attention_temperature_beta = get_f("attention.temperature_scale").filter(|&v| v != 0.0).map(|v| v as f32);
+        cfg.attention_temperature_floor = get_f("attention.temperature_floor_scale").or_else(|| get_f("rope.scaling.original_context_length")).filter(|&v| v > 0.0).unwrap_or(730.0) as f32;
         cfg.output_gated_attention = output_gated;
         // Standard `llama.cpp` GGUF conversion bakes `+ 1.0` into zero-centered RMSNorm weights.
         cfg.zero_centered_rmsnorm = false;
@@ -1216,11 +1271,17 @@ impl QwenLmConfig {
                 mrope_section: [2, 1, 1],
                 zero_centered_rmsnorm: false,
                 use_qk_norm: false,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: true,
                 output_gated_attention: false,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1269,11 +1330,17 @@ impl QwenLmConfig {
                 mrope_section: [0, 0, 0],
                 zero_centered_rmsnorm: false,
                 use_qk_norm: true,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: false,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1310,11 +1377,17 @@ impl QwenLmConfig {
                 mrope_section: [2, 2, 2],
                 zero_centered_rmsnorm: false,
                 use_qk_norm: true,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: false,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1363,11 +1436,17 @@ impl QwenLmConfig {
                 mrope_section: [2, 1, 1],
                 zero_centered_rmsnorm: true,
                 use_qk_norm: true,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: true,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1424,11 +1503,17 @@ impl QwenLmConfig {
                 mrope_section: [2, 1, 1],
                 zero_centered_rmsnorm: true,
                 use_qk_norm: true,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: true,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1479,11 +1564,17 @@ impl QwenLmConfig {
                 mrope_section: [2, 1, 1],
                 zero_centered_rmsnorm: true,
                 use_qk_norm: true,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: true,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: true,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1551,11 +1642,17 @@ impl QwenLmConfig {
                 mrope_section: [0, 0, 0],
                 zero_centered_rmsnorm: false,
                 use_qk_norm: false,
+                use_v_norm: false,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: false,
                 post_block_norms: false,
                 scale_embeddings: false,
                 has_lm_head: false,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: Some(0.1),
                 attention_temperature_floor: 4.0,
                 layer_attention: vec![
@@ -1590,13 +1687,19 @@ impl QwenLmConfig {
                 max_position_embeddings: 256,
                 mrope_layout: MropeLayout::None,
                 mrope_section: [0, 0, 0],
-                zero_centered_rmsnorm: true,
+                zero_centered_rmsnorm: false,
                 use_qk_norm: true,
+                use_v_norm: true,
+                attention_k_eq_v: false,
                 use_qkv_bias: false,
                 output_gated_attention: false,
                 post_block_norms: true,
                 scale_embeddings: true,
                 has_lm_head: false,
+                final_logit_softcapping: None,
+                gemma4_ple_dim: None,
+                gemma4_ple_vocab_size: None,
+                rope_is_neox: true,
                 attention_temperature_beta: None,
                 attention_temperature_floor: 730.0,
                 layer_attention: vec![
@@ -1686,4 +1789,48 @@ fn detect_arch_from_json(root: &Value) -> Result<QwenArch> {
     Err(Error::Config(
         "could not detect supported Qwen/Mistral3/Gemma4 architecture from config.json".into(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use super::*;
+
+    #[test]
+    fn gemma4_and_mistral3_config_parity() {
+        assert!(!QwenArch::Gemma4.uses_zero_centered_rmsnorm());
+        assert!(QwenArch::Gemma4.uses_v_norm() && QwenArch::Qwen35.uses_zero_centered_rmsnorm());
+        assert!(!QwenLmConfig::tiny_for_arch(QwenArch::Gemma4).zero_centered_rmsnorm);
+        assert_eq!(QwenArch::from_hf_tag("gemma4_unified"), Some(QwenArch::Gemma4));
+        let g4 = QwenLmConfig::from_hf_json(&json!({
+            "model_type": "gemma4_unified",
+            "text_config": {
+                "vocab_size": 262144, "hidden_size": 1536, "num_hidden_layers": 2,
+                "num_attention_heads": 8, "num_key_value_heads": 4, "num_global_key_value_heads": 2,
+                "head_dim": 256, "global_head_dim": 512, "intermediate_size": 6144, "sliding_window": 512,
+                "attention_k_eq_v": true, "final_logit_softcapping": 30.0, "hidden_size_per_layer_input": 256,
+                "layer_types": ["sliding_attention", "full_attention"],
+                "rope_parameters": { "full_attention": { "rope_theta": 1e6, "partial_rotary_factor": 0.25 }, "sliding_attention": { "rope_theta": 1e4 } }
+            }
+        })).unwrap();
+        assert!(!g4.zero_centered_rmsnorm && g4.use_v_norm && g4.attention_k_eq_v && g4.rope_is_neox);
+        assert_eq!((g4.final_logit_softcapping, g4.gemma4_ple_dim), (Some(30.0), Some(256)));
+
+        let hf_m3 = QwenLmConfig::from_hf_json(&json!({
+            "model_type": "mistral3",
+            "text_config": { "vocab_size": 32768, "hidden_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "intermediate_size": 128, "rope_parameters": { "rope_theta": 1e6, "llama_4_scaling_beta": 0.1 } }
+        })).unwrap();
+        assert!(hf_m3.rope_is_neox && hf_m3.attention_temperature_beta == Some(0.1));
+
+        let kv = BTreeMap::from([
+            ("general.architecture".into(), GgufValue::Str("mistral3".into())),
+            ("mistral3.block_count".into(), GgufValue::U32(2)),
+            ("mistral3.embedding_length".into(), GgufValue::U32(64)),
+            ("mistral3.attention.head_count".into(), GgufValue::U32(4)),
+            ("mistral3.attention.head_count_kv".into(), GgufValue::U32(2)),
+            ("mistral3.attention.temperature_scale".into(), GgufValue::F32(0.1)),
+        ]);
+        let gguf_m3 = QwenLmConfig::from_gguf_kv(&kv, &[GgufTensorMeta { name: "token_embd.weight".into(), dims_ggml: vec![64, 128], ggml_type: 0, offset: 0 }]).unwrap();
+        assert!(!gguf_m3.rope_is_neox && gguf_m3.attention_temperature_beta == Some(0.1));
+    }
 }

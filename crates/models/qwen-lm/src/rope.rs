@@ -76,22 +76,33 @@ pub fn build_mrope_positions(
     Ok([pos_t, pos_h, pos_w])
 }
 
-/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) for a decoder attention layer supporting:
-/// - 1D RoPE (`MropeLayout::None`)
-/// - Contiguous 3D M-RoPE (`MropeLayout::Contiguous`, Qwen2.5-VL)
-/// - Interleaved 3D M-RoPE (`MropeLayout::Interleaved`, Qwen3-VL / Qwen3.5 / Qwen4)
-/// - Partial RoPE (`rotary_dim < head_dim`) and Gemma4 proportional full-attention RoPE.
+/// Gemma-4 proportional RoPE `freq_factors` (`[1.0; rotary_dim/2] + [1e30; tail]`).
+pub fn build_proportional_rope_freqs_f32(head_dim: usize, rotary_dim: usize) -> Vec<f32> {
+    let half = head_dim / 2;
+    let mut freqs = vec![1.0_f32; (rotary_dim / 2).min(half)];
+    freqs.resize(half, 1e30_f32);
+    freqs
+}
+
+/// Build a [`RopeTable`] (`RopeLayout::SplitHalf`) for a decoder attention layer.
 #[allow(clippy::too_many_arguments)]
 pub fn build_layer_rope_table(
-    ctx: &StepCtx,
-    seq_len: usize,
-    head_dim: usize,
-    rotary_dim: usize,
-    rope_theta: f64,
-    proportional_rope: bool,
-    mrope_layout: MropeLayout,
-    mrope_section: [usize; 3],
+    ctx: &StepCtx, seq_len: usize, head_dim: usize, rotary_dim: usize, rope_theta: f64,
+    proportional_rope: bool, mrope_layout: MropeLayout, mrope_section: [usize; 3],
     positions_3d: Option<&[Vec<i64>; 3]>,
+) -> Result<RopeTable> {
+    build_layer_rope_table_with_layout(
+        ctx, seq_len, head_dim, rotary_dim, rope_theta, proportional_rope,
+        mrope_layout, mrope_section, positions_3d, RopeLayout::SplitHalf,
+    )
+}
+
+/// Variant of [`build_layer_rope_table`] with explicit [`RopeLayout`] (`SplitHalf` vs `Interleaved`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_layer_rope_table_with_layout(
+    ctx: &StepCtx, seq_len: usize, head_dim: usize, rotary_dim: usize, rope_theta: f64,
+    proportional_rope: bool, mrope_layout: MropeLayout, mrope_section: [usize; 3],
+    positions_3d: Option<&[Vec<i64>; 3]>, rope_layout: RopeLayout,
 ) -> Result<RopeTable> {
     if rotary_dim == 0 || !rotary_dim.is_multiple_of(2) || rotary_dim > head_dim {
         return Err(Error::Config(format!(
@@ -125,7 +136,7 @@ pub fn build_layer_rope_table(
         }
         let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
         let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
-        return RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf);
+        return RopeTable::from_cos_sin(cos, sin, head_dim, rope_layout);
     }
 
     let half = rotary_dim / 2;
@@ -138,7 +149,7 @@ pub fn build_layer_rope_table(
 
     match (mrope_layout, positions_3d) {
         (MropeLayout::None, None) => {
-            return RopeTable::from_1d(ctx, seq_len, rotary_dim, rope_theta, RopeLayout::SplitHalf);
+            return RopeTable::from_1d(ctx, seq_len, rotary_dim, rope_theta, rope_layout);
         }
         (MropeLayout::None, Some(pos3)) => {
             if pos3[0].len() != seq_len {
@@ -202,13 +213,13 @@ pub fn build_layer_rope_table(
         }
         (MropeLayout::Contiguous | MropeLayout::Interleaved, None) => {
             // Pure-text default where t == h == w == 0..seq_len reduces identically to 1D RoPE.
-            return RopeTable::from_1d(ctx, seq_len, rotary_dim, rope_theta, RopeLayout::SplitHalf);
+            return RopeTable::from_1d(ctx, seq_len, rotary_dim, rope_theta, rope_layout);
         }
     }
 
     let cos = ctx.from_host_f32(&cos_vals, [seq_len, half])?;
     let sin = ctx.from_host_f32(&sin_vals, [seq_len, half])?;
-    RopeTable::from_cos_sin(cos, sin, rotary_dim, RopeLayout::SplitHalf)
+    RopeTable::from_cos_sin(cos, sin, rotary_dim, rope_layout)
 }
 
 fn validate_pos3(pos3: &[Vec<i64>; 3], seq_len: usize) -> Result<()> {
