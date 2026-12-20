@@ -2930,6 +2930,48 @@ mod tests {
         items.iter().map(|&x| x.to_owned()).collect()
     }
 
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires the real Qwen3.5 0.8B Q8_0 GGUF and matching sidecar"]
+    fn cuda_dense_glu_samples_match_independent_single_row_launches() -> Result<()> {
+        use strassen::nn::{GgmlGluOp, GgmlMmvqFusion, ggml_mmvq_glu_rows_into,
+                           ggml_mmvq_into, ggml_quantize_q8_1};
+        let so = PathBuf::from(std::env::var("COZY_QWEN_TE_SIDECAR").unwrap());
+        let (engine, _) = build_engine(None, false, Some(&so))?;
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
+        let bundle = load_model_bundle(&engine, &ctx, &std::env::var("COZY_QWEN_TE_GGUF").unwrap())?;
+        let bank = bundle.ggml_bank.as_ref().unwrap();
+        let cfg = &bundle.model.config;
+        let d = cfg.hidden_size;
+        let LayerFfnKind::DenseSwiGlu { intermediate_size: h } = cfg.layer_ffn[0] else {
+            panic!("expected a dense checkpoint");
+        };
+        let (up, ty, _) = bank.get_ggml_matrix("model.layers.0.mlp.up_proj.weight", h, d)?.unwrap();
+        let (gate, gate_ty, _) = bank.get_ggml_matrix("model.layers.0.mlp.gate_proj.weight", h, d)?.unwrap();
+        assert_eq!(ty, gate_ty);
+        for m in 1..=4 {
+            let vals: Vec<_> = (0..m * d).map(|i| ((i * 73 + 3) as f32 * 0.037).sin()).collect();
+            let input = ctx.from_host_f32(&vals, [m, d])?;
+            let x = ggml_quantize_q8_1(&ctx, &input)?;
+            let stride = GgmlType::q8_1_row_bytes(d);
+            for op in [GgmlGluOp::Swiglu, GgmlGluOp::Geglu] {
+                let mut actual = ctx.alloc([m, h], DType::F32)?;
+                ggml_mmvq_glu_rows_into(&ctx, up, gate, ty, &x, &mut actual, h, d, m, op)?;
+                let expected = ctx.alloc_like(&actual)?;
+                for r in 0..m {
+                    let fusion = GgmlMmvqFusion {
+                        gate: Some(gate), x_bias: None, gate_bias: None, glu_op: op, glu_limit: 0.0,
+                    };
+                    ggml_mmvq_into(&ctx, up, ty, &x.narrow(0, r * stride, stride)?,
+                        &mut expected.narrow(0, r, 1)?, h, d, 1, Some(fusion))?;
+                }
+                assert!(ctx.to_host_f32(&actual)?.iter().all(|v| v.is_finite()));
+                assert_eq!(ctx.to_host_bytes(&actual)?, ctx.to_host_bytes(&expected)?);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn cli_parse_decode_all_flags() {
         let cmd = parse_args(&s(&[

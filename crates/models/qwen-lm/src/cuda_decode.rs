@@ -4466,7 +4466,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                                 && dense.up_proj.bias.is_none()
                                 && let Some((gate_u8, gate_type, _)) =
                                     bank.get_ggml_matrix(&gate_key, inter, d)?
-                                && let Some((_, up_type, _)) =
+                                && let Some((up_u8, up_type, _)) =
                                     bank.get_ggml_matrix(&up_key, inter, d)?
                                 && gate_type == up_type
                             {
@@ -4475,24 +4475,10 @@ fn record_cuda_whole_token_decode_graph_inner(
                                 } else {
                                     GgmlGluOp::Swiglu
                                 };
-                                let fusion = GgmlMmvqFusion {
-                                    gate: Some(gate_u8),
-                                    x_bias: None,
-                                    gate_bias: None,
-                                    glu_op,
-                                    glu_limit: 0.0,
-                                };
-                                // Match the single-token fused GLU arithmetic for every
-                                // candidate. The ggml dense fusion accepts one column per call.
-                                let stride = GgmlType::q8_1_row_bytes(d);
-                                for i in 0..m {
-                                    let x = bufs.d_act_q8_1.narrow(0, i * stride, stride)?;
-                                    let mut row = act.narrow(0, i, 1)?;
-                                    decode_linear_proj_into(
-                                        s, Some(bank), &up_key, &dense.up_proj,
-                                        &bufs.d_norm.narrow(0, i, 1)?, &x, &mut row, Some(fusion),
-                                    )?;
-                                }
+                                strassen::nn::ggml_mmvq_glu_rows_into(
+                                    s, up_u8, gate_u8, up_type, &bufs.d_act_q8_1,
+                                    &mut act, inter, d, m, glu_op,
+                                )?;
                             } else {
                                 let mut gate = s.alloc([m, inter], DType::F32)?;
                                 let mut up = s.alloc([m, inter], DType::F32)?;

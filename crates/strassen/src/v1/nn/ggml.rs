@@ -1083,6 +1083,48 @@ pub fn ggml_mmvq_into(
     ncols_dst: usize,
     fusion: Option<GgmlMmvqFusion<'_>>,
 ) -> Result<()> {
+    launch_mmvq(ctx, weight, weight_type, x_q8_1, dst, nrows_x, ncols_x, ncols_dst, fusion, false)
+}
+
+/// Run the single-column dense gate/up kernel on independent Q8_1 rows in
+/// one launch. The weights broadcast along the sample axis. This preserves
+/// the single-column reduction order, fused activation and rounding.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_mmvq_glu_rows_into(
+    ctx: &StepCtx,
+    up: &Tensor,
+    gate: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    dst: &mut Tensor,
+    out_features: usize,
+    in_features: usize,
+    rows: usize,
+    op: GgmlGluOp,
+) -> Result<()> {
+    require_contiguous(gate, "gate")?;
+    let bytes = weight_type.row_bytes(in_features)?.checked_mul(out_features)
+        .ok_or_else(|| Error::Config("GLU weights too large".into()))?;
+    if gate.dtype() != DType::U8 || gate.numel() < bytes {
+        return Err(Error::Config("invalid quantized gate matrix".into()));
+    }
+    let fusion = GgmlMmvqFusion { gate: Some(gate), x_bias: None, gate_bias: None, glu_op: op, glu_limit: 0.0 };
+    launch_mmvq(ctx, up, weight_type, x_q8_1, dst, out_features, in_features, rows, Some(fusion), true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_mmvq(
+    ctx: &StepCtx,
+    weight: &Tensor,
+    weight_type: GgmlType,
+    x_q8_1: &Tensor,
+    dst: &mut Tensor,
+    nrows_x: usize,
+    ncols_x: usize,
+    ncols_dst: usize,
+    fusion: Option<GgmlMmvqFusion<'_>>,
+    samples: bool,
+) -> Result<()> {
     require_contiguous(weight, "weight")?;
     require_contiguous(x_q8_1, "x_q8_1")?;
     require_contiguous(dst, "dst")?;
@@ -1167,7 +1209,7 @@ pub fn ggml_mmvq_into(
             glu_limit: fusion.map_or(0.0, |f| f.glu_limit),
             ncols_x: to_i32(ncols_x, "ncols_x")?,
             nrows_x: nrows_i32,
-            ncols_dst: to_i32(ncols_dst, "ncols_dst")?,
+            ncols_dst: if samples { 1 } else { to_i32(ncols_dst, "ncols_dst")? },
             stride_row_x,
             stride_col_y,
             stride_col_dst: nrows_i32,
@@ -1178,16 +1220,16 @@ pub fn ggml_mmvq_into(
             stride_channel_y: 0,
             stride_channel_dst: 0,
             nsamples_x: 1,
-            nsamples_dst: 1,
+            nsamples_dst: if samples { to_i32(ncols_dst, "samples")? } else { 1 },
             stride_sample_x: 0,
-            stride_sample_y: 0,
-            stride_sample_dst: 0,
+            stride_sample_y: if samples { stride_col_y } else { 0 },
+            stride_sample_dst: if samples { nrows_i32 } else { 0 },
             ids_stride: 0,
         };
         return cuda.ops().ggml_mmvq(&launch, cuda.compute_stream());
     }
 
-    let _ = (ctx, fusion);
+    let _ = (ctx, fusion, samples);
     Err(Error::Unsupported(
         "nn::ggml_mmvq requires CUDA backend".into(),
     ))

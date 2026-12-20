@@ -38,7 +38,7 @@ pub use ggml::{
     GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, ggml_add_rms_norm_q8_1_into,
     ggml_argsort_f32, ggml_fattn_vec_graph, ggml_fattn_vec_workspace_bytes, ggml_gdn_step,
     ggml_get_rows, ggml_kv_scatter, ggml_mmid_plan, ggml_mmq, ggml_mmq_workspace_bytes, ggml_mmvq,
-    ggml_mmvq_into, ggml_moe_mmvq, ggml_moe_mmvq_into, ggml_qsa_sparse_mask,
+    ggml_mmvq_into, ggml_mmvq_glu_rows_into, ggml_moe_mmvq, ggml_moe_mmvq_into, ggml_qsa_sparse_mask,
     ggml_quantize_mmq_q8_1, ggml_quantize_q8_1, ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into,
     ggml_rope_mrope, ggml_rope_mrope_in_place, ggml_set_kv_max, ggml_ssm_conv, ggml_ssm_conv_state,
     ggml_topk_moe, has_ggml_ops,
