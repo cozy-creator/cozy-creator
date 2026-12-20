@@ -3,8 +3,10 @@
 //! Strictly `#![forbid(unsafe_code)]` with ZERO hardcoded Cozy model names:
 //! - [`noise`]: Exact PyTorch CPU `MT19937` + Box-Muller `torch.randn` (`Noise::torch_cpu`),
 //!   Philox4x32-10 (`Noise::philox`), and explicit legacy SplitMix64 (`Noise::splitmix64`).
-//! - [`diffusion`]: Model-agnostic immutable [`diffusion::TimestepSchedule`], unified solvers
-//!   (`FlowMatchEuler`, `FlowMatchShift`, `Euler`, `DpmPlusPlus2M`, `UniPc`), compile-time-safe
+//! - [`diffusion`]: Model-agnostic immutable [`diffusion::TimestepSchedule`], unified schedule
+//!   specs ([`diffusion::SigmaScheduleSpec`] / [`diffusion::SchedulerSpec`]), unified solvers
+//!   ([`diffusion::SolverKind`] / [`diffusion::DiffusionSolver`], `FlowMatchEuler`, `FlowMatchShift`,
+//!   `Euler`, `EulerAncestral`, `DpmPlusPlus2M`, `Ddim`, `UniPc`, `FlashSampler`), compile-time-safe
 //!   named [`diffusion::CfgArgs`] + F32/BF16 [`diffusion::cfg_blend_f32_or_bf16`], and exact
 //!   F32-preserving [`diffusion::img2img_init`].
 //! - [`plan`]: Model-independent memory planning (`cr-415`): [`plan::DryRunTape`] with

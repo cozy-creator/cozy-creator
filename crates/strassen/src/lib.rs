@@ -124,8 +124,10 @@ pub mod prelude {
     pub use crate::model::RunCallbacks;
     pub use crate::tensor::{DType, Layout, Tensor};
     pub use crate::toolkit::diffusion::{
-        CfgArgs, DpmPlusPlus2M, Euler, FlowMatchEuler, FlowMatchShift, PredictionKind, ShiftLaw,
-        TimestepSchedule, UniPc, cfg_blend_f32_or_bf16, img2img_init,
+        CfgArgs, DiffusionSolver, DpmPlusPlus2M, Euler, EulerAncestral, FlashSampler,
+        FlowMatchEuler, FlowMatchShift, PredictionKind, SchedulerSpec, SdxlSigmaSpacing, ShiftLaw,
+        SigmaScheduleSpec, SolverKind, TimestepSchedule, UniPc, cfg_blend_f32,
+        cfg_blend_f32_or_bf16, img2img_init, sinusoidal_timestep_embedding,
     };
     pub use crate::toolkit::graph_cache::{
         ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,

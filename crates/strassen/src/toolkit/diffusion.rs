@@ -5,6 +5,21 @@
 
 #![forbid(unsafe_code)]
 
+mod schedules;
+mod solvers;
+
+pub use schedules::{
+    DiscreteSchedule, LogitNormalSchedule, SchedulerSpec, SdxlSigmaSpacing, SdxlTimestepSpacing,
+    SigmaScheduleSpec, alphas_cumprod_to_sigmas, beta_ppf_f64, build_sdxl_discrete_schedule,
+    ddim_add_noise, ddim_timesteps, double_shifted_unipc_schedule, img2img_start_step, ndtri_f64,
+    scale_model_input_factor, scaled_linear_alphas_cumprod, sigma_to_alpha_sigma_t,
+    sigma_to_lambda_vp, sigma_to_timestep_log, vp_add_noise,
+};
+pub use solvers::{
+    DdimStepCoeffs, DiffusionSolver, EulerAncestral, FlashSampler, SolverKind,
+    ddim_step_coeffs_from_alphas, ddim_step_from_alphas_in_place,
+};
+
 use serde::{Deserialize, Serialize};
 
 use crate::v1::ctx::StepCtx;
@@ -322,6 +337,19 @@ impl TimestepSchedule {
         }
     }
 
+    /// Stretch active non-zero sigmas so the final active sigma lands on `shift_terminal`,
+    /// preserving any trailing `0.0`.
+    pub fn stretch_to_terminal(&self, shift_terminal: f64) -> Result<Self> {
+        let mut sigmas = self.sigmas.clone();
+        let active_len = if sigmas.last().copied() == Some(0.0) {
+            sigmas.len().saturating_sub(1)
+        } else {
+            sigmas.len()
+        };
+        stretch_shift_to_terminal(&mut sigmas[..active_len], shift_terminal);
+        Self::from_sigmas(sigmas)
+    }
+
     /// Full sigma array (`len == steps() + 1`).
     #[inline]
     pub fn sigmas(&self) -> &[f64] {
@@ -447,14 +475,16 @@ impl FlowMatchShift {
     }
 }
 
-/// Model prediction parameterization accepted by [`Euler`], [`DpmPlusPlus2M`], and [`UniPc`].
+/// Model prediction parameterization accepted by [`Euler`], [`DpmPlusPlus2M`], [`UniPc`], and [`DiffusionSolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PredictionKind {
     /// Flow-matching velocity `v = eps - x_0` (`x_0 = x_t - sigma * v`).
     Velocity,
-    /// Noise prediction `eps` (`x_0 = x_t - sigma * eps` in EDM/VE form).
+    /// Noise prediction `eps` (`x_0 = x_t - sigma * eps` in EDM/VE form, `(x - sigma_t * eps) / alpha_t` in VP-SDE).
     Epsilon,
+    /// Variance-preserving velocity `v = alpha_t * eps - sigma_t * x_0` (`x_0 = alpha_t * x - sigma_t * v`).
+    VPrediction,
     /// Direct clean-sample prediction `x_0`.
     Sample,
 }
@@ -472,11 +502,20 @@ fn convert_to_x0(
             .zip(model_output.iter())
             .map(|(&x, &m)| x - s * m)
             .collect(),
+        PredictionKind::VPrediction => {
+            let s2_plus_1 = s * s + 1.0;
+            let inv_sqrt = 1.0 / s2_plus_1.sqrt();
+            latent
+                .iter()
+                .zip(model_output.iter())
+                .map(|(&x, &v)| v * (-s * inv_sqrt) + x / s2_plus_1)
+                .collect()
+        }
         PredictionKind::Sample => model_output.to_vec(),
     }
 }
 
-/// General discrete Euler solver supporting velocity, epsilon, and direct sample predictions.
+/// General discrete Euler solver supporting velocity, epsilon, v-prediction, and sample predictions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Euler {
     pub prediction: PredictionKind,
@@ -517,6 +556,17 @@ impl Euler {
                     *x += m * dt32;
                 }
             }
+            PredictionKind::VPrediction => {
+                let s = sigma_now as f32;
+                let s2_plus_1 = s * s + 1.0;
+                let inv_sqrt = 1.0 / s2_plus_1.sqrt();
+                let dt32 = dt as f32;
+                for (x, &v) in latent.iter_mut().zip(model_output.iter()) {
+                    let pred_x0 = v * (-s * inv_sqrt) + (*x) / s2_plus_1;
+                    let deriv = (*x - pred_x0) / s.max(1e-12);
+                    *x += deriv * dt32;
+                }
+            }
             PredictionKind::Sample => {
                 if sigma_now <= 0.0 {
                     latent.copy_from_slice(model_output);
@@ -532,192 +582,203 @@ impl Euler {
     }
 }
 
-/// Stateful 2nd-order multistep DPM-Solver++(2M) over log-SNR `lambda = -ln(sigma)`.
+/// Stateful 2nd-order multistep DPM-Solver++(2M) supporting deterministic ODE and stochastic
+/// `sde-dpmsolver++` modes (VP-SDE for `Epsilon`/`VPrediction`/`Sample`; rectified-flow for `Velocity`).
 #[derive(Debug, Clone)]
 pub struct DpmPlusPlus2M {
     prediction: PredictionKind,
+    use_sde: bool,
+    karras: bool,
+    lower_order_final: bool,
     prev_x0: Option<Vec<f32>>,
     prev_sigma: Option<f64>,
+    lower_order_nums: usize,
 }
 
 impl Default for DpmPlusPlus2M {
-    fn default() -> Self {
-        Self::new(PredictionKind::Velocity)
-    }
+    fn default() -> Self { Self::new(PredictionKind::Velocity) }
 }
 
 impl DpmPlusPlus2M {
-    pub const fn new(prediction: PredictionKind) -> Self {
-        Self {
-            prediction,
-            prev_x0: None,
-            prev_sigma: None,
+    pub const fn new(prediction: PredictionKind) -> Self { Self::with_options(prediction, false, false) }
+
+    pub const fn with_options(prediction: PredictionKind, use_sde: bool, karras: bool) -> Self {
+        Self { prediction, use_sde, karras, lower_order_final: true, prev_x0: None, prev_sigma: None, lower_order_nums: 0 }
+    }
+
+    #[inline] pub const fn use_sde(&self) -> bool { self.use_sde }
+    #[inline] pub const fn karras(&self) -> bool { self.karras }
+    #[inline] pub const fn lower_order_final(&self) -> bool { self.lower_order_final }
+    pub fn set_lower_order_final(&mut self, enabled: bool) { self.lower_order_final = enabled; }
+    pub fn reset(&mut self) { self.prev_x0 = None; self.prev_sigma = None; self.lower_order_nums = 0; }
+
+    #[inline]
+    fn alpha_sigma_lambda(&self, sigma: f64) -> (f64, f64, f64) {
+        if self.prediction == PredictionKind::Velocity {
+            let s = sigma.clamp(0.0, 1.0);
+            let a = 1.0 - s;
+            let lam = if s <= 0.0 { f64::INFINITY } else if s >= 1.0 { f64::NEG_INFINITY } else { a.ln() - s.ln() };
+            (a, s, lam)
+        } else {
+            let (a, s) = sigma_to_alpha_sigma_t(sigma);
+            (a, s, sigma_to_lambda_vp(sigma))
         }
     }
 
-    pub fn reset(&mut self) {
-        self.prev_x0 = None;
-        self.prev_sigma = None;
+    fn data_prediction(&self, latent: &[f32], model_output: &[f32], sigma: f64) -> Vec<f32> {
+        let (a, s) = sigma_to_alpha_sigma_t(sigma);
+        match self.prediction {
+            PredictionKind::Velocity => latent.iter().zip(model_output).map(|(&x, &v)| (f64::from(x) - sigma * f64::from(v)) as f32).collect(),
+            PredictionKind::Epsilon => latent.iter().zip(model_output).map(|(&x, &e)| ((f64::from(x) - s * f64::from(e)) / a) as f32).collect(),
+            PredictionKind::VPrediction => latent.iter().zip(model_output).map(|(&x, &v)| (a * f64::from(x) - s * f64::from(v)) as f32).collect(),
+            PredictionKind::Sample => model_output.to_vec(),
+        }
     }
 
-    pub fn step(
-        &mut self,
-        latent: &mut [f32],
-        model_output: &[f32],
-        sigma_now: f64,
-        sigma_next: f64,
+    pub fn step(&mut self, latent: &mut [f32], model_output: &[f32], sigma_now: f64, sigma_next: f64) -> Result<()> {
+        self.step_with_noise(latent, model_output, sigma_now, sigma_next, None, false)
+    }
+
+    pub fn step_with_noise(
+        &mut self, latent: &mut [f32], model_output: &[f32],
+        sigma_now: f64, sigma_next: f64, noise: Option<&[f32]>, force_first_order: bool,
     ) -> Result<()> {
         if latent.len() != model_output.len() {
-            return Err(Error::Config(format!(
-                "DpmPlusPlus2M length mismatch: latent={} vs model_output={}",
-                latent.len(),
-                model_output.len()
-            )));
+            return Err(Error::Config("DpmPlusPlus2M length mismatch".into()));
         }
-        let x0 = convert_to_x0(latent, model_output, sigma_now, self.prediction);
+        let x0 = self.data_prediction(latent, model_output, sigma_now);
         if sigma_next <= 0.0 {
             latent.copy_from_slice(&x0);
             self.prev_x0 = Some(x0);
             self.prev_sigma = Some(sigma_now);
+            self.lower_order_nums = (self.lower_order_nums + 1).min(2);
             return Ok(());
         }
-
-        let lam_now = -sigma_now.max(1e-12).ln();
-        let lam_next = -sigma_next.max(1e-12).ln();
-        let h = lam_next - lam_now;
-        let ratio = (sigma_next / sigma_now.max(1e-12)) as f32;
-        let coeff = (1.0 - (-h).exp()) as f32;
-
-        if let (Some(prev_x0), Some(prev_sigma)) = (&self.prev_x0, self.prev_sigma) {
-            let lam_prev = -prev_sigma.max(1e-12).ln();
-            let h_prev = lam_now - lam_prev;
-            let r = if h_prev.abs() > 1e-12 {
-                (h_prev / h) as f32
-            } else {
-                1.0_f32
-            };
-            let inv_2r = 0.5_f32 / r.max(1e-6);
-            for ((x, &d_now), &d_prev) in latent.iter_mut().zip(x0.iter()).zip(prev_x0.iter()) {
-                let d_corr = (1.0 + inv_2r) * d_now - inv_2r * d_prev;
-                *x = ratio * *x + coeff * d_corr;
-            }
+        let (_, sigma_s, lam_s) = self.alpha_sigma_lambda(sigma_now);
+        let (alpha_t, sigma_t, lam_t) = self.alpha_sigma_lambda(sigma_next);
+        let h = lam_t - lam_s;
+        let sde_noise = if self.use_sde {
+            let vn = noise.ok_or_else(|| Error::Config("DpmPlusPlus2M(use_sde=true) requires Gaussian noise".into()))?;
+            if vn.len() != latent.len() { return Err(Error::Config("DpmPlusPlus2M noise length mismatch".into())); }
+            Some(vn)
+        } else { None };
+        let (sample_coeff, x0_scale, noise_coeff) = if self.use_sde {
+            let e2 = if !h.is_finite() { 1.0 } else { -(-2.0 * h).exp_m1() };
+            let decay = if !h.is_finite() { 0.0 } else { (-h).exp() };
+            ((sigma_t / sigma_s.max(1e-12)) * decay, alpha_t * e2, sigma_t * e2.max(0.0).sqrt())
         } else {
-            for (x, &d_now) in latent.iter_mut().zip(x0.iter()) {
-                *x = ratio * *x + coeff * d_now;
-            }
+            let exp_term = if !h.is_finite() { -1.0 } else { (-h).exp_m1() };
+            (sigma_t / sigma_s.max(1e-12), -alpha_t * exp_term, 0.0)
+        };
+        let inv_2r = if !force_first_order && self.lower_order_nums >= 1 && let Some(ps) = self.prev_sigma {
+            let h0 = lam_s - self.alpha_sigma_lambda(ps).2;
+            if h.abs() < 1e-12 || h0.abs() < 1e-12 { None }
+            else if !h0.is_finite() || !h.is_finite() { Some(0.0) }
+            else { Some(0.5 / (h0 / h)) }
+        } else { None };
+        let (curr_c, prev_c) = inv_2r.map_or((x0_scale, 0.0), |k| (x0_scale * (1.0 + k), -x0_scale * k));
+        let prev_slice = inv_2r.and(self.prev_x0.as_deref());
+        for (i, (x, &m0)) in latent.iter_mut().zip(x0.iter()).enumerate() {
+            let m1 = prev_slice.map_or(0.0, |p| f64::from(p[i]));
+            let extra = sde_noise.map_or(0.0, |vn| noise_coeff * f64::from(vn[i]));
+            *x = (sample_coeff * f64::from(*x) + curr_c * f64::from(m0) + prev_c * m1 + extra) as f32;
         }
-
         self.prev_x0 = Some(x0);
         self.prev_sigma = Some(sigma_now);
+        self.lower_order_nums = (self.lower_order_nums + 1).min(2);
         Ok(())
     }
 }
 
-/// Stateful UniPC-bh2 predictor-corrector solver over log-SNR `lambda = -ln(sigma)`.
+/// Stateful rectified-flow UniPC-bh2 predictor-corrector (`order` in `1..=2`), matching
+/// `FlowUniPCMultistepScheduler` / HiDream-O1 `UniPCSampler` bit-for-bit.
 #[derive(Debug, Clone)]
 pub struct UniPc {
     prediction: PredictionKind,
-    prev_x0: Option<Vec<f32>>,
-    prev_sigma: Option<f64>,
-    prev_latent: Option<Vec<f32>>,
+    max_order: usize,
+    outputs: Vec<Vec<f32>>,
+    sigmas: Vec<f64>,
+    last: Option<Vec<f32>>,
+    last_order: usize,
 }
 
 impl Default for UniPc {
-    fn default() -> Self {
-        Self::new(PredictionKind::Velocity)
-    }
+    fn default() -> Self { Self::new(PredictionKind::Velocity) }
 }
 
 impl UniPc {
-    pub const fn new(prediction: PredictionKind) -> Self {
-        Self {
-            prediction,
-            prev_x0: None,
-            prev_sigma: None,
-            prev_latent: None,
+    pub const fn new(prediction: PredictionKind) -> Self { Self::with_order(prediction, 2) }
+    pub const fn with_order(prediction: PredictionKind, order: usize) -> Self {
+        let max_order = if order < 1 { 1 } else if order > 2 { 2 } else { order };
+        Self { prediction, max_order, outputs: Vec::new(), sigmas: Vec::new(), last: None, last_order: 0 }
+    }
+    #[inline] pub const fn order(&self) -> usize { self.max_order }
+    pub fn reset(&mut self) { self.outputs.clear(); self.sigmas.clear(); self.last = None; self.last_order = 0; }
+
+    #[inline]
+    fn flow_lambda(sigma: f64) -> f64 {
+        if sigma <= 0.0 { f64::INFINITY } else if sigma >= 1.0 { f64::NEG_INFINITY } else { (1.0 - sigma).ln() - sigma.ln() }
+    }
+
+    fn coefficients(h: f64, rk: Option<f64>) -> (f64, f64, [f64; 2]) {
+        if !h.is_finite() { return (-1.0, -1.0, [0.5, 0.0]); }
+        let hh = -h;
+        let h_phi_1 = hh.exp_m1();
+        let b_h = h_phi_1;
+        let h_phi_k1 = h_phi_1 / hh - 1.0;
+        let b0 = h_phi_k1 / b_h;
+        match rk {
+            None => (h_phi_1, b_h, [0.5, 0.0]),
+            Some(r) if !r.is_finite() => (h_phi_1, b_h, [0.0, b0]),
+            Some(r) => {
+                let b1 = ((h_phi_k1 / hh - 0.5) * 2.0) / b_h;
+                (h_phi_1, b_h, [(b0 - b1) / (1.0 - r), (b1 - r * b0) / (1.0 - r)])
+            }
         }
     }
 
-    pub fn reset(&mut self) {
-        self.prev_x0 = None;
-        self.prev_sigma = None;
-        self.prev_latent = None;
+    fn update(&self, sigma_t: f64, x: &[f32], order: usize, corrected: Option<&[f32]>) -> Vec<f32> {
+        let len = self.outputs.len();
+        let (m0, sigma_s0) = (&self.outputs[len - 1], self.sigmas[len - 1]);
+        if sigma_t <= 0.0 && corrected.is_none() && order <= 1 { return m0.clone(); }
+        let alpha_t = 1.0 - sigma_t;
+        let lam_s0 = Self::flow_lambda(sigma_s0);
+        let h = Self::flow_lambda(sigma_t) - lam_s0;
+        let rk_prev = (order >= 2 && len >= 2)
+            .then(|| ((Self::flow_lambda(self.sigmas[len - 2]) - lam_s0) / h, self.outputs[len - 2].as_slice()));
+        let (h_phi_1, b_h, rhos) = Self::coefficients(h, rk_prev.map(|(rk, _)| rk));
+        let (xs, ms, bs) = ((sigma_t / sigma_s0) as f32, (alpha_t * h_phi_1) as f32, (alpha_t * b_h) as f32);
+        let (prev_w, corr_w, prev_sl) = match (corrected, rk_prev) {
+            (None, Some((rk, prev))) => (if rk.is_finite() { (0.5 / rk) as f32 } else { 0.0 }, 0.0_f32, Some(prev)),
+            (None, None) => (0.0, 0.0, None),
+            (Some(_), Some((rk, prev))) => (if rk.is_finite() { (rhos[0] / rk) as f32 } else { 0.0 }, rhos[1] as f32, Some(prev)),
+            (Some(_), None) => (0.0, rhos[0] as f32, None),
+        };
+        (0..x.len()).map(|i| {
+            let base = xs * x[i] - ms * m0[i];
+            let res = prev_sl.map_or(0.0, |p| prev_w * (p[i] - m0[i]))
+                + corrected.map_or(0.0, |c| corr_w * (c[i] - m0[i]));
+            base - bs * res
+        }).collect()
     }
 
-    pub fn step(
-        &mut self,
-        latent: &mut [f32],
-        model_output: &[f32],
-        sigma_now: f64,
-        sigma_next: f64,
-    ) -> Result<()> {
+    pub fn step(&mut self, latent: &mut [f32], model_output: &[f32], sigma_now: f64, sigma_next: f64) -> Result<()> {
         if latent.len() != model_output.len() {
-            return Err(Error::Config(format!(
-                "UniPc length mismatch: latent={} vs model_output={}",
-                latent.len(),
-                model_output.len()
-            )));
+            return Err(Error::Config("UniPc length mismatch".into()));
         }
         let x0 = convert_to_x0(latent, model_output, sigma_now, self.prediction);
-
-        // Optional UniC corrector pass on the incoming state when a previous step exists.
-        if let (Some(prev_x0), Some(prev_sigma), Some(prev_x)) =
-            (&self.prev_x0, self.prev_sigma, &self.prev_latent)
-            && sigma_now > 0.0
-        {
-            let h_prev = (-sigma_now.max(1e-12).ln()) - (-prev_sigma.max(1e-12).ln());
-            let phi1 = (-h_prev).exp() - 1.0;
-            let b_corr = (-0.5 * phi1) as f32;
-            let ratio_prev = (sigma_now / prev_sigma.max(1e-12)) as f32;
-            let coeff_prev = (1.0 - (-h_prev).exp()) as f32;
-            for (((x, &px), &d0), &d1) in latent
-                .iter_mut()
-                .zip(prev_x.iter())
-                .zip(prev_x0.iter())
-                .zip(x0.iter())
-            {
-                let pred_base = ratio_prev * px + coeff_prev * d0;
-                *x = pred_base + b_corr * (d1 - d0);
-            }
-        }
-
-        if sigma_next <= 0.0 {
-            latent.copy_from_slice(&x0);
-            self.prev_x0 = Some(x0);
-            self.prev_sigma = Some(sigma_now);
-            self.prev_latent = Some(latent.to_vec());
-            return Ok(());
-        }
-
-        let current_snapshot = latent.to_vec();
-        let lam_now = -sigma_now.max(1e-12).ln();
-        let lam_next = -sigma_next.max(1e-12).ln();
-        let h = lam_next - lam_now;
-        let ratio = (sigma_next / sigma_now.max(1e-12)) as f32;
-        let coeff = (1.0 - (-h).exp()) as f32;
-
-        // UniP predictor pass (bh2 when previous step available, bh1 on step 0).
-        if let (Some(prev_x0), Some(prev_sigma)) = (&self.prev_x0, self.prev_sigma) {
-            let h_prev = lam_now - (-prev_sigma.max(1e-12).ln());
-            let r = if h_prev.abs() > 1e-12 {
-                (h_prev / h) as f32
-            } else {
-                1.0_f32
-            };
-            let b_p = 0.5_f32 / r.max(1e-6);
-            for ((x, &d_now), &d_prev) in latent.iter_mut().zip(x0.iter()).zip(prev_x0.iter()) {
-                let d_eff = d_now + b_p * (d_now - d_prev);
-                *x = ratio * *x + coeff * d_eff;
-            }
+        let current = if !self.outputs.is_empty() && let Some(ref last) = self.last {
+            self.update(sigma_now, last, self.last_order, Some(&x0))
         } else {
-            for (x, &d_now) in latent.iter_mut().zip(x0.iter()) {
-                *x = ratio * *x + coeff * d_now;
-            }
-        }
-
-        self.prev_x0 = Some(x0);
-        self.prev_sigma = Some(sigma_now);
-        self.prev_latent = Some(current_snapshot);
+            latent.to_vec()
+        };
+        if self.outputs.len() >= 2 { self.outputs.remove(0); self.sigmas.remove(0); }
+        self.outputs.push(x0);
+        self.sigmas.push(sigma_now);
+        let eff_order = if sigma_next <= 0.0 { 1 } else { self.max_order.min(self.outputs.len()) };
+        self.last_order = eff_order;
+        self.last = Some(current.clone());
+        latent.copy_from_slice(&self.update(sigma_next, &current, eff_order, None));
         Ok(())
     }
 }
@@ -751,6 +812,13 @@ pub fn cfg_blend_slice_f32(args: CfgArgs<'_, [f32]>, out: &mut [f32]) -> Result<
         out[i] = args.uncond[i] + args.scale * (args.cond[i] - args.uncond[i]);
     }
     Ok(())
+}
+
+/// Canonical alias for [`cfg_blend_slice_f32`]: strict-FP32 CFG blend
+/// `out[i] = uncond[i] + scale * (cond[i] - uncond[i])`.
+#[inline]
+pub fn cfg_blend_f32(args: CfgArgs<'_, [f32]>, out: &mut [f32]) -> Result<()> {
+    cfg_blend_slice_f32(args, out)
 }
 
 /// Device-resident CFG blend (`uncond + scale * (cond - uncond)`) supporting **both `DType::F32`
@@ -1044,6 +1112,17 @@ pub fn sinusoidal_timestep_embedding_f32<T: Copy + Into<f64>>(
     }
 
     Ok(out)
+}
+
+/// Canonical alias for [`sinusoidal_timestep_embedding_f32`]: Diffusers-style cos-first
+/// (`[cos; sin]`) sinusoidal timestep embeddings as `Vec<f32>`.
+#[inline]
+pub fn sinusoidal_timestep_embedding<T: Copy + Into<f64>>(
+    values: &[T],
+    dim: usize,
+    cfg: SinusoidalTimestepConfig,
+) -> Result<Vec<f32>> {
+    sinusoidal_timestep_embedding_f32(values, dim, cfg)
 }
 
 /// Compute Diffusers-style cos-first (`[cos; sin]`) sinusoidal timestep embeddings encoded directly
