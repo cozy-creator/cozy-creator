@@ -31,7 +31,7 @@ use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen_media::image::{
     ImageOutputFormat, decode_image_file_rgb, encode_image_rgba, encode_png_rgba,
     encode_webp_rgba, rgb8_to_rgba8,
@@ -269,21 +269,7 @@ impl BiRefNetPlugin {
         })?;
         let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
-        let mut local_session: Option<Box<dyn ModelSession>> = None;
-        if ctx.session_mut().is_none() {
-            let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            local_session = Some(sess);
-        }
-        let session_ref: &mut BiRefNetSession = match local_session.as_deref_mut() {
-            Some(s) => s.as_any_mut().downcast_mut::<BiRefNetSession>(),
-            None => ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<BiRefNetSession>()),
-        }
-        .ok_or_else(|| {
-            ModelError::Execution("birefnet session missing or type mismatch".into())
-        })?;
-
+        let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
         let alpha = session_ref.model.predict_alpha(&session_ref.step_ctx, &rgb_img)?;
         let peak_vram_bytes = session_ref
             .step_ctx
@@ -425,17 +411,8 @@ impl ModelPlugin for BiRefNetPlugin {
 
         #[cfg(feature = "cuda")]
         {
-            let base_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(ckpt),
-                &comp.name,
-                QuantPolicy::force_bf16(),
-            )?;
-            let loader = if key_prefix.is_empty() {
-                base_loader
-            } else {
-                base_loader.pp(key_prefix.trim_end_matches('.'))
-            };
+            let loader = open_component_loader(&engine, ckpt, &comp.name, QuantPolicy::force_bf16())?
+                .pp(&key_prefix);
             let model = BiRefNet::from_loader(&loader, cfg)?;
             Ok(Box::new(BiRefNetSession::from_model(engine, model)?))
         }

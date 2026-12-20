@@ -39,7 +39,7 @@ use strassen_model::{
     Result, RunCtx, WeightSlots,
 };
 #[cfg(feature = "cuda")]
-use tensorfs::store::Checkpoint;
+use strassen_model::load_checkpoint_tokenizer;
 
 #[cfg(feature = "cuda")]
 use crate::config::{HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME};
@@ -619,10 +619,7 @@ impl HiDreamO1Plugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
+        ctx.ensure_session::<HiDreamO1Session>(self)?;
 
         let mut placed_refs = Vec::with_capacity(req.pictures.len());
         let mut bound_refs = Vec::with_capacity(req.pictures.len());
@@ -654,12 +651,7 @@ impl HiDreamO1Plugin {
         let noise_source = self.noise_source;
 
         {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<HiDreamO1Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a HiDreamO1Session".into())
-                })?;
+            let sess = ctx.session_as_mut::<HiDreamO1Session>()?;
             let resolved_lane = quant_policy.resolve_lane("", sess.pipeline.dit_lane(), engine.arch());
             let mut attn_policy = AttentionPolicy::from_table_for_lane(
                 ModelWorkload::ImageDit,
@@ -802,7 +794,9 @@ impl ModelPlugin for HiDreamO1Plugin {
         {
             #[cfg(feature = "cuda")]
             {
-                let tokenizer = load_checkpoint_tokenizer(ckpt, weights)?;
+                let tokenizer = load_checkpoint_tokenizer(
+                    ckpt, weights, HIDREAM_O1_COMPONENT_NAME, Some(HIDREAM_O1_BOI_TOKEN),
+                )?;
                 let quant_policy = weights
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
@@ -1003,40 +997,6 @@ fn filter_non_image_references(refs_val: &mut Value) {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn load_checkpoint_tokenizer(
-    checkpoint: &Checkpoint,
-    weights: &WeightSlots,
-) -> Result<Arc<Tokenizer>> {
-    if let Some(tok) = weights.resource::<Tokenizer>("tokenizer")
-        && tok.token_to_id(HIDREAM_O1_BOI_TOKEN).is_some()
-    {
-        return Ok(tok);
-    }
-    if let Some(comp) = checkpoint.header().component(HIDREAM_O1_COMPONENT_NAME) {
-        for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Ok(Arc::new(tok));
-            }
-        }
-    }
-    for comp in checkpoint.components() {
-        for asset_name in comp.assets.keys() {
-            if (asset_name == "tokenizer.json" || asset_name.ends_with("/tokenizer.json"))
-                && let Ok(bytes) = checkpoint.asset(&comp.name, asset_name)
-                && let Ok(tok) = Tokenizer::from_json_bytes(&bytes)
-            {
-                return Ok(Arc::new(tok));
-            }
-        }
-    }
-    Err(ModelError::Weights(format!(
-        "HiDream-O1 checkpoint is missing embedded `tokenizer.json` asset (requiring {HIDREAM_O1_BOI_TOKEN})"
-    )))
-}
 
 fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
     let resolved = media.resolved().ok_or_else(|| {

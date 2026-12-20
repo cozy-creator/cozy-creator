@@ -40,7 +40,7 @@ use strassen::engine::Engine;
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb, encode_image_rgb};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
@@ -1234,20 +1234,7 @@ impl FaceIdentityPlugin {
                     },
                 )
             } else {
-                let mut local_session: Option<Box<dyn ModelSession>> = None;
-                if ctx.session_mut().is_none() {
-                    let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-                    local_session = Some(sess);
-                }
-                let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
-                    Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
-                    None => ctx
-                        .session_mut()
-                        .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
-                }
-                .ok_or_else(|| {
-                    ModelError::Execution("face-identity session missing or type mismatch".into())
-                })?;
+                let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
                 let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
                 let cfg = req.augment_config();
                 let aug = augment_reference_rgb_with_face_crops(
@@ -1330,20 +1317,7 @@ impl FaceIdentityPlugin {
                 },
             )
         } else {
-            let mut local_session: Option<Box<dyn ModelSession>> = None;
-            if ctx.session_mut().is_none() {
-                let sess = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-                local_session = Some(sess);
-            }
-            let session_ref: &mut FaceIdentitySession = match local_session.as_deref_mut() {
-                Some(s) => s.as_any_mut().downcast_mut::<FaceIdentitySession>(),
-                None => ctx
-                    .session_mut()
-                    .and_then(|s| s.as_any_mut().downcast_mut::<FaceIdentitySession>()),
-            }
-            .ok_or_else(|| {
-                ModelError::Execution("face-identity session missing or type mismatch".into())
-            })?;
+            let session_ref = ctx.ensure_session::<FaceIdentitySession>(self)?;
             let peak = session_ref.engine.mem_info().map_or(0, |(used, _)| used);
             let post = session_ref
                 .models
@@ -1452,33 +1426,17 @@ impl ModelPlugin for FaceIdentityPlugin {
                 ));
             };
             let quant_policy = QuantPolicy::force_bf16();
-            let det_base = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(&det_slot.checkpoint),
-                &det_slot.component_name,
-                quant_policy.clone(),
-            )?;
-            let det_loader = if det_slot.key_prefix.is_empty() {
-                det_base
-            } else {
-                det_base.pp(det_slot.key_prefix.trim_end_matches('.'))
-            };
+            let det_loader = open_component_loader(
+                &engine, &det_slot.checkpoint, &det_slot.component_name, quant_policy.clone(),
+            )?.pp(&det_slot.key_prefix);
             let yunet = YuNet::from_loader(&det_loader, det_slot.config.clone())
                 .map_err(|e| ModelError::Weights(format!("Failed to load face detector weights: {e}")))?;
             let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
 
             let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
-                let emb_base = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&emb_slot.checkpoint),
-                    &emb_slot.component_name,
-                    quant_policy.clone(),
-                )?;
-                let emb_loader = if emb_slot.key_prefix.is_empty() {
-                    emb_base
-                } else {
-                    emb_base.pp(emb_slot.key_prefix.trim_end_matches('.'))
-                };
+                let emb_loader = open_component_loader(
+                    &engine, &emb_slot.checkpoint, &emb_slot.component_name, quant_policy.clone(),
+                )?.pp(&emb_slot.key_prefix);
                 let net = ArcFaceResNet::from_loader(&emb_loader, emb_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face embedder weights: {e}"))
@@ -1489,17 +1447,9 @@ impl ModelPlugin for FaceIdentityPlugin {
             };
 
             let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
-                let swp_base = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&swp_slot.checkpoint),
-                    &swp_slot.component_name,
-                    quant_policy,
-                )?;
-                let swp_loader = if swp_slot.key_prefix.is_empty() {
-                    swp_base
-                } else {
-                    swp_base.pp(swp_slot.key_prefix.trim_end_matches('.'))
-                };
+                let swp_loader = open_component_loader(
+                    &engine, &swp_slot.checkpoint, &swp_slot.component_name, quant_policy,
+                )?.pp(&swp_slot.key_prefix);
                 let net = AdaInSwapperNet::from_loader(&swp_loader, swp_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face swapper weights: {e}"))
