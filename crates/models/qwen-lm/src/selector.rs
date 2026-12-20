@@ -107,10 +107,11 @@ pub enum TargetPlatform {
 pub struct ExecutionImpl {
     pub mode: crate::DecodeStepMode,
     pub kv_dtype: crate::KvDType,
+    pub checkpoint_has_mtp: bool,
 }
 
 impl ExecutionImpl {
-    fn axes(self) -> (u8, usize, i32) {
+    fn axes(self) -> (u8, usize, i32, bool) {
         let mode = match self.mode {
             crate::DecodeStepMode::SingleStepOverlap => 0,
             crate::DecodeStepMode::HostSyncMtp { .. } => 1,
@@ -120,6 +121,7 @@ impl ExecutionImpl {
             mode,
             self.mode.draft_len(),
             self.kv_dtype.ggml_type().as_raw(),
+            self.checkpoint_has_mtp,
         )
     }
 }
@@ -138,7 +140,7 @@ pub struct QualificationKey {
 }
 
 impl QualificationKey {
-    fn axes(&self) -> (&str, &str, &str, TargetPlatform, &str, (u8, usize, i32)) {
+    fn axes(&self) -> (&str, &str, &str, TargetPlatform, &str, (u8, usize, i32, bool)) {
         (
             &self.model_revision,
             &self.weight_encoding,
@@ -176,7 +178,7 @@ impl PartialOrd for QualificationKey {
     }
 }
 
-/// Stock llama.cpp with MTP, measured on the same checkpoint and hardware.
+/// Stock llama.cpp using MTP whenever the checkpoint has a draft head.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StockBaseline {
@@ -259,20 +261,25 @@ pub struct D3QualificationProof {
 impl D3QualificationProof {
     pub fn meets_d3_cutover_gate(&self) -> bool {
         let stock = &self.baseline;
+        let implementation = stock.key.execution_impl;
+        let mtp_matches = if implementation.checkpoint_has_mtp {
+            stock.mtp_enabled && self.verify_width > 1
+                && stock.key.memory_regime.allows_mtp() && self.mtp_greedy_parity_verified
+        } else {
+            !stock.mtp_enabled && implementation.mode == crate::DecodeStepMode::SingleStepOverlap
+                && self.verify_width == 1
+        };
         stock.key.supported()
             && include_str!("../../../llm/llama.pin")
                 .lines()
                 .any(|line| line.strip_prefix("commit=") == Some(stock.llama_commit.as_str()))
-            && stock.mtp_enabled
-            && self.verify_width == stock.key.execution_impl.mode.draft_len() + 1
-            && self.verify_width > 1 && stock.key.memory_regime.allows_mtp()
+            && mtp_matches && self.verify_width == implementation.mode.draft_len() + 1
             && self
                 .ctx_1k
                 .passes(1024, &stock.ctx_1k, self.verify_width)
             && self
                 .ctx_16k
                 .passes(16384, &stock.ctx_16k, self.verify_width)
-            && self.mtp_greedy_parity_verified
             && self.boundary_parity_verified
             && self.json_grammar_verified
             && self.vram_cap_verified
@@ -321,7 +328,7 @@ impl NativeLlmSelector {
                 LlmBackendChoice::CozyLlamaFallback
             },
             memory_regime: key.memory_regime,
-            mtp_allowed: key.memory_regime.allows_mtp(),
+            mtp_allowed: key.execution_impl.checkpoint_has_mtp && key.memory_regime.allows_mtp(),
             meets_d3_gate,
             rationale: proof.map_or_else(
                 || "No matching verified D3 evidence".to_owned(),

@@ -4334,7 +4334,7 @@ fn d3_key() -> crate::QualificationKey {
         gpu_arch: "Sm120".into(),
         os: crate::TargetPlatform::LinuxCuda,
         memory_regime: crate::MemoryRegime::Resident,
-        execution_impl: crate::selector::ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 1 }, kv_dtype: crate::KvDType::F16 },
+        execution_impl: crate::selector::ExecutionImpl { mode: crate::DecodeStepMode::HostSyncMtp { draft_len: 1 }, kv_dtype: crate::KvDType::F16, checkpoint_has_mtp: true },
     }
 }
 
@@ -4401,6 +4401,23 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     }
     assert_eq!(selector.record_qualification_proof(&key, proof.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
     assert!(selector.select(&key).meets_d3_gate);
+    let mut dense = proof.clone();
+    dense.baseline.mtp_enabled = false;
+    dense.baseline.key.execution_impl.mode = crate::DecodeStepMode::SingleStepOverlap;
+    dense.verify_width = 1;
+    dense.mtp_greedy_parity_verified = false;
+    for ctx in [&mut dense.ctx_1k, &mut dense.ctx_16k] {
+        ctx.graph_replays_by_width = [(1, 2)].into();
+        ctx.timed_replays_by_width = [(1, 1)].into();
+    }
+    assert!(!dense.meets_d3_cutover_gate(), "turning off an available head must not qualify");
+    dense.baseline.key.execution_impl.checkpoint_has_mtp = false;
+    assert!(dense.meets_d3_cutover_gate(), "no-head dense model must be eligible");
+    let dense_key = dense.baseline.key.clone();
+    selector.record_qualification_proof(&dense_key, dense.clone()).unwrap();
+    assert!(selector.select(&dense_key).meets_d3_gate);
+    dense.baseline.mtp_enabled = true;
+    assert!(!dense.meets_d3_cutover_gate());
     for different in [
         QualificationKey { model_revision: "Qwen3-8B@rev2".into(), ..key.clone() },
         QualificationKey { weight_encoding: "q4_k_m".into(), ..key.clone() },

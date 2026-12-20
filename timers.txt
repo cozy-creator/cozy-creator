@@ -221,6 +221,7 @@ crates/llm/src/qwen_vlm_app.rs | run_media_tool_bounded#2 | recv_timeout | 2s | 
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during striped attention QKV staging
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped#2 | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during host-staged striped attention
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped#3 | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during device-staged striped attention
+crates/models/qwen-lm/src/bin/qwen_bench.rs | VramSamples::start | recv_timeout | 5ms | n | sample device VRAM usage during load and decode
 crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TERM-to-KILL / D-state stillness window after deciding to end scope
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)
