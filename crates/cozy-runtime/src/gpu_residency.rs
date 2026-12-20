@@ -675,22 +675,50 @@ impl NodeGpuResidency {
 // Direct `varena::GpuMemoryManager` VRAM query & reclaim helpers
 // ---------------------------------------------------------------------------
 
-/// Cap-aware effective free VRAM calculation.
+/// Cap-aware local effective free VRAM calculation:
+/// bounded by BOTH the local software cap (`cap.saturating_sub(local_used_bytes)`) AND actual
+/// physical free VRAM on the device (`physical_free`).
+///
+/// Foreign processes' VRAM usage reduces `physical_free`, NEVER the local software cap allowance
+/// (`cap - local_used_bytes`). For example, on a 24 GiB GPU with 8 GiB foreign usage, 1 GiB local
+/// usage (`physical_free = 15 GiB`), and a 6 GiB local cap, local headroom is
+/// `min(6 - 1, 15) = 5 GiB` (never `0`).
 pub(crate) fn effective_free_vram_bytes(
     physical_free: u64,
     physical_total: u64,
     software_cap_bytes: Option<u64>,
-    fallback_used_bytes: u64,
+    local_used_bytes: u64,
 ) -> u64 {
+    let _ = physical_total;
     let Some(cap) = software_cap_bytes.filter(|&c| c > 0) else {
         return physical_free;
     };
-    let used_on_device = if physical_total > 0 {
-        physical_total.saturating_sub(physical_free)
-    } else {
-        fallback_used_bytes
-    };
-    physical_free.min(cap.saturating_sub(used_on_device))
+    let local_cap_remaining = cap.saturating_sub(local_used_bytes);
+    physical_free.min(local_cap_remaining)
+}
+
+/// Resolve cap-aware local headroom on a device: lets an open [`varena::GpuMemoryManager`]
+/// determine local headroom authoritatively (`mgr.free_bytes()`, which bounds by both
+/// `cap - local_used` and live physical free), falling back to [`effective_free_vram_bytes`]
+/// only when no manager is open on that device.
+#[cfg(feature = "cuda")]
+#[allow(dead_code)]
+pub(crate) fn local_free_vram_bytes_with_manager(
+    mgr: Option<&varena::GpuMemoryManager>,
+    physical_free: u64,
+    physical_total: u64,
+    software_cap_bytes: Option<u64>,
+    local_used_bytes: u64,
+) -> u64 {
+    if let Some(mgr) = mgr {
+        return mgr.free_bytes() as u64;
+    }
+    effective_free_vram_bytes(
+        physical_free,
+        physical_total,
+        software_cap_bytes,
+        local_used_bytes,
+    )
 }
 
 /// Query cap-aware free GPU VRAM bytes on `gpu_id` (`min(driver_free, cap_remaining)`):
@@ -707,46 +735,128 @@ pub(crate) fn query_cuda_free_vram_bytes(gpu_id: i32) -> Option<u64> {
     varena::device_free_bytes(gpu_id)
 }
 
-/// Rung-1 zero-sync fast trim on `gpu_id`: polls already-completed 2 MiB `PersistentPool` slabs
-/// and invokes `ZeroCost` hooks (`cuDeviceGraphMemTrim`) — ZERO `ctx_synchronize()`, NEVER
-/// evicting resident weights or warm cuDNN/LoRA caches (`var-048`).
-pub(crate) fn trim_gpu_fast(gpu_id: i32) -> u64 {
+/// Ensure at least `min_free_bytes` are free on `mgr`, propagating `varena::Error` separately
+/// from a successful `Ok(0)` no-op when headroom is already sufficient (`var-048`).
+#[cfg(feature = "cuda")]
+pub(crate) fn ensure_free_vram_on_manager(
+    mgr: &varena::GpuMemoryManager,
+    min_free_bytes: u64,
+) -> varena::Result<u64> {
+    let target = usize::try_from(min_free_bytes).unwrap_or(usize::MAX);
+    mgr.ensure_free_vram(target).map(|freed| freed as u64)
+}
+
+/// Shortfall-bounded 4-rung reclaim on `mgr`, propagating `varena::Error` separately from a
+/// successful `Ok(0)` no-op (`var-048`).
+#[cfg(feature = "cuda")]
+pub(crate) fn reclaim_shortfall_on_manager(
+    mgr: &varena::GpuMemoryManager,
+    shortfall_bytes: u64,
+) -> varena::Result<u64> {
+    if shortfall_bytes == 0 {
+        return mgr.trim_fast().map(|freed| freed as u64);
+    }
+    let gran = mgr.granularity().max(1);
+    let raw = usize::try_from(shortfall_bytes).unwrap_or_else(|_| mgr.tracked_resident_bytes());
+    let rem = raw % gran;
+    let aligned = if rem == 0 {
+        raw
+    } else {
+        raw.saturating_add(gran - rem)
+    };
+    mgr.reclaim(aligned).map(|r| r.reclaimed_bytes as u64)
+}
+
+/// Fallible Rung-1 zero-sync fast trim on `gpu_id`, propagating `varena::Error` separately from
+/// a successful `Ok(0)` no-op (`var-048`).
+pub(crate) fn try_trim_gpu_fast(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
     {
         if gpu_id < 0 {
-            return 0;
+            return Ok(0);
         }
-        varena::GpuMemoryManager::get(gpu_id)
-            .and_then(|m| m.trim_fast().ok())
-            .unwrap_or(0) as u64
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return Ok(0);
+        };
+        mgr.trim_fast().map(|freed| freed as u64)
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = gpu_id;
-        0
+        Ok(0)
     }
+}
+
+/// Rung-1 zero-sync fast trim on `gpu_id`: polls already-completed 2 MiB `PersistentPool` slabs
+/// and invokes `ZeroCost` hooks (`cuDeviceGraphMemTrim`) — ZERO `ctx_synchronize()`, NEVER
+/// evicting resident weights or warm cuDNN/LoRA caches (`var-048`).
+pub(crate) fn trim_gpu_fast(gpu_id: i32) -> u64 {
+    match try_trim_gpu_fast(gpu_id) {
+        Ok(freed) => freed,
+        Err(err) => {
+            tracing::warn!(gpu_id, error = %err, "varena trim_fast failed");
+            0
+        }
+    }
+}
+
+/// Fallible `ensure_free_vram` on `gpu_id` via `varena::GpuMemoryManager`, strictly obeying
+/// `vram_cap_bytes` (`min(driver_free, cap_remaining)`) and propagating `varena::Error`
+/// separately from a successful `Ok(0)` no-op (`var-048`).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn try_ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> varena::Result<u64> {
+    #[cfg(feature = "cuda")]
+    {
+        if gpu_id < 0 {
+            return Ok(0);
+        }
+        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
+            return Ok(0);
+        };
+        ensure_free_vram_on_manager(&mgr, min_free_bytes)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (gpu_id, min_free_bytes);
+        Ok(0)
+    }
+}
+
+/// Run a fallible reclaim action across every target GPU in `devices`, summing reclaimed bytes on
+/// success and propagating the first `varena::Error` instead of collapsing errors into `Ok(0)`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn try_ensure_free_vram_across_devices_with(
+    devices: &[i32],
+    min_free_bytes: u64,
+    mut ensure_on_device: impl FnMut(i32, u64) -> varena::Result<u64>,
+) -> varena::Result<u64> {
+    let mut total_freed = 0u64;
+    for &gpu_id in devices {
+        let freed = ensure_on_device(gpu_id, min_free_bytes)?;
+        total_freed = total_freed.saturating_add(freed);
+    }
+    Ok(total_freed)
 }
 
 /// Ensure at least `min_free_bytes` are free on `gpu_id` via `varena::GpuMemoryManager`, strictly
 /// obeying `vram_cap_bytes` (`min(driver_free, cap_remaining)`) and reclaiming ONLY the exact
 /// aligned shortfall needed (`var-048`).
+///
+/// Compatibility wrapper for callers expecting `u64`; prefer [`try_ensure_free_vram`] to handle
+/// `varena::Error` separately from a successful `Ok(0)` no-op.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub(crate) fn ensure_free_vram(gpu_id: i32, min_free_bytes: u64) -> u64 {
-    #[cfg(feature = "cuda")]
-    {
-        if gpu_id < 0 {
-            return 0;
+    match try_ensure_free_vram(gpu_id, min_free_bytes) {
+        Ok(freed) => freed,
+        Err(err) => {
+            tracing::warn!(
+                gpu_id,
+                min_free_mib = min_free_bytes >> 20,
+                error = %err,
+                "varena ensure_free_vram failed"
+            );
+            0
         }
-        let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
-            return 0;
-        };
-        let target = usize::try_from(min_free_bytes).unwrap_or(usize::MAX);
-        mgr.ensure_free_vram(target).unwrap_or(0) as u64
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        let _ = (gpu_id, min_free_bytes);
-        0
     }
 }
 
@@ -765,70 +875,75 @@ pub(crate) fn reclaim_after_eviction(gpu_id: i32) -> u64 {
     }
 }
 
-/// Shortfall-bounded 4-rung reclaim on `gpu_id`: runs Rung-1 zero-sync `trim_fast()` when
-/// `shortfall_bytes == 0`, otherwise asks `varena::GpuMemoryManager::reclaim(aligned)` for ONLY
-/// the exact aligned shortfall needed (never `usize::MAX`, `var-048`).
-#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn reclaim_device_shortfall(gpu_id: i32, shortfall_bytes: u64) -> u64 {
+/// Fallible shortfall-bounded 4-rung reclaim on `gpu_id`: runs Rung-1 zero-sync `trim_fast()`
+/// when `shortfall_bytes == 0`, otherwise asks `varena::GpuMemoryManager::reclaim(aligned)` for
+/// ONLY the exact aligned shortfall needed (never `usize::MAX`, `var-048`), propagating
+/// `varena::Error` separately from a successful `Ok(0)` no-op.
+#[cfg_attr(
+    not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))),
+    allow(dead_code)
+)]
+pub(crate) fn try_reclaim_device_shortfall(
+    gpu_id: i32,
+    shortfall_bytes: u64,
+) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
     {
         if gpu_id < 0 {
-            return 0;
+            return Ok(0);
         }
         let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
-            return 0;
+            return Ok(0);
         };
-        if shortfall_bytes == 0 {
-            return mgr.trim_fast().unwrap_or(0) as u64;
-        }
-        let gran = mgr.granularity().max(1);
-        let raw = usize::try_from(shortfall_bytes).unwrap_or_else(|_| mgr.tracked_resident_bytes());
-        let rem = raw % gran;
-        let aligned = if rem == 0 {
-            raw
-        } else {
-            raw.saturating_add(gran - rem)
-        };
-        mgr.reclaim(aligned)
-            .map_or(0, |r| r.reclaimed_bytes as u64)
+        reclaim_shortfall_on_manager(&mgr, shortfall_bytes)
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (gpu_id, shortfall_bytes);
-        0
+        Ok(0)
     }
 }
 
-/// Bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a blind
-/// `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
+/// Fallible bounded idle reclaim on `gpu_id` for explicit unload/quiesce paths without issuing a
+/// blind `reclaim(usize::MAX)` sweep that smashes cuDNN workspaces and `StepGraph` generations:
 /// 1. Runs Rung-1 zero-sync `trim_fast()` (completed `PersistentPool` frees + graph mempool).
 /// 2. If unpinned resident weight bytes remain, runs shortfall-bounded `reclaim(unpinned_weights)`
 ///    so Rung 2 evicts only idle unpinned weights without needlessly reaching Rung 3's cuDNN hook.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
+pub(crate) fn try_reclaim_device_vram(gpu_id: i32) -> varena::Result<u64> {
     #[cfg(feature = "cuda")]
     {
         if gpu_id < 0 {
-            return 0;
+            return Ok(0);
         }
         let Some(mgr) = varena::GpuMemoryManager::get(gpu_id) else {
-            return 0;
+            return Ok(0);
         };
-        let mut freed = mgr.trim_fast().unwrap_or(0) as u64;
+        let mut freed = mgr.trim_fast()? as u64;
         let st = mgr.stats();
         let unpinned_weights = st.weight_resident_bytes.saturating_sub(st.pinned_bytes);
         if unpinned_weights > 0 {
-            freed = freed.saturating_add(
-                mgr.reclaim(unpinned_weights)
-                    .map_or(0, |r| r.reclaimed_bytes as u64),
-            );
+            let report = mgr.reclaim(unpinned_weights)?;
+            freed = freed.saturating_add(report.reclaimed_bytes as u64);
         }
-        freed
+        Ok(freed)
     }
     #[cfg(not(feature = "cuda"))]
     {
         let _ = gpu_id;
-        0
+        Ok(0)
+    }
+}
+
+/// Compatibility wrapper for [`try_reclaim_device_vram`] logging any `varena::Error`.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn reclaim_device_vram(gpu_id: i32) -> u64 {
+    match try_reclaim_device_vram(gpu_id) {
+        Ok(freed) => freed,
+        Err(err) => {
+            tracing::warn!(gpu_id, error = %err, "varena idle reclaim failed");
+            0
+        }
     }
 }
 
@@ -853,7 +968,14 @@ pub(crate) fn ensure_cuda_peer_headroom_for_llm_spawn(
 ) {
     let total_vram = varena::query_nvml_total_bytes(gpu_id).unwrap_or(0);
     let headroom = compute_headroom(total_vram);
-    let _ = ensure_free_vram(gpu_id, headroom);
+    if let Err(err) = try_ensure_free_vram(gpu_id, headroom) {
+        tracing::warn!(
+            gpu_id,
+            headroom_mib = headroom >> 20,
+            error = %err,
+            "varena ensure_free_vram failed before cozy-llama spawn"
+        );
+    }
 }
 
 /// Thin per-GPU probe/reclaimer for `llm_client` backed directly by `varena::GpuMemoryManager`.
@@ -890,8 +1012,11 @@ impl CudaDeviceVramReclaimer {
         freed
     }
 
-    pub(crate) fn reclaim_device_shortfall_bytes(&self, shortfall_bytes: u64) -> u64 {
-        reclaim_device_shortfall(self.gpu_id, shortfall_bytes)
+    pub(crate) fn try_reclaim_device_shortfall_bytes(
+        &self,
+        shortfall_bytes: u64,
+    ) -> varena::Result<u64> {
+        try_reclaim_device_shortfall(self.gpu_id, shortfall_bytes)
     }
 }
 
@@ -988,6 +1113,268 @@ mod tests {
         assert_eq!(
             dev.snapshot().accounted_free_vram_bytes,
             24 * GIB - DEFAULT_DRIVER_OVERHEAD_BYTES
+        );
+    }
+
+    #[test]
+    fn local_headroom_excludes_foreign_usage_from_local_cap_and_avoids_eviction() {
+        // Codex credit_probe.rs scenario: 24 GiB physical GPU, 8 GiB foreign usage, 1 GiB local
+        // usage -> 15 GiB physical free, 6 GiB local cap -> MUST report 5 GiB available (NOT 0!).
+        let local_free = effective_free_vram_bytes(15 * GIB, 24 * GIB, Some(6 * GIB), 1 * GIB);
+        assert_eq!(
+            local_free,
+            5 * GIB,
+            "local cap headroom must be min(local_cap - local_used, physical_free) = 5 GiB"
+        );
+
+        // Fitting 4 GiB warm request (and 2 GiB request) sees sufficient headroom -> ZERO evictions.
+        let mut evicted_llm = false;
+        let mut evicted_follower = false;
+        let mut evicted_vae = false;
+        let required_warm = 4 * GIB;
+        if local_free < required_warm {
+            evicted_llm = true;
+            evicted_follower = true;
+            evicted_vae = true;
+        }
+        assert!(
+            !evicted_llm && !evicted_follower && !evicted_vae,
+            "fitting 4 GiB warm request under 5 GiB local headroom must trigger zero evictions"
+        );
+
+        // Foreign usage squeezing physical free BELOW cap remaining still clamps to physical free;
+        // local usage at/above cap yields 0; uncapped returns physical free directly.
+        assert_eq!(effective_free_vram_bytes(2 * GIB, 24 * GIB, Some(6 * GIB), 1 * GIB), 2 * GIB);
+        assert_eq!(effective_free_vram_bytes(18 * GIB, 24 * GIB, Some(6 * GIB), 6 * GIB), 0);
+        assert_eq!(effective_free_vram_bytes(17 * GIB, 24 * GIB, Some(6 * GIB), 7 * GIB), 0);
+        assert_eq!(effective_free_vram_bytes(15 * GIB, 24 * GIB, None, 1 * GIB), 15 * GIB);
+        assert_eq!(effective_free_vram_bytes(15 * GIB, 24 * GIB, Some(0), 1 * GIB), 15 * GIB);
+    }
+
+    #[test]
+    fn partial_offload_rpc_snapshot_updates_device_residency_with_gpu_live_bytes() {
+        use crate::llm_client::LlmAllocatorSnapshot;
+
+        let dev = Arc::new(GpuDeviceResidency::new(-1, 24 * GIB));
+        let partial_snap = LlmMemorySnapshot {
+            allocator: Some(LlmAllocatorSnapshot {
+                live_bytes: 12 * GIB,
+                peak_bytes: 12 * GIB,
+                active_allocations: 10,
+                ..Default::default()
+            }),
+            vram_live_bytes: Some(12 * GIB),
+            resident_vram_bytes: None,
+            resident_weight_bytes: 30 * GIB,
+            loaded_constructions: 1,
+            host_rss_bytes: Some(18 * GIB),
+            peak_host_rss_bytes: Some(18 * GIB),
+            device: Some(0),
+        };
+        dev.update_llm_from_rpc_snapshot(&partial_snap, false);
+        assert_eq!(
+            dev.llm_residency().vram_bytes,
+            12 * GIB,
+            "partial-offload GPU residency must charge 12 GiB live GPU, not 30 GiB total weights"
+        );
+        assert_eq!(dev.llm_residency().host_ram_bytes, 18 * GIB);
+    }
+
+    #[test]
+    fn try_ensure_free_vram_across_devices_propagates_errors_separately_from_ok_zero() {
+        // Successful no-op returns `Ok(0)`.
+        let noop = try_ensure_free_vram_across_devices_with(&[0, 1], 4 * GIB, |_, _| Ok(0));
+        assert_eq!(noop.expect("successful no-op must return Ok(0)"), 0);
+
+        // Successful reclaim sums freed bytes across devices.
+        let freed = try_ensure_free_vram_across_devices_with(&[0, 1], 4 * GIB, |dev, _| {
+            Ok(if dev == 0 { 1 * GIB } else { 2 * GIB })
+        });
+        assert_eq!(freed.expect("sum freed bytes across devices"), 3 * GIB);
+
+        // Reclaim error MUST propagate as `Err`, never collapsed into `Ok(0)`.
+        let err = try_ensure_free_vram_across_devices_with(&[0, 1], 4 * GIB, |dev, _| {
+            if dev == 1 {
+                Err(varena::Error::CaptureMap {
+                    requested_bytes: (4 * GIB) as usize,
+                })
+            } else {
+                Ok(0)
+            }
+        })
+        .expect_err("reclaim failure must propagate cleanly as Err");
+        assert!(matches!(err, varena::Error::CaptureMap { .. }));
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    fn cuda_manager_partial_offload_varena_charge_local_headroom_and_reclaim_error_propagation() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        use crate::llm_client::LlmAllocatorSnapshot;
+
+        struct SharedGpuMockBackend {
+            total: usize,
+            foreign_used: usize,
+            local_used: AtomicUsize,
+            next_va: AtomicU64,
+            next_handle: AtomicU64,
+            handles: Mutex<HashMap<u64, usize>>,
+        }
+
+        impl SharedGpuMockBackend {
+            fn new(total: usize, foreign_used: usize) -> Self {
+                Self {
+                    total,
+                    foreign_used,
+                    local_used: AtomicUsize::new(0),
+                    next_va: AtomicU64::new(0x1000_0000_0000),
+                    next_handle: AtomicU64::new(1),
+                    handles: Mutex::new(HashMap::new()),
+                }
+            }
+        }
+
+        impl varena::VmmBackend for SharedGpuMockBackend {
+            fn device_ordinal(&self) -> i32 { 0 }
+            fn granularity(&self) -> usize { varena::SLAB_GRANULARITY }
+            fn nvml_free_at_open(&self) -> usize { self.total.saturating_sub(self.foreign_used) }
+            fn measured_ctx_overhead(&self) -> usize { 0 }
+            fn reserve_va(&self, bytes: usize) -> varena::Result<u64> {
+                Ok(self.next_va.fetch_add(bytes as u64, Ordering::AcqRel))
+            }
+            fn free_va(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
+            fn create_physical(&self, bytes: usize) -> varena::Result<u64> {
+                let prev = self.local_used.fetch_add(bytes, Ordering::AcqRel);
+                if self.foreign_used.saturating_add(prev).saturating_add(bytes) > self.total {
+                    self.local_used.fetch_sub(bytes, Ordering::AcqRel);
+                    return Err(varena::Error::Exhausted {
+                        requested_bytes: bytes,
+                        available_bytes: self.total.saturating_sub(self.foreign_used.saturating_add(prev)),
+                    });
+                }
+                let h = self.next_handle.fetch_add(1, Ordering::AcqRel);
+                self.handles.lock().unwrap().insert(h, bytes);
+                Ok(h)
+            }
+            fn map(&self, _va: u64, _bytes: usize, _handle: u64) -> varena::Result<()> { Ok(()) }
+            fn unmap(&self, _va: u64, _bytes: usize) -> varena::Result<()> { Ok(()) }
+            fn release_physical(&self, handle: u64) -> varena::Result<()> {
+                if let Some(bytes) = self.handles.lock().unwrap().remove(&handle) {
+                    self.local_used.fetch_sub(bytes, Ordering::AcqRel);
+                }
+                Ok(())
+            }
+            fn record_event(&self, _stream: u64) -> varena::Result<u64> { Ok(1) }
+            fn query_event(&self, _event: u64) -> varena::Result<bool> { Ok(true) }
+            fn sync_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn destroy_event(&self, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn stream_wait_event(&self, _stream: u64, _event: u64) -> varena::Result<()> { Ok(()) }
+            fn stream_is_capturing(&self, _stream: u64) -> varena::Result<bool> { Ok(false) }
+            fn ctx_synchronize(&self) -> varena::Result<()> { Ok(()) }
+            fn copy_dtoh_sync(&self, _dst: &mut [u8], _src_va: u64, _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn copy_htod_sync(&self, _dst_va: u64, _src: &[u8], _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn memset_async(&self, _dst_va: u64, _value: u8, _bytes: usize, _stream: u64) -> varena::Result<()> { Ok(()) }
+            fn mem_info(&self) -> varena::Result<(usize, usize)> {
+                let used = self.foreign_used.saturating_add(self.local_used.load(Ordering::Acquire));
+                Ok((self.total.saturating_sub(used), self.total))
+            }
+            fn nvml_free_bytes(&self) -> Option<u64> {
+                let used = self.foreign_used.saturating_add(self.local_used.load(Ordering::Acquire));
+                Some(self.total.saturating_sub(used) as u64)
+            }
+            fn nvml_process_used_bytes(&self, _pid: u32) -> Option<u64> {
+                Some(self.local_used.load(Ordering::Acquire) as u64)
+            }
+            fn device_graph_mem_trim(&self) -> varena::Result<()> { Ok(()) }
+        }
+
+        const GIB_USIZE: usize = 1024 * 1024 * 1024;
+
+        // 1. Partial-offload split model (12 GiB live GPU + 18 GiB CPU = 30 GiB total weights)
+        //    MUST charge 12 GiB (not 30 GiB!) to Varena `InProcessLlmGrant`.
+        let llm_mgr = varena::GpuMemoryManager::with_backend_and_reserve(
+            Arc::new(SharedGpuMockBackend::new(24 * GIB_USIZE, 0)),
+            0,
+        );
+        let partial_snap = LlmMemorySnapshot {
+            allocator: Some(LlmAllocatorSnapshot {
+                live_bytes: 12 * GIB,
+                peak_bytes: 12 * GIB,
+                active_allocations: 10,
+                ..Default::default()
+            }),
+            vram_live_bytes: Some(12 * GIB),
+            resident_vram_bytes: None,
+            resident_weight_bytes: 30 * GIB,
+            loaded_constructions: 1,
+            host_rss_bytes: Some(18 * GIB),
+            peak_host_rss_bytes: Some(18 * GIB),
+            device: Some(0),
+        };
+        let charge = partial_snap
+            .authoritative_vram_bytes()
+            .expect("positive GPU telemetry");
+        assert_eq!(charge, 12 * GIB);
+        let _ = reconcile_varena_external_llm_charge(&llm_mgr, charge);
+        assert_eq!(
+            llm_mgr.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
+            12 * GIB,
+            "varena external LLM charge must reflect 12 GiB GPU live, not 30 GiB total weights"
+        );
+        assert_eq!(llm_mgr.usable_capacity_bytes(), 12 * GIB_USIZE);
+
+        // 2. 24 GiB GPU, 8 GiB foreign usage, 1 GiB local usage, 6 GiB local cap:
+        //    manager reports 5 GiB available, and a fitting 4 GiB request causes ZERO evictions!
+        let mgr = varena::GpuMemoryManager::with_backend_and_reserve(
+            Arc::new(SharedGpuMockBackend::new(24 * GIB_USIZE, 8 * GIB_USIZE)),
+            0,
+        );
+        mgr.set_vram_cap(Some(6 * GIB_USIZE));
+        let ptr = mgr
+            .alloc_persistent(GIB_USIZE, 0)
+            .expect("allocate 1 GiB local");
+        assert_ne!(ptr, 0);
+
+        let local_free =
+            local_free_vram_bytes_with_manager(Some(&mgr), 15 * GIB, 24 * GIB, Some(6 * GIB), GIB);
+        assert_eq!(local_free, 5 * GIB);
+
+        let eviction_calls = Arc::new(AtomicUsize::new(0));
+        let eviction_calls_hook = Arc::clone(&eviction_calls);
+        let _hook = mgr.register_hook(Arc::new(varena::FnReclaimHook::new(
+            "test-warm-cache-eviction-canary",
+            varena::HookPriority::WarmCache,
+            move |_| {
+                eviction_calls_hook.fetch_add(1, Ordering::AcqRel);
+                0
+            },
+        )));
+        assert_eq!(
+            ensure_free_vram_on_manager(&mgr, 4 * GIB).expect("fitting 4 GiB warm request"),
+            0
+        );
+        assert_eq!(
+            eviction_calls.load(Ordering::Acquire),
+            0,
+            "fitting 4 GiB warm request under 5 GiB local headroom must trigger zero evictions"
+        );
+
+        // 3. Reclaim error (CUDA Graph capture active) propagates as `Err`, NOT `Ok(0)`.
+        let cap_guard = mgr.enter_capture(1).expect("enter capture");
+        let ensure_err = ensure_free_vram_on_manager(&mgr, 4 * GIB)
+            .expect_err("ensure_free_vram during capture must propagate Err, not Ok(0)");
+        assert!(matches!(ensure_err, varena::Error::CaptureMap { .. }));
+        let shortfall_err = reclaim_shortfall_on_manager(&mgr, 4 * GIB)
+            .expect_err("reclaim_shortfall during capture must propagate Err, not Ok(0)");
+        assert!(matches!(shortfall_err, varena::Error::CaptureMap { .. }));
+        drop(cap_guard);
+
+        assert_eq!(
+            ensure_free_vram_on_manager(&mgr, 4 * GIB)
+                .expect("after capture exit, fitting request returns Ok(0)"),
+            0
         );
     }
 }

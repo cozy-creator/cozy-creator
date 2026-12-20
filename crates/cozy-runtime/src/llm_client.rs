@@ -1971,6 +1971,7 @@ pub struct LlmAllocatorSnapshot {
 pub struct LlmMemorySnapshot {
     pub allocator: Option<LlmAllocatorSnapshot>,
     pub vram_live_bytes: Option<u64>,
+    pub resident_vram_bytes: Option<u64>,
     pub resident_weight_bytes: u64,
     pub loaded_constructions: u64,
     pub host_rss_bytes: Option<u64>,
@@ -1989,6 +1990,7 @@ impl LlmMemorySnapshot {
         let parsed: Self = serde_json::from_value(Value::Object(map.clone())).ok()?;
         if parsed.allocator.is_none()
             && parsed.vram_live_bytes.is_none()
+            && parsed.resident_vram_bytes.is_none()
             && parsed.host_rss_bytes.is_none()
             && parsed.peak_host_rss_bytes.is_none()
             && parsed.resident_weight_bytes == 0
@@ -2002,9 +2004,15 @@ impl LlmMemorySnapshot {
     /// Authoritative live GPU VRAM bytes held by `cozy-llama` according to its own allocator
     /// bridge and residency table.
     ///
-    /// On Metal / non-`varena` builds where `AllocatorBridge::live_bytes` may be `0` while GPU
-    /// weights remain resident (`loaded_constructions > 0` and `device` is not CPU-only `< 0`),
-    /// folds in `resident_weight_bytes` so live VRAM is never under-reported as `0 B`.
+    /// Uses positive GPU allocator telemetry (`vram_live_bytes` / `allocator.live_bytes` > 0)
+    /// directly for CUDA Varena charges so partial-offload models (`12 GiB` GPU + `18 GiB` CPU =
+    /// `30 GiB` total weights) charge `12 GiB` rather than `30 GiB`.
+    ///
+    /// Falls back to GPU residency estimates (`resident_vram_bytes`, or legacy
+    /// `resident_weight_bytes` when `resident_vram_bytes` is absent) ONLY when positive GPU
+    /// allocator telemetry is unavailable (e.g. Metal / non-`varena` builds where
+    /// `AllocatorBridge::live_bytes` is `0` while GPU weights remain resident, or legacy snapshots
+    /// without allocator telemetry).
     pub fn authoritative_vram_bytes(&self) -> Option<u64> {
         let alloc_live = match (
             self.vram_live_bytes,
@@ -2015,16 +2023,21 @@ impl LlmMemorySnapshot {
             (None, Some(a)) => Some(a),
             (None, None) => None,
         };
-        let gpu_resident_weights =
+        if let Some(live) = alloc_live
+            && live > 0
+        {
+            return Some(live);
+        }
+        let gpu_resident_fallback =
             if self.loaded_constructions > 0 && self.device.is_none_or(|d| d >= 0) {
-                self.resident_weight_bytes
+                self.resident_vram_bytes.unwrap_or(self.resident_weight_bytes)
             } else {
                 0
             };
-        match alloc_live {
-            Some(live) => Some(live.max(gpu_resident_weights)),
-            None if gpu_resident_weights > 0 => Some(gpu_resident_weights),
-            None => None,
+        if gpu_resident_fallback > 0 {
+            Some(gpu_resident_fallback)
+        } else {
+            alloc_live
         }
     }
 
@@ -2084,9 +2097,10 @@ pub struct CozyLlamaClient<S: LlmIpcStream = LocalStream> {
     loaded_lora_store: Option<PathBuf>,
     loaded_lora_component: Option<String>,
     loaded_weights_fingerprint: Option<String>,
-    /// VRAM bytes reported by `cozy-llama`'s `Load.facts` (`max(allocator_bytes, filled_bytes)`),
-    /// reset to `0` on `unload_to_ram()`. Used together with [`Self::last_memory_snapshot`] for
-    /// 1:1 authoritative accounting across Docker PID namespaces, WSL2, Windows, macOS, and Linux.
+    /// VRAM bytes reported by `cozy-llama` (authoritative GPU allocator telemetry when positive,
+    /// falling back to `Load.facts` only when allocator telemetry is unavailable), reset to `0` on
+    /// `unload_to_ram()`. Used together with [`Self::last_memory_snapshot`] for 1:1 authoritative
+    /// accounting across Docker PID namespaces, WSL2, Windows, macOS, and Linux.
     loaded_vram_bytes: u64,
     /// Most recent authoritative memory residency snapshot piggybacked on `cozy-llama` RPC replies.
     last_memory_snapshot: Option<LlmMemorySnapshot>,
@@ -2128,16 +2142,20 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
 
     /// Reported resident VRAM bytes of the currently loaded model in `cozy-llama` (`0` when
     /// unloaded or unknown). Prefers the authoritative RPC `AllocatorBridge::snapshot()` when
-    /// available.
+    /// available (never inflating positive GPU allocator telemetry with full-model CPU+GPU
+    /// `filled_bytes` on partial-offload loads).
     pub fn loaded_vram_bytes(&self) -> u64 {
-        let rpc_vram = self
+        if let Some(rpc_vram) = self
             .last_memory_snapshot
             .as_ref()
-            .and_then(LlmMemorySnapshot::authoritative_vram_bytes);
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+        {
+            return rpc_vram;
+        }
         if self.loaded {
-            rpc_vram.unwrap_or(0).max(self.loaded_vram_bytes)
+            self.loaded_vram_bytes
         } else {
-            rpc_vram.unwrap_or(0)
+            0
         }
     }
 
@@ -4255,7 +4273,18 @@ impl SharedLlmClientCache {
                 }
                 freed
             },
-            |shortfall| cuda_reclaimer.reclaim_device_shortfall_bytes(shortfall),
+            |shortfall| match cuda_reclaimer.try_reclaim_device_shortfall_bytes(shortfall) {
+                Ok(freed) => freed,
+                Err(err) => {
+                    tracing::warn!(
+                        device = dev,
+                        shortfall_mib = shortfall >> 20,
+                        error = %err,
+                        "Tier-4 varena shortfall reclaim failed before cozy-llama load"
+                    );
+                    0
+                }
+            },
         );
 
         if stats.tiers_executed > 0 {
@@ -4777,13 +4806,19 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 .filter(|c| !c.is_empty())
                 .map(str::to_owned);
             self.loaded_weights_fingerprint = weights_fingerprint.map(str::to_owned);
-            self.loaded_vram_bytes = load
-                .facts
+            self.loaded_vram_bytes = self
+                .last_memory_snapshot
                 .as_ref()
-                .map(|f| {
-                    let alloc = f.allocator_bytes.unwrap_or(0).max(0) as u64;
-                    let filled = f.filled_bytes.unwrap_or(0);
-                    alloc.max(filled)
+                .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+                .or_else(|| {
+                    load.facts.as_ref().map(|f| {
+                        let alloc = f.allocator_bytes.unwrap_or(0).max(0) as u64;
+                        if alloc > 0 {
+                            alloc
+                        } else {
+                            f.filled_bytes.unwrap_or(0)
+                        }
+                    })
                 })
                 .unwrap_or(0);
         }
@@ -9417,12 +9452,18 @@ mod tests {
                 ..Default::default()
             }),
             vram_live_bytes: Some(12 * gib),
+            resident_vram_bytes: None,
             resident_weight_bytes: 30 * gib,
             loaded_constructions: 1,
             host_rss_bytes: Some(18 * gib),
             peak_host_rss_bytes: Some(18 * gib),
             device: Some(0),
         };
+        assert_eq!(
+            partial_snap.authoritative_vram_bytes(),
+            Some(12 * gib),
+            "authoritative CUDA charge must use positive GPU-live telemetry (12 GiB), never 30 GiB total weights"
+        );
         assert_eq!(
             releasable_llm_vram_credit_bytes(true, 0, Some(&partial_snap), None),
             12 * gib - 512 * mib,
@@ -10030,5 +10071,116 @@ mod tests {
                 other => panic!("expected Command::Start, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn partial_offload_snapshot_charges_gpu_live_not_total_weights_and_falls_back_only_without_telemetry()
+    {
+        let gib: u64 = 1024 * 1024 * 1024;
+        let mib: u64 = 1024 * 1024;
+
+        // 1. Partial offload (Codex credit_probe.rs): 12 GiB live GPU + 18 GiB CPU = 30 GiB total.
+        //    Positive GPU allocator telemetry MUST win over total `resident_weight_bytes`.
+        let partial = LlmMemorySnapshot {
+            allocator: Some(LlmAllocatorSnapshot {
+                live_bytes: 12 * gib,
+                peak_bytes: 12 * gib,
+                active_allocations: 10,
+                ..Default::default()
+            }),
+            vram_live_bytes: Some(12 * gib),
+            resident_vram_bytes: None,
+            resident_weight_bytes: 30 * gib,
+            loaded_constructions: 1,
+            host_rss_bytes: Some(18 * gib),
+            peak_host_rss_bytes: Some(18 * gib),
+            device: Some(0),
+        };
+        assert_eq!(partial.authoritative_vram_bytes(), Some(12 * gib));
+        assert_eq!(
+            releasable_llm_vram_credit_bytes(true, 0, Some(&partial), None),
+            12 * gib - 512 * mib
+        );
+        let cache = SharedLlmClientCache::new();
+        cache.record_memory_snapshot(Some(partial));
+        assert_eq!(
+            cache.live_vram_bytes(),
+            12 * gib,
+            "SharedLlmClientCache must record 12 GiB GPU-live VRAM, not 30 GiB total weights"
+        );
+        assert_eq!(cache.live_host_ram_bytes(), 18 * gib);
+
+        // 2. Wire JSON decode with `resident_vram_bytes` included (as emitted by cozy-llama).
+        let raw_mem = json!({
+            "allocator": { "live_bytes": 12 * gib, "active_allocations": 10 },
+            "vram_live_bytes": 12 * gib,
+            "resident_vram_bytes": 12 * gib,
+            "resident_weight_bytes": 30 * gib,
+            "loaded_constructions": 1,
+            "host_rss_bytes": 18 * gib,
+            "device": 0,
+        });
+        let parsed = LlmMemorySnapshot::from_frame_memory(raw_mem.as_object())
+            .expect("parse cozy-llama memory snapshot");
+        assert_eq!(parsed.resident_vram_bytes, Some(12 * gib));
+        assert_eq!(parsed.authoritative_vram_bytes(), Some(12 * gib));
+
+        // 3. Non-varena / Metal split model (`vram_live_bytes == Some(0)`): falls back to
+        //    GPU-only `resident_vram_bytes` (12 GiB), never 30 GiB total weights.
+        let metal_split = LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: Some(12 * gib),
+            resident_weight_bytes: 30 * gib,
+            loaded_constructions: 1,
+            device: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(metal_split.authoritative_vram_bytes(), Some(12 * gib));
+
+        // 4. Legacy non-varena / Metal snapshot omitting `resident_vram_bytes`: falls back to
+        //    `resident_weight_bytes` ONLY because positive allocator telemetry is unavailable.
+        let legacy_metal = LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: None,
+            resident_weight_bytes: 8 * gib,
+            loaded_constructions: 1,
+            device: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(legacy_metal.authoritative_vram_bytes(), Some(8 * gib));
+
+        // 5. 100% CPU-offloaded split model (`vram_live_bytes == 0`, `resident_vram_bytes == 0`,
+        //    30 GiB on CPU) reports 0 B GPU VRAM, NOT 30 GiB!
+        let full_cpu_offload = LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: Some(0),
+            resident_weight_bytes: 30 * gib,
+            loaded_constructions: 1,
+            device: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(full_cpu_offload.authoritative_vram_bytes(), Some(0));
+
+        // 6. Explicit CPU device (`device < 0`) and unloaded (`loaded_constructions == 0`) report 0.
+        let cpu_device = LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: None,
+            resident_weight_bytes: 10 * gib,
+            loaded_constructions: 1,
+            device: Some(-1),
+            ..Default::default()
+        };
+        assert_eq!(cpu_device.authoritative_vram_bytes(), Some(0));
+
+        let unloaded = LlmMemorySnapshot {
+            vram_live_bytes: Some(0),
+            resident_vram_bytes: Some(0),
+            resident_weight_bytes: 0,
+            loaded_constructions: 0,
+            device: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(unloaded.authoritative_vram_bytes(), Some(0));
+        assert_eq!(unloaded.verified_unloaded(512 * mib), Some(true));
     }
 }
