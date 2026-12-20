@@ -12,13 +12,15 @@
 //!   - Local `GpuMemoryAuthority`, `SharedLlmClientCache`, `PreEncodeCache`, `StageMemoCache`,
 //!     `UlyssesRuntime`, `shared_flux2_vae`, poison tracking, and project-scope forget hooks.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(all(feature = "cuda", target_os = "linux"))]
 use base64::Engine as _;
 use executor_api::PhysicalGpuId;
+use platform::shm::SharedSlabRo;
+use strassen::weights::{SharedHostWeightMapping, SharedWeightProvider};
 
 use crate::llm_client::SharedLlmClientCache;
 use crate::pre_encode::PreEncodeCache;
@@ -26,15 +28,141 @@ use crate::stage_memo::StageMemoCache;
 use crate::ulysses_runtime::UlyssesRuntime;
 use crate::gpu_residency::NodeGpuResidency as GpuMemoryAuthority;
 
-/// Cached per-gang NCCL communicator entry held by this per-GPU pure-executor worker (`cl-1444`).
-pub struct CachedGangComm {
-    pub gang_gpus: Vec<PhysicalGpuId>,
-    pub comm_generation: u64,
-    pub rank: u32,
-    pub world_size: u32,
-    pub comm_vram_bytes: u64,
+/// Cached per-gang NCCL communicator entry held by [`NcclCommTable`] (`cl-1444`).
+pub struct NcclCommEntry {
+    pub comm_id: u64, pub gang_gpus: Vec<PhysicalGpuId>, pub comm_generation: u64,
+    pub rank: usize, pub world_size: usize, pub ordered_physical_ranks: Vec<u32>,
+    pub comm_vram_bytes: u64, pub aborted: bool,
     #[cfg(all(feature = "cuda", target_os = "linux"))]
-    pub handle: Option<strassen::internal::nccl_ffi::NcclProcessRankComm>,
+    pub handle: Option<Arc<strassen::internal::nccl_ffi::NcclProcessRankComm>>,
+}
+pub type CachedGangComm = NcclCommEntry;
+
+/// Per-worker table managing cross-process Option B NCCL communicators (`cl-1444`, `var-047`).
+#[derive(Default)]
+pub struct NcclCommTable { entries: Mutex<HashMap<u64, NcclCommEntry>> }
+
+impl NcclCommTable {
+    pub fn new() -> Self { Self::default() }
+    #[inline] fn key(comm_id: u64, comm_generation: u64) -> u64 { if comm_id != 0 { comm_id } else { comm_generation } }
+    pub fn mint_unique_id(&self, _comm_id: u64) -> Result<String, String> {
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let lib = strassen::internal::nccl_ffi::NcclLib::load().map_err(|e| format!("libnccl load failed: {e}"))?;
+            let uid = lib.get_unique_id().map_err(|e| format!("ncclGetUniqueId failed: {e}"))?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(uid.internal))
+        }
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        { Err("Unsupported: NCCL unique ID minting requires a Linux CUDA build with libnccl.so.2".into()) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_comm(&self, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, rank: usize, world_size: usize, ordered_physical_ranks: Vec<u32>, unique_id_b64: &str) -> Result<u64, String> {
+        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+        {
+            let _ = (comm_id, comm_generation, gang_gpus, rank, world_size, ordered_physical_ranks, unique_id_b64);
+            Err("Unsupported: NCCL communicator initialization requires a Linux CUDA build with libnccl.so.2".into())
+        }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        {
+            let raw: [u8; 128] = base64::engine::general_purpose::STANDARD.decode(unique_id_b64)
+                .map_err(|e| format!("invalid base64 ncclUniqueId: {e}"))?
+                .try_into().map_err(|v: Vec<u8>| format!("invalid ncclUniqueId byte length: expected 128, got {}", v.len()))?;
+            let phys = if ordered_physical_ranks.is_empty() { (0..world_size as u32).collect() } else { ordered_physical_ranks };
+            let comm = strassen::internal::nccl_ffi::NcclProcessRankComm::init_rank_with_physical_ranks(
+                comm_generation, world_size, rank, 0, phys.clone(), strassen::internal::nccl_ffi::NcclUniqueId { internal: raw },
+            ).map_err(|e| format!("ncclCommInitRank(rank={rank}, world={world_size}) failed: {e}"))?;
+            let comm_vram_bytes = comm.debit_external_vram().or_else(|_| comm.mem_stats_bytes()).unwrap_or_else(|_| comm.estimated_vram_bytes());
+            let key = Self::key(comm_id, comm_generation);
+            let old = self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(key, NcclCommEntry {
+                comm_id: key, gang_gpus, comm_generation, rank, world_size, ordered_physical_ranks: phys,
+                comm_vram_bytes, aborted: false, handle: Some(Arc::new(comm)),
+            });
+            if let Some(old) = old && let Some(h) = old.handle { h.revoke(); h.abort(); }
+            Ok(comm_vram_bytes)
+        }
+    }
+    pub fn process_group_for_comm(&self, comm_id: u64) -> strassen::Result<Arc<strassen::engine::ProcessGroup>> {
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let e = map.get(&comm_id).ok_or_else(|| strassen::Error::Config(format!("unknown NCCL comm_id={comm_id}")))?;
+        if e.aborted { return Err(strassen::Error::Cancelled); }
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if let Some(ref handle) = e.handle { return strassen::engine::ProcessGroup::from_rank_comm(Arc::clone(handle)); }
+        strassen::engine::ProcessGroup::simulated_cpu_with_ranks(e.world_size, e.rank, e.comm_generation, e.ordered_physical_ranks.clone())
+    }
+    pub fn abort_comm(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool {
+        let key = Self::key(comm_id, comm_generation);
+        let removed = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key).is_some_and(|e| comm_generation == 0 || e.comm_generation == comm_generation).then(|| map.remove(&key)).flatten()
+        };
+        let Some(mut entry) = removed else { return false; };
+        entry.aborted = true;
+        tracing::info!(comm_id = entry.comm_id, comm_generation = entry.comm_generation, reason, "aborting Option B NCCL comm");
+        #[cfg(all(feature = "cuda", target_os = "linux"))]
+        if let Some(comm) = entry.handle { comm.revoke(); comm.abort(); }
+        true
+    }
+    pub fn has_comm(&self, comm_id: u64) -> bool { self.entries.lock().unwrap_or_else(|e| e.into_inner()).get(&comm_id).is_some_and(|e| !e.aborted) }
+    pub fn live_count(&self) -> usize { self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| !e.aborted).count() }
+    pub fn total_vram_bytes(&self) -> u64 { self.entries.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|e| !e.aborted).map(|e| e.comm_vram_bytes).fold(0, u64::saturating_add) }
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_stub_for_test(&self, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, rank: usize, world_size: usize, ordered_physical_ranks: Vec<u32>, comm_vram_bytes: u64) {
+        let key = Self::key(comm_id, comm_generation);
+        let phys = if ordered_physical_ranks.is_empty() { (0..world_size as u32).collect() } else { ordered_physical_ranks };
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).insert(key, NcclCommEntry {
+            comm_id: key, gang_gpus, comm_generation, rank, world_size, ordered_physical_ranks: phys, comm_vram_bytes, aborted: false,
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            handle: None,
+        });
+    }
+}
+
+struct AttachedSharedSlab { digest: String, slab: Arc<SharedSlabRo>, mapping: Arc<SharedHostWeightMapping> }
+/// Per-worker table mapping received read-only [`SharedSlabRo`] slabs (`tfs-316`) with RAII CUDA registration.
+#[derive(Default)]
+pub struct WorkerSharedSlabTable { inner: Mutex<(HashMap<String, AttachedSharedSlab>, HashMap<String, String>)> }
+impl WorkerSharedSlabTable {
+    pub fn new() -> Self { Self::default() }
+    pub fn attach_slab(&self, slab_id: String, digest: String, slab: SharedSlabRo) -> Arc<SharedHostWeightMapping> {
+        let slab = Arc::new(slab);
+        let (backing, cuda_reg): (Arc<dyn AsRef<[u8]> + Send + Sync>, bool) = {
+            #[cfg(feature = "cuda")]
+            {
+                let drv = strassen::internal::cuda_ffi::CudaDriver::load().ok().map(Arc::new);
+                let reg = Arc::new(strassen::internal::cuda_ffi::RegisteredHostSlab::register_or_fallback(drv, Arc::clone(&slab) as Arc<dyn AsRef<[u8]> + Send + Sync>));
+                let is_reg = reg.is_cuda_registered();
+                (reg, is_reg)
+            }
+            #[cfg(not(feature = "cuda"))]
+            { (Arc::clone(&slab) as Arc<dyn AsRef<[u8]> + Send + Sync>, false) }
+        };
+        let mapping = Arc::new(SharedHostWeightMapping::new(&slab_id, &digest, backing, cuda_reg));
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !digest.is_empty() { g.1.insert(digest.clone(), slab_id.clone()); }
+        g.0.insert(slab_id, AttachedSharedSlab { digest, slab, mapping: Arc::clone(&mapping) });
+        mapping
+    }
+    pub fn attach_slab_from_stream(&self, slab_id: String, digest: String, expected_len: u64, stream: &platform::ipc::LocalStream) -> Result<Arc<SharedHostWeightMapping>, String> {
+        let slab = platform::shm::recv_slab_fd(stream).map_err(|e| format!("recv_slab_fd failed: {e}"))?;
+        if expected_len != 0 && slab.len() as u64 != expected_len { return Err(format!("slab {slab_id:?} len {} != {expected_len}", slab.len())); }
+        Ok(self.attach_slab(slab_id, digest, slab))
+    }
+    pub fn detach_slab(&self, slab_id: &str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rem) = g.0.remove(slab_id) else { return false; };
+        if !rem.digest.is_empty() && g.1.get(&rem.digest).is_some_and(|id| id == slab_id) { g.1.remove(&rem.digest); }
+        true
+    }
+    pub fn get_slab(&self, slab_id: &str) -> Option<Arc<SharedSlabRo>> { self.inner.lock().unwrap_or_else(|e| e.into_inner()).0.get(slab_id).map(|e| Arc::clone(&e.slab)) }
+    pub fn get_slab_by_digest(&self, digest: &str) -> Option<Arc<SharedSlabRo>> { let g = self.inner.lock().unwrap_or_else(|e| e.into_inner()); g.0.get(g.1.get(digest)?).map(|e| Arc::clone(&e.slab)) }
+    pub fn get_mapping(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>> { let g = self.inner.lock().unwrap_or_else(|e| e.into_inner()); g.0.get(key).or_else(|| g.0.get(g.1.get(key)?)).map(|e| Arc::clone(&e.mapping)) }
+    pub fn len(&self) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).0.len() }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn total_mapped_bytes(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).0.values().map(|e| e.slab.len() as u64).fold(0, u64::saturating_add) }
+}
+impl SharedWeightProvider for WorkerSharedSlabTable {
+    fn resolve_shared_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>> { self.get_mapping(key) }
 }
 
 /// Callback registered by `ExecutorSession` so `Command::ForgetProject` clears session caches.
@@ -118,7 +246,8 @@ pub struct WorkerState {
     ulysses_runtime: Arc<UlyssesRuntime>,
     #[cfg(any(feature = "cuda", feature = "metal"))]
     shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache,
-    nccl_comms: Mutex<BTreeMap<u64, CachedGangComm>>,
+    nccl_comms: NcclCommTable,
+    shared_slabs: Arc<WorkerSharedSlabTable>,
     /// Explicit scheduler-issued host-RAM credit (`None` = absent/legacy no-override;
     /// `Some(0)` = explicit zero-byte ceiling).
     host_ram_credit_bytes: Mutex<Option<u64>>,
@@ -173,7 +302,8 @@ impl WorkerState {
             ulysses_runtime,
             #[cfg(any(feature = "cuda", feature = "metal"))]
             shared_flux2_vae: crate::warm_cache::SharedFlux2VaeCache::default(),
-            nccl_comms: Mutex::new(BTreeMap::new()),
+            nccl_comms: NcclCommTable::new(),
+            shared_slabs: Arc::new(WorkerSharedSlabTable::new()),
             host_ram_credit_bytes: Mutex::new(None),
             poisoned_devices: Mutex::new(BTreeMap::new()),
             process_poisoned: Mutex::new(None),
@@ -474,138 +604,22 @@ impl WorkerState {
 
     // ----------------------------------------------------------------------- On-first-use per-gang NCCL (cl-1444, D2)
 
-    /// Rank-0 pure-executor handler for `Command::MintNcclUniqueId`: mints a 128-byte
-    /// `ncclUniqueId` via `libnccl` (keeping `Engine::NodeScheduler` 100% zero-CUDA!).
-    pub fn mint_nccl_unique_id(&self, comm_generation: u64) -> Result<String, String> {
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        {
-            let lib = strassen::internal::nccl_ffi::NcclLib::load()
-                .map_err(|e| format!("failed to load libnccl for MintNcclUniqueId: {e}"))?;
-            let uid = lib
-                .get_unique_id()
-                .map_err(|e| format!("ncclGetUniqueId failed: {e}"))?;
-            let _ = comm_generation;
-            Ok(base64::engine::general_purpose::STANDARD.encode(uid.internal))
-        }
-        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        {
-            let _ = comm_generation;
-            Err(
-                "Unsupported: NCCL unique ID minting requires a Linux CUDA build with libnccl.so.2"
-                    .to_owned(),
-            )
-        }
+    pub fn nccl_comm_table(&self) -> &NcclCommTable { &self.nccl_comms }
+    pub fn shared_slabs(&self) -> Arc<WorkerSharedSlabTable> { Arc::clone(&self.shared_slabs) }
+    pub fn mint_nccl_unique_id(&self, comm_id: u64) -> Result<String, String> { self.nccl_comms.mint_unique_id(comm_id) }
+    pub fn init_nccl_comm(&self, gang_gpus: Vec<PhysicalGpuId>, comm_generation: u64, rank: u32, world_size: u32, unique_id_b64: &str) -> Result<u64, String> {
+        self.nccl_comms.init_comm(0, comm_generation, gang_gpus, rank as usize, world_size as usize, Vec::new(), unique_id_b64)
     }
-
-    /// Per-rank pure-executor handler for `Command::InitNcclComm`: initializes and caches the
-    /// gang's NCCL communicator keyed by `comm_generation`, returning debited `comm_vram_bytes`.
-    pub fn init_nccl_comm(
-        &self,
-        gang_gpus: Vec<PhysicalGpuId>,
-        comm_generation: u64,
-        rank: u32,
-        world_size: u32,
-        unique_id_b64: &str,
-    ) -> Result<u64, String> {
-        #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-        {
-            let _ = (gang_gpus, comm_generation, rank, world_size, unique_id_b64);
-            Err(
-                "Unsupported: NCCL communicator initialization requires a Linux CUDA build with libnccl.so.2"
-                    .to_owned(),
-            )
-        }
-
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        {
-            let decoded = base64::engine::general_purpose::STANDARD
-                .decode(unique_id_b64)
-                .map_err(|e| format!("invalid base64 ncclUniqueId: {e}"))?;
-            if decoded.len() != 128 {
-                return Err(format!(
-                    "invalid ncclUniqueId byte length: expected 128, got {}",
-                    decoded.len()
-                ));
-            }
-            let mut raw = [0u8; 128];
-            raw.copy_from_slice(&decoded);
-
-            let uid = strassen::internal::nccl_ffi::NcclUniqueId { internal: raw };
-            let comm = strassen::internal::nccl_ffi::NcclProcessRankComm::init_rank(
-                comm_generation,
-                world_size as usize,
-                rank as usize,
-                uid,
-            )
-            .map_err(|e| format!("ncclCommInitRank(rank={rank}, world={world_size}) failed: {e}"))?;
-            let comm_vram_bytes = comm.estimated_vram_bytes();
-
-            let mut comms = self.nccl_comms.lock().unwrap_or_else(|e| e.into_inner());
-            comms.insert(
-                comm_generation,
-                CachedGangComm {
-                    gang_gpus,
-                    comm_generation,
-                    rank,
-                    world_size,
-                    comm_vram_bytes,
-                    handle: Some(comm),
-                },
-            );
-            Ok(comm_vram_bytes)
-        }
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_nccl_comm_with_ranks(&self, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, rank: usize, world_size: usize, ordered_physical_ranks: Vec<u32>, unique_id_b64: &str) -> Result<u64, String> {
+        self.nccl_comms.init_comm(comm_id, comm_generation, gang_gpus, rank, world_size, ordered_physical_ranks, unique_id_b64)
     }
-
-    /// Per-rank pure-executor handler for `Command::AbortNcclComm`: aborts only the targeted
-    /// `comm_generation` communicator without disturbing unrelated healthy disjoint cliques
-    /// (`cl-1444`).
-    pub fn abort_nccl_comm(&self, comm_generation: u64, reason: &str) -> bool {
-        let removed = self
-            .nccl_comms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&comm_generation);
-        let Some(entry) = removed else {
-            return false;
-        };
-        tracing::info!(
-            comm_generation,
-            rank = entry.rank,
-            world_size = entry.world_size,
-            reason,
-            "aborting Option B per-gang NCCL communicator"
-        );
-        #[cfg(all(feature = "cuda", target_os = "linux"))]
-        if let Some(comm) = entry.handle {
-            comm.abort();
-        }
-        true
-    }
-
-    /// Total estimated VRAM debited across all live per-gang NCCL communicators on this worker
-    /// (`var-047`).
-    pub fn total_nccl_comm_bytes(&self) -> u64 {
-        self.nccl_comms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .map(|c| c.comm_vram_bytes)
-            .fold(0u64, u64::saturating_add)
-    }
-
-    pub fn has_nccl_comm(&self, comm_generation: u64) -> bool {
-        self.nccl_comms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&comm_generation)
-    }
-
-    pub fn live_nccl_comm_count(&self) -> usize {
-        self.nccl_comms
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-    }
+    pub fn process_group_for_comm(&self, comm_id: u64) -> strassen::Result<Arc<strassen::engine::ProcessGroup>> { self.nccl_comms.process_group_for_comm(comm_id) }
+    pub fn abort_nccl_comm(&self, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(0, comm_generation, reason) }
+    pub fn abort_nccl_comm_by_id(&self, comm_id: u64, comm_generation: u64, reason: &str) -> bool { self.nccl_comms.abort_comm(comm_id, comm_generation, reason) }
+    pub fn total_nccl_comm_bytes(&self) -> u64 { self.nccl_comms.total_vram_bytes() }
+    pub fn has_nccl_comm(&self, comm_id: u64) -> bool { self.nccl_comms.has_comm(comm_id) }
+    pub fn live_nccl_comm_count(&self) -> usize { self.nccl_comms.live_count() }
 
     /// Record Engine-issued TensorFS `store_leases` for a loaded construction (`tfs-315`).
     pub fn record_construction_leases(&self, construction: &str, leases: &[String]) {
@@ -784,57 +798,34 @@ mod tests {
     #[test]
     fn abort_nccl_comm_removes_only_target_and_preserves_disjoint_clique() {
         let state = WorkerState::new(&[0]);
-        let id_a = 101u64;
-        let id_b = 202u64;
-        {
-            let mut comms = state.nccl_comms.lock().unwrap();
-            comms.insert(
-                id_a,
-                CachedGangComm {
-                    gang_gpus: vec![PhysicalGpuId("GPU-a0".into()), PhysicalGpuId("GPU-a1".into())],
-                    comm_generation: id_a,
-                    rank: 0,
-                    world_size: 2,
-                    comm_vram_bytes: 24 << 20,
-                    #[cfg(all(feature = "cuda", target_os = "linux"))]
-                    handle: None,
-                },
-            );
-            comms.insert(
-                id_b,
-                CachedGangComm {
-                    gang_gpus: vec![
-                        PhysicalGpuId("GPU-b0".into()),
-                        PhysicalGpuId("GPU-b1".into()),
-                        PhysicalGpuId("GPU-b2".into()),
-                        PhysicalGpuId("GPU-b3".into()),
-                    ],
-                    comm_generation: id_b,
-                    rank: 0,
-                    world_size: 4,
-                    comm_vram_bytes: 64 << 20,
-                    #[cfg(all(feature = "cuda", target_os = "linux"))]
-                    handle: None,
-                },
-            );
-        }
-
+        let (id_a, id_b) = (101u64, 202u64);
+        state.nccl_comm_table().insert_stub_for_test(id_a, 7, vec![PhysicalGpuId("GPU-a0".into()), PhysicalGpuId("GPU-a1".into())], 0, 2, vec![0, 1], 24 << 20);
+        state.nccl_comm_table().insert_stub_for_test(id_b, 9, vec![PhysicalGpuId("GPU-b0".into()), PhysicalGpuId("GPU-b1".into()), PhysicalGpuId("GPU-b2".into()), PhysicalGpuId("GPU-b3".into())], 1, 4, vec![2, 3, 5, 7], 64 << 20);
         assert_eq!(state.live_nccl_comm_count(), 2);
-        assert!(state.has_nccl_comm(id_a));
-        assert!(state.has_nccl_comm(id_b));
+        let pg_b = state.process_group_for_comm(id_b).expect("pg_b");
+        assert_eq!((pg_b.rank(), pg_b.world_size(), pg_b.comm_generation(), pg_b.ordered_physical_ranks()), (1, 4, 9, &[2, 3, 5, 7][..]));
+        assert!(!state.abort_nccl_comm_by_id(id_a, 6, "stale gen"));
+        assert!(state.abort_nccl_comm_by_id(id_a, 7, "rank 1 fault"));
+        assert!(!state.has_nccl_comm(id_a) && state.process_group_for_comm(id_a).is_err());
+        assert!(state.has_nccl_comm(id_b) && state.process_group_for_comm(id_b).is_ok());
+        assert_eq!((state.live_nccl_comm_count(), state.total_nccl_comm_bytes()), (1, 64 << 20));
+        assert!(!state.abort_nccl_comm_by_id(id_a, 7, "duplicate abort"));
+    }
 
-        assert!(state.abort_nccl_comm(id_a, "rank 1 fault"));
-        assert!(!state.has_nccl_comm(id_a), "aborted comm_id must be removed");
-        assert!(
-            state.has_nccl_comm(id_b),
-            "abort_nccl_comm(id_a) must preserve disjoint healthy clique id_b"
-        );
-        assert_eq!(state.live_nccl_comm_count(), 1);
-        assert_eq!(state.total_nccl_comm_bytes(), 64 << 20);
-
-        // Idempotent second abort returns false and still preserves id_b.
-        assert!(!state.abort_nccl_comm(id_a, "duplicate abort"));
-        assert!(state.has_nccl_comm(id_b));
-        assert_eq!(state.live_nccl_comm_count(), 1);
+    #[test]
+    fn worker_shared_slab_table_maps_ipc_slab_zero_copy_and_detaches_cleanly() {
+        let mut slab = platform::shm::SharedSlab::create("cozy-worker-slab", 4096).unwrap();
+        slab.as_mut_slice().fill(0xA5);
+        let ro = slab.seal().unwrap();
+        let (tx, rx) = platform::ipc::pair().unwrap();
+        platform::shm::send_slab_fd(&tx, &ro).unwrap();
+        let table = WorkerState::new(&[0]).shared_slabs();
+        let mapping = table.attach_slab_from_stream("slab-0".into(), "sha256:cafe".into(), 4096, &rx).unwrap();
+        assert_eq!((table.len(), table.total_mapped_bytes()), (1, 4096));
+        assert_eq!(mapping.backing_addr(), table.get_slab_by_digest("sha256:cafe").unwrap().as_ptr() as usize);
+        assert_eq!(table.resolve_shared_weight("sha256:cafe").unwrap().as_slice()[0], 0xA5);
+        assert!(table.detach_slab("slab-0") && !table.detach_slab("slab-0") && table.is_empty());
+        assert!(table.get_slab_by_digest("sha256:cafe").is_none());
+        assert_eq!(mapping.as_slice()[4095], 0xA5);
     }
 }

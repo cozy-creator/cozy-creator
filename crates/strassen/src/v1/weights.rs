@@ -713,6 +713,41 @@ pub(crate) struct ConcatWeightInfo {
     pub(crate) members: Vec<ConcatMemberSpec>,
 }
 
+/// Read-only zero-copy view over a cross-process shared host weight slab (`tfs-316`, `var-047`).
+pub struct SharedHostWeightMapping {
+    slab_id: String, digest: String, offset: usize, len: usize, cuda_registered: bool,
+    backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
+}
+impl SharedHostWeightMapping {
+    pub fn new(slab_id: impl Into<String>, digest: impl Into<String>, backing: Arc<dyn AsRef<[u8]> + Send + Sync>, cuda_registered: bool) -> Self {
+        let len = (*backing).as_ref().len();
+        Self { slab_id: slab_id.into(), digest: digest.into(), offset: 0, len, cuda_registered, backing }
+    }
+    pub fn slice(&self, offset: usize, len: usize) -> Result<Self> {
+        let end = offset.checked_add(len).ok_or_else(|| Error::Weights("shared weight slice overflow".into()))?;
+        if end > self.len { return Err(Error::Weights(format!("shared weight slice {offset}..{end} exceeds {}", self.len))); }
+        Ok(Self { slab_id: self.slab_id.clone(), digest: self.digest.clone(), offset: self.offset + offset, len, cuda_registered: self.cuda_registered, backing: Arc::clone(&self.backing) })
+    }
+    #[inline] pub fn as_slice(&self) -> &[u8] { &(*self.backing).as_ref()[self.offset..self.offset + self.len] }
+    #[inline] pub fn len(&self) -> usize { self.len }
+    #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline] pub fn slab_id(&self) -> &str { &self.slab_id }
+    #[inline] pub fn digest(&self) -> &str { &self.digest }
+    #[inline] pub fn is_cuda_registered(&self) -> bool { self.cuda_registered }
+    #[inline] pub fn backing_addr(&self) -> usize { self.as_slice().as_ptr() as usize }
+}
+impl AsRef<[u8]> for SharedHostWeightMapping { #[inline] fn as_ref(&self) -> &[u8] { self.as_slice() } }
+impl fmt::Debug for SharedHostWeightMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedHostWeightMapping").field("slab_id", &self.slab_id).field("len", &self.len).field("cuda_registered", &self.cuda_registered).finish()
+    }
+}
+pub trait SharedWeightProvider: Send + Sync {
+    fn resolve_shared_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>>;
+}
+#[derive(Debug, Clone)]
+enum HostWeightData { Owned(Arc<Vec<u8>>), Shared(Arc<SharedHostWeightMapping>) }
+
 /// Safe handle to a declared model weight tensor (no raw pointers).
 #[derive(Debug, Clone)]
 pub struct WeightTensor {
@@ -725,7 +760,7 @@ pub struct WeightTensor {
     pub lane: QuantLane,
     stored_bytes: u64,
     tensor: Tensor,
-    host_data: Option<Arc<Vec<u8>>>,
+    host_data: Option<HostWeightData>,
     synthetic_seed: Option<u64>,
     concat_info: Option<Arc<ConcatWeightInfo>>,
 }
@@ -742,7 +777,11 @@ impl WeightTensor {
     pub fn stored_bytes(&self) -> u64 { self.stored_bytes }
 
     pub(crate) fn host_bytes(&self) -> Option<&[u8]> {
-        self.host_data.as_deref().map(Vec::as_slice)
+        match self.host_data.as_ref()? { HostWeightData::Owned(v) => Some(v.as_slice()), HostWeightData::Shared(m) => Some(m.as_slice()) }
+    }
+    #[inline]
+    pub fn shared_mapping(&self) -> Option<&Arc<SharedHostWeightMapping>> {
+        match self.host_data.as_ref() { Some(HostWeightData::Shared(m)) => Some(m), _ => None }
     }
 
     pub(crate) fn synthetic_seed(&self) -> Option<u64> {
@@ -1070,10 +1109,10 @@ struct ActiveGroup {
     aligned_bytes: u64,
 }
 
-#[derive(Debug)]
 struct LoaderState {
     mode: LoaderMode,
     engine: Option<Arc<Engine>>,
+    shared_provider: Option<Arc<dyn SharedWeightProvider>>,
     target_arch: SmArch,
     vram_budget_bytes: u64,
     activation_budget_bytes: u64,
@@ -1082,6 +1121,12 @@ struct LoaderState {
     active_group: Option<ActiveGroup>,
     active_sub_phase: Option<(String, u64, u64)>,
     next_concat_group_id: u64,
+}
+
+impl fmt::Debug for LoaderState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoaderState").field("mode", &self.mode).field("has_shared_provider", &self.shared_provider.is_some()).finish()
+    }
 }
 
 /// RAII guard for an active weight group (`pinned_group` / `streamed_blocks`).
@@ -1570,6 +1615,7 @@ impl WeightLoader {
             state: Arc::new(Mutex::new(LoaderState {
                 mode,
                 engine,
+                shared_provider: None,
                 target_arch: SmArch::Sm89,
                 vram_budget_bytes: DEFAULT_VRAM_BUDGET_BYTES,
                 activation_budget_bytes: 512 * 1024 * 1024,
@@ -1580,6 +1626,17 @@ impl WeightLoader {
                 next_concat_group_id: 1,
             })),
         }
+    }
+
+    pub fn with_shared_weight_provider(self, provider: Arc<dyn SharedWeightProvider>) -> Self {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shared_provider = Some(provider);
+        self
+    }
+    pub fn shared_weight_provider(&self) -> Option<Arc<dyn SharedWeightProvider>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).shared_provider.clone()
+    }
+    pub fn resolve_shared_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>> {
+        self.shared_weight_provider()?.resolve_shared_weight(key)
     }
 
     /// Configure the VRAM budget and activation estimate used by [`Self::streamed_blocks`]
@@ -1664,7 +1721,17 @@ impl WeightLoader {
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut persistent_override: Option<Tensor> = None;
-        let (lane, host_data, synthetic_seed) = match &st.mode {
+        let shared_hit = st.shared_provider.as_ref().and_then(|p| p.resolve_shared_weight(&key));
+        if let Some(ref mapping) = shared_hit
+            && mapping.len() as u64 != logical_bytes
+        {
+            return Err(Error::Weights(format!(
+                "shared weight {key:?} byte length {} != expected {logical_bytes} for shape {:?} ({dtype})",
+                mapping.len(),
+                shape.as_slice()
+            )));
+        }
+        let (lane, owned_host_data, synthetic_seed) = match &st.mode {
             LoaderMode::Manifest => (QuantLane::Bf16, None, None),
             LoaderMode::DryRunHeader { tensors, unsupported } => {
                 if let Some(reason) = unsupported.get(&key) { return Err(Error::Weights(reason.clone())); }
@@ -1827,11 +1894,21 @@ impl WeightLoader {
             lane,
         });
 
-        if let (Some(engine), Some(bytes)) = (&st.engine, &host_data) {
-            engine.register_cpu_weight(group_name.clone(), key.clone(), Arc::clone(bytes));
-        } else if let (Some(engine), Some(seed)) = (&st.engine, synthetic_seed) {
-            engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed, shape);
-        }
+        let host_data = match (shared_hit, owned_host_data) {
+            (Some(shared), _) => Some(HostWeightData::Shared(shared)),
+            (None, Some(owned)) => {
+                if let Some(engine) = &st.engine {
+                    engine.register_cpu_weight(group_name.clone(), key.clone(), Arc::clone(&owned));
+                }
+                Some(HostWeightData::Owned(owned))
+            }
+            (None, None) => {
+                if let (Some(engine), Some(seed)) = (&st.engine, synthetic_seed) {
+                    engine.register_cpu_weight_seed(group_name.clone(), key.clone(), seed, shape);
+                }
+                None
+            }
+        };
 
         let (tensor, actual_shape, actual_dtype) = if let Some(pt) = persistent_override {
             let s = pt.dim_vec();
@@ -2783,7 +2860,7 @@ impl WeightLoader {
             all_entries.push(entries);
         }
 
-        let (is_manifest_mode, vram_budget, activation_budget, pinned_bytes, engine_opt) = {
+        let (is_manifest_mode, vram_budget, activation_budget, pinned_bytes, engine_opt, shared_provider) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let pinned: u64 = st
                 .groups
@@ -2797,6 +2874,7 @@ impl WeightLoader {
                 st.activation_budget_bytes,
                 pinned,
                 st.engine.clone(),
+                st.shared_provider.clone(),
             )
         };
         let block_sizes: Vec<u64> = manifests.iter().map(|m| m.aligned_bytes).collect();
@@ -2866,6 +2944,7 @@ impl WeightLoader {
             total_runs: 0,
             block_id_offset: 0,
             phase_id: 0,
+            shared_provider,
             #[cfg(feature = "cuda")]
             cuda_streaming,
         })
@@ -4255,6 +4334,7 @@ pub struct StreamedBlocks<B> {
     total_runs: u64,
     block_id_offset: usize,
     phase_id: u16,
+    shared_provider: Option<Arc<dyn SharedWeightProvider>>,
     #[cfg(feature = "cuda")]
     cuda_streaming: Option<CudaStreamedState>,
 }
@@ -4323,6 +4403,10 @@ impl<B> StreamedBlocks<B> {
     pub fn phase_id(&self) -> u16 {
         self.phase_id
     }
+
+    pub fn with_shared_weight_provider(mut self, provider: Arc<dyn SharedWeightProvider>) -> Self { self.shared_provider = Some(provider); self }
+    pub fn shared_weight_provider(&self) -> Option<&Arc<dyn SharedWeightProvider>> { self.shared_provider.as_ref() }
+    pub fn resolve_shared_block_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>> { self.shared_provider.as_ref()?.resolve_shared_weight(key) }
 
     /// Deactivate any active `varena::Plan` phase and drain background lookahead prefetching
     /// without dropping pre-packed host-RAM regions or VA reservations.
@@ -6442,5 +6526,32 @@ mod tests {
         // into `cuda.auto_pinned_regions` across streamed blocks.
         assert!(!should_reuse_prefetched_pin(0xCAFE_BABE, false));
         assert!(should_reuse_prefetched_pin(0xCAFE_BABE, true));
+    }
+
+    #[test]
+    fn shared_weight_provider_serves_zero_copy_slices_and_falls_back_when_unattached() {
+        struct MapProvider(BTreeMap<String, Arc<SharedHostWeightMapping>>);
+        impl SharedWeightProvider for MapProvider {
+            fn resolve_shared_weight(&self, key: &str) -> Option<Arc<SharedHostWeightMapping>> { self.0.get(key).cloned() }
+        }
+        let backing = Arc::new(vec![0x3Cu8; 16]);
+        let ptr = backing.as_ptr() as usize;
+        let full = Arc::new(SharedHostWeightMapping::new("slab-1", "sha256:abc", backing, false));
+        let sub = Arc::new(full.slice(4, 8).unwrap());
+        assert_eq!(sub.backing_addr(), ptr + 4);
+        assert!(full.slice(12, 8).is_err());
+
+        let provider: Arc<dyn SharedWeightProvider> = Arc::new(MapProvider(BTreeMap::from([("blk.0.proj.weight".into(), sub)])));
+        let loader = WeightLoader::manifest().with_shared_weight_provider(provider);
+        let blocks = loader.streamed_blocks(1, |i| format!("blk.{i}"), |i, l| {
+            let b = l.pp(format!("blk.{i}"));
+            Ok((b.linear("proj", 2, 2)?, b.linear("other", 2, 2)?))
+        }).unwrap();
+        let (attached, fallback) = blocks.get(0).unwrap();
+        assert_eq!(attached.weight.shared_mapping().unwrap().backing_addr(), ptr + 4);
+        assert_eq!(attached.weight.host_bytes().unwrap().as_ptr() as usize, ptr + 4);
+        assert!(fallback.weight.shared_mapping().is_none());
+        assert!(blocks.resolve_shared_block_weight("blk.0.proj.weight").is_some());
+        assert!(blocks.resolve_shared_block_weight("blk.0.other.weight").is_none());
     }
 }

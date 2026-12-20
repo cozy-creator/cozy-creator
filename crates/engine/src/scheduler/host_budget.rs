@@ -4,11 +4,13 @@
 //! `Invoke.host_ram_credit_bytes` credits (`gpu_service.rs`, enforced in `cozy-runtime` /
 //! `varena::PinnedHostBudget`) under a single mutex with zero SQLite or CUDA state.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use executor_api::{JobId, ScopeId};
+use platform::shm::{SharedSlab, SharedSlabRo};
 
 /// RAII handle owning a single host-RAM reservation (`JobId`) in [`HostRamBudget`].
 ///
@@ -423,6 +425,154 @@ impl HostRamBudget {
     }
 }
 
+// --------------------------------------------------------------------------- Shared Host Weight Pool (tfs-316, var-047)
+
+#[derive(Debug)]
+pub enum SharedHostPoolError {
+    HostBudgetExhausted { requested_bytes: u64, reserved_bytes: u64, pinned_bytes: u64, limit_bytes: u64 },
+    InvalidLength(usize),
+    Platform(platform::Error),
+    Fill(String),
+}
+impl fmt::Display for SharedHostPoolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostBudgetExhausted { requested_bytes, reserved_bytes, pinned_bytes, limit_bytes } =>
+                write!(f, "host budget exhausted: need {requested_bytes} B, reserved {reserved_bytes}/{limit_bytes} B (pinned {pinned_bytes} B)"),
+            Self::InvalidLength(n) => write!(f, "invalid shared slab length {n}"),
+            Self::Platform(e) => write!(f, "shared memory error: {e}"),
+            Self::Fill(msg) => write!(f, "shared slab fill failed: {msg}"),
+        }
+    }
+}
+impl std::error::Error for SharedHostPoolError {}
+impl From<platform::Error> for SharedHostPoolError { fn from(e: platform::Error) -> Self { Self::Platform(e) } }
+
+/// One immutable sealed weight slab cached in [`HostMemoryBudget`].
+#[derive(Debug)]
+pub struct SharedWeightSlabEntry {
+    pub key: String, pub digest: String, pub byte_len: u64,
+    slab: Arc<SharedSlabRo>, refcount: usize, last_used_seq: u64,
+}
+
+/// Single machine-wide host memory ledger for [`SharedHostWeightPool`] (`tfs-316`, `var-047`).
+#[derive(Debug)]
+pub struct HostMemoryBudget {
+    pub limit_bytes: u64, pub reserved_bytes: u64, pub slabs: HashMap<String, SharedWeightSlabEntry>,
+    clock: u64, alloc_count: u64, eviction_count: u64, ram_budget: Option<(Arc<HostRamBudget>, JobId)>,
+}
+
+impl HostMemoryBudget {
+    pub fn new(limit_bytes: u64) -> Self {
+        Self { limit_bytes, reserved_bytes: 0, slabs: HashMap::new(), clock: 0, alloc_count: 0, eviction_count: 0, ram_budget: None }
+    }
+    pub fn pinned_bytes(&self) -> u64 { self.slabs.values().filter(|e| e.refcount > 0).map(|e| e.byte_len).fold(0, u64::saturating_add) }
+    fn effective_limit(&self) -> u64 {
+        self.ram_budget.as_ref().map_or(self.limit_bytes, |(b, id)| self.limit_bytes.min(b.available_bytes().saturating_add(b.reserved_bytes_for(*id))))
+    }
+    fn sync_ram_budget(&self) {
+        if let Some((b, id)) = &self.ram_budget {
+            if self.reserved_bytes == 0 { let _ = b.release(*id); } else { let _ = b.reserve(*id, self.reserved_bytes); }
+        }
+    }
+}
+
+/// RAII worker lease pinning one sealed weight slab in [`SharedHostWeightPool`].
+#[derive(Debug)]
+pub struct SharedSlabLease {
+    pool: Arc<Mutex<HostMemoryBudget>>, key: String, digest: String, byte_len: u64, slab: Arc<SharedSlabRo>,
+}
+impl SharedSlabLease {
+    pub fn key(&self) -> &str { &self.key }
+    pub fn digest(&self) -> &str { &self.digest }
+    pub fn byte_len(&self) -> u64 { self.byte_len }
+    pub fn slab(&self) -> &SharedSlabRo { &self.slab }
+    pub fn export_ro_handle(&self) -> Result<platform::handles::Owned, SharedHostPoolError> { Ok(self.slab.export_ro_handle()?) }
+    pub fn map_ro(&self) -> Result<SharedSlabRo, SharedHostPoolError> {
+        let len = usize::try_from(self.byte_len).map_err(|_| SharedHostPoolError::InvalidLength(usize::MAX))?;
+        Ok(SharedSlabRo::from_handle(self.export_ro_handle()?, len)?)
+    }
+    pub fn send_to_worker(&self, stream: &platform::ipc::LocalStream) -> Result<(), SharedHostPoolError> { Ok(platform::shm::send_slab_fd(stream, &self.slab)?) }
+}
+impl Drop for SharedSlabLease {
+    fn drop(&mut self) {
+        let mut st = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        st.clock = st.clock.saturating_add(1);
+        let seq = st.clock;
+        if let Some(e) = st.slabs.get_mut(&self.key) { e.refcount = e.refcount.saturating_sub(1); e.last_used_seq = seq; }
+    }
+}
+
+/// Single-owner machine-wide pool of sealed read-only shared host weight slabs (`tfs-316`, `var-047`).
+#[derive(Clone, Debug)]
+pub struct SharedHostWeightPool { inner: Arc<Mutex<HostMemoryBudget>> }
+
+impl SharedHostWeightPool {
+    pub fn new(limit_bytes: u64) -> Self { Self { inner: Arc::new(Mutex::new(HostMemoryBudget::new(limit_bytes))) } }
+    pub fn with_host_ram_budget(limit_bytes: u64, budget: Arc<HostRamBudget>) -> Self {
+        let mut inner = HostMemoryBudget::new(limit_bytes);
+        inner.ram_budget = Some((Arc::clone(&budget), budget.alloc_job_id()));
+        Self { inner: Arc::new(Mutex::new(inner)) }
+    }
+    pub fn get_or_load_slab<F: FnOnce(&mut [u8]) -> Result<(), String>>(&self, key: &str, byte_len: usize, fill_fn: F) -> Result<SharedSlabLease, SharedHostPoolError> {
+        self.get_or_load_slab_with_digest(key, key, byte_len, fill_fn)
+    }
+    pub fn get_or_load_slab_with_digest<F: FnOnce(&mut [u8]) -> Result<(), String>>(&self, key: &str, digest: &str, byte_len: usize, fill_fn: F) -> Result<SharedSlabLease, SharedHostPoolError> {
+        if byte_len == 0 { return Err(SharedHostPoolError::InvalidLength(0)); }
+        let byte_len_u64 = byte_len as u64;
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = st.slabs.get_mut(key) {
+            if entry.byte_len != byte_len_u64 { return Err(SharedHostPoolError::Fill(format!("cached slab {key:?} length {} != {byte_len_u64}", entry.byte_len))); }
+            entry.refcount += 1;
+            let (slab, digest) = (Arc::clone(&entry.slab), entry.digest.clone());
+            st.clock = st.clock.saturating_add(1);
+            let seq = st.clock;
+            if let Some(e) = st.slabs.get_mut(key) { e.last_used_seq = seq; }
+            return Ok(SharedSlabLease { pool: Arc::clone(&self.inner), key: key.to_owned(), digest, byte_len: byte_len_u64, slab });
+        }
+        let (effective_limit, pinned_bytes) = (st.effective_limit(), st.pinned_bytes());
+        if byte_len_u64 > effective_limit || pinned_bytes.saturating_add(byte_len_u64) > effective_limit {
+            return Err(SharedHostPoolError::HostBudgetExhausted { requested_bytes: byte_len_u64, reserved_bytes: st.reserved_bytes, pinned_bytes, limit_bytes: effective_limit });
+        }
+        if st.reserved_bytes.saturating_add(byte_len_u64) > effective_limit {
+            let mut victims: Vec<(u64, String)> = st.slabs.iter().filter(|(_, e)| e.refcount == 0).map(|(k, e)| (e.last_used_seq, k.clone())).collect();
+            victims.sort_by_key(|(seq, _)| *seq);
+            for (_, vk) in victims {
+                if st.reserved_bytes.saturating_add(byte_len_u64) <= effective_limit { break; }
+                if let Some(ev) = st.slabs.remove(&vk) { st.reserved_bytes = st.reserved_bytes.saturating_sub(ev.byte_len); st.eviction_count += 1; }
+            }
+            st.sync_ram_budget();
+        }
+        let mut rw = SharedSlab::create(key, byte_len)?;
+        fill_fn(rw.as_mut_slice()).map_err(SharedHostPoolError::Fill)?;
+        let ro = Arc::new(rw.seal()?);
+        st.clock = st.clock.saturating_add(1);
+        let seq = st.clock;
+        st.reserved_bytes = st.reserved_bytes.saturating_add(byte_len_u64);
+        st.alloc_count += 1;
+        st.slabs.insert(key.to_owned(), SharedWeightSlabEntry { key: key.to_owned(), digest: digest.to_owned(), byte_len: byte_len_u64, slab: Arc::clone(&ro), refcount: 1, last_used_seq: seq });
+        st.sync_ram_budget();
+        Ok(SharedSlabLease { pool: Arc::clone(&self.inner), key: key.to_owned(), digest: digest.to_owned(), byte_len: byte_len_u64, slab: ro })
+    }
+    pub fn evict_unused(&self) -> u64 {
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<String> = st.slabs.iter().filter(|(_, e)| e.refcount == 0).map(|(k, _)| k.clone()).collect();
+        let mut freed = 0u64;
+        for k in keys { if let Some(ev) = st.slabs.remove(&k) { st.reserved_bytes = st.reserved_bytes.saturating_sub(ev.byte_len); st.eviction_count += 1; freed += ev.byte_len; } }
+        st.sync_ram_budget();
+        freed
+    }
+    pub fn limit_bytes(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).limit_bytes }
+    pub fn reserved_bytes(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).reserved_bytes }
+    pub fn pinned_bytes(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).pinned_bytes() }
+    pub fn available_bytes(&self) -> u64 { let st = self.inner.lock().unwrap_or_else(|e| e.into_inner()); st.effective_limit().saturating_sub(st.reserved_bytes) }
+    pub fn slab_count(&self) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).slabs.len() }
+    pub fn alloc_count(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).alloc_count }
+    pub fn eviction_count(&self) -> u64 { self.inner.lock().unwrap_or_else(|e| e.into_inner()).eviction_count }
+    pub fn contains(&self, key: &str) -> bool { self.inner.lock().unwrap_or_else(|e| e.into_inner()).slabs.contains_key(key) }
+    pub fn refcount_of(&self, key: &str) -> usize { self.inner.lock().unwrap_or_else(|e| e.into_inner()).slabs.get(key).map_or(0, |e| e.refcount) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -643,5 +793,53 @@ mod tests {
         drop(sibling);
         drop(retained2);
         assert_eq!(budget.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn shared_host_weight_pool_deduplicates_4mib_slab_across_4_workers() {
+        const FOUR_MIB: usize = 4 * 1024 * 1024;
+        let pool = SharedHostWeightPool::new(16 * 1024 * 1024);
+        let fill_calls = std::sync::atomic::AtomicUsize::new(0);
+        let (mut leases, mut views) = (Vec::new(), Vec::new());
+        for _ in 0..4 {
+            let lease = pool.get_or_load_slab("model-w0", FOUR_MIB, |buf| {
+                fill_calls.fetch_add(1, Ordering::Relaxed);
+                for (i, b) in buf.iter_mut().enumerate() { *b = ((i * 73) ^ (i >> 8) ^ 0xA5) as u8; }
+                Ok(())
+            }).unwrap();
+            let (tx, rx) = platform::ipc::pair().unwrap();
+            lease.send_to_worker(&tx).unwrap();
+            views.push(platform::shm::recv_slab_fd(&rx).unwrap());
+            leases.push(lease);
+        }
+        assert_eq!((fill_calls.load(Ordering::Relaxed), pool.alloc_count(), pool.slab_count()), (1, 1, 1));
+        assert_eq!((pool.reserved_bytes(), pool.pinned_bytes(), pool.refcount_of("model-w0")), (FOUR_MIB as u64, FOUR_MIB as u64, 4));
+        let expected = leases[0].slab().as_slice();
+        for i in 0..4 {
+            assert_eq!(views[i].as_slice(), expected);
+            for j in (i + 1)..4 { assert_ne!(views[i].as_ptr(), views[j].as_ptr()); }
+        }
+        drop(leases);
+        assert_eq!((pool.refcount_of("model-w0"), pool.pinned_bytes(), pool.reserved_bytes()), (0, 0, FOUR_MIB as u64));
+    }
+
+    #[test]
+    fn shared_host_weight_pool_lru_eviction_and_pinned_exhaustion() {
+        const FOUR_MIB: usize = 4 * 1024 * 1024;
+        let ram = Arc::new(HostRamBudget::new(8 * 1024 * 1024));
+        let pool = SharedHostWeightPool::with_host_ram_budget(8 * 1024 * 1024, Arc::clone(&ram));
+        let lease_a = pool.get_or_load_slab("slab-a", FOUR_MIB, |b| { b.fill(0x11); Ok(()) }).unwrap();
+        let lease_b = pool.get_or_load_slab("slab-b", FOUR_MIB, |b| { b.fill(0x22); Ok(()) }).unwrap();
+        assert_eq!((pool.reserved_bytes(), ram.reserved_bytes()), ((2 * FOUR_MIB) as u64, (2 * FOUR_MIB) as u64));
+        assert!(matches!(pool.get_or_load_slab("slab-c", FOUR_MIB, |_| Ok(())), Err(SharedHostPoolError::HostBudgetExhausted { .. })));
+        assert_eq!(pool.eviction_count(), 0);
+        drop(lease_a);
+        let lease_c = pool.get_or_load_slab("slab-c", FOUR_MIB, |b| { b.fill(0x33); Ok(()) }).unwrap();
+        assert_eq!(pool.eviction_count(), 1);
+        assert!(!pool.contains("slab-a") && pool.contains("slab-b") && pool.contains("slab-c"));
+        assert_eq!((lease_b.slab().as_slice()[0], lease_c.slab().as_slice()[0]), (0x22, 0x33));
+        drop((lease_b, lease_c));
+        assert_eq!(pool.evict_unused(), (2 * FOUR_MIB) as u64);
+        assert_eq!((pool.reserved_bytes(), ram.reserved_bytes()), (0, 0));
     }
 }

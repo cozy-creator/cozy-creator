@@ -193,8 +193,14 @@ pub const CU_EVENT_DISABLE_TIMING: c_uint = 0x2;
 pub const CU_STREAM_CAPTURE_MODE_THREAD_LOCAL: c_int = 1;
 /// `CU_MEMHOSTALLOC_PORTABLE` (page-locked host memory accessible from any CUDA context/stream).
 pub const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x1;
+/// `CU_MEMHOSTREGISTER_PORTABLE` / `CU_MEMHOSTREGISTER_READ_ONLY` (`cuda.h`).
+pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x1;
+pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x8;
 /// `CUDA_ERROR_NOT_READY` (returned by `cuEventQuery` when work is still in flight).
 const CUDA_ERROR_NOT_READY: CuResult = 600;
+const CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED: CuResult = 712;
+const CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED: CuResult = 713;
+const CUDA_ERROR_NOT_SUPPORTED: CuResult = 801;
 /// `CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT`.
 const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
 /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR`.
@@ -241,6 +247,8 @@ type FnCuCtxPopCurrent = unsafe extern "system" fn(*mut CuContext) -> CuResult;
 type FnCuCtxSynchronize = unsafe extern "system" fn() -> CuResult;
 type FnCuMemHostAlloc = unsafe extern "system" fn(*mut *mut c_void, usize, c_uint) -> CuResult;
 type FnCuMemFreeHost = unsafe extern "system" fn(*mut c_void) -> CuResult;
+type FnCuMemHostRegister = unsafe extern "system" fn(*mut c_void, usize, c_uint) -> CuResult;
+type FnCuMemHostUnregister = unsafe extern "system" fn(*mut c_void) -> CuResult;
 type FnCuMemGetInfo = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type FnCuStreamCreate = unsafe extern "system" fn(*mut CuStream, c_uint) -> CuResult;
 type FnCuStreamCreateWithPriority =
@@ -337,6 +345,8 @@ pub struct CudaDriver {
     cu_ctx_get_device: Option<FnCuCtxGetDevice>,
     cu_mem_host_alloc: FnCuMemHostAlloc,
     cu_mem_free_host: FnCuMemFreeHost,
+    cu_mem_host_register: Option<FnCuMemHostRegister>,
+    cu_mem_host_unregister: Option<FnCuMemHostUnregister>,
     cu_mem_get_info: FnCuMemGetInfo,
     cu_stream_create: FnCuStreamCreate,
     cu_stream_create_with_priority: Option<FnCuStreamCreateWithPriority>,
@@ -465,6 +475,9 @@ impl CudaDriver {
             },
             cu_mem_host_alloc: sym!(b"cuMemHostAlloc\0", FnCuMemHostAlloc),
             cu_mem_free_host: sym!(b"cuMemFreeHost\0", FnCuMemFreeHost),
+            cu_mem_host_register: opt_sym!(b"cuMemHostRegister_v2\0", FnCuMemHostRegister)
+                .or_else(|| opt_sym!(b"cuMemHostRegister\0", FnCuMemHostRegister)),
+            cu_mem_host_unregister: opt_sym!(b"cuMemHostUnregister\0", FnCuMemHostUnregister),
             cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", FnCuMemGetInfo),
             cu_stream_create: sym!(b"cuStreamCreate\0", FnCuStreamCreate),
             // SAFETY: Optional CUDA Driver API symbols with exact documented signatures.
@@ -807,6 +820,52 @@ impl CudaDriver {
         }
         // SAFETY: Caller guarantees ownership and DMA quiescence of `ptr`.
         check_cu("cuMemFreeHost", unsafe { (self.cu_mem_free_host)(ptr) })
+    }
+
+    /// Register a read-only shared host mapping (`cuMemHostRegister_v2(READ_ONLY | PORTABLE)`),
+    /// returning `Ok(false)` on graceful fallback (`NOT_SUPPORTED` / `ALREADY_REGISTERED`).
+    ///
+    /// # Safety
+    /// `ptr..ptr + bytes` must remain validly mapped until unregistered (or dropped if `Ok(false)`).
+    pub unsafe fn mem_host_register_readonly(&self, ptr: *const c_void, bytes: usize) -> Result<bool> {
+        let Some(reg_fn) = self.cu_mem_host_register.filter(|_| !ptr.is_null() && bytes > 0) else { return Ok(false); };
+        // SAFETY: `CU_MEMHOSTREGISTER_READ_ONLY` forbids driver writes; caller keeps mapping live.
+        match unsafe { reg_fn(ptr.cast_mut(), bytes, CU_MEMHOSTREGISTER_READ_ONLY | CU_MEMHOSTREGISTER_PORTABLE) } {
+            0 => Ok(true),
+            CUDA_ERROR_NOT_SUPPORTED | CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED => Ok(false),
+            other => check_cu("cuMemHostRegister_v2", other).map(|()| false),
+        }
+    }
+
+    /// Unregister a host mapping previously registered by [`Self::mem_host_register_readonly`].
+    ///
+    /// # Safety
+    /// `ptr` must be a live mapping registered by this process with no in-flight DMA.
+    pub unsafe fn mem_host_unregister(&self, ptr: *const c_void) -> Result<()> {
+        let Some(unreg_fn) = self.cu_mem_host_unregister.filter(|_| !ptr.is_null()) else { return Ok(()); };
+        // SAFETY: Caller guarantees ownership of the registration and DMA quiescence.
+        match unsafe { unreg_fn(ptr.cast_mut()) } {
+            0 | CUDA_ERROR_HOST_MEMORY_NOT_REGISTERED => Ok(()),
+            rc => check_cu("cuMemHostUnregister", rc),
+        }
+    }
+
+    unsafe fn mem_host_unregister_ensuring_ctx(&self, ptr: *const c_void, dev: Option<CuDevice>, ctx: CuContext) -> Result<()> {
+        if ptr.is_null() || self.current_context().is_some() {
+            // SAFETY: Null no-op or valid CUDA context is already current on this thread.
+            return unsafe { self.mem_host_unregister(ptr) };
+        }
+        if let Some(d) = dev && let Ok(ret) = self.device_primary_ctx_retain(d) {
+            // SAFETY: `ret` is live for `d`; balanced release runs immediately after pop.
+            let res = unsafe { self.ctx_push_current(ret) }.and_then(|_p| unsafe { self.mem_host_unregister(ptr) });
+            // SAFETY: Balances `device_primary_ctx_retain(d)`.
+            let _ = unsafe { self.device_primary_ctx_release(d) };
+            return res;
+        }
+        // SAFETY: Best-effort fallback to registration-time context before unregistering.
+        let _p = (!ctx.is_null()).then(|| unsafe { self.ctx_push_current(ctx) }.ok());
+        // SAFETY: Caller owns the registration.
+        unsafe { self.mem_host_unregister(ptr) }
     }
 
     /// Query `(free_bytes, total_bytes)` on the active CUDA context (`cuMemGetInfo_v2`).
@@ -2258,6 +2317,61 @@ impl Drop for PinnedHostBuf {
             self.budget_reservation = None;
         } else if let Some(res) = self.budget_reservation.take() {
             std::mem::forget(res);
+        }
+    }
+}
+
+pub struct RegisteredHostSlab {
+    driver: Option<Arc<CudaDriver>>, ptr: *const u8, len: usize, registered: bool,
+    owner_device: Option<CuDevice>, owner_context: CuContext,
+    _owner: Arc<dyn AsRef<[u8]> + Send + Sync>,
+}
+pub type RegisteredHostSlice = RegisteredHostSlab;
+// SAFETY: Portable read-only registered host mapping is readable from any thread/CUDA context.
+unsafe impl Send for RegisteredHostSlab {}
+// SAFETY: Exposes immutable `&[u8]` only; underlying `_owner` is `Send + Sync`.
+unsafe impl Sync for RegisteredHostSlab {}
+
+impl RegisteredHostSlab {
+    pub fn register_or_fallback(driver: Option<Arc<CudaDriver>>, owner: Arc<dyn AsRef<[u8]> + Send + Sync>) -> Self {
+        let (ptr, len) = ((*owner).as_ref().as_ptr(), (*owner).as_ref().len());
+        let (mut registered, mut owner_device, mut owner_context) = (false, None, std::ptr::null_mut());
+        if let Some(ref drv) = driver && len > 0 {
+            if let Some(ctx) = drv.current_context() {
+                (owner_device, owner_context) = (drv.current_device(), ctx);
+                // SAFETY: `_owner` keeps `ptr..ptr+len` mapped until after `Drop` unregisters it.
+                registered = unsafe { drv.mem_host_register_readonly(ptr.cast(), len) }.unwrap_or(false);
+            } else if let Ok(dev) = drv.device_get(0) && let Ok(ret) = drv.device_primary_ctx_retain(dev) {
+                (owner_device, owner_context) = (Some(dev), ret);
+                // SAFETY: `ret` is live for `dev` until `device_primary_ctx_release(dev)` below.
+                if let Ok(_p) = unsafe { drv.ctx_push_current(ret) } {
+                    // SAFETY: `_owner` keeps `ptr..ptr+len` mapped until after `Drop` unregisters it.
+                    registered = unsafe { drv.mem_host_register_readonly(ptr.cast(), len) }.unwrap_or(false);
+                }
+                // SAFETY: Balances `device_primary_ctx_retain(dev)`.
+                let _ = unsafe { drv.device_primary_ctx_release(dev) };
+            }
+        }
+        Self { driver, ptr, len, registered, owner_device, owner_context, _owner: owner }
+    }
+    #[inline] pub fn as_ptr(&self) -> *const u8 { self.ptr }
+    #[inline] pub fn len(&self) -> usize { self.len }
+    #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
+    #[inline] pub fn is_cuda_registered(&self) -> bool { self.registered }
+    #[inline] pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: `_owner` keeps `self.ptr..self.ptr + self.len` validly mapped while `self` lives.
+        if self.len == 0 { &[] } else { unsafe { std::slice::from_raw_parts(self.ptr, self.len) } }
+    }
+}
+impl AsRef<[u8]> for RegisteredHostSlab { #[inline] fn as_ref(&self) -> &[u8] { self.as_slice() } }
+impl Drop for RegisteredHostSlab {
+    fn drop(&mut self) {
+        if self.registered && let Some(ref drv) = self.driver {
+            // SAFETY: Registered by `Self::register_or_fallback`; `_owner` is still alive.
+            if let Err(err) = unsafe { drv.mem_host_unregister_ensuring_ctx(self.ptr.cast(), self.owner_device, self.owner_context) } {
+                tracing::warn!(len = self.len, error = %err, "cuMemHostUnregister failed on drop");
+            }
+            self.registered = false;
         }
     }
 }
@@ -20024,5 +20138,14 @@ mod conv2d_fallback_tests {
             code: 1,
         });
         assert!(!non_sticky.is_device_fault());
+    }
+
+    #[test]
+    fn registered_host_slab_fallback_preserves_zero_copy_slice_and_flags() {
+        assert_eq!((CU_MEMHOSTREGISTER_PORTABLE, CU_MEMHOSTREGISTER_READ_ONLY), (0x01, 0x08));
+        let backing = Arc::new(vec![0x5Au8; 4096]);
+        let ptr = backing.as_ptr();
+        let slab = RegisteredHostSlab::register_or_fallback(None, backing);
+        assert!(!slab.is_cuda_registered() && slab.len() == 4096 && slab.as_ptr() == ptr && slab.as_slice()[0] == 0x5A);
     }
 }
