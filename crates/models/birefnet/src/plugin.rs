@@ -270,6 +270,7 @@ impl BiRefNetPlugin {
         let rgb_img = RgbImage::new(iw as usize, ih as usize, irgb)?;
 
         let session_ref = ctx.ensure_session::<BiRefNetSession>(self)?;
+
         let alpha = session_ref.model.predict_alpha(&session_ref.step_ctx, &rgb_img)?;
         let peak_vram_bytes = session_ref
             .step_ctx
