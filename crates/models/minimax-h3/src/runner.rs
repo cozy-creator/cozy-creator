@@ -2108,7 +2108,6 @@ impl MinimaxH3Block {
                         });
                     }
                     let qkv_limit = if dry_elide { eff_chunk.min(s_r) } else { s_r };
-                    let preserve_full_qkv = s_attn.engine().is_dry_run() && eff_chunk < s_r;
                     s_attn.chunked(qkv_limit, eff_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
@@ -2121,22 +2120,11 @@ impl MinimaxH3Block {
                             0,
                             1,
                         )?;
-                        let (mut q_c, mut k_c, mut v_c) = if preserve_full_qkv {
-                            // Keep full `[1, s_r, heads, hd]` `q_full`/`k_full`/`v_full` in
-                            // `pending_allocs` so `attn.forward_into` below flushes their exact
-                            // full extents rather than overwriting them with a chunk slice.
-                            (
-                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
-                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
-                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
-                            )
-                        } else {
-                            (
-                                q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
-                                k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
-                                v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
-                            )
-                        };
+                        let (mut q_c, mut k_c, mut v_c) = (
+                            q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                            k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                            v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                        );
                         let prep_qkv = Linear::prepare_int8_input(
                             cs,
                             &n1,
@@ -7713,5 +7701,60 @@ mod tests {
         let out_6g = run_for_budget(6 * GIB);
         assert_eq!(out_6g, run_for_budget(24 * GIB));
         assert_eq!(out_6g, run_for_budget(32 * GIB));
+    }
+
+    #[test]
+    fn fifteen_second_int8_dryrun_accounts_for_scoped_out_qact_and_int8_attn_workspace() {
+        let cfg = MinimaxH3Config::fl2va();
+        let geom = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
+        let topo = H3UlyssesTopology::build(1, &geom, &cfg).unwrap();
+        let shard = &topo.shards[0];
+        let segments = local_packed_segments(shard);
+        let (s_r, h, rdim) = (shard.seq_len, cfg.hidden_size as usize, cfg.rotary_dim());
+        let dry_eng = Engine::dry_run(SmArch::Sm120, 1, 0);
+        let attn_policy = AttentionPolicy::from_table_for_lane(
+            strassen::adapter::ModelWorkload::H3Turbo,
+            strassen::adapter::InferenceProfile::Fast,
+            SmArch::Sm120,
+            QuantLane::Int8ConvRot,
+        );
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024)
+            .unwrap()
+            .with_quant_policy(QuantPolicy::auto())
+            .with_attn_policy(attn_policy)
+            .with_vram_budget_bytes(32u64 << 30);
+        let dry_wl = WeightLoader::synthetic_on(Arc::clone(&dry_eng), QuantLane::Int8ConvRot, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let mut dry_w = MinimaxH3Weights::load(&cfg, &dry_wl).unwrap();
+        let mut packed_hidden = dry_ctx.alloc_persistent([s_r, h], DType::Bf16).unwrap();
+        let rope_local = RopeTable::from_cos_sin(
+            dry_ctx.alloc_persistent([s_r, rdim / 2], DType::F32).unwrap(),
+            dry_ctx.alloc_persistent([s_r, rdim / 2], DType::F32).unwrap(),
+            rdim,
+            RopeLayout::SplitHalf,
+        ).unwrap();
+        let adaln = dry_ctx.alloc_persistent([cfg.num_layers, 6, 6, h], DType::Bf16).unwrap();
+        dry_ctx.begin_step();
+        dry_w.blocks.for_each(&mut dry_ctx, None, |c, idx, blk| {
+            let row = adaln.narrow(0, idx, 1)?.squeeze(0)?;
+            blk.forward(c, idx, cfg.num_layers, 0, 8, geom.total_tokens, geom.protected_prefix, &mut packed_hidden, Some(&row), &rope_local, &segments, s_r, None, None, None)
+        }).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+        let scratch_hwm = dry_ctx.scratch().high_water_bytes() as u64;
+        // Phase-1 QKV holds out + q/k/v + norm1 parts + n1 + INT8 q_act + act_scales (~9.197 GB).
+        assert!(
+            plan.activation_peak_bytes >= scratch_hwm,
+            "DryRun planned activation peak ({}) must cover live ScratchArena HWM ({scratch_hwm})",
+            plan.activation_peak_bytes
+        );
+        assert!(
+            plan.activation_peak_bytes >= 9_196_000_000,
+            "15s 109k INT8 activation peak ({}) must include scoped_out + q_act + act_scales",
+            plan.activation_peak_bytes
+        );
+        // 50 blocks x 39 verified ops/block (including 150 prepared to_q/to_k/to_v linear_quant ops).
+        let linear_quant_ops = tape.ops.iter().filter(|o| o.op_name == "linear_quant").count();
+        assert_eq!(linear_quant_ops, 50 * (3 + 4 * 3));
     }
 }

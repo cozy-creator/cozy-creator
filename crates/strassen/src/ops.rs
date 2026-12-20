@@ -270,6 +270,23 @@ impl QuantKernelCapabilities {
             has_rotate_prologue: ops.has_rotate_prologue(),
         }
     }
+
+    /// Full architectural quantized kernel capabilities derived from `arch.spec()` for
+    /// values-free `Engine::dry_run` memory planning (no live CUDA sidecar required).
+    pub const fn for_arch(arch: SmArch) -> Self {
+        let spec = arch.spec();
+        Self {
+            has_int8_convrot: spec.has_int8_tc,
+            has_int8_tma_gemm: spec.prefers_tma_int8 && spec.has_int8_tc,
+            has_int8_gemv: spec.has_int8_tc,
+            has_fp8_gemm: spec.has_fp8_tc,
+            has_svdq: true,
+            has_w4a8: spec.has_int8_tc,
+            has_nvfp4: spec.has_nvfp4_tc,
+            has_conv8: spec.has_int8_tc,
+            has_rotate_prologue: true,
+        }
+    }
 }
 
 /// Selected FP8 rowwise Tensor Core GEMM family exported by `strassen_fp8_gemm` (`gemm/gemm_fp8.cu`)
