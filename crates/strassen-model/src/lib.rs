@@ -15,8 +15,12 @@
 pub mod ctx;
 pub mod denoise;
 pub mod error;
+pub mod geometry;
+pub mod media;
+pub mod output;
 pub mod oracle;
 pub mod plugin;
+pub mod prepare;
 pub mod preview;
 pub mod text_encoder;
 pub mod weights;
@@ -28,6 +32,9 @@ pub use crate::ctx::{
 };
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
+pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
+pub use crate::media::{DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb};
+pub use crate::output::{MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output, mux_rgb8_mp4};
 pub use crate::oracle::{
     DEFAULT_TAP_SKETCH_LEN, OracleComparison, OracleMismatchError, OracleReport, TapDelta,
     TapRecorder, TapSample, compare_against_oracle,
@@ -36,6 +43,7 @@ pub use crate::plugin::{
     CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
     PreparedDelegation, PreparedInvocation, StatelessSession, WarmSessionKeySpec,
 };
+pub use crate::prepare::{NormalizedModelPlugin, check_retired_fields, normalize_reference_maps};
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
@@ -119,6 +127,22 @@ mod tests {
         recipes: &[],
         retired_fields: &[],
     };
+
+    #[test]
+    fn typed_preparation_normalizes_maps_and_refuses_retired_fields() {
+        let mut spec = DUMMY_SPEC;
+        spec.retired_fields = &[cozy_plugin_spec::RetiredFieldSpec { name: "old_seed", reason: "use seed" }];
+        assert!(matches!(check_retired_fields(&spec, "generate", &json!({"old_seed":null})),
+            Err(ModelError::Schema(cozy_plugin_spec::SchemaError::RetiredField { .. }))));
+        let normalized = DummyStandalonePlugin.normalize_request("generate",
+            json!({"prompt":{"references":{"z":"first","a":"last"}}})).unwrap();
+        let map = normalized["prompt"]["references"].as_object().unwrap();
+        assert_eq!(map.keys().next().unwrap(), "a");
+        let mut prepared = PreparedInvocation::new("generate", 41u64);
+        assert!(prepared.request_mut::<String>().is_err());
+        *prepared.request_mut::<u64>().unwrap() += 1;
+        assert_eq!(prepared.into_request::<u64>().unwrap(), 42);
+    }
 
     struct DummyStandalonePlugin;
 
