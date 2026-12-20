@@ -433,25 +433,6 @@ impl Store {
                 self.closure(tree)?.into_iter().for_each(|o| root(o.sha256, 0));
             }
         }
-        // Durable worker/attempt leases persisted by `StoreWriter` (`<root>/leases/*.json`)
-        // remain active GC roots even across daemon restarts (`tfs-316`).
-        for lease in super::writer_daemon::load_durable_leases(&self.root)?.into_values() {
-            for sha in lease.content_shas {
-                root(sha, 0);
-            }
-            for model_sha in lease.model_ids {
-                root(model_sha.clone(), 0);
-                if let Ok(meta) = fs::metadata(self.object_path(&model_sha)) {
-                    let obj = ObjectRef {
-                        sha256: model_sha,
-                        length: meta.len(),
-                    };
-                    if let Ok(closure) = self.closure(&obj) {
-                        closure.into_iter().for_each(|o| root(o.sha256, 0));
-                    }
-                }
-            }
-        }
         Ok(roots)
     }
 

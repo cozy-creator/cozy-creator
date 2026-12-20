@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 default = ["net"]
 # Fetch, Hub/S3/R2 download & upload, hf_remote HTTP helper, verification, and the Client session API.
-# Without `net`: local CAS store, single-writer StoreWriter daemon, leases, GC, derived, and format re-exports.
+# Without `net`: local CAS store, retention holds, GC, derived, and format re-exports.
 net = [
     "dep:base64",
     "dep:reqwest",

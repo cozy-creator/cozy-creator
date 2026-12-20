@@ -1,6 +1,6 @@
-//! TensorFS: single-writer local CAS store (`StoreWriter`), durable worker leases & restart
-//! reconciliation, disk budget, LRU GC, verification, and (with `net`, on by default) Hub/S3/R2
-//! fetch, `hf_remote` HTTP helper, and the async `Client` session API (`tfs-315`, `tfs-316`).
+//! TensorFS: local CAS store (`Store`), retention holds, LRU GC, derived cache, verification,
+//! and (with `net`, on by default) Hub/S3/R2 fetch, `hf_remote` HTTP helper, and the async
+//! `Client` session API.
 //!
 //! Offline ETL, model converters, families, quantizers (`faer`/`rayon`/`pulp`), repacking, export,
 //! and the `tfs` CLI live in `tensorfs-tools`. Pure zero-network runtime reading lives in `cozytensors`.

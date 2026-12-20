@@ -28,7 +28,6 @@ mod gc;
 pub use gc::{Collected, Evicted, RemovedModel, RetiredObjects};
 mod records;
 pub mod retention;
-mod writer_daemon;
 
 pub use checkpoint::{
     component_weights_fingerprint, wanted, wanted_components, wanted_exact, wanted_filtered,
@@ -36,10 +35,6 @@ pub use checkpoint::{
 };
 #[doc(hidden)]
 pub use cozytensors::store::records::is_name;
-pub use writer_daemon::{
-    DiskBudgetCategory, DiskBudgetSnapshot, GcReport, LeaseId, ReconciliationSummary, StoreWriter,
-    WorkerLeaseRecord, WriterState,
-};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
