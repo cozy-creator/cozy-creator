@@ -1149,3 +1149,6 @@ fn argmax_slice(logits: &[f32], vocab: usize) -> u32 {
 pub const fn mtp_ggml_type_supported(gt: GgmlType) -> bool {
     gt.is_mmvq_mmq_weight()
 }
+
+#[cfg(test)]
+mod nextn_tests;
