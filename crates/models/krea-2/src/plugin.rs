@@ -23,7 +23,7 @@ use cozy_plugin_spec::{
 };
 use serde_json::{Value, json};
 use strassen::adapter::{
-    AttentionPolicy, LoraSet,
+    AttentionPolicy, LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet, LoraTensorRole,
     ModelWorkload, parse_lora_key,
 };
 #[cfg(feature = "cuda")]
@@ -40,7 +40,7 @@ use strassen::weights::{PinnedModule, WeightLoader};
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
-use strassen_model::VmmDenoiseSession;
+use strassen_components::fixture::convert_bytes_to_f32;
 use strassen_components::media::{ImageOutputFormat, encode_image_rgba};
 use strassen_components::rope::persist_rope;
 #[cfg(feature = "cuda")]
@@ -57,7 +57,7 @@ use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, DenoiseConfig,
     DenoiseLoop, DenoiseStepOutput, ModelError, ModelPlugin, ModelSession,
     PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool, TapSample, TextEncodeRequest,
-    TextEncodeRgbImage, WeightSlots,
+    TextEncodeRgbImage, VmmDenoiseSession, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -607,6 +607,102 @@ fn normalize_krea2_lora_target(target: &str) -> String {
     t.to_owned()
 }
 
+fn load_krea2_lora_from_checkpoint(
+    name: &str,
+    ck: &Checkpoint,
+    strength: f32,
+) -> strassen::Result<Option<LoraAdapter>> {
+    struct Partial {
+        down: Option<(Vec<usize>, Vec<f32>)>,
+        up: Option<(Vec<usize>, Vec<f32>)>,
+        alpha: Option<f32>,
+    }
+    let mut partials: BTreeMap<String, Partial> = BTreeMap::new();
+    let mut config_alpha: Option<f32> = None;
+
+    for comp in ck.components() {
+        let cfg_json: Value =
+            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
+                .unwrap_or(Value::Null);
+        if config_alpha.is_none() {
+            config_alpha = cfg_json
+                .get("lora_alpha")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32);
+        }
+        for t in &comp.tensors {
+            let Some(parsed) = parse_lora_key(&t.key) else {
+                continue;
+            };
+            let raw = ck.read(&comp.name, &t.key).map_err(|e| {
+                strassen::internal::weights::describe_checkpoint_read_error(
+                    ck,
+                    &comp.name,
+                    Some(&format!("Krea 2 LoRA {name}")),
+                    Some(&t.key),
+                    None,
+                    e,
+                )
+            })?;
+            let vals = convert_bytes_to_f32(t.dtype.name(), &raw)
+                .map_err(|e| Error::Weights(format!("decode Krea 2 LoRA {}: {e}", t.key)))?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let target = normalize_krea2_lora_target(&parsed.target_module);
+            let entry = partials.entry(target).or_insert(Partial {
+                down: None,
+                up: None,
+                alpha: None,
+            });
+            match parsed.role {
+                LoraTensorRole::Down => entry.down = Some((shape, vals)),
+                LoraTensorRole::Up => entry.up = Some((shape, vals)),
+                LoraTensorRole::Alpha if vals.len() == 1 => entry.alpha = Some(vals[0]),
+                _ => {}
+            }
+        }
+    }
+
+    if partials.is_empty() {
+        return Ok(None);
+    }
+
+    let mut layers = Vec::with_capacity(partials.len());
+    for (target, p) in partials {
+        let (down_shape, down) = p
+            .down
+            .ok_or_else(|| Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_A")))?;
+        let (up_shape, up) = p
+            .up
+            .ok_or_else(|| Error::Weights(format!("Krea 2 LoRA {name:?} {target} missing lora_B")))?;
+        if down_shape.len() != 2 || up_shape.len() != 2 || down_shape[0] != up_shape[1] {
+            return Err(Error::Weights(format!(
+                "Krea 2 LoRA {name:?} {target} invalid shapes down={down_shape:?} up={up_shape:?}"
+            )));
+        }
+        let (rank, in_features) = (down_shape[0], down_shape[1]);
+        let out_features = up_shape[0];
+        let alpha = p.alpha.or(config_alpha).unwrap_or(rank as f32);
+        layers.push(LoraLayerDelta::new(
+            target,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            down,
+            up,
+            None,
+            LoraFormat::DiffusersLora,
+        )?);
+    }
+
+    Ok(Some(LoraAdapter::from_layers(
+        name,
+        LoraFormat::DiffusersLora,
+        strength,
+        layers,
+    )))
+}
+
 fn load_krea2_adapters(
     engine: &Arc<Engine>,
     dim: usize,
@@ -622,9 +718,7 @@ fn load_krea2_adapters(
     for slot in adapter_slots {
         let adapter_name = format!("{}:{}", slot.slot_name, slot.sha256);
         if let Some(lora) =
-            strassen_model::load_peft_lora_from_checkpoint(
-                &adapter_name, &slot.checkpoint, slot.strength, normalize_krea2_lora_target,
-            )?
+            load_krea2_lora_from_checkpoint(&adapter_name, &slot.checkpoint, slot.strength)?
         {
             set.push(lora);
         }
@@ -1834,8 +1928,9 @@ impl Krea2Session {
             let dim = self.transformer.config.dim;
             let (lora_set, img_in_override) =
                 load_krea2_adapters(&self.engine, dim, &adapter_slots)?;
-            self.loras = lora_set;
+            // Validate the control projection before publishing the new adapter set.
             self.transformer.set_img_in_override(img_in_override)?;
+            self.loras = lora_set;
             self.invalidate_graphs();
             self.active_adapters = requested_keys;
         }
@@ -1934,7 +2029,6 @@ impl Krea2Plugin {
     ) -> Result<ModelOutput> {
         // Fail loudly before any LLM or GPU work if required control/reference images are missing.
         req.validate_control_inputs()?;
-
 
         // Hot-swap built-in control adapters + caller PEFT LoRAs on `Krea2Session`.
         let (cfg, dit_dominant_lane, vae, stride, session_loras) = {

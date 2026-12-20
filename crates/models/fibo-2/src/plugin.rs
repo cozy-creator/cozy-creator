@@ -1085,7 +1085,6 @@ impl Fibo2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedFibo2Request,
     ) -> Result<ModelOutput> {
-
         let (cap_feat_dim, patch_c, dit_dominant_lane) = {
             let weights = ctx.weights().clone();
             let sess = ctx.ensure_session::<Fibo2Session>(self)?;

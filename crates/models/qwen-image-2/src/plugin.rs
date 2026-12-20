@@ -1261,6 +1261,7 @@ fn is_qwen2_oom(err: &QwenImage2Error) -> bool {
 
 fn map_qwen2_vae_err(stage: &str, err: QwenImage2Error) -> ModelError {
     match err {
+        QwenImage2Error::Executor(Error::Cancelled) => ModelError::Cancelled,
         QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
             ModelError::Strassen(Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {msg}")))
         }
@@ -1443,7 +1444,6 @@ impl QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
-
         // Hot-swap Fun Acc PDD, Restore LoRA, composed views, and caller LoRAs in O(1).
         let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas) = {
             let weights = ctx.weights().clone();
@@ -2275,5 +2275,113 @@ mod plugin_tests {
 
         let oom = map_qwen2_vae_err("decode", QwenImage2Error::Executor(Error::OutOfMemory("oom".into())));
         assert!(matches!(oom, ModelError::Strassen(Error::OutOfMemory(_))));
+    }
+
+
+    // Construct the session and adapters without running a model step.
+    fn adapter_fixture() -> QwenImage2Session {
+        let engine = Engine::cpu(strassen::SmArch::Sm89);
+        let cfg = crate::QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 8,
+            out_channels: 8,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            context_in_dim: 32,
+            timestep_embed_dim: 16,
+            mlp_ratio: 2,
+            axes_dims_rope: [4, 6, 6],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let pipeline = QwenImage2Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg,
+            strassen::QuantLane::Bf16,
+            42,
+            false,
+        )
+        .unwrap();
+        QwenImage2Session::from_pipeline(engine, pipeline, None, "fixture")
+    }
+
+    #[test]
+    fn adapter_replacement_failure_keeps_active_state_and_cached_restore() {
+        use strassen::adapter::{LoraAdapter, LoraFormat};
+        let mut session = adapter_fixture();
+        let key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "user".into(),
+                sha256: sha.into(),
+                kind: "standard_lora",
+            }]
+        };
+        let stack = |name: &str| {
+            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                -0.5,
+                Vec::new(),
+            ))
+        };
+        let active = &mut session.active_adapters;
+        let pipeline = &mut session.pipeline;
+        let cache = &mut session.adapter_cache;
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || Ok(stack("a")))
+                .unwrap()
+        );
+        let failure = cache.swap_on_pipeline(pipeline, active, &key("b"), || {
+            Err(ModelError::Weights("unreadable replacement".into()))
+        });
+        assert!(matches!(failure, Err(ModelError::Weights(_))));
+        assert_eq!(*active, key("a"));
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("b"), || Ok(stack("b")))
+                .unwrap()
+        );
+        assert!(
+            cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || panic!(
+                    "lost cached adapter"
+                ))
+                .unwrap()
+        );
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert_eq!(pipeline.adapters().caller_loras[0].strength, -0.5);
+    }
+
+    #[test]
+    fn vae_retry_preserves_cancellation_and_only_retries_oom() {
+        let session = adapter_fixture();
+        let engine = Arc::clone(&session.engine);
+        let mut harness = strassen_model::LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_session(Box::new(session));
+        let mut ctx = harness.ctx().unwrap();
+        let mut attempts = Vec::new();
+        let result = run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "decode", 0, |_, strips| {
+            attempts.push(strips.is_some());
+            if attempts.len() == 1 {
+                Err(Error::OutOfMemory("fixture".into()).into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, [false, true]);
+        let mut calls = 0;
+        let result: Result<()> =
+            run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "encode", 0, |_, _| {
+                calls += 1;
+                Err(Error::Cancelled.into())
+            });
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(ModelError::Cancelled)));
     }
 }
