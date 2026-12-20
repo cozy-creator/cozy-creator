@@ -6430,7 +6430,7 @@ impl Pool {
         // An exclusive scheduler grant is not proof that a capped model fits
         // in this container. Refuse before spawning, without changing placement.
         #[cfg(target_os = "linux")]
-        if !is_strassen && let Some(cap) = self.config.gpu_memory_limit.filter(|&n| n > 0) {
+        if let Some(cap) = self.config.gpu_memory_limit.filter(|&n| !is_strassen && n > 0) {
             let host = varena::ledger::host::budget();
             executor_api::admit_llm_offload(plan_gpu_bytes(plan), cap, host.room())
                 .map_err(|e| io::Error::other(Refused {
