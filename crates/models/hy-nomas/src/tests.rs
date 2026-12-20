@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use strassen::engine::Engine;
 use strassen::{QuantLane, SmArch};
-use strassen::internal::graph::VmmBudget;
-use strassen::internal::weights::CheckpointResolver;
+use strassen::graph::VmmBudget;
+use strassen::weights::CheckpointResolver;
 use strassen::plan::DynamicBound;
 use strassen::{DenoiseGeometry, DitArchitecture};
 use strassen::diffusion::f32_to_bf16_bits;

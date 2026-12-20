@@ -139,8 +139,7 @@ if [[ "$model_checked" -eq 0 ]]; then
   fail "Expected model crate/plugin files under crates/models, found 0"
 fi
 
-# During the parallel plugin conversion, permit only the exact existing
-# imports in the remaining model crates. Duplicate uses are counted separately.
+# No model may depend on a private Strassen module.
 model_internal_uses() {
   find crates/models -type f -name '*.rs' -exec awk '
     FNR == 1 { pending = "" }
@@ -159,7 +158,7 @@ model_internal_uses() {
     }
   ' {} + | sort
 }
-unexpected_internal="$(comm -23 <(model_internal_uses) scripts/ci/model-internal-uses.txt)"
+unexpected_internal="$(model_internal_uses)"
 if [[ -n "$unexpected_internal" ]]; then
   fail "New strassen::internal dependency in a model crate. Use a public Strassen API."
   printf '%s\n' "$unexpected_internal" >&2

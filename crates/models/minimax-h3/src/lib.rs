@@ -151,9 +151,9 @@ pub use story::{
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::internal::graph::BlockGraphSpec;
-use strassen::internal::kernels::{BlockKernelOp, QuantLane};
-use strassen::internal::models::{
+use strassen::graph::BlockGraphSpec;
+use strassen::kernels::{BlockKernelOp, QuantLane};
+use strassen::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
 use strassen::weights::{WeightLoader, WeightManifest};
@@ -442,7 +442,7 @@ impl MinimaxH3Config {
         let mut video_patch_dim: Option<u64> = None;
 
         for t in &component.tensors {
-            let key = strassen::internal::weights::canonical_component_tensor_key(component, &t.key);
+            let key = strassen::weights::canonical_component_tensor_key(component, &t.key);
             let key: &str = &key;
             if let Some(rest) = key.strip_prefix("transformer_blocks.")
                 && let Some((idx_str, suffix)) = rest.split_once('.')
@@ -610,7 +610,7 @@ impl MinimaxH3Config {
 /// Structural heuristic for identifying a MiniMax-H3 transformer component even when `ClassRef` is absent.
 pub fn looks_like_minimax_h3_component(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     let has_audio_in = has("audio_proj_in.weight");
     let has_refiner = has("token_refiner.final_norm.weight");

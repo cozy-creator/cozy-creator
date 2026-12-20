@@ -27,11 +27,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
 use strassen::engine::{Engine, ProcessGroup};
-use strassen::internal::dist::UlyssesPlan;
-use strassen::internal::graph::BlockGraphSpec;
+use strassen::dist::UlyssesPlan;
+use strassen::graph::BlockGraphSpec;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
-use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
     add_in_place, cat, copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
@@ -1391,7 +1391,7 @@ impl H3ImageVaeBridge {
 /// (disjoint from `minimax-h3` video: has `pdd_proj_out.0.weight`, no `audio_proj_in.weight`).
 pub fn looks_like_minimax_h3_image_component(component: &Component) -> bool {
     let has = |k: &str| {
-        strassen::internal::weights::resolve_component_tensor(component, k).is_some()
+        strassen::weights::resolve_component_tensor(component, k).is_some()
     };
     let has_audio_in = has("audio_proj_in.weight");
     let has_pdd_head0 = has("pdd_proj_out.0.weight");
