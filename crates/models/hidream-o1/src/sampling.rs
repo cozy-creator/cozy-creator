@@ -135,7 +135,7 @@ pub fn unipc_schedule(steps: usize, shift: f64) -> (Vec<i64>, Vec<f32>) {
     for i in 0..steps {
         let frac = (i as f64) / (steps as f64);
         let lin = base_start + (base_end - base_start) * frac;
-        let s = strassen::scheduler::rational_time_shift(shift, lin);
+        let s = strassen::diffusion::rational_time_shift(shift, lin);
         timesteps.push((s * 1000.0) as i64);
         sigmas.push(s as f32);
     }

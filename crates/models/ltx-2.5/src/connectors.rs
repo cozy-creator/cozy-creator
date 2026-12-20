@@ -1356,7 +1356,7 @@ mod tests {
     use std::sync::Arc;
 
     use strassen::SmArch;
-    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::diffusion::f32_to_bf16_bits;
     use strassen::adapter::QuantPolicy;
     use strassen::ctx::align_up_256;
     use strassen::engine::Engine;

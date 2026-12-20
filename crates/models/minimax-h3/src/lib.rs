@@ -1058,10 +1058,10 @@ pub fn build_h3_rope_tables(
 /// Exact Diffusers `Timesteps(num_channels=freq_dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// evaluated at **unscaled** MiniMax-H3 timestep `t in [0, 1]`, returned in `f32`.
 pub fn timestep_sinusoidal_f32(t: f32, freq_dim: usize) -> Vec<f32> {
-    strassen_components::schedule::sinusoidal_timestep_embedding_f32(
+    strassen::diffusion::sinusoidal_timestep_embedding_f32(
         &[t],
         freq_dim,
-        strassen_components::schedule::SinusoidalTimestepConfig::unscaled_f32(),
+        strassen::diffusion::SinusoidalTimestepConfig::unscaled_f32(),
     )
     .expect("minimax-h3 timestep_sinusoidal_f32 requires finite timestep and positive even freq_dim")
 }

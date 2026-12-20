@@ -3078,7 +3078,7 @@ pub mod varena_bind {
     use crate::cuda_ffi::{
         CuDevicePtr, CudaBlockGraphRuntime, PinnedHostBuf, StreamHandle,
     };
-    use crate::scheduler::f32_to_bf16_bits;
+    use crate::diffusion::f32_to_bf16_bits;
     use crate::{Error, Result};
 
     /// Default process-wide upper ceiling for pinned host-RAM weight caches (`16 GiB`).
@@ -4530,7 +4530,7 @@ pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u
             let mut out = Vec::with_capacity(raw.len());
             for &c in raw.as_chunks::<2>().0 {
                 let v = f16_to_f32(u16::from_le_bytes(c));
-                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+                out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
             }
             Ok(out)
         }
@@ -4544,7 +4544,7 @@ pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u
             let mut out = Vec::with_capacity(raw.len() / 2);
             for &c in raw.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes(c);
-                out.extend_from_slice(&crate::scheduler::f32_to_bf16_bits(v).to_le_bytes());
+                out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
             }
             Ok(out)
         }
@@ -4575,7 +4575,7 @@ pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8
             }
             let mut out = Vec::with_capacity(raw.len() * 2);
             for &c in raw.as_chunks::<2>().0 {
-                let v = crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c));
+                let v = crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes(c));
                 out.extend_from_slice(&v.to_le_bytes());
             }
             Ok(out)
@@ -5827,11 +5827,11 @@ mod tests {
             convert_packed_tensor_bytes("decoded_bf16", "F32", f32_raw.clone(), 4, "w.f32").unwrap();
         assert_eq!(bf16_from_f32.len(), 4);
         assert_eq!(
-            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[0], bf16_from_f32[1]])),
+            crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[0], bf16_from_f32[1]])),
             1.0
         );
         assert_eq!(
-            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[2], bf16_from_f32[3]])),
+            crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f32[2], bf16_from_f32[3]])),
             -2.5
         );
 
@@ -5843,11 +5843,11 @@ mod tests {
         let bf16_from_f16 =
             convert_packed_tensor_bytes("decoded_bf16", "F16", f16_raw.clone(), 4, "w.f16").unwrap();
         assert_eq!(
-            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[0], bf16_from_f16[1]])),
+            crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[0], bf16_from_f16[1]])),
             1.0
         );
         assert_eq!(
-            crate::scheduler::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[2], bf16_from_f16[3]])),
+            crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes([bf16_from_f16[2], bf16_from_f16[3]])),
             -1.0
         );
 

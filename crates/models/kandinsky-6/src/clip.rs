@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use strassen::ctx::StepCtx;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 pub use strassen_components::clip::{

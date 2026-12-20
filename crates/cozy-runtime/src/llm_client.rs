@@ -25,7 +25,7 @@ use executor_api::{
 use platform::ipc::LocalStream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::{Error, Result};
 
 /// Default environment variable pointing to a running `cozy-llama` IPC endpoint.

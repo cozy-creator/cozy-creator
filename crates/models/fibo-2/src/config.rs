@@ -11,7 +11,7 @@ use strassen::internal::models::{
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
-use strassen_components::schedule::linear_seq_shift;
+use strassen::diffusion::linear_seq_shift;
 use tensorfs::format::Component;
 
 use crate::model::BriaFibo2Transformer2DModel;
@@ -585,12 +585,12 @@ pub fn fibo2_resolution_mu(image_seq_len: usize) -> f64 {
 /// in `(0, 1]`, plus optional trailing `0.0` via [`fibo2_sigmas_with_terminal`]).
 pub fn fibo2_sigmas(steps: usize, image_seq_len: usize) -> Vec<f64> {
     let mu = fibo2_resolution_mu(image_seq_len);
-    strassen_components::schedule::FlowMatch {
-        grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
-        shift: strassen_components::schedule::FlowMatchShift::Exponential(mu),
+    strassen::diffusion::FlowMatch {
+        grid: strassen::diffusion::FlowMatchGrid::DiffusersLinspace,
+        shift: strassen::diffusion::FlowMatchShiftKind::Exponential(mu),
         terminal: None,
         append_zero: false,
-        precision: strassen_components::schedule::FlowMatchPrecision::F64,
+        precision: strassen::diffusion::FlowMatchPrecision::F64,
     }
     .sigmas(steps, image_seq_len)
 }

@@ -33,7 +33,7 @@ use strassen::adapter::{
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{Linear, add_in_place, scale_in_place, to_dtype};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
 use tensorfs::format::Dtype as TensorFsDtype;

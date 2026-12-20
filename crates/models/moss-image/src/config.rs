@@ -520,3 +520,77 @@ impl DitArchitecture for MossImageModel {
         }
     }
 }
+
+/// MOSS-Image default training grid size (`packages/moss-image/moss_image/model.py::MossScheduler`).
+pub const MOSS_DEFAULT_TRAIN_TIMESTEPS: usize = 1000;
+/// MOSS-Image default inference shift (`shift = 5.0`).
+pub const MOSS_DEFAULT_SHIFT: f64 = 5.0;
+/// MOSS-Image default training grid shift (`training_shift = 1.0`).
+pub const MOSS_DEFAULT_TRAINING_SHIFT: f64 = 1.0;
+
+/// Exact MOSS-Image snapped sigma schedule (`packages/moss-image/moss_image/model.py::MossScheduler`):
+/// builds the shifted inference grid over `linspace(1, lower, steps)` and snaps each value to the
+/// nearest point on the `num_train_timesteps`-step `training_shift` grid, deduplicating consecutive
+/// entries and appending terminal `0.0`.
+pub fn moss_snapped_schedule(
+    steps: usize,
+    num_train_timesteps: usize,
+    shift: f64,
+    training_shift: f64,
+) -> Vec<f64> {
+    strassen::diffusion::TimestepSchedule::snapped_grid(
+        steps,
+        num_train_timesteps,
+        shift,
+        training_shift,
+    )
+    .into_sigmas()
+}
+
+/// Reusable MOSS-Image snapped schedule builder (`1000`-step `training_shift = 1.0` grid, `shift = 5.0`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MossSnappedSchedule {
+    pub num_train_timesteps: usize,
+    pub shift: f64,
+    pub training_shift: f64,
+}
+
+impl Default for MossSnappedSchedule {
+    fn default() -> Self {
+        Self {
+            num_train_timesteps: MOSS_DEFAULT_TRAIN_TIMESTEPS,
+            shift: MOSS_DEFAULT_SHIFT,
+            training_shift: MOSS_DEFAULT_TRAINING_SHIFT,
+        }
+    }
+}
+
+impl MossSnappedSchedule {
+    pub fn new(num_train_timesteps: usize, shift: f64, training_shift: f64) -> Self {
+        Self {
+            num_train_timesteps,
+            shift,
+            training_shift,
+        }
+    }
+
+    /// Generate snapped decreasing sigmas ending in `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        moss_snapped_schedule(
+            steps,
+            self.num_train_timesteps,
+            self.shift,
+            self.training_shift,
+        )
+    }
+
+    /// Model timesteps (`sigma * num_train_timesteps`) for each active denoising step (excluding terminal `0.0`).
+    pub fn timesteps(&self, steps: usize) -> Vec<f64> {
+        let sigmas = self.sigmas(steps);
+        let scale = self.num_train_timesteps.max(1) as f64;
+        sigmas[..sigmas.len().saturating_sub(1)]
+            .iter()
+            .map(|&s| s * scale)
+            .collect()
+    }
+}

@@ -7,7 +7,6 @@ use strassen::ctx::StepCtx;
 use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
 use strassen::graph::{GraphStats, StepGraph};
 use strassen::nn::{self, RopeTable};
-use strassen::scheduler::Krea2ShiftSchedule;
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::{Error, Result};
 use strassen_components::rope::{persist_rope, persist_tensor};
@@ -18,7 +17,7 @@ use strassen_components::vae::qwen_image::{
 
 use crate::config::{
     KREA2_MAX_GUIDANCE, KREA2_PIXEL_STRIDE, KREA2_RAW_DEFAULT_GUIDANCE, KREA2_RAW_DEFAULT_STEPS,
-    KREA2_TURBO_DEFAULT_GUIDANCE, KREA2_TURBO_DEFAULT_STEPS,
+    KREA2_TURBO_DEFAULT_GUIDANCE, KREA2_TURBO_DEFAULT_STEPS, Krea2ShiftSchedule,
 };
 use crate::model::{
     Krea2ControlMode, Krea2ForwardConditioning, Krea2Transformer2DModel,

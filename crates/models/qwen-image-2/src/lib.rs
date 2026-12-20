@@ -50,9 +50,9 @@ use serde::{Deserialize, Serialize};
 use strassen::internal::graph::BlockGraphSpec;
 use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits, quantize_bf16};
 use strassen::weights::{WeightLoader, WeightManifest};
-pub use strassen_components::schedule::{
+pub use strassen::diffusion::{
     linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
 };
 use tensorfs::format::Component;
@@ -945,7 +945,7 @@ pub fn build_qwen2_schedule(
     image_seq_len: usize,
 ) -> Vec<f64> {
     let shift = if cfg.use_dynamic_shifting {
-        strassen_components::schedule::FlowMatchShift::SeqLinear {
+        strassen::diffusion::FlowMatchShiftKind::SeqLinear {
             base_len: cfg.base_image_seq_len,
             max_len: cfg.max_image_seq_len,
             base: cfg.base_shift,
@@ -953,16 +953,16 @@ pub fn build_qwen2_schedule(
             exponential: cfg.time_shift_type == TimeShiftType::Exponential,
         }
     } else if (cfg.shift - 1.0).abs() > f64::EPSILON {
-        strassen_components::schedule::FlowMatchShift::Rational(cfg.shift)
+        strassen::diffusion::FlowMatchShiftKind::Rational(cfg.shift)
     } else {
-        strassen_components::schedule::FlowMatchShift::None
+        strassen::diffusion::FlowMatchShiftKind::None
     };
-    strassen_components::schedule::FlowMatch {
-        grid: strassen_components::schedule::FlowMatchGrid::DiffusersLinspace,
+    strassen::diffusion::FlowMatch {
+        grid: strassen::diffusion::FlowMatchGrid::DiffusersLinspace,
         shift,
         terminal: cfg.shift_terminal,
         append_zero: true,
-        precision: strassen_components::schedule::FlowMatchPrecision::F64RoundedToF32,
+        precision: strassen::diffusion::FlowMatchPrecision::F64RoundedToF32,
     }
     .sigmas(steps, image_seq_len)
 }
@@ -1079,10 +1079,10 @@ impl PrefixKvCacheSpec {
 // ============================================================================
 
 pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
-    strassen_components::schedule::sinusoidal_timestep_embedding_bf16(
+    strassen::diffusion::sinusoidal_timestep_embedding_bf16(
         values,
         dim,
-        strassen_components::schedule::SinusoidalTimestepConfig::qwen_f32(),
+        strassen::diffusion::SinusoidalTimestepConfig::scaled_1000_f32_padded(),
     )
     .expect("qwen-image-2 timestep_sinusoidal_bf16 requires finite timesteps and non-zero dim")
 }

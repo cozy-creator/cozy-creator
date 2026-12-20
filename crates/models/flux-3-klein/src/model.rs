@@ -6,20 +6,21 @@ use std::sync::Arc;
 
 use strassen::adapter::LoraSet;
 use strassen::ctx::StepCtx;
-use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
+use strassen::diffusion::{
+    CfgArgs, SinusoidalTimestepConfig, cfg_blend_f32_or_bf16, f32_to_bf16_bits,
+    sinusoidal_timestep_embedding_bf16,
+};
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
-use strassen::scheduler::f32_to_bf16_bits;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 use strassen_components::rope::{
     flux3_4d_positions, flux3_image_positions, flux3_reference_positions, flux3_text_positions,
     rope_tables_alias,
 };
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 use strassen_model::SlotPool;
 
 use crate::config::{FLUX3_IMAGE_ROPE_SCALE, Flux3KleinConfig};
@@ -64,7 +65,11 @@ pub fn joint_position_ids(
 /// Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// matching `packages/flux-3-klein/flux_3_klein/klein.py::_embed` (`now = bf16(t); time_proj(now * 1000).to(bf16)`).
 pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> strassen::Result<Vec<u8>> {
-    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::flux_bf16())
+    sinusoidal_timestep_embedding_bf16(
+        &[value],
+        dim,
+        SinusoidalTimestepConfig::scaled_1000_bf16_f64(),
+    )
 }
 
 // ============================================================================

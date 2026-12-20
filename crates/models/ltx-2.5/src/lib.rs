@@ -139,7 +139,7 @@ use strassen::internal::kernels::{BlockKernelOp, QuantLane};
 use strassen::internal::models::{
     BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::scheduler::rational_time_shift;
+use strassen::diffusion::rational_time_shift;
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 

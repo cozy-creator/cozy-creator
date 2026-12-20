@@ -19,7 +19,7 @@ use strassen::adapter::{LoraAdapter, LoraLayerDelta, LoraSet};
 use strassen::ctx::StepCtx;
 use strassen::internal::models::ExpectedTensor;
 use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};

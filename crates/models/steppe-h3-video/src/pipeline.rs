@@ -201,7 +201,7 @@ pub fn compute_sigma_schedule(steps: usize, shift: f64) -> Result<Vec<f32>> {
             "Steppe sigma shift must be positive and finite, got {shift}"
         )));
     }
-    Ok(strassen::scheduler::shifted_linear_schedule(steps, shift)
+    Ok(strassen::diffusion::shifted_linear_schedule(steps, shift)
         .into_iter()
         .map(|s| s as f32)
         .collect())

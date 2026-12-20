@@ -379,7 +379,7 @@ fn fibo2_manifest_loader_preserves_783_tensors_and_projection_dims() {
 
 #[test]
 fn fibo2_resolution_mu_continuity_and_4mp_log_snr_scaling() {
-    use strassen_components::schedule::linear_seq_shift;
+    use strassen::diffusion::linear_seq_shift;
 
     use crate::config::{
         FIBO2_HIRES_TRIGGER_PIXELS, FIBO2_MAX_MEGAPIXELS, FIBO2_NATIVE_MAX_MEGAPIXELS,

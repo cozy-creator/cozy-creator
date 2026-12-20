@@ -13,7 +13,7 @@ use strassen::nn::{
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
 use strassen::{Error, Result};
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
+use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_f32};
 
 use crate::config::{Krea2BuiltinAdapter, Krea2Config};
 

@@ -1083,3 +1083,39 @@ fn moss_plugin_single_image_schema_refuses_num_images_gt_1() {
             .is_ok()
     );
 }
+
+#[test]
+fn moss_snapped_schedule_matches_python_reference() {
+    let sched = crate::MossSnappedSchedule::default();
+    let s8 = sched.sigmas(8);
+    let expected_8 = [
+        1.0, 0.968, 0.926, 0.871, 0.791, 0.671, 0.463, 0.024, 0.0,
+    ];
+    assert_eq!(s8.len(), expected_8.len());
+    for (i, &want) in expected_8.iter().enumerate() {
+        assert!((s8[i] - want).abs() < 1e-6);
+    }
+
+    let s50 = sched.sigmas(50);
+    let s50_fn = crate::moss_snapped_schedule(
+        50,
+        crate::MOSS_DEFAULT_TRAIN_TIMESTEPS,
+        crate::MOSS_DEFAULT_SHIFT,
+        crate::MOSS_DEFAULT_TRAINING_SHIFT,
+    );
+    assert_eq!(s50, s50_fn);
+    assert_eq!(s50.len(), 51);
+    for (i, &want) in [1.0, 0.996, 0.992, 0.987, 0.983].iter().enumerate() {
+        assert!((s50[i] - want).abs() < 1e-6);
+    }
+    assert!((s50[47] - 0.193).abs() < 1e-6);
+    assert!((s50[48] - 0.115).abs() < 1e-6);
+    assert!((s50[49] - 0.024).abs() < 1e-6);
+    assert_eq!(s50[50], 0.0);
+    assert!(s50.windows(2).all(|w| w[0] > w[1]));
+
+    let t8 = sched.timesteps(8);
+    assert_eq!(t8.len(), 8);
+    assert!((t8[0] - 1000.0).abs() < 1e-4);
+    assert!((t8[7] - 24.0).abs() < 1e-4);
+}

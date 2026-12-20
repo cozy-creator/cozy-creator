@@ -506,12 +506,12 @@ pub fn looks_like_hy_nomas_component(comp: &Component) -> bool {
 /// For canonical `steps = 8, shift = 5.0`:
 /// `[1.0000, 0.972222, 0.9375, 0.892857, 0.833333, 0.7500, 0.6250, 0.416667, 0.0000]`.
 pub fn hy_nomas_distilled_sigmas(steps: usize, shift: f64) -> Vec<f64> {
-    strassen_components::schedule::FlowMatch {
-        grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
-        shift: strassen_components::schedule::FlowMatchShift::Rational(shift),
+    strassen::diffusion::FlowMatch {
+        grid: strassen::diffusion::FlowMatchGrid::Inclusive,
+        shift: strassen::diffusion::FlowMatchShiftKind::Rational(shift),
         terminal: None,
         append_zero: false,
-        precision: strassen_components::schedule::FlowMatchPrecision::F64,
+        precision: strassen::diffusion::FlowMatchPrecision::F64,
     }
     .sigmas(steps, 0)
 }

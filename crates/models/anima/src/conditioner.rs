@@ -17,7 +17,7 @@ use strassen::ctx::StepCtx;
 use strassen::nn::{
     self, AttnSpec, Attention, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 use strassen::{Error, Result};

@@ -10,7 +10,7 @@ use strassen::nn::{
     AttnSpec, Attention, LayerNorm, Linear, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
     contiguous, gelu, gelu_tanh,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::Tensor;
 use strassen::weights::{WeightLoader, WeightTensor};
 use strassen::{Error, Result};

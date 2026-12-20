@@ -17,7 +17,7 @@ use strassen::nn::{
     AttnSpec, Attention, KvCacheOp, Linear, RMSNorm, RopeTable, UlyssesMode, add_in_place, cat,
     copy_into, silu,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::nn::linear::PreparedInt8Input;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};

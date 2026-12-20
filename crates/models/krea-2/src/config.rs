@@ -832,3 +832,113 @@ impl DitArchitecture for Krea2Model {
         }
     }
 }
+
+/// Krea 2 default dynamic-shift base image sequence length (`256` tokens).
+pub const KREA2_BASE_IMAGE_SEQ_LEN: usize = 256;
+/// Krea 2 default dynamic-shift max image sequence length (`6400` tokens).
+pub const KREA2_MAX_IMAGE_SEQ_LEN: usize = 6400;
+/// Krea 2 default dynamic-shift base shift (`0.5`).
+pub const KREA2_BASE_SHIFT: f64 = 0.5;
+/// Krea 2 default dynamic-shift max shift (`1.15`).
+pub const KREA2_MAX_SHIFT: f64 = 1.15;
+/// Krea 2 Turbo (distilled TDM) fixed exponential shift `mu` (`1.15`).
+pub const KREA2_DISTILLED_MU: f64 = 1.15;
+
+/// Exact Krea 2 / Diffusers linear resolution shift `calculate_shift`.
+pub fn krea2_calculate_shift(
+    image_seq_len: usize,
+    base_seq_len: usize,
+    max_seq_len: usize,
+    base_shift: f64,
+    max_shift: f64,
+) -> f64 {
+    strassen::diffusion::linear_seq_shift(
+        image_seq_len,
+        base_seq_len,
+        max_seq_len,
+        base_shift,
+        max_shift,
+    )
+}
+
+/// Exact Krea 2 exponential time-shifted sigma schedule (`packages/krea-2/krea_2/model.py::Krea2.denoise`).
+pub fn krea2_schedule(steps: usize, image_tokens: usize, distilled: bool) -> Vec<f64> {
+    let sched = if distilled {
+        Krea2ShiftSchedule::turbo()
+    } else {
+        Krea2ShiftSchedule::raw(image_tokens)
+    };
+    sched.sigmas(steps)
+}
+
+/// Reusable Krea 2 dynamic exponential time-shift schedule builder (Raw & distilled Turbo).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Krea2ShiftSchedule {
+    pub image_tokens: usize,
+    pub distilled: bool,
+    pub base_seq_len: usize,
+    pub max_seq_len: usize,
+    pub base_shift: f64,
+    pub max_shift: f64,
+    pub distilled_mu: f64,
+}
+
+impl Krea2ShiftSchedule {
+    /// Raw Krea 2 schedule with resolution-dependent `mu` (`base=256..6400 -> 0.5..1.15`).
+    pub fn raw(image_tokens: usize) -> Self {
+        Self {
+            image_tokens,
+            distilled: false,
+            base_seq_len: KREA2_BASE_IMAGE_SEQ_LEN,
+            max_seq_len: KREA2_MAX_IMAGE_SEQ_LEN,
+            base_shift: KREA2_BASE_SHIFT,
+            max_shift: KREA2_MAX_SHIFT,
+            distilled_mu: KREA2_DISTILLED_MU,
+        }
+    }
+
+    /// Distilled Krea 2 Turbo schedule with fixed `mu = 1.15`.
+    pub fn turbo() -> Self {
+        Self {
+            image_tokens: 0,
+            distilled: true,
+            base_seq_len: KREA2_BASE_IMAGE_SEQ_LEN,
+            max_seq_len: KREA2_MAX_IMAGE_SEQ_LEN,
+            base_shift: KREA2_BASE_SHIFT,
+            max_shift: KREA2_MAX_SHIFT,
+            distilled_mu: KREA2_DISTILLED_MU,
+        }
+    }
+
+    /// Effective exponential shift parameter `mu`.
+    pub fn mu(&self) -> f64 {
+        if self.distilled {
+            self.distilled_mu
+        } else {
+            krea2_calculate_shift(
+                self.image_tokens,
+                self.base_seq_len,
+                self.max_seq_len,
+                self.base_shift,
+                self.max_shift,
+            )
+        }
+    }
+
+    /// Generate `steps + 1` monotonically decreasing sigmas from `1.0` to `0.0`.
+    pub fn sigmas(&self, steps: usize) -> Vec<f64> {
+        let n = steps.max(1);
+        let mu = self.mu();
+        let mut out = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let t = if n == 1 {
+                1.0
+            } else {
+                1.0 - (i as f64) * (1.0 - 1.0 / (n as f64)) / ((n - 1) as f64)
+            };
+            out.push(strassen::diffusion::exponential_time_shift(mu, t));
+        }
+        out.push(0.0);
+        out
+    }
+}

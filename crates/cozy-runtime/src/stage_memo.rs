@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use executor_api::{Answer, MemoSettings};
 use serde_json::{Value, json};
-use strassen::scheduler::bf16_bits_to_f32;
+use strassen::diffusion::bf16_bits_to_f32;
 use strassen::{Error, Result};
 use tensorfs::sha256::{
     Sha256, digest as sha256_digest, hex as sha256_hex, hex_digest as sha256_hex_digest,
@@ -1450,7 +1450,7 @@ pub(crate) fn check_memo_hidden_dim_f32(
 mod tests {
     use super::*;
     use crate::llm_client::{Flux2EncoderProfile, Qwen3VlMode};
-    use strassen::scheduler::f32_to_bf16_bits;
+    use strassen::diffusion::f32_to_bf16_bits;
 
     fn sample_bf16_hs(seq_len: usize, hidden_dim: usize, offset: f32) -> ExtractedHiddenStates {
         let mut hidden_states_bf16 = Vec::with_capacity(seq_len * hidden_dim * 2);

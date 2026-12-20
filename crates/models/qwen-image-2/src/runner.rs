@@ -15,7 +15,7 @@ use strassen::nn::{
     RopeLayout, RopeTable, cat, copy_into, gate_residual_in_place_with_mode, gelu_tanh, silu,
     to_dtype,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
@@ -1514,7 +1514,7 @@ mod tests {
             raw.as_chunks::<2>()
                 .0
                 .iter()
-                .map(|&c| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes(c)))
+                .map(|&c| strassen::diffusion::bf16_bits_to_f32(u16::from_le_bytes(c)))
                 .collect()
         };
         let q = to_bf16(&[1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);

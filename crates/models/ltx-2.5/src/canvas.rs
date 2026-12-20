@@ -181,7 +181,7 @@ pub fn ancestral_euler_step(
     } else {
         None
     };
-    strassen_components::schedule::ancestral_euler_step(
+    strassen::diffusion::ancestral_euler_step(
         sample,
         velocity,
         clean,

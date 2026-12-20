@@ -27,7 +27,7 @@ use strassen::nn::{
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 use strassen::{Error, Result};
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
+use strassen::diffusion::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
 use crate::config::AnimaConfig;
 
@@ -771,8 +771,8 @@ impl CosmosTransformer3DModel {
             let hidden = sh.patch_embed_proj.forward(ctx, &patches)?;
 
             // Match Diffusers: `timestep = t.expand(1).to(bf16) / 1000` -> Timesteps(2048, cos-first, unscaled_f32)
-            let t_bf16 = strassen::scheduler::bf16_bits_to_f32(
-                strassen::scheduler::f32_to_bf16_bits(timestep),
+            let t_bf16 = strassen::diffusion::bf16_bits_to_f32(
+                strassen::diffusion::f32_to_bf16_bits(timestep),
             );
             let t_proj_bytes = sinusoidal_timestep_embedding_bf16(
                 &[t_bf16],

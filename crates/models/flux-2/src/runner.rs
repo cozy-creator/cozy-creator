@@ -11,10 +11,11 @@ use crate::{
     FLUX2_REFERENCE_TIME_STEP, FLUX2_ROPE_AXES_DIMS, FLUX2_ROPE_THETA, Flux2Config,
     grid_position_ids, text_position_ids,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::{
+    SinusoidalTimestepConfig, f32_to_bf16_bits, sinusoidal_timestep_embedding_bf16,
+};
 use strassen::{Error, Result};
 use strassen_components::rope::flux2_4d_positions;
-use strassen_components::schedule::{SinusoidalTimestepConfig, sinusoidal_timestep_embedding_bf16};
 
 pub use strassen::internal::ops::{AttnBackend, BenchWeightLane};
 pub use strassen::internal::tensor::{LatentStats, read_peak_host_rss_bytes, summarize_bf16_latent};
@@ -395,7 +396,11 @@ pub fn build_flux2_rope_tables_with_references(
 /// Exact Diffusers `Timesteps(num_channels=dim, flip_sin_to_cos=True, downscale_freq_shift=0)`
 /// encoding of `bf16(bf16(value) * 1000.0)` returned as little-endian BF16 bytes (`dim * 2` B).
 pub fn timestep_sinusoidal_bf16(value: f32, dim: usize) -> Vec<u8> {
-    sinusoidal_timestep_embedding_bf16(&[value], dim, SinusoidalTimestepConfig::flux_bf16())
+    sinusoidal_timestep_embedding_bf16(
+        &[value],
+        dim,
+        SinusoidalTimestepConfig::scaled_1000_bf16_f64(),
+    )
         .expect("flux-2 timestep_sinusoidal_bf16 requires finite timestep and positive even dim")
 }
 
@@ -418,8 +423,9 @@ pub mod gpu {
         summarize_bf16_latent,
     };
     use crate::{
-        FLUX2_DEV_DEFAULT_GUIDANCE, FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, Flux2Config,
-        Flux2Model, Flux2StepState, Flux2Transformer, attn_backend_to_v1,
+        FLUX2_DEV_DEFAULT_GUIDANCE, FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE,
+        FLUX2_TURBO_SIGMAS, Flux2Config, Flux2Model, Flux2StepState, Flux2Transformer,
+        attn_backend_to_v1, flux2_schedule,
     };
     use strassen_components::fixture::deterministic_bf16_vec;
     use strassen::adapter::{
@@ -429,7 +435,6 @@ pub mod gpu {
     use strassen::engine::{Engine, EngineConfig};
     use strassen::QuantLane;
     use strassen::nn::{RopeLayout, RopeTable};
-    use strassen::scheduler::{FlowScheduleKind, build_schedule};
     use strassen::graph::StepGraph;
     use strassen::weights::WeightLoader;
     use strassen::{Error, Result};
@@ -862,13 +867,15 @@ pub mod gpu {
             }
             let use_turbo_sigmas = config.turbo && self.transformer.config.guidance_embeds;
             let mut timesteps = self.loaded_sigmas.clone().unwrap_or_else(|| {
-                build_schedule(
-                    FlowScheduleKind::Flux2Empirical {
-                        image_tokens: self.img_tokens,
-                        turbo: use_turbo_sigmas,
-                    },
-                    config.steps.max(1),
-                )
+                if use_turbo_sigmas {
+                    flux2_schedule(
+                        FLUX2_TURBO_SIGMAS.len(),
+                        self.img_tokens,
+                        Some(&FLUX2_TURBO_SIGMAS),
+                    )
+                } else {
+                    flux2_schedule(config.steps.max(1), self.img_tokens, None)
+                }
             });
             if let Some(d) = denoise {
                 if !d.is_finite() || d <= 0.0 || d > 1.0 {
@@ -1040,7 +1047,7 @@ pub mod gpu {
 
 #[cfg(test)]
 mod tests {
-    use strassen::scheduler::bf16_bits_to_f32;
+    use strassen::diffusion::bf16_bits_to_f32;
 
     use super::*;
     use crate::Flux2Model;

@@ -12,7 +12,7 @@ use crate::{Kandinsky6Error, Result};
 /// Flow-matching time shift: `shift * t / (1 + (shift - 1) * t)`.
 #[inline]
 pub fn shift_timestep(t: f64, shift: f64) -> f64 {
-    strassen::scheduler::rational_time_shift(shift, t)
+    strassen::diffusion::rational_time_shift(shift, t)
 }
 
 /// Inverse of [`shift_timestep`]: `sigma / (shift + (1 - shift) * sigma)`.
@@ -44,12 +44,12 @@ impl FlowMatchEulerScheduler {
 
     /// Generate `steps + 1` shifted sigmas descending from `1.0` to `0.0`.
     pub fn sigmas(&self, steps: usize) -> Vec<f64> {
-        strassen_components::schedule::FlowMatch {
-            grid: strassen_components::schedule::FlowMatchGrid::Inclusive,
-            shift: strassen_components::schedule::FlowMatchShift::Rational(self.shift),
+        strassen::diffusion::FlowMatch {
+            grid: strassen::diffusion::FlowMatchGrid::Inclusive,
+            shift: strassen::diffusion::FlowMatchShiftKind::Rational(self.shift),
             terminal: None,
             append_zero: false,
-            precision: strassen_components::schedule::FlowMatchPrecision::F64,
+            precision: strassen::diffusion::FlowMatchPrecision::F64,
         }
         .sigmas(steps, 0)
     }

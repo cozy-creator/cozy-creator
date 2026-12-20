@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::kernels::{QuantLane, SmArch};
-use crate::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::{Error, Result};
 
 /// Quantization lane preference attached to a [`crate::v1::ctx::StepCtx`].

@@ -1069,7 +1069,7 @@ pub fn regenerate_shifted_grid(start: f64, steps: usize, shift: f64) -> Result<V
     sigmas.push(start);
     for i in 1..steps {
         let x = raw * (1.0 - (i as f64) / (steps as f64));
-        sigmas.push(strassen::scheduler::rational_time_shift(shift, x));
+        sigmas.push(strassen::diffusion::rational_time_shift(shift, x));
     }
     Ok(sigmas)
 }

@@ -34,7 +34,7 @@ use strassen::adapter::{LoraAdapter, LoraSet, f16_bits_to_f32};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::nn::{AdalnTable, Linear, contiguous, to_dtype};
-use strassen::scheduler::bf16_bits_to_f32;
+use strassen::diffusion::bf16_bits_to_f32;
 use strassen::tensor::{DType, DimVec, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader, WeightTensor};
 use tensorfs::format::Dtype as TensorFsDtype;
@@ -2041,7 +2041,7 @@ mod tests {
     use strassen::ctx::StepCtx;
     use strassen::engine::Engine;
     use strassen::SmArch;
-    use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+    use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 
     use super::*;
     use crate::plates::{PlateMode, build_test_safetensors, load_h3_adapter_safetensors};

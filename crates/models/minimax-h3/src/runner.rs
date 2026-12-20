@@ -24,7 +24,7 @@ use strassen::nn::{
     RopeTable, UlyssesMode, add_in_place, cat, contiguous, copy_into, euler_step_in_place,
     gate_residual_in_place, silu, to_dtype,
 };
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::graph::{GraphStats, StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
