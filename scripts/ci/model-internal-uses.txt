@@ -28,5 +28,6 @@ crates/models/minimax-h3/src/p_h3_image.rs:usestrassen::internal::graph::BlockGr
 crates/models/minimax-h3/src/p_h3_image.rs:usestrassen::internal::models::{BlockGroupSpec,DenoiseGeometry,DitArchitecture,ExpectedTensor};
 crates/models/minimax-h3/src/runner.rs:.filter(|g|g.kind==strassen::internal::models::BlockGroupKind::StreamedBlock)
 crates/models/minimax-h3/src/runner.rs:usestrassen::internal::dist::UlyssesPlan;
+crates/models/minimax-h3/src/runner.rs:usestrassen::internal::weights::{
 crates/models/relayvsr/src/config.rs:usestrassen::internal::graph::{BlockGraphSpec,BlockKernelOp};
 crates/models/relayvsr/src/config.rs:usestrassen::internal::models::{BlockGroupSpec,DenoiseGeometry,DitArchitecture,ExpectedTensor};

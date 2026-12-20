@@ -4723,7 +4723,7 @@ impl<E> ExpertBank<E> {
 /// Resolve model components and adapter references without exposing allocation internals.
 pub use crate::raw_weights::{
     COMPOSED_ADAPTER_GRAPH_ASSET, CheckpointResolver, VARENA_PART_ALIGN, base_layer_alias_key,
-    canonical_component_tensor_key, describe_checkpoint_read_error, resolve_component_tensor,
+    canonical_component_tensor_key, describe_checkpoint_read_error, global_pinned_host_budget, resolve_component_tensor,
 };
 
 #[cfg(test)]
