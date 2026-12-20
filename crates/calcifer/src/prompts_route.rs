@@ -277,6 +277,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn observed_route_facts_are_top_level_and_missing_evidence_is_omitted() {
+        let plan = AutoRoutePlan {
+            tool: "sdxl/image".into(),
+            model_key: "sdxl/image".into(),
+            prompt_field: "instructions".into(),
+            models_override: None,
+            lora_override: None,
+            params: BTreeMap::new(),
+            prompt: "Lighthouse".into(),
+            negative_prompt: None,
+            provenance: Default::default(),
+        };
+        let response = |execution| {
+            serde_json::to_value(PromptRouteResponse::new(plan.clone(), execution)).unwrap()
+        };
+        let absent = response(Default::default());
+        assert_eq!(absent["model"], "sdxl/image");
+        assert!(absent.get("executed_machine").is_none());
+        assert!(absent.get("effective_priority").is_none());
+
+        let observed = response(crate::vlm::ChatExecution {
+            executed_machine: Some("gpu-a".into()),
+            effective_priority: Some(::api::machine::RequestPriority::Interactive),
+        });
+        assert_eq!(observed["executed_machine"], "gpu-a");
+        assert_eq!(observed["effective_priority"], "interactive");
+    }
+
+    #[test]
     fn infer_kind_maps_video_and_audio_capabilities() {
         assert_eq!(infer_kind(None, Some("t2v")).unwrap(), "video");
         assert_eq!(infer_kind(None, Some("i2v")).unwrap(), "video");

@@ -79,24 +79,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
     }
 
     let mut table = Table::new(ctx, ["FIELD", "VALUE"]);
-    for (label, key) in [
-        ("model", "model"),
-        ("model_key", "model_key"),
-        ("checkpoint", "checkpoint"),
-        ("router_model", "router_model"),
-        ("executed_machine", "executed_machine"),
-        ("effective_priority", "effective_priority"),
-        ("positive_prompt", "positive_prompt"),
-        ("negative_prompt", "negative_prompt"),
-        ("rationale", "rationale"),
-    ] {
-        if let Some(val) = routed
-            .get(key)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            table = table.row([label.to_owned(), val.to_owned()]);
-        }
+    for (label, value) in route_fields(&routed) {
+        table = table.row([label.to_owned(), value.to_owned()]);
     }
     if let Some(loras) = routed
         .get("loras")
@@ -135,4 +119,43 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn route_fields(routed: &Value) -> impl Iterator<Item = (&'static str, &str)> {
+    [
+        "model",
+        "model_key",
+        "checkpoint",
+        "router_model",
+        "executed_machine",
+        "effective_priority",
+        "positive_prompt",
+        "negative_prompt",
+        "rationale",
+    ]
+    .into_iter()
+    .filter_map(|key| {
+        let value = routed.get(key)?.as_str().filter(|s| !s.trim().is_empty())?;
+        Some((key, value))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_table_keeps_actual_placement_and_priority_without_inventing_defaults() {
+        let reply = json!({
+            "model": "sdxl/image",
+            "executed_machine": "gpu-b",
+            "effective_priority": "background",
+        });
+        assert_eq!(
+            route_fields(&reply).collect::<Vec<_>>(),
+            [("model", "sdxl/image"), ("executed_machine", "gpu-b"), ("effective_priority", "background")]
+        );
+        let missing = json!({"model": "sdxl/image", "executed_machine": " ", "requested_priority": "interactive"});
+        assert_eq!(route_fields(&missing).collect::<Vec<_>>(), [("model", "sdxl/image")]);
+    }
 }

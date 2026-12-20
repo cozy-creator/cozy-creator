@@ -473,12 +473,12 @@ pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Res
 
 /// Evidence from the completed VLM attempt. A requested priority or a placement
 /// quote is never evidence that the machine executed the call at that priority.
-#[derive(Debug, Default, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub(crate) struct ChatExecution {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub executed_machine: Option<String>,
+    pub(crate) executed_machine: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effective_priority: Option<::api::machine::RequestPriority>,
+    pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
 }
 
 #[derive(Default)]
@@ -550,7 +550,10 @@ pub(crate) async fn complete_chat_with_execution(
         .and_then(|store| store.run(id.as_str()))
         .ok()
         .flatten()
-        .map(|row| seen.settled(row.machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref()))
+        .map(|row| {
+            let machine = row.machine.as_deref().map(|name| api.calcifer.machine_name_now(name));
+            seen.settled(machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref())
+        })
         .unwrap_or_default();
     Ok((out.trim().to_owned(), execution))
 }
