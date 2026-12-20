@@ -970,7 +970,6 @@ fn moss_plugin_cfg_runs_single_batch_te_emits_taps_preempts_bit_identically_and_
                         "steps": 3,
                         "guidance": 3.0,
                         "seed": 7,
-                        "output_format": "png",
                     }),
                 )
                 .expect("MOSS CFG run");

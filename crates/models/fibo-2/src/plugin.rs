@@ -23,7 +23,7 @@ use cozy_model_catalog::models::rmbg_3::{
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -73,8 +73,6 @@ use crate::pipeline::{
     Fibo2DenoiseConditioning, Fibo2DenoiseHooks, Fibo2GenerateParams, Fibo2Pipeline,
     Fibo2TextBundles, fibo2_hires_base_size,
 };
-
-const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
 /// Companion `ModelSpec`s served by [`Fibo2Plugin`].
 static FIBO2_COMPANION_SPECS: &[&ModelSpec] = &[&RMBG3_SPEC];
@@ -336,99 +334,18 @@ pub fn assemble_fibo2_bundles_from_15_layers_f32(
 // Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
 // ============================================================================
 
-/// Wire input contract for `fibo-2/generate` (flattens catalog [`GenerateInput`]).
+/// Temporary wire shim for `fibo-2/generate` (flattens catalog [`GenerateInput`]).
+// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs:11975` stops passing `width`/`height`.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
+    summary = "Fibo 2.0 Dev, 50 steps with CFG 5: text to image, or an edit of up to four ordered pictures."
 )]
 pub struct Fibo2GenerateInputs {
     #[cozy(flatten)]
     pub catalog: GenerateInput,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(default = true)]
-    pub render_text_images: bool,
-    #[cozy(alias = "images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-    pub lora_mode: Option<Value>,
-    pub face_identity: Option<Value>,
-}
-
-/// Wire input contract for `fibo-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "Fibo 2.0 Edit Turbo, 4 steps without guidance: text to image, or an edit of up to four ordered pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Fibo2GenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = true)]
-    pub render_text_images: bool,
-    #[cozy(alias = "images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-    pub lora_mode: Option<Value>,
-    pub face_identity: Option<Value>,
-}
-
-/// Wire input contract for `fibo-2/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "Fibo 2.0 on a canvas: Edit Turbo, or Dev.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Fibo2ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = true)]
-    pub render_text_images: bool,
-    #[cozy(alias = "images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-    pub lora_mode: Option<Value>,
-    pub face_identity: Option<Value>,
-}
-
-/// Wire input contract for `rmbg-3/remove_background` (flattens catalog [`RemoveBackgroundInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "remove_background",
-    summary = "Bria RMBG 3.0 generative soft alpha matting (4-step Fibo 2.0 + FLUX.2 VAE): transparent RGBA cutout, white composite, or 8-bit grayscale alpha matte."
-)]
-pub struct Rmbg3RemoveBackgroundInputs {
-    #[cozy(flatten)]
-    pub catalog: RemoveBackgroundInput,
 }
 
 // ============================================================================
@@ -593,81 +510,27 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_single_wire_ref(field: &str, item: Value) -> Result<PreparedReference> {
-    match item {
-        Value::Object(mut obj) => {
-            let role_str = match obj.remove("role") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.role` must be a string (`reference` or `edit`)"
-                    )));
-                }
-            };
-            let is_edit =
-                parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-            let media = StagedMedia::from_wire_value(field, Value::Object(obj))?;
-            Ok(PreparedReference { media, is_edit })
-        }
-        other => {
-            let media = StagedMedia::from_wire_value(field, other)?;
-            Ok(PreparedReference {
-                media,
-                is_edit: false,
-            })
-        }
-    }
-}
-
 fn collect_references(
     prompt: PromptInput,
-    explicit_refs: Option<Vec<Value>>,
-    single_image: Option<Value>,
 ) -> Result<(String, Vec<PreparedReference>, bool)> {
     let mut out = Vec::new();
     let mut edit_idx: Option<usize> = None;
 
-    if !prompt.references.is_empty() {
-        for r in prompt.references {
-            let is_edit =
-                parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-            if is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
+    for r in prompt.references {
+        let is_edit =
+            parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
+        if is_edit {
+            if edit_idx.is_some() {
+                return Err(ModelError::InvalidInput(
+                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
+                ));
             }
-            out.push(PreparedReference {
-                media: r.media,
-                is_edit,
-            });
+            edit_idx = Some(out.len());
         }
-    } else if let Some(arr) = explicit_refs
-        && !arr.is_empty()
-    {
-        for (i, item) in arr.into_iter().enumerate() {
-            let parsed = parse_single_wire_ref(&format!("images[{i}]"), item)?;
-            if parsed.is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
-            }
-            out.push(parsed);
-        }
-    } else if let Some(single) = single_image
-        && !single.is_null()
-    {
-        let parsed = parse_single_wire_ref("image", single)?;
-        if parsed.is_edit {
-            edit_idx = Some(0);
-        }
-        out.push(parsed);
+        out.push(PreparedReference {
+            media: r.media,
+            is_edit,
+        });
     }
 
     if let Some(idx) = edit_idx
@@ -715,15 +578,8 @@ struct CommonFibo2Fields {
     guidance: Option<f64>,
     negative_prompt: Option<String>,
     turbo: bool,
-    num_images: u32,
-    render_text_images: bool,
     edit_frame: Option<cozy_model_catalog::shared::EditFrame>,
     mask: Option<StagedMedia>,
-    references: Option<Vec<Value>>,
-    image: Option<Value>,
-    output_format: Option<String>,
-    lora_mode: Option<Value>,
-    face_identity: Option<Value>,
 }
 
 fn normalize_fibo2(
@@ -742,19 +598,9 @@ fn normalize_fibo2(
         guidance: raw_guidance,
         negative_prompt,
         turbo,
-        num_images,
-        render_text_images,
         edit_frame: edit_frame_raw,
         mask,
-        references: explicit_refs,
-        image: single_image,
-        output_format,
-        lora_mode,
-        face_identity,
     } = fields;
-
-    // Host/envelope fields accepted on the wire for compatibility.
-    let _ = (lora_mode, face_identity);
 
     if let Some(mp) = megapixels
         && (!mp.is_finite() || mp <= 0.0)
@@ -764,8 +610,7 @@ fn normalize_fibo2(
         )));
     }
 
-    let (prompt_text, references, has_edit_target) =
-        collect_references(prompt, explicit_refs, single_image)?;
+    let (prompt_text, references, has_edit_target) = collect_references(prompt)?;
     if mask.is_some() && references.len() != 1 {
         return Err(ModelError::InvalidInput(
             "Fibo 2.0 `mask` requires exactly one edit image".into(),
@@ -835,22 +680,6 @@ fn normalize_fibo2(
         None => default_guidance(&meta.variant_name, eff_turbo),
     };
 
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
-        )));
-    }
-
-    let output_format = match output_format.as_deref() {
-        Some(s) => ImageFormat::parse(s)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "Fibo 2.0 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
     let seed = seed.unwrap_or(42);
 
     Ok(NormalizedFibo2Request {
@@ -865,15 +694,15 @@ fn normalize_fibo2(
         steps,
         guidance_scale,
         seed,
-        num_images,
+        num_images: 1,
         turbo: eff_turbo,
-        render_text_images,
+        render_text_images: true,
         edit_frame,
         mask,
         references,
         has_edit_target,
         rmbg3_mode: None,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
@@ -886,14 +715,6 @@ fn consume_generate_inputs(
         catalog,
         width,
         height,
-        num_images,
-        turbo,
-        render_text_images,
-        references,
-        image,
-        output_format,
-        lora_mode,
-        face_identity,
     } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
@@ -918,40 +739,18 @@ fn consume_generate_inputs(
             steps,
             guidance,
             negative_prompt,
-            turbo,
-            num_images,
-            render_text_images,
+            turbo: false,
             edit_frame,
             mask,
-            references,
-            image,
-            output_format,
-            lora_mode,
-            face_identity,
         },
         meta,
     )
 }
 
 fn consume_generate_turbo_inputs(
-    inputs: Fibo2GenerateTurboInputs,
+    inputs: GenerateTurboInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFibo2Request> {
-    let Fibo2GenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        guidance,
-        negative_prompt,
-        render_text_images,
-        references,
-        image,
-        output_format,
-        lora_mode,
-        face_identity,
-    } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         aspect_ratio,
@@ -960,54 +759,32 @@ fn consume_generate_turbo_inputs(
         steps,
         edit_frame,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_fibo2(
         "generate_turbo",
         CommonFibo2Fields {
             prompt,
             aspect_ratio,
             megapixels,
-            width,
-            height,
+            width: None,
+            height: None,
             seed,
             steps,
-            guidance,
-            negative_prompt,
-            turbo,
-            num_images,
-            render_text_images,
+            guidance: None,
+            negative_prompt: None,
+            turbo: true,
             edit_frame,
             mask,
-            references,
-            image,
-            output_format,
-            lora_mode,
-            face_identity,
         },
         meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: Fibo2ImageInputs,
+    inputs: ImageInput,
     explicit_mp_present: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFibo2Request> {
-    let Fibo2ImageInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        render_text_images,
-        references,
-        image,
-        output_format,
-        lora_mode,
-        face_identity,
-    } = inputs.into_fields();
     let ImageInputFields {
         instructions,
         turbo,
@@ -1016,7 +793,7 @@ fn consume_image_inputs(
         seed,
         edit_frame,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     let mp_opt = if explicit_mp_present {
         Some(megapixels as f64)
     } else {
@@ -1028,35 +805,27 @@ fn consume_image_inputs(
             prompt: instructions,
             aspect_ratio,
             megapixels: mp_opt,
-            width,
-            height,
+            width: None,
+            height: None,
             seed,
-            steps,
-            guidance,
-            negative_prompt,
+            steps: None,
+            guidance: None,
+            negative_prompt: None,
             turbo,
-            num_images,
-            render_text_images,
             edit_frame,
             mask,
-            references,
-            image,
-            output_format,
-            lora_mode,
-            face_identity,
         },
         meta,
     )
 }
 
-fn consume_rmbg3_inputs(inputs: Rmbg3RemoveBackgroundInputs) -> Result<NormalizedFibo2Request> {
-    let Rmbg3RemoveBackgroundInputsFields { catalog } = inputs.into_fields();
+fn consume_rmbg3_inputs(inputs: RemoveBackgroundInput) -> Result<NormalizedFibo2Request> {
     let RemoveBackgroundInputFields {
         image,
         output_mode,
         output_format,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
     let rmbg_mode =
         Rmbg3OutputMode::parse(Some(&output_mode)).map_err(ModelError::InvalidInput)?;
@@ -1852,7 +1621,7 @@ impl ModelPlugin for Fibo2Plugin {
         };
 
         let req = if is_rmbg3_request(&meta.application, entrypoint) {
-            let inputs = Rmbg3RemoveBackgroundInputs::from_wire_value(normalized_payload)?;
+            let inputs = RemoveBackgroundInput::from_wire_value(normalized_payload)?;
             consume_rmbg3_inputs(inputs)?
         } else {
             let ep_name = match entrypoint {
@@ -1866,14 +1635,10 @@ impl ModelPlugin for Fibo2Plugin {
                     )));
                 }
             };
-            if let Some(obj) = normalized_payload.as_object()
-                && obj.contains_key("keep_unchanged")
-            {
-                return Err(ModelError::Schema(SchemaError::RetiredField {
-                    entrypoint: ep_name,
-                    field: "keep_unchanged".to_owned(),
-                    reason: RETIRED_KEEP_UNCHANGED_REASON.to_owned(),
-                }));
+            if let Some(obj) = normalized_payload.as_object() {
+                for k in obj.keys() {
+                    self.spec().check_retired_field(Some(ep_name), k)?;
+                }
             }
             let explicit_mp_present = normalized_payload
                 .as_object()
@@ -1886,11 +1651,11 @@ impl ModelPlugin for Fibo2Plugin {
                     consume_generate_inputs(inputs, meta)?
                 }
                 "generate_turbo" => {
-                    let inputs = Fibo2GenerateTurboInputs::from_wire_value(normalized_payload)?;
+                    let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
                     consume_generate_turbo_inputs(inputs, meta)?
                 }
                 "image" => {
-                    let inputs = Fibo2ImageInputs::from_wire_value(normalized_payload)?;
+                    let inputs = ImageInput::from_wire_value(normalized_payload)?;
                     consume_image_inputs(inputs, explicit_mp_present, meta)?
                 }
                 _ => unreachable!(),

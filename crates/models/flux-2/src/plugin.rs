@@ -91,118 +91,45 @@ const FLUX2_NOISE_SEED_SALT: u64 = 0x464c_5558_3200_0001;
 // Typed Wire Input Contracts (flattening cozy-model-catalog::models::flux_2)
 // ============================================================================
 
-/// Wire input contract for `flux-2/generate` (flattens catalog [`GenerateInput`]).
+/// Temporary wire shim for `flux-2/generate` (flattens catalog [`GenerateInput`]).
+// TODO(catalog-only): delete once `crates/cozy-runtime/src/{plugin_host,server}.rs` tests stop
+// passing `width`/`height` (`plugin_host.rs:3301`, `server.rs:11090,11101,11765,11803,11807,16766,16820,17003`),
+// `turbo` (`plugin_host.rs:3355`, `server.rs:11678,11723,11827,11853`), `num_images` (`server.rs:11090,11101`),
+// and `image` (`server.rs:16766,16820`).
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
+    summary = "FLUX.2 Klein text-to-image and reference editing (defaults to 9B; 4B selectable via `model=`)."
 )]
 pub struct Flux2GenerateInputs {
     #[cozy(flatten)]
     pub catalog: GenerateInput,
-    pub negative_prompt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
     #[cozy(alias = "batch_size", default = 1, range(1..=16))]
     pub num_images: u32,
     pub turbo: Option<bool>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
     pub image: Option<Value>,
-    #[cozy(alias = "images", alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
 }
 
-/// Wire input contract for `flux-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
+/// Temporary wire shim for `flux-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
+// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs` tests stop passing
+// `width`/`height`/`steps` (`server.rs:10987,16474,16527`) and `turbo`/`guidance_scale` (`server.rs:11713`).
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate_turbo",
-    summary = "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
+    summary = "Fast 4-step FLUX.2 Klein generation (defaults to 9B; 4B selectable via `model=`)."
 )]
 pub struct Flux2GenerateTurboInputs {
     #[cozy(flatten)]
     pub catalog: GenerateTurboInput,
-    pub negative_prompt: Option<String>,
     pub width: Option<u32>,
     pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
     #[cozy(alias = "num_inference_steps")]
     pub steps: Option<i64>,
     #[cozy(alias = "guidance_scale")]
     pub guidance: Option<f64>,
     pub turbo: Option<bool>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-    pub image: Option<Value>,
-    #[cozy(alias = "images", alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-}
-
-/// Wire input contract for `flux-2/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Flux2ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub negative_prompt: Option<String>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-    pub image: Option<Value>,
-    #[cozy(alias = "images", alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-}
-
-/// Wire input contract for `flux-2/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "The picture larger: FLUX.2 Klein edits it at the size asked, Lanczos-upscaled to the canvas both as the reference and, below `denoise`, as the start.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Flux2UpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    #[cozy(staged_media(image), max_items = 10, alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub negative_prompt: Option<String>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub turbo: Option<bool>,
-    #[cozy(default = true)]
-    pub upscale: bool,
-    pub edit_frame: Option<CatalogEditFrame>,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -623,7 +550,6 @@ fn resolve_flux2_canvas_dimensions(
 fn normalize_flux2_request(
     entrypoint: &str,
     prompt_input: PromptInput,
-    negative_prompt: Option<String>,
     aspect_ratio: Option<AspectRatio>,
     megapixels: Option<f64>,
     width_opt: Option<u32>,
@@ -636,13 +562,10 @@ fn normalize_flux2_request(
     denoise_opt: Option<f64>,
     upscale: bool,
     edit_frame_raw: Option<CatalogEditFrame>,
-    output_format_opt: Option<String>,
     image_field: Option<Value>,
-    direct_references: Option<Vec<Value>>,
     upscale_image: Option<StagedMedia>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
-    let _ = negative_prompt;
     if meta.single_image_output && num_images > 1 {
         return Err(ModelError::InvalidInput(format!(
             "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
@@ -674,11 +597,6 @@ fn normalize_flux2_request(
                 references.extend(parse_direct_reference_values("image", true, vec![other])?);
             }
         }
-    }
-    if let Some(raw_refs) = direct_references
-        && !raw_refs.is_empty()
-    {
-        references.extend(parse_direct_reference_values("references", false, raw_refs)?);
     }
     if references.is_empty() {
         references = prompt_refs;
@@ -723,16 +641,6 @@ fn normalize_flux2_request(
         None if upscale => Some(FLUX2_UPSCALE_DEFAULT_DENOISE),
         None => None,
     };
-
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "FLUX.2 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
 
     let mut adjustments = Vec::new();
 
@@ -851,7 +759,7 @@ fn normalize_flux2_request(
         has_edit_target,
         references,
         edit_frame,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
@@ -949,16 +857,11 @@ fn consume_generate_inputs(
 ) -> Result<NormalizedFlux2Request> {
     let Flux2GenerateInputsFields {
         catalog,
-        negative_prompt,
         width,
         height,
         num_images,
         turbo,
-        denoise,
-        upscale,
-        output_format,
         image,
-        references,
     } = inputs.into_fields();
     let cozy_model_catalog::models::flux_2::GenerateInputFields {
         prompt,
@@ -972,7 +875,6 @@ fn consume_generate_inputs(
     normalize_flux2_request(
         "generate",
         prompt,
-        negative_prompt,
         aspect_ratio,
         megapixels,
         width,
@@ -982,12 +884,10 @@ fn consume_generate_inputs(
         guidance,
         explicit_turbo_opt.or(turbo),
         num_images,
-        denoise,
-        upscale,
+        None,
+        false,
         edit_frame,
-        output_format,
         image,
-        references,
         None,
         meta,
     )
@@ -1000,18 +900,11 @@ fn consume_generate_turbo_inputs(
 ) -> Result<NormalizedFlux2Request> {
     let Flux2GenerateTurboInputsFields {
         catalog,
-        negative_prompt,
         width,
         height,
-        num_images,
         steps,
         guidance,
         turbo,
-        denoise,
-        upscale,
-        output_format,
-        image,
-        references,
     } = inputs.into_fields();
     let cozy_model_catalog::models::flux_2::GenerateTurboInputFields {
         prompt,
@@ -1023,7 +916,6 @@ fn consume_generate_turbo_inputs(
     normalize_flux2_request(
         "generate_turbo",
         prompt,
-        negative_prompt,
         aspect_ratio,
         megapixels,
         width,
@@ -1032,37 +924,21 @@ fn consume_generate_turbo_inputs(
         steps,
         guidance,
         explicit_turbo_opt.or(turbo),
-        num_images,
-        denoise,
-        upscale,
+        1,
+        None,
+        false,
         edit_frame,
-        output_format,
-        image,
-        references,
+        None,
         None,
         meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: Flux2ImageInputs,
+    inputs: ImageInput,
     explicit_turbo_opt: Option<bool>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
-    let Flux2ImageInputsFields {
-        catalog,
-        negative_prompt,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        denoise,
-        upscale,
-        output_format,
-        image,
-        references,
-    } = inputs.into_fields();
     let cozy_model_catalog::models::flux_2::ImageInputFields {
         instructions,
         turbo,
@@ -1070,74 +946,53 @@ fn consume_image_inputs(
         megapixels,
         seed,
         edit_frame,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_flux2_request(
         "image",
         instructions,
-        negative_prompt,
         aspect_ratio,
         Some(megapixels as f64),
-        width,
-        height,
+        None,
+        None,
         seed,
-        steps,
-        guidance,
+        None,
+        None,
         explicit_turbo_opt.or(Some(turbo)),
-        num_images,
-        denoise,
-        upscale,
+        1,
+        None,
+        false,
         edit_frame,
-        output_format,
-        image,
-        references,
+        None,
         None,
         meta,
     )
 }
 
 fn consume_upscale_inputs(
-    inputs: Flux2UpscaleInputs,
+    inputs: UpscaleInput,
     explicit_turbo_opt: Option<bool>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedFlux2Request> {
-    let Flux2UpscaleInputsFields {
-        catalog,
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        turbo,
-        upscale,
-        edit_frame,
-        output_format,
-    } = inputs.into_fields();
     let cozy_model_catalog::models::flux_2::UpscaleInputFields {
         image,
         megapixels,
         denoise,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_flux2_request(
         "upscale",
-        prompt.unwrap_or_default(),
-        negative_prompt,
-        aspect_ratio,
+        PromptInput::default(),
+        None,
         Some(megapixels as f64),
-        width,
-        height,
+        None,
+        None,
         seed,
-        steps,
-        guidance,
-        explicit_turbo_opt.or(turbo),
-        num_images,
+        None,
+        None,
+        explicit_turbo_opt,
+        1,
         Some(denoise),
-        upscale,
-        edit_frame,
-        output_format,
+        true,
         None,
         None,
         Some(image),
@@ -2049,8 +1904,8 @@ impl ModelPlugin for Flux2Plugin {
         match entrypoint {
             "" | "generate" => Some(Flux2GenerateInputs::FIELDS),
             "generate_turbo" => Some(Flux2GenerateTurboInputs::FIELDS),
-            "image" => Some(Flux2ImageInputs::FIELDS),
-            "upscale" => Some(Flux2UpscaleInputs::FIELDS),
+            "image" => Some(ImageInput::FIELDS),
+            "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
         }
     }
@@ -2153,11 +2008,11 @@ impl ModelPlugin for Flux2Plugin {
                 consume_generate_turbo_inputs(inputs, explicit_turbo_opt, meta)?
             }
             "image" => {
-                let inputs = Flux2ImageInputs::from_wire_value(normalized_payload)?;
+                let inputs = ImageInput::from_wire_value(normalized_payload)?;
                 consume_image_inputs(inputs, explicit_turbo_opt, meta)?
             }
             "upscale" => {
-                let inputs = Flux2UpscaleInputs::from_wire_value(normalized_payload)?;
+                let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
                 consume_upscale_inputs(inputs, explicit_turbo_opt, meta)?
             }
             other => {
@@ -2586,7 +2441,6 @@ mod tests {
                         "turbo": false,
                         "seed": 19,
                         "guidance": 2.5,
-                        "output_format": "png",
                     }),
                     &dev_meta,
                 )

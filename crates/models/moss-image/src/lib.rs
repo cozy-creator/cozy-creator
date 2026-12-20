@@ -43,10 +43,9 @@ pub use model::{
     moss_vae_config, prepare_moss_control_rgb, prepare_moss_reference_rgb,
 };
 pub use plugin::{
-    MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_UPSCALE_PROMPT,
-    MossControlInputs, MossControlKind, MossEditInputs, MossGenerateInputs, MossImageCanvasInputs,
-    MossImagePlugin, MossImageSession, MossImageToImageInputs, MossNoiseSource,
-    MossTextToImageInputs, MossUpscaleInputs, moss_image_text_encode_request,
+    MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_UPSCALE_PROMPT, MossControlKind,
+    MossEditInputs, MossGenerateInputs, MossImagePlugin, MossImageSession, MossNoiseSource,
+    moss_image_text_encode_request,
 };
 pub use strassen::scheduler::{
     MOSS_DEFAULT_SHIFT, MOSS_DEFAULT_TRAIN_TIMESTEPS, MOSS_DEFAULT_TRAINING_SHIFT,

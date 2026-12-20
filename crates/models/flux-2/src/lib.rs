@@ -54,9 +54,8 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
 
 pub use crate::plugin::{
-    Flux2GenerateInputs, Flux2GenerateTurboInputs, Flux2ImageInputs, Flux2NoiseSource,
-    Flux2Plugin, Flux2Session, Flux2UpscaleInputs, default_flux2_guidance,
-    flux2_text_encode_request, resolve_flux2_effective_sampling,
+    Flux2GenerateInputs, Flux2GenerateTurboInputs, Flux2NoiseSource, Flux2Plugin, Flux2Session,
+    default_flux2_guidance, flux2_text_encode_request, resolve_flux2_effective_sampling,
     resolve_flux2_guidance_for_variant,
 };
 pub use crate::reference::{
