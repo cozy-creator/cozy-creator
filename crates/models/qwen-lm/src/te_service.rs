@@ -1605,6 +1605,13 @@ fn qwen_config_from_gguf_kv(
         .get("general.architecture")
         .and_then(GgufValue::as_str)
         .ok_or_else(|| Error::Unsupported("GGUF metadata missing `general.architecture`".into()))?;
+    // The chat and encoder readers must agree about the target backbone.
+    // Keep the encoder-only Gemma/Mistral special cases below.
+    if arch_str.to_ascii_lowercase().starts_with("qwen") {
+        let mut cfg = QwenLmConfig::from_gguf_kv(kv, tensors)?;
+        cfg.mtp = None;
+        return Ok(cfg);
+    }
     let get_u = |suffix: &str| -> Option<usize> {
         kv.get(&format!("{arch_str}.{suffix}"))
             .and_then(GgufValue::as_usize)
@@ -2685,3 +2692,6 @@ mod tests {
         assert_eq!(mask.iter().filter(|&&b| b).count(), 1);
     }
 }
+
+#[cfg(test)]
+mod block_count_tests;
