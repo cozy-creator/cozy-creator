@@ -4451,7 +4451,6 @@ fn record_cuda_whole_token_decode_graph_inner(
                         prof.as_deref_mut().map(|p| &mut p.ffn_gate_up_swiglu_us),
                         || {
                             if use_cuda_ggml
-                                && m == 1
                                 && dense.gate_proj.bias.is_none()
                                 && dense.up_proj.bias.is_none()
                                 && let Some((gate_u8, gate_type, _)) =
@@ -4472,16 +4471,17 @@ fn record_cuda_whole_token_decode_graph_inner(
                                     glu_op,
                                     glu_limit: 0.0,
                                 };
-                                decode_linear_proj_into(
-                                    s,
-                                    Some(bank),
-                                    &up_key,
-                                    &dense.up_proj,
-                                    &bufs.d_norm,
-                                    &bufs.d_act_q8_1,
-                                    &mut act,
-                                    Some(fusion),
-                                )?;
+                                // Match the single-token fused GLU arithmetic for every
+                                // candidate. The ggml dense fusion accepts one column per call.
+                                let stride = GgmlType::q8_1_row_bytes(d);
+                                for i in 0..m {
+                                    let x = bufs.d_act_q8_1.narrow(0, i * stride, stride)?;
+                                    let mut row = act.narrow(0, i, 1)?;
+                                    decode_linear_proj_into(
+                                        s, Some(bank), &up_key, &dense.up_proj,
+                                        &bufs.d_norm.narrow(0, i, 1)?, &x, &mut row, Some(fusion),
+                                    )?;
+                                }
                             } else {
                                 let mut gate = s.alloc([m, inter], DType::F32)?;
                                 let mut up = s.alloc([m, inter], DType::F32)?;
@@ -8332,7 +8332,7 @@ impl QwenDecodeSession {
         }
 
         // ONE batched verification pass over all `M = eff_k + 1` candidates!
-        let (graph_outcome, verify_fwd, kv_on_dev) =
+        let (graph_outcome, mut verify_fwd, kv_on_dev) =
             self.run_graph_forward_batch(ctx, model, weights, &candidates, base_pos)?;
 
         let mut accepted_spec = 0usize;
@@ -8378,7 +8378,6 @@ impl QwenDecodeSession {
 
         let commit_count = accepted_spec + 1;
         let rolled_back = accepted_spec < eff_k;
-        let next_logits = verify_fwd.logits[accepted_spec].clone();
 
         // Atomic GPU state rollback when any speculative draft was rejected on device.
         if kv_on_dev && rolled_back {
@@ -8390,19 +8389,20 @@ impl QwenDecodeSession {
                     b1.restore_gdn_states(ctx)?;
                 }
                 self.kv_cache.truncate(ctx, base_pos)?;
-                let _ = self.run_graph_forward_batch(
-                    ctx,
-                    model,
-                    weights,
-                    &candidates[..commit_count],
-                    base_pos,
+                // The shorter replay is now the source of truth for KV/GDN.
+                // Its projection width can change rounding. Keep its logits and
+                // carry together instead of sampling the abandoned wider batch.
+                let (_, replay, _) = self.run_graph_forward_batch(
+                    ctx, model, weights, &candidates[..commit_count], base_pos,
                 )?;
+                verify_fwd = replay;
             } else {
                 self.kv_cache.truncate(ctx, base_pos + commit_count)?;
             }
         }
 
         type AcceptedKvRow = (Vec<Vec<f32>>, Vec<Vec<f32>>);
+        let next_logits = verify_fwd.logits[accepted_spec].clone();
         let accepted_kv_rows: Vec<AcceptedKvRow> = if kv_on_dev {
             Vec::new()
         } else {

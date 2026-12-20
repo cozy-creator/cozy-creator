@@ -2181,10 +2181,12 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     let mtp_accept_rate = mtp_stats.map(|st| st.accept_rate());
     let mtp_mean_tokens_per_step = mtp_stats.map(|st| st.mean_tokens_per_step());
     let mtp_greedy_matches_baseline = if mtp_decoder.is_enabled() {
-        Some(mtp_decoder.verify_greedy_parity_against_baseline(
-            &mut ctx, &bundle.model, bank_ref, &prompt_tokens, args.max_tokens.clamp(4, 16),
+        let proof = mtp_decoder.verify_greedy_parity_against_baseline(
+            &mut ctx, &bundle.model, bank_ref, &prompt_tokens, args.max_tokens,
             eos, grammar.clone(), args.kv_dtype, max_seq_len, args.graph,
-        )?.mtp_greedy_matches_baseline)
+        )?;
+        // Compare the actual timed answer as well as both independent reruns.
+        Some(proof.mtp_greedy_matches_baseline && proof.baseline_tokens == generated)
     } else { None };
     let stats = session.graph_cache.stats();
     let streamed_stats = streamed_runtime.as_ref().map(StreamedExpertRuntime::stats);
@@ -2591,17 +2593,25 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
 
     // 7. MTP on vs off comparison + bit-exact greedy parity check!
     mtp_dec.reset_stats();
-    let mtp_prompt = make_repeated_prompt_tokens(&seed, 8, bundle.model.config.vocab_size);
+    // Repeated throughput prompts can produce only accepted drafts. Also
+    // exercise ordinary prose, rejection and the entire requested continuation.
+    let mtp_prompt = match bundle.qwen_tokenizer.as_ref() {
+        Some(tok) => tok.encode("In a small town beside the sea, the old clockmaker noticed"),
+        None => make_repeated_prompt_tokens(&seed, 8, bundle.model.config.vocab_size),
+    };
+    let proof_tokens = args.max_tokens.max(4);
+    let proof_capacity = mtp_prompt.len().saturating_add(proof_tokens)
+        .saturating_add(mtp_dec.active_steps()).max(128);
     let mtp_comparison = mtp_dec.verify_greedy_parity_against_baseline(
         &mut ctx,
         &bundle.model,
         bank_ref,
         &mtp_prompt,
-        args.max_tokens.clamp(4, 16),
+        proof_tokens,
         None,
         None,
         args.kv_dtype,
-        128,
+        proof_capacity,
         true,
     )?;
 
@@ -2753,6 +2763,7 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
             baseline, ctx_1k: ctx_1k.measurement.clone(), ctx_16k: ctx_16k.measurement.clone(),
             verify_width: args.mtp_steps + 1,
             mtp_greedy_parity_verified: mtp_comparison.mtp_greedy_matches_baseline
+                && mtp_comparison.baseline_tokens.len() == proof_tokens
                 && mtp_comparison.mtp_enabled && mtp_comparison.active_steps == args.mtp_steps
                 && mtp_comparison.stats.total_drafts_proposed > 0,
             boundary_parity_verified: prefill_boundary_63_64_65.passed && kv_boundary_255_256_257.passed,
@@ -3679,6 +3690,28 @@ mod tests {
             "decode", "--model", "synthetic:qwen3", "--verify-graph", "--cpu",
         ])).unwrap() else { panic!() };
         assert!(run_decode(&args).is_err());
+    }
+
+    // Fixture: unsloth/Qwen3.5-0.8B-MTP-GGUF Q8_0 @ cf8a611f6ed2c2060046219a19f12cd3d5ecd67c.
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires CUDA, COZY_QWEN_TE_GGUF and COZY_QWEN_TE_SIDECAR"]
+    fn cuda_nextn_late_token_and_reused_kv_regression() {
+        let Command::Decode(mut args) = parse_args(&s(&[
+            "decode", "--model", &std::env::var("COZY_QWEN_TE_GGUF").unwrap(),
+            "--sidecar", &std::env::var("COZY_QWEN_TE_SIDECAR").unwrap(),
+            "--prompt", "In a small town beside the sea, the old clockmaker noticed",
+            "--max-tokens", "48", "--warmup", "6", "--kv-dtype", "f16",
+            "--graph", "--verify-graph", "--mtp-steps", "0",
+        ])).unwrap() else { panic!() };
+        let baseline = run_decode(&args).unwrap();
+        for steps in [2, 1] {
+            args.mtp_draft = steps;
+            let report = run_decode(&args).unwrap();
+            assert!(report.mtp_accept_rate.is_some_and(|r| r > 0.0 && r < 1.0));
+            assert_eq!(report.output_text, baseline.output_text);
+            assert_eq!(report.mtp_greedy_matches_baseline, Some(true));
+        }
     }
 
     #[test]

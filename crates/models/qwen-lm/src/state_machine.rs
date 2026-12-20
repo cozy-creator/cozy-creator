@@ -754,6 +754,20 @@ pub fn sample_canonical(
         return 0;
     }
 
+    // Verification samples the complete vocabulary once per candidate. With
+    // no penalties or grammar, avoid building and sorting a duplicate logit array.
+    if params.temperature <= 0.0 && mask.is_none()
+        && params.presence_penalty == 0.0 && params.frequency_penalty == 0.0
+    {
+        let mut best = 0;
+        for i in 1..vocab {
+            if logits[i].total_cmp(&logits[best]).is_gt() {
+                best = i;
+            }
+        }
+        return best as u32;
+    }
+
     // Steps 1–4: mask -> penalties -> temperature.
     let mut scores: Vec<(u32, f32)> = Vec::with_capacity(vocab);
     for (id, &raw) in logits.iter().enumerate() {
