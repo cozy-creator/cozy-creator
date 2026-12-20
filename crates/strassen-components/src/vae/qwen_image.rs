@@ -360,6 +360,21 @@ impl QwenImage21VaeConfig {
         }
     }
 
+    /// Model-family preset alias for `qwen-image-2` (`AutoencoderKLQwenImage21`).
+    pub fn qwen_image_2() -> Self {
+        Self::qwen_image_21()
+    }
+
+    /// Model-family preset alias for `krea-2` (shared 194-tensor `AutoencoderKLQwenImage`).
+    pub fn krea_2() -> Self {
+        Self::qwen_image_rgb()
+    }
+
+    /// Model-family preset alias for `anima` (shared 194-tensor `AutoencoderKLQwenImage`).
+    pub fn anima() -> Self {
+        Self::qwen_image_rgb()
+    }
+
     /// Returns `true` for 4-channel RGBA `AutoencoderKLQwenImage21` VAEs whose transparent
     /// decoder activations reach `~3.7e6` and therefore MUST refuse `DType::Fp16`.
     #[inline]

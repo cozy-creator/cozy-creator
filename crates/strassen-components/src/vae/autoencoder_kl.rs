@@ -151,6 +151,31 @@ impl VaeConfig {
         }
     }
 
+    /// Model-family preset alias for `flux-2` (`AutoencoderKLFlux2`).
+    pub fn flux_2() -> Self {
+        Self::flux2()
+    }
+
+    /// Model-family preset alias for `flux-3-klein` (shared `AutoencoderKLFlux2`).
+    pub fn flux_3_klein() -> Self {
+        Self::flux2()
+    }
+
+    /// Model-family preset alias for `fibo-2` (shared `AutoencoderKLFlux2`).
+    pub fn fibo_2() -> Self {
+        Self::flux2()
+    }
+
+    /// Model-family preset alias for `ideogram-4-6` (shared `AutoencoderKLFlux2`).
+    pub fn ideogram_4_6() -> Self {
+        Self::flux2()
+    }
+
+    /// Model-family preset alias for `moss-image` (asymmetric `AutoencoderKLFlux2`).
+    pub fn moss_image() -> Self {
+        Self::moss_flux2()
+    }
+
     /// Channel widths used by the decoder stages in ascending spatial-resolution order
     /// (i.e. reversed relative to `decoder.up_blocks.{0..}`).
     #[inline]
