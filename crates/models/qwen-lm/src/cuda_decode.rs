@@ -2805,7 +2805,20 @@ fn prefill_cuda_impl(
             // The residual is the only attention output consumed by this
             // layer's FFN. Shared KV sources also publish tensors to later
             // layers and therefore must keep their outer lifetime.
-            let mut attention = |s: &StepCtx| -> Result<()> {
+            // One fixed tile keeps MMQ and GDN chunk alignment independent of
+            // allocator history. Text-encoder and cross-layer KV lifetimes stay unchanged.
+            const TILE: usize = 1024;
+            let tiled = kv_c.is_some() && seq_len > TILE && s.engine().is_cuda()
+                && h_buf.dtype() == DType::Bf16 && !record_shared;
+            let can_tile = tiled && match &layer.attention {
+                DecoderAttention::Full(full) => full.shared_kv_source_layer.is_none()
+                    && full.sliding_window.is_none(),
+                DecoderAttention::GatedDeltaNet(_) => gdn_s.is_some() && gdn_c.is_some(),
+                DecoderAttention::Qsa(_) => false,
+            };
+            let mut attention = |s: &StepCtx, h_buf: &mut Tensor, pos_dev: &Tensor,
+                                 stage: Option<(usize, &mut Tensor, &mut Tensor)>| -> Result<()> {
+                let seq_len = h_buf.dim(1)?;
                 let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
                 let x_2d = x_norm.view([seq_len, d])?;
 
@@ -2817,10 +2830,11 @@ fn prefill_cuda_impl(
                         layer_idx,
                         full,
                         &x_2d,
-                        &pos_dev,
+                        pos_dev,
                         kv_c.as_deref_mut(),
                         sh_kv,
                         record_shared,
+                        stage,
                     )?,
                     DecoderAttention::Qsa(qsa) => {
                         if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
@@ -2841,7 +2855,7 @@ fn prefill_cuda_impl(
                                 s,
                                 None,
                                 &ik_f32,
-                                &pos_dev,
+                                pos_dev,
                                 &mut kcs[*q_idx],
                                 &mut pks[*q_idx],
                                 None,
@@ -2860,17 +2874,17 @@ fn prefill_cuda_impl(
                             layer_idx,
                             &qsa.full,
                             &x_2d,
-                            &pos_dev,
+                            pos_dev,
                             kv_c.as_deref_mut(),
                             sh_kv,
                             record_shared,
+                            None,
                         )?
                     }
                     DecoderAttention::GatedDeltaNet(gdn) => {
                         let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
                         let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
                         let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
-                        *g_idx += 1;
                         out
                     }
                 };
@@ -2884,9 +2898,28 @@ fn prefill_cuda_impl(
                 Ok(())
             };
             if record_shared {
-                attention(s)?;
+                attention(s, h_buf, &pos_dev, None)?;
+            } else if can_tile {
+                s.scope(|s| {
+                    let mut prefix_kv = if let DecoderAttention::Full(full) = &layer.attention {
+                        let shape = [1, seq_len, full.num_kv_heads, full.head_dim];
+                        Some((s.alloc(shape, DType::Bf16)?, s.alloc(shape, DType::Bf16)?))
+                    } else {
+                        None
+                    };
+                    s.chunked(seq_len, TILE, |s, rows| {
+                        let mut residual = h_buf.narrow(1, rows.start, rows.len())?;
+                        let pos = pos_dev.view([4, seq_len])?.narrow(1, rows.start, rows.len())?;
+                        let pos = contiguous(s, &pos)?.view([4 * rows.len()])?;
+                        let stage = prefix_kv.as_mut().map(|(k, v)| (rows.start, k, v));
+                        attention(s, &mut residual, &pos, stage)
+                    })
+                })?;
             } else {
-                s.scope(attention)?;
+                s.scope(|s| attention(s, h_buf, &pos_dev, None))?;
+            }
+            if matches!(&layer.attention, DecoderAttention::GatedDeltaNet(_)) {
+                *g_idx += 1;
             }
 
             // GPU-native Qwen4Exp PLE injection during prefill (supports both GPU-resident PLE and
@@ -2953,64 +2986,73 @@ fn prefill_cuda_impl(
                 add_in_place(s, h_buf, &ple_cast)?;
             }
 
-            let x_ffn = rms_norm_match_weight_dtype(s, &layer.post_attention_layernorm, h_buf)?;
-            let ffn_out = match &layer.ffn {
-                DecoderFfn::Dense(dense) => {
-                    let x_f2d = x_ffn.view([seq_len, d])?;
-                    let gate = prefill_linear_proj(
-                        s,
-                        Some(bank),
-                        &format!("{prefix}.mlp.gate_proj.weight"),
-                        &dense.gate_proj,
-                        &x_f2d,
-                    )?;
-                    let up = prefill_linear_proj(
-                        s,
-                        Some(bank),
-                        &format!("{prefix}.mlp.up_proj.weight"),
-                        &dense.up_proj,
-                        &x_f2d,
-                    )?;
-                    let act = if dense.use_geglu {
-                        let g = gelu_tanh(s, &gate)?;
-                        mul(s, &g, &up)?
-                    } else {
-                        swiglu_split(s, &gate, &up)?
-                    };
-                    prefill_linear_proj(
-                        s,
-                        Some(bank),
-                        &format!("{prefix}.mlp.down_proj.weight"),
-                        &dense.down_proj,
-                        &act,
-                    )?
-                    .view([1, seq_len, d])?
-                }
-                DecoderFfn::Moe(moe) => {
-                    if let Some(rt) = rt_opt.as_deref_mut() {
-                        forward_moe_streamed_cuda_or_host(
+            // Dense FFN has no cross-row dependencies. Keep MoE route ordering intact.
+            let width = if tiled && matches!(&layer.ffn, DecoderFfn::Dense(_)) {
+                TILE
+            } else {
+                seq_len.max(1)
+            };
+            s.chunked(seq_len, width, |s, rows| {
+                let seq_len = rows.len();
+                let mut residual = h_buf.narrow(1, rows.start, seq_len)?;
+                let x_ffn = rms_norm_match_weight_dtype(s, &layer.post_attention_layernorm, &residual)?;
+                let ffn_out = match &layer.ffn {
+                    DecoderFfn::Dense(dense) => {
+                        let x_f2d = x_ffn.view([seq_len, d])?;
+                        let gate = prefill_linear_proj(
                             s,
                             Some(bank),
-                            &prefix,
-                            layer_idx,
-                            moe,
-                            &x_ffn,
-                            seq_len,
-                            d,
-                            rt,
+                            &format!("{prefix}.mlp.gate_proj.weight"),
+                            &dense.gate_proj,
+                            &x_f2d,
+                        )?;
+                        let up = prefill_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{prefix}.mlp.up_proj.weight"),
+                            &dense.up_proj,
+                            &x_f2d,
+                        )?;
+                        let act = if dense.use_geglu {
+                            let g = gelu_tanh(s, &gate)?;
+                            mul(s, &g, &up)?
+                        } else {
+                            swiglu_split(s, &gate, &up)?
+                        };
+                        prefill_linear_proj(
+                            s,
+                            Some(bank),
+                            &format!("{prefix}.mlp.down_proj.weight"),
+                            &dense.down_proj,
+                            &act,
                         )?
-                    } else {
-                        forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                        .view([1, seq_len, d])?
                     }
-                }
-            };
-            let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
-                rms_norm_match_weight_dtype(s, pn, &ffn_out)?
-            } else {
-                ffn_out
-            };
-            add_in_place(s, h_buf, &ffn_resid)?;
-            Ok(())
+                    DecoderFfn::Moe(moe) => {
+                        if let Some(rt) = rt_opt.as_deref_mut() {
+                            forward_moe_streamed_cuda_or_host(
+                                s,
+                                Some(bank),
+                                &prefix,
+                                layer_idx,
+                                moe,
+                                &x_ffn,
+                                seq_len,
+                                d,
+                                rt,
+                            )?
+                        } else {
+                            forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                        }
+                    }
+                };
+                let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
+                    rms_norm_match_weight_dtype(s, pn, &ffn_out)?
+                } else {
+                    ffn_out
+                };
+                add_in_place(s, &mut residual, &ffn_resid)
+            })
         };
 
         if record_shared {
@@ -3069,6 +3111,7 @@ fn prefill_full_attn_cuda(
     mut kv_cache: Option<&mut DeviceKvCache>,
     shared_kv: &mut [Option<(Tensor, Tensor)>],
     record_shared_kv: bool,
+    stage: Option<(usize, &mut Tensor, &mut Tensor)>,
 ) -> Result<Tensor> {
     let seq_len = x_2d.dim(0)?;
     let d = model.config.hidden_size;
@@ -3251,6 +3294,19 @@ fn prefill_full_attn_cuda(
         (k_out, v)
     };
 
+    // SDPA uses a bottom-right causal mask. Each query tile therefore
+    // sees every earlier key and only the causal part of its own tile.
+    // Stage in the original prefill dtype, never from the quantized decode KV.
+    let (k_rot, v) = if let Some((start, keys, values)) = stage {
+        if k_rot.dtype() != keys.dtype() || v.dtype() != values.dtype() {
+            return Err(Error::Config("tiled KV prefill dtype mismatch".into()));
+        }
+        copy_into(ctx, &k_rot, &mut keys.narrow(1, start, seq_len)?)?;
+        copy_into(ctx, &v, &mut values.narrow(1, start, seq_len)?)?;
+        (keys.narrow(1, 0, start + seq_len)?, values.narrow(1, 0, start + seq_len)?)
+    } else {
+        (k_rot, v)
+    };
     let spec = AttnSpec::new()
         .with_layer(layer_idx)
         .with_causal(true)
