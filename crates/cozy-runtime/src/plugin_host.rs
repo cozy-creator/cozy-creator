@@ -62,9 +62,10 @@ pub mod native_te_adapter;
 pub use native_te_adapter::{
     HybridTextEncoder, NATIVE_TE_QUALIFIED_ARCHES, NativeTeCacheKey, NativeTeEligibility,
     NativeTeFallbackReason, NativeTeSourceKind, ResolvedNativeTeSource, SharedNativeTeCache,
-    TeParityMetrics, evaluate_native_te_eligibility,
-    evaluate_native_te_eligibility_with_qualified, is_native_te_arch_eligible,
-    is_native_te_candidate_arch, resolve_native_te_source, te_parity_diff,
+    TeLayerParityMetrics, TeParityMetrics, TeParityQualification, TeParityQualifyConfig,
+    evaluate_native_te_eligibility, evaluate_native_te_eligibility_with_qualified,
+    is_native_te_arch_eligible, is_native_te_candidate_arch, resolve_native_te_source,
+    te_parity_diff, te_parity_qualify,
 };
 
 /// Typed errors returned by [`PluginRegistry`] and [`PluginHost`].

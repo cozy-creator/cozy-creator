@@ -1225,118 +1225,252 @@ impl TextEncoderService for HybridTextEncoder<'_> {
 }
 
 // ============================================================================
-// 4. Hidden-State Numerical Parity Helper (`te_parity_diff`)
+// 4. Hidden-State Numerical Parity & Qualification (`te_parity_diff`, `te_parity_qualify`)
 // ============================================================================
 
-/// Exact numerical & structural parity summary comparing a native Strassen TE output against a
-/// reference `cozy-llama` output (for live RTX 5090 hidden-state parity gates).
+/// Exact numerical & structural parity summary comparing native Strassen TE vs `cozy-llama`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TeParityMetrics {
     pub max_abs_diff: f32,
     pub mean_abs_diff: f64,
     pub cosine_similarity: f64,
     pub shape_match: bool,
+    pub element_count_match: bool,
+    pub attention_mask_match: bool,
+    pub image_pad_mask_match: bool,
     pub mask_match: bool,
     pub native_shape: Vec<usize>,
     pub ref_shape: Vec<usize>,
+    pub native_elements: usize,
+    pub ref_elements: usize,
     pub compared_elements: usize,
+    pub native_nonfinite_count: usize,
+    pub ref_nonfinite_count: usize,
+}
+
+/// Per-layer hidden-state parity summary when `num_layers` layers are concatenated along last dim.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeLayerParityMetrics {
+    pub layer_index: usize,
+    pub cosine_similarity: f64,
+    pub max_abs_diff: f32,
+    pub mean_abs_diff: f64,
+    pub nonfinite_count: usize,
+    pub passed: bool,
+}
+
+/// Strict fail-closed tolerance configuration for [`te_parity_qualify`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeParityQualifyConfig {
+    pub min_cosine: f64,
+    pub max_abs_diff: Option<f32>,
+    pub num_layers: usize,
+}
+
+impl Default for TeParityQualifyConfig {
+    fn default() -> Self {
+        Self { min_cosine: 0.9995, max_abs_diff: None, num_layers: 1 }
+    }
+}
+
+/// Structured fail-closed qualification verdict returned by [`te_parity_qualify`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeParityQualification {
+    pub passed: bool,
+    pub metrics: TeParityMetrics,
+    pub tags_match: bool,
+    pub num_layers: usize,
+    pub first_failing_layer: Option<usize>,
+    pub first_failing_token: Option<usize>,
+    pub per_layer: Vec<TeLayerParityMetrics>,
+    pub failure_reasons: Vec<String>,
 }
 
 fn logical_2d_shape(shape: &[usize]) -> Option<(usize, usize)> {
-    match shape {
-        [1, s, d] => Some((*s, *d)),
-        [s, d] => Some((*s, *d)),
-        _ => None,
-    }
+    match shape { [1, s, d] | [s, d] => Some((*s, *d)), _ => None }
 }
 
-fn masks_equivalent(
-    a: Option<&[u8]>,
-    b: Option<&[u8]>,
-    seq_a: usize,
-    seq_b: usize,
-) -> bool {
+fn shape_element_count(shape: &[usize]) -> Option<usize> {
+    (!shape.is_empty()).then(|| shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d)))?
+}
+
+fn output_bf16_byte_aligned(out: &TextEncodeOutput) -> bool {
+    !out.hidden_states.is_empty()
+        || out.hidden_states_bf16.as_deref().is_none_or(|b| b.len().is_multiple_of(2))
+}
+
+fn masks_equivalent(a: Option<&[u8]>, b: Option<&[u8]>, seq_a: usize, seq_b: usize) -> bool {
     match (a, b) {
-        (Some(ma), Some(mb)) => ma == mb,
+        (Some(ma), Some(mb)) => ma == mb && ma.len() == seq_a && mb.len() == seq_b,
         (None, None) => seq_a == seq_b,
-        (Some(m), None) => m.len() == seq_b && m.iter().all(|&v| v != 0),
-        (None, Some(m)) => m.len() == seq_a && m.iter().all(|&v| v != 0),
+        (Some(m), None) | (None, Some(m)) => m.len() == seq_a && m.len() == seq_b && m.iter().all(|&v| v != 0),
     }
 }
 
-/// Compare `native_out` against `ref_out` in exact `f64` accumulation, returning
-/// `max_abs_diff`, `mean_abs_diff`, `cosine_similarity`, `shape_match`, and `mask_match`.
-pub fn te_parity_diff(
-    native_out: &TextEncodeOutput,
-    ref_out: &TextEncodeOutput,
-) -> TeParityMetrics {
-    let native_shape = native_out.shape.clone();
-    let ref_shape = ref_out.shape.clone();
-    let shape_match = native_shape == ref_shape
-        || matches!(
-            (logical_2d_shape(&native_shape), logical_2d_shape(&ref_shape)),
-            (Some(a), Some(b)) if a == b
-        );
-    let mask_match = masks_equivalent(
-        native_out.attention_mask.as_deref(),
-        ref_out.attention_mask.as_deref(),
-        native_out.token_count,
-        ref_out.token_count,
-    );
-
-    let a = native_out.to_f32_vec();
-    let b = ref_out.to_f32_vec();
-    let n = a.len().min(b.len());
-    if n == 0 {
-        return TeParityMetrics {
-            max_abs_diff: 0.0,
-            mean_abs_diff: 0.0,
-            cosine_similarity: if a.len() == b.len() { 1.0 } else { 0.0 },
-            shape_match,
-            mask_match,
-            native_shape,
-            ref_shape,
-            compared_elements: 0,
-        };
+fn image_pad_masks_equivalent(a: Option<&[bool]>, b: Option<&[bool]>, seq_a: usize, seq_b: usize) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ma), Some(mb)) => ma == mb && ma.len() == seq_a && mb.len() == seq_b,
+        _ => false,
     }
+}
 
-    let mut max_abs_diff = 0.0_f32;
-    let mut sum_abs_diff = 0.0_f64;
-    let mut dot = 0.0_f64;
-    let mut norm_a = 0.0_f64;
-    let mut norm_b = 0.0_f64;
-
-    for (&va, &vb) in a.iter().take(n).zip(b.iter().take(n)) {
+fn pair_diff_stats(pairs: impl Iterator<Item = (f32, f32)>) -> (f64, f32, f64, usize) {
+    let (mut max_abs, mut sum_abs, mut dot, mut norm_a, mut norm_b) = (0.0_f32, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
+    let (mut nonfinite, mut count) = (0usize, 0usize);
+    for (va, vb) in pairs {
+        count += 1;
+        if !va.is_finite() || !vb.is_finite() { nonfinite += 1; continue; }
         let diff = (va - vb).abs();
-        if diff > max_abs_diff {
-            max_abs_diff = diff;
-        }
-        sum_abs_diff += f64::from(diff);
-        let fa = f64::from(va);
-        let fb = f64::from(vb);
+        if diff > max_abs { max_abs = diff; }
+        sum_abs += f64::from(diff);
+        let (fa, fb) = (f64::from(va), f64::from(vb));
         dot += fa * fb;
         norm_a += fa * fa;
         norm_b += fb * fb;
     }
-
+    if count == 0 { return (0.0, 0.0, 0.0, nonfinite); }
+    if nonfinite > 0 { return (0.0, f32::INFINITY, f64::INFINITY, nonfinite); }
     let denom = norm_a.sqrt() * norm_b.sqrt();
-    let cosine_similarity = if denom > 0.0 {
-        dot / denom
-    } else if norm_a == 0.0 && norm_b == 0.0 {
-        1.0
+    let cos = if denom > 0.0 { dot / denom } else if norm_a == 0.0 && norm_b == 0.0 { 1.0 } else { 0.0 };
+    (cos, max_abs, sum_abs / (count as f64), 0)
+}
+
+fn slice_diff_stats(
+    a: &[f32], b: &[f32], hidden_dim: usize,
+    tok_range: std::ops::Range<usize>, dim_range: std::ops::Range<usize>,
+) -> (f64, f32, f64, usize) {
+    pair_diff_stats(tok_range.flat_map(|t| {
+        let base = t * hidden_dim;
+        dim_range.clone().map(move |d| (a[base + d], b[base + d]))
+    }))
+}
+
+/// Compare `native_out` against `ref_out` in exact `f64` accumulation, validating element counts,
+/// finiteness on every element of both outputs, attention masks, and `image_pad_mask`.
+///
+/// Empty buffers (`compared_elements == 0`) and any `NaN`/`Inf` ALWAYS score `cosine_similarity = 0.0`.
+pub fn te_parity_diff(native_out: &TextEncodeOutput, ref_out: &TextEncodeOutput) -> TeParityMetrics {
+    let (native_shape, ref_shape) = (native_out.shape.clone(), ref_out.shape.clone());
+    let shape_match = native_shape == ref_shape
+        || matches!((logical_2d_shape(&native_shape), logical_2d_shape(&ref_shape)), (Some(a), Some(b)) if a == b);
+    let seq_a = logical_2d_shape(&native_shape).map_or(native_out.token_count, |(s, _)| s);
+    let seq_b = logical_2d_shape(&ref_shape).map_or(ref_out.token_count, |(s, _)| s);
+    let attention_mask_match = masks_equivalent(native_out.attention_mask.as_deref(), ref_out.attention_mask.as_deref(), seq_a, seq_b);
+    let image_pad_mask_match = image_pad_masks_equivalent(native_out.image_pad_mask.as_deref(), ref_out.image_pad_mask.as_deref(), seq_a, seq_b);
+    let mask_match = attention_mask_match && image_pad_mask_match;
+
+    let (a, b) = (native_out.to_f32_vec(), ref_out.to_f32_vec());
+    let (native_elements, ref_elements) = (a.len(), b.len());
+    let element_count_match = native_elements == ref_elements
+        && output_bf16_byte_aligned(native_out)
+        && output_bf16_byte_aligned(ref_out)
+        && shape_element_count(&native_shape) == Some(native_elements)
+        && shape_element_count(&ref_shape) == Some(ref_elements);
+    let native_nonfinite_count = a.iter().filter(|v| !v.is_finite()).count();
+    let ref_nonfinite_count = b.iter().filter(|v| !v.is_finite()).count();
+    let n = native_elements.min(ref_elements);
+
+    let (cosine_similarity, max_abs_diff, mean_abs_diff) = if native_nonfinite_count > 0 || ref_nonfinite_count > 0 {
+        (0.0, f32::INFINITY, f64::INFINITY)
+    } else if n == 0 {
+        (0.0, 0.0, 0.0)
     } else {
-        0.0
+        let (cos, max_abs, mean_abs, _) = pair_diff_stats(a.iter().take(n).copied().zip(b.iter().take(n).copied()));
+        (cos, max_abs, mean_abs)
     };
 
     TeParityMetrics {
-        max_abs_diff,
-        mean_abs_diff: sum_abs_diff / (n as f64),
-        cosine_similarity,
-        shape_match,
-        mask_match,
-        native_shape,
-        ref_shape,
-        compared_elements: n,
+        max_abs_diff, mean_abs_diff, cosine_similarity, shape_match, element_count_match,
+        attention_mask_match, image_pad_mask_match, mask_match, native_shape, ref_shape,
+        native_elements, ref_elements, compared_elements: n, native_nonfinite_count, ref_nonfinite_count,
+    }
+}
+
+/// Fail-closed parity qualification gate checking shape, exact element count, non-emptiness,
+/// finiteness, attention mask, `image_pad_mask`, modality tags, overall tolerance, and per-layer
+/// tolerances with `(first_failing_layer, first_failing_token)` localization.
+pub fn te_parity_qualify(
+    native_out: &TextEncodeOutput, native_tags: &[u8],
+    ref_out: &TextEncodeOutput, ref_tags: &[u8],
+    cfg: &TeParityQualifyConfig,
+) -> TeParityQualification {
+    let metrics = te_parity_diff(native_out, ref_out);
+    let mut failure_reasons = Vec::new();
+    if !cfg.min_cosine.is_finite() || cfg.min_cosine > 1.0 { failure_reasons.push(format!("invalid min_cosine {}", cfg.min_cosine)); }
+    if let Some(tol) = cfg.max_abs_diff && (!tol.is_finite() || tol < 0.0) { failure_reasons.push(format!("invalid max_abs_diff {tol}")); }
+    if cfg.num_layers == 0 { failure_reasons.push("num_layers must be >= 1".into()); }
+    if metrics.compared_elements == 0 || metrics.native_elements == 0 || metrics.ref_elements == 0 {
+        failure_reasons.push(format!("empty hidden-state buffer (native={}, ref={}, compared={})", metrics.native_elements, metrics.ref_elements, metrics.compared_elements));
+    }
+    if metrics.native_nonfinite_count > 0 || metrics.ref_nonfinite_count > 0 {
+        failure_reasons.push(format!("non-finite values (native={}, ref={})", metrics.native_nonfinite_count, metrics.ref_nonfinite_count));
+    }
+    if !metrics.shape_match { failure_reasons.push(format!("shape mismatch (native={:?}, ref={:?})", metrics.native_shape, metrics.ref_shape)); }
+    if !metrics.element_count_match {
+        failure_reasons.push(format!("element count mismatch (native={}, ref={}, native_shape={:?}, ref_shape={:?})", metrics.native_elements, metrics.ref_elements, metrics.native_shape, metrics.ref_shape));
+    }
+    if !metrics.attention_mask_match { failure_reasons.push("attention_mask mismatch".into()); }
+    if !metrics.image_pad_mask_match { failure_reasons.push("image_pad_mask mismatch".into()); }
+
+    let expected_seq = logical_2d_shape(&metrics.native_shape).map(|(s, _)| s);
+    let tags_match = native_tags == ref_tags && expected_seq.is_none_or(|s| native_tags.len() == s && ref_tags.len() == s);
+    if !tags_match {
+        if let Some((idx, (a, b))) = native_tags.iter().zip(ref_tags.iter()).enumerate().find(|(_, (a, b))| a != b) {
+            failure_reasons.push(format!("modality tags mismatch at token {idx} (native={a}, ref={b})"));
+        } else {
+            failure_reasons.push(format!("modality tags length mismatch (native={}, ref={}, expected_seq={expected_seq:?})", native_tags.len(), ref_tags.len()));
+        }
+    }
+
+    let cos_ok = |v: f64| v.is_finite() && v >= cfg.min_cosine;
+    let abs_ok = |v: f32| cfg.max_abs_diff.is_none_or(|tol| v.is_finite() && v <= tol);
+    let all_finite = metrics.native_nonfinite_count == 0 && metrics.ref_nonfinite_count == 0;
+    let overall_cos_failed = metrics.compared_elements > 0 && all_finite && !cos_ok(metrics.cosine_similarity);
+    if overall_cos_failed { failure_reasons.push(format!("cosine_similarity {:.6} < min_cosine {:.6}", metrics.cosine_similarity, cfg.min_cosine)); }
+    let overall_abs_failed = metrics.compared_elements > 0 && all_finite && !abs_ok(metrics.max_abs_diff);
+    if overall_abs_failed && let Some(tol) = cfg.max_abs_diff { failure_reasons.push(format!("max_abs_diff {:.6} > allowed {tol:.6}", metrics.max_abs_diff)); }
+
+    let (mut per_layer, mut first_failing_layer, mut first_failing_token) = (Vec::new(), None, None);
+    if metrics.shape_match && metrics.element_count_match && cfg.num_layers > 0
+        && let Some((seq_len, hidden_dim)) = logical_2d_shape(&metrics.native_shape)
+        && seq_len > 0 && hidden_dim > 0
+    {
+        if !hidden_dim.is_multiple_of(cfg.num_layers) {
+            failure_reasons.push(format!("hidden_dim {hidden_dim} is not divisible by num_layers {}", cfg.num_layers));
+        } else {
+            let (layer_dim, a, b) = (hidden_dim / cfg.num_layers, native_out.to_f32_vec(), ref_out.to_f32_vec());
+            for layer_index in 0..cfg.num_layers {
+                let d0 = layer_index * layer_dim;
+                let (cos, max_abs, mean_abs, nonfinite) = slice_diff_stats(&a, &b, hidden_dim, 0..seq_len, d0..(d0 + layer_dim));
+                let passed = nonfinite == 0 && cos_ok(cos) && abs_ok(max_abs);
+                if !passed && first_failing_layer.is_none() { first_failing_layer = Some(layer_index); }
+                per_layer.push(TeLayerParityMetrics { layer_index, cosine_similarity: cos, max_abs_diff: max_abs, mean_abs_diff: mean_abs, nonfinite_count: nonfinite, passed });
+            }
+            if let Some(fl) = first_failing_layer {
+                let lm = &per_layer[fl];
+                failure_reasons.push(format!("layer {fl} failed tolerance (cosine={:.6}, max_abs_diff={:.6}, nonfinite={})", lm.cosine_similarity, lm.max_abs_diff, lm.nonfinite_count));
+            }
+            if first_failing_layer.is_some() || overall_cos_failed || overall_abs_failed || !all_finite {
+                let d0 = first_failing_layer.unwrap_or(0) * layer_dim;
+                let (mut worst_tok, mut worst_cos, mut worst_abs) = (0usize, f64::INFINITY, -1.0_f32);
+                for t in 0..seq_len {
+                    let (cos, max_abs, _, nonfinite) = slice_diff_stats(&a, &b, hidden_dim, t..(t + 1), d0..(d0 + layer_dim));
+                    if nonfinite > 0 || !cos_ok(cos) || !abs_ok(max_abs) {
+                        first_failing_token = Some(t);
+                        break;
+                    }
+                    if overall_abs_failed && max_abs > worst_abs { (worst_abs, worst_tok) = (max_abs, t); }
+                    else if !overall_abs_failed && cos < worst_cos { (worst_cos, worst_tok) = (cos, t); }
+                }
+                first_failing_token = first_failing_token.or(Some(worst_tok));
+            }
+        }
+    }
+
+    TeParityQualification {
+        passed: failure_reasons.is_empty(), metrics, tags_match, num_layers: cfg.num_layers,
+        first_failing_layer, first_failing_token, per_layer, failure_reasons,
     }
 }
 
@@ -1968,5 +2102,95 @@ mod tests {
         assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count()), (3, 4));
         assert_eq!(hybrid.encode_batch(&[req_bf16, req_f32]).unwrap(), vec![first, f32_first]);
         assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (3, 6, 0));
+    }
+
+    #[test]
+    fn te_parity_qualify_rejects_truncation_swapped_tag_flipped_image_mask_nonfinite_and_empty() {
+        let cfg = TeParityQualifyConfig::default();
+        let base_a = TextEncodeOutput::from_f32(vec![1.0, 2.0, 3.0, 4.0], 2, 2);
+        let mut base_b = TextEncodeOutput::from_f32(vec![1.0, 2.0, 3.0, 4.0], 2, 2);
+        base_b.attention_mask = Some(vec![1, 1]);
+        let ok = te_parity_qualify(&base_a, &[1, 1], &base_b, &[1, 1], &cfg);
+        assert!(ok.passed && ok.first_failing_layer.is_none() && ok.first_failing_token.is_none());
+        assert!(ok.metrics.element_count_match && ok.metrics.attention_mask_match && ok.metrics.image_pad_mask_match);
+
+        // (a) One-element truncation (FP32 and odd-byte BF16) MUST fail qualification.
+        let mut truncated = base_a.clone();
+        truncated.hidden_states.pop();
+        let trunc_res = te_parity_qualify(&base_a, &[1, 1], &truncated, &[1, 1], &cfg);
+        assert!(!trunc_res.passed && trunc_res.metrics.shape_match && !trunc_res.metrics.element_count_match);
+        assert_eq!((trunc_res.metrics.native_elements, trunc_res.metrics.ref_elements), (4, 3));
+        assert!(!te_parity_qualify(&TextEncodeOutput::from_bf16(vec![0u8; 8], 2, 2), &[1, 1], &TextEncodeOutput::from_bf16(vec![0u8; 7], 2, 2), &[1, 1], &cfg).passed);
+
+        // (b) Swapped modality tag MUST fail qualification.
+        let tag_res = te_parity_qualify(&base_a, &[1, 0], &base_b, &[0, 1], &cfg);
+        assert!(!tag_res.passed && !tag_res.tags_match && tag_res.failure_reasons.iter().any(|r| r.contains("modality tags mismatch")));
+
+        // (c) Flipped `image_pad_mask` bit (or `Some` vs `None`) MUST fail qualification.
+        let (mut img_a, mut img_b) = (base_a.clone(), base_a.clone());
+        img_a.image_pad_mask = Some(vec![false, true]);
+        img_b.image_pad_mask = Some(vec![false, false]);
+        let img_res = te_parity_qualify(&img_a, &[1, 0], &img_b, &[1, 0], &cfg);
+        assert!(!img_res.passed && img_res.metrics.attention_mask_match && !img_res.metrics.image_pad_mask_match && !img_res.metrics.mask_match);
+        assert!(!te_parity_qualify(&img_a, &[1, 0], &base_a, &[1, 0], &cfg).passed);
+
+        // (d) Single NaN / Inf MUST fail qualification; empty buffers MUST fail and never score 1.0.
+        let nan_res = te_parity_qualify(&TextEncodeOutput::from_f32(vec![1.0, 2.0, f32::NAN, 4.0], 2, 2), &[1, 1], &base_a, &[1, 1], &cfg);
+        assert!(!nan_res.passed && (nan_res.metrics.native_nonfinite_count, nan_res.metrics.ref_nonfinite_count) == (1, 0));
+        assert_eq!((nan_res.metrics.cosine_similarity, nan_res.first_failing_layer, nan_res.first_failing_token), (0.0, Some(0), Some(1)));
+        let inf_res = te_parity_qualify(&base_a, &[1, 1], &TextEncodeOutput::from_f32(vec![1.0, f32::INFINITY, 3.0, 4.0], 2, 2), &[1, 1], &cfg);
+        assert!(!inf_res.passed && (inf_res.metrics.native_nonfinite_count, inf_res.metrics.ref_nonfinite_count) == (0, 1));
+        assert_eq!((inf_res.first_failing_layer, inf_res.first_failing_token), (Some(0), Some(0)));
+        let empty_res = te_parity_qualify(&TextEncodeOutput::from_f32(Vec::new(), 0, 4), &[], &TextEncodeOutput::from_f32(Vec::new(), 0, 4), &[], &cfg);
+        assert!(!empty_res.passed && empty_res.metrics.compared_elements == 0 && empty_res.metrics.cosine_similarity == 0.0);
+
+        // Per-layer + per-token localization (3 tokens x 2 concatenated layers, divergence at L1 T2).
+        let ref_vals = vec![1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 5.0, 6.0, 5.0, 6.0];
+        let mut nat_vals = ref_vals.clone();
+        nat_vals[2 * 4 + 2] = -5.0;
+        let loc_cfg = TeParityQualifyConfig { min_cosine: 0.9995, max_abs_diff: Some(0.01), num_layers: 2 };
+        let loc = te_parity_qualify(&TextEncodeOutput::from_f32(nat_vals, 3, 4), &[1, 1, 1], &TextEncodeOutput::from_f32(ref_vals, 3, 4), &[1, 1, 1], &loc_cfg);
+        assert!(!loc.passed && loc.per_layer.len() == 2 && loc.per_layer[0].passed && !loc.per_layer[1].passed);
+        assert_eq!((loc.first_failing_layer, loc.first_failing_token), (Some(1), Some(2)));
+    }
+
+    #[test]
+    fn hybrid_adapter_cold_warm_and_changed_reference_cache_behavior() {
+        use crate::stage_memo::{StageMemoCache, StageMemoClient, StageMemoHandle};
+        use strassen_model::TextEncodeRefMedia;
+
+        let (engine, mm_svc) = tiny_multimodal_qwen3vl_service(606);
+        let memo_client = Arc::new(StageMemoClient::tier0_only(StageMemoCache::new(), "native-te:ref-miss:test"));
+        let cached_cfg = LlmClientConfig {
+            model_snapshot: Some(PathBuf::from("sha256:native-te-ref-miss-test")),
+            stage_memo: StageMemoHandle(Some(memo_client)),
+            ..LlmClientConfig::default()
+        };
+        let hybrid = HybridTextEncoder::new(Arc::clone(&engine), cached_cfg, None, None, None, &[], "RefMemoTest")
+            .with_test_native_service(Arc::clone(&mm_svc));
+
+        let mut req_a = TextEncodeRequest::new("edit subject", 64).with_return_image_pad_mask(true);
+        req_a.qwen3vl_mode = Some("minimax_h3_image".into());
+        req_a.references = vec![TextEncodeRefMedia::Image(TextEncodeRgbImage::new(4, 4, vec![32u8; 48], None))];
+        let mut req_b = req_a.clone();
+        req_b.references = vec![TextEncodeRefMedia::Image(TextEncodeRgbImage::new(4, 4, vec![224u8; 48], None))];
+
+        // Cold -> warm hit -> changed reference cache miss -> warm hit on changed ref.
+        let (cold_out, cold_tags) = hybrid.encode_with_tags(&req_a).unwrap();
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (1, 0, 0));
+        assert_eq!(hybrid.encode_with_tags(&req_a).unwrap(), (cold_out.clone(), cold_tags.clone()));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (1, 1, 0));
+        let (changed_out, changed_tags) = hybrid.encode_with_tags(&req_b).unwrap();
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (2, 1, 0));
+        assert_eq!(changed_tags, cold_tags);
+        assert_ne!(changed_out.to_bf16_bytes(), cold_out.to_bf16_bytes());
+        assert_eq!(hybrid.encode_with_tags(&req_b).unwrap(), (changed_out, changed_tags));
+        assert_eq!((hybrid.native_dispatch_count(), hybrid.memo_hit_count(), hybrid.fallback_dispatch_count()), (2, 2, 0));
+
+        // Uncached adapter (`stage_memo: None`) always dispatches natively with 0 memo hits.
+        let uncached = HybridTextEncoder::new(engine, LlmClientConfig::default(), None, None, None, &[], "Uncached")
+            .with_test_native_service(mm_svc);
+        let _ = (uncached.encode_with_tags(&req_a).unwrap(), uncached.encode_with_tags(&req_a).unwrap());
+        assert_eq!((uncached.native_dispatch_count(), uncached.memo_hit_count(), uncached.fallback_dispatch_count()), (2, 0, 0));
     }
 }
