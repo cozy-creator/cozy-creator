@@ -63,7 +63,9 @@ use crate::quantize::{self, QuantizeRequest};
 #[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
 use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
-    LlmMemorySource, ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority,
+    DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
+    ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile,
+    query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -85,6 +87,12 @@ use strassen::DenoiseGeometry;
 use strassen::DitArchitecture;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
+#[cfg(feature = "cuda")]
+use strassen::plan::CudaWorkspaceResolver;
+use strassen::plan::{
+    AdmissionError, AdmissionReservation, DevicePrepPlan, DryRunTape, OfflineUnknownResolver,
+    TapeOp, WorkspaceResolver,
+};
 use strassen::{Error, Result};
 
 /// Default consumer-GPU VRAM budget (6 GiB) when TensorD does not supply a cap.
@@ -271,6 +279,7 @@ struct LoadFields {
     variant: String,
     family: &'static str,
     lane: QuantLane,
+    regime: &'static str,
     slots: usize,
     has_vae: bool,
     has_tokenizer: bool,
@@ -658,6 +667,24 @@ impl LoadedConstruction {
         self.dit_plan
             .as_ref()
             .and_then(|p| serde_json::to_value(p.default_schedule.mode).ok())
+    }
+
+    /// Explicit `(RegimeWeightProfile, peak_activation_bytes)` for `varena::select_regime` (zero subtraction).
+    fn regime_weight_profile_and_activation(&self, geom: Option<&DenoiseGeometry>) -> (RegimeWeightProfile, u64) {
+        let weight_bytes = self.estimated_gpu_weight_bytes();
+        let Some(plan) = self.dit_plan.as_ref() else {
+            return (RegimeWeightProfile { total_weight_bytes: weight_bytes, pinned_weight_bytes: weight_bytes, max_block_bytes: 0, tiled_activation_bytes: 0 }, 0);
+        };
+        let peak_act = match (geom, self.model.as_dit()) {
+            (Some(g), Some(arch)) => arch.estimate_activation_bytes(g),
+            _ => plan.default_activation_bytes,
+        };
+        let tiled_act = match (geom.and_then(fallback_1mp_image_geometry), self.model.as_dit()) {
+            (Some(fb), Some(arch)) => arch.estimate_activation_bytes(&fb).min(peak_act),
+            _ => peak_act / 4,
+        };
+        let max_block = plan.weights.blocks.iter().map(|b| b.aligned_bytes).max().unwrap_or(0);
+        (RegimeWeightProfile { total_weight_bytes: plan.weights.total_stored_bytes.max(weight_bytes), pinned_weight_bytes: plan.weights.pinned.aligned_bytes, max_block_bytes: max_block, tiled_activation_bytes: tiled_act }, peak_act)
     }
 }
 
@@ -2483,6 +2510,7 @@ impl ExecutorSession {
             self.vram_authority
                 .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
             self.reclaim_hooks.retain(|dev, _| devs.contains(dev));
+            let single_dev = devs.len() == 1;
             for device in devs {
                 // Query THIS GPU's own physical VRAM (never falling back to GPU 0's capacity on
                 // mixed-GPU hosts) and keep software caps separate via `set_software_vram_cap`.
@@ -2490,6 +2518,7 @@ impl ExecutorSession {
                     strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_total_mem(device)
                         .unwrap_or(0);
                 let ctx = self.vram_authority.get_or_create_device(device, phys_vram);
+                record_device_uuid_on_ctx(&ctx, device, &self.worker_state, single_dev);
                 ctx.set_software_vram_cap(self.vram_cap_bytes);
                 let dev_total = effective_gpu_capacity_bytes(
                     ctx.total_vram_bytes(),
@@ -2532,6 +2561,7 @@ impl ExecutorSession {
     fn sync_vram_authority_for_devices(&self, devs: &[i32]) {
         self.vram_authority
             .set_host_ram_budget_bytes(self.effective_host_ram_budget_bytes());
+        let single_dev = devs.len() == 1;
         for &dev in devs {
             let phys_vram = self
                 .vram_authority
@@ -2543,6 +2573,7 @@ impl ExecutorSession {
                 self.query_device_physical_total_mem(dev).unwrap_or(0)
             };
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
             let mut seen_engines: std::collections::HashSet<usize> = std::collections::HashSet::new();
             for (name, c) in &self.constructions {
@@ -3979,6 +4010,15 @@ impl ExecutorSession {
                 warm_runner,
             },
         );
+        // Live `varena::select_regime` invocation on EVERY model load (`var-043`, Codex #11).
+        let (load_profile, load_peak_act) = self.constructions[&load.construction].regime_weight_profile_and_activation(None);
+        let load_usable = first_device_ordinal(&self.devices)
+            .and_then(|dev| self.vram_authority.device(dev))
+            .map(|ctx| ctx.snapshot().usable_capacity_bytes)
+            .filter(|&u| u > 0)
+            .unwrap_or_else(|| self.vram_budget_bytes.saturating_sub(crate::gpu_residency::DEFAULT_DRIVER_OVERHEAD_BYTES));
+        let load_regime = varena::select_regime(load_profile.to_regime_input(load_usable, load_peak_act));
+        tracing::info!(construction = %load.construction, family, regime = execution_regime_name(load_regime.regime), fits = load_regime.fits, "varena::select_regime evaluated load");
 
         let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let facts = LoadFacts {
@@ -3995,6 +4035,7 @@ impl ExecutorSession {
             variant,
             family,
             lane: dominant_lane,
+            regime: execution_regime_name(load_regime.regime),
             slots: slot_count,
             has_vae,
             has_tokenizer,
@@ -5192,8 +5233,10 @@ impl ExecutorSession {
                 fallback_used,
             ))
         };
-        let Some((raw_live_free, raw_total_vram)) = query_mem() else {
-            return Ok((0, 0, Vec::new()));
+        // Fail closed when device VRAM capacity cannot be queried (never silently admit on unknown/0).
+        let Some((raw_live_free, raw_total_vram)) = query_mem().filter(|&(_, total)| total > 0)
+        else {
+            return Err(varena::Error::Invalid("unknown device VRAM capacity"));
         };
         let total_vram = effective_gpu_capacity_bytes(
             raw_total_vram,
@@ -5201,6 +5244,7 @@ impl ExecutorSession {
             self.vram_budget_bytes,
         );
         let dev_ctx = self.vram_authority.get_or_create_device(dev, raw_total_vram);
+        record_device_uuid_on_ctx(&dev_ctx, dev, &self.worker_state, devs.len() == 1);
         dev_ctx.set_software_vram_cap(self.vram_cap_bytes);
         self.sync_vram_authority_for_devices(devs);
         let live_free = crate::gpu_residency::effective_free_vram_bytes(
@@ -5212,6 +5256,15 @@ impl ExecutorSession {
         let Some(incoming) = self.constructions.get(incoming_name) else {
             return Ok((0, total_vram, Vec::new()));
         };
+        let (profile, peak_act) = incoming.regime_weight_profile_and_activation(geom);
+        let relief_regime = dev_ctx.select_regime(profile.to_regime_input(0, peak_act));
+        tracing::debug!(
+            construction = %incoming_name,
+            device = dev,
+            regime = execution_regime_name(relief_regime.regime),
+            regime_fits = relief_regime.fits,
+            "varena::select_regime evaluated pre-invoke VRAM relief"
+        );
         let verified_peak = incoming.effective_verified_peak_vram_for_geometry(geom);
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
         let incoming_already_on_gpu =
@@ -6113,157 +6166,57 @@ impl ExecutorSession {
             invoke.request_id.clone(),
         );
 
-        // Ensure every participating GPU has its own immutable physical capacity & software cap
-        // registered before gang admission and VRAM reservation (`Codex §1`).
+        // Ensure every participating GPU has its own immutable physical capacity, hardware UUID,
+        // and software cap registered before Stage-2 admission and VRAM reservation (`cr-415`).
         self.ensure_external_vram_donor_registered();
         for &dev in &target_devs {
             let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, target_devs.len() == 1);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
         }
 
-        // Multi-GPU Ulysses gang non-evictable floor reservation (`Codex §1`, `UL-6`): reserve the
-        // non-evictable minimum floor (sharded activations + Ulysses communication workspace +
-        // primary-only decode floor on rank 0) BEFORE launch.
-        let _gang_vram_guard = if target_devs.len() > 1 {
-            let protected = BTreeSet::from([invoke.construction.clone()]);
-            let floor_reqs: Vec<(i32, u64)> = self
-                .constructions
-                .get(&invoke.construction)
-                .map(|c| {
-                    let ranks = target_devs.len();
-                    let weight_bytes = c.estimated_gpu_weight_bytes();
-                    let single_gpu_peak = c.effective_verified_peak_vram_for_geometry(
-                        prepared_app.geometry.as_ref(),
+        // Cancel and drain any in-flight background prewarm (including partial GPU H2D uploads)
+        // before admission, live free VRAM queries, or filling `invoke.construction`, keeping
+        // completed slabs live until this `on_invoke` exits (including on early admission refusal).
+        self.prewarm.prepare_for_invoke(&invoke.construction);
+        let _prewarm_release_guard = PrewarmInvokeReleaseGuard {
+            prewarm: Arc::clone(&self.prewarm),
+            construction: invoke.construction.clone(),
+        };
+
+        // Unified live Stage-2 admission (`DevicePrepPlan::prepare` -> `check_admission` ->
+        // `varena::select_regime`) across BOTH single-GPU and multi-GPU invokes (`cr-415`,
+        // `var-043`): refuses unknown/`0` capacity on any rank, refuses `0` usable capacity on
+        // any rank (including followers), trims+retries once ONLY on `DeviceBusy`, and fails
+        // immediately with zero retries on `ImpossibleRequest` or `UnresolvedUnknowns`.
+        let _gang_vram_guard = if !target_devs.is_empty() {
+            let (tape, profile) = self.build_invoke_admission_tape(
+                &invoke.construction,
+                &target_devs,
+                prepared_app.geometry.as_ref(),
+                prepared_app.call.plugin_id,
+            );
+            match self.prepare_and_admit_dry_run_tape(&tape, profile, &target_devs, &invoke.construction, &invoke.request_id) {
+                Ok((_plan, _res, guard, regimes)) => {
+                    tracing::debug!(
+                        construction = %invoke.construction,
+                        request_id = %invoke.request_id,
+                        regimes = ?regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
+                        "Stage-2 DevicePrepPlan admission granted"
                     );
-                    let mut floors = Vec::with_capacity(ranks);
-                    for (rank_idx, &dev) in target_devs.iter().enumerate() {
-                        let usable_bytes = self
-                            .vram_authority
-                            .device(dev)
-                            .map(|ctx| ctx.snapshot().usable_capacity_bytes)
-                            .unwrap_or(0);
-                        let (_decision, non_evictable_floor) = if let Some(plan) = c.dit_plan.as_ref() {
-                            let unsharded_act = match (
-                                prepared_app.geometry.as_ref(),
-                                c.model.as_dit(),
-                            ) {
-                                (Some(geom), Some(arch)) => arch
-                                    .estimate_activation_bytes(geom)
-                                    .max(plan.default_activation_bytes),
-                                _ => plan.default_activation_bytes,
-                            };
-                            let max_block_bytes = plan
-                                .weights
-                                .blocks
-                                .iter()
-                                .map(|b| b.aligned_bytes)
-                                .max()
-                                .unwrap_or(0);
-                            gang_rank_regime_admission(
-                                usable_bytes,
-                                plan.weights.total_stored_bytes.max(weight_bytes),
-                                plan.weights.pinned.aligned_bytes,
-                                max_block_bytes,
-                                unsharded_act,
-                                ranks,
-                                rank_idx == 0,
-                            )
-                        } else {
-                            let non_weight = single_gpu_peak.saturating_sub(weight_bytes.min(single_gpu_peak));
-                            gang_rank_regime_admission(
-                                usable_bytes,
-                                weight_bytes,
-                                weight_bytes,
-                                0,
-                                non_weight,
-                                ranks,
-                                rank_idx == 0,
-                            )
-                        };
-                        floors.push((dev, non_evictable_floor));
-                    }
-                    floors
-                })
-                .unwrap_or_default();
-            if floor_reqs.iter().any(|&(_, floor)| floor > 0)
-                && target_devs.iter().all(|&d| {
-                    self.vram_authority
-                        .device(d)
-                        .is_some_and(|c| c.effective_capacity_bytes() > 0)
-                })
-            {
-                match self.vram_authority.reserve_gang_floor_per_gpu(
-                    &floor_reqs,
-                    &invoke.request_id,
-                    &protected,
-                ) {
-                    Ok(guard) => Some(guard),
-                    Err(first_err) => {
-                        tracing::warn!(
-                            construction = %invoke.construction,
-                            request_id = %invoke.request_id,
-                            gpus = ?target_devs,
-                            floor_reqs_mib = ?floor_reqs
-                                .iter()
-                                .map(|&(d, b)| (d, b >> 20))
-                                .collect::<Vec<_>>(),
-                            report = %first_err,
-                            "GpuMemoryAuthority: Ulysses gang non-evictable floor reservation failed; trimming idle pools and retrying"
-                        );
-                        let _ = self
-                            .prewarm
-                            .clear_retained_except(Some(&invoke.construction));
-                        for &d in &target_devs {
-                            let _ = crate::gpu_residency::trim_gpu_fast(d);
-                        }
-                        match self.vram_authority.reserve_gang_floor_per_gpu(
-                            &floor_reqs,
-                            &invoke.request_id,
-                            &protected,
-                        ) {
-                            Ok(guard) => Some(guard),
-                            Err(second_err) => {
-                                let oom = Error::OutOfMemory(format!(
-                                    "Ulysses gang non-evictable VRAM floor failed on GPU {}: {second_err}",
-                                    second_err.gpu_id
-                                ));
-                                tracing::error!(
-                                    construction = %invoke.construction,
-                                    request_id = %invoke.request_id,
-                                    gpus = ?target_devs,
-                                    short_gpu = second_err.gpu_id,
-                                    report = %second_err,
-                                    "GpuMemoryAuthority: refusing Ulysses gang launch because non-evictable floor exceeds GPU capacity"
-                                );
-                                let (variant_name, block_count, verified_peak) = self
-                                    .constructions
-                                    .get(&invoke.construction)
-                                    .map(|c| {
-                                        (
-                                            c.variant_name(),
-                                            c.block_count(),
-                                            c.effective_verified_peak_vram_for_geometry(
-                                                prepared_app.geometry.as_ref(),
-                                            ),
-                                        )
-                                    })
-                                    .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
-                                clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                                return invoke_error_to_frame(
-                                    map_strassen_invoke_err(oom),
-                                    invoke.request_id,
-                                    &variant_name,
-                                    block_count,
-                                    verified_peak,
-                                    t0,
-                                );
-                            }
-                        }
-                    }
+                    Some(guard)
                 }
-            } else {
-                None
+                Err(err) => {
+                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, code = err.error_code(), error = %err, "DevicePrepPlan admission refused invoke");
+                    let (variant_name, block_count, verified_peak) = self
+                        .constructions
+                        .get(&invoke.construction)
+                        .map(|c| (c.variant_name(), c.block_count(), c.effective_verified_peak_vram_for_geometry(prepared_app.geometry.as_ref())))
+                        .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
+                    clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                    return invoke_admission_error_to_frame(err, invoke.request_id, &variant_name, block_count, verified_peak, t0);
+                }
             }
         } else {
             None
@@ -6273,16 +6226,6 @@ impl ExecutorSession {
             self.worker_state.llm_client_for_gpu(primary_dev)
         } else {
             self.llm_client_cache.clone()
-        };
-
-        // Cancel and drain any in-flight background prewarm (including partial GPU H2D uploads)
-        // before querying live free VRAM or filling `invoke.construction`, unless prewarm already
-        // completed cleanly for `invoke.construction` (in which case retained slabs stay live until
-        // this `on_invoke` exits so the warm runner bind gets 0-copy slab hits).
-        self.prewarm.prepare_for_invoke(&invoke.construction);
-        let _prewarm_release_guard = PrewarmInvokeReleaseGuard {
-            prewarm: Arc::clone(&self.prewarm),
-            construction: invoke.construction.clone(),
         };
         let _stage_step_clock_guard = StageStepClockGuard(invoke.request_id.clone());
         // Uniformly relieve GPU VRAM pressure across ALL GPU sizes (24 GB, 32 GB, 80 GB, 141 GB,
@@ -6732,10 +6675,12 @@ impl ExecutorSession {
         } else {
             target_devs.to_vec()
         };
+        let single_dev = effective_devs.len() == 1;
         for &dev in &effective_devs {
             // Preserve each GPU's immutable physical capacity; push only the software cap (`Codex §1`).
             let phys_vram = self.query_device_physical_total_mem(dev).unwrap_or(0);
             let ctx = self.vram_authority.get_or_create_device(dev, phys_vram);
+            record_device_uuid_on_ctx(&ctx, dev, &self.worker_state, single_dev);
             ctx.set_software_vram_cap(self.vram_cap_bytes);
             #[cfg(feature = "cuda")]
             if changed
@@ -6801,6 +6746,135 @@ impl ExecutorSession {
         return self.query_device_physical_total_mem(0);
         None
     }
+
+    /// Build a live Stage-1 [`DryRunTape`] + [`RegimeWeightProfile`] (Orbit tape when `plugin_id == "orbit"`,
+    /// else explicit weight/block/activation facts with zero streamed-weight subtraction).
+    fn build_invoke_admission_tape(
+        &self,
+        construction: &str,
+        target_devs: &[i32],
+        geom: Option<&DenoiseGeometry>,
+        plugin_id: &str,
+    ) -> (DryRunTape, RegimeWeightProfile) {
+        let ranks = target_devs.len().max(1);
+        let (profile, unsharded_act) = self.constructions.get(construction).map(|c| c.regime_weight_profile_and_activation(geom)).unwrap_or_default();
+        let per_rank_act: Vec<u64> = target_devs.iter().enumerate().map(|(rank_idx, &dev)| {
+            let ctx = self.vram_authority.get_or_create_device(dev, 0);
+            let usable = ctx.snapshot().usable_capacity_bytes;
+            if ranks > 1 {
+                let (_d, floor) = gang_rank_regime_admission(usable, profile.total_weight_bytes, profile.pinned_weight_bytes, profile.max_block_bytes, unsharded_act, ranks, rank_idx == 0);
+                floor.saturating_sub(profile.pinned_weight_bytes).saturating_sub(profile.max_block_bytes)
+            } else {
+                let d = ctx.select_regime(profile.to_regime_input(usable, unsharded_act));
+                if d.regime == varena::ExecutionRegime::TiledFallback { profile.tiled_activation_bytes } else { unsharded_act }
+            }
+        }).collect();
+        let mut tape = if plugin_id == "orbit" {
+            let (w, h) = geom.map_or((768, 768), |g| (g.width as u32, g.height as u32));
+            crate::orbit_plugin::build_orbit_dry_run_tape(w, h, minimax_h3::orbit::OrbitLoopMode::Pinned)
+        } else {
+            DryRunTape::new(construction)
+        };
+        tape.set_persistent_bytes(profile.pinned_weight_bytes);
+        if profile.max_block_bytes > 0 { tape.record_transfer("vmm.active_block_window", profile.max_block_bytes, 0, 0); }
+        let shared_act = per_rank_act.iter().copied().min().unwrap_or(0);
+        if shared_act > 0 && tape.ops.is_empty() {
+            tape.record_op(TapeOp::new("runtime.activation_floor", Vec::new(), vec![vec![usize::try_from(shared_act.div_ceil(2)).unwrap_or(usize::MAX)]], strassen::tensor::DType::Bf16));
+        }
+        if ranks > 1 {
+            tape.set_collective_bytes_per_rank(per_rank_act.iter().map(|&a| a.saturating_sub(shared_act)).collect());
+        }
+        (tape, profile)
+    }
+
+    /// Resolve a Stage-2 [`WorkspaceResolver`] (`CudaWorkspaceResolver` under `#[cfg(feature = "cuda")]`, else [`OfflineUnknownResolver`]).
+    fn resolve_workspace_resolver_for_tape(&self, construction: &str, primary_dev: i32, tape: &DryRunTape) -> Box<dyn WorkspaceResolver> {
+        #[cfg(feature = "cuda")]
+        {
+            let find_eng = |c: &LoadedConstruction| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev);
+            if let Some(eng) = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng)) {
+                return Box::new(CudaWorkspaceResolver::new(&eng));
+            }
+            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
+                && let Some(loaded) = self.constructions.get(construction)
+                && let Ok((dev, sidecar)) = probe_plugin_device(loaded, &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref())
+                && let Ok(eng) = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes))
+            {
+                return Box::new(CudaWorkspaceResolver::new(&eng));
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = (construction, primary_dev, tape);
+        Box::new(OfflineUnknownResolver)
+    }
+
+    /// Live Stage-2 pipeline (`DevicePrepPlan::prepare` -> `check_admission` -> atomic
+    /// [`GangVramReservation`] -> per-rank `varena::select_regime`). Retries ONCE on `DeviceBusy`.
+    fn prepare_and_admit_dry_run_tape(
+        &mut self,
+        tape: &DryRunTape,
+        profile: RegimeWeightProfile,
+        target_devs: &[i32],
+        construction: &str,
+        request_id: &str,
+    ) -> std::result::Result<(DevicePrepPlan, AdmissionReservation, GangVramReservation, Vec<varena::RegimeDecision>), DeviceAdmissionError> {
+        let resolver = self.resolve_workspace_resolver_for_tape(construction, target_devs.first().copied().unwrap_or(0), tape);
+        let plan = DevicePrepPlan::prepare(tape, resolver.as_ref(), target_devs.len().max(1));
+        let protected = BTreeSet::from([construction.to_owned()]);
+        let (reservation, gang_guard) = match self.vram_authority.admit_and_reserve_plan(target_devs, &plan, request_id, &protected, &[]) {
+            Ok(admitted) => admitted,
+            Err(first_err) if first_err.is_retryable() => {
+                tracing::warn!(construction = %construction, request_id = %request_id, error = %first_err, "DevicePrepPlan DeviceBusy; trimming idle pools and retrying once");
+                let _ = self.prewarm.clear_retained_except(Some(construction));
+                for &d in target_devs {
+                    let _ = crate::gpu_residency::trim_gpu_fast(d);
+                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                    let _ = crate::gpu_residency::try_reclaim_device_shortfall(d, first_err.shortfall_bytes());
+                }
+                self.vram_authority.admit_and_reserve_plan(target_devs, &plan, request_id, &protected, &[])?
+            }
+            Err(non_retryable) => return Err(non_retryable),
+        };
+        let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
+            let ctx = self.vram_authority.get_or_create_device(dev, 0);
+            let peak = plan.per_rank_total_bytes.get(r).copied().unwrap_or(plan.max_rank_peak_bytes());
+            ctx.select_regime(profile.to_regime_input(0, peak.saturating_sub(plan.persistent_state_bytes)))
+        }).collect();
+        Ok((plan, reservation, gang_guard, regimes))
+    }
+}
+
+fn execution_regime_name(regime: varena::ExecutionRegime) -> &'static str {
+    match regime {
+        varena::ExecutionRegime::FullResident => "full_resident",
+        varena::ExecutionRegime::DoubleBuffered => "double_buffered",
+        varena::ExecutionRegime::SingleBlock => "single_block",
+        varena::ExecutionRegime::TiledFallback => "tiled_fallback",
+    }
+}
+
+fn record_device_uuid_on_ctx(ctx: &GpuDeviceResidency, dev: i32, worker_state: &WorkerState, single_dev: bool) {
+    if let Some(uuid) = query_physical_gpu_uuid(dev) {
+        ctx.set_gpu_uuid(uuid);
+    } else if single_dev {
+        let u = worker_state.gpu_uuid().0;
+        if u.starts_with("GPU-") || u.starts_with("MIG-") { ctx.set_gpu_uuid(u); }
+    }
+}
+
+fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String, variant_name: &str, block_count: usize, verified_peak: u64, t0: Instant) -> io::Result<Frame> {
+    if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) {
+        return invoke_error_to_frame(map_strassen_invoke_err(Error::OutOfMemory(err.to_string())), request_id, variant_name, block_count, verified_peak, t0);
+    }
+    Ok(Frame {
+        reply: "invoke".into(),
+        ok: true,
+        request_id,
+        quiescent: true,
+        outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: err.error_code().into(), message: err.to_string(), traceback: String::new() }),
+        metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), peak_vram_bytes: Some(verified_peak as i64), ..Default::default() }),
+        ..Frame::default()
+    })
 }
 
 /// Base per-rank Ulysses NCCL communicator + All-to-All staging workspace (`512 MiB`, `UL-6`).
@@ -6865,40 +6939,6 @@ fn gang_rank_regime_admission(
         .saturating_add(max_block_bytes)
         .saturating_add(rank_act_floor);
     (decision, atomic_floor)
-}
-
-/// Non-evictable minimum VRAM floor required on a participating Ulysses gang rank (`Codex §1`,
-/// `UL-6`) even when replicated DiT weights stream through VMM:
-/// - Follower ranks (`is_primary_rank == false`): sharded sequence activations + Ulysses
-///   communication workspace.
-/// - Rank 0 (`is_primary_rank == true`): max of follower floor (denoise phase) and bounded tiled
-///   VAE decode headroom + NCCL communicator base workspace (decode phase after DiT activations
-///   and VMM weights release).
-#[cfg(test)]
-fn gang_non_evictable_floor_bytes(
-    single_gpu_peak_bytes: u64,
-    weight_bytes: u64,
-    ranks: usize,
-    is_primary_rank: bool,
-) -> u64 {
-    let ranks_u64 = (ranks.max(1)) as u64;
-    let replicated_weights = weight_bytes.min(single_gpu_peak_bytes);
-    let non_weight_bytes = single_gpu_peak_bytes.saturating_sub(replicated_weights);
-    let sharded_activations = non_weight_bytes.div_ceil(ranks_u64);
-    let comm_workspace = ulysses_comm_workspace_bytes(sharded_activations, ranks);
-    let follower_floor = sharded_activations.saturating_add(comm_workspace);
-    if is_primary_rank {
-        let tiled_decode_floor =
-            (non_weight_bytes / 2).min(MAX_PRIMARY_TILED_DECODE_FLOOR_BYTES);
-        let primary_decode_floor = tiled_decode_floor.saturating_add(if ranks > 1 {
-            ULYSSES_COMM_WORKSPACE_BASE_BYTES
-        } else {
-            0
-        });
-        follower_floor.max(primary_decode_floor)
-    } else {
-        follower_floor
-    }
 }
 
 fn llm_construction_name(
@@ -9707,27 +9747,11 @@ pub fn serve_stream<R: Read, W: Write + Send>(
     Ok(())
 }
 
-/// Cached per-GPU UUID lookup (queried lazily via `cuDeviceGetUuid` without touching primary
-/// CUDA contexts; falls back to `gpu-{dev}` on non-CUDA builds, `cr-396` UL-13).
+/// Cached per-GPU UUID lookup delegating to `gpu_residency::query_physical_gpu_uuid` (queried
+/// lazily via `cuDeviceGetUuid` without touching primary CUDA contexts; falls back to `gpu-{dev}`
+/// on non-CUDA builds, `cr-396` UL-13).
 fn cached_gpu_uuid(dev: i32) -> String {
-    use std::sync::OnceLock;
-    static CACHE: OnceLock<Mutex<BTreeMap<i32, String>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
-    if let Some(existing) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&dev) {
-        return existing.clone();
-    }
-    #[cfg(feature = "cuda")]
-    let uuid = strassen::internal::cuda_ffi::CudaDriver::load()
-        .ok()
-        .and_then(|drv| drv.device_get(dev).ok().and_then(|d| drv.device_uuid(d).ok()))
-        .unwrap_or_else(|| format!("gpu-{dev}"));
-    #[cfg(not(feature = "cuda"))]
-    let uuid = format!("gpu-{dev}");
-    cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(dev, uuid.clone());
-    uuid
+    query_physical_gpu_uuid(dev).unwrap_or_else(|| format!("gpu-{dev}"))
 }
 
 struct ActiveYieldEntry {
@@ -17336,50 +17360,88 @@ mod tests {
     }
 
     #[test]
-    fn gang_non_evictable_floor_fits_valid_multi_gpu_cards_and_refuses_impossible_floors() {
+    fn gang_rank_regime_admission_fits_valid_multi_gpu_cards_and_refuses_impossible_floors() {
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
 
-        // 1. 6 GiB cards (usable 5 GiB each), P=2: 8 GiB VMM weights + 6 GiB non-weight DiT peak.
-        //    Rank 0 must NOT charge 100% of unsharded 6 GiB + 512 MiB (= 6.5 GiB > 5 GiB usable).
-        let r0_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, true);
-        let r1_6g = gang_non_evictable_floor_bytes(14 * GIB, 8 * GIB, 2, false);
-        assert_eq!(r1_6g, 3 * GIB + 512 * MIB + (3 * GIB) / 4); // 4.25 GiB
-        assert_eq!(r0_6g, r1_6g);
-        assert!(r0_6g <= 5 * GIB, "valid 6 GiB P=2 run must fit 5 GiB usable: {r0_6g}");
-
-        // 2. 16 GiB cards (usable 15 GiB each), P=2: 24 GiB VMM weights + 18 GiB non-weight peak.
-        //    Old unsharded rank-0 floor was 18.5 GiB (false OOM); sharded floor is 11.75 GiB.
-        let r0_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, true);
-        let r1_16g = gang_non_evictable_floor_bytes(42 * GIB, 24 * GIB, 2, false);
-        assert_eq!(r1_16g, 9 * GIB + 512 * MIB + (9 * GIB) / 4); // 11.75 GiB
-        assert_eq!(r0_16g, r1_16g);
-        assert!(r0_16g <= 15 * GIB, "valid 16 GiB P=2 run must fit 15 GiB usable: {r0_16g}");
-
-        // 3. 24 GiB cards (usable 23 GiB each), P=2: 32 GiB VMM weights + 30 GiB non-weight peak.
-        //    Old unsharded rank-0 floor was 30.5 GiB (false OOM); sharded floor is 19.25 GiB.
-        let r0_24g = gang_non_evictable_floor_bytes(62 * GIB, 32 * GIB, 2, true);
-        assert_eq!(r0_24g, 15 * GIB + 512 * MIB + (15 * GIB) / 4); // 19.25 GiB
-        assert!(r0_24g <= 23 * GIB, "valid 24 GiB P=2 run must fit 23 GiB usable: {r0_24g}");
-
-        // 4. 48 GiB cards (usable 47 GiB each), P=2: 70 GiB VMM weights + 50 GiB non-weight peak.
-        let r0_48g = gang_non_evictable_floor_bytes(120 * GIB, 70 * GIB, 2, true);
-        assert_eq!(r0_48g, 25 * GIB + 512 * MIB + (25 * GIB) / 4); // 31.75 GiB
-        assert!(r0_48g <= 47 * GIB, "valid 48 GiB P=2 run must fit 47 GiB usable: {r0_48g}");
-
-        // 5. High-rank P=4/P=8: rank 0 still reserves bounded tiled decode headroom (2 GiB) +
-        //    NCCL communicator base (512 MiB) = 2.5 GiB even when sharded activations shrink below.
-        let r0_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, true);
-        let r1_p8 = gang_non_evictable_floor_bytes(24 * GIB, 20 * GIB, 8, false);
-        assert_eq!(r1_p8, 512 * MIB + 512 * MIB + 128 * MIB); // 1.125 GiB
-        assert_eq!(r0_p8, 2 * GIB + 512 * MIB); // 2.5 GiB bounded tiled decode + NCCL base
+        // Replaces legacy `gang_non_evictable_floor_bytes` subtraction helper with explicit
+        // `varena::select_regime` admission across 6/16/24/48 GiB P=2, P=8, and impossible floors.
+        for (usable, total_w, unsharded_act, ranks, expect_fits) in [
+            (5 * GIB, 8 * GIB, 6 * GIB, 2, true),
+            (15 * GIB, 24 * GIB, 18 * GIB, 2, true),
+            (23 * GIB, 32 * GIB, 30 * GIB, 2, true),
+            (47 * GIB, 70 * GIB, 50 * GIB, 2, true),
+            (15 * GIB, 20 * GIB, 38 * GIB, 2, false),
+        ] {
+            let (d0, f0) = gang_rank_regime_admission(usable, total_w, 0, 0, unsharded_act, ranks, true);
+            let (d1, f1) = gang_rank_regime_admission(usable, total_w, 0, 0, unsharded_act, ranks, false);
+            assert_eq!(f0, f1);
+            assert_eq!(d0.fits, expect_fits, "rank 0 fit mismatch for usable={usable}");
+            assert_eq!(d1.fits, expect_fits, "rank 1 fit mismatch for usable={usable}");
+        }
+        let (_d0, r0_p8) = gang_rank_regime_admission(15 * GIB, 20 * GIB, 0, 0, 4 * GIB, 8, true);
+        let (_d1, r1_p8) = gang_rank_regime_admission(15 * GIB, 20 * GIB, 0, 0, 4 * GIB, 8, false);
+        assert_eq!(r1_p8, 512 * MIB + 512 * MIB + 128 * MIB);
+        assert_eq!(r0_p8, 2 * GIB + 512 * MIB);
         assert!(r0_p8 > r1_p8);
+    }
 
-        // 6. Genuinely impossible 16 GiB card (usable 15 GiB) asked for ~24 GiB floor (P=2 with
-        //    38 GiB non-weight activations -> 24.25 GiB floor > 15 GiB usable) MUST still fail.
-        let impossible = gang_non_evictable_floor_bytes(58 * GIB, 20 * GIB, 2, true);
-        assert_eq!(impossible, 19 * GIB + 512 * MIB + (19 * GIB) / 4); // 24.25 GiB
-        assert!(impossible > 15 * GIB);
+    #[test]
+    fn live_runtime_admission_refuses_unknown_zero_capacity_and_selects_regimes_across_budgets() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let flux_header = dir.path().join("flux2-admission.cozytensors");
+        fs::write(&flux_header, build_synthetic_flux2_header_cbor()).unwrap();
+
+        // 1. Live `on_invoke` refuses unknown capacity (`unknown_device_capacity`) — never silent bypass.
+        let mut unk_sess = ExecutorSession::new(ServerConfig::default()).with_simulated_device_total_mem(None);
+        let Command::Start(mut start_unk) = sample_start_command() else { unreachable!() };
+        start_unk.gpu_memory_limit = None;
+        assert!(unk_sess.handle_command(Command::Start(start_unk)).unwrap().ok);
+        assert!(unk_sess.handle_command(sample_load_command(&flux_header)).unwrap().ok);
+        assert!(unk_sess.handle_command(make_test_prepare("req-unk", "c1", "generate_turbo", json!({"prompt": "cat", "width": 64, "height": 64, "steps": 1}))).unwrap().ok);
+        let inv_unk = unk_sess.handle_command(sample_invoke_command("req-unk", &dir.path().join("spool-unk"))).unwrap();
+        assert!(inv_unk.ok && inv_unk.quiescent);
+        assert_eq!(inv_unk.outcome.as_ref().map(|o| o.code.as_str()), Some("unknown_device_capacity"));
+
+        // 2. Live `prepare_and_admit_dry_run_tape`: follower unknown / 0 usable / unresolved unknowns / 6/16/32 GiB regimes.
+        let mut tape = DryRunTape::new("unit-live");
+        tape.set_persistent_bytes(2 * GIB);
+        let profile = RegimeWeightProfile { total_weight_bytes: 12 * GIB, pinned_weight_bytes: 2 * GIB, max_block_bytes: 512 * MIB, tiled_activation_bytes: 256 * MIB };
+        let mut sess = ExecutorSession::new(ServerConfig::default());
+        sess.vram_authority.get_or_create_device(10, 16 * GIB);
+        sess.vram_authority.get_or_create_device(11, 0);
+        let err_unk = sess.prepare_and_admit_dry_run_tape(&tape, profile, &[10, 11], "c1", "r-unk").err().unwrap();
+        assert!(matches!(err_unk.kind, AdmissionError::UnknownDeviceCapacity { rank: 1 }) && !err_unk.is_retryable());
+
+        sess.vram_authority.get_or_create_device(12, 16 * GIB);
+        let follower = sess.vram_authority.get_or_create_device(13, 16 * GIB);
+        let _exhaust = follower.try_reserve_floor(follower.snapshot().usable_capacity_bytes, &BTreeSet::new()).unwrap();
+        let err_zero = sess.prepare_and_admit_dry_run_tape(&tape, profile, &[12, 13], "c1", "r-zero").err().unwrap();
+        assert!(matches!(err_zero.kind, AdmissionError::ZeroUsableCapacity { rank: 1, .. }) && !err_zero.is_retryable());
+
+        let mut tag_tape = DryRunTape::new("unit-vendor");
+        tag_tape.record_op(TapeOp::new("sdpa", vec![vec![1, 8, 64, 64]], vec![vec![1, 8, 64, 64]], strassen::tensor::DType::Bf16)
+            .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=0,dtype=bf16"));
+        let err_unres = sess.prepare_and_admit_dry_run_tape(&tag_tape, profile, &[10], "c1", "r-unres").err().unwrap();
+        assert!(matches!(err_unres.kind, AdmissionError::UnresolvedUnknowns { .. }));
+
+        let regimes: Vec<_> = [(20, 6 * GIB), (21, 16 * GIB), (22, 32 * GIB)]
+            .into_iter()
+            .map(|(id, cap)| {
+                sess.vram_authority.get_or_create_device(id, cap);
+                sess.prepare_and_admit_dry_run_tape(&tape, profile, &[id], "c1", "r-reg").unwrap().3[0].regime
+            })
+            .collect();
+        assert_eq!(regimes, vec![varena::ExecutionRegime::DoubleBuffered, varena::ExecutionRegime::FullResident, varena::ExecutionRegime::FullResident]);
+
+        // 3. `on_load` emits live `varena::select_regime` decision in `LoadFields.regime`.
+        let mut load_sess = ExecutorSession::new(ServerConfig::default()).with_simulated_device_total_mem(Some(6 * GIB));
+        assert!(load_sess.handle_command(sample_start_command()).unwrap().ok);
+        let load_reply = load_sess.handle_command(sample_load_command(&flux_header)).unwrap();
+        assert!(load_reply.ok);
+        assert!(matches!(load_reply.fields.get("regime").and_then(Value::as_str), Some("full_resident" | "double_buffered" | "single_block" | "tiled_fallback")));
     }
 
     #[test]
