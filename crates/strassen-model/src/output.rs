@@ -16,18 +16,24 @@ fn format_for(format: ImageFormat) -> Result<ImageOutputFormat> {
     }
 }
 
-fn tap_image(ctx: &mut RunCtx<'_>, pixels: &[u8], w: u32, h: u32, channels: usize) {
-    if ctx.tap_enabled() && ctx.emitted_images().len() == 1 {
-        let values = pixels
-            .iter()
-            .map(|&b| f32::from(b) / 255.)
-            .collect::<Vec<_>>();
-        ctx.tap_f32(
-            "image",
-            None,
-            vec![h as usize, w as usize, channels],
-            &values,
-        );
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ImageTaps {
+    First,
+    Every,
+}
+
+fn tap_image(
+    ctx: &mut RunCtx<'_>,
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    channels: usize,
+    taps: ImageTaps,
+) {
+    if ctx.tap_enabled() && (taps == ImageTaps::Every || ctx.emitted_images().len() == 1) {
+        let values: Vec<_> = pixels.iter().map(|&b| f32::from(b) / 255.).collect();
+        let shape = vec![h as usize, w as usize, channels];
+        ctx.tap_f32("image", None, shape, &values);
         let rgb = if channels == 4 {
             image::rgba8_to_rgb8(pixels)
         } else {
@@ -51,7 +57,7 @@ pub fn emit_rgb8_image(
     }
     let bytes = image::encode_image_rgb(rgb, width, height, format_for(format)?)?;
     let artifact = ctx.emit_image(bytes, format, width, height, seed, prompt)?;
-    tap_image(ctx, rgb, width, height, 3);
+    tap_image(ctx, rgb, width, height, 3, ImageTaps::First);
     Ok(artifact)
 }
 
@@ -67,6 +73,32 @@ pub fn emit_rgba8_image(
     prompt: Option<String>,
     keep_alpha: bool,
 ) -> Result<ImageArtifact> {
+    emit_rgba8_image_with_taps(
+        ctx,
+        rgba,
+        width,
+        height,
+        format,
+        seed,
+        prompt,
+        keep_alpha,
+        ImageTaps::First,
+    )
+}
+
+/// Every preserves per-image taps and the final decoded RGB buffer across batches.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_rgba8_image_with_taps(
+    ctx: &mut RunCtx<'_>,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    format: ImageFormat,
+    seed: Option<u64>,
+    prompt: Option<String>,
+    keep_alpha: bool,
+    taps: ImageTaps,
+) -> Result<ImageArtifact> {
     if ctx.is_cancelled() {
         return Err(ModelError::Cancelled);
     }
@@ -76,7 +108,7 @@ pub fn emit_rgba8_image(
         image::encode_image_rgba(rgba, width, height, format_for(format)?)?
     };
     let artifact = ctx.emit_image(bytes, format, width, height, seed, prompt)?;
-    tap_image(ctx, rgba, width, height, 4);
+    tap_image(ctx, rgba, width, height, 4, taps);
     Ok(artifact)
 }
 
@@ -227,6 +259,22 @@ mod tests {
         let report = ctx.oracle_report("test", "bf16", 42);
         assert_eq!(report.taps.len(), 1);
         assert_eq!(report.decoded_rgb, Some(vec![1, 2, 3]));
+        emit_rgba8_image_with_taps(
+            &mut ctx,
+            &[7, 8, 9, 255],
+            1,
+            1,
+            ImageFormat::Png,
+            None,
+            None,
+            false,
+            ImageTaps::Every,
+        )
+        .unwrap();
+        let batch = ctx.oracle_report("test", "bf16", 42);
+        assert_eq!(batch.taps.len(), 2);
+        assert_eq!(batch.decoded_rgb, Some(vec![7, 8, 9]));
+        assert_eq!(batch.output_digest, report.output_digest);
         let mut ctx = ctx.with_max_output_bytes(1);
         assert!(emit_rgb8_image(&mut ctx, &rgb, 1, 1, ImageFormat::Png, None, None).is_err());
     }
