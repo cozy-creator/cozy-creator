@@ -32,10 +32,10 @@ use strassen::tokenizer::{EncodeOptions, Tokenizer};
 #[cfg(feature = "cuda")]
 use strassen::tokenizer::TokenizerKind;
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::media::{ImageOutputFormat, encode_image_rgba};
+use strassen_model::NormalizedModelPlugin;
 #[cfg(feature = "cuda")]
 use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
 use strassen_media::resize::{RoundingMode, cover_crop_region, resize_cover_crop_rgb8};
@@ -394,16 +394,12 @@ fn build_prepared_invocation(
 
     let entrypoint = req.entrypoint.clone();
     PreparedInvocation {
-        entrypoint,
-        request: Box::new(req),
         features,
         geometry: Some(geometry),
         adjustments: Vec::new(),
         text_pre_encode,
         turbo: false,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
+        ..PreparedInvocation::new(entrypoint, req)
     }
 }
 
@@ -548,10 +544,7 @@ impl AnimaPlugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
+        ctx.ensure_session::<AnimaSession>(self)?;
 
         let engine = Arc::clone(ctx.engine());
         let quant_policy = ctx.quant_policy().clone();
@@ -564,10 +557,7 @@ impl AnimaPlugin {
         let ctx_loras = Arc::clone(ctx.loras());
 
         let (src_dim, t5_tokenizer) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<AnimaSession>())
-                .ok_or_else(|| ModelError::Execution("RunCtx session is not an AnimaSession".into()))?;
+            let sess = ctx.session_as_mut::<AnimaSession>()?;
             let resolved_lane = quant_policy.resolve_lane("", sess.dit_lane, engine.arch());
             let mut attn_policy = AttentionPolicy::from_table_for_lane(
                 ModelWorkload::ImageDit,
@@ -746,24 +736,11 @@ impl AnimaPlugin {
             if let Some((shape, vals)) = taps.latent_final {
                 ctx.tap_f32("latent.final", None, shape, &vals);
             }
-            let img_f32: Vec<f32> = rgba.data.iter().map(|&b| f32::from(b) / 255.0).collect();
-            ctx.tap_f32("image", None, vec![rgba.height, rgba.width, 4], &img_f32);
-            let mut rgb8 = Vec::with_capacity(rgba.width * rgba.height * 3);
-            for px in rgba.data.as_chunks::<4>().0 {
-                rgb8.extend_from_slice(&px[..3]);
-            }
-            ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
         }
 
-        let encoded = encode_image_rgba(&rgba.data, out_w, out_h, ImageOutputFormat::Webp)
-            .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-        let artifact = ctx.emit_image(
-            encoded,
-            ImageFormat::Webp,
-            out_w,
-            out_h,
-            Some(req.seed),
-            Some(req.prompt_text.clone()),
+        let artifact = strassen_model::emit_rgba8_image(
+            ctx, &rgba.data, out_w, out_h, ImageFormat::Webp,
+            Some(req.seed), Some(req.prompt_text.clone()), false,
         )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -851,9 +828,9 @@ impl ModelPlugin for AnimaPlugin {
                     .component(ANIMA_TRANSFORMER_COMPONENT)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let dit_cfg = AnimaConfig::from_component(dit_comp)?;
-                let dit_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(dit_ckpt),
+                let dit_loader = open_component_loader(
+                    &engine,
+                    dit_ckpt,
                     ANIMA_TRANSFORMER_COMPONENT,
                     quant_policy,
                 )?
@@ -865,9 +842,9 @@ impl ModelPlugin for AnimaPlugin {
                     .component(ANIMA_CONDITIONER_COMPONENT)
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let cond_cfg = AnimaTextConditionerConfig::from_component(cond_comp)?;
-                let cond_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(&cond_source),
+                let cond_loader = open_component_loader(
+                    &engine,
+                    &cond_source,
                     ANIMA_CONDITIONER_COMPONENT,
                     QuantPolicy::force_bf16(),
                 )?;
@@ -886,9 +863,9 @@ impl ModelPlugin for AnimaPlugin {
                     .map_err(|e| ModelError::Weights(e.to_string()))?;
                 let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
                     .unwrap_or_else(|_| anima_vae_config());
-                let vae_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    vae_source,
+                let vae_loader = open_component_loader(
+                    &engine,
+                    &vae_source,
                     "vae",
                     QuantPolicy::force_bf16(),
                 )?;
@@ -991,19 +968,9 @@ impl ModelPlugin for AnimaPlugin {
                 )));
             }
         };
-        let mut normalized = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
-
+        let mut normalized = self.normalize_request(canonical_ep, payload)?;
         let mut negative_prompt_explicit = false;
         if let Some(obj) = normalized.as_object_mut() {
-            // cr-356 / Owner Rule #2: refuse retired fields loudly!
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(canonical_ep), k)?;
-            }
-
             // Refuse `references` / `pictures` arrays loudly (Anima has no IP-Adapter wired).
             for forbidden in ["references", "pictures"] {
                 if let Some(val) = obj.get(forbidden).filter(|v| !v.is_null()) {
@@ -1101,12 +1068,7 @@ impl ModelPlugin for AnimaPlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedAnimaRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput("Anima received mismatched prepared request type".into())
-            })?;
+        let req = prepared.request_mut::<NormalizedAnimaRequest>()?;
         if let Some(ref mut img) = req.image {
             img.resolve("image", MediaKind::Image, staged)?;
         }
@@ -1124,32 +1086,15 @@ impl ModelPlugin for AnimaPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedAnimaRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput("Anima received mismatched prepared request type".into())
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedAnimaRequest>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let neg_explicit = inputs.negative_prompt.is_some();
-        let mut req = consume_generate_inputs(inputs, neg_explicit)?;
-        if let Some(ref mut img) = req.image {
-            img.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
-        }
-        if let Some(ref mut mask) = req.mask_image {
-            mask.resolve("mask", MediaKind::Image, ctx.staged_inputs())?;
-        }
-        if let Some(ref mut ctrl) = req.inpaint_control {
-            ctrl.resolve(
-                "control.inpaint.image",
-                MediaKind::Image,
-                ctx.staged_inputs(),
-            )?;
-        }
-        self.execute_normalized(ctx, req)
+        let req = consume_generate_inputs(inputs, neg_explicit)?;
+        let mut prepared = PreparedInvocation::new(GenerateInput::ENTRYPOINT, req);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 }
 
@@ -1207,17 +1152,7 @@ fn validate_text_embed_shape(
     Ok((shape[0], shape[1]))
 }
 
-fn decode_staged_path(media: &StagedMedia) -> Result<&std::path::Path> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })
-}
+use strassen_model::media::staged_image_path as decode_staged_path;
 
 fn decode_and_resize_rgb(media: &StagedMedia, target_w: u32, target_h: u32) -> Result<Vec<u8>> {
     let path = decode_staged_path(media)?;
