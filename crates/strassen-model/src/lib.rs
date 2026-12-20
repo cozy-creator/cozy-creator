@@ -17,6 +17,7 @@ pub mod denoise;
 pub mod error;
 pub mod oracle;
 pub mod plugin;
+pub mod prepare;
 pub mod preview;
 pub mod text_encoder;
 pub mod weights;
@@ -36,6 +37,7 @@ pub use crate::plugin::{
     CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
     PreparedDelegation, PreparedInvocation, StatelessSession, WarmSessionKeySpec,
 };
+pub use crate::prepare::{NormalizedModelPlugin, check_retired_fields, normalize_reference_maps};
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{
     NullTextEncoder, TextEncodeOutput, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
