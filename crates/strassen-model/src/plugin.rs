@@ -16,7 +16,7 @@ use strassen::{DenoiseGeometry, Engine};
 use crate::ctx::RunCtx;
 use crate::error::{ModelError, Result};
 use crate::text_encoder::TextEncodeRequest;
-use crate::weights::WeightSlots;
+use crate::weights::{LoadedAdapterSlot, WeightSlots};
 
 /// Resident warm execution session owned by a [`ModelPlugin`] and managed by the host's
 /// warm cache (e.g. `ConstructionWarmCache` in `cozy-runtime`).
@@ -32,6 +32,26 @@ pub trait ModelSession: Any + Send + 'static {
     /// Hot-swap runtime LoRAs in-place without reloading base weights.
     fn set_loras(&mut self, _loras: Arc<LoraSet>) -> Result<()> {
         Ok(())
+    }
+
+    /// Returns `true` when this session wants per-slot [`LoadedAdapterSlot`] delivery via
+    /// [`Self::set_adapter_slots`] instead of a single merged [`LoraSet`] via [`Self::set_loras`].
+    fn wants_per_slot_adapters(&self) -> bool {
+        false
+    }
+
+    /// Hot-swap runtime LoRAs with per-slot checkpoint metadata and per-slot [`LoraSet`]s,
+    /// returning the effective combined [`LoraSet`] for `StepCtx` / `RunCtx::loras()`.
+    fn set_adapter_slots(&mut self, slots: &[LoadedAdapterSlot]) -> Result<Arc<LoraSet>> {
+        let mut combined = LoraSet::empty();
+        for slot in slots {
+            for ad in slot.loras.adapters() {
+                combined.push(ad.clone());
+            }
+        }
+        let combined = Arc::new(combined);
+        self.set_loras(Arc::clone(&combined))?;
+        Ok(combined)
     }
 
     /// Returns `true` when this session manages specialized adapter stacks (such as Fun Acc PDD,
@@ -162,6 +182,36 @@ impl WarmSessionKeySpec {
     }
 }
 
+/// Declarative companion checkpoint slot discovered from active bound checkpoints by component
+/// name (or fallback slot name) and indexed into [`WeightSlots`] + warm-cache keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompanionSlotSpec {
+    /// Canonical [`WeightSlots`] & warm-key slot name (e.g. `"latent_upscaler"`).
+    pub slot_name: &'static str,
+    /// `cozytensors/1` component name searched on active bound checkpoints.
+    pub component_name: &'static str,
+    /// Optional fallback standard companion slot names (e.g. `&["latent_upsampler"]`).
+    pub fallback_slots: &'static [&'static str],
+    /// Slot leaf names whose explicit unbinding suppresses this companion slot.
+    pub unbound_leaves: &'static [&'static str],
+    /// Whether to include this companion checkpoint's SHA256 in the host warm-cache key.
+    pub include_in_warm_key: bool,
+}
+
+/// Outcome of [`ModelPlugin::delegate_prepared`] for cross-package workflow delegation.
+pub enum PreparedDelegation {
+    /// Execute directly on this plugin (the default for all concrete model plugins).
+    Local(PreparedInvocation),
+    /// Re-dispatch live GPU execution to another registered plugin (reusing its warm session
+    /// cache, Ulysses multi-rank driver, VRAM reliever, and adapter pipeline).
+    Delegate {
+        target_plugin: &'static str,
+        target_plugin_id: &'static str,
+        entrypoint: String,
+        invocation: PreparedInvocation,
+    },
+}
+
 /// Strongly-typed model execution contract implemented by every migrated model crate.
 pub trait ModelPlugin: Send + Sync {
     /// Single-source-of-truth `#[derive(ModelInputs)]` schema type for the primary entrypoint.
@@ -200,6 +250,37 @@ pub trait ModelPlugin: Send + Sync {
     /// their IDs/aliases cleanly without mutating the primary `ModelSpec`.
     fn companion_specs(&self) -> &'static [&'static ModelSpec] {
         &[]
+    }
+
+    /// Declarative companion checkpoint slots discovered by component name and mirrored into
+    /// [`WeightSlots`] (and optionally the host warm-cache key).
+    fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        &[]
+    }
+
+    /// Returns `true` when `slot_name` names a specialized model-owned adapter slot that must be
+    /// excluded from `PluginHost`'s generic blanket `LoraSet` extraction (for example, a
+    /// stage-conditional detailing IC-LoRA).
+    fn is_excluded_adapter_slot(&self, _slot_name: &str) -> bool {
+        false
+    }
+
+    /// Resolve any plugin-specific entrypoint alias or request-conditional routing override during
+    /// `PrepareRequest` (returning `Some("canonical_ep")` to rewrite the entrypoint before
+    /// host-field filtering and [`Self::prepare`]).
+    fn resolve_entrypoint_alias(
+        &self,
+        _application: &str,
+        _entrypoint: &str,
+        _payload: &Value,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional cross-package workflow delegation hook invoked by `PluginHost::execute_prepared`
+    /// before warm-session acquisition. Concrete model plugins inherit [`PreparedDelegation::Local`].
+    fn delegate_prepared(&self, prepared: PreparedInvocation) -> Result<PreparedDelegation> {
+        Ok(PreparedDelegation::Local(prepared))
     }
 
     /// Execute one validated primary-entrypoint invocation against `ctx`.
@@ -242,6 +323,20 @@ pub trait ModelPlugin: Send + Sync {
         _key: Option<&WarmSessionKeySpec>,
     ) -> Result<Box<dyn ModelSession>> {
         self.load_session(engine, weights)
+    }
+
+    /// Construct a DiT-only follower [`ModelSession`] for multi-GPU Ulysses Sequence Parallelism
+    /// on follower ranks `1..P-1`, sharing the same primary DiT loader & quantization policy as
+    /// Rank 0's [`Self::load_session`] while omitting rank-0-only companions.
+    fn load_follower_session(
+        &self,
+        _engine: Arc<Engine>,
+        _weights: &WeightSlots,
+    ) -> Result<Box<dyn ModelSession>> {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+            "plugin `{}` does not support multi-GPU follower sessions",
+            self.spec().id
+        ))))
     }
 
     /// Validate and prepare a wire payload for `entrypoint` before staged files arrive.
@@ -337,6 +432,31 @@ pub trait ErasedModelPlugin: Send + Sync {
         &[]
     }
 
+    /// Declarative companion checkpoint slots discovered by component name.
+    fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        &[]
+    }
+
+    /// Whether `slot_name` should be excluded from generic blanket `LoraSet` extraction.
+    fn is_excluded_adapter_slot(&self, _slot_name: &str) -> bool {
+        false
+    }
+
+    /// Optional entrypoint alias / routing override evaluated during `PrepareRequest`.
+    fn resolve_entrypoint_alias(
+        &self,
+        _application: &str,
+        _entrypoint: &str,
+        _payload: &Value,
+    ) -> Option<&'static str> {
+        None
+    }
+
+    /// Optional cross-package workflow delegation before warm-session acquisition.
+    fn delegate_prepared(&self, prepared: PreparedInvocation) -> Result<PreparedDelegation> {
+        Ok(PreparedDelegation::Local(prepared))
+    }
+
     /// Pre-load validation executed BEFORE warm cache lookup or GPU weight allocation.
     fn validate_before_load(
         &self,
@@ -366,6 +486,18 @@ pub trait ErasedModelPlugin: Send + Sync {
         weights: &WeightSlots,
         key: Option<&WarmSessionKeySpec>,
     ) -> Result<Box<dyn ModelSession>>;
+
+    /// Construct a DiT-only multi-GPU follower [`ModelSession`] for ranks `1..P-1`.
+    fn load_follower_session(
+        &self,
+        _engine: Arc<Engine>,
+        _weights: &WeightSlots,
+    ) -> Result<Box<dyn ModelSession>> {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+            "plugin `{}` does not support multi-GPU follower sessions",
+            self.plugin_spec().id
+        ))))
+    }
 
     /// Validate and prepare a wire payload before staged inputs arrive (`PrepareRequest`).
     fn prepare_wire(
@@ -423,6 +555,27 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         ModelPlugin::companion_specs(self)
     }
 
+    fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        ModelPlugin::companion_slots(self)
+    }
+
+    fn is_excluded_adapter_slot(&self, slot_name: &str) -> bool {
+        ModelPlugin::is_excluded_adapter_slot(self, slot_name)
+    }
+
+    fn resolve_entrypoint_alias(
+        &self,
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Option<&'static str> {
+        ModelPlugin::resolve_entrypoint_alias(self, application, entrypoint, payload)
+    }
+
+    fn delegate_prepared(&self, prepared: PreparedInvocation) -> Result<PreparedDelegation> {
+        ModelPlugin::delegate_prepared(self, prepared)
+    }
+
     fn validate_before_load(
         &self,
         prepared: &PreparedInvocation,
@@ -455,6 +608,14 @@ impl<P: ModelPlugin> ErasedModelPlugin for P {
         key: Option<&WarmSessionKeySpec>,
     ) -> Result<Box<dyn ModelSession>> {
         ModelPlugin::load_session_for(self, engine, weights, key)
+    }
+
+    fn load_follower_session(
+        &self,
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+    ) -> Result<Box<dyn ModelSession>> {
+        ModelPlugin::load_follower_session(self, engine, weights)
     }
 
     fn prepare_wire(

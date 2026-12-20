@@ -34,14 +34,14 @@ use strassen::toolkit::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, 
 use strassen::toolkit::plan::{DryRunTape, DynamicBound, MapWorkspaceResolver, TapeOp};
 use strassen::{DType, QuantLane};
 use strassen_model::{
-    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult,
-    RunCtx, WarmSessionKeySpec, WeightSlots,
+    CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
+    Result as ModelResult, RunCtx, VARIANT_NAME_RESOURCE_KEY, WarmSessionKeySpec, WeightSlots,
 };
 
 use crate::checkpoints::{minimax_h3_active_variant_name, resolve_effective_trunk};
 use crate::plates::H3AdapterKind;
 use crate::plugin_video_exec::{
-    H3_VARIANT_NAME_RESOURCE_KEY, MinimaxH3Session, emit_minimax_h3_output,
+    MinimaxH3Session, emit_minimax_h3_output,
     ensure_h3_turbo_overlay_present, execute_minimax_h3_on_session,
     execute_minimax_h3_upscale_on_session, execute_orbit_on_session,
     resolve_h3_plate_lora_from_weights, resolve_minimax_h3_vaes,
@@ -857,6 +857,14 @@ fn run_loaded_dit_step(
     Ok((ctx.to_host_f32(&v_pred)?, ctx.to_host_f32(&a_pred)?))
 }
 
+const H3_COMPANION_SLOTS: &[CompanionSlotSpec] = &[CompanionSlotSpec {
+    slot_name: "latent_upscaler",
+    component_name: "upscaler",
+    fallback_slots: &["latent_upsampler"],
+    unbound_leaves: &["latent_upscaler", "latent_upsampler"],
+    include_in_warm_key: false,
+}];
+
 impl ModelPlugin for MinimaxH3Plugin {
     type Inputs = MinimaxH3Inputs;
 
@@ -870,6 +878,20 @@ impl ModelPlugin for MinimaxH3Plugin {
 
     fn manages_own_adapters(&self) -> bool {
         true
+    }
+
+    fn companion_slots(&self) -> &'static [CompanionSlotSpec] {
+        H3_COMPANION_SLOTS
+    }
+
+    fn resolve_entrypoint_alias(
+        &self,
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Option<&'static str> {
+        crate::plugin_video_req::is_orbit_request(application, entrypoint, payload)
+            .then_some("orbit")
     }
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
@@ -1126,11 +1148,14 @@ impl ModelPlugin for MinimaxH3Plugin {
             .map_err(|_| {
                 ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
             })?;
-        let fallback_variant = ctx
-            .weights()
-            .resource::<String>(H3_VARIANT_NAME_RESOURCE_KEY)
-            .map(|s| (*s).clone())
-            .unwrap_or_else(|| "minimax-h3-fl2va".to_owned());
+        let fallback_variant = if !ctx.invoke_meta().variant_name.is_empty() {
+            ctx.invoke_meta().variant_name.clone()
+        } else {
+            ctx.weights()
+                .resource::<String>(VARIANT_NAME_RESOURCE_KEY)
+                .map(|s| (*s).clone())
+                .unwrap_or_else(|| "minimax-h3-fl2va".to_owned())
+        };
 
         let live_res = ctx.with_session_split(|sess, split_ctx| {
             let Some(h3_sess) = sess.as_any_mut().downcast_mut::<MinimaxH3Session>() else {

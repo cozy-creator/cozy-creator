@@ -48,8 +48,8 @@ use strassen::{Error, Result};
 use strassen_media::image::decode_image_file_rgb;
 use strassen_media::mux::Mp4StreamWriter;
 use strassen_model::{
-    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result as ModelResult,
-    RunCtx as PluginRunCtx, WeightSlots,
+    ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedDelegation, PreparedInvocation,
+    Result as ModelResult, RunCtx as PluginRunCtx, WeightSlots,
 };
 
 use crate::media_io::{ImageInputSource, StagedInputError, StagedInputs};
@@ -1058,6 +1058,33 @@ impl ModelPlugin for OrbitPlugin {
         match entrypoint {
             "" | "orbit" | "orb360" | "turntable" | "turn" => Some(OrbitInputs::FIELDS),
             _ => None,
+        }
+    }
+
+    fn resolve_entrypoint_alias(
+        &self,
+        application: &str,
+        entrypoint: &str,
+        payload: &Value,
+    ) -> Option<&'static str> {
+        is_orbit_request(application, entrypoint, payload).then_some("orbit")
+    }
+
+    fn delegate_prepared(&self, prepared: PreparedInvocation) -> ModelResult<PreparedDelegation> {
+        #[cfg(any(feature = "cuda", feature = "metal"))]
+        {
+            let invocation = orbit_prepared_to_minimax_h3_invocation(prepared)
+                .map_err(ModelError::Strassen)?;
+            Ok(PreparedDelegation::Delegate {
+                target_plugin: "minimax-h3",
+                target_plugin_id: "_/minimax-h3",
+                entrypoint: "orbit".to_owned(),
+                invocation,
+            })
+        }
+        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+        {
+            Ok(PreparedDelegation::Local(prepared))
         }
     }
 

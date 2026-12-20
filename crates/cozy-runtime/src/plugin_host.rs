@@ -730,10 +730,6 @@ pub struct WarmPluginRunner {
     active_adapters: Vec<WarmAdapterKey>,
     #[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
     active_loras: Arc<LoraSet>,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    active_ltx25_ic_meta: ltx_2_5::Ltx25IcLoraMetadata,
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-    active_ltx25_non_ic_loras: Arc<LoraSet>,
 }
 
 impl WarmPluginRunner {
@@ -744,8 +740,6 @@ impl WarmPluginRunner {
             session,
             active_adapters: Vec::new(),
             active_loras: LoraSet::empty_arc(),
-            active_ltx25_ic_meta: ltx_2_5::Ltx25IcLoraMetadata::default(),
-            active_ltx25_non_ic_loras: LoraSet::empty_arc(),
         }
     }
 
@@ -1371,8 +1365,29 @@ impl VramReliever for HostVramReliever<'_> {
     }
 }
 
-/// Host [`UlyssesDriver`] adapter bridging `UlyssesRuntime` + `FollowerDitRunner::Plugin` onto
-/// any migrated multi-GPU `ModelPlugin` (`minimax-h3`, `minimax-h3-image`, etc.).
+/// Host [`strassen_model::LoraLoader`] adapter allowing plugins with stage-conditional adapter
+/// slots to load any bound TensorFS LoRA checkpoint on demand.
+#[cfg_attr(not(any(feature = "cuda", feature = "metal")), allow(dead_code))]
+struct HostLoraLoader;
+
+impl strassen_model::LoraLoader for HostLoraLoader {
+    fn load_checkpoint_lora(
+        &self,
+        label: &str,
+        slot_name: &str,
+        checkpoint: &Arc<tensorfs::store::Checkpoint>,
+        strength: f32,
+    ) -> strassen_model::Result<Arc<LoraSet>> {
+        crate::lora_slots::load_model_lora_set(
+            label,
+            &[(slot_name.to_owned(), Arc::clone(checkpoint), strength)],
+        )
+        .map_err(ModelError::Strassen)
+    }
+}
+
+/// Host [`UlyssesDriver`] adapter bridging `UlyssesRuntime` + [`FollowerDitRunner`] onto any
+/// multi-GPU `ModelPlugin`.
 #[cfg(feature = "cuda")]
 struct HostUlyssesDriver {
     runtime: Arc<UlyssesRuntime>,
@@ -1445,31 +1460,27 @@ impl UlyssesDriver for HostUlyssesDriver {
             let _ = crate::gpu_residency::reclaim_after_eviction(ev_dev);
         }
         let mut runner = match existing {
-            Some(FollowerDitRunner::Plugin { engine, session }) => {
-                FollowerDitRunner::Plugin { engine, session }
-            }
-            Some(other) => {
-                drop(other);
-                let _ = crate::gpu_residency::reclaim_after_eviction(device);
-                let engine = build_plugin_engine(device, &self.sidecar_path, self.vram_cap_bytes)
-                    .map_err(ModelError::Strassen)?;
-                let session = build(Arc::clone(&engine))?;
-                FollowerDitRunner::Plugin { engine, session }
-            }
+            Some(runner) => runner,
             None => {
                 let engine = build_plugin_engine(device, &self.sidecar_path, self.vram_cap_bytes)
                     .map_err(ModelError::Strassen)?;
                 let session = build(Arc::clone(&engine))?;
-                FollowerDitRunner::Plugin { engine, session }
+                FollowerDitRunner { session, engine }
             }
         };
-        let res = match &mut runner {
-            FollowerDitRunner::Plugin { session, .. } => f(&mut **session),
-            _ => unreachable!("FollowerDitRunner::Plugin constructed above"),
+        let res = f(&mut *runner.session);
+        let keep_cached = match &res {
+            Ok(()) => true,
+            Err(ModelError::Cancelled) => true,
+            Err(ModelError::Strassen(e)) => {
+                !crate::warm_cache::is_sticky_device_fault_error(e)
+                    && matches!(e, Error::Cancelled | Error::OutOfMemory(_))
+            }
+            _ => false,
         };
         if res.is_ok() {
             cache.insert(f_key, runner);
-        } else if matches!(res, Err(ModelError::Cancelled)) {
+        } else if keep_cached {
             runner.release_scratch();
             cache.insert(f_key, runner);
         } else {
@@ -1649,13 +1660,9 @@ impl PluginHost {
             .as_object()
             .ok_or_else(|| format!("request payload for `{}` must be a JSON object", spec.id))?;
 
-        let effective_entrypoint = if spec.family == "minimax-h3"
-            && crate::orbit_plugin::is_orbit_request(meta.application, entrypoint, &normalized)
-        {
-            "orbit"
-        } else {
-            entrypoint
-        };
+        let effective_entrypoint = plugin
+            .resolve_entrypoint_alias(meta.application, entrypoint, &normalized)
+            .unwrap_or(entrypoint);
 
         // Strip unconsumed host envelope fields with explicit adjustment warnings while retaining
         // `profile`/`attention_backend`/`attention_kernel` as host-consumed, plus any host-envelope
@@ -1791,25 +1798,38 @@ impl PluginHost {
                 .ok_or_else(|| Error::Config(format!("no ModelPlugin registered for `{id_or_family}`")))?;
             let spec = plugin.plugin_spec();
 
-            // Pure cross-package workflow plugins (e.g. `_/orbit` delegating to warm MiniMax-H3)
-            // reuse the delegated model's warm cache, Ulysses driver, VRAM reliever, and LoRA
-            // pipeline by converting to a `minimax-h3/orbit` invocation and delegating directly.
-            if spec.id == "_/orbit" {
-                let mut h3_call = call;
-                h3_call.plugin_id = "_/minimax-h3";
-                h3_call.entrypoint = "orbit".to_owned();
-                h3_call.invocation =
-                    crate::orbit_plugin::orbit_prepared_to_minimax_h3_invocation(
-                        h3_call.invocation,
-                    )?;
-                return self.execute_prepared(
-                    "minimax-h3",
-                    bind,
-                    warm_cache,
-                    h3_call,
-                    load_ctx,
-                    run_ctx,
-                );
+            let mut call = call;
+            match plugin
+                .delegate_prepared(call.invocation)
+                .map_err(model_error_to_strassen)?
+            {
+                strassen_model::PreparedDelegation::Local(inv) => {
+                    call.invocation = inv;
+                }
+                strassen_model::PreparedDelegation::Delegate {
+                    target_plugin,
+                    target_plugin_id,
+                    entrypoint,
+                    invocation,
+                } => {
+                    if target_plugin_id == spec.id {
+                        return Err(Error::Config(format!(
+                            "plugin `{}` attempted to delegate execution to itself",
+                            spec.id
+                        )));
+                    }
+                    call.plugin_id = target_plugin_id;
+                    call.entrypoint = entrypoint;
+                    call.invocation = invocation;
+                    return self.execute_prepared(
+                        target_plugin,
+                        bind,
+                        warm_cache,
+                        call,
+                        load_ctx,
+                        run_ctx,
+                    );
+                }
             }
 
             let turbo = call.invocation.turbo
@@ -1837,25 +1857,51 @@ impl PluginHost {
                 .active_slots()
                 .find(|(_, ck)| ck.header().component("tokenizer_2").is_some())
                 .map(|(_, ck)| Arc::clone(ck));
-            let latent_upscaler_ckpt = if bind.is_slot_leaf_unbound("latent_upscaler")
-                || bind.is_slot_leaf_unbound("latent_upsampler")
-            {
-                None
-            } else {
-                bind.latent_upsampler_checkpoint.clone().or_else(|| {
-                    bind.active_slots()
-                        .find(|(_, ck)| {
-                            ck.header()
-                                .component(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT)
-                                .is_some()
-                        })
-                        .map(|(_, ck)| Arc::clone(ck))
-                })
+
+            let lookup_standard_companion = |name: &str| -> Option<Arc<tensorfs::store::Checkpoint>> {
+                match name {
+                    "connectors" => bind.connectors_checkpoint.clone(),
+                    "latent_upsampler" => bind.latent_upsampler_checkpoint.clone(),
+                    "audio_vae" => bind.audio_vae_checkpoint.clone(),
+                    "vocoder" => bind.vocoder_checkpoint.clone(),
+                    "text_connector" => bind.text_connector_checkpoint.clone(),
+                    "flash_vsr" => bind.flash_vsr_checkpoint.clone(),
+                    "text_encoder_2" => clip_ckpt.clone(),
+                    "tokenizer_2" => tok2_ckpt.clone(),
+                    _ => None,
+                }
             };
-            let detailing_lora_ckpt = bind
-                .active_slots()
-                .find(|(k, _)| ltx_2_5::is_ltx25_detailing_slot(k))
-                .map(|(_, ck)| Arc::clone(ck));
+            let plugin_companions: Vec<(&str, &str, Arc<tensorfs::store::Checkpoint>, bool)> =
+                plugin
+                    .companion_slots()
+                    .iter()
+                    .filter_map(|comp_spec| {
+                        if comp_spec
+                            .unbound_leaves
+                            .iter()
+                            .any(|leaf| bind.is_slot_leaf_unbound(leaf))
+                        {
+                            return None;
+                        }
+                        let ck = comp_spec
+                            .fallback_slots
+                            .iter()
+                            .find_map(|s| lookup_standard_companion(s))
+                            .or_else(|| {
+                                bind.active_slots()
+                                    .find(|(_, ck)| {
+                                        ck.header().component(comp_spec.component_name).is_some()
+                                    })
+                                    .map(|(_, ck)| Arc::clone(ck))
+                            })?;
+                        Some((
+                            comp_spec.slot_name,
+                            comp_spec.component_name,
+                            ck,
+                            comp_spec.include_in_warm_key,
+                        ))
+                    })
+                    .collect();
 
             let populate_companions = |weights: &mut strassen_model::WeightSlots| {
                 if let Some(ref ck) = bind.connectors_checkpoint {
@@ -1868,11 +1914,11 @@ impl PluginHost {
                         Some("latent_upsampler".to_owned()),
                     );
                 }
-                if let Some(ref ck) = latent_upscaler_ckpt {
+                for (slot_name, comp_name, ck, _) in &plugin_companions {
                     weights.insert_checkpoint(
-                        "latent_upscaler",
+                        *slot_name,
                         Arc::clone(ck),
-                        Some(kandinsky_6::KANDINSKY6_SR_LATENT_UPSCALER_COMPONENT.to_owned()),
+                        Some((*comp_name).to_owned()),
                     );
                 }
                 if let Some(ref ck) = bind.audio_vae_checkpoint {
@@ -1997,19 +2043,25 @@ impl PluginHost {
                 if let Some(ref tok2) = bind.tokenizer_2 {
                     weights.insert_resource("tokenizer_2", Arc::clone(tok2));
                 }
-                weights.insert_resource("quant_policy", Arc::new(load_ctx.quant_policy.clone()));
-                weights.insert_resource("vram_budget_bytes", Arc::new(load_ctx.vram_budget_bytes));
                 weights.insert_resource(
-                    minimax_h3::plugin_video_exec::H3_VARIANT_NAME_RESOURCE_KEY,
+                    strassen_model::QUANT_POLICY_RESOURCE_KEY,
+                    Arc::new(load_ctx.quant_policy.clone()),
+                );
+                weights.insert_resource(
+                    strassen_model::VRAM_BUDGET_BYTES_RESOURCE_KEY,
+                    Arc::new(load_ctx.vram_budget_bytes),
+                );
+                weights.insert_resource(
+                    strassen_model::VARIANT_NAME_RESOURCE_KEY,
                     Arc::new(bind.variant_name.to_owned()),
                 );
                 weights.insert_resource(
-                    minimax_h3::plugin_video_exec::H3_INVOKE_UNBOUND_RESOURCE_KEY,
+                    strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
                     Arc::new(bind.invoke_unbound.clone()),
                 );
                 if let Some(cap) = load_ctx.vram_cap_bytes {
                     weights.insert_resource(
-                        minimax_h3::plugin_video_exec::H3_VRAM_CAP_RESOURCE_KEY,
+                        strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
                         Arc::new(cap),
                     );
                 }
@@ -2089,9 +2141,11 @@ impl PluginHost {
                     key = key.with_companion("latent_upsampler", &ck.id().sha256);
                     explicit_companion_shas.insert(ck.id().sha256.clone());
                 }
-                if let Some(ref ck) = latent_upscaler_ckpt {
-                    key = key.with_companion("latent_upscaler", &ck.id().sha256);
-                    explicit_companion_shas.insert(ck.id().sha256.clone());
+                for (slot_name, _, ck, include_in_warm_key) in &plugin_companions {
+                    if *include_in_warm_key {
+                        key = key.with_companion(*slot_name, &ck.id().sha256);
+                        explicit_companion_shas.insert(ck.id().sha256.clone());
+                    }
                 }
                 if let Some(ref ck) = bind.audio_vae_checkpoint {
                     key = key.with_companion("audio_vae", &ck.id().sha256);
@@ -2232,7 +2286,6 @@ impl PluginHost {
             // `text_conditioner`, `text_encoder`, `text_encoder_2`) on the warm session without
             // reloading base weights. Combines `Load.models` + per-invoke `Invoke.sources` gated
             // by `call.invocation.lora_activations`.
-            let is_ltx25 = bind.family == "ltx25";
             let bound_adapter_slots: Vec<strassen_model::AdapterCheckpointSlot> = bind
                 .active_slots()
                 .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
@@ -2249,7 +2302,7 @@ impl PluginHost {
                 &active_dit,
                 bind.active_slots()
                     .chain(invoke_sources.iter().map(|(k, ck)| (k.as_str(), ck)))
-                    .filter(|(k, _)| !is_ltx25 || !ltx_2_5::is_ltx25_detailing_slot(k)),
+                    .filter(|(k, _)| !plugin.is_excluded_adapter_slot(k)),
                 &call.invocation.lora_activations,
             );
             let active_lora_slot_names: Vec<String> = lora_slots
@@ -2266,46 +2319,33 @@ impl PluginHost {
                 let requested_adapters = crate::lora_slots::transformer_adapter_keys(&lora_slots);
                 if lease.active_adapters != requested_adapters {
                     let t_swap = Instant::now();
-                    let lora_set = if is_ltx25 {
-                        let mut combined = LoraSet::empty();
-                        let mut non_ic = LoraSet::empty();
-                        let mut ic_meta = ltx_2_5::Ltx25IcLoraMetadata::default();
+                    let lora_set = if lease.session.wants_per_slot_adapters() {
+                        let mut loaded_slots = Vec::with_capacity(lora_slots.len());
                         for slot in &lora_slots {
-                            let slot_meta = slot
-                                .1
-                                .component("transformer")
-                                .map(ltx_2_5::read_ic_lora_metadata_from_component)
-                                .unwrap_or_default();
-                            ic_meta = ic_meta
-                                .merge(slot_meta)
-                                .map_err(|e| Error::Config(e.to_string()))?;
-                            let slot_set = crate::lora_slots::load_transformer_lora_set(
+                            let slot_set = crate::lora_slots::load_model_lora_set(
                                 spec.title,
                                 std::slice::from_ref(slot),
                             )?;
-                            let slot_is_ic = ltx_2_5::is_ic_lora_adapter(&slot.0, slot_meta);
-                            for ad in slot_set.adapters() {
-                                combined.push(ad.clone());
-                                if !slot_is_ic
-                                    && !ltx_2_5::is_ic_lora_adapter(
-                                        &ad.name,
-                                        ltx_2_5::Ltx25IcLoraMetadata::default(),
-                                    )
-                                {
-                                    non_ic.push(ad.clone());
-                                }
-                            }
+                            loaded_slots.push(strassen_model::LoadedAdapterSlot {
+                                slot_name: slot.0.clone(),
+                                checkpoint: Arc::clone(&slot.1),
+                                strength: slot.2,
+                                loras: slot_set,
+                            });
                         }
-                        lease.active_ltx25_ic_meta = ic_meta;
-                        lease.active_ltx25_non_ic_loras = Arc::new(non_ic);
-                        Arc::new(combined)
+                        lease
+                            .session
+                            .set_adapter_slots(&loaded_slots)
+                            .map_err(model_error_to_strassen)?
                     } else {
-                        crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?
+                        let combined =
+                            crate::lora_slots::load_model_lora_set(spec.title, &lora_slots)?;
+                        lease
+                            .session
+                            .set_loras(Arc::clone(&combined))
+                            .map_err(model_error_to_strassen)?;
+                        combined
                     };
-                    lease
-                        .session
-                        .set_loras(Arc::clone(&lora_set))
-                        .map_err(model_error_to_strassen)?;
                     lease.active_adapters = requested_adapters;
                     lease.active_loras = lora_set;
                     tracing::info!(
@@ -2313,39 +2353,6 @@ impl PluginHost {
                         lora_slots = lora_slots.len(),
                         swap_ms = t_swap.elapsed().as_secs_f64() * 1000.0,
                         "ModelPlugin hot-swapped runtime LoraSet on warm session (0 base weight reload)"
-                    );
-                }
-            }
-
-            if is_ltx25 {
-                run_weights.insert_resource(
-                    ltx_2_5::LTX25_IC_LORA_META_RESOURCE_KEY,
-                    Arc::new(lease.active_ltx25_ic_meta),
-                );
-                run_weights.insert_resource(
-                    ltx_2_5::LTX25_NON_IC_LORAS_RESOURCE_KEY,
-                    Arc::clone(&lease.active_ltx25_non_ic_loras),
-                );
-                if call.features.get("dfr") == Some(&Value::Bool(true))
-                    && let Some(ref det_ck) = detailing_lora_ckpt
-                {
-                    let extra = crate::lora_slots::load_transformer_lora_set(
-                        "ltx-2.5-dfr",
-                        &[(
-                            "detailing_lora".to_owned(),
-                            Arc::clone(det_ck),
-                            ltx_2_5::DFR_DETAILING_LORA_STRENGTH,
-                        )],
-                    )?;
-                    let meta = det_ck
-                        .component("transformer")
-                        .map(ltx_2_5::read_ic_lora_metadata_from_component)
-                        .unwrap_or_default();
-                    run_weights
-                        .insert_resource(ltx_2_5::LTX25_DETAILING_LORA_SET_RESOURCE_KEY, extra);
-                    run_weights.insert_resource(
-                        ltx_2_5::LTX25_DETAILING_IC_META_RESOURCE_KEY,
-                        Arc::new(meta),
                     );
                 }
             }
@@ -2385,6 +2392,12 @@ impl PluginHost {
                 llm_cache,
                 native_te_cache: Some(&native_te_cache),
             };
+            let lora_loader = HostLoraLoader;
+            let invoke_meta = strassen_model::InvokeMeta {
+                variant_name: bind.variant_name.to_owned(),
+                vram_cap_bytes: load_ctx.vram_cap_bytes,
+                invoke_unbound: bind.invoke_unbound.clone(),
+            };
             let work_dir = run_ctx.create_work_dir()?;
 
             let request_id = run_ctx.request_id().to_owned();
@@ -2392,21 +2405,20 @@ impl PluginHost {
             let yield_gate = crate::server::active_yield_gate(&request_id);
 
             #[cfg(feature = "cuda")]
-            let (ulysses_driver, _follower_warmup_guard) = {
-                let policies = run_ctx.policies().clone();
+            let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = {
+                let policies = run_ctx.policies();
                 let target_devices = run_ctx.target_devices();
                 let effective_devices: Vec<i32> = if target_devices.is_empty() {
                     vec![policies.device]
                 } else {
                     target_devices.to_vec()
                 };
-                let ulysses_driver: Option<Arc<dyn UlyssesDriver>> = if effective_devices.len() > 1
-                {
+                if effective_devices.len() > 1 {
                     run_ctx.ulysses_runtime().map(|runtime| {
                         Arc::new(HostUlyssesDriver {
                             runtime,
                             family: bind.family,
-                            target_devices: effective_devices.clone(),
+                            target_devices: effective_devices,
                             vram_cap_bytes: load_ctx.vram_cap_bytes,
                             sidecar_path: load_ctx.sidecar_path.to_path_buf(),
                             quant_policy: load_ctx.quant_policy.clone(),
@@ -2414,26 +2426,7 @@ impl PluginHost {
                     })
                 } else {
                     None
-                };
-                let follower_warmup_guard = if effective_devices.len() > 1
-                    && let Some(ulysses) = run_ctx.ulysses_runtime()
-                {
-                    crate::ulysses_runtime::attach_plugin_multi_rank_drivers(
-                        bind.family,
-                        &effective_devices,
-                        &ulysses,
-                        &active_dit,
-                        policies.vram_cap_bytes,
-                        &policies.sidecar_path,
-                        &load_ctx.quant_policy,
-                        &cancel_token,
-                        &lease.active_loras,
-                        &mut run_weights,
-                    )
-                } else {
-                    None
-                };
-                (ulysses_driver, follower_warmup_guard)
+                }
             };
 
             let run_warnings: Vec<Value>;
@@ -2484,7 +2477,9 @@ impl PluginHost {
                 .with_work_dir(work_dir.path().to_path_buf())
                 .with_loras(active_loras)
                 .with_policies(call.profile, call.attention_backend, load_ctx.quant_policy.clone())
-                .with_vram_reliever(&vram_reliever);
+                .with_vram_reliever(&vram_reliever)
+                .with_lora_loader(&lora_loader)
+                .with_invoke_meta(invoke_meta);
                 #[cfg(feature = "cuda")]
                 if let Some(ref drv) = ulysses_driver {
                     plugin_ctx = plugin_ctx.with_ulysses_driver(Arc::clone(drv));
@@ -4504,5 +4499,69 @@ mod tests {
                     .all(|t| !t.key.contains(".base_layer."))
             );
         }
+    }
+
+    #[test]
+    fn generic_plugin_hooks_replace_host_model_branches() {
+        let host = PluginHost::default_builtin();
+
+        // 1. Companion slot discovery hook (`kandinsky-6` + `minimax-h3`, empty on others).
+        let k6 = host.resolve("kandinsky-6").unwrap();
+        assert_eq!(k6.companion_slots().len(), 1);
+        assert_eq!(k6.companion_slots()[0].slot_name, "latent_upscaler");
+        assert!(k6.companion_slots()[0].include_in_warm_key);
+        let h3 = host.resolve("minimax-h3").unwrap();
+        assert_eq!(h3.companion_slots().len(), 1);
+        assert_eq!(h3.companion_slots()[0].slot_name, "latent_upscaler");
+        assert!(!h3.companion_slots()[0].include_in_warm_key);
+        let f3 = host.resolve("flux3-klein").unwrap();
+        assert!(f3.companion_slots().is_empty());
+
+        // 2. Excluded adapter slot hook (`ltx25` detailing IC-LoRA, false on others).
+        let ltx = host.resolve("ltx25").unwrap();
+        assert!(ltx.is_excluded_adapter_slot("detailing_lora"));
+        assert!(ltx.is_excluded_adapter_slot("video.models.dfr_lora"));
+        assert!(!ltx.is_excluded_adapter_slot("style_lora"));
+        assert!(!f3.is_excluded_adapter_slot("detailing_lora"));
+
+        // 3. Declarative entrypoint alias hook (`minimax-h3` + `orbit`, None on others).
+        assert_eq!(
+            h3.resolve_entrypoint_alias("orbit:app", "generate", &json!({})),
+            Some("orbit")
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"orbit": true})),
+            Some("orbit")
+        );
+        assert_eq!(
+            h3.resolve_entrypoint_alias("h3:app", "generate", &json!({"prompt": "cat"})),
+            None
+        );
+        assert_eq!(
+            f3.resolve_entrypoint_alias("orbit:app", "generate", &json!({"orbit": true})),
+            None
+        );
+
+        // 4. Generic resource keys match H3 video_exec keys byte-for-byte without host importing H3.
+        assert_eq!(
+            strassen_model::VARIANT_NAME_RESOURCE_KEY,
+            minimax_h3::plugin_video_exec::H3_VARIANT_NAME_RESOURCE_KEY
+        );
+        assert_eq!(
+            strassen_model::INVOKE_UNBOUND_RESOURCE_KEY,
+            minimax_h3::plugin_video_exec::H3_INVOKE_UNBOUND_RESOURCE_KEY
+        );
+        assert_eq!(
+            strassen_model::VRAM_CAP_BYTES_RESOURCE_KEY,
+            minimax_h3::plugin_video_exec::H3_VRAM_CAP_RESOURCE_KEY
+        );
+
+        // 5. Follower session loader hook: single-GPU plugins refuse cleanly, and LTX/K6 require
+        //    primary `transformer` weights (or CUDA build) through the same unified loader path.
+        let engine = Engine::cpu(SmArch::Sm90);
+        let empty_weights = strassen_model::WeightSlots::new();
+        assert!(f3.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
+        assert!(ltx.load_follower_session(Arc::clone(&engine), &empty_weights).is_err());
+        assert!(k6.load_follower_session(engine, &empty_weights).is_err());
     }
 }
