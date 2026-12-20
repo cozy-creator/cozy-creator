@@ -19,7 +19,7 @@ use cozy_model_catalog::models::hy_nomas::{
     GenerateInput, GenerateInputFields, SPEC as HY_NOMAS_SPEC,
 };
 use cozy_plugin_spec::{
-    AspectRatio, MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia,
+    MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -60,25 +60,6 @@ static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// Maximum number of concurrent warm Hy-Nomas interactive sessions retained per runner
 /// (LRU eviction prevents unbounded VRAM growth across distinct `session_id`s).
 pub const HY_NOMAS_MAX_WARM_SESSIONS: usize = 8;
-
-// ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contract (Single Source of Truth)
-// ============================================================================
-
-/// Wire input contract for `hy-nomas/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control."
-)]
-pub struct HyNomasGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub num_frames: Option<u64>,
-    pub fps: Option<f64>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub flow_shift: Option<f64>,
-}
 
 // ============================================================================
 // Normalized Internal Request & Qwen2.5-VL Text Encode Builder
@@ -164,18 +145,11 @@ fn parse_camera_trajectory(
 }
 
 fn consume_generate_inputs(
-    inputs: HyNomasGenerateInputs,
+    inputs: GenerateInput,
     explicit_width: bool,
     explicit_height: bool,
     explicit_duration: bool,
 ) -> Result<NormalizedHyNomasRequest> {
-    let HyNomasGenerateInputsFields {
-        catalog,
-        num_frames: num_frames_opt,
-        fps: fps_opt,
-        aspect_ratio,
-        flow_shift: flow_shift_opt,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         first_frame,
@@ -192,12 +166,9 @@ fn consume_generate_inputs(
         seed: seed_opt,
         camera_extrinsics,
         camera_wasd,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let aspect_pair = aspect_ratio
-        .as_ref()
-        .map(|ar| (ar.width_part(), ar.height_part()));
-    let (default_w, default_h) = resolve_hy_nomas_canvas(aspect_pair, None);
+    let (default_w, default_h) = resolve_hy_nomas_canvas(None, None);
 
     if explicit_width && raw_width <= 0 {
         return Err(ModelError::InvalidInput(
@@ -210,7 +181,7 @@ fn consume_generate_inputs(
         ));
     }
 
-    let explicit_dimensions = explicit_width || explicit_height || aspect_ratio.is_some();
+    let explicit_dimensions = explicit_width || explicit_height;
     let mut warnings = Vec::new();
     let mut adjustments = Vec::new();
     let (width, height) = if explicit_width || explicit_height {
@@ -247,50 +218,20 @@ fn consume_generate_inputs(
         (default_w, default_h)
     };
 
-    let fps = match fps_opt {
-        Some(v) if v.is_finite() && v > 0.0 => v,
-        Some(_) => {
-            return Err(ModelError::InvalidInput(
-                "`fps` must be finite and positive".into(),
-            ));
-        }
-        None => HY_NOMAS_FPS,
-    };
+    let fps = HY_NOMAS_FPS;
 
-    let num_frames_raw = match num_frames_opt {
-        Some(raw) => {
-            if raw == 0 {
-                return Err(ModelError::InvalidInput(
-                    "`num_frames` must be a positive integer".into(),
-                ));
-            }
-            let nf = u32::try_from(raw).map_err(|_| {
-                ModelError::InvalidInput(format!(
-                    "`num_frames` ({raw}) exceeds maximum supported frame count ({HY_NOMAS_MAX_FRAMES})"
-                ))
-            })?;
-            if nf > HY_NOMAS_MAX_FRAMES {
-                return Err(ModelError::InvalidInput(format!(
-                    "`num_frames` ({nf}) exceeds maximum supported frame count ({HY_NOMAS_MAX_FRAMES})"
-                )));
-            }
-            nf
-        }
-        None => {
-            if explicit_duration || (duration_s - 5.0).abs() > 1e-9 {
-                let dur_clamped = if duration_s.is_finite() {
-                    duration_s.clamp(0.5, 20.0)
-                } else {
-                    5.0
-                };
-                (dur_clamped * fps).round().clamp(
-                    f64::from(HY_NOMAS_TEMPORAL_COMPRESSION),
-                    f64::from(HY_NOMAS_MAX_FRAMES),
-                ) as u32
-            } else {
-                HY_NOMAS_DEFAULT_FRAMES
-            }
-        }
+    let num_frames_raw = if explicit_duration || (duration_s - 5.0).abs() > 1e-9 {
+        let dur_clamped = if duration_s.is_finite() {
+            duration_s.clamp(0.5, 20.0)
+        } else {
+            5.0
+        };
+        (dur_clamped * fps).round().clamp(
+            f64::from(HY_NOMAS_TEMPORAL_COMPRESSION),
+            f64::from(HY_NOMAS_MAX_FRAMES),
+        ) as u32
+    } else {
+        HY_NOMAS_DEFAULT_FRAMES
     };
     let num_frames = snap_multiple(
         num_frames_raw.clamp(HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_MAX_FRAMES),
@@ -299,15 +240,7 @@ fn consume_generate_inputs(
     .min(HY_NOMAS_MAX_FRAMES);
 
     let steps = (raw_steps as usize).clamp(1, 50);
-    let flow_shift = match flow_shift_opt {
-        Some(v) if v.is_finite() && v > 0.0 => v,
-        Some(_) => {
-            return Err(ModelError::InvalidInput(
-                "`flow_shift` must be finite and positive".into(),
-            ));
-        }
-        None => HY_NOMAS_FLOW_SHIFT,
-    };
+    let flow_shift = HY_NOMAS_FLOW_SHIFT;
 
     let seed = seed_opt.unwrap_or(42);
     let session_id = {
@@ -946,7 +879,7 @@ impl HyNomasPlugin {
 }
 
 impl ModelPlugin for HyNomasPlugin {
-    type Inputs = HyNomasGenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &HY_NOMAS_SPEC
@@ -1102,6 +1035,9 @@ impl ModelPlugin for HyNomasPlugin {
         // before strict typed `ModelInputs` deserialization.
         let (explicit_width, explicit_height, explicit_duration) =
             if let Some(obj) = normalized.as_object_mut() {
+                for k in obj.keys() {
+                    self.spec().check_retired_field(Some("generate"), k)?;
+                }
                 for key in ["prompt", "instructions"] {
                     if let Some(Value::Object(map)) = obj.get(key) {
                         let text = match map.get("text") {
@@ -1125,7 +1061,7 @@ impl ModelPlugin for HyNomasPlugin {
                 (false, false, false)
             };
 
-        let parsed = HyNomasGenerateInputs::from_wire_value(normalized)?;
+        let parsed = GenerateInput::from_wire_value(normalized)?;
         let req = consume_generate_inputs(
             parsed,
             explicit_width,
@@ -1395,10 +1331,10 @@ mod tests {
         let ep = spec.entrypoint("generate").expect("generate entrypoint");
         for cat_field in ep.fields {
             assert!(
-                HyNomasGenerateInputs::FIELDS
+                GenerateInput::FIELDS
                     .iter()
                     .any(|f| f.name == cat_field.name),
-                "HyNomasGenerateInputs missing catalog field {:?}",
+                "GenerateInput missing catalog field {:?}",
                 cat_field.name
             );
         }

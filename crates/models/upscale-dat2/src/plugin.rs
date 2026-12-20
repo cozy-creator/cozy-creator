@@ -50,24 +50,11 @@ use crate::tiling::{
     upscale_rgba_with_fn,
 };
 
-/// Typed wire input contract for `upscale-models/upscale_image` (flattens catalog [`UpscaleImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale_image",
-    summary = "A picture enlarged by a dedicated upscale network, as a PNG or WebP: its passes (`passes`), then Lanczos to the size asked exactly. Transparency is enlarged by Lanczos beside it."
-)]
-pub struct UpscaleDat2Inputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleImageInput,
-    pub output_format: Option<String>,
-}
-
 /// Normalized validated request carried between `prepare` -> `resolve_staged_prepared` -> `run_prepared`.
 #[derive(Debug, Clone)]
 struct NormalizedUpscaleDat2Request {
     image: StagedMedia,
     resolution: Resolution,
-    output_format: ImageFormat,
 }
 
 fn resolution_as_str(resolution: Resolution) -> &'static str {
@@ -86,19 +73,6 @@ fn parse_resolution_str(raw: &str) -> Result<Resolution> {
         other => Err(ModelError::InvalidInput(format!(
             "unsupported upscale-dat2 `resolution` {other:?} (expected `1080p`, `1440p`, or `2160p`)"
         ))),
-    }
-}
-
-fn parse_output_format(raw: Option<String>) -> Result<ImageFormat> {
-    match raw.as_deref().map(str::trim) {
-        None | Some("") => Ok(ImageFormat::Webp),
-        Some(s) => match s.to_ascii_lowercase().as_str() {
-            "webp" => Ok(ImageFormat::Webp),
-            "png" => Ok(ImageFormat::Png),
-            other => Err(ModelError::InvalidInput(format!(
-                "unsupported upscale-dat2 `output_format` {other:?} (expected `webp` or `png`)"
-            ))),
-        },
     }
 }
 
@@ -125,19 +99,10 @@ fn normalize_wire_payload(mut payload: Value) -> Result<Value> {
     Ok(payload)
 }
 
-fn consume_inputs(inputs: UpscaleDat2Inputs) -> Result<NormalizedUpscaleDat2Request> {
-    let UpscaleDat2InputsFields {
-        catalog,
-        output_format,
-    } = inputs.into_fields();
-    let UpscaleImageInputFields { image, resolution } = catalog.into_fields();
+fn consume_inputs(inputs: UpscaleImageInput) -> Result<NormalizedUpscaleDat2Request> {
+    let UpscaleImageInputFields { image, resolution } = inputs.into_fields();
     let resolution = parse_resolution_str(&resolution)?;
-    let output_format = parse_output_format(output_format)?;
-    Ok(NormalizedUpscaleDat2Request {
-        image,
-        resolution,
-        output_format,
-    })
+    Ok(NormalizedUpscaleDat2Request { image, resolution })
 }
 
 /// Build a Stage-1 [`DryRunTape`] describing one tiled FP32 DAT2 super-resolution pass (`cr-415`,
@@ -475,23 +440,19 @@ impl UpscaleDat2Plugin {
             ctx.tap_recorder_mut().set_decoded_rgb(up.rgb.clone());
         }
 
-        let media_fmt = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
         let bytes = if has_alpha {
-            encode_image_rgba(&up.to_rgba8(), out_w, out_h, media_fmt)
+            encode_image_rgba(&up.to_rgba8(), out_w, out_h, ImageOutputFormat::Webp)
         } else {
-            encode_image_rgb(&up.rgb, out_w, out_h, media_fmt)
+            encode_image_rgb(&up.rgb, out_w, out_h, ImageOutputFormat::Webp)
         }
         .map_err(|e| ModelError::Execution(format!("upscale-dat2 image encode failed: {e}")))?;
 
-        let artifact = ctx.emit_image(bytes, req.output_format, out_w, out_h, None, None)?;
+        let artifact = ctx.emit_image(bytes, ImageFormat::Webp, out_w, out_h, None, None)?;
 
         let meta = ctx.run_meta_mut();
         meta.width = out_w;
         meta.height = out_h;
-        meta.format = req.output_format;
+        meta.format = ImageFormat::Webp;
         meta.has_alpha = has_alpha;
         meta.single_image_result = true;
         meta.peak_vram_bytes = peak_vram_bytes;
@@ -504,7 +465,7 @@ impl UpscaleDat2Plugin {
 }
 
 impl ModelPlugin for UpscaleDat2Plugin {
-    type Inputs = UpscaleDat2Inputs;
+    type Inputs = UpscaleImageInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &UPSCALE_MODELS_SPEC
@@ -515,7 +476,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
         entrypoint: &str,
     ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
         match entrypoint {
-            "" | "upscale_image" | "upscale" => Some(UpscaleDat2Inputs::FIELDS),
+            "" | "upscale_image" | "upscale" => Some(UpscaleImageInput::FIELDS),
             _ => None,
         }
     }
@@ -606,7 +567,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
                 self.spec().check_retired_field(Some(ep), k)?;
             }
         }
-        let inputs = UpscaleDat2Inputs::from_wire_value(normalized_payload)?;
+        let inputs = UpscaleImageInput::from_wire_value(normalized_payload)?;
         let req = consume_inputs(inputs)?;
         let mut features = BTreeMap::new();
         features.insert(
@@ -615,7 +576,7 @@ impl ModelPlugin for UpscaleDat2Plugin {
         );
         features.insert(
             "output_format".into(),
-            Value::from(req.output_format.as_str()),
+            Value::from(ImageFormat::Webp.as_str()),
         );
         Ok(PreparedInvocation {
             entrypoint: ep.to_owned(),
@@ -693,7 +654,7 @@ mod tests {
         for catalog_field in ep.fields {
             assert!(
                 wire_fields.iter().any(|f| f.name == catalog_field.name),
-                "catalog field `{}` must be accepted by UpscaleDat2Inputs",
+                "catalog field `{}` must be accepted by UpscaleImageInput",
                 catalog_field.name
             );
         }
@@ -708,20 +669,29 @@ mod tests {
         let prep_syn = plugin
             .prepare_wire(
                 "upscale",
-                json!({ "picture": "img0", "resolution": "hd", "output_format": "png" }),
+                json!({ "picture": "img0", "resolution": "hd" }),
                 &meta,
             )
             .unwrap();
         assert_eq!(prep_syn.features["resolution"], json!("1080p"));
-        assert_eq!(prep_syn.features["output_format"], json!("png"));
+        assert_eq!(prep_syn.features["output_format"], json!("webp"));
 
-        // Missing image, unsupported resolution, and unknown field fail loudly.
+        // Missing image, unsupported resolution, and unknown/non-catalog fields fail loudly.
         assert!(plugin.prepare_wire("upscale_image", json!({}), &meta).is_err());
         assert!(
             plugin
                 .prepare_wire(
                     "upscale_image",
                     json!({ "image": "img0", "resolution": "720p" }),
+                    &meta
+                )
+                .is_err()
+        );
+        assert!(
+            plugin
+                .prepare_wire(
+                    "upscale_image",
+                    json!({ "image": "img0", "output_format": "png" }),
                     &meta
                 )
                 .is_err()
@@ -802,13 +772,12 @@ mod tests {
                 json!({
                     "image": "image",
                     "resolution": "1080p",
-                    "output_format": "png",
                 }),
             )
             .unwrap();
         match out {
             ModelOutput::Image(art) => {
-                assert_eq!(art.format, ImageFormat::Png);
+                assert_eq!(art.format, ImageFormat::Webp);
                 assert_eq!((art.width, art.height), (1920, 1080));
             }
             other => panic!("expected Image output, got {other:?}"),
@@ -886,7 +855,7 @@ mod tests {
             &weights, &text_enc, &staged, &mut sink, TapRecorder::disabled(), None, Arc::clone(&cancel),
         )
         .with_session(&mut session);
-        let req = NormalizedUpscaleDat2Request { image: media, resolution: Resolution::R1080p, output_format: ImageFormat::Png };
+        let req = NormalizedUpscaleDat2Request { image: media, resolution: Resolution::R1080p };
         let err = UpscaleDat2Plugin::new().execute_normalized_with_tiling(&mut run_ctx, req, 16, 4, 4).unwrap_err();
         assert!(matches!(err, ModelError::Cancelled), "expected Cancelled, got {err:?}");
         drop(run_ctx);

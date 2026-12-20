@@ -56,15 +56,15 @@ use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::{
     decode_with_vram_guard_and_retry, encode_rgb8_image, estimate_reference_tokens,
-    h3_trunk_need_set, live_weight_loader, load_side_file_adaln_tables, parse_output_image_format,
+    h3_trunk_need_set, live_weight_loader, load_side_file_adaln_tables,
     resolve_h3_image_attention_policy_for_lane,
 };
 use crate::image_h3::{
-    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_MAX_SIDE,
-    H3_IMAGE_MIN_SIDE, H3_IMAGE_STEPS, H3_IMAGE_VAE_SHORT_EDGES, H3_IMAGE_VISION_SHORT_EDGES,
-    H3ImageVaeBridge, MinimaxH3ImageConfig, MinimaxH3ImagePipeline, MinimaxH3ImageWeights,
-    bound_short_edge, build_h3_image_packed_layout, draw_h3_image_rng, pack_h3_image_latents,
-    reference_latent_grid, unpatchify_h3_image_rows,
+    H3_IMAGE_DEFAULT_MEGAPIXELS, H3_IMAGE_GRID, H3_IMAGE_MAX_PICTURES, H3_IMAGE_STEPS,
+    H3_IMAGE_VAE_SHORT_EDGES, H3_IMAGE_VISION_SHORT_EDGES, H3ImageVaeBridge, MinimaxH3ImageConfig,
+    MinimaxH3ImagePipeline, MinimaxH3ImageWeights, bound_short_edge,
+    build_h3_image_packed_layout, draw_h3_image_rng, pack_h3_image_latents, reference_latent_grid,
+    unpatchify_h3_image_rows,
 };
 use crate::ref2va::DeterministicNormalRng;
 use crate::video_vae::decoder::{H3DecoderMode, H3ViTDecoder, H3ViTDecoderConfig};
@@ -83,10 +83,14 @@ pub const TAP_H3_IMAGE_LATENT_FINAL: &str = "latent.final";
 pub const TAP_H3_IMAGE_OUTPUT: &str = "image";
 
 // ============================================================================
-// Single-Declaration Typed Wire Input Contract
+// Temporary Compatibility Wrapper (`generate`)
 // ============================================================================
 
 /// Wire input contract for `minimax-h3-image/generate` (flattening catalog [`GenerateInput`]).
+///
+/// Retains `prompt` solely for legacy `cozy-runtime` tests
+/// (`crates/cozy-runtime/src/plugin_host.rs:3808`, `crates/cozy-runtime/src/server.rs:12826`);
+/// Engine strips `prompt` on `minimax-h3-image/generate` per catalog.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -98,14 +102,6 @@ pub struct MinimaxH3ImageInputs {
     pub catalog: GenerateInput,
     #[cozy(staged_media(image), max_items = 16)]
     pub prompt: Option<PromptInput>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    pub output_format: Option<String>,
-    pub image: Option<Value>,
-    #[cozy(alias = "pictures", alias = "reference_images")]
-    pub references: Option<Vec<Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -174,63 +170,6 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_direct_references(
-    raw: Vec<Value>,
-    max_pics: usize,
-) -> ModelResult<(Vec<PreparedImageReference>, bool)> {
-    if raw.len() > max_pics {
-        return Err(ModelError::InvalidInput(format!(
-            "minimax-h3-image accepts at most {max_pics} reference pictures (got {})",
-            raw.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    let mut edit_idx: Option<usize> = None;
-    for (i, item) in raw.into_iter().enumerate() {
-        let field = format!("pictures[{i}]");
-        let (is_edit, media) = match item {
-            Value::Object(mut obj) => {
-                let role_str = match obj.remove("role") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s),
-                    Some(_) => {
-                        return Err(ModelError::InvalidInput(format!(
-                            "`{field}.role` must be a string (`reference` or `edit`)"
-                        )));
-                    }
-                };
-                let is_edit =
-                    parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-                let _ = obj.remove("key");
-                let _ = obj.remove("name");
-                let _ = obj.remove("label");
-                let media = StagedMedia::from_wire_value(&field, Value::Object(obj))?;
-                (is_edit, media)
-            }
-            other => (false, StagedMedia::from_wire_value(&field, other)?),
-        };
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedImageReference { media, is_edit });
-    }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
-    Ok((out, has_edit))
-}
-
 fn parse_prompt_references(
     prompt: PromptInput,
     max_pics: usize,
@@ -286,20 +225,8 @@ fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditF
     Ok(Some(frame))
 }
 
-fn normalize_inputs(
-    inputs: MinimaxH3ImageInputs,
-    single_image_output: bool,
-) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
-    let MinimaxH3ImageInputsFields {
-        catalog,
-        prompt,
-        width: width_opt,
-        height: height_opt,
-        num_images,
-        output_format: output_format_opt,
-        image: single_image_opt,
-        references: direct_refs_opt,
-    } = inputs.into_fields();
+fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
+    let MinimaxH3ImageInputsFields { catalog, prompt } = inputs.into_fields();
 
     let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
         instructions,
@@ -308,12 +235,6 @@ fn normalize_inputs(
         seed: seed_opt,
         edit_frame: edit_frame_opt,
     } = catalog.into_fields();
-
-    if single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint \"generate\" declares a single-image output schema and cannot return num_images={num_images}"
-        )));
-    }
 
     let canonical = MinimaxH3ImageConfig::canonical();
     let megapixels = match megapixels_opt {
@@ -333,42 +254,14 @@ fn normalize_inputs(
         .map(|ar| ar.as_str().trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let (width, height, explicit_dimensions) = match (width_opt, height_opt) {
-        (Some(w_raw), Some(h_raw)) => {
-            if w_raw == 0 || h_raw == 0 {
-                return Err(ModelError::InvalidInput(
-                    "`width` and `height` must be positive integers".into(),
-                ));
-            }
-            let rule = strassen_media::fit::SizeRule::new(
-                H3_IMAGE_GRID,
-                H3_IMAGE_MIN_SIDE,
-                H3_IMAGE_MAX_SIDE,
-            );
-            let (w, h, warn) = rule.snap_explicit_size(u64::from(w_raw), u64::from(h_raw));
-            if let Some(msg) = warn {
-                tracing::warn!(model = "minimax-h3-image", "{msg}");
-            }
-            (w, h, true)
-        }
-        (None, None) => {
-            let (aw, ah) = match aspect_ratio.as_deref() {
-                Some(ar) => strassen_media::aspect::parse_aspect_pair(ar)
-                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-                None => (1.0, 1.0),
-            };
-            let (w, h) = canonical
-                .snap_canvas(aw, ah, megapixels)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            (w, h, false)
-        }
-        _ => {
-            return Err(ModelError::InvalidInput(
-                "minimax-h3-image requires either both `width` and `height`, or neither (`aspect_ratio`/`megapixels`)"
-                    .into(),
-            ));
-        }
+    let (aw, ah) = match aspect_ratio.as_deref() {
+        Some(ar) => strassen_media::aspect::parse_aspect_pair(ar)
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
+        None => (1.0, 1.0),
     };
+    let (width, height) = canonical
+        .snap_canvas(aw, ah, megapixels)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     // Prefer `instructions` when populated, otherwise fall back to `prompt`.
     let active_prompt = if !instructions.text.is_empty() || !instructions.references.is_empty() {
@@ -376,35 +269,25 @@ fn normalize_inputs(
     } else {
         prompt.unwrap_or(instructions)
     };
-    let (prompt_text, prompt_refs, prompt_has_edit) =
+    let (prompt_text, references, has_edit_target) =
         parse_prompt_references(active_prompt, H3_IMAGE_MAX_PICTURES)?;
 
-    let (references, has_edit_target) = if let Some(direct) = direct_refs_opt {
-        parse_direct_references(direct, H3_IMAGE_MAX_PICTURES)?
-    } else if let Some(single) = single_image_opt.filter(|v| !v.is_null()) {
-        parse_direct_references(vec![single], H3_IMAGE_MAX_PICTURES)?
-    } else {
-        (prompt_refs, prompt_has_edit)
-    };
-
     let edit_frame = convert_edit_frame(edit_frame_opt)?;
-    let output_format = parse_output_image_format(output_format_opt.as_deref())
-        .map_err(ModelError::InvalidInput)?;
     let seed = seed_opt.unwrap_or(42);
 
     Ok(NormalizedMinimaxH3ImageRequest {
         prompt: prompt_text,
         width,
         height,
-        explicit_dimensions,
+        explicit_dimensions: false,
         megapixels,
         aspect_ratio,
         references,
         has_edit_target,
         edit_frame,
         seed,
-        num_images: num_images.max(1),
-        output_format,
+        num_images: 1,
+        output_format: ImageFormat::Webp,
     })
 }
 
@@ -1519,7 +1402,7 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
             }
         }
         let wire = MinimaxH3ImageInputs::from_wire_value(payload)?;
-        let req = normalize_inputs(wire, meta.single_image_output)?;
+        let req = normalize_inputs(wire)?;
 
         let mut features = req.summary_features();
         features.insert("block_count".into(), Value::from(meta.block_count));
@@ -1595,7 +1478,7 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {
-        let mut req = normalize_inputs(inputs, false)?;
+        let mut req = normalize_inputs(inputs)?;
         for r in &mut req.references {
             r.media
                 .resolve("references", MediaKind::Image, ctx.staged_inputs())?;
@@ -1668,6 +1551,13 @@ mod tests {
         let rogue = prepare_h3_image("generate", json!({"prompt": "hi", "rogue_field": 1}))
             .unwrap_err();
         assert!(rogue.to_string().contains("rogue_field"));
+        for bad in [
+            json!({"instructions": "hi", "width": 1024, "height": 1024}),
+            json!({"instructions": "hi", "output_format": "png"}),
+            json!({"instructions": "hi", "num_images": 2}),
+        ] {
+            assert!(prepare_h3_image("generate", bad).is_err());
+        }
 
         // 2. Refuses silent fallback when no text encoder / session is wired.
         let plugin = MinimaxH3ImagePlugin::new();

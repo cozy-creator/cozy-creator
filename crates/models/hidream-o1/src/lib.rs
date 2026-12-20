@@ -59,9 +59,8 @@ pub use pipeline::{
     HiDreamParityTaps, build_branch_graph_key,
 };
 pub use plugin::{
-    HiDreamGenerateInputs, HiDreamGenerateInputsFields, HiDreamGenerateTurboInputs,
-    HiDreamGenerateTurboInputsFields, HiDreamO1Plugin, HiDreamO1Session,
-    build_hidream_o1_graph_key,
+    HiDreamGenerateTurboInputs, HiDreamGenerateTurboInputsFields, HiDreamO1Plugin,
+    HiDreamO1Session, build_hidream_o1_graph_key,
 };
 pub use sampling::{
     DEV_TIMESTEPS, DevEulerSampler, FlashSampler, HiDreamRng, HiDreamSampler,

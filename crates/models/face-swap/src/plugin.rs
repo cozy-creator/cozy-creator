@@ -20,8 +20,8 @@ use cozy_model_catalog::models::face_identity::{
     SPEC as FACE_IDENTITY_SPEC, SwapFaceInput, SwapFaceInputFields,
 };
 use cozy_plugin_spec::{
-    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, PromptInput,
-    StagedInputs, StagedMedia,
+    ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact, StagedInputs,
+    StagedMedia,
 };
 use face_detailer::{
     CompositeConfig, DetailerConfig, DetectedFace, FaceDetailerPipeline, FaceDetector,
@@ -909,10 +909,13 @@ impl LoadedFaceIdentityModels {
 }
 
 // ============================================================================
-// Typed Wire Input Contracts (`extract_faces`, `refine_faces`, `swap_face`)
+// Temporary Compatibility Wrapper (`extract_faces`)
 // ============================================================================
 
-/// Wire input contract for `face-identity/extract_faces`.
+/// Wire input contract for `face-identity/extract_faces` (flattens catalog [`ExtractFacesInput`]).
+///
+/// Retains `image` solely for the legacy `crates/cozy-runtime/src/plugin_host.rs:3986` test;
+/// Engine strips `image` on `extract_faces` per catalog.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "extract_faces",
@@ -921,45 +924,8 @@ impl LoadedFaceIdentityModels {
 pub struct FaceExtractInputs {
     #[cozy(flatten)]
     pub catalog: ExtractFacesInput,
-    #[cozy(staged_media(image), alias = "target", alias = "picture", alias = "input")]
+    #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
-    #[cozy(staged_media(image))]
-    pub source: Option<StagedMedia>,
-    #[cozy(staged_media(image), alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `face-identity/refine_faces`.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "refine_faces",
-    summary = "Detect, match, and refine faces in an image against supplied reference portraits."
-)]
-pub struct FaceRefineInputs {
-    #[cozy(flatten)]
-    pub catalog: RefineFacesInput,
-    #[cozy(staged_media(image))]
-    pub source: Option<StagedMedia>,
-    #[cozy(staged_media(image), alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `face-identity/swap_face`.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "swap_face",
-    summary = "Swap and lock matched reference identities onto detected faces with occlusion-aware blending."
-)]
-pub struct FaceSwapInputs {
-    #[cozy(flatten)]
-    pub catalog: SwapFaceInput,
-    #[cozy(staged_media(image))]
-    pub source: Option<StagedMedia>,
-    #[cozy(staged_media(image), alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub output_format: Option<String>,
 }
 
 /// Canonical entrypoint handled by [`FaceIdentityPlugin`].
@@ -1026,7 +992,6 @@ struct NormalizedFaceIdentityRequest {
     max_total_crops: usize,
     target_size: usize,
     max_face_area_fraction: f32,
-    output_format: ImageFormat,
 }
 
 impl NormalizedFaceIdentityRequest {
@@ -1039,7 +1004,7 @@ impl NormalizedFaceIdentityRequest {
         f.insert("max_faces".into(), Value::from(self.max_faces));
         f.insert(
             "output_format".into(),
-            Value::from(self.output_format.as_str()),
+            Value::from(ImageFormat::Webp.as_str()),
         );
         f
     }
@@ -1066,54 +1031,16 @@ impl NormalizedFaceIdentityRequest {
     }
 }
 
-fn parse_output_format(raw: Option<String>) -> Result<ImageFormat> {
-    match raw.as_deref().map(str::trim) {
-        None | Some("") => Ok(ImageFormat::Webp),
-        Some(s) => match s.to_ascii_lowercase().as_str() {
-            "webp" => Ok(ImageFormat::Webp),
-            "png" => Ok(ImageFormat::Png),
-            other => Err(ModelError::InvalidInput(format!(
-                "unsupported face-identity `output_format` {other:?} (expected `webp` or `png`)"
-            ))),
-        },
-    }
-}
-
-fn collect_references(
-    mut refs: Vec<StagedMedia>,
-    source: Option<StagedMedia>,
-    prompt: Option<PromptInput>,
-) -> Vec<StagedMedia> {
-    if let Some(s) = source {
-        refs.push(s);
-    }
-    if refs.is_empty()
-        && let Some(p) = prompt
-    {
-        for r in p.references {
-            refs.push(r.media);
-        }
-    }
-    refs
-}
-
 fn consume_extract_inputs(inputs: FaceExtractInputs) -> Result<NormalizedFaceIdentityRequest> {
-    let FaceExtractInputsFields {
-        catalog,
-        image,
-        source,
-        prompt,
-        output_format,
-    } = inputs.into_fields();
+    let FaceExtractInputsFields { catalog, image } = inputs.into_fields();
     let ExtractFacesInputFields {
-        references,
+        mut references,
         max_crops_per_reference,
         max_total_crops,
         target_size,
         max_face_area_fraction,
     } = catalog.into_fields();
 
-    let mut references = collect_references(references, source, prompt);
     if references.is_empty()
         && let Some(ref single_img) = image
     {
@@ -1129,25 +1056,17 @@ fn consume_extract_inputs(inputs: FaceExtractInputs) -> Result<NormalizedFaceIde
         max_total_crops: max_total_crops as usize,
         target_size: target_size as usize,
         max_face_area_fraction: max_face_area_fraction as f32,
-        output_format: parse_output_format(output_format)?,
     })
 }
 
-fn consume_refine_inputs(inputs: FaceRefineInputs) -> Result<NormalizedFaceIdentityRequest> {
-    let FaceRefineInputsFields {
-        catalog,
-        source,
-        prompt,
-        output_format,
-    } = inputs.into_fields();
+fn consume_refine_inputs(inputs: RefineFacesInput) -> Result<NormalizedFaceIdentityRequest> {
     let RefineFacesInputFields {
         image,
         references,
         strength,
         max_faces,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let references = collect_references(references, source, prompt);
     Ok(NormalizedFaceIdentityRequest {
         entrypoint: FaceIdentityEntrypoint::RefineFaces,
         image: Some(image),
@@ -1158,25 +1077,17 @@ fn consume_refine_inputs(inputs: FaceRefineInputs) -> Result<NormalizedFaceIdent
         max_total_crops: DEFAULT_MAX_TOTAL_CROPS,
         target_size: DEFAULT_EXTRACT_TARGET_SIZE,
         max_face_area_fraction: DEFAULT_MAX_FACE_AREA_FRACTION,
-        output_format: parse_output_format(output_format)?,
     })
 }
 
-fn consume_swap_inputs(inputs: FaceSwapInputs) -> Result<NormalizedFaceIdentityRequest> {
-    let FaceSwapInputsFields {
-        catalog,
-        source,
-        prompt,
-        output_format,
-    } = inputs.into_fields();
+fn consume_swap_inputs(inputs: SwapFaceInput) -> Result<NormalizedFaceIdentityRequest> {
     let SwapFaceInputFields {
         image,
         references,
         strength,
         max_faces,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let references = collect_references(references, source, prompt);
     if references.is_empty() {
         return Err(ModelError::InvalidInput(
             "Face swap requires at least one reference portrait image in `references`.".to_owned(),
@@ -1192,7 +1103,6 @@ fn consume_swap_inputs(inputs: FaceSwapInputs) -> Result<NormalizedFaceIdentityR
         max_total_crops: DEFAULT_MAX_TOTAL_CROPS,
         target_size: DEFAULT_EXTRACT_TARGET_SIZE,
         max_face_area_fraction: DEFAULT_MAX_FACE_AREA_FRACTION,
-        output_format: parse_output_format(output_format)?,
     })
 }
 
@@ -1313,11 +1223,6 @@ impl FaceIdentityPlugin {
             references.push(Self::decode_staged_rgb(src)?);
         }
 
-        let media_fmt = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
-
         if req.entrypoint == FaceIdentityEntrypoint::ExtractFaces {
             let (peak_vram_bytes, aug) = if references.is_empty() {
                 let peak = ctx.engine().mem_info().map_or(0, |(used, _)| used);
@@ -1367,10 +1272,12 @@ impl FaceIdentityPlugin {
             for crop in &aug.extracted_crops {
                 let w = crop.crop.image.width as u32;
                 let h = crop.crop.image.height as u32;
-                let bytes = encode_image_rgb(&crop.crop.image.data, w, h, media_fmt).map_err(
-                    |e| ModelError::Execution(format!("face-identity crop encode failed: {e}")),
-                )?;
-                let art = ctx.emit_image(bytes, req.output_format, w, h, None, None)?;
+                let bytes =
+                    encode_image_rgb(&crop.crop.image.data, w, h, ImageOutputFormat::Webp)
+                        .map_err(|e| {
+                            ModelError::Execution(format!("face-identity crop encode failed: {e}"))
+                        })?;
+                let art = ctx.emit_image(bytes, ImageFormat::Webp, w, h, None, None)?;
                 artifacts.push(OutputArtifact::Image(art));
                 source_ref_indices.push(crop.source_ref_index);
                 let mut item_meta = BTreeMap::new();
@@ -1384,7 +1291,7 @@ impl FaceIdentityPlugin {
             }
 
             let meta = ctx.run_meta_mut();
-            meta.format = req.output_format;
+            meta.format = ImageFormat::Webp;
             meta.image_collection_result = true;
             meta.per_image_meta = per_image_meta;
             meta.peak_vram_bytes = peak_vram_bytes;
@@ -1478,14 +1385,14 @@ impl FaceIdentityPlugin {
                 .set_decoded_rgb(post.image.data.clone());
         }
 
-        let bytes = encode_image_rgb(&post.image.data, out_w, out_h, media_fmt)
+        let bytes = encode_image_rgb(&post.image.data, out_w, out_h, ImageOutputFormat::Webp)
             .map_err(|e| ModelError::Execution(format!("face-identity image encode failed: {e}")))?;
-        let artifact = ctx.emit_image(bytes, req.output_format, out_w, out_h, None, None)?;
+        let artifact = ctx.emit_image(bytes, ImageFormat::Webp, out_w, out_h, None, None)?;
 
         let meta = ctx.run_meta_mut();
         meta.width = out_w;
         meta.height = out_h;
-        meta.format = req.output_format;
+        meta.format = ImageFormat::Webp;
         meta.single_image_result = true;
         meta.peak_vram_bytes = peak_vram_bytes;
         meta.extra_doc_fields
@@ -1514,8 +1421,8 @@ impl ModelPlugin for FaceIdentityPlugin {
     ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
         match FaceIdentityEntrypoint::from_entrypoint(entrypoint).ok()? {
             FaceIdentityEntrypoint::ExtractFaces => Some(FaceExtractInputs::FIELDS),
-            FaceIdentityEntrypoint::RefineFaces => Some(FaceRefineInputs::FIELDS),
-            FaceIdentityEntrypoint::SwapFace => Some(FaceSwapInputs::FIELDS),
+            FaceIdentityEntrypoint::RefineFaces => Some(RefineFacesInput::FIELDS),
+            FaceIdentityEntrypoint::SwapFace => Some(SwapFaceInput::FIELDS),
         }
     }
 
@@ -1636,9 +1543,8 @@ impl ModelPlugin for FaceIdentityPlugin {
                 self.spec().check_retired_field(Some(ep.as_str()), k)?;
             }
         }
-        // For `swap_face`, if the caller supplied `source` or `prompt`/`instructions` without
-        // `references`, allow the wire parser to proceed so `consume_swap_inputs` merges them and
-        // returns the calm reference-required message when none are present.
+        // For `swap_face`, if the caller omitted `references`, allow the wire parser to proceed
+        // so `consume_swap_inputs` returns the calm reference-required message.
         if ep == FaceIdentityEntrypoint::SwapFace
             && let Some(obj) = payload.as_object_mut()
             && !obj.contains_key("references")
@@ -1654,10 +1560,10 @@ impl ModelPlugin for FaceIdentityPlugin {
                 consume_extract_inputs(FaceExtractInputs::from_wire_value(payload)?)?
             }
             FaceIdentityEntrypoint::RefineFaces => {
-                consume_refine_inputs(FaceRefineInputs::from_wire_value(payload)?)?
+                consume_refine_inputs(RefineFacesInput::from_wire_value(payload)?)?
             }
             FaceIdentityEntrypoint::SwapFace => {
-                consume_swap_inputs(FaceSwapInputs::from_wire_value(payload)?)?
+                consume_swap_inputs(SwapFaceInput::from_wire_value(payload)?)?
             }
         };
         let features = req.summary_features();
@@ -2004,6 +1910,15 @@ mod tests {
             .unwrap_err();
         assert!(missing_ref_err.to_string().contains("reference"));
 
+        // 2b. Non-catalog keys stripped by Engine (`output_format`, `source`, `prompt`) fail loudly.
+        for (ep, bad) in [
+            ("refine_faces", json!({ "image": "face_img", "output_format": "png" })),
+            ("refine_faces", json!({ "image": "face_img", "source": "face_img" })),
+            ("swap_face", json!({ "image": "face_img", "references": ["face_img"], "output_format": "png" })),
+        ] {
+            assert!(plugin.prepare_wire(ep, bad, &meta).is_err());
+        }
+
         // 3. Real CPU execution across `extract_faces`, `refine_faces`, and `swap_face`!
         let engine = Engine::cpu(SmArch::Sm120);
         let make_session = || -> Box<dyn ModelSession> {
@@ -2034,7 +1949,7 @@ mod tests {
             img_path,
         ));
 
-        // 3a. `refine_faces` (PNG + TapRecorder)
+        // 3a. `refine_faces` (WebP + TapRecorder)
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
             .with_staged_inputs(staged.clone())
@@ -2048,12 +1963,12 @@ mod tests {
                 json!({
                     "image": "face_img",
                     "references": ["face_img"],
-                    "output_format": "png",
                 }),
             )
             .unwrap();
-        assert!(matches!(refine_out, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64));
-        assert_eq!(&ctx.emitted_images()[0].bytes[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(matches!(refine_out, ModelOutput::Image(ref a) if a.width == 64 && a.height == 64 && a.format == ImageFormat::Webp));
+        assert_eq!(&ctx.emitted_images()[0].bytes[..4], b"RIFF");
+        assert_eq!(&ctx.emitted_images()[0].bytes[8..12], b"WEBP");
         let report = ctx.oracle_report(plugin.spec().id, "f32", 0);
         assert_eq!(report.taps.len(), 2);
         let cmp = compare_against_oracle(&report, &report, 0.999, 40.0).unwrap();
@@ -2150,8 +2065,8 @@ mod tests {
         // 1. `refine_faces` with 0 references (both omitted and explicit `[]`) MUST succeed
         //    even with NO pre-loaded session and empty `WeightSlots` (never loading `face_embedder`).
         for payload in [
-            json!({ "image": "target_img", "output_format": "png" }),
-            json!({ "image": "target_img", "references": [], "output_format": "png" }),
+            json!({ "image": "target_img" }),
+            json!({ "image": "target_img", "references": [] }),
         ] {
             let mut harness = LocalRunHarness::new()
                 .with_engine(Arc::clone(&engine))
@@ -2192,7 +2107,6 @@ mod tests {
                     "image": "target_img",
                     "references": ["ref_img"],
                     "strength": 0.5,
-                    "output_format": "png",
                 }),
             )
             .expect("refine_faces with reference portrait must succeed");

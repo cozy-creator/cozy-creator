@@ -50,6 +50,5 @@ pub use pipeline::{
     AnimaPipeline, AnimaSchedule, AnimaStartImage, AnimaVae, cfg_active_at_step,
 };
 pub use plugin::{
-    AnimaGenerateInputs, AnimaGenerateInputsFields, AnimaImageInputs, AnimaImageInputsFields,
-    AnimaLoraSpec, AnimaPlugin, AnimaSession, anima_text_encode_request, build_anima_graph_key,
+    AnimaPlugin, AnimaSession, anima_text_encode_request, build_anima_graph_key,
 };

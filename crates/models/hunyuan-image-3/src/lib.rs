@@ -54,10 +54,8 @@ pub use pipeline::{
     compute_hires_canvas_size, extract_chw_tile, extract_recaption, sample_next_token,
 };
 pub use plugin::{
-    HunyuanGenerateInputs, HunyuanGenerateInputsFields, HunyuanGenerateTurboInputs,
-    HunyuanGenerateTurboInputsFields, HunyuanImage3Plugin, HunyuanImage3Session,
-    HunyuanImageInputs, HunyuanImageInputsFields, HunyuanThinkInputs, HunyuanThinkInputsFields,
-    build_hunyuan_graph_key, resolve_hunyuan_effective_target_size,
+    HunyuanImage3Plugin, HunyuanImage3Session, build_hunyuan_graph_key,
+    resolve_hunyuan_effective_target_size,
 };
 pub use siglip2::{
     LightProjector, Siglip2EncoderLayer, Siglip2PreprocessedImage, Siglip2VisionInner,

@@ -58,18 +58,6 @@ use crate::pipeline::{
     UpscaleOptions, output_sizes,
 };
 
-/// Typed wire input contract for `relayvsr/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "A video upscaled 4x by RelayVSR, then fitted to `resolution`."
-)]
-pub struct RelayVsrInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    pub fps: Option<f64>,
-}
-
 /// Optional inline RGB8 frames source for standalone CPU tests (never parsed from wire JSON).
 #[derive(Debug, Clone)]
 enum RelayVideoSource {
@@ -90,7 +78,6 @@ struct NormalizedRelayVsrRequest {
     aspect_ratio: Option<AspectRatio>,
     window_size: usize,
     seed: u64,
-    fps_override: Option<f64>,
 }
 
 impl NormalizedRelayVsrRequest {
@@ -213,15 +200,14 @@ fn normalize_wire_payload(mut payload: Value) -> Value {
     payload
 }
 
-fn consume_inputs(inputs: RelayVsrInputs) -> Result<NormalizedRelayVsrRequest> {
-    let RelayVsrInputsFields { catalog, fps } = inputs.into_fields();
+fn consume_inputs(inputs: UpscaleInput) -> Result<NormalizedRelayVsrRequest> {
     let UpscaleInputFields {
         video,
         resolution,
         seed,
         aspect_ratio,
         window_size,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
     let resolution = parse_resolution(&resolution)?;
     let parsed_ar = match aspect_ratio {
@@ -236,15 +222,6 @@ fn consume_inputs(inputs: RelayVsrInputs) -> Result<NormalizedRelayVsrRequest> {
                 "relayvsr `window_size` ({window_size}) must be in {MIN_WINDOW_SIZE}..={MAX_WINDOW_SIZE}"
             ))
         })?;
-    let fps_override = match fps {
-        None => None,
-        Some(f) if f.is_finite() && f > 0.0 && f <= 240.0 => Some(f),
-        Some(f) => {
-            return Err(ModelError::InvalidInput(format!(
-                "`fps` ({f}) must be a finite number in (0, 240]"
-            )));
-        }
-    };
 
     Ok(NormalizedRelayVsrRequest {
         video: RelayVideoSource::Staged(video),
@@ -252,25 +229,7 @@ fn consume_inputs(inputs: RelayVsrInputs) -> Result<NormalizedRelayVsrRequest> {
         aspect_ratio: parsed_ar,
         window_size,
         seed,
-        fps_override,
     })
-}
-
-fn resolve_output_fps(
-    fps_override: Option<f64>,
-    src_fps: f64,
-    src_rational: Option<(u32, u32)>,
-) -> (f64, Option<(u32, u32)>) {
-    if let Some(ov) = fps_override {
-        if (ov - ov.round()).abs() > 1e-4 {
-            let num = (ov * 1000.0).round().max(1.0) as u32;
-            (f64::from(num) / 1000.0, Some((num, 1000)))
-        } else {
-            (ov, None)
-        }
-    } else {
-        (src_fps, src_rational)
-    }
 }
 
 fn apply_mux_fps(
@@ -578,8 +537,7 @@ impl RelayVsrPlugin {
             return Err(ModelError::Cancelled);
         }
 
-        let (frames, src_fps, src_fps_rational, src_audio) = decode_video_source(&req.video)?;
-        let (fps, fps_rational) = resolve_output_fps(req.fps_override, src_fps, src_fps_rational);
+        let (frames, fps, fps_rational, src_audio) = decode_video_source(&req.video)?;
         let options = req.options();
 
         let owned_tmp_dir = if ctx.work_dir().is_none() {
@@ -931,7 +889,7 @@ impl RelayVsrPlugin {
 }
 
 impl ModelPlugin for RelayVsrPlugin {
-    type Inputs = RelayVsrInputs;
+    type Inputs = UpscaleInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &RELAYVSR_SPEC
@@ -942,7 +900,7 @@ impl ModelPlugin for RelayVsrPlugin {
         entrypoint: &str,
     ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
         match entrypoint {
-            "" | "upscale" => Some(RelayVsrInputs::FIELDS),
+            "" | "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
         }
     }
@@ -1056,7 +1014,7 @@ impl ModelPlugin for RelayVsrPlugin {
                 self.spec().check_retired_field(Some(ep), k)?;
             }
         }
-        let inputs = RelayVsrInputs::from_wire_value(normalized_payload)?;
+        let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
         let req = consume_inputs(inputs)?;
         let features = req.summary_features(meta);
         Ok(PreparedInvocation {
@@ -1145,7 +1103,7 @@ mod tests {
         for catalog_field in ep.fields {
             assert!(
                 wire_fields.iter().any(|f| f.name == catalog_field.name),
-                "catalog field `{}` must be accepted by RelayVsrInputs",
+                "catalog field `{}` must be accepted by UpscaleInput",
                 catalog_field.name
             );
         }
@@ -1235,6 +1193,11 @@ mod tests {
         );
         assert!(
             plugin
+                .prepare_wire("upscale", json!({"video": "v0", "fps": 30.0}), &meta)
+                .is_err()
+        );
+        assert!(
+            plugin
                 .prepare_wire("upscale", json!({"video": "v0", "rogue_field": 1}), &meta)
                 .is_err()
         );
@@ -1285,7 +1248,6 @@ mod tests {
             aspect_ratio: None,
             window_size: 4,
             seed: 19,
-            fps_override: None,
         };
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
@@ -1398,7 +1360,7 @@ mod tests {
         // 5 frames with window_size=3 exercises 2 temporal windows ([0..3] and [2..5]).
         let req = NormalizedRelayVsrRequest {
             video: RelayVideoSource::InlineFrames { width: 8, height: 8, fps: 24.0, frames_rgb: vec![vec![110u8; 8 * 8 * 3]; 5] },
-            resolution: Resolution::Hd1080p, aspect_ratio: None, window_size: 3, seed: 7, fps_override: None,
+            resolution: Resolution::Hd1080p, aspect_ratio: None, window_size: 3, seed: 7,
         };
         let mut harness = LocalRunHarness::new()
             .with_engine(Arc::clone(&engine))
