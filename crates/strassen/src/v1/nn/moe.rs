@@ -108,6 +108,8 @@ pub fn embedding_lookup(
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("embedding_lookup", &[], &[&out], None) { return Ok(out); }
+
     let table = ctx.engine().read_weight_f32_cpu(weight)?;
     let mut gathered = vec![0.0f32; seq_len * hidden_dim];
     for (pos, &tid) in token_ids.iter().enumerate() {
@@ -198,6 +200,8 @@ pub fn scatter_rows_in_place(
         return Ok(());
     }
 
+    if ctx.record_dry_run_op("scatter_rows_in_place", &[dst, src], &[dst], None) { return Ok(()); }
+
     let mut dst_vals = ctx.engine().read_tensor_f32_cpu(dst)?;
     let src_vals = ctx.engine().read_tensor_f32_cpu(src)?;
     for (k, &row_idx) in indices.iter().enumerate() {
@@ -250,6 +254,19 @@ pub fn moe_route_topk(
     }
 
     let num_tokens = hidden_states.numel() / hidden_dim;
+    if ctx.record_dry_run_op("moe_route_topk", &[hidden_states], &[], None) {
+        let total = num_tokens * top_k;
+        let w = 1.0f32 / (top_k as f32);
+        let topk_indices: Vec<usize> = (0..num_tokens).flat_map(|_| 0..top_k).collect();
+        let order: Vec<usize> = (0..top_k).flat_map(|e| (0..num_tokens).map(move |t| t * top_k + e)).collect();
+        let sorted_token_indices: Vec<usize> = (0..top_k).flat_map(|_| 0..num_tokens).collect();
+        let counts: Vec<usize> = (0..num_experts).map(|e| if e < top_k { num_tokens } else { 0 }).collect();
+        let offsets: Vec<usize> = (0..num_experts).map(|e| e.min(top_k) * num_tokens).collect();
+        return Ok(MoeRouting {
+            num_tokens, num_experts, top_k, topk_weights: vec![w; total], topk_indices,
+            order, sorted_token_indices, sorted_weights: vec![w; total], counts, offsets,
+        });
+    }
     let logits_host: Vec<f32> = if num_tokens == 0 {
         Vec::new()
     } else {
@@ -443,6 +460,8 @@ pub fn moe_gather_rows(
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("moe_gather_rows", &[&x_c], &[&out], None) { return Ok(out); }
+
     let src_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let mut out_vals = vec![0.0f32; n * d];
     for (pos, &tok) in token_indices.iter().enumerate() {
@@ -576,6 +595,13 @@ pub fn moe_combine_scatter_add(
             }
             Ok(())
         });
+    }
+
+    if ctx.engine().is_dry_run() {
+        let exp_c = contiguous(ctx, expert_outputs)?;
+        let out = ctx.alloc([routing.num_tokens, d], dtype)?;
+        ctx.record_dry_run_op("moe_combine_scatter_add", &[&exp_c], &[&out], None);
+        return Ok(out);
     }
 
     let exp_c = contiguous(ctx, expert_outputs)?;
@@ -734,6 +760,17 @@ pub fn moe_route_topk_device(
         }
     }
 
+    if ctx.engine().is_dry_run() {
+        let (topk_indices, topk_weights) = (ctx.alloc([total_assignments], DType::I32)?, ctx.alloc([total_assignments], DType::F32)?);
+        let (expert_counts, expert_offsets) = (ctx.alloc([num_experts], DType::I32)?, ctx.alloc([num_experts + 1], DType::I32)?);
+        let (sorted_token_indices, sorted_weights, inv_pos) = (ctx.alloc([total_assignments], DType::I32)?, ctx.alloc([total_assignments], DType::F32)?, ctx.alloc([total_assignments], DType::I32)?);
+        ctx.record_dry_run_op("moe_route_topk_device", &[hidden_states], &[&topk_indices, &topk_weights, &expert_counts, &expert_offsets, &sorted_token_indices, &sorted_weights, &inv_pos], None);
+        return Ok(MoeRoutingDevice {
+            num_tokens, num_experts, top_k, topk_indices, topk_weights, expert_counts, expert_offsets,
+            sorted_token_indices, sorted_weights, inv_pos,
+        });
+    }
+
     // CPU / older-sidecar fallback: compute deterministic routing and materialize tensors.
     let host = moe_route_topk(ctx, hidden_states, gate_weight, top_k)?;
     let topk_indices_i32: Vec<i32> = host.topk_indices.iter().map(|&v| v as i32).collect();
@@ -822,6 +859,8 @@ pub fn moe_gather_rows_device(
             return Ok(out);
         }
     }
+
+    if ctx.record_dry_run_op("moe_gather_rows_device", &[&x_c, &routing.sorted_token_indices], &[&out], None) { return Ok(out); }
 
     let idx_bytes = ctx.to_host_bytes(&routing.sorted_token_indices)?;
     let indices: Vec<usize> = idx_bytes
@@ -929,6 +968,8 @@ pub fn moe_grouped_gemm_bf16(
         )?;
         return Ok(out);
     }
+
+    if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
 
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
@@ -1097,6 +1138,7 @@ pub fn moe_grouped_gemm_swiglu_bf16(
     }
 
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
+    if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
     let b_vals = match biases_stacked {
@@ -1282,6 +1324,7 @@ pub fn moe_grouped_gemm_ptrs_bf16(
 
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
+    if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -1484,6 +1527,7 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
 
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
+    if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -1582,6 +1626,13 @@ pub fn moe_combine_scatter_add_device(
             )?;
             return Ok(out);
         }
+    }
+
+    if ctx.engine().is_dry_run() {
+        let exp_c = contiguous(ctx, expert_outputs)?;
+        let out = ctx.alloc([routing.num_tokens, d], dtype)?;
+        ctx.record_dry_run_op("moe_combine_scatter_add_device", &[&exp_c, &routing.inv_pos, &routing.topk_weights], &[&out], None);
+        return Ok(out);
     }
 
     let exp_c = contiguous(ctx, expert_outputs)?;

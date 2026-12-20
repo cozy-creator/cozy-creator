@@ -462,6 +462,27 @@ impl Attention {
             return self.forward_metal_into(ctx, q, &k_eff, &v_eff, &spec, scale, out);
         }
 
+        if ctx.engine().is_dry_run() {
+            let (sdpa_sq, sdpa_sk, sdpa_hq, sdpa_hkv) =
+                if spec.ulysses == UlyssesMode::Auto && let Some(pg) = ctx.dist() && pg.is_distributed() {
+                    if b != 1 || self.heads != self.kv_heads || spec.causal {
+                        return Err(Error::Unsupported(format!("Ulysses SP supports batch=1 non-causal MHA (got B={b}, H={h_q}, H_kv={}, causal={})", self.kv_heads, spec.causal)));
+                    }
+                    let g_sq = spec.global_seq_len.unwrap_or_else(|| s_q.saturating_mul(pg.world_size()));
+                    let g_sk = spec.global_kv_seq_len.unwrap_or_else(|| if s_k == s_q && spec.global_seq_len.is_some() { g_sq } else { s_k.saturating_mul(pg.world_size()) });
+                    let plan = pg.ulysses_cross_plan(g_sq, g_sk, h_q, d_q)?;
+                    let per_rank: Vec<u64> = (0..pg.world_size()).map(|r| crate::v1::engine::ulysses_rank_workspace_bytes(&plan, r, q.dtype().byte_size())).collect();
+                    ctx.engine().dry_run_record_collective_per_rank(&per_rank);
+                    let lh = plan.head_count(pg.rank());
+                    (g_sq, g_sk, lh, lh)
+                } else {
+                    (s_q, k_eff.dim(1)?, h_q, self.kv_heads)
+                };
+            let tag = format!("sdpa:b={b},sq={sdpa_sq},sk={sdpa_sk},hq={sdpa_hq},hkv={sdpa_hkv},d={d_q},causal={},dtype={}", spec.causal as u8, q.dtype());
+            ctx.record_dry_run_op("sdpa", &[q, &k_eff, &v_eff], &[out], Some(tag));
+            return Ok(());
+        }
+
         self.forward_cpu_into(ctx, q, &k_eff, &v_eff, &spec, scale, out)
     }
 
@@ -2837,6 +2858,8 @@ fn copy_tensor_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()>
     if ctx.engine().is_metal() {
         return crate::v1::nn::ops::copy_into(ctx, src, dst);
     }
+
+    if ctx.record_dry_run_op("copy_into", &[src], &[dst], None) { return Ok(()); }
 
     let vals = ctx.engine().read_tensor_f32_cpu(src)?;
     ctx.engine().write_tensor_f32_cpu(dst, &vals)

@@ -3238,3 +3238,155 @@ fn synthetic_cpu_weight_view_and_narrow_preserve_values() {
         }
     }
 }
+
+#[test]
+fn dry_run_weight_loader_cozytensors_header_formats_and_zero_byte_pins() {
+    use std::collections::BTreeMap;
+    use tensorfs::format::{Body, ClassRef, Component, Config, Dtype as Cd, Encoding, Header, Location, Metadata, ObjectRef, Part, Tensor as Ct, Value};
+    use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, round_up_vmm_page};
+
+    let (rows, cols) = (256u64, 512u64);
+    let mut nv_p = Metadata::new();
+    for (k, v) in [("block_size", Value::Int(16)), ("global_scale", Value::Str("multiply".into())), ("nibble_order", Value::Str("low_first".into())), ("scale_layout", Value::Str("row_major".into()))] { nv_p.insert(k.into(), v); }
+    let mut i8_p = Metadata::new();
+    i8_p.insert("rotation".into(), Value::Str("kron_regular_h4".into()));
+    i8_p.insert("rotation_size".into(), Value::Int(256));
+    let part = |role: &str, dtype: Cd, shape: Vec<u64>, length: u64| Part { role: role.into(), dtype, shape, chunk: 0, offset: 0, length };
+    let enc = |key: &str, shape: Vec<u64>, scheme: &str, params: Metadata, parts: Vec<Part>| Ct {
+        key: key.into(), dtype: Cd::BF16, shape, body: Body::Encoded { encoding: Encoding { scheme: scheme.into(), params }, parts },
+    };
+    let tensors = vec![
+        Ct { key: "bf16_proj.weight".into(), dtype: Cd::BF16, shape: vec![rows, cols], body: Body::Data(Location { chunk: 0, offset: 0, length: rows * cols * 2 }) },
+        enc("fp8_proj.weight", vec![rows, cols], "fp8.rowwise", Metadata::new(), vec![part("weight", Cd::F8_E4M3, vec![rows, cols], rows * cols), part("scale", Cd::F32, vec![rows], rows * 4)]),
+        enc("i8_proj.weight", vec![rows, cols], "int8.convrot", i8_p, vec![part("weight", Cd::I8, vec![rows, cols], rows * cols), part("scale", Cd::F32, vec![rows], rows * 4)]),
+        enc("nvfp4_proj.weight", vec![rows, cols], "nvfp4", nv_p, vec![part("weight", Cd::F4, vec![rows, cols], rows * cols / 2), part("scale", Cd::F8_E4M3, vec![rows, cols / 16], rows * (cols / 16)), part("scale_2", Cd::F32, vec![1], 4)]),
+        enc("ggml_proj.weight", vec![rows, 768], "ggml.q4_k", Metadata::new(), vec![part("blocks", Cd::U8, vec![rows, 3, 144], rows * 3 * 144)]),
+    ];
+    let comp = Component { name: "transformer".into(), class: ClassRef::new("cozy", "1", "Test"), config: Config::new(), tensors, assets: BTreeMap::new(), config_file: None };
+    let header = Header::new(vec![ObjectRef { sha256: "a".repeat(64), length: 1 << 24 }], None, vec![comp], Metadata::new()).unwrap();
+
+    let eng = Engine::dry_run(SmArch::Sm120, 1, 0);
+    assert!(eng.is_dry_run() && !eng.is_cpu() && !eng.is_cuda());
+    let wl = WeightLoader::dry_run(&header, &eng).unwrap();
+    let pinned = wl.pinned_group("pinned_bf16", |w| w.linear("bf16_proj", 512, 256)).unwrap();
+    let mut blocks = wl.streamed_blocks(3, |i| format!("blk_{i}"), |i, w| w.linear(["fp8_proj", "i8_proj", "nvfp4_proj"][i], 512, 256)).unwrap();
+    let ggml_w = wl.dry_run_tensor("ggml_proj.weight").unwrap();
+    assert_eq!(pinned.weight.stored_bytes(), rows * cols * 2);
+    assert_eq!((blocks.get(0).unwrap().weight.lane, blocks.get(0).unwrap().weight.stored_bytes()), (QuantLane::Fp8Rowwise, rows * cols + rows * 4));
+    assert_eq!(blocks.get(1).unwrap().weight.lane, QuantLane::Int8ConvRot);
+    assert_eq!((blocks.get(2).unwrap().weight.lane, blocks.get(2).unwrap().weight.stored_bytes()), (QuantLane::Nvfp4, rows * cols / 2 + rows * (cols / 16) + 4));
+    assert_eq!((ggml_w.shape.as_slice(), ggml_w.stored_bytes()), (&[256, 768][..], rows * 3 * 144));
+    assert!(blocks.get(2).unwrap().weight.stored_bytes() < blocks.get(0).unwrap().weight.stored_bytes() && blocks.get(0).unwrap().weight.stored_bytes() < pinned.weight.stored_bytes());
+
+    let mut ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+    let x = ctx.alloc_persistent([1, 16, 512], DType::Bf16).unwrap();
+    pinned.with_pinned(&ctx, |l| l.forward(&ctx, &x).map(|_| ())).unwrap();
+    blocks.for_each(&mut ctx, None, |c, _, blk| blk.forward(c, &x).map(|_| ())).unwrap();
+    assert_eq!((eng.ephemeral_vram_bytes(), eng.scratch_slab_count()), (0, 0));
+    let tape = eng.finish_dry_run_tape().unwrap();
+    assert_eq!((tape.transfers.len(), tape.transfers[0].label.as_str(), tape.transfers[0].start_op, tape.transfers[0].release_fence_op), (4, "pinned_bf16", 0, 0));
+    assert!(tape.ops.iter().any(|o| o.op_name == "linear") && tape.ops.iter().any(|o| o.op_name == "linear_quant"));
+    assert_eq!(DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1).transfer_peak_bytes, round_up_vmm_page(pinned.manifest.aligned_bytes));
+}
+
+#[test]
+fn dry_run_nn_blocks_exact_2mib_accounting_vendor_tags_and_label_invariance() {
+    use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, OfflineUnknownResolver, VMM_PAGE_GRANULARITY_BYTES};
+    const MIB: u64 = 1024 * 1024;
+    let run = |label: &str| {
+        let eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        eng.set_dry_run_label(label);
+        let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+        let wl = WeightLoader::synthetic_on(Arc::clone(&eng), QuantLane::Bf16, 7);
+        let (lin, rms, ln) = (wl.linear("proj", 1024, 1024).unwrap(), wl.rms_norm("rms", 1024, 1e-6).unwrap(), wl.layer_norm("ln", 1024, 1e-5, true).unwrap());
+        let rope = nn::RopeTable::from_1d(&ctx, 1024, 128, 10_000.0, nn::RopeLayout::Interleaved).unwrap();
+        let (c2, c3) = (wl.conv2d("c2", nn::Conv2dConfig::new(16, 16, (3, 3)).with_padding((1, 1))).unwrap(), wl.conv3d("c3", nn::Conv3dConfig::causal(8, 8, (3, 3, 3), 2, 1, 1)).unwrap());
+        let x = ctx.alloc_persistent([1, 1024, 1024], DType::Bf16).unwrap();
+        let h = ln.forward(&ctx, &rms.forward(&ctx, &x).unwrap()).unwrap();
+        let (mut q, mut k, v) = (lin.forward(&ctx, &h).unwrap().view([1, 1024, 8, 128]).unwrap(), lin.forward(&ctx, &h).unwrap().view([1, 1024, 8, 128]).unwrap(), lin.forward(&ctx, &h).unwrap().view([1, 1024, 8, 128]).unwrap());
+        rope.apply_qk_in_place(&ctx, &mut q, &mut k, None, None).unwrap();
+        let _ = nn::Attention::new(8, 128).forward(&ctx, &q, &k, &v, nn::AttnSpec::new()).unwrap();
+        let _ = c2.forward(&ctx, &ctx.alloc_persistent([1, 16, 32, 32], DType::Bf16).unwrap()).unwrap();
+        let _ = c3.forward(&ctx, &ctx.alloc_persistent([1, 8, 4, 16, 16], DType::Bf16).unwrap()).unwrap();
+        eng.finish_dry_run_tape().unwrap()
+    };
+    let (tape_a, tape_b) = (run("model-alpha-v1"), run("totally-renamed-omega-v99"));
+    assert_eq!(tape_a.op_sequence_fingerprint(), tape_b.op_sequence_fingerprint());
+    let tags: Vec<&str> = tape_a.ops.iter().filter_map(|o| o.vendor_plan_tag.as_deref()).collect();
+    assert_eq!(tags.len(), 3);
+    assert!(tags[0].starts_with("sdpa:") && tags[1].starts_with("conv2d:") && tags[2].starts_with("conv3d:"));
+    assert_eq!(DevicePrepPlan::prepare(&tape_a, &OfflineUnknownResolver, 1).offline_quote().unknowns.len(), 3);
+    let resolver = tags.iter().fold(MapWorkspaceResolver::new(), |r, &t| r.with_plan(t, 3 * MIB));
+    let (plan_a, plan_b) = (DevicePrepPlan::prepare(&tape_a, &resolver, 1), DevicePrepPlan::prepare(&tape_b, &resolver, 1));
+    assert_eq!(plan_a, plan_b);
+    assert_eq!(plan_a.vendor_workspace_bytes, 4 * MIB);
+    assert_eq!((plan_a.activation_peak_bytes % VMM_PAGE_GRANULARITY_BYTES, plan_a.persistent_state_bytes % VMM_PAGE_GRANULARITY_BYTES), (0, 0));
+    assert!(plan_a.persistent_state_bytes >= 2 * MIB);
+}
+
+#[test]
+fn dry_run_zero_copy_alias_dedup_and_scope_rewind_lowers_peak() {
+    use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
+    const MIB: u64 = 1024 * 1024;
+    let eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+    let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+    let lin = WeightLoader::synthetic_on(Arc::clone(&eng), QuantLane::Bf16, 11).linear("proj", 2048, 2048).unwrap();
+    let rope = nn::RopeTable::from_1d(&ctx, 1024, 128, 10_000.0, nn::RopeLayout::Interleaved).unwrap();
+    let h = lin.forward(&ctx, &ctx.alloc_persistent([1, 2048, 2048], DType::Bf16).unwrap()).unwrap(); // 8 MiB
+    let half = h.narrow(1, 0, 1024).unwrap();
+    let mut reshaped = half.view([1, 1024, 16, 128]).unwrap();
+    assert!(h.alias_group().is_some() && h.alias_group() == half.alias_group() && h.alias_group() == reshaped.alias_group() && h.alias_group() == reshaped.transpose(1, 2).unwrap().alias_group());
+    rope.apply_in_place(&ctx, &mut reshaped, None).unwrap();
+    nn::add_in_place(&ctx, &mut h.narrow(1, 1024, 1024).unwrap(), &half).unwrap();
+    assert_eq!(DevicePrepPlan::prepare(&eng.finish_dry_run_tape().unwrap(), &MapWorkspaceResolver::new(), 1).activation_peak_bytes, 8 * MIB);
+
+    let measure = |use_scope: bool| {
+        let e = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let c = StepCtx::with_engine(Arc::clone(&e), 64 * 1024).unwrap();
+        let w = WeightLoader::synthetic_on(Arc::clone(&e), QuantLane::Bf16, 13);
+        let (l1, l2, inp) = (w.linear("l1", 2048, 2048).unwrap(), w.linear("l2", 2048, 2048).unwrap(), c.alloc_persistent([1, 2048, 2048], DType::Bf16).unwrap());
+        if use_scope {
+            c.scope(|s| nn::silu(s, &l1.forward(s, &inp)?).map(|_| ())).unwrap();
+            c.scope(|s| nn::silu(s, &l2.forward(s, &inp)?).map(|_| ())).unwrap();
+        } else {
+            let _ = nn::silu(&c, &l1.forward(&c, &inp).unwrap()).unwrap();
+            let _ = nn::silu(&c, &l2.forward(&c, &inp).unwrap()).unwrap();
+        }
+        DevicePrepPlan::prepare(&e.finish_dry_run_tape().unwrap(), &MapWorkspaceResolver::new(), 1)
+    };
+    let (scoped, unscoped) = (measure(true), measure(false));
+    assert_eq!((scoped.activation_peak_bytes, unscoped.activation_peak_bytes), (16 * MIB, 32 * MIB));
+}
+
+#[test]
+fn dry_run_moe_dynamic_bound_and_simulated_cpu_collectives() {
+    use crate::toolkit::plan::{DevicePrepPlan, DynamicBound, MapWorkspaceResolver};
+    const MIB: u64 = 1024 * 1024;
+    let eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+    let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+    let wl = WeightLoader::synthetic_on(Arc::clone(&eng), QuantLane::Bf16, 17);
+    let (gate, w_up, x) = (wl.tensor("gate.weight", [8, 256]).unwrap(), wl.tensor("experts.up", [8, 512, 256]).unwrap(), ctx.alloc_persistent([32, 256], DType::Bf16).unwrap());
+    ctx.declare_dynamic_bound(DynamicBound::MaxActiveExperts { routed_experts: 2, max_active_experts: 64, bytes_per_expert: 72 * MIB });
+    let routing = nn::moe_route_topk_device(&ctx, &x, &gate, 2).unwrap();
+    let gathered = nn::moe_gather_rows_device(&ctx, &x, &routing).unwrap();
+    let exp_out = nn::moe_grouped_gemm_swiglu_bf16(&ctx, &gathered, &w_up, None, &routing, true).unwrap();
+    let _ = nn::moe_combine_scatter_add_device(&ctx, &exp_out, &routing).unwrap();
+    let moe_tape = eng.finish_dry_run_tape().unwrap();
+    assert!(moe_tape.ops.iter().any(|o| matches!(o.dynamic_bound, Some(DynamicBound::MaxActiveExperts { max_active_experts: 64, .. }))));
+    assert_eq!(DevicePrepPlan::prepare(&moe_tape, &MapWorkspaceResolver::new(), 1).dynamic_bound_peak_bytes, 64 * 72 * MIB);
+
+    let eng4 = Engine::dry_run(SmArch::Sm89, 4, 0);
+    let ctx4 = StepCtx::with_engine(Arc::clone(&eng4), 64 * 1024).unwrap().with_dist(ProcessGroup::simulated_cpu(4, 0).unwrap());
+    let (q, k, v) = (ctx4.alloc_persistent([1, 1024, 6, 128], DType::Bf16).unwrap(), ctx4.alloc_persistent([1, 1024, 6, 128], DType::Bf16).unwrap(), ctx4.alloc_persistent([1, 1024, 6, 128], DType::Bf16).unwrap());
+    let _ = nn::Attention::new(6, 128).forward(&ctx4, &q, &k, &v, nn::AttnSpec::new().with_global_seq(4096)).unwrap();
+    let shard = ctx4.alloc_persistent([128, 256], DType::Bf16).unwrap();
+    assert_eq!(ctx4.gather_sequence(&shard).unwrap().shape(), &[512, 256]);
+    assert_eq!(ctx4.gather_sequence_ragged(&shard, &[128, 64, 64, 0], 0).unwrap().unwrap().shape(), &[256, 256]);
+    let tape4 = eng4.finish_dry_run_tape().unwrap();
+    assert_eq!(tape4.collective_bytes_per_rank.len(), 4);
+    assert!(tape4.collective_bytes_per_rank[0] > tape4.collective_bytes_per_rank[2]);
+    let sdpa_tag = tape4.ops.iter().find_map(|o| o.vendor_plan_tag.clone()).unwrap();
+    let plan4 = DevicePrepPlan::prepare(&tape4, &MapWorkspaceResolver::new().with_plan(sdpa_tag, 4 * MIB), 4);
+    assert_eq!(plan4.per_rank_total_bytes.len(), 4);
+    assert!(plan4.per_rank_total_bytes[0] > plan4.per_rank_total_bytes[2]);
+}

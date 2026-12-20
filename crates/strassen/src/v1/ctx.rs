@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
+use crate::toolkit::plan::DynamicBound;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
     Engine, ProcessGroup, VmmTelemetry, decode_bytes_to_f32, encode_f32_to_bytes,
@@ -715,6 +716,7 @@ impl StepCtx {
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
         let _ = self.engine.bind_current_thread_context();
+        self.engine.dry_run_begin_step();
         let step = self.scratch.begin_step();
         if self.ensure_scratch_slab_materialized().is_ok() {
             self.engine
@@ -772,15 +774,8 @@ impl StepCtx {
                     .set_base_device_ptr(self.engine.scratch_base_device_ptr(arena_id));
                 Ok(())
             })?;
-        Tensor::from_scratch(
-            alloc.arena_id,
-            alloc.byte_offset,
-            alloc.byte_len,
-            alloc.epoch,
-            shape,
-            dtype,
-            self.scratch.tracker(),
-        )
+        let alias_group = self.engine.dry_run_alloc_scratch(shape.as_slice(), dtype, alloc.epoch);
+        Ok(Tensor::from_scratch(alloc.arena_id, alloc.byte_offset, alloc.byte_len, alloc.epoch, shape, dtype, self.scratch.tracker())?.with_alias_group(alias_group))
     }
 
     /// Allocate a temporary scratch tensor matching `other`'s shape and dtype.
@@ -824,10 +819,12 @@ impl StepCtx {
     /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
-        let _guard = self.scratch.enter_scope();
+        let guard = self.scratch.enter_scope();
+        let scope_epoch = guard.epoch();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop(_guard);
+        drop(guard);
+        self.engine.dry_run_release_epoch(scope_epoch);
         self.record_timeline_event("scope_exit", None);
         res
     }
@@ -835,12 +832,29 @@ impl StepCtx {
     /// Mutable variant of [`Self::scope`] allowing [`Self::no_graph`] calls inside a lexical
     /// scratch scope while still rewinding every temporary allocation on exit or panic.
     pub fn scope_mut<R>(&mut self, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
-        let _guard = self.scratch.enter_scope();
+        let guard = self.scratch.enter_scope();
+        let scope_epoch = guard.epoch();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop(_guard);
+        drop(guard);
+        self.engine.dry_run_release_epoch(scope_epoch);
         self.record_timeline_event("scope_exit", None);
         res
+    }
+
+    /// Declare an explicit worst-case dynamic memory bound inside a model forward pass
+    /// (zero-cost no-op outside [`Engine::dry_run`]).
+    #[inline]
+    pub fn declare_dynamic_bound(&self, bound: DynamicBound) {
+        if self.engine.is_dry_run() { self.engine.dry_run_declare_dynamic_bound(bound); }
+    }
+
+    /// Record one virtual op onto the active [`DryRunTape`] when running on [`Engine::dry_run`].
+    #[inline]
+    pub(crate) fn record_dry_run_op(&self, op_name: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: Option<String>) -> bool {
+        if !self.engine.is_dry_run() { return false; }
+        self.engine.dry_run_record_op(op_name, inputs, outputs, tag);
+        true
     }
 
     /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
@@ -1462,6 +1476,14 @@ impl StepCtx {
             pg.all_gather_bytes(&self.engine, send_va, recv_va, local_c.byte_len())?;
             return Ok(out);
         }
+        if self.engine.is_dry_run() {
+            let (mut shape, ax) = (local.dim_vec(), if local.ndim() == 4 { 1 } else { 0 });
+            shape.as_mut_slice()[ax] = shape[ax].checked_mul(pg.world_size()).ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
+            let out = self.alloc(shape, local.dtype())?;
+            self.engine.dry_run_record_collective_per_rank(&vec![out.byte_len() as u64; pg.world_size()]);
+            self.engine.dry_run_record_op("all_gather", &[local], &[&out], None);
+            return Ok(out);
+        }
         Err(Error::Unsupported(format!(
             "gather_sequence with world_size={} requires a live multi-GPU NCCL ProcessGroup",
             pg.world_size()
@@ -1632,6 +1654,20 @@ impl StepCtx {
             )?;
             return Ok(out_opt);
         }
+        if self.engine.is_dry_run() {
+            let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
+            let per_rank: Vec<u64> = (0..world_size).map(|r| if r == dst_rank { total_bytes } else { rank_byte_counts[r] as u64 }).collect();
+            self.engine.dry_run_record_collective_per_rank(&per_rank);
+            if rank == dst_rank {
+                let mut shape = local.dim_vec();
+                shape.as_mut_slice()[seq_axis] = total_rows;
+                let out = self.alloc(shape, local.dtype())?;
+                self.engine.dry_run_record_op("gather_ragged", &[local], &[&out], None);
+                return Ok(Some(out));
+            }
+            self.engine.dry_run_record_op("gather_ragged", &[local], &[], None);
+            return Ok(None);
+        }
         Err(Error::Unsupported(format!(
             "gather_sequence_ragged with world_size={} requires a live multi-GPU NCCL ProcessGroup",
             pg.world_size()
@@ -1742,6 +1778,15 @@ impl StepCtx {
                     recv_va,
                 )?;
             }
+            return Ok(out);
+        }
+        if self.engine.is_dry_run() {
+            let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
+            self.engine.dry_run_record_collective_per_rank(&vec![total_bytes; world_size]);
+            let mut shape = local.dim_vec();
+            shape.as_mut_slice()[seq_axis] = total_rows;
+            let out = self.alloc(shape, local.dtype())?;
+            self.engine.dry_run_record_op("all_gather_ragged", &[local], &[&out], None);
             return Ok(out);
         }
         Err(Error::Unsupported(format!(

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Header, TableEntry};
+use tensorfs::format::{Body, Dtype as CozyDtype, Header, TableEntry};
 use tensorfs::store::Checkpoint;
 use tensorfs::Selection;
 
@@ -28,13 +28,11 @@ use crate::v1::engine::Engine;
 use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
 use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
-use crate::raw_weights::{align_up_256, quant_lane_from_tensor};
+use crate::raw_weights::{align_up_256, ggml_part_row_tail_bytes, quant_lane_from_tensor};
 pub use crate::raw_weights::{PinnedHostReservation, GlobalPinnedHostBudget};
 pub use varena::ledger::host::budget as host_memory_budget;
 use crate::{Error, Result};
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use tensorfs::format::Body;
 #[cfg(feature = "cuda")]
 use std::sync::atomic::AtomicBool;
 #[cfg(feature = "cuda")]
@@ -725,6 +723,7 @@ pub struct WeightTensor {
     pub dtype: DType,
     pub quantizable: bool,
     pub lane: QuantLane,
+    stored_bytes: u64,
     tensor: Tensor,
     host_data: Option<Arc<Vec<u8>>>,
     synthetic_seed: Option<u64>,
@@ -737,6 +736,10 @@ impl WeightTensor {
     pub fn as_tensor(&self) -> &Tensor {
         &self.tensor
     }
+
+    /// Physical stored byte length (reflects quantized encodings under [`WeightLoader::dry_run`]).
+    #[inline]
+    pub fn stored_bytes(&self) -> u64 { self.stored_bytes }
 
     pub(crate) fn host_bytes(&self) -> Option<&[u8]> {
         self.host_data.as_deref().map(Vec::as_slice)
@@ -865,8 +868,7 @@ impl<M> PinnedModule<M> {
         } else {
             None
         };
-        #[cfg(not(feature = "cuda"))]
-        let _ = ctx;
+        let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifest.name, self.manifest.aligned_bytes);
         f(&self.inner)
     }
 
@@ -929,10 +931,73 @@ impl<T> Deref for PhasedWeight<T> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DryRunHeaderMeta { shape: DimVec, dtype: DType, lane: QuantLane, stored_bytes: u64, aligned_stored_bytes: u64 }
+
+fn map_cozy_dtype_for_dry_run(dt: &CozyDtype) -> DType {
+    match dt {
+        CozyDtype::BF16 => DType::Bf16,
+        CozyDtype::F16 => DType::Fp16,
+        CozyDtype::F32 => DType::F32,
+        CozyDtype::I8 => DType::I8,
+        CozyDtype::U8 | CozyDtype::BOOL | CozyDtype::F4 | CozyDtype::F6_E2M3 | CozyDtype::F6_E3M2 => DType::U8,
+        CozyDtype::F8_E4M3 | CozyDtype::F8_E5M2 | CozyDtype::F8_E8M0 | CozyDtype::F8_E4M3FNUZ | CozyDtype::F8_E5M2FNUZ => DType::Fp8E4m3,
+        CozyDtype::I32 | CozyDtype::U32 => DType::I32,
+        CozyDtype::I64 | CozyDtype::U64 => DType::I64,
+        _ => DType::Bf16,
+    }
+}
+
+fn parse_dry_run_header_entries(header: &Header, component_filter: Option<&str>) -> Result<(BTreeMap<String, DryRunHeaderMeta>, BTreeMap<String, String>)> {
+    let comps: Vec<_> = match component_filter {
+        Some(name) => vec![header.component(name).ok_or_else(|| Error::Weights(format!("checkpoint header missing component {name:?}")))?],
+        None => header.components().iter().collect(),
+    };
+    let multi = component_filter.is_none() && comps.len() > 1;
+    let (mut tensors, mut unsupported) = (BTreeMap::new(), BTreeMap::new());
+    for comp in comps {
+        let composed = comp.assets.contains_key(crate::raw_weights::COMPOSED_ADAPTER_GRAPH_ASSET);
+        for t in &comp.tensors {
+            let dims: Vec<usize> = t.shape.iter().map(|&d| usize::try_from(d).map_err(|_| Error::Weights(format!("tensor {:?} dim overflow", t.key)))).collect::<Result<_>>()?;
+            let shape = DimVec::from_slice(&dims)?;
+            let is_ggml = matches!(&t.body, Body::Encoded { encoding, .. } if encoding.scheme.starts_with("ggml."));
+            let lane = if is_ggml { Ok(QuantLane::Bf16) } else { quant_lane_from_tensor(t) };
+            let alias = composed.then(|| crate::raw_weights::strip_base_layer_alias_key(&t.key)).flatten();
+            let (stored_bytes, aligned_stored_bytes) = match &t.body {
+                Body::Data(loc) => (loc.length, align_up_256(loc.length)),
+                Body::Encoded { parts, .. } => {
+                    let (mut raw, mut cursor) = (0u64, 0u64);
+                    for p in parts {
+                        raw = raw.saturating_add(p.length);
+                        cursor = align_up_256(cursor).saturating_add(p.length);
+                        if p.role == "blocks" && p.dtype == CozyDtype::U8 { cursor = cursor.saturating_add(ggml_part_row_tail_bytes(&t.shape, &p.shape).unwrap_or(0)); }
+                    }
+                    (raw, align_up_256(cursor))
+                }
+            };
+            match lane {
+                Ok(lane) => {
+                    let meta = DryRunHeaderMeta { shape, dtype: map_cozy_dtype_for_dry_run(&t.dtype), lane, stored_bytes, aligned_stored_bytes };
+                    tensors.entry(t.key.clone()).or_insert_with(|| meta.clone());
+                    if multi && !comp.name.is_empty() { tensors.insert(format!("{}.{}", comp.name, t.key), meta.clone()); }
+                    if let Some(canonical) = alias { tensors.entry(canonical).or_insert(meta); }
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    unsupported.insert(t.key.clone(), msg.clone());
+                    if let Some(canonical) = alias { unsupported.entry(canonical).or_insert(msg); }
+                }
+            }
+        }
+    }
+    Ok((tensors, unsupported))
+}
+
 /// Operating mode of a [`WeightLoader`].
 #[derive(Clone)]
 enum LoaderMode {
     Manifest,
+    DryRunHeader { tensors: Arc<BTreeMap<String, DryRunHeaderMeta>>, unsupported: Arc<BTreeMap<String, String>> },
     Synthetic {
         lane: QuantLane,
         seed: u64,
@@ -958,6 +1023,7 @@ impl fmt::Debug for LoaderMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest => write!(f, "Manifest"),
+            Self::DryRunHeader { tensors, .. } => f.debug_struct("DryRunHeader").field("count", &tensors.len()).finish(),
             Self::Synthetic { lane, seed } => f
                 .debug_struct("Synthetic")
                 .field("lane", lane)
@@ -1215,6 +1281,34 @@ impl WeightLoader {
     /// touching disk or GPU.
     pub fn manifest() -> Self {
         Self::with_mode(LoaderMode::Manifest, None)
+    }
+
+    /// Virtual zero-byte dry-run weight loader reading shapes, dtypes, and physical storage sizes
+    /// directly from a `.cozytensors` CBOR [`Header`] without touching chunk bytes.
+    pub fn dry_run(header: &Header, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(header, None, engine) }
+    /// Component-scoped variant of [`Self::dry_run`].
+    pub fn dry_run_component(header: &Header, component: &str, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(header, Some(component), engine) }
+    /// Virtual zero-byte dry-run weight loader from a [`Checkpoint`]'s CBOR header (zero chunk reads).
+    pub fn dry_run_from_checkpoint(checkpoint: &Checkpoint, component: &str, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(checkpoint.header(), Some(component), engine) }
+
+    fn dry_run_inner(header: &Header, component: Option<&str>, engine: &Arc<Engine>) -> Result<Self> {
+        if !engine.is_dry_run() { return Err(Error::Config("WeightLoader::dry_run requires an Engine::dry_run engine".into())); }
+        let (tensors, unsupported) = parse_dry_run_header_entries(header, component)?;
+        let arch = engine.arch();
+        Ok(Self::with_mode(LoaderMode::DryRunHeader { tensors: Arc::new(tensors), unsupported: Arc::new(unsupported) }, Some(Arc::clone(engine))).with_target_arch(arch))
+    }
+
+    /// Construct a zero-byte virtual [`WeightTensor`] directly from a [`Self::dry_run`] header entry.
+    pub fn dry_run_tensor(&self, name: &str) -> Result<WeightTensor> {
+        let key = self.full_key(name);
+        let (shape, dtype) = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let LoaderMode::DryRunHeader { tensors, unsupported } = &st.mode else { return Err(Error::Config("WeightLoader::dry_run_tensor requires WeightLoader::dry_run".into())); };
+            if let Some(reason) = unsupported.get(&key) { return Err(Error::Weights(reason.clone())); }
+            let m = tensors.get(&key).ok_or_else(|| Error::Weights(format!("dry-run header missing tensor {key:?}")))?;
+            (m.shape, m.dtype)
+        };
+        self.register_tensor(key, shape, dtype, false, false, None)
     }
 
     /// Zero-copy persistent-tensor overlay loader: binds any key present in `tensors` directly to
@@ -1565,12 +1659,26 @@ impl WeightLoader {
         lora_target: Option<String>,
     ) -> Result<WeightTensor> {
         let logical_bytes = shape.byte_len(dtype)? as u64;
-        let aligned_part = align_up_256(logical_bytes);
+        let mut stored_bytes = logical_bytes;
+        let mut aligned_part = align_up_256(logical_bytes);
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut persistent_override: Option<Tensor> = None;
         let (lane, host_data, synthetic_seed) = match &st.mode {
             LoaderMode::Manifest => (QuantLane::Bf16, None, None),
+            LoaderMode::DryRunHeader { tensors, unsupported } => {
+                if let Some(reason) = unsupported.get(&key) { return Err(Error::Weights(reason.clone())); }
+                if let Some(m) = tensors.get(&key) {
+                    if m.shape != shape {
+                        return Err(Error::Weights(format!("dry-run header tensor {key:?} shape {:?} != {:?}", m.shape.as_slice(), shape.as_slice())));
+                    }
+                    stored_bytes = m.stored_bytes;
+                    aligned_part = m.aligned_stored_bytes;
+                    (m.lane, None, None)
+                } else if !optional {
+                    return Err(Error::Weights(format!("dry-run header missing required weight {key:?}")));
+                } else { (QuantLane::Bf16, None, None) }
+            }
             LoaderMode::PersistentMap { tensors } => {
                 persistent_override = tensors.get(&key).cloned();
                 (QuantLane::Bf16, None, None)
@@ -1746,6 +1854,7 @@ impl WeightLoader {
             dtype: actual_dtype,
             quantizable,
             lane,
+            stored_bytes,
             tensor,
             host_data,
             synthetic_seed,
@@ -1757,6 +1866,7 @@ impl WeightLoader {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &st.mode {
             LoaderMode::Manifest | LoaderMode::Synthetic { .. } => true,
+            LoaderMode::DryRunHeader { tensors, .. } => tensors.contains_key(key),
             LoaderMode::HostMap { tensors, .. } => tensors.contains_key(key),
             LoaderMode::PersistentMap { tensors } => tensors.contains_key(key),
             LoaderMode::Checkpoint { spec, .. } => spec.contains_key(key),
@@ -1892,6 +2002,7 @@ impl WeightLoader {
             byte_len: fused_logical_bytes,
         };
         let tensor = Tensor::from_weight(slice, fused_shape, DType::Bf16)?;
+        let fused_stored_bytes: u64 = member_specs.iter().map(|m| m.weight.stored_bytes).sum();
         let fused_wt = WeightTensor {
             key: fused_key,
             group: group_name,
@@ -1900,6 +2011,7 @@ impl WeightLoader {
             dtype: DType::Bf16,
             quantizable: true,
             lane: if is_packed { first_lane } else { QuantLane::Bf16 },
+            stored_bytes: fused_stored_bytes,
             tensor,
             host_data: None,
             synthetic_seed,
@@ -2680,7 +2792,7 @@ impl WeightLoader {
                 .map(|g| g.aligned_bytes)
                 .sum();
             (
-                matches!(st.mode, LoaderMode::Manifest | LoaderMode::PersistentMap { .. }),
+                matches!(st.mode, LoaderMode::Manifest | LoaderMode::DryRunHeader { .. } | LoaderMode::PersistentMap { .. }),
                 st.vram_budget_bytes,
                 st.activation_budget_bytes,
                 pinned,
@@ -4410,12 +4522,14 @@ impl<B> StreamedBlocks<B> {
                 }
             };
 
+            let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes);
             let run_res = if let Some(ref mut g) = graphs {
                 let key = GraphKey::new(block_id_offset + idx, phase_id, geometry_hash);
                 g.run(ctx, key, |c| f(c, idx, block)).map(|_| ())
             } else {
                 f(ctx, idx, block)
             };
+            drop(_dry_pin);
 
             #[cfg(feature = "cuda")]
             if active_pin.is_some() {
@@ -4675,7 +4789,9 @@ impl<E> ExpertBank<E> {
             None
         };
 
+        let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes);
         let res = f(&self.experts[idx]);
+        drop(_dry_pin);
 
         #[cfg(feature = "cuda")]
         if active_pin.is_some() {
@@ -4740,7 +4856,9 @@ impl<E> ExpertBank<E> {
             .iter()
             .map(|&(exp_id, idx)| (exp_id, &self.experts[idx]))
             .collect();
+        let _dry_pins: Vec<_> = indices.iter().filter_map(|&(_, idx)| ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes)).collect();
         let res = f(&borrowed);
+        drop(_dry_pins);
 
         #[cfg(feature = "cuda")]
         if active_pins.is_some() {
