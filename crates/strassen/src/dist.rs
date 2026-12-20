@@ -1209,7 +1209,6 @@ impl ParityStats {
 
 #[cfg(feature = "cuda")]
 pub mod gpu {
-    use std::path::Path;
     use std::sync::OnceLock;
 
     use super::{UlyssesCrossPlan, UlyssesHeadStage, UlyssesPipelinePlan, UlyssesPlan};
@@ -1218,7 +1217,7 @@ pub mod gpu {
         StreamHandle, SyncEvent,
     };
     use crate::kernels::SmArch;
-    use crate::nccl_ffi::{NcclDataType, NcclRankComm, NcclWorld};
+    use crate::nccl_ffi::{NcclDataType, NcclRankComm};
     use crate::ops::{SdpaBackend, select_sdpa_backend};
     use crate::{Error, Result};
 
@@ -2444,108 +2443,6 @@ pub mod gpu {
                 },
             )
         }
-    }
-
-    /// End-to-end single-process multi-GPU BF16 Ulysses Flash SDPA helper:
-    /// spawns 1 OS thread per GPU in `devices` (`std::thread::scope`), shards `q_bf16`, `k_bf16`,
-    /// `v_bf16` (`[S, H, D]` raw little-endian BF16 bytes) by sequence, executes NCCL All-to-All ->
-    /// `strassen_flash_sdpa_bf16` -> inverse NCCL All-to-All, and returns the gathered `[S, H, D]`
-    /// BF16 output bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_ulysses_flash_sdpa_bf16_multi_gpu(
-        devices: &[i32],
-        seq_len: usize,
-        num_heads: usize,
-        head_dim: usize,
-        scale: f32,
-        sidecar_path: &Path,
-        q_bf16: &[u8],
-        k_bf16: &[u8],
-        v_bf16: &[u8],
-    ) -> Result<Vec<u8>> {
-        let plan = UlyssesPlan::new(devices.len(), seq_len, num_heads, head_dim)?;
-        let expected_bytes = seq_len * num_heads * head_dim * 2;
-        if q_bf16.len() != expected_bytes
-            || k_bf16.len() != expected_bytes
-            || v_bf16.len() != expected_bytes
-        {
-            return Err(Error::Config(format!(
-                "BF16 input size mismatch: expected {expected_bytes} bytes ([{seq_len}, {num_heads}, {head_dim}] bf16)"
-            )));
-        }
-
-        let nccl_world = if devices.len() > 1 {
-            Some(NcclWorld::new(devices)?)
-        } else {
-            None
-        };
-        let kernels = StrassenKernelOps::load(sidecar_path)?;
-        let row_bytes = num_heads * head_dim * 2;
-
-        let parent_telemetry = crate::v1::telemetry::current_scope();
-        let rank_outputs: Vec<Result<Vec<u8>>> = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(devices.len());
-            for (rank, &dev) in devices.iter().enumerate() {
-                let plan_ref = &plan;
-                let kernels_ref = &kernels;
-                let nccl_ref = nccl_world.as_ref();
-                let telemetry_ref = parent_telemetry.as_ref();
-                let start = plan.seq_offset(rank) * row_bytes;
-                let len = plan.seq_count(rank) * row_bytes;
-                let q_slice = &q_bf16[start..start + len];
-                let k_slice = &k_bf16[start..start + len];
-                let v_slice = &v_bf16[start..start + len];
-
-                handles.push(scope.spawn(move || -> Result<Vec<u8>> {
-                    let _telemetry_guard = telemetry_ref.map(crate::v1::telemetry::TelemetryScopeHandle::enter);
-                    let runtime = CudaBlockGraphRuntime::new_on_device(dev, 0)?;
-                    let stream = runtime.compute_stream_handle();
-                    let comm = match nccl_ref {
-                        Some(w) => Some(w.rank(rank)?),
-                        None => None,
-                    };
-                    let ws = UlyssesRankWorkspace::new(&runtime, plan_ref.clone(), rank, 2)?;
-                    ws.prepare_cudnn_sdpa_bf16(kernels_ref);
-                    let q_buf = runtime.alloc_buf(len)?;
-                    let k_buf = runtime.alloc_buf(len)?;
-                    let v_buf = runtime.alloc_buf(len)?;
-                    let o_buf = runtime.alloc_buf(len)?;
-
-                    q_buf.upload_sync(q_slice, stream)?;
-                    k_buf.upload_sync(k_slice, stream)?;
-                    v_buf.upload_sync(v_slice, stream)?;
-
-                    ws.ulysses_flash_sdpa_bf16(
-                        &runtime,
-                        comm.as_ref(),
-                        kernels_ref,
-                        q_buf.ptr(),
-                        k_buf.ptr(),
-                        v_buf.ptr(),
-                        o_buf.ptr(),
-                        scale,
-                    )?;
-                    runtime.sync_compute()?;
-
-                    let mut out = vec![0u8; len];
-                    o_buf.download_sync(&mut out, stream)?;
-                    Ok(out)
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .map_err(|_| Error::Kernel("Ulysses GPU worker thread panicked".to_owned()))?
-                })
-                .collect()
-        });
-
-        let mut gathered = Vec::with_capacity(expected_bytes);
-        for res in rank_outputs {
-            gathered.extend_from_slice(&res?);
-        }
-        Ok(gathered)
     }
 }
 

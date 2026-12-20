@@ -365,7 +365,7 @@ mod cuda_bench {
     use std::time::Instant;
 
     use strassen::internal::cuda_ffi::{CublasLt, CudaBlockGraphRuntime, DeviceBuf, StrassenKernelOps};
-    use strassen::internal::nccl_ffi::NcclWorld;
+    use strassen::internal::nccl_ffi::{NcclLib, NcclProcessRankComm};
     use strassen::internal::dist::gpu::UlyssesRankWorkspace;
     use strassen::internal::dist::{ParityStats, UlyssesPlan, f32_to_bf16};
 
@@ -501,13 +501,16 @@ mod cuda_bench {
         let plan = UlyssesPlan::new(world_size, cli.seq_len, cli.heads, cli.head_dim)
             .map_err(|e| e.to_string())?;
         let devices: Vec<i32> = (0..world_size).map(|i| i as i32).collect();
+        let phys_ranks: Vec<u32> = (0..world_size).map(|i| i as u32).collect();
 
-        let nccl_world = if world_size > 1 {
-            Some(NcclWorld::new(&devices).map_err(|e| e.to_string())?)
+        let (nccl_uid, nccl_version) = if world_size > 1 {
+            let lib = NcclLib::load().map_err(|e| e.to_string())?;
+            let uid = lib.get_unique_id().map_err(|e| e.to_string())?;
+            let version = lib.version().map_err(|e| e.to_string())?;
+            (Some(uid), Some(version))
         } else {
-            None
+            (None, None)
         };
-        let nccl_version = nccl_world.as_ref().map(NcclWorld::version);
         let kernels = StrassenKernelOps::load(sidecar_path).map_err(|e| e.to_string())?;
         let barrier = Barrier::new(world_size);
 
@@ -521,7 +524,7 @@ mod cuda_bench {
             for (rank, &dev) in devices.iter().enumerate() {
                 let plan_ref = &plan;
                 let kernels_ref = &kernels;
-                let nccl_ref = nccl_world.as_ref();
+                let phys_ranks_ref = &phys_ranks;
                 let barrier_ref = &barrier;
                 let x_start = plan.seq_offset(rank) * row_bytes;
                 let x_len = plan.seq_count(rank) * row_bytes;
@@ -533,8 +536,24 @@ mod cuda_bench {
                     runtime.make_current().map_err(|e| e.to_string())?;
                     let stream = runtime.compute_stream_handle();
                     let cublas = CublasLt::load().map_err(|e| e.to_string())?;
-                    let comm = match nccl_ref {
-                        Some(w) => Some(w.rank(rank).map_err(|e| e.to_string())?),
+                    let rank_comm = match nccl_uid {
+                        Some(uid) => {
+                            let c = NcclProcessRankComm::init_rank_with_physical_ranks(
+                                1,
+                                world_size,
+                                rank,
+                                dev,
+                                phys_ranks_ref.clone(),
+                                uid,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            c.warm_connect(Some(stream)).map_err(|e| e.to_string())?;
+                            Some(c)
+                        }
+                        None => None,
+                    };
+                    let comm = match rank_comm.as_ref() {
+                        Some(c) => Some(c.as_rank_comm().map_err(|e| e.to_string())?),
                         None => None,
                     };
 
