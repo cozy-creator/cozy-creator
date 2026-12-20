@@ -4188,7 +4188,9 @@ impl MinimaxH3Pipeline {
                     )?;
                 }
             }
-            Ok(())
+            check_completed_steps(
+                num_steps, &per_step_ms, &seq_len_per_step, &unique_slots_per_step,
+            )
         })();
 
         if let Err(err) = loop_res {
@@ -4270,6 +4272,27 @@ impl MinimaxH3Pipeline {
             graph_rebuilds,
         })
     }
+}
+
+/// Require an observation for each completed step, including after a clip release.
+/// Kernel memory admission and graph launch counting are separate concerns.
+pub(crate) fn check_completed_steps(
+    expected: usize,
+    elapsed_ms: &[f64],
+    sequence_lengths: &[usize],
+    timestep_slots: &[usize],
+) -> strassen::Result<()> {
+    if expected == 0 || elapsed_ms.len() != expected || sequence_lengths.len() != expected
+        || timestep_slots.len() != expected || sequence_lengths.contains(&0)
+        || elapsed_ms.iter().any(|ms| !ms.is_finite() || *ms < 0.0)
+        || timestep_slots.iter().any(|n| !(1..=4).contains(n))
+    {
+        return Err(strassen::Error::Schedule(format!(
+            "invalid H3 step observations for {expected} evaluations: {} timings, {} lengths, {} slots",
+            elapsed_ms.len(), sequence_lengths.len(), timestep_slots.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Output of [`MinimaxH3Pipeline::denoise_ref2va`].

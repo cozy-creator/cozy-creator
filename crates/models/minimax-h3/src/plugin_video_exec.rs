@@ -1047,6 +1047,7 @@ impl ModelSession for MinimaxH3FollowerSession {
 // ============================================================================
 
 struct SinkRunCallbacks<'a> {
+    report_steps: bool,
     sink: &'a mut dyn strassen_model::RunProgressSink,
     cancel: Arc<AtomicBool>,
     yield_gate: Option<Arc<StepYieldGate>>,
@@ -1062,7 +1063,9 @@ impl RunCallbacks for SinkRunCallbacks<'_> {
     }
 
     fn on_progress(&mut self, step: usize, total_steps: usize, sigma: f64) {
-        self.sink.on_progress(step, total_steps, Some(sigma));
+        if self.report_steps {
+            self.sink.on_progress(step, total_steps, Some(sigma));
+        }
     }
 }
 
@@ -1074,47 +1077,6 @@ impl H3ProgressCallback for SinkRunCallbacks<'_> {
         // disturbing `completed/total` steps or `step_ms` / `step_steady_ms` ETA math.
         self.sink.on_stage("denoising");
     }
-}
-
-struct WindowHeartbeatCallbacks<'a> {
-    sink: &'a mut dyn strassen_model::RunProgressSink,
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-}
-
-impl RunCallbacks for WindowHeartbeatCallbacks<'_> {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
-}
-
-impl H3ProgressCallback for WindowHeartbeatCallbacks<'_> {
-    fn on_block_progress(&mut self, _progress: H3BlockProgress) {
-        self.sink.on_stage("denoising");
-    }
-}
-
-struct FollowerCancelCallbacks {
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-}
-
-impl RunCallbacks for FollowerCancelCallbacks {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
 }
 
 // ============================================================================
@@ -2054,6 +2016,7 @@ fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
 /// Completed MiniMax-H3 video output returned by internal executors before emitting onto `RunCtx`.
 pub struct MinimaxH3ExecOutput {
     pub mp4_bytes: Vec<u8>,
+    pub has_audio: bool,
     pub width: u32,
     pub height: u32,
     pub num_frames: u32,
@@ -2072,6 +2035,39 @@ pub struct MinimaxH3ExecOutput {
     pub warnings: Vec<String>,
     pub upscale_resolution: Option<RegenerateResolution>,
     pub upscale_strength: Option<f64>,
+}
+
+fn check_mux(
+    summary: &strassen_media::mux::Mp4WriteSummary,
+    frames: usize,
+    audio: bool,
+) -> ModelResult<()> {
+    if frames == 0 || summary.frames_written != frames
+        || summary.has_audio != audio || (audio && summary.audio_samples_written == 0)
+    {
+        return Err(ModelError::Execution(format!(
+            "incomplete H3 mux: wrote {}/{} frames and {} audio samples (audio expected: {audio})",
+            summary.frames_written, frames, summary.audio_samples_written
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mux_checks_actual_frames_and_audio_before_publication() {
+    let mut written = strassen_media::mux::Mp4WriteSummary {
+        output_path: Default::default(),
+        frames_written: 362,
+        has_audio: true,
+        audio_samples_written: 480_000,
+    };
+    assert!(check_mux(&written, 362, true).is_ok());
+    assert!(check_mux(&written, 363, true).is_err());
+    written.audio_samples_written = 0;
+    assert!(check_mux(&written, 362, true).is_err());
+    written.has_audio = false;
+    assert!(check_mux(&written, 362, false).is_ok());
 }
 
 fn resolve_work_dir(ctx: &RunCtx<'_>) -> Result<(PathBuf, Option<tempfile::TempDir>)> {
@@ -3470,6 +3466,7 @@ pub fn execute_minimax_h3_on_session(
                 p0.engine().make_current()?;
                 p0.set_dist(Some(pg0));
                 let mut cb = SinkRunCallbacks {
+                    report_steps: true,
                     sink: sink_ref,
                     cancel: Arc::clone(&cancel_token),
                     yield_gate: yield_gate.clone(),
@@ -3528,10 +3525,9 @@ pub fn execute_minimax_h3_on_session(
                         let mut local_plan = (*shared_plan).clone();
                         let mut local_clips = (*shared_clips).clone();
                         let clips_opt = local_clips.releases().then_some(&mut local_clips);
-                        let mut cb = FollowerCancelCallbacks {
-                            cancel: Arc::clone(&follower_cancel),
-                            yield_gate: follower_yield.clone(),
-                        };
+                        let mut cb = strassen_model::denoise::follower_callbacks(
+                            Arc::clone(&follower_cancel), follower_yield.clone(),
+                        );
                         let denoise = f_guard.pipeline().denoise_ref2va(
                             &mut local_plan,
                             clips_opt,
@@ -3588,6 +3584,7 @@ pub fn execute_minimax_h3_on_session(
         } else {
             let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
             let mut cb = SinkRunCallbacks {
+                report_steps: true,
                 sink: sink_ref,
                 cancel: Arc::clone(&cancel_token),
                 yield_gate,
@@ -3893,9 +3890,10 @@ pub fn execute_minimax_h3_on_session(
     mp4_writer
         .push_audio_stereo_f32(audio_left_slice, audio_right_slice)
         .map_err(|e| ModelError::Execution(format!("Mp4StreamWriter::push_audio_stereo_f32: {e}")))?;
-    let _summary = mp4_writer
+    let summary = mp4_writer
         .finish()
         .map_err(|e| ModelError::Execution(format!("Mp4StreamWriter::finish failed: {e}")))?;
+    check_mux(&summary, delivered_video_frames as usize, true)?;
 
     let (final_mp4_path, final_out_num_frames) = if let Some(ref retake) = eff_req.retake
         && let Some(MediaSource::Staged(ref src_video)) = retake.source_video
@@ -4017,6 +4015,7 @@ pub fn execute_minimax_h3_on_session(
 
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
+        has_audio: summary.has_audio,
         width: out_width,
         height: out_height,
         num_frames: final_out_num_frames,
@@ -4046,6 +4045,7 @@ pub fn emit_minimax_h3_output(
     out: MinimaxH3ExecOutput,
 ) -> ModelResult<ModelOutput> {
     let mut video_fields = BTreeMap::new();
+    video_fields.insert("has_audio".into(), json!(out.has_audio));
     video_fields.insert("num_frames".into(), json!(out.num_frames));
     video_fields.insert("fps".into(), json!(out.fps));
     video_fields.insert("duration_s".into(), json!(out.duration_s));
@@ -4113,7 +4113,7 @@ pub fn emit_minimax_h3_output(
         out.height,
         f64::from(out.fps),
         out.num_frames,
-        true,
+        out.has_audio,
         Some(out.seed),
         Some(out.effective_prompt),
     )?;
@@ -4523,13 +4523,15 @@ pub fn execute_minimax_h3_upscale_on_session(
                     .push_audio_stereo_f32(l, r)
                     .map_err(|e| ModelError::Execution(format!("passthrough audio push: {e}")))?;
             }
-            let _ = mp4_writer
+            let summary = mp4_writer
                 .finish()
                 .map_err(|e| ModelError::Execution(format!("passthrough finish: {e}")))?;
+            check_mux(&summary, src.orig_frames, src.audio_stereo.is_some())?;
             fs::read(&passthrough_path).map_err(|e| ModelError::Execution(e.to_string()))?
         };
         return Ok(MinimaxH3ExecOutput {
             mp4_bytes,
+            has_audio: src.audio_stereo.is_some(),
             width: src.orig_width,
             height: src.orig_height,
             num_frames: src.orig_frames as u32,
@@ -4866,6 +4868,7 @@ pub fn execute_minimax_h3_upscale_on_session(
 
             let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
             let mut cbs = SinkRunCallbacks {
+                report_steps: true,
                 sink: sink_ref,
                 cancel: Arc::clone(&cancel_token),
                 yield_gate,
@@ -4916,7 +4919,8 @@ pub fn execute_minimax_h3_upscale_on_session(
                         .build_timestep_plan(&step_sched)
                         .map_err(|e| ModelError::InvalidInput(format!("window timestep_plan: {e}")))?;
                     let (_, sink_ref) = ctx.text_encoder_and_sink_mut();
-                    let mut win_cb = WindowHeartbeatCallbacks {
+                    let mut win_cb = SinkRunCallbacks {
+                        report_steps: false,
                         sink: sink_ref,
                         cancel: Arc::clone(&cancel_token),
                         yield_gate: yield_gate.clone(),
@@ -5024,9 +5028,10 @@ pub fn execute_minimax_h3_upscale_on_session(
             .push_audio_stereo_f32(left, right)
             .map_err(|e| ModelError::Execution(format!("upscale audio mux failed: {e}")))?;
     }
-    let _summary = mp4_writer
+    let summary = mp4_writer
         .finish()
         .map_err(|e| ModelError::Execution(format!("upscale Mp4StreamWriter::finish: {e}")))?;
+    check_mux(&summary, target_frames, src.audio_stereo.is_some())?;
     let mp4_bytes = fs::read(&out_mp4_path).map_err(|e| ModelError::Execution(e.to_string()))?;
     ctx.progress(1, 1);
 
@@ -5034,11 +5039,12 @@ pub fn execute_minimax_h3_upscale_on_session(
     let _ = interpolate_trilinear_f32;
     Ok(MinimaxH3ExecOutput {
         mp4_bytes,
+        has_audio: summary.has_audio,
         width: kept_w,
         height: kept_h,
-        num_frames: delivered.max(1) as u32,
+        num_frames: summary.frames_written as u32,
         fps: src.fps,
-        duration_s: (delivered.max(1) as f64) / f64::from(src.fps.max(1)),
+        duration_s: (summary.frames_written as f64) / f64::from(src.fps.max(1)),
         av_context_safetensors: None,
         av_context_provenance: None,
         effective_prompt,

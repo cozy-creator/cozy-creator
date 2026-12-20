@@ -4,7 +4,7 @@
 //! Architecture invariants:
 //! - Strictly `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`,
 //!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`, ZERO `cozy-runtime` dependency.
-//! - Single-declaration `#[derive(ModelInputs)]` flattening
+//! - Catalog input types from
 //!   [`cozy_model_catalog::models::minimax_h3_image::GenerateInput`], retiring `keep_unchanged`.
 //! - Live Qwen3-VL layer-50 (`l_out-49`) multimodal text+vision encoding via
 //!   [`strassen_model::TextEncoderService`], 6-step PDD flow-matching DiT
@@ -22,9 +22,11 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 
-use cozy_model_catalog::models::minimax_h3_image::{GenerateInput, SPEC as MINIMAX_H3_IMAGE_SPEC};
+use cozy_model_catalog::models::minimax_h3_image::{SPEC as MINIMAX_H3_IMAGE_SPEC};
 use cozy_model_catalog::shared::EditFrame as CatalogEditFrame;
 use cozy_plugin_spec::{
     ImageFormat, InputFieldSpec, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
@@ -35,10 +37,9 @@ use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, QuantPolicy}
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::model::RunCallbacks;
 use strassen::toolkit::plan::{DryRunTape, TapeOp};
 use strassen::weights::WeightLoader;
-use strassen::{DType, DenoiseGeometry, Error, QuantLane, StepYieldGate};
+use strassen::{DType, DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
@@ -50,7 +51,7 @@ use strassen_media::image::decode_image_file_rgb;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result as ModelResult, RunCtx, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage,
-    WarmSessionKeySpec, WeightSlots,
+    NormalizedModelPlugin, WarmSessionKeySpec, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -83,22 +84,7 @@ pub const TAP_H3_IMAGE_TEXT_HIDDEN: &str = "text.hidden";
 pub const TAP_H3_IMAGE_LATENT_FINAL: &str = "latent.final";
 pub const TAP_H3_IMAGE_OUTPUT: &str = "image";
 
-// ============================================================================
-// Temporary Compatibility Wrapper (`generate`)
-// ============================================================================
-
-/// Wire input contract for `minimax-h3-image/generate` (flattening catalog [`GenerateInput`],
-/// which accepts `prompt` as an alias for `instructions`).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MinimaxH3ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-}
+pub use cozy_model_catalog::models::minimax_h3_image::GenerateInput as MinimaxH3ImageInputs;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedImageReference {
@@ -153,84 +139,56 @@ impl NormalizedMinimaxH3ImageRequest {
     }
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
-fn parse_prompt_references(
-    prompt: PromptInput,
+pub(crate) fn parse_prompt_references(
+    mut prompt: PromptInput,
     max_pics: usize,
+    label: &str,
 ) -> ModelResult<(String, Vec<PreparedImageReference>, bool)> {
-    let text = prompt.text;
     if prompt.references.len() > max_pics {
         return Err(ModelError::InvalidInput(format!(
-            "minimax-h3-image accepts at most {max_pics} reference pictures (got {})",
-            prompt.references.len()
+            "{label} accepts at most {max_pics} reference pictures (got {})", prompt.references.len()
         )));
     }
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for pref in prompt.references {
-        let is_edit =
-            parse_role_is_edit(pref.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedImageReference {
-            media: pref.media,
-            is_edit,
-        });
-    }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
-    Ok((text, out, has_edit))
+    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    let pictures = prompt.references.into_iter().enumerate()
+        .map(|(index, r)| PreparedImageReference { media: r.media, is_edit: edit && index == 0 })
+        .collect();
+    Ok((prompt.text, pictures, edit))
 }
 
-fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditFrame>> {
-    let Some(f) = raw else {
-        return Ok(None);
-    };
-    let frame = EditFrame {
-        x: f.x,
-        y: f.y,
-        w: f.w,
-        h: f.h,
-    };
+pub(crate) fn decode_references(
+    references: &[PreparedImageReference],
+) -> ModelResult<(Vec<(u32, u32, Vec<u8>)>, Vec<BoundReferenceRecord>)> {
+    let mut images = Vec::with_capacity(references.len());
+    let mut bound = Vec::with_capacity(references.len());
+    for r in references {
+        images.push(decode_image_file_rgb(strassen_model::media::staged_image_path(&r.media)?)?);
+        let digest = r.media.resolved().and_then(|m| m.sha256.as_deref())
+            .map(|h| format!("sha256:{h}"))
+            .unwrap_or_else(|| r.media.id().to_owned());
+        bound.push(BoundReferenceRecord {
+            digest,
+            role: if r.is_edit { "edit" } else { "reference" }.to_owned(),
+        });
+    }
+    Ok((images, bound))
+}
+
+pub(crate) fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditFrame>> {
+    let Some(f) = raw else { return Ok(None) };
+    let frame = EditFrame { x: f.x, y: f.y, w: f.w, h: f.h };
     frame.validate().map_err(ModelError::InvalidInput)?;
     Ok(Some(frame))
 }
 
 fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
-    let MinimaxH3ImageInputsFields { catalog } = inputs.into_fields();
-
     let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
         instructions,
         aspect_ratio: aspect_ratio_opt,
         megapixels: megapixels_opt,
         seed: seed_opt,
         edit_frame: edit_frame_opt,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
     let canonical = MinimaxH3ImageConfig::canonical();
     let megapixels = match megapixels_opt {
@@ -260,7 +218,7 @@ fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinim
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     let (prompt_text, references, has_edit_target) =
-        parse_prompt_references(instructions, H3_IMAGE_MAX_PICTURES)?;
+        parse_prompt_references(instructions, H3_IMAGE_MAX_PICTURES, "minimax-h3-image")?;
 
     let edit_frame = convert_edit_frame(edit_frame_opt)?;
     let seed = seed_opt.unwrap_or(42);
@@ -576,45 +534,7 @@ impl ModelSession for MinimaxH3ImageFollowerSession {
     }
 }
 
-struct H3ImageProgressCallbacks<'a> {
-    sink: &'a mut dyn strassen_model::RunProgressSink,
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-    step_offset: usize,
-    total_steps: usize,
-}
-
-impl RunCallbacks for H3ImageProgressCallbacks<'_> {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, step: usize, _total_steps: usize, sigma: f64) {
-        self.sink
-            .on_progress(self.step_offset + step.max(1), self.total_steps, Some(sigma));
-    }
-}
-
-struct H3ImageFollowerCallbacks {
-    cancel: Arc<AtomicBool>,
-    yield_gate: Option<Arc<StepYieldGate>>,
-}
-
-impl RunCallbacks for H3ImageFollowerCallbacks {
-    fn cancel_token(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.cancel)
-    }
-
-    fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
-        self.yield_gate.clone()
-    }
-
-    fn on_progress(&mut self, _step: usize, _total_steps: usize, _sigma: f64) {}
-}
+use strassen_model::denoise::BatchProgress as H3ImageProgressCallbacks;
 
 // ============================================================================
 // MinimaxH3ImagePlugin Implementation
@@ -687,38 +607,7 @@ impl MinimaxH3ImagePlugin {
         let vae_grid = ratio * 2;
 
         // 1. Decode staged reference pictures upfront and apply explicit `edit_frame` if requested.
-        let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-        let mut bound_refs: Vec<BoundReferenceRecord> = Vec::with_capacity(req.references.len());
-        for r in &req.references {
-            let resolved = r.media.resolved().ok_or_else(|| {
-                ModelError::InvalidInput(format!(
-                    "minimax-h3-image reference `{}` was not resolved against StagedInputs",
-                    r.media.id()
-                ))
-            })?;
-            let path = resolved.path.as_deref().ok_or_else(|| {
-                ModelError::InvalidInput(format!(
-                    "minimax-h3-image reference `{}` has no local staged path",
-                    r.media.id()
-                ))
-            })?;
-            let (img_w, img_h, img_data) =
-                decode_image_file_rgb(path).map_err(ModelError::Media)?;
-            ref_decoded.push((img_w, img_h, img_data));
-            let digest = resolved
-                .sha256
-                .clone()
-                .map(|h| format!("sha256:{h}"))
-                .unwrap_or_else(|| r.media.id().to_owned());
-            bound_refs.push(BoundReferenceRecord {
-                digest,
-                role: if r.is_edit {
-                    "edit".to_owned()
-                } else {
-                    "reference".to_owned()
-                },
-            });
-        }
+        let (mut ref_decoded, bound_refs) = decode_references(&req.references)?;
 
         let picture1_dims = ref_decoded.first().map(|(w, h, _)| (*w, *h));
         let (pre_resolved_edit_canvas, outpaint_mask) =
@@ -1050,10 +939,9 @@ impl MinimaxH3ImagePlugin {
                                 }
                                 fs.pipeline.engine().make_current()?;
                                 fs.pipeline.set_dist(Some(Arc::clone(&pg)));
-                                let mut cb = H3ImageFollowerCallbacks {
-                                    cancel: Arc::clone(&cancel_run),
-                                    yield_gate: gate_run.clone(),
-                                };
+                                let mut cb = strassen_model::denoise::follower_callbacks(
+                                    Arc::clone(&cancel_run), gate_run.clone(),
+                                );
                                 let res = fs
                                     .pipeline
                                     .denoise_6step(
@@ -1382,12 +1270,7 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
                 self.spec().id
             )));
         }
-        if let Some(obj) = payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some("generate"), k)?;
-            }
-        }
-        let wire = MinimaxH3ImageInputs::from_wire_value(payload)?;
+        let wire = self.parse_inputs::<MinimaxH3ImageInputs>(payload)?;
         let req = normalize_inputs(wire)?;
 
         let mut features = req.summary_features();
@@ -1415,16 +1298,10 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
         };
 
         Ok(PreparedInvocation {
-            entrypoint: "generate".to_owned(),
-            request: Box::new(req),
             features,
             geometry,
-            adjustments: Vec::new(),
             text_pre_encode,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new("generate", req)
         })
     }
 
@@ -1433,14 +1310,7 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> ModelResult<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedMinimaxH3ImageRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "minimax-h3-image received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedMinimaxH3ImageRequest>()?;
         for r in &mut req.references {
             r.media.resolve("references", MediaKind::Image, staged)?;
         }
@@ -1452,15 +1322,7 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> ModelResult<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedMinimaxH3ImageRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "minimax-h3-image received mismatched prepared request type".into(),
-                )
-            })?;
-        self.run_normalized(ctx, req)
+        self.run_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {

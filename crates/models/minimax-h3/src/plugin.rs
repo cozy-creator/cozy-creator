@@ -9,11 +9,8 @@
 //!   from block-sparse Sol steps (`>= sol_dense_steps`, e.g., step 4 on 8-step PDD-8 Turbo) AND
 //!   encoding ordered [`RefSegmentMeta`] across Ref2VA / I2V / V2V / carry references so swapping
 //!   reference roles or order never aliases captured CUDA graphs.
-//! - Zero-overhead parity oracle [`TapRecorder`] hooks (`cr-420`) at `text.hidden`, `v.step0`,
-//!   `v.step4_sparse`, `latent.final`, `audio.latent.final`, `video.frames`, and `audio.wav`.
-//! - 3-stage `cr-415` memory planning ([`build_h3_dry_run_tape`] with
-//!   [`DynamicBound::RegimeTransition`] at step 4 + ordered ref-segment geometry ->
-//!   [`DevicePrepPlan`]).
+//! - Live session checks completed denoise observations and muxed frame counts.
+//!   The offline memory estimate does not verify device execution.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -1213,6 +1210,16 @@ pub const H3_PLUGIN_AUDIO_SAMPLE_RATE: u32 = H3_AUDIO_SAMPLING_RATE;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn completed_steps_reject_missing_observations_even_when_the_schedule_is_valid() {
+        let check = crate::runner::check_completed_steps;
+        assert!(check(2, &[1., 2.], &[128, 64], &[1, 4]).is_ok());
+        assert!(check(2, &[1.], &[128, 64], &[1, 4]).is_err());
+        assert!(check(2, &[1., 2.], &[128], &[1, 4]).is_err());
+        assert!(check(2, &[1., 2.], &[128, 64], &[1, 0]).is_err());
+        assert!(check(1, &[f64::NAN], &[128], &[1]).is_err());
+    }
+
     use std::sync::Arc;
 
     use cozy_plugin_spec::{MediaKind, ModelInputs, ResolvedStagedMedia, StagedInputs};
