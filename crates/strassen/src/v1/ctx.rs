@@ -804,6 +804,23 @@ impl StepCtx {
         Tensor::from_persistent(handle, shape, dtype)
     }
 
+    /// Allocate persistent storage initialized to all zero bits. On CUDA,
+    /// order the clear on the compute stream before any kernel can read it.
+    pub fn alloc_persistent_zeroed(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
+        let tensor = self.alloc_persistent(shape, dtype)?;
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() && tensor.byte_len() != 0 {
+            let cuda = self.engine.cuda_inner()?;
+            cuda.memset_d8_async(cuda.resolve_va(&tensor)?, 0, tensor.byte_len())?;
+        }
+        #[cfg(feature = "metal")]
+        if self.engine.is_metal() && tensor.byte_len() != 0 {
+            self.engine.upload_into_persistent(&tensor, &vec![0; tensor.byte_len()])?;
+        }
+        // CPU persistent storage is already zeroed by alloc_persistent_backing.
+        Ok(tensor)
+    }
+
     /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {

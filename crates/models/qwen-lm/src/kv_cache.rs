@@ -663,8 +663,10 @@ impl DeviceKvCache {
                 spec.physical_capacity,
                 spec.row_storage_elems,
             ];
-            let k = ctx.alloc_persistent(shape, storage_dt)?;
-            let v = ctx.alloc_persistent(shape, storage_dt)?;
+            // Flash attention reads whole 128-row tiles. A zero probability
+            // multiplied by a NaN in an unwritten, recycled V row is still NaN.
+            let k = ctx.alloc_persistent_zeroed(shape, storage_dt)?;
+            let v = ctx.alloc_persistent_zeroed(shape, storage_dt)?;
             let k_id = persistent_id_of(&k)?;
             let v_id = persistent_id_of(&v)?;
             fp = fnv_mix_u64(fp, k_id);
