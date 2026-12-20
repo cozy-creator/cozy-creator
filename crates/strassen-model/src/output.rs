@@ -31,10 +31,7 @@ fn tap_image(
     taps: ImageTaps,
 ) {
     if ctx.tap_enabled() && (taps == ImageTaps::Every || ctx.emitted_images().len() == 1) {
-        let values = pixels
-            .iter()
-            .map(|&b| f32::from(b) / 255.)
-            .collect::<Vec<_>>();
+        let values: Vec<_> = pixels.iter().map(|&b| f32::from(b) / 255.).collect();
         let shape = vec![h as usize, w as usize, channels];
         ctx.tap_f32("image", None, shape, &values);
         let rgb = if channels == 4 {
@@ -262,10 +259,9 @@ mod tests {
         let report = ctx.oracle_report("test", "bf16", 42);
         assert_eq!(report.taps.len(), 1);
         assert_eq!(report.decoded_rgb, Some(vec![1, 2, 3]));
-        let next = [7, 8, 9, 255];
         emit_rgba8_image_with_taps(
             &mut ctx,
-            &next,
+            &[7, 8, 9, 255],
             1,
             1,
             ImageFormat::Png,
