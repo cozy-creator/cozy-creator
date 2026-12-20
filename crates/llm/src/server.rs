@@ -2197,7 +2197,9 @@ impl ExecutorServer {
             | Command::SuspendGang(_)
             | Command::YieldLenderVram(_)
             | Command::RestoreLender(_)
-            | Command::ResumeGang(_) => Ok(None),
+            | Command::ResumeGang(_)
+            | Command::AttachSharedWeightSlab(_)
+            | Command::DetachSharedWeightSlab(_) => Ok(None),
             Command::ForgetProject(_) => Ok(Some(json!({
                 "reply": "forget_project",
                 "ok": true,

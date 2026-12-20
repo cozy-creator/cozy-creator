@@ -6,5 +6,8 @@ pub mod host_budget;
 
 #[allow(unused_imports)]
 pub(crate) use self::allocation::*;
-pub use self::host_budget::HostRamBudget;
+pub use self::host_budget::{
+    HostMemoryBudget, HostRamBudget, SharedHostPoolError, SharedHostWeightPool, SharedSlabLease,
+    SharedWeightSlabEntry,
+};
 pub use executor_api::{JobId, ScopeId};

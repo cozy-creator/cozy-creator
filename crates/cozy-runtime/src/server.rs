@@ -2977,7 +2977,22 @@ impl ExecutorSession {
                 );
                 Ok(None)
             }
+            Command::AttachSharedWeightSlab(cmd) => Ok(Some(self.on_attach_shared_weight_slab(cmd))),
+            Command::DetachSharedWeightSlab(cmd) => Ok(Some(self.on_detach_shared_weight_slab(cmd))),
         }
+    }
+
+    fn on_attach_shared_weight_slab(&mut self, cmd: executor_api::AttachSharedWeightSlab) -> Frame {
+        let inc = self.worker_state.worker_incarnation();
+        if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc { return refusal("attach_shared_weight_slab", "stale_worker_incarnation", &format!("expected {inc}, got {}", cmd.worker_incarnation)); }
+        if self.worker_state.shared_slabs().get_slab(&cmd.slab_id).is_some() { return Frame { reply: "attach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }; }
+        refusal("attach_shared_weight_slab", "slab_fd_unavailable", "requires LocalStream fd")
+    }
+    fn on_detach_shared_weight_slab(&mut self, cmd: executor_api::DetachSharedWeightSlab) -> Frame {
+        let inc = self.worker_state.worker_incarnation();
+        if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc { return refusal("detach_shared_weight_slab", "stale_worker_incarnation", &format!("expected {inc}, got {}", cmd.worker_incarnation)); }
+        let _ = self.worker_state.shared_slabs().detach_slab(&cmd.slab_id);
+        Frame { reply: "detach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
     }
 
     fn on_mint_nccl_unique_id(&mut self, cmd: executor_api::MintNcclUniqueId) -> Frame {
@@ -2993,12 +3008,14 @@ impl ExecutorSession {
                 ),
             );
         }
-        match self.worker_state.mint_nccl_unique_id(cmd.comm_generation) {
+        let comm_id = cmd.effective_comm_id();
+        match self.worker_state.mint_nccl_unique_id(comm_id) {
             Ok(unique_id_b64) => Frame {
                 event: Some(Event::NcclUniqueIdMinted),
                 reply: "mint_nccl_unique_id".into(),
                 ok: true,
                 quiescent: true,
+                comm_id,
                 gang_gpus: cmd.gang_gpus,
                 comm_generation: cmd.comm_generation,
                 nccl_unique_id_b64: unique_id_b64,
@@ -3026,11 +3043,14 @@ impl ExecutorSession {
                 ),
             );
         }
-        match self.worker_state.init_nccl_comm(
-            cmd.gang_gpus.clone(),
+        let comm_id = cmd.effective_comm_id();
+        match self.worker_state.init_nccl_comm_with_ranks(
+            comm_id,
             cmd.comm_generation,
-            cmd.rank,
-            cmd.world_size,
+            cmd.gang_gpus.clone(),
+            cmd.rank as usize,
+            cmd.world_size as usize,
+            cmd.ordered_physical_ranks,
             &cmd.unique_id_b64,
         ) {
             Ok(nccl_comm_bytes) => Frame {
@@ -3038,6 +3058,7 @@ impl ExecutorSession {
                 reply: "init_nccl_comm".into(),
                 ok: true,
                 quiescent: true,
+                comm_id,
                 gang_gpus: cmd.gang_gpus,
                 comm_generation: cmd.comm_generation,
                 nccl_comm_bytes,
@@ -3055,14 +3076,16 @@ impl ExecutorSession {
     fn on_abort_nccl_comm(&mut self, cmd: executor_api::AbortNcclComm) -> Frame {
         let gpu = self.worker_state.gpu_uuid();
         let inc = self.worker_state.worker_incarnation();
+        let comm_id = cmd.effective_comm_id();
         let _ = self
             .worker_state
-            .abort_nccl_comm(cmd.comm_generation, &cmd.reason);
+            .abort_nccl_comm_by_id(comm_id, cmd.comm_generation, &cmd.reason);
         Frame {
             event: Some(Event::NcclCommAborted),
             reply: "abort_nccl_comm".into(),
             ok: true,
             quiescent: true,
+            comm_id,
             gang_gpus: cmd.gang_gpus,
             comm_generation: cmd.comm_generation,
             hello: executor_api::Hello {
@@ -6136,12 +6159,15 @@ impl ExecutorSession {
             self.enforce_host_ram_budget_excluding(exclude);
         }
         if let Some(ref boot) = invoke.nccl_bootstrap {
-            if !self.worker_state.has_nccl_comm(boot.comm_generation) {
-                if let Err(err) = self.worker_state.init_nccl_comm(
-                    boot.gang_gpus.clone(),
+            let comm_id = boot.effective_comm_id();
+            if !self.worker_state.has_nccl_comm(comm_id) {
+                if let Err(err) = self.worker_state.init_nccl_comm_with_ranks(
+                    comm_id,
                     boot.comm_generation,
-                    boot.rank,
-                    boot.world_size,
+                    boot.gang_gpus.clone(),
+                    boot.rank as usize,
+                    boot.world_size as usize,
+                    boot.ordered_physical_ranks.clone(),
                     &boot.unique_id_b64,
                 ) {
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
@@ -10181,9 +10207,11 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
     session: &mut ExecutorSession,
     demux: Arc<AnswerDemux>,
     yield_sink: Option<Arc<dyn FrameSink>>,
+    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
 ) -> Result<()> {
     enum ReaderMsg {
         Command(Command),
+        Reply(Frame),
         CancelCleanup(String),
         DecodeError(String),
         Eof,
@@ -10238,11 +10266,13 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     || abort.worker_incarnation
                                         == reader_worker_state.worker_incarnation()
                                 {
+                                    let comm_id = abort.effective_comm_id();
                                     let _ = reader_worker_state
-                                        .abort_nccl_comm(abort.comm_generation, &abort.reason);
+                                        .abort_nccl_comm_by_id(comm_id, abort.comm_generation, &abort.reason);
                                     if let Some(ref sink) = yield_sink {
                                         let frame = Frame {
                                             event: Some(Event::NcclCommAborted),
+                                            comm_id,
                                             comm_generation: abort.comm_generation,
                                             gang_gpus: abort.gang_gpus,
                                             hello: executor_api::Hello {
@@ -10258,6 +10288,21 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                         }
                                     }
                                 }
+                            }
+                            Ok(Command::AttachSharedWeightSlab(cmd)) if recv_slab.is_some() => {
+                                let inc = reader_worker_state.worker_incarnation();
+                                let frame = match (recv_slab.unwrap())(&reader) {
+                                    Ok(_) if cmd.worker_incarnation != 0 && cmd.worker_incarnation != inc =>
+                                        refusal("attach_shared_weight_slab", "stale_worker_incarnation", &format!("expected {inc}, got {}", cmd.worker_incarnation)),
+                                    Ok(slab) if cmd.byte_len != 0 && slab.len() as u64 != cmd.byte_len =>
+                                        refusal("attach_shared_weight_slab", "slab_length_mismatch", &format!("{} != {}", slab.len(), cmd.byte_len)),
+                                    Ok(slab) => {
+                                        reader_worker_state.shared_slabs().attach_slab(cmd.slab_id.clone(), cmd.digest, slab);
+                                        Frame { reply: "attach_shared_weight_slab".into(), ok: true, quiescent: true, slab_id: cmd.slab_id, ..Frame::default() }
+                                    }
+                                    Err(err) => refusal("attach_shared_weight_slab", "slab_recv_failed", &err),
+                                };
+                                if tx.send(ReaderMsg::Reply(frame)).is_err() { break; }
                             }
                             Ok(Command::SuspendGang(cmd)) => {
                                 yield_reg.suspend_gang(
@@ -10344,6 +10389,10 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                     break;
                 }
             },
+            ReaderMsg::Reply(frame) => {
+                if let Err(err) = write_frame(&mut *writer, &frame) { result = Err(Error::Io(err)); break; }
+                let _ = writer.flush();
+            }
             ReaderMsg::CancelCleanup(request_id) => {
                 session.on_cancel_cleanup(&request_id);
             }
@@ -10380,7 +10429,7 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
     session.set_answer_receiver(answer_rx);
     let demux = Arc::new(AnswerDemux::new(Some(answer_tx)));
-    serve_stream_split_impl(reader, writer, session, demux, None)
+    serve_stream_split_impl(reader, writer, session, demux, None, None)
 }
 
 /// Run the `executor-api` frame loop with an owned writer and dedicated IPC reader thread,
@@ -10388,9 +10437,12 @@ pub fn serve_stream_split<R: Read + Send + 'static, W: Write + Send>(
 /// `Checkpoint` (and relayed from companion `cozy-llama`) while keeping `Command::Cancel` and
 /// `Command::Prewarm` responsive out-of-band.
 pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'static>(
-    reader: R,
-    writer: W,
-    session: &mut ExecutorSession,
+    reader: R, writer: W, session: &mut ExecutorSession,
+) -> Result<()> { serve_stream_split_owned_with_slabs(reader, writer, session, None) }
+
+fn serve_stream_split_owned_with_slabs<R: Read + Send + 'static, W: Write + Send + 'static>(
+    reader: R, writer: W, session: &mut ExecutorSession,
+    recv_slab: Option<fn(&R) -> std::result::Result<platform::shm::SharedSlabRo, String>>,
 ) -> Result<()> {
     let mut shared_writer = SharedWriter::new(writer);
     let (answer_tx, answer_rx) = mpsc::channel::<Answer>();
@@ -10410,7 +10462,7 @@ pub fn serve_stream_split_owned<R: Read + Send + 'static, W: Write + Send + 'sta
     session.set_stage_memo_ipc(Some(stage_memo_ipc));
     let _fetcher_guard = session.active_fetcher.scoped(ipc_fetcher);
     let yield_sink = shared_writer.frame_sink();
-    let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink));
+    let res = serve_stream_split_impl(reader, &mut shared_writer, session, demux, Some(yield_sink), recv_slab);
     session.set_stage_memo_ipc(None);
     res
 }
@@ -10430,7 +10482,7 @@ pub fn serve_ipc_stream_with_session(
 ) -> Result<()> {
     let reader = stream.try_clone()?;
     let shutdown_handle = stream.try_clone().ok();
-    let res = serve_stream_split_owned(reader, stream, &mut session);
+    let res = serve_stream_split_owned_with_slabs(reader, stream, &mut session, Some(|s: &LocalStream| platform::shm::recv_slab_fd(s).map_err(|e| e.to_string())));
     if (res.is_err() || session.is_cuda_poisoned())
         && let Some(handle) = shutdown_handle
     {

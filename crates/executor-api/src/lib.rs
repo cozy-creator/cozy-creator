@@ -180,13 +180,20 @@ pub struct GangControlStamp {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NcclBootstrap {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub comm_id: u64,
     pub comm_generation: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gang_gpus: Vec<PhysicalGpuId>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ordered_physical_ranks: Vec<u32>,
     pub rank: u32,
     pub world_size: u32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub unique_id_b64: String,
+}
+impl NcclBootstrap {
+    pub fn effective_comm_id(&self) -> u64 { if self.comm_id != 0 { self.comm_id } else { self.comm_generation } }
 }
 
 /// Sub-step execution heartbeat emitted during slow low-VRAM block/tile streaming (`cl-1443`) so
@@ -278,11 +285,16 @@ pub enum Command {
     /// Step 7 of the 8-step protocol (`cl-1445`): sent to EVERY rank in the gang ONLY after
     /// `Event::LenderRestored { ok: true }` commits the round, resuming denoising at `step_idx + 1`.
     ResumeGang(ResumeGang),
+    /// Attach an Engine-owned read-only shared host weight slab (`tfs-316`, `cl-1443`).
+    /// The OS slab handle/fd immediately follows this frame via `platform::shm::send_slab_fd`.
+    AttachSharedWeightSlab(AttachSharedWeightSlab),
+    /// Detach a previously attached read-only shared host weight slab (`tfs-316`, `cl-1443`).
+    DetachSharedWeightSlab(DetachSharedWeightSlab),
 }
 
 impl Command {
     /// Every `cmd` Engine sends.
-    pub const NAMES: [&'static str; 18] = [
+    pub const NAMES: [&'static str; 20] = [
         "hello",
         "start",
         "load",
@@ -301,6 +313,8 @@ impl Command {
         "yield_lender_vram",
         "restore_lender",
         "resume_gang",
+        "attach_shared_weight_slab",
+        "detach_shared_weight_slab",
     ];
 
     /// One command from its wire bytes. An unknown member is ignored and a missing one takes its
@@ -330,6 +344,8 @@ impl Command {
             "yield_lender_vram" => Command::YieldLenderVram(one(fields)?),
             "restore_lender" => Command::RestoreLender(one(fields)?),
             "resume_gang" => Command::ResumeGang(one(fields)?),
+            "attach_shared_weight_slab" => Command::AttachSharedWeightSlab(one(fields)?),
+            "detach_shared_weight_slab" => Command::DetachSharedWeightSlab(one(fields)?),
             other => return Err(format!("unknown command `{other}`")),
         })
     }
@@ -355,6 +371,8 @@ impl Command {
             Self::YieldLenderVram(_) => "yield_lender_vram",
             Self::RestoreLender(_) => "restore_lender",
             Self::ResumeGang(_) => "resume_gang",
+            Self::AttachSharedWeightSlab(_) => "attach_shared_weight_slab",
+            Self::DetachSharedWeightSlab(_) => "detach_shared_weight_slab",
         }
     }
 }
@@ -533,9 +551,14 @@ pub struct Cancel {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MintNcclUniqueId {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub comm_id: u64,
     pub gang_gpus: Vec<PhysicalGpuId>,
     pub comm_generation: u64,
     pub worker_incarnation: u64,
+}
+impl MintNcclUniqueId {
+    pub fn effective_comm_id(&self) -> u64 { if self.comm_id != 0 { self.comm_id } else { self.comm_generation } }
 }
 
 /// Initialize and warm-connect an independent per-gang NCCL communicator on this rank
@@ -543,23 +566,55 @@ pub struct MintNcclUniqueId {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InitNcclComm {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub comm_id: u64,
     pub gang_gpus: Vec<PhysicalGpuId>,
     pub comm_generation: u64,
     pub rank: u32,
     pub world_size: u32,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ordered_physical_ranks: Vec<u32>,
     pub unique_id_b64: String,
     pub worker_incarnation: u64,
+}
+impl InitNcclComm {
+    pub fn effective_comm_id(&self) -> u64 { if self.comm_id != 0 { self.comm_id } else { self.comm_generation } }
 }
 
 /// Abort and destroy an affected NCCL communicator after peer loss/fault (`cl-1444`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AbortNcclComm {
+    #[serde(skip_serializing_if = "is_zero")]
+    pub comm_id: u64,
     pub gang_gpus: Vec<PhysicalGpuId>,
     pub comm_generation: u64,
     pub worker_incarnation: u64,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reason: String,
+}
+impl AbortNcclComm {
+    pub fn effective_comm_id(&self) -> u64 { if self.comm_id != 0 { self.comm_id } else { self.comm_generation } }
+}
+
+/// Attach an Engine-owned read-only shared host weight slab (`tfs-316`, `cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachSharedWeightSlab {
+    pub slab_id: String,
+    pub digest: String,
+    pub byte_len: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub worker_incarnation: u64,
+}
+
+/// Detach a previously attached read-only shared host weight slab (`tfs-316`, `cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DetachSharedWeightSlab {
+    pub slab_id: String,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub worker_incarnation: u64,
 }
 
 /// Step 1 of the 8-step cross-process gang preemption protocol (`cl-1445`): stop every rank at
@@ -1298,6 +1353,8 @@ pub struct Frame {
     pub registration_valid: Option<bool>,
     /// `Event::NcclUniqueIdMinted` / `NcclCommReady` / `NcclCommAborted`: communicator identity.
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub comm_id: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub comm_generation: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gang_gpus: Vec<PhysicalGpuId>,
@@ -1305,6 +1362,9 @@ pub struct Frame {
     pub nccl_unique_id_b64: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub nccl_comm_bytes: u64,
+    /// `attach_shared_weight_slab` / `detach_shared_weight_slab` reply slab identifier (`tfs-316`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub slab_id: String,
     /// `Event::ResidencyReport`: authoritative per-GPU residency & VRAM/host-RAM snapshot.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gpu_residency: Vec<GpuResidency>,
@@ -2032,45 +2092,27 @@ mod tests {
         }
 
         let gang = vec![PhysicalGpuId::new("GPU-1"), PhysicalGpuId::new("GPU-2")];
-        let mint = Command::MintNcclUniqueId(MintNcclUniqueId {
-            gang_gpus: gang.clone(),
-            comm_generation: 7,
-            worker_incarnation: 3,
-        });
+        let mint = Command::MintNcclUniqueId(MintNcclUniqueId { comm_id: 91, gang_gpus: gang.clone(), comm_generation: 7, worker_incarnation: 3 });
         assert_eq!(mint.name(), "mint_nccl_unique_id");
         assert!(Command::NAMES.contains(&"mint_nccl_unique_id"));
-        let mint_dec = Command::decode(&serde_json::to_vec(&mint).unwrap()).unwrap();
-        assert!(matches!(
-            mint_dec,
-            Command::MintNcclUniqueId(m) if m.comm_generation == 7 && m.worker_incarnation == 3 && m.gang_gpus == gang
-        ));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&mint).unwrap()).unwrap(), Command::MintNcclUniqueId(m) if m.comm_id == 91 && m.effective_comm_id() == 91 && m.comm_generation == 7 && m.worker_incarnation == 3 && m.gang_gpus == gang));
 
-        let init = Command::InitNcclComm(InitNcclComm {
-            gang_gpus: gang.clone(),
-            comm_generation: 7,
-            rank: 1,
-            world_size: 2,
-            unique_id_b64: "AAAA".into(),
-            worker_incarnation: 4,
-        });
+        let init = Command::InitNcclComm(InitNcclComm { comm_id: 91, gang_gpus: gang.clone(), comm_generation: 7, rank: 1, world_size: 2, ordered_physical_ranks: vec![1, 2], unique_id_b64: "AAAA".into(), worker_incarnation: 4 });
         assert_eq!(init.name(), "init_nccl_comm");
-        let init_dec = Command::decode(&serde_json::to_vec(&init).unwrap()).unwrap();
-        assert!(matches!(
-            init_dec,
-            Command::InitNcclComm(i) if i.rank == 1 && i.world_size == 2 && i.unique_id_b64 == "AAAA"
-        ));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&init).unwrap()).unwrap(), Command::InitNcclComm(i) if i.comm_id == 91 && i.rank == 1 && i.world_size == 2 && i.ordered_physical_ranks == vec![1, 2] && i.unique_id_b64 == "AAAA"));
 
-        let abort = Command::AbortNcclComm(AbortNcclComm {
-            gang_gpus: gang.clone(),
-            comm_generation: 7,
-            worker_incarnation: 4,
-            reason: "peer_eof".into(),
-        });
+        let abort = Command::AbortNcclComm(AbortNcclComm { comm_id: 91, gang_gpus: gang.clone(), comm_generation: 7, worker_incarnation: 4, reason: "peer_eof".into() });
         assert_eq!(abort.name(), "abort_nccl_comm");
-        assert!(matches!(
-            Command::decode(&serde_json::to_vec(&abort).unwrap()).unwrap(),
-            Command::AbortNcclComm(a) if a.comm_generation == 7 && a.reason == "peer_eof"
-        ));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&abort).unwrap()).unwrap(), Command::AbortNcclComm(a) if a.comm_id == 91 && a.comm_generation == 7 && a.reason == "peer_eof"));
+
+        let attach = Command::AttachSharedWeightSlab(AttachSharedWeightSlab { slab_id: "slab-0".into(), digest: "sha256:deadbeef".into(), byte_len: 4 << 20, worker_incarnation: 4 });
+        assert_eq!(attach.name(), "attach_shared_weight_slab");
+        assert!(Command::NAMES.contains(&"attach_shared_weight_slab"));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&attach).unwrap()).unwrap(), Command::AttachSharedWeightSlab(s) if s.slab_id == "slab-0" && s.digest == "sha256:deadbeef" && s.byte_len == (4 << 20)));
+        let detach = Command::DetachSharedWeightSlab(DetachSharedWeightSlab { slab_id: "slab-0".into(), worker_incarnation: 4 });
+        assert_eq!(detach.name(), "detach_shared_weight_slab");
+        assert!(Command::NAMES.contains(&"detach_shared_weight_slab"));
+        assert!(matches!(Command::decode(&serde_json::to_vec(&detach).unwrap()).unwrap(), Command::DetachSharedWeightSlab(s) if s.slab_id == "slab-0" && s.worker_incarnation == 4));
 
         let stamp = GangControlStamp {
             job_id: JobId(42),
