@@ -277,12 +277,6 @@ impl DitArchitecture for PH3ImageModel {
         self.inner_video_model().block_groups()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tokens = geom.total_sequence_tokens(PH3_IMAGE_GRID) + self.config.dummy_audio_rows();
-        self.inner_video_model()
-            .estimate_activation_bytes_for_tokens(geom.batch, tokens)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

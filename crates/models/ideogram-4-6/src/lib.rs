@@ -69,8 +69,7 @@ pub use pipeline::{
 };
 pub use plugin::{
     IDEOGRAM46_DEFAULT_MEGAPIXELS, Ideogram46NoiseSource, Ideogram46Plugin, Ideogram46Session,
-    default_guidance, default_steps, ideogram46_activation_headroom_bytes,
-    ideogram46_text_encode_request, resolve_ideogram_4_6_size,
+    default_guidance, default_steps, ideogram46_text_encode_request, resolve_ideogram_4_6_size,
 };
 pub use snapback::{
     SNAPBACK_DEFAULT_BLUR, SNAPBACK_DEFAULT_CHANGE_THR, SNAPBACK_DEFAULT_FEATHER, SnapbackParams,

@@ -1469,6 +1469,11 @@ impl ModelPlugin for Flux2Plugin {
             .or_else(|| weights.checkpoint("model"))
             .and_then(|ck| ck.component("transformer").ok())
             .and_then(|c| Flux2Config::from_component(c).ok())
+            .or_else(|| {
+                weights
+                    .resource::<Flux2Config>("transformer_config")
+                    .map(|c| (*c).clone())
+            })
             .unwrap_or_else(Flux2Config::klein_9b);
         let loader = strassen_model::dry_run_weight_loader(
             ctx.engine(),

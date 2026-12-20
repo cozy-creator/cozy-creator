@@ -577,10 +577,23 @@ pub mod gpu {
 
             let act_geom = strassen::DenoiseGeometry::image(width.max(1024), height.max(1024))
                 .with_text_tokens(txt_tokens as u32);
-            let act_est = strassen::DitArchitecture::estimate_activation_bytes(
-                &Flux2Model::new(model_cfg.clone()),
+            let mut dry_slots = strassen_model::WeightSlots::new();
+            dry_slots.insert_resource("transformer_config", Arc::new(model_cfg.clone()));
+            let act_tape = <crate::Flux2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+                &crate::Flux2Plugin::new(),
+                engine.arch(),
+                1,
+                0,
                 &act_geom,
-            );
+                &dry_slots,
+            )
+            .map_err(|e| Error::Config(format!("FLUX.2 dry-run tape failed: {e}")))?;
+            let act_est = strassen::plan::DevicePrepPlan::prepare(
+                &act_tape,
+                &strassen::plan::OfflineUnknownResolver,
+                1,
+            )
+            .working_activation_bytes();
             let loader = loader.with_vram_budget(engine.vram_budget_bytes(), act_est);
             let transformer = Flux2Transformer::load(model_cfg.clone(), &loader)?;
             let weight_lane = transformer.manifest.dominant_lane();

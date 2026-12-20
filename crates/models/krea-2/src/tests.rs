@@ -181,7 +181,22 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     assert_eq!(spec.block_index, 0);
     assert_eq!(spec.name, "transformer_blocks.0");
     assert!(spec.region_bytes > 0);
-    assert!(inferred.estimate_activation_bytes(&geom) > 0);
+    let tape = <crate::Krea2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &crate::Krea2Plugin::new(),
+        SmArch::Sm89,
+        1,
+        0,
+        &geom,
+        &strassen_model::WeightSlots::new(),
+    )
+    .expect("krea2 dry-run tape");
+    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
+    assert!(act_bytes > 0);
     assert!(inferred.pinned_bf16_bytes() > 0);
 
     // Non-Krea component must not match `looks_like_krea2_component`.

@@ -2316,12 +2316,6 @@ impl DitArchitecture for Flux2Model {
         self.weight_manifest().to_block_group_specs()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        strassen_model::dry_run_activation_bytes("flux2", |ctx, wl| {
-            Ok(Flux2Transformer::dry_run_step(&self.config, ctx, geom, wl)?)
-        })
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

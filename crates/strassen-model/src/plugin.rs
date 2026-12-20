@@ -269,28 +269,6 @@ pub fn record_dry_run_tape(
     Ok(engine.finish_dry_run_tape()?)
 }
 
-/// Record one values-free synthetic [`Engine::dry_run`] step and return its 2 MiB-aligned
-/// `activation_peak_bytes + dynamic_bound_peak_bytes + persistent_state_bytes` (`cr-415`).
-pub fn dry_run_activation_bytes(
-    label: &str,
-    f: impl FnOnce(&mut StepCtx, &WeightLoader) -> Result<()>,
-) -> u64 {
-    let tape = record_dry_run_tape(label, SmArch::Sm89, 1, 0, |ctx| {
-        let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
-            .with_vram_budget(u64::MAX, 0);
-        f(ctx, &loader)
-    })
-    .unwrap_or_else(|err| panic!("{label} Engine::dry_run step failed: {err}"));
-    let plan = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    );
-    plan.activation_peak_bytes
-        .saturating_add(plan.dynamic_bound_peak_bytes)
-        .saturating_add(plan.persistent_state_bytes)
-}
-
 /// Strongly-typed model execution contract implemented by every migrated model crate.
 pub trait ModelPlugin: Send + Sync {
     /// Single-source-of-truth `#[derive(ModelInputs)]` schema type for the primary entrypoint.

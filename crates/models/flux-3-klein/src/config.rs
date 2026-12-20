@@ -820,12 +820,6 @@ impl DitArchitecture for Flux3KleinModel {
         Flux3KleinModel::block_groups(self)
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        strassen_model::dry_run_activation_bytes("flux3-klein", |ctx, wl| {
-            Ok(Flux3Transformer2DModel::dry_run_step(&self.config, ctx, geom, wl)?)
-        })
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

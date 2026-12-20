@@ -298,7 +298,22 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
     let spec0 = model.block_graph_spec(0, &geom, QuantLane::Bf16);
     assert_eq!(spec0.name, "blocks.0");
     assert!(!spec0.ops.is_empty());
-    assert!(model.estimate_activation_bytes(&geom) >= 64 * 1024 * 1024);
+    let tape = <crate::RelayVsrPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+        &crate::RelayVsrPlugin::new(),
+        SmArch::Sm89,
+        1,
+        0,
+        &geom,
+        &strassen_model::WeightSlots::new(),
+    )
+    .expect("relayvsr dry-run tape");
+    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
+    assert!(act_bytes >= 64 * 1024 * 1024);
 }
 
 #[test]

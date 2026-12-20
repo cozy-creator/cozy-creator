@@ -926,22 +926,6 @@ impl DitArchitecture for AnimaModel {
         self.config.block_groups()
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let tape = build_anima_step_tape(
-            &self.config,
-            geom.batch.max(1),
-            geom.height,
-            geom.width,
-            geom.text_tokens,
-            ANIMA_DEFAULT_CFG_INTERVAL_START,
-            ANIMA_DEFAULT_STEPS,
-        );
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        plan.activation_peak_bytes
-            .saturating_add(plan.dynamic_bound_peak_bytes)
-            .saturating_add(plan.persistent_state_bytes)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

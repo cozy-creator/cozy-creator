@@ -562,14 +562,6 @@ impl DitArchitecture for Kandinsky6SRModel {
         groups
     }
 
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let lat_frames = ((geom.frames.max(5) - 1) / KANDINSKY6_SR_VAE_TEMPORAL_STRIDE + 1) as u64;
-        // Per-tile max trained token grid is 32 x 48 = 1536 tokens/frame.
-        let tokens = lat_frames * 32 * 48 * (geom.batch.max(1) as u64);
-        let d = self.config.model_dim as u64;
-        (tokens * d * 20).max(64 * 1024 * 1024)
-    }
-
     fn block_graph_spec(
         &self,
         block_index: usize,

@@ -8,7 +8,7 @@ use strassen::kernels::{BlockKernelOp, QuantLane};
 use strassen::models::{
     BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
 };
-use strassen::plan::{DevicePrepPlan, DryRunTape, OfflineUnknownResolver};
+use strassen::plan::DryRunTape;
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -902,16 +902,6 @@ impl DitArchitecture for HunyuanImage3Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.full_manifest().to_block_group_specs()
-    }
-
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        let patch_px = self.config.vae_downsample_factor.0 as u32 * self.config.patch_size as u32;
-        let seq = geom.total_sequence_tokens(patch_px.max(1));
-        let tape = build_hunyuan_step_tape(&self.config, geom.batch.max(1), seq);
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        plan.activation_peak_bytes
-            .saturating_add(plan.dynamic_bound_peak_bytes)
-            .saturating_add(plan.persistent_state_bytes)
     }
 
     fn block_graph_spec(

@@ -5454,10 +5454,6 @@ mod tests {
             groups
         }
 
-        fn estimate_activation_bytes(&self, _geom: &DenoiseGeometry) -> u64 {
-            16 * 1024 * 1024
-        }
-
         fn block_graph_spec(
             &self,
             block_index: usize,

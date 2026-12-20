@@ -168,8 +168,6 @@ impl PluginRegistry {
             .expect("built-in UpscaleDat2Plugin registration must never collide");
         reg.register(relayvsr::RelayVsrPlugin::new())
             .expect("built-in RelayVsrPlugin registration must never collide");
-        reg.register(crate::orbit_plugin::OrbitPlugin::new())
-            .expect("built-in OrbitPlugin registration must never collide");
         reg.register(minimax_h3::MinimaxH3Plugin::new())
             .expect("built-in MinimaxH3Plugin registration must never collide");
         reg.register(minimax_h3::MinimaxH3ImagePlugin::new())
@@ -696,14 +694,36 @@ pub fn inspect_checkpoint(
     turbo: bool,
     target_arch: SmArch,
 ) -> Result<InspectPlanReport> {
-    let checkpoint = tensorfs::store::Checkpoint::folder(path, None)?;
+    let checkpoint = Arc::new(tensorfs::store::Checkpoint::folder(path, None)?);
     let header = checkpoint.header();
     let arch = resolve_architecture(header)?;
+    let registry = PluginRegistry::default_builtin();
+    let plugin = registry.resolve(arch.family()).ok_or_else(|| {
+        Error::UnsupportedArchitecture(format!(
+            "no built-in ModelPlugin registered for family `{}`",
+            arch.family()
+        ))
+    })?;
+    let mut slots = strassen_model::WeightSlots::new();
+    let comp_name = arch.component_name().to_owned();
+    slots.insert_checkpoint("primary", Arc::clone(&checkpoint), Some(comp_name.clone()));
+    slots.insert_checkpoint("model", Arc::clone(&checkpoint), Some(comp_name.clone()));
+    slots.insert_checkpoint(comp_name.clone(), Arc::clone(&checkpoint), Some(comp_name));
+    let tape = plugin
+        .build_dry_run_tape(target_arch, 1, 0, &geom, &slots)
+        .map_err(|e| Error::Config(format!("dry-run tape failed for `{}`: {e}", arch.family())))?;
+    let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
+        &tape,
+        &strassen::plan::OfflineUnknownResolver,
+        1,
+    )
+    .working_activation_bytes();
     inspect_header_with_architecture(
         header,
         arch.as_ref(),
         vram_budget_bytes,
         geom,
+        activation_bytes,
         steps,
         turbo,
         target_arch,
@@ -3902,8 +3922,8 @@ mod tests {
             ("upscale-models", "_/upscale-models"),
             ("relayvsr", "_/relayvsr"),
             ("relay-vsr", "_/relayvsr"),
-            ("orbit", "_/orbit"),
-            ("_/orbit", "_/orbit"),
+            ("orbit", "_/minimax-h3"),
+            ("_/orbit", "_/minimax-h3"),
         ];
         for (query, canonical_id) in expected_routes {
             assert!(
@@ -4062,7 +4082,7 @@ mod tests {
                 &meta,
             )
             .expect("orbit prepare_request");
-        assert_eq!(orbit_call.plugin_id, "_/orbit");
+        assert_eq!(orbit_call.plugin_id, "_/minimax-h3");
         assert!(matches!(
             host.resolve_prepared_inputs("orbit", &mut orbit_call, &BTreeMap::new()),
             Err(ResolvePreparedError::NotStaged(_))

@@ -2130,7 +2130,23 @@ impl SdxlModel {
             .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
         let resolved = CheckpointResolver::synthetic_bf16(self)
             .map_err(|e| SdxlError::Weights(e.to_string()))?;
-        let activation_bytes = self.estimate_activation_bytes(&geom);
+        let mut dry_slots = strassen_model::WeightSlots::new();
+        dry_slots.insert_resource("unet_config", std::sync::Arc::new(self.config.clone()));
+        let tape = <crate::plugin::SdxlPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
+            &crate::plugin::SdxlPlugin::new(),
+            strassen::SmArch::Sm89,
+            1,
+            0,
+            &geom,
+            &dry_slots,
+        )
+        .map_err(|e| SdxlError::Schedule(e.to_string()))?;
+        let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
+            &tape,
+            &strassen::plan::OfflineUnknownResolver,
+            1,
+        )
+        .working_activation_bytes();
         let budget = VmmBudget::new(capacity_bytes, resolved.pinned.aligned_bytes, activation_bytes)
             .map_err(|e| SdxlError::Schedule(e.to_string()))?;
         let block_specs: Vec<BlockGraphSpec> = resolved
@@ -2183,12 +2199,6 @@ impl DitArchitecture for SdxlModel {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn estimate_activation_bytes(&self, geom: &DenoiseGeometry) -> u64 {
-        strassen_model::dry_run_activation_bytes("sdxl", |ctx, wl| {
-            Ok(SdxlUnet::dry_run_step(&self.config, ctx, geom, wl)?)
-        })
     }
 
     fn block_graph_spec(
