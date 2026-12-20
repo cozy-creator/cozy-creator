@@ -1368,7 +1368,7 @@ pub(crate) fn build_messages_for_source(
     let mode_line = match req.mode {
         RewriteMode::Auto if has_edit => match edit_target_label {
             Some(base_label) => format!(
-                "Edit mode: `{base_label}` (input Image 1) is the BASE IMAGE BEING EDITED IN PLACE. Anchor the rewritten prompt on `{base_label}`, describe the requested edits to `{base_label}` clearly, and preserve all untouched parts of `{base_label}` (except the medium/style itself when the user requests a medium or style conversion; never discard `{base_label}` or replace it with a secondary reference image)."
+                "Edit mode: `{base_label}` (input Image 1) is the BASE IMAGE BEING EDITED IN PLACE. Anchor the rewritten prompt on `{base_label}` and describe the requested edits to `{base_label}` clearly while preserving all untouched parts of `{base_label}` (except the medium/style itself when the user requests a medium or style conversion; never discard `{base_label}` or replace it with a secondary reference image)."
             ),
             None => "Edit mode: describe the requested edits clearly while preserving all untouched parts (except the medium/style itself when a medium or style conversion is requested).".to_owned(),
         },

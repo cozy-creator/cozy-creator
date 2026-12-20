@@ -14,7 +14,7 @@ use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{MAX_REWRITE_PROMPT_BYTES, RewriteHttpRequest, RewriteProject};
@@ -22,7 +22,7 @@ use crate::{
     api::{Api, Refusal},
     project::{
         Doc,
-        format::{Asset, PRIMARY_PROMPT_FIELDS},
+        format::{Asset, EnhancedPrompt, PRIMARY_PROMPT_FIELDS},
         graph, nodes, vault,
     },
     rewrite::{self, RewriteMode},
@@ -212,6 +212,52 @@ fn workflow(asset: &Asset, schema: &Tool) -> Value {
     facts
 }
 
+/// The two prompt fields are always present in the inspection API, including
+/// when no enhanced draft exists. Beat descriptions and provenance are optional.
+#[derive(Serialize)]
+struct ContextPrompt<'a> {
+    prompt: Option<&'a str>,
+    negative_prompt: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    beats: Option<&'a [String]>,
+}
+
+#[derive(Serialize)]
+struct EnhancedContext<'a> {
+    #[serde(flatten)]
+    text: ContextPrompt<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewriter: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rewriter_label: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reused: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    timing_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manual: Option<bool>,
+}
+
+impl<'a> EnhancedContext<'a> {
+    fn new(draft: Option<&'a EnhancedPrompt>) -> Self {
+        Self {
+            text: ContextPrompt {
+                prompt: draft.and_then(EnhancedPrompt::prompt_non_empty),
+                negative_prompt: draft.and_then(EnhancedPrompt::negative_non_empty),
+                beats: draft.and_then(EnhancedPrompt::beats_non_empty),
+            },
+            rewriter: draft.and_then(|e| e.rewriter.as_deref()),
+            rewriter_label: draft.and_then(|e| e.rewriter_label.as_deref()),
+            checkpoint: draft.and_then(|e| e.checkpoint.as_deref()),
+            reused: draft.and_then(|e| e.reused),
+            timing_ms: draft.and_then(|e| e.timing_ms),
+            manual: draft.and_then(|e| e.manual),
+        }
+    }
+}
+
 fn context(
     inputs: &RewriteProject<'_>,
     asset: &Asset,
@@ -222,14 +268,14 @@ fn context(
     let fields = schema.map(|tool| tool.fields.as_slice());
     let written = asset.written.as_ref().unwrap_or(&asset.inputs);
     let (original, primary) = saved_field(written, fields, &asked.field)?;
-    let enhanced = asset.shown_enhanced().filter(|_| primary);
-    let positive = enhanced.and_then(|e| e.prompt_non_empty());
+    let enhanced = EnhancedContext::new(asset.shown_enhanced().filter(|_| primary));
+    let positive = enhanced.text.prompt;
     // What a render sends now: the shown draft only while it was written from this Original and these references.
     let in_force = inputs
         .doc
         .find(&asset.name)
         .is_some_and(|i| inputs.doc.enhanced_in_force(i, &inputs.doc.stand(inputs.lock)).is_some());
-    let negative = enhanced.and_then(|e| e.negative_non_empty());
+    let negative = enhanced.text.negative_prompt;
     let manual = primary
         .then(|| written.get("negative_prompt").and_then(Value::as_str))
         .flatten();
@@ -318,21 +364,11 @@ fn context(
         "tool": tool_id,
         "source": if use_enhanced { "enhanced" } else { "original" },
         "original": { "prompt": original, "negative_prompt": manual },
-        "enhanced": {
-            "prompt": positive,
-            "negative_prompt": negative,
-            "beats": enhanced.and_then(|e| e.beats_non_empty()),
-            "rewriter": enhanced.and_then(|e| e.rewriter.as_deref()),
-            "rewriter_label": enhanced.and_then(|e| e.rewriter_label.as_deref()),
-            "checkpoint": enhanced.and_then(|e| e.checkpoint.as_deref()),
-            "reused": enhanced.and_then(|e| e.reused),
-            "timing_ms": enhanced.and_then(|e| e.timing_ms),
-            "manual": enhanced.and_then(|e| e.manual),
-        },
-        "effective": {
-            "prompt": positive.filter(|_| in_force).unwrap_or(original),
-            "negative_prompt": if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None },
-            "beats": enhanced.filter(|_| in_force).and_then(|e| e.beats_non_empty()),
+        "enhanced": enhanced,
+        "effective": ContextPrompt {
+            prompt: Some(positive.filter(|_| in_force).unwrap_or(original)),
+            negative_prompt: if supports_negative { negative.filter(|_| in_force).or(manual).filter(|s| !s.trim().is_empty()) } else { None },
+            beats: enhanced.text.beats.filter(|_| in_force),
         },
         "enhancement": {
             "eligible": !matches!(auto_enh, crate::rewrite_policy::ResolvedEnhancer::Ineligible),
@@ -388,6 +424,30 @@ mod tests {
     };
 
     #[test]
+    fn enhanced_context_keeps_explicit_false_zero_and_only_nonempty_beats() {
+        let mut draft = EnhancedPrompt {
+            prompt: Some("Fog lifts.".into()),
+            beats: Some(vec!["First shot".into(), "Second shot".into()]),
+            rewriter: Some("native".into()),
+            rewriter_label: Some("Native".into()),
+            checkpoint: Some("example/model@1".into()),
+            reused: Some(false),
+            timing_ms: Some(0),
+            manual: Some(false),
+            ..Default::default()
+        };
+        let view = json!(EnhancedContext::new(Some(&draft)));
+        assert_eq!(view, json!({
+            "prompt": "Fog lifts.", "negative_prompt": null,
+            "beats": ["First shot", "Second shot"],
+            "rewriter": "native", "rewriter_label": "Native", "checkpoint": "example/model@1",
+            "reused": false, "timing_ms": 0, "manual": false,
+        }));
+        draft.beats = Some(vec!["  ".into()]);
+        assert!(json!(EnhancedContext::new(Some(&draft))).get("beats").is_none());
+    }
+
+    #[test]
     fn saved_context_matches_live_messages_before_backend_selection() {
         let dir = tempfile::tempdir().unwrap();
         let folder = Folder::at(dir.path());
@@ -401,12 +461,26 @@ mod tests {
         }))
         .unwrap();
         cache.record_card("https://tensorhub.com", &pony_card);
-        let lock = Lock::default();
+        let mut lock = Lock::default();
+        // The reference and endpoint cases need live targets. A missing or
+        // discarded numbered take must not select Ref2VA (cl-1436).
+        lock.asset_mut("hero", "image").versions.push(crate::project::folder::Version {
+            number: 2,
+            files: crate::project::folder::Files::from([("image".into(), format!("sha256:{}", "a".repeat(64)))]),
+            ..Default::default()
+        });
         for (tool, field, draft, profile, rule) in [
             (
                 "minimax-h3/generate",
                 "summary",
                 "Slow crane up.",
+                "minimax-h3",
+                "pure T2VA",
+            ),
+            (
+                "minimax-h3/generate",
+                "summary",
+                "Follow <hero.3>.",
                 "minimax-h3",
                 "pure T2VA",
             ),
@@ -476,6 +550,12 @@ mod tests {
                         id: "id".into(),
                         name: "shot".into(),
                         fields,
+                        at: None,
+                    },
+                    Boxed {
+                        id: "end".into(),
+                        name: "end".into(),
+                        fields: vec![("node_kind".into(), json!("image"))],
                         at: None,
                     },
                     Boxed {
