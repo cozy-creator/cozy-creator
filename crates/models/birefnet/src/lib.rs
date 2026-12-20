@@ -26,8 +26,8 @@ pub use config::{
     looks_like_birefnet_component,
 };
 pub use plugin::{
-    BiRefNetInputs, BiRefNetOutputMode, BiRefNetPlugin, BiRefNetSession,
-    build_birefnet_dry_run_tape, build_birefnet_graph_key,
+    BiRefNetOutputMode, BiRefNetPlugin, BiRefNetSession, build_birefnet_dry_run_tape,
+    build_birefnet_graph_key,
 };
 pub use decoder::{BasicDecBlk, BasicLatBlk, BiRefNetDecoder, GdtGate, SimpleConvs};
 pub use deform_conv::{

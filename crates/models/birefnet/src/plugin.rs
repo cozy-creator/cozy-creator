@@ -73,20 +73,6 @@ impl BiRefNetOutputMode {
     }
 }
 
-/// Typed wire input contract for `birefnet/remove_background` (flattens catalog
-/// [`RemoveBackgroundInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "remove_background",
-    summary = "An image's subject cut out as transparent RGBA, onto a white background, or as an alpha matte, in WebP or PNG."
-)]
-pub struct BiRefNetInputs {
-    #[cozy(flatten)]
-    pub catalog: RemoveBackgroundInput,
-    pub white_background: Option<bool>,
-    pub background_rgb: Option<Value>,
-}
-
 #[derive(Debug, Clone)]
 struct NormalizedBiRefNetRequest {
     image: StagedMedia,
@@ -124,59 +110,21 @@ fn normalize_wire_payload(mut payload: Value) -> Value {
     payload
 }
 
-fn parse_background_rgb(val: &Value) -> Result<[u8; 3]> {
-    let arr = val
-        .as_array()
-        .filter(|a| a.len() == 3)
-        .ok_or_else(|| {
-            ModelError::InvalidInput(
-                "`background_rgb` must be a 3-element array [r, g, b]".to_owned(),
-            )
-        })?;
-    let mut rgb = [0u8; 3];
-    for (i, item) in arr.iter().enumerate() {
-        rgb[i] = item
-            .as_u64()
-            .and_then(|n| u8::try_from(n).ok())
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "`background_rgb` entries must be integers in 0..=255".to_owned(),
-                )
-            })?;
-    }
-    Ok(rgb)
-}
-
-fn consume_inputs(inputs: BiRefNetInputs) -> Result<NormalizedBiRefNetRequest> {
-    let BiRefNetInputsFields {
-        catalog,
-        white_background,
-        background_rgb,
-    } = inputs.into_fields();
+fn consume_inputs(inputs: RemoveBackgroundInput) -> Result<NormalizedBiRefNetRequest> {
     let RemoveBackgroundInputFields {
         image,
         output_mode,
         output_format,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let resolved_mode = if let Some(bg_val) = background_rgb.as_ref().filter(|v| !v.is_null()) {
-        BiRefNetOutputMode::CustomRgb(parse_background_rgb(bg_val)?)
-    } else if let Some(explicit_white) = white_background {
-        if explicit_white {
-            BiRefNetOutputMode::WhiteBackground
-        } else {
-            BiRefNetOutputMode::RgbaCutout
-        }
-    } else {
-        match output_mode.trim().to_ascii_lowercase().as_str() {
-            "" | "white" | "white_background" => BiRefNetOutputMode::WhiteBackground,
-            "rgba" | "cutout" | "transparent" => BiRefNetOutputMode::RgbaCutout,
-            "mask" | "alpha" => BiRefNetOutputMode::AlphaMask,
-            other => {
-                return Err(ModelError::InvalidInput(format!(
-                    "unsupported birefnet `output_mode` {other:?} (expected `white`, `rgba`, or `mask`)"
-                )));
-            }
+    let resolved_mode = match output_mode.trim().to_ascii_lowercase().as_str() {
+        "" | "white" | "white_background" => BiRefNetOutputMode::WhiteBackground,
+        "rgba" | "cutout" | "transparent" => BiRefNetOutputMode::RgbaCutout,
+        "mask" | "alpha" => BiRefNetOutputMode::AlphaMask,
+        other => {
+            return Err(ModelError::InvalidInput(format!(
+                "unsupported birefnet `output_mode` {other:?} (expected `white`, `rgba`, or `mask`)"
+            )));
         }
     };
 
@@ -423,7 +371,7 @@ impl BiRefNetPlugin {
 }
 
 impl ModelPlugin for BiRefNetPlugin {
-    type Inputs = BiRefNetInputs;
+    type Inputs = RemoveBackgroundInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &BIREFNET_SPEC
@@ -434,7 +382,7 @@ impl ModelPlugin for BiRefNetPlugin {
         entrypoint: &str,
     ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
         match entrypoint {
-            "" | "remove_background" | "cutout" => Some(BiRefNetInputs::FIELDS),
+            "" | "remove_background" | "cutout" => Some(RemoveBackgroundInput::FIELDS),
             _ => None,
         }
     }
@@ -523,7 +471,7 @@ impl ModelPlugin for BiRefNetPlugin {
                 self.spec().check_retired_field(Some(ep), k)?;
             }
         }
-        let inputs = BiRefNetInputs::from_wire_value(normalized_payload)?;
+        let inputs = RemoveBackgroundInput::from_wire_value(normalized_payload)?;
         let req = consume_inputs(inputs)?;
         let mut features = BTreeMap::new();
         features.insert(
@@ -612,7 +560,7 @@ mod tests {
         for catalog_field in ep.fields {
             assert!(
                 wire_fields.iter().any(|f| f.name == catalog_field.name),
-                "catalog field `{}` must be accepted by BiRefNetInputs",
+                "catalog field `{}` must be accepted by RemoveBackgroundInput",
                 catalog_field.name
             );
         }
@@ -633,18 +581,16 @@ mod tests {
             build_birefnet_graph_key(0, &BiRefNetConfig::canonical_swin_l())
         );
 
-        // Missing image and unknown field fail loudly.
+        // Missing image and unknown / non-catalog fields fail loudly.
         let meta = PrepareMeta::default();
         assert!(plugin.prepare_wire("remove_background", json!({}), &meta).is_err());
-        assert!(
-            plugin
-                .prepare_wire(
-                    "remove_background",
-                    json!({ "image": "img0", "rogue_param": true }),
-                    &meta
-                )
-                .is_err()
-        );
+        for bad in [
+            json!({ "image": "img0", "rogue_param": true }),
+            json!({ "image": "img0", "white_background": false }),
+            json!({ "image": "img0", "background_rgb": [255, 0, 0] }),
+        ] {
+            assert!(plugin.prepare_wire("remove_background", bad, &meta).is_err());
+        }
     }
 
     #[test]

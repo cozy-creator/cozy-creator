@@ -76,7 +76,6 @@ pub use pixelumm::{
     PixelUmmDecoder, PixelUmmTileLayout,
 };
 pub use plugin::{
-    BoundedSessionPool, HY_NOMAS_MAX_WARM_SESSIONS, HyNomasGenerateInputs,
-    HyNomasGenerateInputsFields, HyNomasPlugin, HyNomasPluginSession, build_hy_nomas_graph_key,
-    hy_nomas_text_encode_request,
+    BoundedSessionPool, HY_NOMAS_MAX_WARM_SESSIONS, HyNomasPlugin, HyNomasPluginSession,
+    build_hy_nomas_graph_key, hy_nomas_text_encode_request,
 };

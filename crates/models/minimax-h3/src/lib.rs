@@ -67,7 +67,6 @@ pub use plugin_image::{
 };
 pub use plugin_p_h3::{
     NormalizedPH3ImageRequest, PH3ImageGenerateInputs, PH3ImagePlugin, PH3ImageSession,
-    PH3ImageUpscaleInputs,
 };
 pub use plugin_video_exec::{MinimaxH3Checkpoints, MinimaxH3FollowerSession, MinimaxH3Session};
 pub use plugin_video_req::{

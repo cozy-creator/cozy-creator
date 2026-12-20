@@ -20,8 +20,8 @@ use cozy_model_catalog::models::hunyuan_image_3::{
     ImageInputFields, SPEC as HUNYUAN_IMAGE_3_SPEC, ThinkInput, ThinkInputFields,
 };
 use cozy_plugin_spec::{
-    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia, TextArtifact,
+    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, PromptInput,
+    StagedInputs, StagedMedia, TextArtifact,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
@@ -59,97 +59,6 @@ use crate::pipeline::{
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
-
-// ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Wire input contract for `hunyuan-image-3/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "HunyuanImage 3.0 Instruct, 50 steps with CFG 2.5: text to image, or an edit of up to three pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct HunyuanGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    pub negative_prompt: Option<String>,
-    #[cozy(alias = "max_tokens")]
-    pub max_new_tokens: Option<u64>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `hunyuan-image-3/generate_turbo` (flattens catalog
-/// [`GenerateTurboInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "HunyuanImage 3.0 Instruct-Distil, 8 steps at guidance 2.5: text to image, or an edit of up to three pictures.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct HunyuanGenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    pub negative_prompt: Option<String>,
-    #[cozy(alias = "max_tokens")]
-    pub max_new_tokens: Option<u64>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `hunyuan-image-3/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct HunyuanImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images", alias = "images")]
-    pub pictures: Vec<Value>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(alias = "max_tokens")]
-    pub max_new_tokens: Option<u64>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `hunyuan-image-3/think` (flattens catalog [`ThinkInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "think",
-    summary = "HunyuanImage 3.0 native think-then-recaption prompt enhancer.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct HunyuanThinkInputs {
-    #[cozy(flatten)]
-    pub catalog: ThinkInput,
-    #[cozy(default, max_length = 3, alias = "references", alias = "reference_images")]
-    pub pictures: Vec<Value>,
-}
-
 // ============================================================================
 // Normalized Internal Request & Geometry / Edit-Aspect Resolution
 // ============================================================================
@@ -166,29 +75,24 @@ struct NormalizedHunyuanRequest {
     entrypoint: String,
     think_only: bool,
     prompt_text: String,
-    negative_prompt: Option<String>,
     pictures: Vec<PreparedPicture>,
     has_edit_target: bool,
-    /// Explicit target `(width, height)` when `aspect_ratio` or `width`/`height` was requested;
-    /// `None` lets the model pick its own size unless `has_edit_target` locks to picture 0.
+    /// Explicit target `(width, height)` when `aspect_ratio` was requested; `None` lets the model
+    /// pick its own size unless `has_edit_target` locks to picture 0.
     target_size: Option<(usize, usize)>,
     /// Preview/telemetry canvas width & height (aligned to Pass-1/Pass-2 grid).
     planned_width: u32,
     planned_height: u32,
     aspect_ratio: Option<String>,
     megapixels: Option<f64>,
-    explicit_size: bool,
     steps: usize,
     guidance_scale: f32,
     seed: u64,
-    num_images: u32,
     turbo: bool,
     max_new_tokens: usize,
     thinking: bool,
     temperature: f32,
     top_p: f32,
-    output_format: ImageFormat,
-    adjustments: Vec<Value>,
 }
 
 fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
@@ -341,25 +245,12 @@ fn finalize_image_request(
     direct_pictures: Vec<Value>,
     aspect_ratio: Option<AspectRatio>,
     megapixels_opt: Option<f64>,
-    width_opt: Option<u32>,
-    height_opt: Option<u32>,
     steps_opt: Option<i64>,
     guidance_opt: Option<f64>,
-    negative_prompt: Option<String>,
     seed_opt: Option<u64>,
-    num_images: u32,
     turbo: bool,
-    max_new_tokens_opt: Option<u64>,
-    output_format_opt: Option<String>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHunyuanRequest> {
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {:?} declares a single-image output schema and cannot return num_images={num_images}",
-            entrypoint
-        )));
-    }
-
     let (prompt_text, prompt_pics, prompt_has_edit) = parse_prompt_pictures(prompt_input)?;
     let (pictures, has_edit_target) = if !direct_pictures.is_empty() {
         parse_direct_pictures(direct_pictures)?
@@ -368,23 +259,12 @@ fn finalize_image_request(
     };
 
     let rg = ResolutionGroup::hunyuan_1024();
-    let explicit_size = width_opt.is_some() || height_opt.is_some();
-    if width_opt == Some(0) || height_opt == Some(0) {
-        return Err(ModelError::InvalidInput(
-            "`width` and `height` must be positive integers".into(),
-        ));
-    }
-
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
-    let target_size = if let Some(ref ar) = aspect_ratio {
+    let target_size = aspect_ratio.as_ref().map(|ar| {
         let rw = (ar.width_part() * 1000.0).round().max(1.0) as usize;
         let rh = (ar.height_part() * 1000.0).round().max(1.0) as usize;
-        Some(rg.get_target_size(rw, rh))
-    } else if let (Some(w), Some(h)) = (width_opt, height_opt) {
-        Some(rg.get_target_size(w as usize, h as usize))
-    } else {
-        None
-    };
+        rg.get_target_size(rw, rh)
+    });
 
     let megapixels = match megapixels_opt {
         None => None,
@@ -398,12 +278,9 @@ fn finalize_image_request(
         }
     };
 
-    let (planned_width, planned_height) = if let (Some(w), Some(h)) = (width_opt, height_opt) {
-        (w, h)
-    } else {
+    let (planned_width, planned_height) =
         resolve_hunyuan_image_3_size(aspect_ratio_str.as_deref(), megapixels)
-            .map_err(ModelError::InvalidInput)?
-    };
+            .map_err(ModelError::InvalidInput)?;
 
     let effective_turbo = turbo
         || entrypoint == "generate_turbo"
@@ -432,28 +309,10 @@ fn finalize_image_request(
         None => default_guidance(),
     };
 
-    let max_new_tokens = max_new_tokens_opt
-        .map(|n| (n as usize).clamp(1, 8192))
-        .unwrap_or(HUNYUAN_MAX_NEW_TOKENS);
-
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "Hunyuan-Image-3 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
-    let seed = seed_opt.unwrap_or(42);
-    let negative_prompt = negative_prompt.filter(|s| !s.trim().is_empty());
-
     Ok(NormalizedHunyuanRequest {
         entrypoint: entrypoint.to_owned(),
         think_only: false,
         prompt_text,
-        negative_prompt,
         pictures,
         has_edit_target,
         target_size,
@@ -461,35 +320,21 @@ fn finalize_image_request(
         planned_height,
         aspect_ratio: aspect_ratio_str,
         megapixels,
-        explicit_size,
         steps,
         guidance_scale,
-        seed,
-        num_images: num_images.max(1),
+        seed: seed_opt.unwrap_or(42),
         turbo: effective_turbo,
-        max_new_tokens,
+        max_new_tokens: HUNYUAN_MAX_NEW_TOKENS,
         thinking: true,
         temperature: HUNYUAN_THINK_TEMPERATURE,
         top_p: HUNYUAN_THINK_TOP_P,
-        output_format,
-        adjustments: Vec::new(),
     })
 }
 
 fn consume_generate_inputs(
-    inputs: HunyuanGenerateInputs,
+    inputs: GenerateInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHunyuanRequest> {
-    let HunyuanGenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        negative_prompt,
-        max_new_tokens,
-        output_format,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         pictures,
@@ -498,41 +343,25 @@ fn consume_generate_inputs(
         steps,
         guidance,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_image_request(
         "generate",
         prompt,
         pictures,
         aspect_ratio,
         megapixels,
-        width,
-        height,
         steps,
         guidance,
-        negative_prompt,
         seed,
-        num_images,
-        turbo,
-        max_new_tokens,
-        output_format,
+        false,
         meta,
     )
 }
 
 fn consume_generate_turbo_inputs(
-    inputs: HunyuanGenerateTurboInputs,
+    inputs: GenerateTurboInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHunyuanRequest> {
-    let HunyuanGenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        negative_prompt,
-        max_new_tokens,
-        output_format,
-    } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         pictures,
@@ -541,78 +370,47 @@ fn consume_generate_turbo_inputs(
         steps,
         guidance,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_image_request(
         "generate_turbo",
         prompt,
         pictures,
         aspect_ratio,
         megapixels,
-        width,
-        height,
         steps,
         guidance,
-        negative_prompt,
         seed,
-        num_images,
-        turbo,
-        max_new_tokens,
-        output_format,
+        true,
         meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: HunyuanImageInputs,
-    explicit_megapixels: bool,
+    inputs: ImageInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHunyuanRequest> {
-    let HunyuanImageInputsFields {
-        catalog,
-        pictures,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        max_new_tokens,
-        output_format,
-    } = inputs.into_fields();
     let ImageInputFields {
         instructions,
         turbo,
         aspect_ratio,
         megapixels,
         seed,
-    } = catalog.into_fields();
-    let effective_mp = if explicit_megapixels || (width.is_none() && height.is_none()) {
-        Some(megapixels as f64)
-    } else {
-        None
-    };
+    } = inputs.into_fields();
     finalize_image_request(
         "image",
         instructions,
-        pictures,
+        Vec::new(),
         aspect_ratio,
-        effective_mp,
-        width,
-        height,
-        steps,
-        guidance,
-        negative_prompt,
+        Some(megapixels as f64),
+        None,
+        None,
         seed,
-        num_images,
         turbo,
-        max_new_tokens,
-        output_format,
         meta,
     )
 }
 
-fn consume_think_inputs(inputs: HunyuanThinkInputs) -> Result<NormalizedHunyuanRequest> {
-    let HunyuanThinkInputsFields { catalog, pictures } = inputs.into_fields();
+fn consume_think_inputs(inputs: ThinkInput) -> Result<NormalizedHunyuanRequest> {
     let ThinkInputFields {
         prompt,
         images,
@@ -622,21 +420,16 @@ fn consume_think_inputs(inputs: HunyuanThinkInputs) -> Result<NormalizedHunyuanR
         temperature,
         top_p,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let (parsed_pics, has_edit_target) = if !pictures.is_empty() {
-        parse_direct_pictures(pictures)?
-    } else {
-        let converted: Vec<PreparedPicture> = images
-            .into_iter()
-            .map(|media| PreparedPicture {
-                name: String::new(),
-                media,
-                is_edit: false,
-            })
-            .collect();
-        (converted, false)
-    };
+    let parsed_pics: Vec<PreparedPicture> = images
+        .into_iter()
+        .map(|media| PreparedPicture {
+            name: String::new(),
+            media,
+            is_edit: false,
+        })
+        .collect();
 
     let rg = ResolutionGroup::hunyuan_1024();
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
@@ -676,26 +469,21 @@ fn consume_think_inputs(inputs: HunyuanThinkInputs) -> Result<NormalizedHunyuanR
         entrypoint: "think".to_owned(),
         think_only: true,
         prompt_text: prompt,
-        negative_prompt: None,
         pictures: parsed_pics,
-        has_edit_target,
+        has_edit_target: false,
         target_size,
         planned_width,
         planned_height,
         aspect_ratio: aspect_ratio_str,
         megapixels: None,
-        explicit_size: false,
         steps: default_steps(true),
         guidance_scale: default_guidance(),
         seed: seed.unwrap_or(42),
-        num_images: 1,
         turbo: true,
         max_new_tokens: (max_tokens as usize).clamp(1, 8192),
         thinking,
         temperature: temp,
         top_p: nucleus,
-        output_format: ImageFormat::Webp,
-        adjustments: Vec::new(),
     })
 }
 
@@ -719,7 +507,7 @@ fn build_prepared_invocation(
     features.insert("steps".into(), Value::from(req.steps));
     features.insert("guidance_scale".into(), Value::from(req.guidance_scale));
     features.insert("seed".into(), Value::from(req.seed));
-    features.insert("num_images".into(), Value::from(req.num_images));
+    features.insert("num_images".into(), Value::from(1u32));
     features.insert("turbo".into(), Value::from(req.turbo));
     features.insert("block_count".into(), Value::from(meta.block_count));
     if let Some(ref ar) = req.aspect_ratio {
@@ -730,14 +518,11 @@ fn build_prepared_invocation(
     }
     features.insert(
         "output_format".into(),
-        Value::from(req.output_format.as_str()),
+        Value::from(ImageFormat::Webp.as_str()),
     );
     features.insert("reference_count".into(), Value::from(req.pictures.len()));
     if let Some(mp) = req.megapixels {
         features.insert("megapixels".into(), Value::from(mp));
-    }
-    if let Some(ref neg) = req.negative_prompt {
-        features.insert("negative_prompt".into(), Value::from(neg.as_str()));
     }
     if req.think_only {
         features.insert("thinking".into(), Value::from(req.thinking));
@@ -755,14 +540,13 @@ fn build_prepared_invocation(
         ));
 
     let entrypoint = req.entrypoint.clone();
-    let adjustments = req.adjustments.clone();
     let turbo = req.turbo;
     PreparedInvocation {
         entrypoint,
         request: Box::new(req),
         features,
         geometry: Some(geometry),
-        adjustments,
+        adjustments: Vec::new(),
         text_pre_encode: None,
         turbo,
         variant_override: None,
@@ -1044,7 +828,6 @@ impl HunyuanImage3Plugin {
             meta_mut.seed = req.seed;
             meta_mut.references = bound_refs;
             meta_mut.peak_vram_bytes = peak_vram_bytes;
-            meta_mut.adjustments = req.adjustments;
             return Ok(ModelOutput::Text(TextArtifact {
                 text,
                 finish_reason: Some("stop".into()),
@@ -1062,11 +845,9 @@ impl HunyuanImage3Plugin {
             req.has_edit_target,
             first_pic_dims,
         );
-        // Owner decision (2026-12-18): default Hunyuan-Image-3 to 4.0 MP unless `megapixels` or
-        // explicit pixel `width`/`height` was specified.
-        let effective_megapixels = req
-            .megapixels
-            .or_else(|| (!req.explicit_size).then_some(DEFAULT_IMAGE_MEGAPIXELS));
+        // Owner decision (2026-12-18): default Hunyuan-Image-3 to 4.0 MP unless `megapixels`
+        // was specified.
+        let effective_megapixels = req.megapixels.or(Some(DEFAULT_IMAGE_MEGAPIXELS));
 
         let extra_hires_steps =
             if effective_megapixels.is_some_and(|mp| mp > HUNYUAN_HIRES_THRESHOLD_MP) {
@@ -1080,16 +861,6 @@ impl HunyuanImage3Plugin {
             };
         let planned_total_steps = req.steps.max(1) + extra_hires_steps;
         engine.set_planned_denoise_steps(Some(planned_total_steps));
-
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
-        let num_images = req.num_images.max(1);
-        let mut artifacts = Vec::with_capacity(num_images as usize);
-        let mut rewritten_prompt: Option<String> = None;
-        let mut peak_vram_bytes = 0u64;
-        let mut final_out_dims = (req.planned_width, req.planned_height);
 
         let key_h = (req.planned_height as usize) / 16;
         let key_w = (req.planned_width as usize) / 16;
@@ -1105,126 +876,111 @@ impl HunyuanImage3Plugin {
             attn_policy_hash,
         );
 
-        for img_idx in 0..num_images {
-            if ctx.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-            let opts = HunyuanGenerateOptions {
-                prompt: req.prompt_text.clone(),
-                pictures: pictures.clone(),
-                target_size: effective_target_size,
-                target_megapixels: effective_megapixels,
-                steps: req.steps.max(1),
-                guidance: req.guidance_scale,
-                seed: img_seed,
-                // No render-time think/recaption (Owner decision 2026-12-17): render prompt as written.
-                prompt_upsampling: false,
-                max_new_tokens: req.max_new_tokens,
-            };
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let opts = HunyuanGenerateOptions {
+            prompt: req.prompt_text.clone(),
+            pictures,
+            target_size: effective_target_size,
+            target_megapixels: effective_megapixels,
+            steps: req.steps.max(1),
+            guidance: req.guidance_scale,
+            seed: req.seed,
+            // No render-time think/recaption (Owner decision 2026-12-17): render prompt as written.
+            prompt_upsampling: false,
+            max_new_tokens: req.max_new_tokens,
+        };
 
-            let tap_enabled = ctx.tap_enabled();
-            let mut parity_taps = tap_enabled.then(HunyuanParityTaps::default);
-            ctx.set_stage("generating image");
-            let max_toks = opts.max_new_tokens;
+        let tap_enabled = ctx.tap_enabled();
+        let mut parity_taps = tap_enabled.then(HunyuanParityTaps::default);
+        ctx.set_stage("generating image");
+        let max_toks = opts.max_new_tokens;
 
-            let out = {
-                let (_ctx_step, sess_opt, sink) = ctx.run_parts_mut();
-                let sess = sess_opt
-                    .and_then(|s| s.as_any_mut().downcast_mut::<HunyuanImage3Session>())
-                    .ok_or_else(|| {
-                        ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
-                    })?;
-                sess.pipeline.set_yield_gate(yield_gate.clone());
-                sess.pipeline.set_noise_source(noise_source);
-                let sink_cell = std::cell::RefCell::new(sink);
-                sess.pipeline.generate_image_with_taps(
-                    &step_ctx,
-                    &opts,
-                    parity_taps.as_mut(),
-                    |tok_idx| {
-                        if tok_idx.is_multiple_of(16) {
-                            let mut s = sink_cell.borrow_mut();
-                            s.on_stage("thinking");
-                            s.on_progress(tok_idx + 1, max_toks.max(tok_idx + 1), None);
-                        }
-                    },
-                    |step_idx, total, _step_ms| {
+        let out = {
+            let (_ctx_step, sess_opt, sink) = ctx.run_parts_mut();
+            let sess = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<HunyuanImage3Session>())
+                .ok_or_else(|| {
+                    ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
+                })?;
+            sess.pipeline.set_yield_gate(yield_gate);
+            sess.pipeline.set_noise_source(noise_source);
+            let sink_cell = std::cell::RefCell::new(sink);
+            sess.pipeline.generate_image_with_taps(
+                &step_ctx,
+                &opts,
+                parity_taps.as_mut(),
+                |tok_idx| {
+                    if tok_idx.is_multiple_of(16) {
                         let mut s = sink_cell.borrow_mut();
-                        s.on_stage("generating image");
-                        s.on_progress(step_idx + 1, total.max(step_idx + 1), None);
-                    },
-                )?
-            };
+                        s.on_stage("thinking");
+                        s.on_progress(tok_idx + 1, max_toks.max(tok_idx + 1), None);
+                    }
+                },
+                |step_idx, total, _step_ms| {
+                    let mut s = sink_cell.borrow_mut();
+                    s.on_stage("generating image");
+                    s.on_progress(step_idx + 1, total.max(step_idx + 1), None);
+                },
+            )?
+        };
 
-            if ctx.is_cancelled() {
-                return Err(ModelError::Cancelled);
-            }
-            if out.cot.is_some() && !out.caption.is_empty() {
-                rewritten_prompt = Some(out.caption.clone());
-            }
-            peak_vram_bytes =
-                peak_vram_bytes.max(step_ctx.telemetry().scratch_high_water_bytes as u64);
-            if let Some((used, _)) = engine.mem_info() {
-                peak_vram_bytes = peak_vram_bytes.max(used);
-            }
-
-            if let Some(taps) = parity_taps {
-                if let Some((shape, vals)) = taps.v_step0 {
-                    ctx.tap_f32("v.step0", Some(0), shape, &vals);
-                }
-                if let Some((shape, vals)) = taps.latent_final {
-                    ctx.tap_f32("latent.final", None, shape, &vals);
-                }
-                let img_f32: Vec<f32> = out.rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
-                ctx.tap_f32("image", None, vec![out.height, out.width, 3], &img_f32);
-                ctx.tap_recorder_mut().set_decoded_rgb(out.rgb.clone());
-            }
-
-            let out_w = out.width as u32;
-            let out_h = out.height as u32;
-            final_out_dims = (out_w, out_h);
-            let encoded = encode_image_rgb(&out.rgb, out_w, out_h, media_format)
-                .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-            ctx.set_stage("decoding");
-            ctx.progress((img_idx as usize) + 1, num_images as usize);
-
-            let artifact = ctx.emit_image(
-                encoded,
-                req.output_format,
-                out_w,
-                out_h,
-                Some(img_seed),
-                Some(rewritten_prompt.clone().unwrap_or_else(|| req.prompt_text.clone())),
-            )?;
-            artifacts.push(artifact);
+        if ctx.is_cancelled() {
+            return Err(ModelError::Cancelled);
+        }
+        let rewritten_prompt = (out.cot.is_some() && !out.caption.is_empty()).then_some(out.caption);
+        let mut peak_vram_bytes = step_ctx.telemetry().scratch_high_water_bytes as u64;
+        if let Some((used, _)) = engine.mem_info() {
+            peak_vram_bytes = peak_vram_bytes.max(used);
         }
 
+        if let Some(taps) = parity_taps {
+            if let Some((shape, vals)) = taps.v_step0 {
+                ctx.tap_f32("v.step0", Some(0), shape, &vals);
+            }
+            if let Some((shape, vals)) = taps.latent_final {
+                ctx.tap_f32("latent.final", None, shape, &vals);
+            }
+            let img_f32: Vec<f32> = out.rgb.iter().map(|&b| f32::from(b) / 255.0).collect();
+            ctx.tap_f32("image", None, vec![out.height, out.width, 3], &img_f32);
+            ctx.tap_recorder_mut().set_decoded_rgb(out.rgb.clone());
+        }
+
+        let out_w = out.width as u32;
+        let out_h = out.height as u32;
+        let encoded = encode_image_rgb(&out.rgb, out_w, out_h, ImageOutputFormat::Webp)
+            .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
+        ctx.set_stage("decoding");
+        ctx.progress(1, 1);
+
         let final_prompt = rewritten_prompt.unwrap_or(req.prompt_text);
+        let artifact = ctx.emit_image(
+            encoded,
+            ImageFormat::Webp,
+            out_w,
+            out_h,
+            Some(req.seed),
+            Some(final_prompt.clone()),
+        )?;
+
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = final_prompt;
-        meta_mut.width = final_out_dims.0;
-        meta_mut.height = final_out_dims.1;
+        meta_mut.width = out_w;
+        meta_mut.height = out_h;
         meta_mut.steps = req.steps;
         meta_mut.guidance_scale = req.guidance_scale;
         meta_mut.seed = req.seed;
-        meta_mut.format = req.output_format;
+        meta_mut.format = ImageFormat::Webp;
         meta_mut.references = bound_refs;
         meta_mut.peak_vram_bytes = peak_vram_bytes;
-        meta_mut.adjustments = req.adjustments;
 
-        if artifacts.len() == 1 {
-            Ok(ModelOutput::Image(artifacts.remove(0)))
-        } else {
-            Ok(ModelOutput::Multi {
-                artifacts: artifacts.into_iter().map(OutputArtifact::Image).collect(),
-            })
-        }
+        Ok(ModelOutput::Image(artifact))
     }
 }
 
 impl ModelPlugin for HunyuanImage3Plugin {
-    type Inputs = HunyuanGenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &HUNYUAN_IMAGE_3_SPEC
@@ -1298,55 +1054,47 @@ impl ModelPlugin for HunyuanImage3Plugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
-        if let Some(obj) = normalized_payload.as_object()
-            && obj.contains_key("keep_unchanged")
-        {
-            return Err(ModelError::Schema(SchemaError::RetiredField {
-                entrypoint: match entrypoint {
-                    "" | "generate" => "generate",
-                    "generate_turbo" => "generate_turbo",
-                    "image" => "image",
-                    "think" => "think",
-                    _ => "generate",
-                },
-                field: "keep_unchanged".to_owned(),
-                reason: RETIRED_KEEP_UNCHANGED_REASON.to_owned(),
-            }));
-        }
-
-        let explicit_megapixels = normalized_payload
-            .as_object()
-            .and_then(|o| o.get("megapixels"))
-            .is_some_and(|v| !v.is_null());
-
-        let req = match entrypoint {
-            "" | "generate" => {
-                let parsed = HunyuanGenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(parsed, meta)?
-            }
-            "generate_turbo" => {
-                let parsed = HunyuanGenerateTurboInputs::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(parsed, meta)?
-            }
-            "image" => {
-                let parsed = HunyuanImageInputs::from_wire_value(normalized_payload)?;
-                consume_image_inputs(parsed, explicit_megapixels, meta)?
-            }
-            "think" => {
-                let parsed = HunyuanThinkInputs::from_wire_value(normalized_payload)?;
-                consume_think_inputs(parsed)?
-            }
+        let canonical_ep = match entrypoint {
+            "" | "generate" => "generate",
+            "generate_turbo" => "generate_turbo",
+            "image" => "image",
+            "think" => "think",
             other => {
                 return Err(ModelError::InvalidInput(format!(
                     "plugin `{}` does not support entrypoint `{other}` (supported: generate, generate_turbo, image, think)",
                     HUNYUAN_IMAGE_3_SPEC.id
                 )));
             }
+        };
+        let normalized_payload = if payload.is_null() {
+            json!({})
+        } else {
+            payload
+        };
+        if let Some(obj) = normalized_payload.as_object() {
+            for k in obj.keys() {
+                self.spec().check_retired_field(Some(canonical_ep), k)?;
+            }
+        }
+
+        let req = match canonical_ep {
+            "generate" => {
+                let parsed = GenerateInput::from_wire_value(normalized_payload)?;
+                consume_generate_inputs(parsed, meta)?
+            }
+            "generate_turbo" => {
+                let parsed = GenerateTurboInput::from_wire_value(normalized_payload)?;
+                consume_generate_turbo_inputs(parsed, meta)?
+            }
+            "image" => {
+                let parsed = ImageInput::from_wire_value(normalized_payload)?;
+                consume_image_inputs(parsed, meta)?
+            }
+            "think" => {
+                let parsed = ThinkInput::from_wire_value(normalized_payload)?;
+                consume_think_inputs(parsed)?
+            }
+            _ => unreachable!(),
         };
         Ok(build_prepared_invocation(req, meta))
     }
@@ -1486,6 +1234,7 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
 mod tests {
     use super::*;
     use crate::config::build_hunyuan_step_tape;
+    use cozy_plugin_spec::SchemaError;
     use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
 
@@ -1508,10 +1257,10 @@ mod tests {
                 );
             }
         };
-        check_ep("generate", HunyuanGenerateInputs::FIELDS);
-        check_ep("generate_turbo", HunyuanGenerateTurboInputs::FIELDS);
-        check_ep("image", HunyuanImageInputs::FIELDS);
-        check_ep("think", HunyuanThinkInputs::FIELDS);
+        check_ep("generate", GenerateInput::FIELDS);
+        check_ep("generate_turbo", GenerateTurboInput::FIELDS);
+        check_ep("image", ImageInput::FIELDS);
+        check_ep("think", ThinkInput::FIELDS);
     }
 
     #[test]

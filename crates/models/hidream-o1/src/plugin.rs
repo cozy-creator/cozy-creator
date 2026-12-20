@@ -20,8 +20,8 @@ use cozy_model_catalog::models::hidream_o1::{
     SPEC as HIDREAM_O1_SPEC,
 };
 use cozy_plugin_spec::{
-    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, StagedInputs, StagedMedia,
+    AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, PromptInput,
+    StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, ModelWorkload};
@@ -33,7 +33,6 @@ use strassen::internal::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::media::{ImageOutputFormat, encode_image_rgb};
-use strassen_media::fit::SizeRule;
 use strassen_media::image::RgbImage;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
@@ -45,7 +44,7 @@ use tensorfs::store::Checkpoint;
 #[cfg(feature = "cuda")]
 use crate::config::{HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME};
 use crate::config::{
-    HIDREAM_O1_MAX_PICTURES, HIDREAM_O1_PATCH, HiDreamO1Config, default_guidance, default_steps,
+    HIDREAM_O1_MAX_PICTURES, HiDreamO1Config, default_guidance, default_steps,
     resolve_hidream_o1_size,
 };
 use crate::layout::{NormalizedBox, PlacedReference};
@@ -58,32 +57,13 @@ use crate::pipeline::{
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
+// Temporary Compatibility Wrapper (`generate_turbo`)
 // ============================================================================
 
-/// Wire input contract for `hidream-o1/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing."
-)]
-pub struct HiDreamGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    pub images: Option<Vec<Value>>,
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image))]
-    pub image: Option<StagedMedia>,
-    pub output_format: Option<String>,
-}
-
 /// Wire input contract for `hidream-o1/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
+///
+/// Retains `steps` solely for the legacy `crates/cozy-runtime/src/server.rs:12746` smoke test;
+/// Engine strips `steps` on `generate_turbo` per catalog.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate_turbo",
@@ -92,24 +72,8 @@ pub struct HiDreamGenerateInputs {
 pub struct HiDreamGenerateTurboInputs {
     #[cozy(flatten)]
     pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
     #[cozy(alias = "num_inference_steps")]
     pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(default = false)]
-    pub guidance_interval: bool,
-    pub images: Option<Vec<Value>>,
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image))]
-    pub image: Option<StagedMedia>,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -139,17 +103,13 @@ struct NormalizedHiDreamRequest {
     megapixels: Option<f64>,
     planned_width: u32,
     planned_height: u32,
-    explicit_dimensions: bool,
     steps_explicit: Option<usize>,
     planned_steps: usize,
     guidance_explicit: Option<f32>,
     planned_guidance: f32,
     guidance_interval: bool,
     seed: u64,
-    num_images: u32,
     turbo: bool,
-    output_format: ImageFormat,
-    adjustments: Vec<Value>,
 }
 
 fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
@@ -339,60 +299,23 @@ fn finalize_normalized_request(
     prompt_input: PromptInput,
     used_instructions_key: bool,
     direct_pictures: Vec<Value>,
-    direct_images: Option<Vec<Value>>,
-    direct_references: Option<Vec<Value>>,
-    single_image: Option<StagedMedia>,
     aspect_ratio: Option<AspectRatio>,
     megapixels_opt: Option<f64>,
-    width_opt: Option<u32>,
-    height_opt: Option<u32>,
     steps_opt: Option<i64>,
     guidance_opt: Option<f64>,
     negative_prompt: Option<String>,
     guidance_interval: bool,
     seed_opt: Option<u64>,
-    num_images: u32,
     turbo: bool,
-    output_format_opt: Option<String>,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {:?} declares a single-image output schema and cannot return num_images={num_images}",
-            entrypoint
-        )));
-    }
-
     let (prompt_text, prompt_pics, prompt_has_edit) =
         parse_prompt_pictures(prompt_input, used_instructions_key)?;
     let (pictures, has_edit_target) = if !direct_pictures.is_empty() {
         parse_direct_pictures(direct_pictures, "pictures")?
-    } else if !prompt_pics.is_empty() {
-        (prompt_pics, prompt_has_edit)
-    } else if let Some(imgs) = direct_images.filter(|v| !v.is_empty()) {
-        parse_direct_pictures(imgs, "images")?
-    } else if let Some(refs) = direct_references.filter(|v| !v.is_empty()) {
-        parse_direct_pictures(refs, "references")?
-    } else if let Some(single) = single_image {
-        (
-            vec![PreparedPicture {
-                name: String::new(),
-                media: single,
-                is_edit: false,
-                box_norm: None,
-                alt_staged_ids: Vec::new(),
-            }],
-            false,
-        )
     } else {
-        (Vec::new(), false)
+        (prompt_pics, prompt_has_edit)
     };
-
-    if width_opt == Some(0) || height_opt == Some(0) {
-        return Err(ModelError::InvalidInput(
-            "`width` and `height` must be positive integers".into(),
-        ));
-    }
 
     let megapixels = match megapixels_opt {
         None => None,
@@ -408,37 +331,9 @@ fn finalize_normalized_request(
 
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
     let aspect_ratio_f64 = aspect_ratio.as_ref().map(AspectRatio::ratio);
-    let (default_w, default_h) = resolve_hidream_o1_size(aspect_ratio_str.as_deref(), megapixels)
-        .map_err(ModelError::InvalidInput)?;
-    let explicit_dimensions = width_opt.is_some() || height_opt.is_some();
-    let mut adjustments = Vec::new();
-    let (planned_width, planned_height) = if explicit_dimensions {
-        let req_w = u64::from(width_opt.unwrap_or(default_w));
-        let req_h = u64::from(height_opt.unwrap_or(default_h));
-        let size_rule = SizeRule::new(HIDREAM_O1_PATCH as u32, 64, 4096);
-        let (snapped_w, snapped_h, warning) = size_rule.snap_explicit_size(req_w, req_h);
-        if let Some(msg) = warning {
-            tracing::warn!(
-                model = "hidream-o1",
-                requested_width = req_w,
-                requested_height = req_h,
-                applied_width = snapped_w,
-                applied_height = snapped_h,
-                "{msg}"
-            );
-            adjustments.push(json!({
-                "field": "size",
-                "kind": "adjusted",
-                "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{snapped_w}x{snapped_h}"),
-                "reason": msg,
-                "source": "handler",
-            }));
-        }
-        (snapped_w, snapped_h)
-    } else {
-        (default_w, default_h)
-    };
+    let (planned_width, planned_height) =
+        resolve_hidream_o1_size(aspect_ratio_str.as_deref(), megapixels)
+            .map_err(ModelError::InvalidInput)?;
 
     let effective_turbo = turbo
         || entrypoint == "generate_turbo"
@@ -469,16 +364,6 @@ fn finalize_normalized_request(
     };
     let planned_guidance = guidance_explicit.unwrap_or_else(|| default_guidance(effective_turbo));
 
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "HiDream-O1 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
     Ok(NormalizedHiDreamRequest {
         entrypoint: entrypoint.to_owned(),
         prompt_text,
@@ -490,36 +375,21 @@ fn finalize_normalized_request(
         megapixels,
         planned_width,
         planned_height,
-        explicit_dimensions,
         steps_explicit,
         planned_steps,
         guidance_explicit,
         planned_guidance,
         guidance_interval,
         seed: seed_opt.unwrap_or(42),
-        num_images: num_images.max(1),
         turbo: effective_turbo,
-        output_format,
-        adjustments,
     })
 }
 
 fn consume_generate_inputs(
-    inputs: HiDreamGenerateInputs,
+    inputs: GenerateInput,
     used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let HiDreamGenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        images,
-        references,
-        image,
-        output_format,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         pictures,
@@ -530,27 +400,20 @@ fn consume_generate_inputs(
         guidance,
         negative_prompt,
         guidance_interval,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "generate",
         prompt,
         used_instructions_key,
         pictures,
-        images,
-        references,
-        image,
         aspect_ratio,
         megapixels,
-        width,
-        height,
         steps,
         guidance,
         negative_prompt,
         guidance_interval,
         seed,
-        num_images,
-        turbo,
-        output_format,
+        false,
         meta,
     )
 }
@@ -560,21 +423,7 @@ fn consume_generate_turbo_inputs(
     used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let HiDreamGenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        steps,
-        guidance,
-        negative_prompt,
-        guidance_interval,
-        images,
-        references,
-        image,
-        output_format,
-    } = inputs.into_fields();
+    let HiDreamGenerateTurboInputsFields { catalog, steps } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         pictures,
@@ -587,21 +436,14 @@ fn consume_generate_turbo_inputs(
         prompt,
         used_instructions_key,
         pictures,
-        images,
-        references,
-        image,
         aspect_ratio,
         megapixels,
-        width,
-        height,
         steps,
-        guidance,
-        negative_prompt,
-        guidance_interval,
+        None,
+        None,
+        false,
         seed,
-        num_images,
-        turbo,
-        output_format,
+        true,
         meta,
     )
 }
@@ -626,7 +468,7 @@ fn build_prepared_invocation(
     features.insert("steps".into(), Value::from(req.planned_steps));
     features.insert("guidance_scale".into(), Value::from(req.planned_guidance));
     features.insert("seed".into(), Value::from(req.seed));
-    features.insert("num_images".into(), Value::from(req.num_images));
+    features.insert("num_images".into(), Value::from(1u32));
     features.insert("turbo".into(), Value::from(req.turbo));
     features.insert("block_count".into(), Value::from(meta.block_count));
     if let Some(ref ar) = req.aspect_ratio_str {
@@ -637,7 +479,7 @@ fn build_prepared_invocation(
     }
     features.insert(
         "output_format".into(),
-        Value::from(req.output_format.as_str()),
+        Value::from(ImageFormat::Webp.as_str()),
     );
     features.insert("pictures".into(), Value::from(req.pictures.len()));
     features.insert(
@@ -655,13 +497,12 @@ fn build_prepared_invocation(
 
     let entrypoint = req.entrypoint.clone();
     let turbo = req.turbo;
-    let adjustments = req.adjustments.clone();
     PreparedInvocation {
         entrypoint,
         request: Box::new(req),
         features,
         geometry: Some(geometry),
-        adjustments,
+        adjustments: Vec::new(),
         text_pre_encode: None,
         turbo,
         variant_override: None,
@@ -835,137 +676,116 @@ impl HiDreamO1Plugin {
             sess.pipeline.set_noise_source(noise_source);
         }
 
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
-        let num_images = req.num_images.max(1);
-        let mut artifacts = Vec::with_capacity(num_images as usize);
-        let mut final_out_dims = (req.planned_width, req.planned_height);
-        let mut adjustments = Vec::new();
-
-        for img_idx in 0..num_images {
-            if cancel_flag.load(Ordering::Acquire) {
-                return Err(ModelError::Cancelled);
-            }
-            let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-            let gen_params = HiDreamO1GenerateParams {
-                prompt: req.prompt_text.clone(),
-                negative_prompt: req.negative_prompt_explicit.clone(),
-                pictures: placed_refs.clone(),
-                aspect_ratio: req.aspect_ratio,
-                megapixels: req.megapixels,
-                explicit_size: req
-                    .explicit_dimensions
-                    .then_some((req.planned_width, req.planned_height)),
-                turbo: req.turbo,
-                steps: req.steps_explicit,
-                guidance: req.guidance_explicit,
-                guidance_interval: req.guidance_interval,
-                seed: img_seed,
-            };
-
-            let tap_enabled = ctx.tap_enabled();
-            let mut parity_taps = tap_enabled.then(HiDreamParityTaps::default);
-            let cancel_ref = Arc::clone(&cancel_flag);
-            ctx.set_stage("generating image");
-
-            let out = {
-                let (_step_ctx, sess_opt, sink) = ctx.run_parts_mut();
-                let sess = sess_opt
-                    .and_then(|s| s.as_any_mut().downcast_mut::<HiDreamO1Session>())
-                    .ok_or_else(|| {
-                        ModelError::Execution("RunCtx session is not a HiDreamO1Session".into())
-                    })?;
-                sess.pipeline.generate_with_taps(
-                    &gen_params,
-                    parity_taps.as_mut(),
-                    |step, total| {
-                        sink.on_progress(step, total.max(step), None);
-                    },
-                    || cancel_ref.load(Ordering::Relaxed),
-                )?
-            };
-
-            if out.cancelled || cancel_flag.load(Ordering::Acquire) {
-                return Err(ModelError::Cancelled);
-            }
-            for w in &out.warnings {
-                adjustments.push(json!({
-                    "field": "layout",
-                    "kind": "adjusted",
-                    "reason": w,
-                    "source": "handler",
-                }));
-            }
-
-            if let Some(taps) = parity_taps {
-                if let Some((shape, vals)) = taps.v_step0 {
-                    ctx.tap_f32("v.step0", Some(0), shape, &vals);
-                }
-                if let Some((shape, vals)) = taps.latent_final {
-                    ctx.tap_f32("latent.final", None, shape, &vals);
-                }
-                let img_f32: Vec<f32> = out
-                    .image
-                    .data
-                    .iter()
-                    .map(|&b| f32::from(b) / 255.0)
-                    .collect();
-                ctx.tap_f32(
-                    "image",
-                    None,
-                    vec![out.height as usize, out.width as usize, 3],
-                    &img_f32,
-                );
-                ctx.tap_recorder_mut()
-                    .set_decoded_rgb(out.image.data.clone());
-            }
-
-            let encoded = match req.output_format {
-                ImageFormat::Png => out.png_bytes,
-                ImageFormat::Webp | ImageFormat::Jpeg => {
-                    encode_image_rgb(&out.image.data, out.width, out.height, media_format)
-                        .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?
-                }
-            };
-            final_out_dims = (out.width, out.height);
-            let artifact = ctx.emit_image(
-                encoded,
-                req.output_format,
-                out.width,
-                out.height,
-                Some(img_seed),
-                Some(req.prompt_text.clone()),
-            )?;
-            artifacts.push(artifact);
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
         }
+        let gen_params = HiDreamO1GenerateParams {
+            prompt: req.prompt_text.clone(),
+            negative_prompt: req.negative_prompt_explicit.clone(),
+            pictures: placed_refs,
+            aspect_ratio: req.aspect_ratio,
+            megapixels: req.megapixels,
+            explicit_size: None,
+            turbo: req.turbo,
+            steps: req.steps_explicit,
+            guidance: req.guidance_explicit,
+            guidance_interval: req.guidance_interval,
+            seed: req.seed,
+        };
+
+        let tap_enabled = ctx.tap_enabled();
+        let mut parity_taps = tap_enabled.then(HiDreamParityTaps::default);
+        let cancel_ref = Arc::clone(&cancel_flag);
+        ctx.set_stage("generating image");
+
+        let out = {
+            let (_step_ctx, sess_opt, sink) = ctx.run_parts_mut();
+            let sess = sess_opt
+                .and_then(|s| s.as_any_mut().downcast_mut::<HiDreamO1Session>())
+                .ok_or_else(|| {
+                    ModelError::Execution("RunCtx session is not a HiDreamO1Session".into())
+                })?;
+            sess.pipeline.generate_with_taps(
+                &gen_params,
+                parity_taps.as_mut(),
+                |step, total| {
+                    sink.on_progress(step, total.max(step), None);
+                },
+                || cancel_ref.load(Ordering::Relaxed),
+            )?
+        };
+
+        if out.cancelled || cancel_flag.load(Ordering::Acquire) {
+            return Err(ModelError::Cancelled);
+        }
+        let mut adjustments = Vec::new();
+        for w in &out.warnings {
+            adjustments.push(json!({
+                "field": "layout",
+                "kind": "adjusted",
+                "reason": w,
+                "source": "handler",
+            }));
+        }
+
+        if let Some(taps) = parity_taps {
+            if let Some((shape, vals)) = taps.v_step0 {
+                ctx.tap_f32("v.step0", Some(0), shape, &vals);
+            }
+            if let Some((shape, vals)) = taps.latent_final {
+                ctx.tap_f32("latent.final", None, shape, &vals);
+            }
+            let img_f32: Vec<f32> = out
+                .image
+                .data
+                .iter()
+                .map(|&b| f32::from(b) / 255.0)
+                .collect();
+            ctx.tap_f32(
+                "image",
+                None,
+                vec![out.height as usize, out.width as usize, 3],
+                &img_f32,
+            );
+            ctx.tap_recorder_mut()
+                .set_decoded_rgb(out.image.data.clone());
+        }
+
+        let encoded = encode_image_rgb(
+            &out.image.data,
+            out.width,
+            out.height,
+            ImageOutputFormat::Webp,
+        )
+        .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
+        let artifact = ctx.emit_image(
+            encoded,
+            ImageFormat::Webp,
+            out.width,
+            out.height,
+            Some(req.seed),
+            Some(req.prompt_text.clone()),
+        )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = req.prompt_text;
-        meta_mut.width = final_out_dims.0;
-        meta_mut.height = final_out_dims.1;
+        meta_mut.width = out.width;
+        meta_mut.height = out.height;
         meta_mut.steps = req.planned_steps;
         meta_mut.guidance_scale = req.planned_guidance;
         meta_mut.seed = req.seed;
-        meta_mut.format = req.output_format;
+        meta_mut.format = ImageFormat::Webp;
         meta_mut.references = bound_refs;
         meta_mut.peak_vram_bytes = peak_vram_bytes;
         meta_mut.adjustments = adjustments;
 
-        if artifacts.len() == 1 {
-            Ok(ModelOutput::Image(artifacts.remove(0)))
-        } else {
-            Ok(ModelOutput::Multi {
-                artifacts: artifacts.into_iter().map(OutputArtifact::Image).collect(),
-            })
-        }
+        Ok(ModelOutput::Image(artifact))
     }
 }
 
 impl ModelPlugin for HiDreamO1Plugin {
-    type Inputs = HiDreamGenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &HIDREAM_O1_SPEC
@@ -1069,20 +889,30 @@ impl ModelPlugin for HiDreamO1Plugin {
             }
         }
 
-        let req = match entrypoint {
-            "" | "generate" | "image" | "edit" | "ref" => {
-                let parsed = HiDreamGenerateInputs::from_wire_value(normalized)?;
-                consume_generate_inputs(parsed, used_instructions_key, meta)?
-            }
-            "generate_turbo" => {
-                let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
-                consume_generate_turbo_inputs(parsed, used_instructions_key, meta)?
-            }
+        let canonical_ep = match entrypoint {
+            "" | "generate" | "image" | "edit" | "ref" => "generate",
+            "generate_turbo" => "generate_turbo",
             other => {
                 return Err(ModelError::InvalidInput(format!(
                     "plugin `{}` does not support entrypoint `{other}` (supported: generate, generate_turbo)",
                     HIDREAM_O1_SPEC.id
                 )));
+            }
+        };
+        if let Some(obj) = normalized.as_object() {
+            for k in obj.keys() {
+                self.spec().check_retired_field(Some(canonical_ep), k)?;
+            }
+        }
+
+        let req = match canonical_ep {
+            "generate_turbo" => {
+                let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
+                consume_generate_turbo_inputs(parsed, used_instructions_key, meta)?
+            }
+            _ => {
+                let parsed = GenerateInput::from_wire_value(normalized)?;
+                consume_generate_inputs(parsed, used_instructions_key, meta)?
             }
         };
         Ok(build_prepared_invocation(req, meta))
@@ -1254,7 +1084,7 @@ mod tests {
                 );
             }
         };
-        check_ep("generate", HiDreamGenerateInputs::FIELDS);
+        check_ep("generate", GenerateInput::FIELDS);
         check_ep("generate_turbo", HiDreamGenerateTurboInputs::FIELDS);
     }
 
@@ -1284,8 +1114,6 @@ mod tests {
                     "guidance_interval": false,
                     "steps": 2,
                     "guidance": 4.5,
-                    "width": 512,
-                    "height": 512,
                     "pictures": [
                         {"name": "Cat", "image": {"file": "pictures.0.image"}, "box": [0.1, 0.2, 0.6, 0.8]}
                     ]
@@ -1303,7 +1131,10 @@ mod tests {
         assert!(!req.guidance_interval);
         assert_eq!(req.steps_explicit, Some(2));
         assert_eq!(req.guidance_explicit, Some(4.5));
-        assert!(req.explicit_dimensions);
+        assert_eq!(
+            (req.planned_width, req.planned_height),
+            resolve_hidream_o1_size(Some("16:9"), Some(3.6)).unwrap()
+        );
 
         // 2. Map-shaped `prompt.references` with `.file` / `.image` fallback, box, and audio skip.
         let tmp = tempfile::tempdir().unwrap();
@@ -1445,32 +1276,23 @@ mod tests {
     }
 
     #[test]
-    fn explicit_size_snapping_and_single_sided_dimensions_emit_adjustment_warning() {
+    fn non_catalog_wire_fields_are_refused_loudly() {
         let plugin = HiDreamO1Plugin::new();
         let meta = PrepareMeta::default();
 
-        let prep = plugin.prepare("generate", json!({"prompt": "a cat", "width": 1000, "height": 777}), &meta).unwrap();
-        assert_eq!((&prep.features["width"], &prep.features["height"]), (&json!(992), &json!(768)));
-        assert_eq!(prep.adjustments.len(), 1);
-        assert_eq!(
-            (&prep.adjustments[0]["field"], &prep.adjustments[0]["kind"], &prep.adjustments[0]["requested"], &prep.adjustments[0]["applied"], &prep.adjustments[0]["source"]),
-            (&json!("size"), &json!("adjusted"), &json!("1000x777"), &json!("992x768"), &json!("handler"))
-        );
-        assert!(prep.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
-
-        let (default_w, default_h) = resolve_hidream_o1_size(None, None).unwrap();
-        let single_w = plugin.prepare("generate", json!({"prompt": "a cat", "width": 1000}), &meta).unwrap();
-        assert_eq!((&single_w.features["width"], &single_w.features["height"]), (&json!(992), &json!(default_h)));
-        assert_eq!(single_w.adjustments[0]["applied"], json!(format!("992x{default_h}")));
-        assert!(single_w.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
-
-        let single_h = plugin.prepare("generate", json!({"prompt": "a cat", "height": 1024}), &meta).unwrap();
-        assert_eq!((&single_h.features["width"], &single_h.features["height"]), (&json!(default_w), &json!(1024)));
-        assert!(single_h.adjustments.is_empty());
-        assert!(single_h.request.downcast_ref::<NormalizedHiDreamRequest>().unwrap().explicit_dimensions);
-
-        let clamped = plugin.prepare("generate", json!({"prompt": "a cat", "width": 32, "height": 5000}), &meta).unwrap();
-        assert_eq!((&clamped.features["width"], &clamped.features["height"]), (&json!(64), &json!(4096)));
-        assert_eq!(clamped.adjustments.len(), 1);
+        // Non-catalog keys stripped by Engine (`width`, `height`, `output_format`, `images`, etc.)
+        // are refused loudly as `SchemaError::UnknownField`.
+        for (ep, bad) in [
+            ("generate", json!({"prompt": "a cat", "width": 1000, "height": 777})),
+            ("generate", json!({"prompt": "a cat", "output_format": "png"})),
+            ("generate_turbo", json!({"prompt": "a cat", "width": 1024})),
+            ("generate_turbo", json!({"prompt": "a cat", "guidance": 5.0})),
+        ] {
+            let err = plugin.prepare(ep, bad, &meta).unwrap_err();
+            assert!(
+                matches!(err, ModelError::Schema(cozy_plugin_spec::SchemaError::UnknownField { .. })),
+                "expected UnknownField on {ep}, got {err:?}"
+            );
+        }
     }
 }

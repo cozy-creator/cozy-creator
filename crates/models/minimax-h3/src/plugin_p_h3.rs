@@ -62,13 +62,12 @@ use tensorfs::store::Checkpoint;
 
 use crate::checkpoints::{
     encode_rgb8_image, estimate_reference_tokens, h3_trunk_need_set, is_vram_oom_error,
-    live_weight_loader, load_base_adaln_tables_from_checkpoint, parse_output_image_format,
+    live_weight_loader, load_base_adaln_tables_from_checkpoint,
     resolve_h3_image_attention_policy_for_lane,
 };
 use crate::p_h3_image::{
     PH3_IMAGE_AUDIO_LATENTS, PH3_IMAGE_DEFAULT_MEGAPIXELS, PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
-    PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS, PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES,
-    PH3_IMAGE_MAX_SIDE, PH3_IMAGE_MIN_SIDE, PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_PICTURE_MAX_PIXELS,
+    PH3_IMAGE_GRID, PH3_IMAGE_MAX_PICTURES, PH3_IMAGE_PATCH_SIZE, PH3_IMAGE_PICTURE_MAX_PIXELS,
     PH3_IMAGE_PICTURE_MIN_PIXELS, PH3_IMAGE_SHIFT, PH3_IMAGE_STEPS, PH3_IMAGE_TEXT_LAYERS,
     PH3_IMAGE_UPSCALE_PROMPT, PH3_IMAGE_VISION_PIXELS, PH3ImageConfig, PH3ImageVaeBridge,
     TextConnector, TextConnectorConfig, build_ph3_image_packed_layout, draw_ph3_image_rng,
@@ -89,10 +88,14 @@ pub const TAP_PH3_LATENT_FINAL: &str = "latent.final";
 pub const TAP_PH3_OUTPUT: &str = "image";
 
 // ============================================================================
-// Single-Declaration Typed Wire Input Contracts
+// Temporary Compatibility Wrapper (`generate`)
 // ============================================================================
 
 /// Wire input contract for `p-h3-image/generate` (flattening catalog [`GenerateInput`]).
+///
+/// Retains `prompt` solely for legacy `cozy-runtime` tests
+/// (`crates/cozy-runtime/src/plugin_host.rs:3838`, `crates/cozy-runtime/src/server.rs:12855`);
+/// Engine strips `prompt` on `p-h3-image/generate` per catalog.
 #[derive(Debug, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
@@ -104,46 +107,6 @@ pub struct PH3ImageGenerateInputs {
     pub catalog: GenerateInput,
     #[cozy(staged_media(image), max_items = 8)]
     pub prompt: Option<PromptInput>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    pub output_format: Option<String>,
-    #[cozy(alias = "picture")]
-    pub image: Option<Value>,
-    #[cozy(alias = "pictures", alias = "reference_images")]
-    pub references: Option<Vec<Value>>,
-}
-
-/// Wire input contract for `p-h3-image/upscale` (flattening catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "The picture larger: an edit of it at the size asked, Picture 1 Lanczos-upscaled to the canvas both as the condition and, below `denoise`, as the start.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct PH3ImageUpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    #[cozy(staged_media(image), max_items = 8, alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub upscale: bool,
-    pub strength: Option<f64>,
-    pub edit_frame: Option<CatalogEditFrame>,
-    pub output_format: Option<String>,
-    pub picture: Option<Value>,
-    #[cozy(alias = "pictures", alias = "reference_images")]
-    pub references: Option<Vec<Value>>,
 }
 
 /// Validated, normalized request produced during `prepare()` and executed in `run_prepared()`.
@@ -268,62 +231,6 @@ fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
     }
 }
 
-fn parse_direct_references(
-    raw: Vec<Value>,
-) -> ModelResult<(Vec<PreparedImageReference>, bool)> {
-    if raw.len() > PH3_IMAGE_MAX_PICTURES {
-        return Err(ModelError::InvalidInput(format!(
-            "p-h3-image accepts at most {PH3_IMAGE_MAX_PICTURES} reference pictures (got {})",
-            raw.len()
-        )));
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    let mut edit_idx: Option<usize> = None;
-    for (i, item) in raw.into_iter().enumerate() {
-        let field = format!("pictures[{i}]");
-        let (is_edit, media) = match item {
-            Value::Object(mut obj) => {
-                let role_str = match obj.remove("role") {
-                    None | Some(Value::Null) => None,
-                    Some(Value::String(s)) => Some(s),
-                    Some(_) => {
-                        return Err(ModelError::InvalidInput(format!(
-                            "`{field}.role` must be a string (`reference` or `edit`)"
-                        )));
-                    }
-                };
-                let is_edit =
-                    parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-                let _ = obj.remove("key");
-                let _ = obj.remove("name");
-                let _ = obj.remove("label");
-                let media = StagedMedia::from_wire_value(&field, Value::Object(obj))?;
-                (is_edit, media)
-            }
-            other => (false, StagedMedia::from_wire_value(&field, other)?),
-        };
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedImageReference { media, is_edit });
-    }
-    let has_edit = if let Some(idx) = edit_idx {
-        if idx > 0 {
-            let edited = out.remove(idx);
-            out.insert(0, edited);
-        }
-        true
-    } else {
-        false
-    };
-    Ok((out, has_edit))
-}
-
 fn parse_prompt_references(
     prompt: PromptInput,
 ) -> ModelResult<(String, Vec<PreparedImageReference>, bool)> {
@@ -382,26 +289,13 @@ fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<Option<EditF
 fn build_normalized_ph3(
     upscale: bool,
     active_prompt: PromptInput,
-    direct_refs: Option<Vec<Value>>,
-    single_image: Option<Value>,
     required_upscale_image: Option<StagedMedia>,
     aspect_ratio_opt: Option<AspectRatio>,
     megapixels_opt: Option<f64>,
-    width_opt: Option<u32>,
-    height_opt: Option<u32>,
     denoise_opt: Option<f64>,
     seed_opt: Option<u64>,
-    num_images: u32,
     edit_frame_opt: Option<CatalogEditFrame>,
-    output_format_opt: Option<String>,
-    single_image_output: bool,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
-    if single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "p-h3-image entrypoint declares a single-image output schema and cannot return num_images={num_images}"
-        )));
-    }
-
     let canonical = PH3ImageConfig::canonical();
     let denoise = match denoise_opt {
         None => PH3_IMAGE_DEFAULT_UPSCALE_DENOISE,
@@ -416,13 +310,7 @@ fn build_normalized_ph3(
     };
 
     let megapixels = match megapixels_opt {
-        None => {
-            if upscale {
-                PH3_IMAGE_DEFAULT_UPSCALE_MEGAPIXELS
-            } else {
-                PH3_IMAGE_DEFAULT_MEGAPIXELS
-            }
-        }
+        None => PH3_IMAGE_DEFAULT_MEGAPIXELS,
         Some(mp) => {
             if !mp.is_finite() || mp < canonical.min_megapixels || mp > canonical.max_megapixels {
                 return Err(ModelError::InvalidInput(format!(
@@ -438,42 +326,14 @@ fn build_normalized_ph3(
         .map(|ar| ar.as_str().trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let (width, height, explicit_dimensions) = match (width_opt, height_opt) {
-        (Some(w_raw), Some(h_raw)) => {
-            if w_raw == 0 || h_raw == 0 {
-                return Err(ModelError::InvalidInput(
-                    "`width` and `height` must be positive integers".into(),
-                ));
-            }
-            let rule = strassen_media::fit::SizeRule::new(
-                PH3_IMAGE_GRID,
-                PH3_IMAGE_MIN_SIDE,
-                PH3_IMAGE_MAX_SIDE,
-            );
-            let (w, h, warn) = rule.snap_explicit_size(u64::from(w_raw), u64::from(h_raw));
-            if let Some(msg) = warn {
-                tracing::warn!(model = "p-h3-image", "{msg}");
-            }
-            (w, h, true)
-        }
-        (None, None) => {
-            let (aw, ah) = match aspect_ratio.as_deref() {
-                Some(ar) => strassen_media::aspect::parse_aspect_pair(ar)
-                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-                None => (1.0, 1.0),
-            };
-            let (w, h) = canonical
-                .snap_canvas(aw, ah, megapixels)
-                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            (w, h, false)
-        }
-        _ => {
-            return Err(ModelError::InvalidInput(
-                "p-h3-image requires either both `width` and `height`, or neither (`aspect_ratio`/`megapixels`)"
-                    .into(),
-            ));
-        }
+    let (aw, ah) = match aspect_ratio.as_deref() {
+        Some(ar) => strassen_media::aspect::parse_aspect_pair(ar)
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
+        None => (1.0, 1.0),
     };
+    let (width, height) = canonical
+        .snap_canvas(aw, ah, megapixels)
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     let (raw_prompt_text, prompt_refs, prompt_has_edit) = parse_prompt_references(active_prompt)?;
     let prompt_text = if upscale && raw_prompt_text.trim().is_empty() {
@@ -483,45 +343,25 @@ fn build_normalized_ph3(
     };
 
     let (references, found_edit) = if let Some(img) = required_upscale_image {
-        let mut refs = vec![PreparedImageReference {
-            media: img,
-            is_edit: false,
-        }];
-        if let Some(extra) = direct_refs {
-            let (mut extra_refs, _) = parse_direct_references(extra)?;
-            refs.append(&mut extra_refs);
-        }
-        if refs.len() > PH3_IMAGE_MAX_PICTURES {
-            return Err(ModelError::InvalidInput(format!(
-                "p-h3-image accepts at most {PH3_IMAGE_MAX_PICTURES} reference pictures (got {})",
-                refs.len()
-            )));
-        }
-        (refs, false)
-    } else if let Some(direct) = direct_refs {
-        parse_direct_references(direct)?
-    } else if let Some(single) = single_image.filter(|v| !v.is_null()) {
-        parse_direct_references(vec![single])?
+        (
+            vec![PreparedImageReference {
+                media: img,
+                is_edit: false,
+            }],
+            false,
+        )
     } else {
         (prompt_refs, prompt_has_edit)
     };
 
     let has_edit_target = !upscale && found_edit;
-    if upscale && references.is_empty() {
-        return Err(ModelError::InvalidInput(
-            "p-h3-image `upscale` requires an input picture (`image` or `pictures[0]`)".into(),
-        ));
-    }
-
     let edit_frame = convert_edit_frame(edit_frame_opt)?;
-    let output_format = parse_output_image_format(output_format_opt.as_deref())
-        .map_err(ModelError::InvalidInput)?;
 
     Ok(NormalizedPH3ImageRequest {
         prompt: prompt_text,
         width,
         height,
-        explicit_dimensions,
+        explicit_dimensions: false,
         megapixels,
         aspect_ratio,
         references,
@@ -530,27 +370,15 @@ fn build_normalized_ph3(
         upscale,
         denoise,
         seed: seed_opt.unwrap_or(42),
-        num_images: num_images.max(1),
-        output_format,
+        num_images: 1,
+        output_format: ImageFormat::Webp,
     })
 }
 
 fn normalize_generate_inputs(
     inputs: PH3ImageGenerateInputs,
-    single_image_output: bool,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
-    let PH3ImageGenerateInputsFields {
-        catalog,
-        prompt,
-        width,
-        height,
-        num_images,
-        upscale,
-        denoise,
-        output_format,
-        image,
-        references,
-    } = inputs.into_fields();
+    let PH3ImageGenerateInputsFields { catalog, prompt } = inputs.into_fields();
 
     let cozy_model_catalog::models::p_h3_image::GenerateInputFields {
         instructions,
@@ -567,67 +395,34 @@ fn normalize_generate_inputs(
     };
 
     build_normalized_ph3(
-        upscale,
+        false,
         active_prompt,
-        references,
-        image,
         None,
         aspect_ratio,
         megapixels,
-        width,
-        height,
-        denoise,
+        None,
         seed,
-        num_images,
         edit_frame,
-        output_format,
-        single_image_output,
     )
 }
 
-fn normalize_upscale_inputs(
-    inputs: PH3ImageUpscaleInputs,
-    single_image_output: bool,
-) -> ModelResult<NormalizedPH3ImageRequest> {
-    let PH3ImageUpscaleInputsFields {
-        catalog,
-        prompt,
-        aspect_ratio,
-        width,
-        height,
-        num_images,
-        upscale,
-        strength,
-        edit_frame,
-        output_format,
-        picture,
-        references,
-    } = inputs.into_fields();
-
+fn normalize_upscale_inputs(inputs: UpscaleInput) -> ModelResult<NormalizedPH3ImageRequest> {
     let cozy_model_catalog::models::p_h3_image::UpscaleInputFields {
         image,
         megapixels,
         denoise,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
 
-    let eff_denoise = strength.unwrap_or(denoise);
     build_normalized_ph3(
-        upscale,
-        prompt.unwrap_or_default(),
-        references,
-        picture,
+        true,
+        PromptInput::default(),
         Some(image),
-        aspect_ratio,
+        None,
         Some(megapixels),
-        width,
-        height,
-        Some(eff_denoise),
+        Some(denoise),
         seed,
-        num_images,
-        edit_frame,
-        output_format,
-        single_image_output,
+        None,
     )
 }
 
@@ -1574,7 +1369,7 @@ impl ModelPlugin for PH3ImagePlugin {
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
             "" | "generate" | "image" => Some(PH3ImageGenerateInputs::FIELDS),
-            "upscale" => Some(PH3ImageUpscaleInputs::FIELDS),
+            "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
         }
     }
@@ -1710,12 +1505,12 @@ impl ModelPlugin for PH3ImagePlugin {
         }
         let req = match canonical_ep {
             "upscale" => {
-                let wire = PH3ImageUpscaleInputs::from_wire_value(payload)?;
-                normalize_upscale_inputs(wire, meta.single_image_output)?
+                let wire = UpscaleInput::from_wire_value(payload)?;
+                normalize_upscale_inputs(wire)?
             }
             _ => {
                 let wire = PH3ImageGenerateInputs::from_wire_value(payload)?;
-                normalize_generate_inputs(wire, meta.single_image_output)?
+                normalize_generate_inputs(wire)?
             }
         };
 
@@ -1794,7 +1589,7 @@ impl ModelPlugin for PH3ImagePlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> ModelResult<ModelOutput> {
-        let mut req = normalize_generate_inputs(inputs, false)?;
+        let mut req = normalize_generate_inputs(inputs)?;
         for r in &mut req.references {
             r.media
                 .resolve("references", MediaKind::Image, ctx.staged_inputs())?;
@@ -1975,9 +1770,12 @@ mod tests {
         assert_eq!((tw, th), (3872, 2176));
 
         let req_explicit_ar = prepare_ph3(
-            "upscale",
+            "generate",
             json!({
-                "image": {"file": "in0"},
+                "instructions": {
+                    "text": "edit <Picture 1>",
+                    "references": [{"key": "hero.1", "type": "image", "file": "in0", "role": "edit"}]
+                },
                 "aspect_ratio": "1:1",
                 "megapixels": 8.0
             }),
@@ -1987,6 +1785,16 @@ mod tests {
             resolve_ph3_target_canvas(&req_explicit_ar, Some((1920, 1080)), PH3_IMAGE_GRID)
                 .unwrap();
         assert_eq!(sw, sh);
+
+        // Non-catalog keys stripped by Engine fail loudly on both `generate` and `upscale`.
+        for (ep, bad) in [
+            ("generate", json!({"instructions": "hi", "width": 1024, "height": 1024})),
+            ("generate", json!({"instructions": "hi", "output_format": "png"})),
+            ("upscale", json!({"image": {"file": "in0"}, "aspect_ratio": "1:1"})),
+            ("upscale", json!({"image": {"file": "in0"}, "strength": 0.5})),
+        ] {
+            assert!(prepare_ph3(ep, bad).is_err());
+        }
 
         let too_many_refs: Vec<Value> = (0..=PH3_IMAGE_MAX_PICTURES)
             .map(|i| json!({"key": format!("k{i}"), "type": "image", "file": format!("in{i}")}))
