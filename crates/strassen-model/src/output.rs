@@ -172,17 +172,9 @@ pub fn mux_rgb8_mp4(
             sample_rate,
             ..Default::default()
         }));
-    let mut mux = Mp4StreamWriter::start(config)?;
-    mux.push_rgb8_chunk(rgb, frame_count as usize)?;
-    if let Some((_, left, right)) = stereo {
-        mux.push_audio_stereo_f32(left, right)?;
-    }
-    let summary = mux.finish()?;
-    if summary.frames_written != frame_count as usize || summary.has_audio != audio_rate.is_some() {
-        return Err(ModelError::Execution("incomplete MP4 stream".into()));
-    }
+    let bytes = mux_frames(config, frame_count, rgb, stereo.map(|(_, l, r)| (l, r)))?;
     Ok(MuxedVideo {
-        bytes: std::fs::read(summary.output_path).map_err(io_error)?,
+        bytes,
         width,
         height,
         fps: f64::from(fps.0) / f64::from(fps.1),
@@ -224,10 +216,153 @@ pub fn finalize_video_output(
     Ok(ModelOutput::Video(artifact))
 }
 
+/// Encode a packed RGB8 clip with its exact model clock and optional stereo samples.
+pub fn mux_frames(
+    config: Mp4StreamWriterConfig,
+    frame_count: u32,
+    rgb: &[u8],
+    stereo: Option<(&[f32], &[f32])>,
+) -> Result<Vec<u8>> {
+    let has_audio = config.audio.is_some();
+    let mut mux = Mp4StreamWriter::start(config)?;
+    mux.push_rgb8_chunk(rgb, frame_count as usize)?;
+    if let Some((left, right)) = stereo {
+        mux.push_audio_stereo_f32(left, right)?;
+    }
+    let summary = mux.finish()?;
+    if summary.frames_written != frame_count as usize || summary.has_audio != has_audio {
+        return Err(ModelError::Execution("incomplete MP4 stream".into()));
+    }
+
+    std::fs::read(summary.output_path).map_err(io_error)
+}
+
+pub fn fast_mp4_config(
+    mp4_path: &Path,
+    width: u32,
+    height: u32,
+    fps_rational: (u32, u32),
+    audio_sample_rate: Option<u32>,
+) -> Mp4StreamWriterConfig {
+    let (fps_num, fps_den) = fps_rational;
+    let mut cfg = Mp4StreamWriterConfig::new(mp4_path, width, height).with_preset("ultrafast");
+    cfg = if fps_den <= 1 {
+        cfg.with_fps(fps_num.max(1))
+    } else {
+        cfg.with_fps_rational(fps_num.max(1), fps_den)
+    };
+    cfg.audio = audio_sample_rate.map(|sr| Mp4AudioConfig {
+        sample_rate: sr,
+        channels: 2,
+        bitrate_kbps: 192,
+    });
+    cfg
+}
+
+#[derive(Clone, Copy)]
+pub enum FrameCountField {
+    NumFrames,
+    FrameCount,
+}
+
+/// Publish an already muxed video through the same output byte limit used by other models.
+#[allow(clippy::too_many_arguments)]
+pub fn emit_mp4(
+    ctx: &mut RunCtx<'_>,
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    frame_count: u32,
+    fps: f64,
+    has_audio: bool,
+    sample_rate: u32,
+    seed: u64,
+    prompt: String,
+    peak_vram_bytes: u64,
+    field: FrameCountField,
+) -> Result<ModelOutput> {
+    use serde_json::json;
+    let video = MuxedVideo {
+        bytes,
+        width,
+        height,
+        fps,
+        frame_count,
+        audio_rate: has_audio.then_some(sample_rate),
+    };
+    let out = finalize_video_output(ctx, video, Some(seed), Some(prompt))?;
+    let meta = ctx.run_meta_mut();
+    // Some silent runs retain the model's nominal sample rate for downstream callers.
+    meta.audio_sample_rate = sample_rate;
+    meta.peak_vram_bytes = peak_vram_bytes;
+    for (key, value) in [
+        ("fps", json!(fps)),
+        ("seed", json!(seed)),
+        ("has_audio", json!(has_audio)),
+    ] {
+        meta.video_fields.insert(key.into(), value.clone());
+        meta.extra_doc_fields.insert(key.into(), value);
+    }
+    meta.video_fields
+        .insert("num_frames".into(), json!(frame_count));
+    meta.video_fields
+        .insert("audio_sample_rate".into(), json!(sample_rate));
+    let count_key = match field {
+        FrameCountField::NumFrames => "num_frames",
+        FrameCountField::FrameCount => {
+            meta.extra_doc_fields
+                .insert("audio_sample_rate".into(), json!(sample_rate));
+            "frame_count"
+        }
+    };
+    meta.extra_doc_fields
+        .insert(count_key.into(), json!(frame_count));
+    meta.extra_doc_fields.insert("width".into(), json!(width));
+    meta.extra_doc_fields.insert("height".into(), json!(height));
+    meta.extra_doc_fields
+        .insert("prompt".into(), json!(meta.prompt));
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::LocalRunHarness;
+
+    #[test]
+    fn muxed_metadata_preserves_both_video_contracts() {
+        for field in [FrameCountField::NumFrames, FrameCountField::FrameCount] {
+            let mut harness = LocalRunHarness::new();
+            let mut ctx = harness.ctx().unwrap();
+            let fps = 24000. / 1001.;
+            let out = emit_mp4(
+                &mut ctx,
+                vec![1; 8],
+                128,
+                64,
+                9,
+                fps,
+                false,
+                48000,
+                42,
+                "scene".into(),
+                99,
+                field,
+            )
+            .unwrap();
+            assert!(
+                matches!(out,ModelOutput::Video(v) if v.seed==Some(42) && v.fps==fps && !v.has_audio)
+            );
+            let meta = ctx.run_meta();
+            assert_eq!(meta.video_fields["num_frames"], 9);
+            assert_eq!(meta.video_fields["audio_sample_rate"], 48000);
+            assert_eq!(meta.peak_vram_bytes, 99);
+            let alt = matches!(field, FrameCountField::FrameCount);
+            assert_eq!(meta.extra_doc_fields.contains_key("frame_count"), alt);
+            assert_eq!(meta.extra_doc_fields.contains_key("audio_sample_rate"), alt);
+            assert_eq!(meta.extra_doc_fields.contains_key("num_frames"), !alt);
+        }
+    }
 
     #[test]
     fn emitters_preserve_alpha_taps_and_output_limit() {

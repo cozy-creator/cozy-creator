@@ -20,7 +20,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -295,58 +295,8 @@ fn validate_sr_scale(scale: f64) -> Result<f64> {
 
 /// Normalize Calcifer structured prompt objects (`{"text": "...", "references": [...]}`) to plain
 /// strings before strict `#[derive(ModelInputs)]` parsing, rejecting non-string/non-object types.
-fn normalize_prompt_field(
-    obj: &mut serde_json::Map<String, Value>,
-    field: &str,
-) -> Result<()> {
-    let Some(val) = obj.get(field).cloned() else {
-        return Ok(());
-    };
-    match val {
-        Value::Null => {
-            obj.insert(field.to_owned(), Value::String(String::new()));
-            Ok(())
-        }
-        Value::String(_) => Ok(()),
-        Value::Object(ref map) => {
-            let text = match map.get("text") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.text` must be a string"
-                    )));
-                }
-            };
-            obj.insert(field.to_owned(), Value::String(text));
-            Ok(())
-        }
-        other => Err(ModelError::InvalidInput(format!(
-            "`{field}` must be a string or structured prompt object, got {other}"
-        ))),
-    }
-}
-
 fn normalize_wire_payload(mut payload: Value) -> Result<Value> {
-    if payload.is_null() {
-        payload = json!({});
-    }
-    let Some(obj) = payload.as_object_mut() else {
-        return Err(ModelError::InvalidInput(
-            "Kandinsky 6.0 request payload must be a JSON object".into(),
-        ));
-    };
-    normalize_prompt_field(obj, "prompt")?;
-    normalize_prompt_field(obj, "instructions")?;
-    normalize_prompt_field(obj, "negative_prompt")?;
-    // Normalize empty string aspect_ratio to null so `Option<AspectRatio>` accepts it cleanly.
-    if obj
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().is_empty())
-    {
-        obj.insert("aspect_ratio".to_owned(), Value::Null);
-    }
+    strassen_model::prepare::normalize_text_fields(&mut payload, "Kandinsky 6.0")?;
     Ok(payload)
 }
 
@@ -575,16 +525,12 @@ fn build_prepared_invocation(
 
     let adjustments = req.adjustments.clone();
     PreparedInvocation {
-        entrypoint: entrypoint.to_owned(),
-        request: Box::new(req),
         features,
         geometry,
         adjustments,
         text_pre_encode,
-        turbo: false,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
         session_key_tags,
+        ..PreparedInvocation::new(entrypoint, req)
     }
 }
 
@@ -905,28 +851,10 @@ fn mux_kandinsky6_mp4(
     rgb_all: &[u8],
     audio_stereo_f32: Option<(&[f32], &[f32], u32)>,
 ) -> Result<Vec<u8>> {
-    let mp4_path = work_dir.join("kandinsky6_out.mp4");
-    let mut cfg = Mp4StreamWriterConfig::new(&mp4_path, width, height).with_preset("ultrafast");
-    cfg.fps = fps.max(1);
-    cfg.audio = audio_stereo_f32.map(|(_, _, sr)| Mp4AudioConfig {
-        sample_rate: sr,
-        channels: 2,
-        bitrate_kbps: 192,
-    });
-    let mut writer = Mp4StreamWriter::start(cfg)
-        .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?;
-    writer
-        .push_rgb8_chunk(rgb_all, num_frames as usize)
-        .map_err(|e| ModelError::Execution(format!("MP4 mux video push: {e}")))?;
-    if let Some((left, right, _sr)) = audio_stereo_f32 {
-        writer
-            .push_audio_stereo_f32(left, right)
-            .map_err(|e| ModelError::Execution(format!("MP4 mux audio push: {e}")))?;
-    }
-    let _summary = writer
-        .finish()
-        .map_err(|e| ModelError::Execution(format!("MP4 mux finish: {e}")))?;
-    fs::read(&mp4_path).map_err(|e| ModelError::Execution(format!("read muxed MP4: {e}")))
+    let cfg = strassen_model::output::fast_mp4_config(
+        &work_dir.join("kandinsky6_out.mp4"), width, height, (fps, 1), audio_stereo_f32.map(|(_,_,sr)| sr),
+    );
+    strassen_model::output::mux_frames(cfg, num_frames, rgb_all, audio_stereo_f32.map(|(l,r,_)| (l,r)))
 }
 
 fn rgb8_frames_to_5d_tensor(
@@ -1103,29 +1031,6 @@ fn staged_path<'a>(media: &'a StagedMedia, field: &str) -> Result<&'a Path> {
                 "Kandinsky 6.0 staged media field `{field}` was not resolved"
             ))
         })
-}
-
-fn resolve_work_dir(ctx: &RunCtx<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
-    if let Some(dir) = ctx.work_dir() {
-        return Ok((dir.to_path_buf(), None));
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "cozy-kandinsky6-plugin-{}-{}",
-        std::process::id(),
-        NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir)
-        .map_err(|e| ModelError::Execution(format!("create temp work_dir: {e}")))?;
-    Ok((dir.clone(), Some(dir)))
-}
-
-struct TempDirCleanup(Option<PathBuf>);
-impl Drop for TempDirCleanup {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.0 {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1916,12 +1821,7 @@ impl Kandinsky6Plugin {
         };
 
         let (engine, dit_lane, instance_id, lora_epoch) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Kandinsky6Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("expected Kandinsky6Session on RunCtx".into())
-                })?;
+            let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
             let Kandinsky6SessionInner::Sr { dit_lane, .. } = sess.inner else {
                 return Err(ModelError::InvalidInput(
                     "expected Kandinsky 6.0 VSR session for `upscale`".into(),
@@ -2151,7 +2051,7 @@ impl Kandinsky6Plugin {
             fs::read(&mp4_path).map_err(|e| ModelError::Execution(format!("read VSR MP4: {e}")))?;
         ctx.progress(1, 1);
 
-        self.finalize_video_output(
+        strassen_model::output::emit_mp4(
             ctx,
             mp4_bytes,
             out_width,
@@ -2163,6 +2063,7 @@ impl Kandinsky6Plugin {
             req.seed,
             req.prompt.clone(),
             peak_vram_bytes,
+            strassen_model::output::FrameCountField::FrameCount,
         )
     }
 
@@ -2177,12 +2078,7 @@ impl Kandinsky6Plugin {
         }
 
         let (engine, cfg, dit_lane, instance_id, lora_epoch) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Kandinsky6Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("expected Kandinsky6Session on RunCtx".into())
-                })?;
+            let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
             let Kandinsky6SessionInner::Ti2va {
                 ref pipeline,
                 dit_lane,
@@ -2319,12 +2215,7 @@ impl Kandinsky6Plugin {
 
         // Encode CLIP ViT-L/14 pooled vector via the session's resident ClipTextEncoder.
         let (clip_pooled, neg_clip_pooled) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Kandinsky6Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("expected Kandinsky6Session on RunCtx".into())
-                })?;
+            let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
             let Kandinsky6SessionInner::Ti2va {
                 ref clip,
                 ref clip_tokenizer,
@@ -2649,7 +2540,7 @@ impl Kandinsky6Plugin {
         )?;
         ctx.progress(1, 1);
 
-        self.finalize_video_output(
+        strassen_model::output::emit_mp4(
             ctx,
             mp4_bytes,
             gen_out.video_width,
@@ -2661,63 +2552,8 @@ impl Kandinsky6Plugin {
             req.seed,
             req.prompt.clone(),
             peak_vram_bytes,
+            strassen_model::output::FrameCountField::FrameCount,
         )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn finalize_video_output(
-        &self,
-        ctx: &mut RunCtx<'_>,
-        mp4_bytes: Vec<u8>,
-        width: u32,
-        height: u32,
-        num_frames: u32,
-        fps: f64,
-        has_audio: bool,
-        audio_sample_rate: u32,
-        seed: u64,
-        prompt: String,
-        peak_vram_bytes: u64,
-    ) -> Result<ModelOutput> {
-        let artifact = ctx.emit_video(
-            mp4_bytes,
-            "video/mp4",
-            width,
-            height,
-            fps,
-            num_frames,
-            has_audio,
-            Some(seed),
-            Some(prompt.clone()),
-        )?;
-
-        let meta = ctx.run_meta_mut();
-        meta.prompt = prompt.clone();
-        meta.width = width;
-        meta.height = height;
-        meta.seed = seed;
-        meta.audio_sample_rate = audio_sample_rate;
-        meta.peak_vram_bytes = peak_vram_bytes;
-        meta.video_fields.insert("num_frames".into(), json!(num_frames));
-        meta.video_fields.insert("fps".into(), json!(fps));
-        meta.video_fields.insert("has_audio".into(), json!(has_audio));
-        meta.video_fields
-            .insert("audio_sample_rate".into(), json!(audio_sample_rate));
-        meta.video_fields.insert("seed".into(), json!(seed));
-
-        meta.extra_doc_fields.insert("width".into(), json!(width));
-        meta.extra_doc_fields.insert("height".into(), json!(height));
-        meta.extra_doc_fields.insert("fps".into(), json!(fps));
-        meta.extra_doc_fields
-            .insert("frame_count".into(), json!(num_frames));
-        meta.extra_doc_fields.insert("seed".into(), json!(seed));
-        meta.extra_doc_fields.insert("prompt".into(), json!(prompt));
-        meta.extra_doc_fields
-            .insert("has_audio".into(), json!(has_audio));
-        meta.extra_doc_fields
-            .insert("audio_sample_rate".into(), json!(audio_sample_rate));
-
-        Ok(ModelOutput::Video(artifact))
     }
 
     fn execute_normalized(
@@ -2725,27 +2561,19 @@ impl Kandinsky6Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedKandinsky6Request,
     ) -> Result<ModelOutput> {
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-        let (work_dir, cleanup) = resolve_work_dir(ctx)?;
-        let _cleanup_guard = TempDirCleanup(cleanup);
+        ctx.ensure_session::<Kandinsky6Session>(self)?;
+        let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
+        let work_dir = scratch.path();
 
         let is_sr_session = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Kandinsky6Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("expected Kandinsky6Session on RunCtx".into())
-                })?;
+            let sess = ctx.session_as_mut::<Kandinsky6Session>()?;
             matches!(sess.inner, Kandinsky6SessionInner::Sr { .. })
         };
 
         if req.upscale || is_sr_session {
-            self.execute_sr(ctx, &req, &work_dir)
+            self.execute_sr(ctx, &req, work_dir)
         } else {
-            self.execute_ti2va(ctx, &req, &work_dir)
+            self.execute_ti2va(ctx, &req, work_dir)
         }
     }
 }
@@ -2805,11 +2633,7 @@ impl ModelPlugin for Kandinsky6Plugin {
             )));
         }
         let normalized = normalize_wire_payload(payload)?;
-        if let Some(obj) = normalized.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
+        strassen_model::check_retired_fields(self.spec(), ep, &normalized)?;
         let req = if ep == "upscale" {
             let inputs = Kandinsky6UpscaleInputs::from_wire_value(normalized)?;
             consume_upscale_inputs(inputs)?
@@ -2872,15 +2696,7 @@ impl ModelPlugin for Kandinsky6Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedKandinsky6Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "Kandinsky 6.0 received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {

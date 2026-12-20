@@ -100,10 +100,64 @@ pub fn take_wire_field<T: serde::de::DeserializeOwned>(
         .map_err(Into::into)
 }
 
+/// Canonicalize plain-text entrypoints that accept a structured Calcifer prompt.
+/// Do not call on multimodal prompt inputs, where references must be retained.
+pub fn normalize_text_fields(payload: &mut Value, label: &str) -> Result<()> {
+    if payload.is_null() {
+        *payload = Value::Object(Default::default());
+    }
+    let obj = payload.as_object_mut().ok_or_else(|| {
+        ModelError::InvalidInput(format!("{label} request payload must be a JSON object"))
+    })?;
+    for field in ["prompt", "instructions", "negative_prompt"] {
+        let Some(value) = obj.get_mut(field) else {
+            continue;
+        };
+        let text = match value {
+            Value::String(_) => continue,
+            Value::Null => String::new(),
+            Value::Object(map) => match map.remove("text") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s,
+                _ => {
+                    return Err(ModelError::InvalidInput(format!(
+                        "{field}.text must be a string"
+                    )));
+                }
+            },
+            other => {
+                return Err(ModelError::InvalidInput(format!(
+                    "{field} must be a string or structured prompt object, got {other}"
+                )));
+            }
+        };
+        *value = Value::String(text);
+    }
+    if obj
+        .get("aspect_ratio")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        obj.insert("aspect_ratio".into(), Value::Null);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn structured_text_preserves_explicit_settings() {
+        let mut request = json!({"instructions":{"text":"clouds"},"negative_prompt":null,"duration":0,"aspect_ratio":" "});
+        normalize_text_fields(&mut request, "video").unwrap();
+        assert_eq!(
+            request,
+            json!({"instructions":"clouds","negative_prompt":"","duration":0,"aspect_ratio":null})
+        );
+        assert!(normalize_text_fields(&mut json!({"prompt":{"text":false}}), "video").is_err());
+    }
+
     #[test]
     fn duplicate_runtime_alias_refused() {
         let take =
