@@ -4,7 +4,7 @@ use automerge::transaction::Transactable;
 
 fn current(path: &Path) -> Connection {
     let mut written = Written::default();
-    written.boxes.push(Boxed { name: "art".into(), fields: vec![("instructions".into(), serde_json::json!("initial"))], ..Default::default() });
+    written.boxes.push(Boxed { name: "art".into(), fields: vec![("prompt".into(), serde_json::json!("initial"))], ..Default::default() });
     create(path, &Stored { written: Arc::new(written), ..Default::default() }, &[], &[]).unwrap();
     let mut conn = open(path).unwrap();
     set_identity(&mut conn, path, "project-current", "Current", Some("12345678A")).unwrap();
@@ -112,7 +112,7 @@ fn stale_native_commit_rolls_back_projection_and_canonical_state() {
     let mut losing = changed(&stale, "stale");
     assert_eq!(commit(&mut second, &path, &stale, &mut losing, &Extra::default(), vec![], || (), || ()).unwrap_err().code, "project_changed");
     assert_eq!(load(&second, &path).unwrap().written.boxes[0].fields[0].1, serde_json::json!("winner"));
-    let projection: String = second.query_row("SELECT value FROM fields WHERE field='instructions'", [], |row| row.get(0)).unwrap();
+    let projection: String = second.query_row("SELECT value FROM fields WHERE field='prompt'", [], |row| row.get(0)).unwrap();
     assert_eq!(projection, "\"winner\"");
 }
 

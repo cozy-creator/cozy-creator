@@ -10,11 +10,6 @@ export type RewriteMode = "auto" | "expand" | "polish" | "shorten"
 
 export const DEFAULT_REWRITER_LABEL = "Qwen-4"
 
-export interface RewriteBeatInput {
-  duration?: number
-  description: string
-}
-
 /** Matches `RewriteHttpRequest` in `crates/calcifer/src/project/vlm_routes.rs`. */
 export interface RewritePromptRequest {
   tool?: string
@@ -32,8 +27,6 @@ export interface RewritePromptRequest {
   speculative?: boolean
   /** When `true`, bypasses warm `EnhancePrep` cache (explicit Retry / Regenerate). */
   force?: boolean
-  /** Optional ordered beats for multi-beat video tools (`minimax-h3/generate` / `minimax-h3/edit`). */
-  beats?: RewriteBeatInput[]
 }
 
 export interface EnhancedEntry {
@@ -43,8 +36,6 @@ export interface EnhancedEntry {
   active?: boolean
   /** What it was written from: the box's `basis` then. */
   basis?: string
-  /** Enhanced per-beat descriptions for multi-beat video tools. */
-  beats?: string[]
   /** Rewriter identifier that produced this entry (`"native"`, `"qwen4"`, etc.). */
   rewriter?: string
   /** Human-readable rewriter label (e.g. `"H3 Prompt Upsampler"`, `"Qwen-4"`). */
@@ -78,8 +69,6 @@ export interface RewriteDoneEvent {
   picture_limit?: number | null
   /** Optional `"W:H"` aspect ratio suggested by the enhancer when `aspect_ratio` is unset and not editing. */
   aspect_ratio?: string | null
-  /** Optional enhanced beat descriptions for multi-beat video tools. */
-  beats?: string[] | null
   /** Primary checkpoint slug used during enhancement. */
   checkpoint?: string
   /** Whether Calcifer served this response from a warm `EnhancePrep` entry. */
@@ -172,11 +161,6 @@ function dispatchRewriteEvent(eventName: string, raw: string): RewriteSseEvent |
     if (typeof obj.picture_limit === "number" || obj.picture_limit === null) done.picture_limit = obj.picture_limit
     if (typeof obj.aspect_ratio === "string" && /^\d+(?:\.\d+)?:\d+(?:\.\d+)?$/.test(obj.aspect_ratio.trim())) {
       done.aspect_ratio = obj.aspect_ratio.trim()
-    }
-    if (obj.beats === null) {
-      done.beats = null
-    } else if (Array.isArray(obj.beats)) {
-      done.beats = obj.beats.filter((item): item is string => typeof item === "string")
     }
     if (typeof obj.checkpoint === "string") done.checkpoint = obj.checkpoint
     if (typeof obj.reused === "boolean") done.reused = obj.reused

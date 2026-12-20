@@ -28,7 +28,7 @@ export function lineOf(text: Record<string, unknown> | undefined, fields: ToolFi
   return lineAt(text, fields)?.words ?? null
 }
 
-/** `lineOf`'s words and where they are, as Calcifer names a place (`instructions`, `beats.0.description`). */
+/** `lineOf`'s words and where they are, as Calcifer names a place (`prompt`). */
 export function lineAt(text: Record<string, unknown> | undefined, fields: ToolField[]): { words: string; at: string } | null {
   const isText = (field: ToolField) => field.type === "prompt" || field.type === "words"
   const said = fields.flatMap((field) =>

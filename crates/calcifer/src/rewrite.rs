@@ -70,7 +70,7 @@ pub(crate) struct RewriteRequest {
     /// Optional TensorHub structured expert metadata for the active checkpoint/model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) expert: Option<::api::hub::ModelExpert>,
-    /// Target prompt field (e.g. `"instructions"`, `"summary"`, `"beats.0.description"`).
+    /// Target prompt field (e.g. `"prompt"`).
     #[serde(default)]
     pub(crate) field: String,
     /// User's raw draft prompt.
@@ -2257,7 +2257,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "Show <hero.1> <hero.2> <hero.3> <hero.4> <hero.5> on a beach wearing the patterned bikini top from <hero.5>.".into(),
             mentions: same_person_mentions,
             image_slots: BTreeMap::new(),
@@ -2331,7 +2331,7 @@ mod tests {
             model: None,
             model_tags: vec!["dialect-pony".into()],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "A red fox in winter snow.".into(),
             mentions: vec![],
             image_slots: BTreeMap::new(),
@@ -2502,7 +2502,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "summary".into(),
+            field: "prompt".into(),
             prompt: "Place <alice> inside <edit:cafe>".into(),
             mentions: base_mentions.clone(),
             image_slots: BTreeMap::new(),
@@ -2519,7 +2519,7 @@ mod tests {
 
         let qwen_req = RewriteRequest {
             tool: "qwen-image-2/image".into(),
-            field: "instructions".into(),
+            field: "prompt".into(),
             ..h3_req.clone()
         };
         let (sys_qwen, draft, prof_qwen) = build_messages(&qwen_req);
@@ -2532,7 +2532,7 @@ mod tests {
 
         let h3_img_req = RewriteRequest {
             tool: "minimax-h3-image/generate".into(),
-            field: "instructions".into(),
+            field: "prompt".into(),
             ..h3_req.clone()
         };
         let (sys_h3_img, _, prof_h3_img) = build_messages(&h3_img_req);
@@ -2563,7 +2563,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "Use <clip>, <uncreated>, <coast>, <alice>, and change <edit:alice>".into(),
             mentions: vec![
                 RewriteMention {
@@ -2955,7 +2955,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "Wide cinematic shot of <hero> walking across a desert".into(),
             mentions: vec![RewriteMention {
                 key: "hero".into(),
@@ -3057,7 +3057,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "<edit:self.52> this woman, replace her face with <ash3> <ash4>".into(),
             mentions,
             image_slots: BTreeMap::new(),
@@ -3138,7 +3138,7 @@ mod tests {
                 model: None,
                 model_tags: vec![],
                 expert: None,
-                field: "instructions".into(),
+                field: "prompt".into(),
                 prompt: "Put the woman from <edit:a1> in the pose of <p2>, realistic style.".into(),
                 mentions: vec![
                     RewriteMention {
@@ -3191,7 +3191,7 @@ mod tests {
             model: None,
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "A cinematic portrait in <style> lighting".into(),
             mentions: vec![RewriteMention {
                 key: "style".into(),
@@ -3293,7 +3293,7 @@ mod tests {
             model: Some("stabilityai/sdxl@1.0.0".into()),
             model_tags: vec![],
             expert: None,
-            field: "instructions".into(),
+            field: "prompt".into(),
             prompt: "(cyberpunk neon rain:1.2), lone courier holding a glowing parcel".into(),
             mentions: vec![],
             image_slots: BTreeMap::new(),

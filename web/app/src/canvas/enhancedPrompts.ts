@@ -23,22 +23,13 @@ export function readEnhancedMap(raw: unknown): EnhancedMap {
     if (typeof value.negative_prompt === "string") entry.negative_prompt = value.negative_prompt
     if (value.active === true) entry.active = true
     if (typeof value.basis === "string" && value.basis) entry.basis = value.basis
-    if (Array.isArray(value.beats)) {
-      const beats = value.beats.filter((item): item is string => typeof item === "string")
-      if (beats.length > 0) entry.beats = beats
-    }
     if (typeof value.rewriter === "string" && value.rewriter) entry.rewriter = value.rewriter
     if (typeof value.rewriter_label === "string" && value.rewriter_label) entry.rewriter_label = value.rewriter_label
     if (typeof value.checkpoint === "string" && value.checkpoint) entry.checkpoint = value.checkpoint
     if (typeof value.reused === "boolean") entry.reused = value.reused
     if (typeof value.timing_ms === "number" && Number.isFinite(value.timing_ms)) entry.timing_ms = value.timing_ms
     if (value.manual === true) entry.manual = true
-    if (
-      entry.prompt !== undefined ||
-      entry.negative_prompt !== undefined ||
-      entry.active ||
-      (entry.beats && entry.beats.length > 0)
-    ) {
+    if (entry.prompt !== undefined || entry.negative_prompt !== undefined || entry.active) {
       out[key] = entry
     }
   }
@@ -133,7 +124,6 @@ export interface EnhancedEntryPatch {
   negative_prompt?: string | undefined
   active?: boolean
   basis?: string | null
-  beats?: string[] | null
   rewriter?: string | null
   rewriter_label?: string | null
   checkpoint?: string | null
@@ -145,7 +135,6 @@ export interface EnhancedEntryPatch {
 export interface EnhancedEntryFinalMeta {
   /** Whether to mark the Enhanced side active/shown (default `true` for foreground, `false` for background speculative prep). */
   active?: boolean
-  beats?: string[] | null
   rewriter?: string | null
   rewriter_label?: string | null
   checkpoint?: string | null
@@ -183,10 +172,6 @@ export function withEnhancedEntry(
   if ("basis" in patch) {
     if (patch.basis) next.basis = patch.basis
     else delete next.basis
-  }
-  if ("beats" in patch) {
-    if (Array.isArray(patch.beats) && patch.beats.length > 0) next.beats = [...patch.beats]
-    else delete next.beats
   }
   if ("rewriter" in patch) {
     if (patch.rewriter) next.rewriter = patch.rewriter
@@ -231,7 +216,6 @@ export function withFinalEnhancedEntry(
   const cleanNeg = typeof negativePrompt === "string" ? negativePrompt.trim() : ""
   if (cleanNeg) entry.negative_prompt = cleanNeg
   if (basis) entry.basis = basis
-  if (Array.isArray(meta?.beats) && meta.beats.length > 0) entry.beats = [...meta.beats]
   if (meta?.rewriter) entry.rewriter = meta.rewriter
   if (meta?.rewriter_label) entry.rewriter_label = meta.rewriter_label
   if (meta?.checkpoint) entry.checkpoint = meta.checkpoint

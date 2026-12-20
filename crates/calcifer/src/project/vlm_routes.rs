@@ -104,14 +104,6 @@ fn default_true() -> bool {
 }
 
 #[derive(Deserialize)]
-struct BeatDraftHttp {
-    #[serde(default)]
-    duration: Option<u32>,
-    #[serde(default)]
-    description: String,
-}
-
-#[derive(Deserialize)]
 struct RewriteHttpRequest {
     /// Tool target (e.g. `"minimax-h3/generate"`, `"qwen-image-2/image"`, `"sdxl/image"`).
     /// Optional when `asset` is supplied (inferred from the asset's configured tool).
@@ -126,7 +118,7 @@ struct RewriteHttpRequest {
     /// Optional checkpoint/model discovery tags (e.g. `["dialect-pony"]`).
     #[serde(default)]
     model_tags: Vec<String>,
-    /// Target prompt field name (e.g. `"instructions"`, `"summary"`, `"beats.0.description"`).
+    /// Target prompt field name (e.g. `"prompt"`).
     #[serde(default)]
     field: String,
     /// Raw draft prompt to rewrite.
@@ -155,9 +147,6 @@ struct RewriteHttpRequest {
     /// When true, bypasses any cached prepared result and runs a fresh pass (e.g. Retry / Re-roll).
     #[serde(default)]
     force: bool,
-    /// Optional ordered beat drafts for multi-beat video tools (`minimax-h3/generate`, `cl-1428`).
-    #[serde(default)]
-    beats: Vec<BeatDraftHttp>,
 }
 
 #[derive(Default, Deserialize)]
@@ -556,11 +545,8 @@ impl<'a> RewriteProject<'a> {
                 })
             });
 
-        let is_primary_field = asked.field.trim().is_empty()
-            || matches!(
-                asked.field.trim(),
-                format::INSTRUCTIONS | "prompt" | "summary"
-            );
+        let is_primary_field =
+            asked.field.trim().is_empty() || asked.field.trim() == format::PROMPT;
         let tags = asset_idx.and_then(|i| doc.tags(i)).map_or(&[][..], Vec::as_slice);
         let original = asset_idx.filter(|_| is_primary_field)
             .and_then(|i| original_prompt_of(&doc.inputs_of(i)));
@@ -697,63 +683,6 @@ fn saved_original(doc: &Doc, i: usize) -> Option<&str> {
 
 pub(super) mod context;
 
-/// Extracts multi-beat drafts from a node's inputs (`beats: [{ duration, description }]`).
-pub(super) fn extract_beats_from_inputs(
-    doc: &Doc,
-    inputs: &Map<String, Value>,
-    tags: &[String],
-) -> Vec<crate::enhance_prep::BeatDraft> {
-    let Some(arr) = inputs.get("beats").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .map(|item| {
-            let duration = item
-                .get("duration")
-                .and_then(Value::as_u64)
-                .and_then(|d| u32::try_from(d).ok());
-            let raw_desc = item
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            let description = doc.expand_text_mentions(raw_desc, tags);
-            crate::enhance_prep::BeatDraft {
-                duration,
-                description,
-            }
-        })
-        .collect()
-}
-
-/// Extracts non-beat video context (`soundscape`, `music`, `first_frame`, `last_frame`) so
-/// multi-beat video enhancement preserves audio cues and frame anchors.
-pub(super) fn video_context_from_inputs(inputs: &Map<String, Value>) -> Option<String> {
-    let mut lines = Vec::new();
-    if let Some(s) = inputs
-        .get("soundscape")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        lines.push(format!("Soundscape: {s}"));
-    }
-    if let Some(m) = inputs
-        .get("music")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        lines.push(format!("Music: {m}"));
-    }
-    if inputs.get("first_frame").is_some_and(|v| !v.is_null()) {
-        lines.push("First frame anchor is attached; open seamlessly from that frame.".to_owned());
-    }
-    if inputs.get("last_frame").is_some_and(|v| !v.is_null()) {
-        lines.push("Last frame anchor is attached; arrive cleanly at that final pose/frame.".to_owned());
-    }
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
 /// Unified single-shot prompt preparation for a project asset during Render (`cl-1425`, `cl-1426`,
 /// `cl-1428`, `cl-1432`). Consumes warm cache, promotes & joins matching in-flight speculative
 /// preparation, or runs one foreground enhancement pass.
@@ -774,11 +703,8 @@ pub(super) async fn prepare_asset_enhancement(
     agreed: Option<::api::calcifer::Agreed>,
 ) -> Result<(String, crate::enhance_prep::PreparedOutcome), Error> {
     let asset = &doc.assets[asset_idx];
-    let tags = doc.tags(asset_idx).map_or(&[][..], Vec::as_slice);
-    let beats = extract_beats_from_inputs(doc, effective_fields, tags);
-    let extra_video_context = video_context_from_inputs(effective_fields);
     let original_prompt = original_prompt_of(effective_fields).unwrap_or_default();
-    if original_prompt.trim().is_empty() && beats.iter().all(|b| b.description.trim().is_empty()) {
+    if original_prompt.trim().is_empty() {
         return Err(Error::new(
             Kind::Validation,
             "rewrite_prompt_empty",
@@ -803,7 +729,6 @@ pub(super) async fn prepare_asset_enhancement(
         rewriter: choice.persisted_value(),
         speculative: false,
         force: false,
-        beats: Vec::new(),
     };
     let prepared = RewriteProject::new(api, &project.folder, doc, lock).prepare(
         asked,
@@ -811,37 +736,18 @@ pub(super) async fn prepare_asset_enhancement(
         resolved_tool,
     );
 
-    // Collect any media mentions inside multi-beat descriptions as well as summary.
-    let mut all_sources = vec![prepared.request.prompt.clone()];
-    for b in &beats {
-        if !b.description.trim().is_empty() {
-            all_sources.push(b.description.clone());
-        }
-    }
-    let source_refs: Vec<&str> = all_sources.iter().map(String::as_str).collect();
-    let (all_mentions, image_targets, image_slots) = collect_rewrite_context_from_prompts(
-        &project.folder,
-        doc,
-        lock,
-        stand,
-        Some(asset_idx),
-        &source_refs,
-        tags,
-        true,
-    );
-    let mut request = prepared.request;
-    if !beats.is_empty() {
-        request.mentions = all_mentions;
-        request.image_slots = image_slots;
-    }
-
-    let image_sizes: Vec<Option<(u32, u32)>> = image_targets
+    let image_sizes: Vec<Option<(u32, u32)>> = prepared
+        .image_targets
         .iter()
         .map(|(_, path)| strassen_media::image::probe_file(path).map(|h| (h.width, h.height)))
         .collect();
-    let image_digests: Vec<String> = image_targets.iter().map(|(sha, _)| sha.clone()).collect();
+    let image_digests: Vec<String> = prepared
+        .image_targets
+        .iter()
+        .map(|(sha, _)| sha.clone())
+        .collect();
     let backend = VlmBackend::resolve_with(api, Some(&project.id), on, hub, agreed)?;
-    let images = load_vlm_images(&backend, image_targets).await?;
+    let images = load_vlm_images(&backend, prepared.image_targets).await?;
 
     let basis = stand
         .get(asset_idx)
@@ -849,14 +755,13 @@ pub(super) async fn prepare_asset_enhancement(
         .unwrap_or_else(|| {
             crate::enhance_prep::standalone_basis(
                 effective_tool,
-                request.model.as_deref(),
+                prepared.request.model.as_deref(),
                 choice.basis_key(),
-                &request.prompt,
-                &beats,
+                &prepared.request.prompt,
                 effective_fields.get("negative_prompt").and_then(Value::as_str),
-                request.aspect_ratio.as_deref(),
+                prepared.request.aspect_ratio.as_deref(),
                 &image_digests,
-                &request.mentions,
+                &prepared.request.mentions,
             )
         });
     let key = crate::enhance_prep::PrepKey {
@@ -870,7 +775,7 @@ pub(super) async fn prepare_asset_enhancement(
         key,
         backend,
         choice,
-        request,
+        request: prepared.request,
         resolved_tool: resolved_tool.cloned(),
         asset_models: prepared.asset_models,
         source_is_enhanced: false,
@@ -881,8 +786,6 @@ pub(super) async fn prepare_asset_enhancement(
         images,
         image_sizes,
         labels: prepared.labels,
-        beats,
-        extra_video_context,
         cancel: Some(project_cancel_signal_scoped(
             api,
             &project.root,
@@ -915,8 +818,7 @@ pub(super) async fn rewrite_prompt(
     body: Result<Bytes, BytesRejection>,
 ) -> Result<Response, Refusal> {
     let asked: RewriteHttpRequest = parse(&body?)?;
-    let has_beats_input = asked.beats.iter().any(|b| !b.description.trim().is_empty());
-    if asked.prompt.trim().is_empty() && !has_beats_input {
+    if asked.prompt.trim().is_empty() {
         return Err(Refusal(Error::new(
             Kind::Validation,
             "rewrite_prompt_empty",
@@ -935,15 +837,7 @@ pub(super) async fn rewrite_prompt(
 
     let speculative = asked.speculative;
     let force = asked.force;
-    let asset_name_for_beats = asked.asset.clone();
-    let http_beats: Vec<crate::enhance_prep::BeatDraft> = asked
-        .beats
-        .iter()
-        .map(|b| crate::enhance_prep::BeatDraft {
-            duration: b.duration,
-            description: b.description.clone(),
-        })
-        .collect();
+    let asset_name = asked.asset.clone();
 
     let project = api.projects.get(&api, &id)?;
     let backend = VlmBackend::resolve(&api, Some(&project.id)).map_err(Refusal)?;
@@ -953,28 +847,10 @@ pub(super) async fn rewrite_prompt(
     let resolved_tool = crate::toolbox::tool_of(&api, &tool, &project.folder.dir)
         .await
         .ok();
-    let asset_idx = asset_name_for_beats
+    let asset_inputs = asset_name
         .as_deref()
-        .and_then(|name| doc.find(name));
-    let asset_inputs = asset_idx.map(|i| doc.inputs_of(i));
-    let beats = if !http_beats.is_empty() {
-        let tags = asset_idx
-            .and_then(|i| doc.tags(i))
-            .map_or(&[][..], Vec::as_slice);
-        http_beats
-            .into_iter()
-            .map(|b| crate::enhance_prep::BeatDraft {
-                duration: b.duration,
-                description: doc.expand_text_mentions(&b.description, tags),
-            })
-            .collect()
-    } else if let (Some(i), Some(inputs)) = (asset_idx, &asset_inputs) {
-        let tags = doc.tags(i).map_or(&[][..], Vec::as_slice);
-        extract_beats_from_inputs(&doc, inputs, tags)
-    } else {
-        Vec::new()
-    };
-    let extra_video_context = asset_inputs.as_ref().and_then(video_context_from_inputs);
+        .and_then(|name| doc.find(name))
+        .map(|i| doc.inputs_of(i));
 
     let PreparedRewrite {
         request,
@@ -1035,7 +911,6 @@ pub(super) async fn rewrite_prompt(
             request.model.as_deref(),
             choice.basis_key(),
             &request.prompt,
-            &beats,
             asset_inputs
                 .as_ref()
                 .and_then(|m| m.get("negative_prompt"))
@@ -1055,8 +930,7 @@ pub(super) async fn rewrite_prompt(
 
     // Speculative background drafting (`cl-1426`) or warm-cache hit on non-forced interactive call:
     // route through the unified `EnhancePrep` coordinator so typing & Render share exact results.
-    let has_multibeat = beats.iter().any(|b| !b.description.trim().is_empty());
-    if speculative || has_multibeat || (!force && !source_is_enhanced && api.enhance_prep.get_cached(&prep_key).is_some()) {
+    if speculative || (!force && !source_is_enhanced && api.enhance_prep.get_cached(&prep_key).is_some()) {
         let images = load_vlm_images(&backend, image_targets).await.map_err(Refusal)?;
         let picture_limit = crate::vlm::picture_limit(crate::vlm::QWEN4_ASK);
         let spec = crate::enhance_prep::PrepSpec {
@@ -1074,8 +948,6 @@ pub(super) async fn rewrite_prompt(
             images,
             image_sizes,
             labels,
-            beats,
-            extra_video_context,
             cancel: Some(project_cancel_signal_scoped(
                 &api,
                 &project.root,
@@ -1089,7 +961,6 @@ pub(super) async fn rewrite_prompt(
                     "text": r.prompt,
                     "prompt": r.prompt,
                     "negative_prompt": r.negative_prompt,
-                    "beats": r.beats,
                     "profile": r.profile_id,
                     "profile_label": r.profile_label,
                     "model_key": model_key,
@@ -1469,7 +1340,6 @@ fn rewrite_done(
             crate::enhance_prep::PreparedResult {
                 prompt: pos.clone(),
                 negative_prompt: neg.clone(),
-                beats: None,
                 aspect_ratio: recommended_aspect_ratio.clone(),
                 rewriter_id: enhancer.id.clone(),
                 rewriter_label: enhancer.label.clone(),
@@ -1616,19 +1486,14 @@ pub(super) async fn load_vlm_images(
         .collect())
 }
 
-/// Extracts a box's Original prompt text from its inputs (`instructions`, `prompt`, or `summary`).
+/// Extracts a box's Original prompt text from its canonical `prompt` input.
 pub(super) fn original_prompt_of(inputs: &Map<String, Value>) -> Option<String> {
-    for field in [format::INSTRUCTIONS, "prompt", "summary"] {
-        if let Some(text) = inputs
-            .get(field)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(text.to_owned());
-        }
-    }
-    None
+    inputs
+        .get(format::PROMPT)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Extracts non-prompt user-set node parameters (`aspect_ratio`, `megapixels`, `duration`,
@@ -1637,11 +1502,7 @@ pub(super) fn user_params_of(inputs: &Map<String, Value>) -> Map<String, Value> 
     inputs
         .iter()
         .filter(|(k, v)| {
-            !v.is_null()
-                && !matches!(
-                    k.as_str(),
-                    "instructions" | "prompt" | "summary" | "negative_prompt"
-                )
+            !v.is_null() && !matches!(k.as_str(), "prompt" | "negative_prompt")
         })
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect()

@@ -507,7 +507,7 @@ mod tests {
         lock.asset_mut("shot", "video").list(Version {
             number: 3, run: Some(41), execution_ms: 127,
             tool: Some("studio/movie@1.2.3".to_owned()), seed: Some(0),
-            fields: Some(Map::from_iter([("summary".into(), json!("original brief"))])),
+            fields: Some(Map::from_iter([("prompt".into(), json!("original brief"))])),
             files: folder::Files::from([("video".into(), main.clone()), ("latents".into(), latents.clone())]),
             seams: Some(vec![6]), warnings: vec!["seam moved".to_owned()], ..Default::default()
         });
@@ -520,7 +520,7 @@ mod tests {
         assert!(summary.get("fields").is_none() && summary.get("outputs").is_none());
         assert_eq!(summary["latents"], json!({"availability":"remote","sha256":latents}));
         let details = rows[0].value(true);
-        assert_eq!(details["fields"]["summary"], "original brief");
+        assert_eq!(details["fields"]["prompt"], "original brief");
         assert_eq!(details["outputs"]["video"], main);
         assert_eq!(details["seed"], 0);
         assert_eq!(details["tool"], "studio/movie@1.2.3");
@@ -609,7 +609,7 @@ mod tests {
             fields: vec![
                 ("node_kind".into(), json!("image")),
                 ("tool".into(), json!("sdxl/image")),
-                ("instructions".into(), json!("a fox in snow")),
+                ("prompt".into(), json!("a fox in snow")),
                 (
                     "enhanced".into(),
                     json!({
@@ -641,7 +641,7 @@ mod tests {
             fields: vec![
                 ("node_kind".into(), json!("image")),
                 ("tool".into(), json!("sdxl/image")),
-                ("instructions".into(), json!("a fox in snow")),
+                ("prompt".into(), json!("a fox in snow")),
                 ("enhanced".into(), json!({ "sdxl/image": { "prompt": "   " } })),
             ],
             at: None,

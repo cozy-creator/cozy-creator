@@ -56,19 +56,11 @@ pub(crate) struct PrepKey {
     pub(crate) basis: String,
 }
 
-/// One beat of a multi-beat video prompt (`minimax-h3/generate` / `minimax-h3/edit`, `cl-1428`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct BeatDraft {
-    pub(crate) duration: Option<u32>,
-    pub(crate) description: String,
-}
-
 /// Completed, validated output of a single prompt enhancement pass.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreparedResult {
     pub(crate) prompt: String,
     pub(crate) negative_prompt: Option<String>,
-    pub(crate) beats: Option<Vec<String>>,
     pub(crate) aspect_ratio: Option<String>,
     pub(crate) rewriter_id: String,
     pub(crate) rewriter_label: String,
@@ -105,8 +97,6 @@ pub(crate) struct PrepSpec {
     pub(crate) images: Vec<VlmImage>,
     pub(crate) image_sizes: Vec<Option<(u32, u32)>>,
     pub(crate) labels: Vec<String>,
-    pub(crate) beats: Vec<BeatDraft>,
-    pub(crate) extra_video_context: Option<String>,
     pub(crate) cancel: Option<watch::Receiver<bool>>,
 }
 
@@ -423,176 +413,6 @@ async fn run_prep_task(
     execute_prep_spec(spec, speculative, Some(merged_rx)).await
 }
 
-/// Formats a structured multi-beat video enhancement prompt (`minimax-h3/generate` /
-/// `minimax-h3/edit`, `cl-1428`) so one Qwen-4 pass enhances `summary` and every beat description
-/// while preserving beat order, durations, camera/motion, dialogue quotes, audio cues, and refs.
-pub(crate) fn format_multibeat_user_prompt(
-    summary: &str,
-    beats: &[BeatDraft],
-    extra_video_context: Option<&str>,
-) -> String {
-    let mut out = String::new();
-    out.push_str(
-        "Enhance this multi-beat video prompt. Return the enhanced result using the EXACT section headers below (`SUMMARY:` followed by `BEAT 1:`, `BEAT 2:`, ... with the EXACT same number of beats in the same order). Preserve every beat's timing/duration, exact spoken dialogue in quotes, audio/soundscape intent, camera/motion cues, character continuity, and every reference label verbatim. Output ONLY the `SUMMARY:` and `BEAT N:` sections with no preamble, commentary, or extra trailing sections (`overall_soundscape:`, `soundscape:`, `non_diegetic_music:`, `music:`).\n\n",
-    );
-    if let Some(ctx) = extra_video_context.filter(|s| !s.trim().is_empty()) {
-        out.push_str(ctx.trim());
-        out.push_str("\n\n");
-    }
-    out.push_str("SUMMARY:\n");
-    out.push_str(summary.trim());
-    for (idx, beat) in beats.iter().enumerate() {
-        out.push_str("\n\n");
-        if let Some(dur) = beat.duration {
-            out.push_str(&format!("BEAT {} ({dur}s):\n", idx + 1));
-        } else {
-            out.push_str(&format!("BEAT {}:\n", idx + 1));
-        }
-        out.push_str(beat.description.trim());
-    }
-    out
-}
-
-/// Parses a structured multi-beat response (`SUMMARY:` + `BEAT 1:` .. `BEAT N:`) back into
-/// `(summary, beats)` aligned 1-to-1 with `expected_beats`.
-pub(crate) fn parse_multibeat_output(
-    raw: &str,
-    expected_beats: usize,
-) -> Option<(String, Vec<String>)> {
-    if expected_beats == 0 {
-        return None;
-    }
-    let cleaned = vlm::strip_think_blocks(raw);
-    let mut summary = String::new();
-    let mut beats: Vec<String> = vec![String::new(); expected_beats];
-    enum Target {
-        None,
-        Summary,
-        Beat(usize),
-        Ignore,
-    }
-    let mut current = Target::None;
-
-    for line in cleaned.lines() {
-        let trimmed = line.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        if let Some(rest) = strip_header_prefix(&upper, trimmed, "SUMMARY") {
-            current = Target::Summary;
-            if !rest.is_empty() {
-                if !summary.is_empty() {
-                    summary.push('\n');
-                }
-                summary.push_str(rest);
-            }
-            continue;
-        }
-        if let Some((idx, rest)) = parse_beat_header(trimmed)
-            && idx >= 1
-            && idx <= expected_beats
-        {
-            current = Target::Beat(idx - 1);
-            if !rest.is_empty() {
-                if !beats[idx - 1].is_empty() {
-                    beats[idx - 1].push('\n');
-                }
-                beats[idx - 1].push_str(rest);
-            }
-            continue;
-        }
-        if is_trailing_non_beat_header(&upper, trimmed) {
-            current = Target::Ignore;
-            continue;
-        }
-        match current {
-            Target::None => {
-                if !trimmed.is_empty() {
-                    if !summary.is_empty() {
-                        summary.push('\n');
-                    }
-                    summary.push_str(line);
-                }
-            }
-            Target::Summary => {
-                if !summary.is_empty() || !trimmed.is_empty() {
-                    if !summary.is_empty() {
-                        summary.push('\n');
-                    }
-                    summary.push_str(line);
-                }
-            }
-            Target::Beat(i) => {
-                if !beats[i].is_empty() || !trimmed.is_empty() {
-                    if !beats[i].is_empty() {
-                        beats[i].push('\n');
-                    }
-                    beats[i].push_str(line);
-                }
-            }
-            Target::Ignore => {}
-        }
-    }
-
-    let summary = summary.trim().to_owned();
-    let beats: Vec<String> = beats.into_iter().map(|b| b.trim().to_owned()).collect();
-    if summary.is_empty() && beats.iter().all(|b| b.is_empty()) {
-        return None;
-    }
-    if beats.iter().any(|b| !b.is_empty()) {
-        Some((summary, beats))
-    } else {
-        None
-    }
-}
-
-/// Detects trailing non-beat section headers that Qwen-4 occasionally appends after the last beat
-/// (e.g., `overall_soundscape:`, `soundscape:`, `non_diegetic_music:`, `music:`), so they never
-/// leak into the final beat's description (`cl-1428`, observed on H100 `GEP-47`).
-fn is_trailing_non_beat_header(upper: &str, orig: &str) -> bool {
-    const NON_BEAT_HEADERS: &[&str] = &[
-        "OVERALL_SOUNDSCAPE",
-        "OVERALL SOUNDSCAPE",
-        "SOUNDSCAPE",
-        "NON_DIEGETIC_MUSIC",
-        "NON-DIEGETIC MUSIC",
-        "NON DIEGETIC MUSIC",
-        "MUSIC",
-        "AUDIO",
-        "NEGATIVE",
-        "NEGATIVE_PROMPT",
-        "NOTES",
-    ];
-    NON_BEAT_HEADERS
-        .iter()
-        .any(|name| strip_header_prefix(upper, orig, name).is_some())
-}
-
-fn strip_header_prefix<'a>(upper: &str, orig: &'a str, name: &str) -> Option<&'a str> {
-    let stripped_md = upper.trim_start_matches(['#', '*', ' ']);
-    if !stripped_md.starts_with(name) {
-        return None;
-    }
-    let colon = orig.find(':')?;
-    let head = orig[..colon].trim().trim_matches(['#', '*', ' ']);
-    if head.eq_ignore_ascii_case(name) {
-        Some(orig[colon + 1..].trim())
-    } else {
-        None
-    }
-}
-
-fn parse_beat_header(line: &str) -> Option<(usize, &str)> {
-    let colon = line.find(':')?;
-    let head = line[..colon].trim().trim_matches(['#', '*', ' ']);
-    let upper = head.to_ascii_uppercase();
-    let after = upper.strip_prefix("BEAT")?.trim();
-    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let idx: usize = digits.parse().ok()?;
-    Some((idx, line[colon + 1..].trim()))
-}
-
 async fn execute_prep_spec(
     spec: PrepSpec,
     speculative: bool,
@@ -611,20 +431,6 @@ async fn execute_prep_spec(
         EnhancementChoice::Native => Some("native"),
         EnhancementChoice::Qwen4 => Some("qwen4"),
         EnhancementChoice::Explicit(r) => Some(r.as_str()),
-    };
-
-    let has_multibeat = spec
-        .beats
-        .iter()
-        .any(|b| !b.description.trim().is_empty());
-    let effective_user = if has_multibeat {
-        format_multibeat_user_prompt(
-            &spec.request.prompt,
-            &spec.beats,
-            spec.extra_video_context.as_deref(),
-        )
-    } else {
-        spec.user.clone()
     };
 
     let empty_slots = std::collections::BTreeMap::new();
@@ -648,14 +454,14 @@ async fn execute_prep_spec(
         &spec.image_sizes,
         spec.request.aspect_ratio.as_deref(),
         &spec.system,
-        &effective_user,
+        &spec.user,
         &spec.profile,
         spec.max_tokens,
         spec.request.supports_negative,
     )?;
 
     let labels = match &native_plan {
-        Some(plan) if plan.user != effective_user => Vec::new(),
+        Some(plan) if plan.user != spec.user => Vec::new(),
         _ => spec.labels.clone(),
     };
 
@@ -728,19 +534,16 @@ async fn execute_prep_spec(
         }
         None => {
             let thinking = rewrite::thinking_enabled_for(&spec.profile);
-            let mut max_tokens = if thinking {
+            let max_tokens = if thinking {
                 spec.max_tokens.max(rewrite::THINKING_MAX_TOKENS_FLOOR)
             } else {
                 spec.max_tokens
             };
-            if has_multibeat {
-                max_tokens = max_tokens.max(2048);
-            }
             (
                 spec.backend,
                 None,
                 spec.system,
-                effective_user,
+                spec.user,
                 max_tokens,
                 spec.profile.temperature,
                 spec.profile.top_p,
@@ -748,7 +551,7 @@ async fn execute_prep_spec(
                 None,
                 thinking,
                 Vec::new(),
-                spec.request.supports_negative && !has_multibeat,
+                spec.request.supports_negative,
                 "qwen4".to_owned(),
                 "Qwen-4".to_owned(),
                 vlm::default_qwen4_checkpoint().to_owned(),
@@ -780,32 +583,13 @@ async fn execute_prep_spec(
     let cleaned = vlm::strip_think_blocks(&unwrapped.text);
     let (header_aspect_ratio, body) = rewrite::strip_leading_aspect_ratio(&cleaned);
 
-    let (pos, neg, parsed_beats) = if has_multibeat {
-        if let Some((sum, beats_out)) = parse_multibeat_output(&body, spec.beats.len()) {
-            let pos = if sum.is_empty() {
-                spec.request.prompt.clone()
-            } else {
-                sum
-            };
-            (pos, None, Some(beats_out))
-        } else {
-            let (p, n) = rewrite::parse_split_output_for_profile(
-                &body,
-                supports_negative,
-                Some(&spec.profile.id),
-            );
-            (p, n, None)
-        }
-    } else {
-        let (p, n) = rewrite::parse_split_output_for_profile(
-            &body,
-            supports_negative,
-            Some(&spec.profile.id),
-        );
-        (p, n, None)
-    };
+    let (pos, neg) = rewrite::parse_split_output_for_profile(
+        &body,
+        supports_negative,
+        Some(&spec.profile.id),
+    );
 
-    if pos.trim().is_empty() && parsed_beats.as_ref().is_none_or(|b| b.iter().all(|s| s.trim().is_empty())) {
+    if pos.trim().is_empty() {
         return Err(Error::new(
             Kind::Unavailable,
             "rewrite_empty",
@@ -813,11 +597,7 @@ async fn execute_prep_spec(
         ));
     }
 
-    let combined_for_label_check = match &parsed_beats {
-        Some(beats_out) => format!("{pos}\n{}", beats_out.join("\n")),
-        None => pos.clone(),
-    };
-    let lost = rewrite::lost_labels(&labels, &combined_for_label_check);
+    let lost = rewrite::lost_labels(&labels, &pos);
     if !lost.is_empty() {
         return Err(Error::new(
             Kind::Unavailable,
@@ -838,7 +618,6 @@ async fn execute_prep_spec(
     Ok(PreparedResult {
         prompt: pos,
         negative_prompt: neg,
-        beats: parsed_beats,
         aspect_ratio,
         rewriter_id,
         rewriter_label,
@@ -852,12 +631,12 @@ async fn execute_prep_spec(
 
 /// Computes a deterministic basis digest for headless `cozy run` / API requests (outside project
 /// `Doc::basis`) so identical snapshots share warm/in-flight preparation cleanly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn standalone_basis(
     tool: &str,
     model: Option<&str>,
     rewriter_key: &str,
     prompt: &str,
-    beats: &[BeatDraft],
     negative_prompt: Option<&str>,
     aspect_ratio: Option<&str>,
     image_digests: &[String],
@@ -869,7 +648,6 @@ pub(crate) fn standalone_basis(
         "model": model,
         "rewriter": rewriter_key,
         "prompt": prompt.trim(),
-        "beats": beats.iter().map(|b| (&b.duration, b.description.trim())).collect::<Vec<_>>(),
         "negative_prompt": negative_prompt.map(str::trim),
         "aspect_ratio": aspect_ratio.map(str::trim),
         "images": image_digests,
@@ -897,84 +675,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn multibeat_format_and_parse_preserves_order_count_and_dialogue() {
-        let beats = vec![
-            BeatDraft {
-                duration: Some(5),
-                description: "<hero> walks into the rain and whispers \"Hold the gate!\"".into(),
-            },
-            BeatDraft {
-                duration: Some(5),
-                description: "Wide tracking shot as <hero> raises a lantern.".into(),
-            },
-            BeatDraft {
-                duration: Some(5),
-                description: "Close-up on water dripping off the iron latch.".into(),
-            },
-        ];
-        let prompt = format_multibeat_user_prompt("Stormy night at the stone gate.", &beats, Some("Soundscape: heavy rain and distant thunder."));
-        assert!(prompt.contains("SUMMARY:\nStormy night"));
-        assert!(prompt.contains("BEAT 1 (5s):"));
-        assert!(prompt.contains("BEAT 2 (5s):"));
-        assert!(prompt.contains("BEAT 3 (5s):"));
-        assert!(prompt.contains("Soundscape: heavy rain"));
-
-        let llm_reply = r#"<think>Planning 3 beats...</think>
-SUMMARY:
-Dark rain-slicked courtyard under rolling storm clouds with cool moonlight.
-
-BEAT 1 (5s):
-Medium handheld shot following <hero> striding through driving rain, speaking urgently: "Hold the gate!" while thunder rumbles overhead.
-
-BEAT 2 (5s):
-Slow wide tracking shot pulling back as <hero> lifts a brass lantern, casting warm amber reflections across wet cobblestones.
-
-BEAT 3 (5s):
-Macro close-up of rainwater streaming off a rusted iron latch as the heavy oak door shudders shut with a deep metallic clank."#;
-
-        let (sum, parsed) = parse_multibeat_output(llm_reply, 3).expect("must parse 3 beats");
-        assert!(sum.contains("Dark rain-slicked courtyard"));
-        assert_eq!(parsed.len(), 3);
-        assert!(parsed[0].contains("\"Hold the gate!\""));
-        assert!(parsed[0].contains("<hero>"));
-        assert!(parsed[1].contains("brass lantern"));
-        assert!(parsed[2].contains("rusted iron latch"));
-    }
-
-    #[test]
-    fn multibeat_parse_strips_trailing_soundscape_and_music_sections() {
-        let reply = r#"SUMMARY:
-Storm-swept lighthouse keeper races up the tower.
-
-BEAT 1 (5s):
-Wide tracking shot along the wet stone jetty, shouting "Hold the lantern steady!"
-
-BEAT 2 (5s):
-Handheld follow shot ascending the spiral iron staircase.
-
-BEAT 3 (5s):
-Slow push-in as the Fresnel lens blazes to life and he exhales "There she burns."
-
-overall_soundscape:
-Howling gale and crashing waves against basalt cliffs.
-
-non_diegetic_music:
-Sparse low strings rising with the beacon."#;
-
-        let (sum, parsed) = parse_multibeat_output(reply, 3).expect("must parse 3 beats");
-        assert!(sum.contains("lighthouse keeper"));
-        assert_eq!(parsed.len(), 3);
-        assert!(parsed[2].contains("There she burns."));
-        assert!(
-            !parsed[2].contains("overall_soundscape")
-                && !parsed[2].contains("non_diegetic_music")
-                && !parsed[2].contains("Sparse low strings"),
-            "trailing soundscape/music must not bleed into final beat: {:?}",
-            parsed[2]
-        );
-    }
-
-    #[test]
     fn cache_lru_evicts_oldest_and_invalidates_scope() {
         let prep = EnhancePrep::new();
         let make_key = |scope: &str, basis: &str| PrepKey {
@@ -987,7 +687,6 @@ Sparse low strings rising with the beacon."#;
         let make_res = |text: &str| PreparedResult {
             prompt: text.to_owned(),
             negative_prompt: None,
-            beats: None,
             aspect_ratio: None,
             rewriter_id: "native".to_owned(),
             rewriter_label: "MiniMax-H3-Image PE".to_owned(),

@@ -489,10 +489,11 @@ fn prompt_field(fields: Option<Vec<tool::ToolField>>, existing: Option<&Boxed>) 
     if let Some(fields) = fields {
         return tool::main_text(&fields).map(|field| field.field.clone());
     }
-    let Some(held) = existing else { return Some(format::INSTRUCTIONS.to_owned()) };
-    format::LEADS.into_iter().chain(["prompt"])
-        .find(|key| held.get(key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty()))
-        .map(str::to_owned)
+    let Some(held) = existing else { return Some(format::PROMPT.to_owned()) };
+    held.get(format::PROMPT)
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+        .then(|| format::PROMPT.to_owned())
 }
 
 /// Where a box of a tool with `fields` starts from a box of `kind` (`tool::reads_kind`).

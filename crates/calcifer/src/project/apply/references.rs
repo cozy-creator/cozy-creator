@@ -509,10 +509,10 @@ mod tests {
             "id": "test/tool", "package": "test", "function": "tool",
             "release": "1", "label": "Tool", "makes": "video",
             "fields": [
-                {"field":"summary","type":"prompt","label":"Summary","takes":["image"]},
+                {"field":"prompt","type":"prompt","label":"Prompt","takes":["image"]},
                 {"field":"first_frame","type":"slot","label":"First","accept":"image"},
                 {"field":"plate","type":"slot","label":"Plate","accept":"video"},
-                {"field":"beats","type":"group","label":"Beats","list":true,"members":[
+                {"field":"sections","type":"group","label":"Sections","list":true,"members":[
                     {"field":"description","type":"prompt","label":"Description","takes":["image"]}
                 ]},
                 {"field":"timeline","type":"timeline","label":"Timeline"}
@@ -534,9 +534,9 @@ mod tests {
                 "shot",
                 "video",
                 json!({
-                    "summary":"<edit:Tide-Key.7> jumps",
+                    "prompt":"<edit:Tide-Key.7> jumps",
                     "first_frame":"<Tide_Key.8>",
-                    "beats":[{"description":"paint <tide_key.2>"}],
+                    "sections":[{"description":"paint <tide_key.2>"}],
                     "timeline":{"tracks":[{"clips":[{"clip":"<tide_key.9>"}]}]}
                 }),
                 &[],
@@ -546,9 +546,9 @@ mod tests {
         let (told, _) = check(&proposed, &Written::default(), &Lock::default());
         assert_eq!(told.errors.len(), 4, "{:?}", told.errors);
         for path in [
-            "shot.summary",
+            "shot.prompt",
             "shot.first_frame",
-            "shot.beats.0.description",
+            "shot.sections.0.description",
             "shot.timeline.tracks.0.clips.0.clip",
         ] {
             let reason = told.errors.iter().find(|r| r.path == path).unwrap();
@@ -562,7 +562,7 @@ mod tests {
             new(
                 "shot",
                 "video",
-                json!({"summary":"<tide-key.1> with <draft>","first_frame":"<draft>"}),
+                json!({"prompt":"<tide-key.1> with <draft>","first_frame":"<draft>"}),
                 &[],
             ),
             new("draft", "image", json!({}), &[]),
@@ -585,7 +585,7 @@ mod tests {
                 },
                 Boxed {
                     name: "other".into(),
-                    fields: vec![("summary".into(), json!("<missing.9>"))],
+                    fields: vec![("prompt".into(), json!("<missing.9>"))],
                     ..Default::default()
                 },
             ],
@@ -623,13 +623,13 @@ mod tests {
                 id: "old".into(),
                 fields: vec![
                     ("tool".into(), json!("test/tool")),
-                    ("summary".into(), json!("<second>")),
+                    ("prompt".into(), json!("<second>")),
                 ],
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let added = [new("second", "image", json!({"summary":"<first>"}), &[])];
+        let added = [new("second", "image", json!({"prompt":"<first>"}), &[])];
         let (told, _) = check(&added, &written, &Lock::default());
         assert!(told.errors.is_empty());
         assert_eq!(
@@ -647,12 +647,12 @@ mod tests {
             new(
                 "shot",
                 "video",
-                json!({"first_frame":"<movie.1>","summary":"<a>"}),
+                json!({"first_frame":"<movie.1>","prompt":"<a>"}),
                 &[],
             ),
             new("movie", "video", json!({}), &["bar"]),
-            new("a", "image", json!({"summary":"<b>"}), &[]),
-            new("b", "image", json!({"summary":"<a>"}), &[]),
+            new("a", "image", json!({"prompt":"<b>"}), &[]),
+            new("b", "image", json!({"prompt":"<a>"}), &[]),
         ];
         let (told, _) = check(&proposed, &Written::default(), &Lock::default());
         assert_eq!(told.errors.len(), 1);
@@ -672,7 +672,7 @@ mod tests {
             new(
                 "shot",
                 "video",
-                json!({"summary":"<plate:movie.1> smooth camera pan"}),
+                json!({"prompt":"<plate:movie.1> smooth camera pan"}),
                 &[],
             ),
             new("movie", "video", json!({}), &["bar"]),
@@ -691,7 +691,7 @@ mod tests {
             new(
                 "shot",
                 "video",
-                json!({"summary":"<first-frame:movie.1> smooth camera pan"}),
+                json!({"prompt":"<first-frame:movie.1> smooth camera pan"}),
                 &[],
             ),
             new("movie", "video", json!({}), &["bar"]),

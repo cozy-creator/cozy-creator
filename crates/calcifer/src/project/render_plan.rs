@@ -935,15 +935,12 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!(tool)),
-                        ("summary".into(), json!("Original text")),
+                        ("prompt".into(), json!("Original text")),
                         (
                             "enhanced".into(),
                             json!({ "minimax-h3/generate": { "prompt": "Walk with <hero.1>" } }),
                         ),
-                        (
-                            "beats".into(),
-                            json!([{"duration": 5,"description":"The camera moves."}]),
-                        ),
+                        ("duration_s".into(), json!(5)),
                         ("turbo".into(), json!(true)),
                         ("seed".into(), json!(7)),
                     ],
@@ -968,7 +965,7 @@ mod tests {
         assert!(target.blockers.is_empty(), "{target:?}");
         assert_eq!(target.inputs[0].take, Some(1));
         assert_eq!(target.inputs[0].roles, ["reference"]);
-        assert_eq!(target.enhanced_fields, ["summary"]);
+        assert_eq!(target.enhanced_fields, ["prompt"]);
         assert_eq!(target.inputs[0].files.as_ref().unwrap()["image"], sha);
         assert_eq!(target.request, asking.request("shot", &package, "generate"));
         assert_eq!(target.seed_policy.as_deref(), Some("fixed"));
@@ -1073,7 +1070,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!(api::calcifer::tool::AUTO)),
-                        ("instructions".into(), json!("<style> portrait of <hero.1>")),
+                        ("prompt".into(), json!("<style> portrait of <hero.1>")),
                         ("aspect_ratio".into(), json!("16:9")),
                         ("megapixels".into(), json!(2.0)),
                         ("seed".into(), json!(42)),
@@ -1088,15 +1085,12 @@ mod tests {
                     name: "explicit_shot".into(),
                     fields: vec![
                         ("tool".into(), json!("minimax-h3/generate")),
-                        ("summary".into(), json!("Original summary")),
+                        ("prompt".into(), json!("Original prompt")),
                         (
                             "enhanced".into(),
                             json!({ "minimax-h3/generate": { "prompt": "Enhanced walk with <hero.1>", "active": true } }),
                         ),
-                        (
-                            "beats".into(),
-                            json!([{"duration": 5, "description": "Slow pan."}]),
-                        ),
+                        ("duration_s".into(), json!(5)),
                         ("turbo".into(), json!(true)),
                         ("seed".into(), json!(9)),
                     ],
@@ -1115,7 +1109,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("text")),
                         ("tool".into(), json!(api::calcifer::tool::AUTO)),
-                        ("instructions".into(), json!("Some text prompt")),
+                        ("prompt".into(), json!("Some text prompt")),
                     ],
                     ..Default::default()
                 },
@@ -1187,7 +1181,7 @@ mod tests {
         let full_auto = plan_target(&asking, &folder, &catalog, auto_i, &selected, None, true);
         let req = full_auto.request.as_ref().expect("full request");
         assert_eq!(
-            req["instructions"],
+            req["prompt"],
             json!("cinematic lighting portrait of <hero.1>")
         );
         assert_eq!(req["aspect_ratio"], json!("16:9"));
@@ -1294,7 +1288,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("qwen-image-2/image")),
-                        ("instructions".into(), json!("Portrait in <style> using <hero.2>")),
+                        ("prompt".into(), json!("Portrait in <style> using <hero.2>")),
                     ],
                     ..Default::default()
                 },
@@ -1303,7 +1297,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!(api::calcifer::tool::AUTO)),
-                        ("instructions".into(), json!("Portrait in <style> lighting")),
+                        ("prompt".into(), json!("Portrait in <style> lighting")),
                     ],
                     ..Default::default()
                 },
@@ -1312,7 +1306,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("qwen-image-2/image")),
-                        ("instructions".into(), json!("Brighten <self>")),
+                        ("prompt".into(), json!("Brighten <self>")),
                     ],
                     ..Default::default()
                 },
@@ -1345,7 +1339,7 @@ mod tests {
             exp_plan.warnings
         );
         assert_eq!(
-            exp_plan.request.as_ref().unwrap()["instructions"]["text"],
+            exp_plan.request.as_ref().unwrap()["prompt"]["text"],
             json!("Portrait in using")
         );
 

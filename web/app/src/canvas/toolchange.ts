@@ -35,12 +35,12 @@ function wordsIn(fields: Fields, tool: Tool | undefined): string | undefined {
 /** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
 function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool): Fields {
   const held = wordsIn(fields, from)
-  const reads = mainText(tool.fields)?.field ?? "instructions"
+  const reads = mainText(tool.fields)?.field ?? "prompt"
   return held && held !== reads ? { [held]: null, [reads]: fields[held] } : {}
 }
 
 /**
- * Migrates the Original prompt across primary prompt field names (`instructions` <-> `prompt` <-> `summary`)
+ * Migrates the Original prompt across primary prompt field names
  * whenever `fromField !== toField`, `fromVal` is a non-empty string, and `toVal` is empty/unset.
  * Clears `[fromField]: null` so it never lingers as a read-only `HeldLine`, and never touches `enhanced`.
  */
@@ -137,7 +137,7 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
   const asks = new Set(tool.fields.map((field) => field.field))
   const { kept: addOns, lost } = addOnsOn(fields, from, tool)
   const send: Fields = { ...initial, node_kind: tool.makes }
-  for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "instructions") send[field] = null
+  for (const field of Object.keys(fields)) if (!asks.has(field) && !OWN.includes(field) && field !== "prompt") send[field] = null
   Object.assign(send, wordsTo(fields, from, tool))
   if (JSON.stringify(addOns.lora ?? undefined) !== JSON.stringify(fields.lora)) send.lora = addOns.lora
   if (JSON.stringify(addOns.models ?? undefined) !== JSON.stringify(fields.models)) send.models = addOns.models

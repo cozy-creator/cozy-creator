@@ -401,49 +401,49 @@ mod tests {
                 Boxed {
                     id: "b".into(),
                     name: "photo_with_words".into(),
-                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("make it sunset"))],
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("prompt".into(), json!("make it sunset"))],
                     at: None,
                 },
                 Boxed {
                     id: "c".into(),
                     name: "photo_already_self".into(),
-                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("<self.1> keep lighting"))],
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("prompt".into(), json!("<self.1> keep lighting"))],
                     at: None,
                 },
                 Boxed {
                     id: "d".into(),
                     name: "photo_already_edit".into(),
-                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("<edit:self.1> keep lighting"))],
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("prompt".into(), json!("<edit:self.1> keep lighting"))],
                     at: None,
                 },
                 Boxed {
                     id: "e".into(),
                     name: "photo_has_other_edit".into(),
-                    fields: vec![(NODE_KIND.into(), json!("image")), ("instructions".into(), json!("relight <edit:hero>"))],
+                    fields: vec![(NODE_KIND.into(), json!("image")), ("prompt".into(), json!("relight <edit:hero>"))],
                     at: None,
                 },
             ],
         };
 
         let mut prompt_fields = Map::new();
-        written.with_tool("photo", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut prompt_fields).unwrap();
-        assert_eq!(prompt_fields.get("instructions"), Some(&json!("<edit:self.1>")));
+        written.with_tool("photo", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut prompt_fields).unwrap();
+        assert_eq!(prompt_fields.get("prompt"), Some(&json!("<edit:self.1>")));
 
         let mut prepended = Map::new();
-        written.with_tool("photo_with_words", "qwen-image-2/image", Some(2), Some(Start::Prompt("instructions".into())), &Words::default(), &mut prepended).unwrap();
-        assert_eq!(prepended.get("instructions"), Some(&json!("<edit:self.2> make it sunset")));
+        written.with_tool("photo_with_words", "qwen-image-2/image", Some(2), Some(Start::Prompt("prompt".into())), &Words::default(), &mut prepended).unwrap();
+        assert_eq!(prepended.get("prompt"), Some(&json!("<edit:self.2> make it sunset")));
 
         let mut kept_plain = Map::new();
-        written.with_tool("photo_already_self", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut kept_plain).unwrap();
-        assert!(!kept_plain.contains_key("instructions"));
+        written.with_tool("photo_already_self", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut kept_plain).unwrap();
+        assert!(!kept_plain.contains_key("prompt"));
 
         let mut kept_edit = Map::new();
-        written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut kept_edit).unwrap();
-        assert!(!kept_edit.contains_key("instructions"));
+        written.with_tool("photo_already_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut kept_edit).unwrap();
+        assert!(!kept_edit.contains_key("prompt"));
 
         let mut other_edit = Map::new();
-        written.with_tool("photo_has_other_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("instructions".into())), &Words::default(), &mut other_edit).unwrap();
-        assert_eq!(other_edit.get("instructions"), Some(&json!("<self.1> relight <edit:hero>")));
+        written.with_tool("photo_has_other_edit", "qwen-image-2/image", Some(1), Some(Start::Prompt("prompt".into())), &Words::default(), &mut other_edit).unwrap();
+        assert_eq!(other_edit.get("prompt"), Some(&json!("<self.1> relight <edit:hero>")));
 
         let mut slot_fields = Map::new();
         written.with_tool("photo", "upscaler/upscale", Some(1), Some(Start::Slot("image".into())), &Words::default(), &mut slot_fields).unwrap();
@@ -461,7 +461,7 @@ mod tests {
                     id: "b".into(),
                     name: "shot".into(),
                     fields: vec![(
-                        "instructions".into(),
+                        "prompt".into(),
                         json!("Edit <edit:hero.3:0-24> with <hero>, <first-frame:hero.3>, <last_frame:hero> and legacy <edit:hero.2>"),
                     )],
                     at: None,
@@ -470,7 +470,7 @@ mod tests {
         };
         written.renamed("hero", "protagonist").unwrap();
         assert_eq!(
-            written.get("shot").unwrap().get("instructions"),
+            written.get("shot").unwrap().get("prompt"),
             Some(&json!("Edit <edit:protagonist.3:0-24> with <protagonist>, <first-frame:protagonist.3>, <last_frame:protagonist> and legacy <edit:hero.2>"))
         );
     }
@@ -496,7 +496,7 @@ mod tests {
                     fields: vec![
                         (NODE_KIND.into(), json!("image")),
                         ("tool".into(), json!("sdxl/image")),
-                        ("instructions".into(), json!("<hero> in rain")),
+                        ("prompt".into(), json!("<hero> in rain")),
                         ("guidance".into(), json!(7.0)),
                         (ENHANCED.into(), enhanced),
                     ],
@@ -513,7 +513,7 @@ mod tests {
                 "flux.3-klein/image",
                 None,
                 None,
-                &Words { from: Some("instructions".into()), to: Some("instructions".into()) },
+                &Words { from: Some("prompt".into()), to: Some("prompt".into()) },
                 &mut swap_fields,
             )
             .unwrap();
@@ -527,7 +527,7 @@ mod tests {
                 "",
                 None,
                 None,
-                &Words { from: Some("instructions".into()), to: None },
+                &Words { from: Some("prompt".into()), to: None },
                 &mut remove_fields,
             )
             .unwrap();

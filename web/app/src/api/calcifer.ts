@@ -2397,11 +2397,7 @@ export type Pickup = {
 /**
  * `<shot_1.3>`: one of the box's own takes, or another box's.
  */
-take: string, out_frame: number,
-/**
- * Seconds into the box's beats where the new part starts. Absent: the tool's choice.
- */
-beats_from?: number | null, };
+take: string, out_frame: number, };
 
 /**
  * Where the plan sent a run, and what that machine's offer quoted when it went (cl-967): `cozy run watch --once`'s `placed`.
@@ -2778,7 +2774,7 @@ export type Read = { name: string,
  */
 version?: number | null,
 /**
- * Where its text says so: `summary`, `beats.0.description`, `tracks.0.clips.1`, `style` for what defaults gave it.
+ * Where its text says so: `prompt`, `tracks.0.clips.1`, `style` for what defaults gave it.
  */
 at?: Array<string>,
 /**
@@ -3805,10 +3801,6 @@ described?: boolean,
  */
 multiple?: boolean,
 /**
- * A video slot whose length is this list's timeline: `beats`.
- */
-spans?: string | null,
-/**
  * A group's fields.
  */
 members?: Array<ToolField>,
@@ -3905,7 +3897,7 @@ export type Tools = { tools: Array<Tool>, };
 export type TrackNow = { clips: Array<ClipNow>, };
 
 /**
- * Splices of a box's words, by where they are: a field, or words in one (`beats.0.description`), made on the project document as it
+ * Splices of a box's words, by where they are: a field, or words in one (`prompt`), made on the project document as it
  * stood at `heads` (a read's).
  */
 export type Typed = { heads: Array<string>, fields: { [key in string]: Array<Splice> },
@@ -3955,7 +3947,7 @@ export type Unused = {
  */
 mention: string,
 /**
- * Where: `instructions`, `beats.0.description`.
+ * Where: `prompt`.
  */
 at: string,
 /**
@@ -4162,7 +4154,7 @@ resumed_at: number,
 completed_frames: number, segments: Array<VideoSegmentProgress>, };
 
 /**
- * One actual generated segment; a segment may overlap several authored beats.
+ * One actual generated segment of a video run.
  */
 export type VideoSegmentProgress = { from_frame: number, to_frame: number, status: VideoSegmentStatus, };
 

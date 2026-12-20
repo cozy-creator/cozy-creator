@@ -277,12 +277,19 @@ pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
             .cloned()
             .or_else(|| retired_option_reason(call.package, written))
         {
-            if call.own.is_none() {
+            // Existing saved canvas boxes may still have a retired boolean toggle
+            // (`keep_unchanged` / `snapback` / `diff_snapback` / `face_identity`) persisted from
+            // an earlier release; strip those silently on project boxes (`call.own.is_some()`),
+            // but NEVER silently drop retired prompt/schema fields (`instructions`, `summary`,
+            // `beats`, `soundscape`, `music`, etc.) — fail loudly instead.
+            let is_legacy_toggle = matches!(
+                written.as_str(),
+                "keep_unchanged" | "snapback" | "diff_snapback" | "face_identity"
+            );
+            if call.own.is_none() || !is_legacy_toggle {
                 return Err(Error::new(Kind::Usage, "option_retired", format!("{}: {reason}", call.name))
                     .remedy(api::calcifer::tool::retired_option_remedy(written)));
             }
-            // Existing saved canvas boxes may still have a retired toggle persisted from an
-            // earlier release; `fields()` already skipped it so it is stripped cleanly.
             continue;
         }
         if declared.fields.iter().all(|field| field.name != **written) {
@@ -432,7 +439,7 @@ pub(crate) fn foreseen(call: &Call) -> Map<String, Value> {
 }
 
 /// Identifies a tool's declared primary positive prompt field: first non-negative `Type::Prompt(_)`,
-/// else first `Type::Str` matching `instructions`, `prompt`, or `summary`.
+/// else first `Type::Str` matching `prompt`.
 fn primary_prompt_field(callable: &Callable) -> Option<&str> {
     let fields = &callable.request.fields;
     fields
@@ -440,8 +447,7 @@ fn primary_prompt_field(callable: &Callable) -> Option<&str> {
         .find(|f| f.name != "negative_prompt" && matches!(f.ty.plain(), Type::Prompt(_)))
         .or_else(|| {
             fields.iter().find(|f| {
-                *f.ty.plain() == Type::Str
-                    && matches!(f.name.as_str(), "instructions" | "prompt" | "summary")
+                *f.ty.plain() == Type::Str && f.name == "prompt"
             })
         })
         .map(|f| f.name.as_str())
@@ -692,7 +698,7 @@ impl<'a> Binder<'a> {
             if let Type::Pickup(members) = field.ty.plain() {
                 let written = call.fields.get(at).filter(|written| !written.is_null());
                 let value = match (call.pickup, written) {
-                    (Some(pickup), _) => Some(self.pickup(field, &ptr, members, &json!(pickup.take), pickup.out_frame, pickup.beats_from)?),
+                    (Some(pickup), _) => Some(self.pickup(field, &ptr, members, &json!(pickup.take), pickup.out_frame)?),
                     // A run's own is its gesture, written: `pickup.take=<shot_1.3>` or a video file, and `pickup.out_frame=`.
                     (None, Some(written)) if call.own.is_none() => Some(self.written_pickup(field, &ptr, members, written)?),
                     _ => None,
@@ -713,59 +719,6 @@ impl<'a> Binder<'a> {
                 }
                 (Type::Prompt(spec), Value::String(text), Some(orig)) => {
                     Some(self.prompt_with_carried(at, &ptr, spec, text, Some(orig)))
-                }
-                (Type::List(item_ty), Value::Array(items), _)
-                    if field.name == "beats"
-                        && self.call.enhanced.and_then(|e| e.beats_non_empty()).is_some() =>
-                {
-                    if let (Type::Struct(beat_struct), Some(enh_beats)) = (
-                        item_ty.plain(),
-                        self.call.enhanced.and_then(|e| e.beats_non_empty()),
-                    ) {
-                        let desc_spec = beat_struct.fields.iter().find_map(|bf| {
-                            if bf.name == "description" {
-                                match bf.ty.plain() {
-                                    Type::Prompt(spec) => Some(spec),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            }
-                        });
-                        let mut out = Vec::with_capacity(items.len());
-                        for (idx, item) in items.iter().enumerate() {
-                            let mut bound_item = self
-                                .typed(at, &format!("{ptr}/{idx}"), item_ty, item)?
-                                .unwrap_or_else(|| item.clone());
-                            if let (Some(spec), Some(enh_desc), Some(bound_obj), Some(orig_obj)) = (
-                                desc_spec,
-                                enh_beats.get(idx).map(String::as_str).filter(|s| !s.trim().is_empty()),
-                                bound_item.as_object_mut(),
-                                item.as_object(),
-                            ) {
-                                let orig_raw = orig_obj
-                                    .get("description")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or_default();
-                                let orig_expanded = self
-                                    .call
-                                    .doc
-                                    .expand_text_mentions(orig_raw, self.call.reserved);
-                                let bound_desc = self.prompt_with_carried(
-                                    at,
-                                    &format!("{ptr}/{idx}/description"),
-                                    spec,
-                                    enh_desc,
-                                    Some(&orig_expanded),
-                                );
-                                bound_obj.insert("description".to_owned(), bound_desc);
-                            }
-                            out.push(bound_item);
-                        }
-                        Some(Value::Array(out))
-                    } else {
-                        self.typed(at, &ptr, &field.ty, &value)?
-                    }
                 }
                 _ => self.typed(at, &ptr, &field.ty, &value)?,
             };
@@ -1757,8 +1710,7 @@ impl<'a> Binder<'a> {
         Ok(Value::Object(out))
     }
 
-    /// A run's own pickup as it's written: its take (a mention, or a file with what it's given), the frame it's picked up at and where
-    /// in the beats the new part starts.
+    /// A run's own pickup as it's written: its take (a mention, or a file with what it's given) and the frame it's picked up at.
     fn written_pickup(&mut self, field: &Field, ptr: &str, members: &Struct, written: &Value) -> Result<Value, Error> {
         let at = &field.name;
         let malformed = || {
@@ -1771,13 +1723,12 @@ impl<'a> Binder<'a> {
         for key in written.keys().filter(|key| !members.fields.iter().any(|member| member.name == **key)) {
             self.warn(format!("{}'s {at}: {} has no {key}, so Cozy ignored it.", self.call.name, self.call.tool));
         }
-        let beats_from = written.get("beats_from").and_then(Value::as_f64);
-        self.pickup(field, ptr, members, take, out_frame, beats_from)
+        self.pickup(field, ptr, members, take, out_frame)
     }
 
     /// Pick up from here: the take, bound as the pickup's `take` is declared (a box's take by mention, or a file), and the frame it's
     /// picked up at, on the frames it may land on.
-    fn pickup(&mut self, field: &Field, ptr: &str, members: &Struct, take: &Value, out_frame: u32, beats_from: Option<f64>) -> Result<Value, Error> {
+    fn pickup(&mut self, field: &Field, ptr: &str, members: &Struct, take: &Value, out_frame: u32) -> Result<Value, Error> {
         let name = self.call.name;
         let at = format!("{}.take", field.name);
         let took = match members.fields.iter().find(|member| member.name == "take") {
@@ -1798,7 +1749,6 @@ impl<'a> Binder<'a> {
             match member.name.as_str() {
                 "take" => drop(out.insert("take".into(), took.clone())),
                 "out_frame" => drop(out.insert("out_frame".into(), json!(landed))),
-                "beats_from" => drop(out.insert("beats_from".into(), beats_from.map_or(Value::Null, |seconds| json!(seconds)))),
                 _ => {}
             }
         }
@@ -2510,8 +2460,8 @@ mod tests {
             "name": "generate",
             "request": {
                 "fields": [
-                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
-                    {"name": "beats", "type": {"list": {"fields": [
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "sections", "type": {"list": {"fields": [
                         {"name": "description", "type": {"prompt": ["image"]}, "wire": "required"}
                     ]}}, "wire": "optional"}
                 ]
@@ -2544,12 +2494,12 @@ mod tests {
 
         // 1. Single `<edit:hero>` + plain `<sword>`: wire text is bare `<hero>`, edit and plain both keep their original files; roles `"edit"` and `"reference"`
         let fields_single: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Repaint <edit:hero> holding <sword>"
+            "prompt": "Repaint <edit:hero> holding <sword>"
         }))
         .unwrap();
         let bound = bind(&make_call!(&fields_single)).unwrap();
-        assert_eq!(bound.payload["summary"]["text"], json!("Repaint <hero> holding <sword>"));
-        let refs = bound.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(bound.payload["prompt"]["text"], json!("Repaint <hero> holding <sword>"));
+        let refs = bound.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0]["key"], json!("hero"));
         assert_eq!(refs[0]["role"], json!("edit"));
@@ -2560,12 +2510,12 @@ mod tests {
 
         // 2. Mixed `<hero>` first then `<edit:hero>` in the same prompt: upgrades role to `"edit"` with original `hero_orig`
         let fields_mixed: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Reference <hero> then modify <edit:hero> in place"
+            "prompt": "Reference <hero> then modify <edit:hero> in place"
         }))
         .unwrap();
         let bound_mixed = bind(&make_call!(&fields_mixed)).unwrap();
-        assert_eq!(bound_mixed.payload["summary"]["text"], json!("Reference <hero> then modify <hero> in place"));
-        let refs_mixed = bound_mixed.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(bound_mixed.payload["prompt"]["text"], json!("Reference <hero> then modify <hero> in place"));
+        let refs_mixed = bound_mixed.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs_mixed.len(), 1);
         assert_eq!(refs_mixed[0]["key"], json!("hero"));
         assert_eq!(refs_mixed[0]["role"], json!("edit"));
@@ -2573,18 +2523,18 @@ mod tests {
 
         // 3. Repeating the SAME canonical edit target across prompt fields is allowed
         let fields_dup: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Edit <edit:hero>",
-            "beats": [{"description": "Keep editing <EDIT:hero> with <sword>"}]
+            "prompt": "Edit <edit:hero>",
+            "sections": [{"description": "Keep editing <EDIT:hero> with <sword>"}]
         }))
         .unwrap();
         let bound_dup = bind(&make_call!(&fields_dup)).unwrap();
-        assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["role"], json!("edit"));
-        assert_eq!(bound_dup.payload["beats"][0]["description"]["references"][0]["file"], json!(hero_orig));
+        assert_eq!(bound_dup.payload["sections"][0]["description"]["references"][0]["role"], json!("edit"));
+        assert_eq!(bound_dup.payload["sections"][0]["description"]["references"][0]["file"], json!(hero_orig));
 
         // 4. Two DISTINCT edit targets (even across prompt fields) are refused with `multiple_edit_targets`
         let fields_two: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Edit <edit:hero>",
-            "beats": [{"description": "And also <edit:sword>"}]
+            "prompt": "Edit <edit:hero>",
+            "sections": [{"description": "And also <edit:sword>"}]
         }))
         .unwrap();
         let err_two = bind(&make_call!(&fields_two)).unwrap_err();
@@ -2593,7 +2543,7 @@ mod tests {
 
         // 5. Malformed `<edit:>` is refused with `malformed_edit_mention`
         let fields_malformed: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Broken <edit:> mention"
+            "prompt": "Broken <edit:> mention"
         }))
         .unwrap();
         let err_malformed = bind(&make_call!(&fields_malformed)).unwrap_err();
@@ -2602,7 +2552,7 @@ mod tests {
 
         // 6. `<edit:style>` targeting a text box is refused with `edit_text_unsupported`
         let fields_text: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Try editing <edit:style>"
+            "prompt": "Try editing <edit:style>"
         }))
         .unwrap();
         let err_text = bind(&make_call!(&fields_text)).unwrap_err();
@@ -2611,36 +2561,36 @@ mod tests {
 
         // 8. `foreseen` mode emits bare canonical key and `"role": "edit"` for unmade edit targets (including cross-field)
         let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Show <unmade> with <sword>",
-            "beats": [{"description": "Edit <edit:unmade> closely"}]
+            "prompt": "Show <unmade> with <sword>",
+            "sections": [{"description": "Edit <edit:unmade> closely"}]
         }))
         .unwrap();
         let payload_foreseen = foreseen(&make_call!(&fields_foreseen));
-        let refs_foreseen_sum = payload_foreseen["summary"]["references"].as_array().unwrap();
+        let refs_foreseen_sum = payload_foreseen["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs_foreseen_sum[0]["key"], json!("unmade"));
         assert_eq!(refs_foreseen_sum[0]["role"], json!("edit"));
         assert_eq!(refs_foreseen_sum[1]["key"], json!("sword"));
         assert_eq!(refs_foreseen_sum[1]["role"], json!("reference"));
-        let refs_foreseen_beat = payload_foreseen["beats"][0]["description"]["references"].as_array().unwrap();
+        let refs_foreseen_beat = payload_foreseen["sections"][0]["description"]["references"].as_array().unwrap();
         assert_eq!(refs_foreseen_beat[0]["key"], json!("unmade"));
         assert_eq!(refs_foreseen_beat[0]["role"], json!("edit"));
 
         // 9. Cross-field mixed `<hero>` in field 1 + `<edit:hero>` in field 2: BOTH fields receive intact `hero_orig` and `"role": "edit"`,
         //    while non-edited `<sword>` keeps its original and `"role": "reference"`
         let fields_cross: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Show <hero> holding <sword>",
-            "beats": [{"description": "Modify <edit:hero> in place"}]
+            "prompt": "Show <hero> holding <sword>",
+            "sections": [{"description": "Modify <edit:hero> in place"}]
         }))
         .unwrap();
         let bound_cross = bind(&make_call!(&fields_cross)).unwrap();
-        let sum_refs = bound_cross.payload["summary"]["references"].as_array().unwrap();
+        let sum_refs = bound_cross.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(sum_refs[0]["key"], json!("hero"));
         assert_eq!(sum_refs[0]["role"], json!("edit"));
         assert_eq!(sum_refs[0]["file"], json!(hero_orig));
         assert_eq!(sum_refs[1]["key"], json!("sword"));
         assert_eq!(sum_refs[1]["role"], json!("reference"));
         assert_eq!(sum_refs[1]["file"], json!(prop_orig));
-        let beat_refs = bound_cross.payload["beats"][0]["description"]["references"].as_array().unwrap();
+        let beat_refs = bound_cross.payload["sections"][0]["description"]["references"].as_array().unwrap();
         assert_eq!(beat_refs[0]["key"], json!("hero"));
         assert_eq!(beat_refs[0]["role"], json!("edit"));
         assert_eq!(beat_refs[0]["file"], json!(hero_orig));
@@ -2700,7 +2650,7 @@ mod tests {
             "name": "minimax-h3/generate",
             "request": {
                 "fields": [
-                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"},
                     {"name": "first_frame", "type": {"media": "image"}, "wire": "optional"}
                 ]
             }
@@ -2708,7 +2658,7 @@ mod tests {
         .unwrap();
         let gone = BTreeSet::new();
         let fields: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<hero> stands beside <plain>",
+            "prompt": "<hero> stands beside <plain>",
             "first_frame": "<hero>"
         }))
         .unwrap();
@@ -2730,7 +2680,7 @@ mod tests {
             enhanced: None,
         };
         let bound = bind(&call).unwrap();
-        let refs = bound.payload["summary"]["references"].as_array().unwrap();
+        let refs = bound.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0]["key"], json!("hero"));
         assert_eq!(refs[0]["description"], json!("Tall red-haired ranger in a waxed canvas coat."));
@@ -2742,12 +2692,12 @@ mod tests {
         );
 
         let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<future> lights the pier"
+            "prompt": "<future> lights the pier"
         }))
         .unwrap();
         let call_foreseen = Call { fields: &fields_foreseen, ..call };
         let payload_foreseen = foreseen(&call_foreseen);
-        let refs_foreseen = payload_foreseen["summary"]["references"].as_array().unwrap();
+        let refs_foreseen = payload_foreseen["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs_foreseen[0]["key"], json!("future"));
         assert_eq!(refs_foreseen[0]["description"], json!("A glowing brass lantern."));
     }
@@ -3021,8 +2971,8 @@ mod tests {
             "name": "generate",
             "request": {
                 "fields": [
-                    {"name": "summary", "type": {"prompt": ["image", "video", "audio"]}, "wire": "optional"},
-                    {"name": "beats", "type": {"list": {"fields": [
+                    {"name": "prompt", "type": {"prompt": ["image", "video", "audio"]}, "wire": "optional"},
+                    {"name": "sections", "type": {"list": {"fields": [
                         {"name": "description", "type": {"prompt": ["image", "video", "audio"]}, "wire": "optional"}
                     ]}}, "wire": "optional"},
                     {"name": "first_frame", "type": {"union": ["null", {"asset": "image"}]}, "wire": "optional"},
@@ -3058,46 +3008,46 @@ mod tests {
         // 1. `<first-frame:opening>` and `<last-frame:ending>` bind directly to slots with full original images,
         //    strip cleanly from prompt text, and emit ZERO prompt references (clean FL2VA mode).
         let fields_fl2va: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:opening> <last-frame:ending> The camera glides smoothly forward."
+            "prompt": "<first-frame:opening> <last-frame:ending> The camera glides smoothly forward."
         }))
         .unwrap();
         let bound = bind(&h3_call!(&fields_fl2va)).unwrap();
         assert_eq!(bound.payload["first_frame"], json!(opening_orig));
         assert_eq!(bound.payload["last_frame"], json!(ending_orig));
-        assert_eq!(bound.payload["summary"]["text"], json!("The camera glides smoothly forward."));
-        assert_eq!(bound.payload["summary"]["references"], json!([]));
+        assert_eq!(bound.payload["prompt"]["text"], json!("The camera glides smoothly forward."));
+        assert_eq!(bound.payload["prompt"]["references"], json!([]));
         assert!(unused(&h3_call!(&fields_fl2va)).is_empty());
 
         // 2. Mixed `<first-frame:opening>` + plain `<hero>` + `<last-frame:ending>`:
         //    keyframes and plain `<hero>` keep their original files.
         let fields_mixed: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:opening>\n<hero> walks toward the cliff.\n<last-frame:ending>"
+            "prompt": "<first-frame:opening>\n<hero> walks toward the cliff.\n<last-frame:ending>"
         }))
         .unwrap();
         let bound_mixed = bind(&h3_call!(&fields_mixed)).unwrap();
         assert_eq!(bound_mixed.payload["first_frame"], json!(opening_orig));
         assert_eq!(bound_mixed.payload["last_frame"], json!(ending_orig));
-        assert_eq!(bound_mixed.payload["summary"]["text"], json!("<hero> walks toward the cliff."));
-        let refs_mixed = bound_mixed.payload["summary"]["references"].as_array().unwrap();
+        assert_eq!(bound_mixed.payload["prompt"]["text"], json!("<hero> walks toward the cliff."));
+        let refs_mixed = bound_mixed.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs_mixed.len(), 1);
         assert_eq!(refs_mixed[0]["key"], json!("hero"));
         assert_eq!(refs_mixed[0]["file"], json!(hero_orig));
 
         // 4. Repeating the exact same canonical target across prompt fields (kebab + snake/upper) is idempotent.
         let fields_repeat: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:opening> Opening shot.",
-            "beats": [{"description": "Keep starting from <FIRST_FRAME:opening> smoothly."}]
+            "prompt": "<first-frame:opening> Opening shot.",
+            "sections": [{"description": "Keep starting from <FIRST_FRAME:opening> smoothly."}]
         }))
         .unwrap();
         let bound_repeat = bind(&h3_call!(&fields_repeat)).unwrap();
         assert_eq!(bound_repeat.payload["first_frame"], json!(opening_orig));
-        assert_eq!(bound_repeat.payload["summary"]["text"], json!("Opening shot."));
-        assert_eq!(bound_repeat.payload["beats"][0]["description"]["text"], json!("Keep starting from smoothly."));
+        assert_eq!(bound_repeat.payload["prompt"]["text"], json!("Opening shot."));
+        assert_eq!(bound_repeat.payload["sections"][0]["description"]["text"], json!("Keep starting from smoothly."));
 
         // 5. Two distinct `<first-frame:...>` mentions fail loudly with `multiple_slot_targets`.
         let fields_dup: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:opening> Move forward.",
-            "beats": [{"description": "<first-frame:ending> Keep going."}]
+            "prompt": "<first-frame:opening> Move forward.",
+            "sections": [{"description": "<first-frame:ending> Keep going."}]
         }))
         .unwrap();
         let err_dup = bind(&h3_call!(&fields_dup)).unwrap_err();
@@ -3108,7 +3058,7 @@ mod tests {
         //    identical explicit `first_frame` + `<first-frame:...>` succeeds cleanly.
         let fields_conflict: Map<String, Value> = serde_json::from_value(json!({
             "first_frame": "<ending>",
-            "summary": "<first-frame:opening> Pan left."
+            "prompt": "<first-frame:opening> Pan left."
         }))
         .unwrap();
         let err_conflict = bind(&h3_call!(&fields_conflict)).unwrap_err();
@@ -3117,16 +3067,16 @@ mod tests {
 
         let fields_same_explicit: Map<String, Value> = serde_json::from_value(json!({
             "first_frame": "<opening>",
-            "summary": "<first-frame:opening> Pan left."
+            "prompt": "<first-frame:opening> Pan left."
         }))
         .unwrap();
         let bound_same = bind(&h3_call!(&fields_same_explicit)).unwrap();
         assert_eq!(bound_same.payload["first_frame"], json!(opening_orig));
-        assert_eq!(bound_same.payload["summary"]["text"], json!("Pan left."));
+        assert_eq!(bound_same.payload["prompt"]["text"], json!("Pan left."));
 
         // 7. Undeclared slot fails loudly with `unknown_slot_mention` and reports in `unused`.
         let fields_unknown_slot: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<mask:opening> Pan left."
+            "prompt": "<mask:opening> Pan left."
         }))
         .unwrap();
         let err_unknown = bind(&h3_call!(&fields_unknown_slot)).unwrap_err();
@@ -3137,7 +3087,7 @@ mod tests {
 
         // 8. Wrong media kind (video or text) for image slot fails loudly with `slot_kind_mismatch`.
         let fields_video_in_image: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:clip> Pan left."
+            "prompt": "<first-frame:clip> Pan left."
         }))
         .unwrap();
         let err_vid = bind(&h3_call!(&fields_video_in_image)).unwrap_err();
@@ -3146,7 +3096,7 @@ mod tests {
         assert_eq!(unused(&h3_call!(&fields_video_in_image)).len(), 1);
 
         let fields_text_in_image: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:style> Pan left."
+            "prompt": "<first-frame:style> Pan left."
         }))
         .unwrap();
         let err_txt = bind(&h3_call!(&fields_text_in_image)).unwrap_err();
@@ -3155,7 +3105,7 @@ mod tests {
 
         // 9. Malformed `<first-frame:>` fails loudly with `malformed_slot_mention`.
         let fields_malformed: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "Broken <first-frame:> tag."
+            "prompt": "Broken <first-frame:> tag."
         }))
         .unwrap();
         let err_malformed = bind(&h3_call!(&fields_malformed)).unwrap_err();
@@ -3169,13 +3119,13 @@ mod tests {
             "request": {
                 "fields": [
                     {"name": "plate", "type": {"asset": "video"}, "wire": "required"},
-                    {"name": "summary", "type": {"prompt": ["image", "video", "audio"]}, "wire": "optional"}
+                    {"name": "prompt", "type": {"prompt": ["image", "video", "audio"]}, "wire": "optional"}
                 ]
             }
         }))
         .unwrap();
         let fields_plate: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<plate:clip:0-24> Turn daylight into neon rain."
+            "prompt": "<plate:clip:0-24> Turn daylight into neon rain."
         }))
         .unwrap();
         let edit_call = Call {
@@ -3187,21 +3137,21 @@ mod tests {
         let bound_plate = bind(&edit_call).unwrap();
         assert_eq!(bound_plate.payload["plate"], json!("cut:0"));
         assert_eq!(bound_plate.cut_slots, vec!["/plate".to_owned()]);
-        assert_eq!(bound_plate.payload["summary"]["text"], json!("Turn daylight into neon rain."));
+        assert_eq!(bound_plate.payload["prompt"]["text"], json!("Turn daylight into neon rain."));
 
         // 11. `Type::Media` slot binds full media object with description, and `foreseen` fills unmade slot placeholders.
         let media_callable: Callable = serde_json::from_value(json!({
             "name": "generate",
             "request": {
                 "fields": [
-                    {"name": "summary", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"},
                     {"name": "first_frame", "type": {"media": "image"}, "wire": "optional"}
                 ]
             }
         }))
         .unwrap();
         let fields_media: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:opening> Slowly pull back."
+            "prompt": "<first-frame:opening> Slowly pull back."
         }))
         .unwrap();
         let bound_media = bind(&Call { callable: &media_callable, fields: &fields_media, ..h3_call!(&fields_media) }).unwrap();
@@ -3209,16 +3159,16 @@ mod tests {
         assert_eq!(bound_media.payload["first_frame"]["description"], json!("Opening cliff shot."));
 
         let fields_foreseen: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:unmade> Slowly pull back."
+            "prompt": "<first-frame:unmade> Slowly pull back."
         }))
         .unwrap();
         let foreseen_payload = foreseen(&h3_call!(&fields_foreseen));
         assert_eq!(foreseen_payload["first_frame"], json!(""));
-        assert_eq!(foreseen_payload["summary"]["text"], json!("Slowly pull back."));
+        assert_eq!(foreseen_payload["prompt"]["text"], json!("Slowly pull back."));
 
         // 12. `edit_frame` passes through cleanly without unknown-input warnings and rejects invalid frames.
         let fields_outpaint: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<edit:opening> Extend the cliffside into a widescreen panorama.",
+            "prompt": "<edit:opening> Extend the cliffside into a widescreen panorama.",
             "edit_frame": { "x": -0.5, "y": 0.0, "w": 2.0, "h": 1.0 }
         }))
         .unwrap();
@@ -3234,7 +3184,7 @@ mod tests {
         );
 
         let fields_bad_frame: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<edit:opening> Bad frame.",
+            "prompt": "<edit:opening> Bad frame.",
             "edit_frame": { "x": 1.5, "y": 0.0, "w": 1.0, "h": 1.0 }
         }))
         .unwrap();
@@ -3309,14 +3259,14 @@ mod tests {
             "name": "image",
             "request": {
                 "fields": [
-                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"},
                     {"name": "negative_prompt", "type": {"union": ["null", "str"]}, "wire": "optional"}
                 ]
             }
         }))
         .unwrap();
         let fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "original prompt with <hero>",
+            "prompt": "original prompt with <hero>",
             "negative_prompt": "original manual negative"
         }))
         .unwrap();
@@ -3344,9 +3294,9 @@ mod tests {
             enhanced: Some(&enhanced_full),
         };
         let bound = bind(&call).unwrap();
-        assert_eq!(bound.payload["instructions"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
+        assert_eq!(bound.payload["prompt"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
         assert_eq!(bound.payload["negative_prompt"], json!("score_4, blurry, watermark"));
-        let refs = bound.payload["instructions"]["references"].as_array().unwrap();
+        let refs = bound.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 2);
         assert_eq!(refs[0]["key"], json!("hero"));
         assert_eq!(refs[0]["role"], json!("edit"));
@@ -3355,7 +3305,7 @@ mod tests {
         assert_eq!(refs[1]["role"], json!("reference"));
         // `foreseen` also uses the active enhanced prompt + negative_prompt.
         let prev = foreseen(&call);
-        assert_eq!(prev["instructions"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
+        assert_eq!(prev["prompt"]["text"], json!("score_9, <hero>, <raw> under moonlight"));
         assert_eq!(prev["negative_prompt"], json!("score_4, blurry, watermark"));
 
         // 2. Blank/whitespace enhanced falls back cleanly to Original prompt and manual negative_prompt.
@@ -3366,7 +3316,7 @@ mod tests {
         };
         let call_blank = Call { enhanced: Some(&enhanced_blank), ..call };
         let bound_blank = bind(&call_blank).unwrap();
-        assert_eq!(bound_blank.payload["instructions"]["text"], json!("original prompt with <hero>"));
+        assert_eq!(bound_blank.payload["prompt"]["text"], json!("original prompt with <hero>"));
         assert_eq!(bound_blank.payload["negative_prompt"], json!("original manual negative"));
 
         // 3. Model WITHOUT `negative_prompt` (e.g., FLUX / Qwen): overrides positive cleanly and omits negative_prompt.
@@ -3374,13 +3324,13 @@ mod tests {
             "name": "image",
             "request": {
                 "fields": [
-                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"}
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"}
                 ]
             }
         }))
         .unwrap();
         let flux_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "original prompt with <hero>"
+            "prompt": "original prompt with <hero>"
         }))
         .unwrap();
         let enhanced_no_refs = EnhancedPrompt {
@@ -3399,13 +3349,13 @@ mod tests {
         };
         let bound_flux = bind(&flux_call).unwrap();
         assert_eq!(
-            bound_flux.payload["instructions"]["text"],
+            bound_flux.payload["prompt"]["text"],
             json!("Portrait of the woman from image 1 in soft golden hour light")
         );
         assert!(!bound_flux.payload.contains_key("negative_prompt"));
         // Original's `<hero>` image reference is ALWAYS carried forward even when Enhanced has zero
         // `<...>` brackets, so `<hero>` stays attached.
-        let flux_refs = bound_flux.payload["instructions"]["references"].as_array().unwrap();
+        let flux_refs = bound_flux.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(flux_refs.len(), 1);
         assert_eq!(flux_refs[0]["key"], json!("hero"));
         assert_eq!(flux_refs[0]["role"], json!("reference"));
@@ -3414,7 +3364,7 @@ mod tests {
 
         // When NEITHER Original nor Enhanced references any image, no references are attached.
         let flux_plain_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "a quiet alpine valley at dawn"
+            "prompt": "a quiet alpine valley at dawn"
         }))
         .unwrap();
         let flux_plain_call = Call {
@@ -3422,7 +3372,7 @@ mod tests {
             ..flux_call
         };
         let bound_flux_plain = bind(&flux_plain_call).unwrap();
-        assert_eq!(bound_flux_plain.payload["instructions"]["references"], json!([]));
+        assert_eq!(bound_flux_plain.payload["prompt"]["references"], json!([]));
 
         // 4. Plain `Type::Str` primary prompt tool (e.g., Kandinsky-6) also honors enhanced positive + negative.
         let str_callable: Callable = serde_json::from_value(json!({
@@ -3575,14 +3525,14 @@ mod tests {
             "name": "image",
             "request": {
                 "fields": [
-                    {"name": "instructions", "type": {"prompt": ["image"]}, "wire": "required"},
+                    {"name": "prompt", "type": {"prompt": ["image"]}, "wire": "required"},
                     {"name": "first_frame", "type": {"union": ["null", {"asset": "image"}]}, "wire": "optional"}
                 ]
             }
         }))
         .unwrap();
         let fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "<first-frame:opening> Place <alice> inside <edit:scene> using <notes>"
+            "prompt": "<first-frame:opening> Place <alice> inside <edit:scene> using <notes>"
         }))
         .unwrap();
         let gone = BTreeSet::new();
@@ -3613,7 +3563,7 @@ mod tests {
         let bound = bind(&call).unwrap();
         // 1. Enhanced text stays clean (no `<alice>` or `<edit:scene>` leaked into text).
         assert_eq!(
-            bound.payload["instructions"]["text"],
+            bound.payload["prompt"]["text"],
             json!("Keep the lighting of Image 1 while placing the woman from Image 2 beside <prop>.")
         );
         // 2. Original's `<first-frame:opening>` slot is still bound!
@@ -3621,7 +3571,7 @@ mod tests {
         // 3. Under xs-253 (`promote_edit_to_front`), `<edit:scene>` (edit target) is
         //    promoted to slot 0 (`role == "edit"`), followed by Original's `<alice>`
         //    and Enhanced's `<prop>`, while `<notes>` text box is NOT attached as a media reference.
-        let refs = bound.payload["instructions"]["references"].as_array().unwrap();
+        let refs = bound.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(refs.len(), 3);
         assert_eq!(refs[0]["key"], json!("scene"));
         assert_eq!(refs[0]["role"], json!("edit"));
@@ -3635,7 +3585,7 @@ mod tests {
         // 6. `foreseen` carries Original refs + slot bindings identically.
         let prev = foreseen(&call);
         assert_eq!(prev["first_frame"], json!(opening_orig));
-        assert_eq!(prev["instructions"]["references"].as_array().unwrap().len(), 3);
+        assert_eq!(prev["prompt"]["references"].as_array().unwrap().len(), 3);
 
         // 7. Native-bracket model (e.g. MiniMax-H3) mentioning `<alice>` & `<edit:scene>` in BOTH
         //    Original and Enhanced never duplicates references or triggers `multiple_edit_targets`.
@@ -3649,7 +3599,7 @@ mod tests {
             ..call
         };
         let bound_native = bind(&native_call).unwrap();
-        let native_refs = bound_native.payload["instructions"]["references"].as_array().unwrap();
+        let native_refs = bound_native.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(native_refs.len(), 2);
         assert_eq!(native_refs[0]["key"], json!("scene"));
         assert_eq!(native_refs[0]["role"], json!("edit"));
@@ -3719,7 +3669,7 @@ mod tests {
             Standing::default(),
         ];
         let cast_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "<cast> in golden hour light"
+            "prompt": "<cast> in golden hour light"
         }))
         .unwrap();
         let cast_enh = EnhancedPrompt {
@@ -3737,7 +3687,7 @@ mod tests {
         };
         let bound_cast = bind(&cast_call).unwrap();
         assert_eq!(bound_cast.payload["first_frame"], json!(opening_orig));
-        let cast_refs = bound_cast.payload["instructions"]["references"].as_array().unwrap();
+        let cast_refs = bound_cast.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(cast_refs.len(), 2);
         assert_eq!(cast_refs[0]["key"], json!("scene"));
         assert_eq!(cast_refs[0]["role"], json!("edit"));
@@ -3835,7 +3785,7 @@ mod tests {
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("qwen-image-2/image")),
                         (
-                            "instructions".into(),
+                            "prompt".into(),
                             json!("Place <alice> inside <edit:scene>"),
                         ),
                         (
@@ -3876,7 +3826,7 @@ mod tests {
             Standing::default(),
         ];
         let fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "Place <alice> inside <edit:scene>"
+            "prompt": "Place <alice> inside <edit:scene>"
         }))
         .unwrap();
         let gone = BTreeSet::new();
@@ -3904,10 +3854,10 @@ mod tests {
         };
         let bound = bind(&call)
             .expect("qwen-image-2 enhanced prompt with <image1>/<image2> must bind cleanly");
-        assert_eq!(bound.payload["instructions"]["text"], json!(enhanced_text));
+        assert_eq!(bound.payload["prompt"]["text"], json!(enhanced_text));
         // Under xs-253 (`promote_edit_to_front`), `<edit:scene>` is promoted to slot 0 (`<image1>`)
         // and `<alice>` is slot 1 (`<image2>`).
-        let refs = bound.payload["instructions"]["references"]
+        let refs = bound.payload["prompt"]["references"]
             .as_array()
             .unwrap();
         assert_eq!(refs.len(), 2);
@@ -3988,7 +3938,7 @@ mod tests {
 
         // 1. `<edit:hero>` on SDXL is refused cleanly with `edit_unsupported`.
         let edit_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "Change <edit:hero>'s jacket to crimson leather"
+            "prompt": "Change <edit:hero>'s jacket to crimson leather"
         }))
         .unwrap();
         for (tool, package) in [("sdxl/image", "_/sdxl"), ("sdxl/generate", "sdxl")] {
@@ -4020,7 +3970,7 @@ mod tests {
 
         // 1b. Multiple `<edit:...>` mentions on SDXL still report `edit_unsupported` first (not `multiple_edit_targets`).
         let multi_edit_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "Combine <edit:hero> and <edit:mask>"
+            "prompt": "Combine <edit:hero> and <edit:mask>"
         }))
         .unwrap();
         let err_multi = bind(&Call {
@@ -4046,7 +3996,7 @@ mod tests {
 
         // 2. Plain `<hero>` references, explicit `image` img2img, and ControlNet `inpaint` still bind cleanly.
         let ref_and_inpaint_fields: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "Portrait styled like <hero> under golden hour light",
+            "prompt": "Portrait styled like <hero> under golden hour light",
             "image": "<hero>",
             "control": [{"image": "<mask>", "kind": "inpaint", "strength": 1.0}]
         }))
@@ -4072,7 +4022,7 @@ mod tests {
         assert_eq!(bound.payload["image"], json!(hero_sha));
         assert_eq!(bound.payload["control"][0]["kind"], json!("inpaint"));
         assert_eq!(bound.payload["control"][0]["image"], json!(mask_sha));
-        assert_eq!(bound.payload["instructions"]["references"][0]["role"], json!("reference"));
+        assert_eq!(bound.payload["prompt"]["references"][0]["role"], json!("reference"));
     }
 
     #[test]
@@ -4166,8 +4116,8 @@ mod tests {
         let (text, refs, _) = bind_for(
             "_/qwen-image-2",
             "image",
-            "instructions",
-            json!({ "instructions": "Place <hero.v1> inside <edit:canvas.bg>" }),
+            "prompt",
+            json!({ "prompt": "Place <hero.v1> inside <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(text, "Place <image2> inside <image1>");
@@ -4191,8 +4141,8 @@ mod tests {
         let (text, refs, _) = bind_for(
             "_/ideogram-4-6",
             "image",
-            "instructions",
-            json!({ "instructions": "Composite <hero.v1> onto <edit:canvas.bg>" }),
+            "prompt",
+            json!({ "prompt": "Composite <hero.v1> onto <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(text, "Composite image 2 onto image 1");
@@ -4203,17 +4153,17 @@ mod tests {
         let (text, _, _) = bind_for(
             "_/flux-3-klein",
             "image",
-            "instructions",
-            json!({ "instructions": "Move <hero.v1> into <edit:canvas.bg>" }),
+            "prompt",
+            json!({ "prompt": "Move <hero.v1> into <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(text, "Move image 2 into image 1");
         let (text, _, _) = bind_for(
             "_/flux-3-klein",
             "image",
-            "instructions",
+            "prompt",
             json!({
-                "instructions": "Move <hero.v1> into <edit:canvas.bg>",
+                "prompt": "Move <hero.v1> into <edit:canvas.bg>",
                 "regions": [{"prompt": "center", "box": [0.1, 0.1, 0.9, 0.9]}]
             }),
             None,
@@ -4245,16 +4195,16 @@ mod tests {
         let (text1, _, _) = bind_for(
             "_/fibo-2",
             "image",
-            "instructions",
-            json!({ "instructions": "Studio shot of <hero.v1>" }),
+            "prompt",
+            json!({ "prompt": "Studio shot of <hero.v1>" }),
             None,
         );
         assert_eq!(text1, "Studio shot of hero v1");
         let (text2, refs2, warns2) = bind_for(
             "_/fibo-2",
             "image",
-            "instructions",
-            json!({ "instructions": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
+            "prompt",
+            json!({ "prompt": "Combine <hero.v1> <prop1> <prop2> <prop3> into <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(refs2.len(), 4, "FIBO 2 caps references at max: 4");
@@ -4270,8 +4220,8 @@ mod tests {
         let (text_hy, refs_hy, warns_hy) = bind_for(
             "_/hunyuan-image-3",
             "image",
-            "instructions",
-            json!({ "instructions": "Put <hero.v1> <prop1> <prop2> in <edit:canvas.bg>" }),
+            "prompt",
+            json!({ "prompt": "Put <hero.v1> <prop1> <prop2> in <edit:canvas.bg>" }),
             None,
         );
         assert_eq!(refs_hy.len(), 3, "HunyuanImage 3 caps references at max: 3");
@@ -4288,8 +4238,8 @@ mod tests {
             let (text_p, refs_p, _) = bind_for(
                 pkg,
                 func,
-                "instructions",
-                json!({ "instructions": "Merge <hero.v1> into <edit:canvas.bg>" }),
+                "prompt",
+                json!({ "prompt": "Merge <hero.v1> into <edit:canvas.bg>" }),
                 None,
             );
             assert_eq!(text_p, "Merge <Picture 2> into <Picture 1>", "{pkg}");
@@ -4310,8 +4260,8 @@ mod tests {
         let (text_sdxl, _, _) = bind_for(
             "_/sdxl",
             "image",
-            "instructions",
-            json!({ "instructions": "Portrait of <hero.v1> in golden hour" }),
+            "prompt",
+            json!({ "prompt": "Portrait of <hero.v1> in golden hour" }),
             None,
         );
         assert_eq!(
@@ -4321,8 +4271,8 @@ mod tests {
         let (text_sdxl_enh, _, _) = bind_for(
             "_/sdxl",
             "image",
-            "instructions",
-            json!({ "instructions": "Portrait of <hero.v1>" }),
+            "prompt",
+            json!({ "prompt": "Portrait of <hero.v1>" }),
             Some(EnhancedPrompt {
                 prompt: Some("Detailed portrait of <hero.v1> with cinematic lighting".into()),
                 negative_prompt: None,
@@ -4431,7 +4381,7 @@ mod tests {
 
         // 1. Mentioning unrendered character `<mio>` (0 takes) falls back to its name with no noisy warning.
         let fields_mio: Map<String, Value> =
-            serde_json::from_value(json!({ "instructions": "Design sheet of <mio>" })).unwrap();
+            serde_json::from_value(json!({ "prompt": "Design sheet of <mio>" })).unwrap();
         let bound_mio = bind(&Call {
             name: "mio_sheet",
             tool: "qwen-image-2/image",
@@ -4450,12 +4400,12 @@ mod tests {
             enhanced: None,
         })
         .unwrap();
-        assert_eq!(bound_mio.payload["instructions"]["text"], json!("Design sheet of mio"));
+        assert_eq!(bound_mio.payload["prompt"]["text"], json!("Design sheet of mio"));
         assert!(bound_mio.warnings.is_empty(), "expected no warning for zero-take character node, got {:?}", bound_mio.warnings);
 
         // 2. Mentioning `<vega>` whose take exists but whose file is missing/gone DOES still warn.
         let fields_vega: Map<String, Value> =
-            serde_json::from_value(json!({ "instructions": "Portrait of <vega>" })).unwrap();
+            serde_json::from_value(json!({ "prompt": "Portrait of <vega>" })).unwrap();
         let bound_vega = bind(&Call {
             name: "vega_sheet",
             tool: "qwen-image-2/image",
@@ -4552,7 +4502,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("qwen-image-2/image")),
-                        ("instructions".into(), json!("A portrait in <style> lighting")),
+                        ("prompt".into(), json!("A portrait in <style> lighting")),
                     ],
                     at: None,
                 },
@@ -4570,7 +4520,7 @@ mod tests {
         //     and does NOT fail `bare_self_error` or `bind`.
         assert_eq!(doc.bare_self_error(1, &[]), None);
         let fields_style: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "A portrait in <style> lighting"
+            "prompt": "A portrait in <style> lighting"
         }))
         .unwrap();
         let bound_style = bind(&Call {
@@ -4591,8 +4541,8 @@ mod tests {
             enhanced: None,
         })
         .expect("deleted <style> must warn and bind cleanly");
-        assert_eq!(bound_style.payload["instructions"]["text"], json!("A portrait in lighting"));
-        assert_eq!(bound_style.payload["instructions"]["references"], json!([]));
+        assert_eq!(bound_style.payload["prompt"]["text"], json!("A portrait in lighting"));
+        assert_eq!(bound_style.payload["prompt"]["references"], json!([]));
         assert!(
             bound_style
                 .warnings
@@ -4604,7 +4554,7 @@ mod tests {
 
         // Missing (never-existed) `<ghost>` in a direct run (`own: None`) also warns and strips cleanly.
         let fields_ghost: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "<ghost> waves cheerfully"
+            "prompt": "<ghost> waves cheerfully"
         }))
         .unwrap();
         let bound_ghost = bind(&Call {
@@ -4625,7 +4575,7 @@ mod tests {
             enhanced: None,
         })
         .expect("missing <ghost> must warn and bind cleanly");
-        assert_eq!(bound_ghost.payload["instructions"]["text"], json!("waves cheerfully"));
+        assert_eq!(bound_ghost.payload["prompt"]["text"], json!("waves cheerfully"));
         assert!(
             bound_ghost
                 .warnings
@@ -4638,7 +4588,7 @@ mod tests {
         // (c) Deleted version `<foo.2>` (in `discarded`) and nonexistent version `<foo.9>` warn,
         //     omit the missing version, do NOT silently attach the deleted file, and keep live `<foo.1>`.
         let fields_ver: Map<String, Value> = serde_json::from_value(json!({
-            "instructions": "Blend <foo.1> with <foo.2> and <foo.9>"
+            "prompt": "Blend <foo.1> with <foo.2> and <foo.9>"
         }))
         .unwrap();
         let bound_ver = bind(&Call {
@@ -4659,17 +4609,17 @@ mod tests {
             enhanced: None,
         })
         .expect("deleted/missing <foo.N> must warn and bind cleanly");
-        let ver_refs = bound_ver.payload["instructions"]["references"].as_array().unwrap();
+        let ver_refs = bound_ver.payload["prompt"]["references"].as_array().unwrap();
         assert_eq!(ver_refs.len(), 1, "only live <foo.1> must be attached: {ver_refs:?}");
         assert_eq!(ver_refs[0]["key"], json!("foo.1"));
         assert_eq!(ver_refs[0]["file"], json!(sha1));
         assert!(
-            !bound_ver.payload["instructions"]["text"]
+            !bound_ver.payload["prompt"]["text"]
                 .as_str()
                 .unwrap()
                 .contains("<foo.2>"),
             "deleted <foo.2> must be stripped from prompt text: {:?}",
-            bound_ver.payload["instructions"]["text"]
+            bound_ver.payload["prompt"]["text"]
         );
         assert!(
             bound_ver
@@ -4691,9 +4641,9 @@ mod tests {
         // (d) Missing `<first-frame:deleted>` slot mention and dedicated slot field `last_frame: "<style>"`
         //     warn and leave those optional slots empty without failing.
         let fields_slot: Map<String, Value> = serde_json::from_value(json!({
-            "summary": "<first-frame:deleted> Camera pushes forward through mist.",
+            "prompt": "<first-frame:deleted> Camera pushes forward through mist.",
             "last_frame": "<style>",
-            "beats": [{"description": "Slow pan across the valley.", "duration": 5}]
+            "duration_s": 5
         }))
         .unwrap();
         let bound_slot = bind(&Call {
@@ -4717,7 +4667,7 @@ mod tests {
         assert!(!bound_slot.payload.contains_key("first_frame"));
         assert!(!bound_slot.payload.contains_key("last_frame"));
         assert_eq!(
-            bound_slot.payload["summary"]["text"],
+            bound_slot.payload["prompt"]["text"],
             json!("Camera pushes forward through mist.")
         );
         assert!(
@@ -4743,9 +4693,8 @@ mod tests {
             ("<edit:self> brighten lighting", image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1"),
             ("<first-frame:self> Pan forward", h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3"),
         ] {
-            let field_name = if tool.starts_with("minimax") { "summary" } else { "instructions" };
             let fields_self: Map<String, Value> =
-                serde_json::from_value(json!({ field_name: prompt })).unwrap();
+                serde_json::from_value(json!({ "prompt": prompt })).unwrap();
             let err = bind(&Call {
                 name: "shot",
                 tool,
@@ -4767,6 +4716,39 @@ mod tests {
             assert_eq!(err.kind, Kind::Validation);
             assert_eq!(err.code, "input_missing");
             assert!(err.message.contains("self.1"), "unexpected error: {}", err.message);
+        }
+
+        // (f) Retired prompt / multi-beat fields (`instructions`, `summary`, `beats`, `soundscape`, `music`)
+        //     must fail loudly with `option_retired` even on saved project boxes (`own: Some(...)`).
+        for (callable, tool, pkg, title, retired) in [
+            (image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1", "instructions"),
+            (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "instructions"),
+            (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "summary"),
+            (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "beats"),
+            (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "soundscape"),
+            (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "music"),
+        ] {
+            let fields_retired: Map<String, Value> =
+                serde_json::from_value(json!({ retired: "legacy" })).unwrap();
+            let err = bind(&Call {
+                name: "shot",
+                tool,
+                package: pkg,
+                title,
+                callable,
+                fields: &fields_retired,
+                reserved: &[],
+                doc: &doc,
+                own: Some(1),
+                lock: &lock,
+                stand: &stand,
+                gone: &gone,
+                pickup: None,
+                inline: &[],
+                enhanced: None,
+            })
+            .expect_err("retired prompt/multi-beat field must fail loudly even on project box");
+            assert_eq!(err.code, "option_retired", "{tool}.{retired}: {err:?}");
         }
     }
 }

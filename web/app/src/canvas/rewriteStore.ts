@@ -881,7 +881,6 @@ export class RewriteStore {
                 resolvedBasis,
                 {
                   active: keepActive,
-                  beats: result.beats,
                   rewriter: result.rewriter,
                   rewriter_label: result.rewriter_label,
                   checkpoint: result.checkpoint,

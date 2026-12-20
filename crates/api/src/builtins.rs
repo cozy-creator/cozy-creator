@@ -208,6 +208,22 @@ pub fn tool_of(tool_id: &str) -> Option<Tool> {
     }
 }
 
+/// Look up a retired-field refusal reason declared by a built-in [`ModelSpec`] for `tool_or_pkg`
+/// (`flux-2/image`, `_/minimax-h3/generate@0.29.0`, `minimax-h3`, etc.).
+pub fn retired_field_reason(tool_or_pkg: &str, field: &str) -> Option<String> {
+    let plain = node::plain(tool_or_pkg.trim());
+    let (pkg, ep) = match Published::parse(plain) {
+        Ok(parsed) => (parsed.package, parsed.function),
+        Err(_) => (plain.to_owned(), None),
+    };
+    let builtin = find(&pkg)?;
+    match builtin.spec.check_retired_field(ep.as_deref(), field) {
+        Ok(()) => None,
+        Err(cozy_plugin_spec::SchemaError::RetiredField { reason, .. }) => Some(reason),
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,5 +1293,98 @@ mod tests {
         assert!(rmbg3_tool.fields.iter().any(|f| f.field == "image"));
         assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_mode"));
         assert!(rmbg3_tool.fields.iter().any(|f| f.field == "output_format"));
+    }
+
+    #[test]
+    fn prompt_bearing_builtins_use_prompt_and_retire_instructions_and_multibeat() {
+        const FORBIDDEN_INPUT_FIELDS: &[&str] = &[
+            "instructions",
+            "summary",
+            "beats",
+            "soundscape",
+            "music",
+        ];
+
+        let mut prompt_bearing_count = 0usize;
+        for builtin in BUILTINS {
+            let iface = builtin.interface();
+            let mut has_prompt_entrypoint = false;
+
+            for callable in &iface.callables {
+                let callable_has_prompt = callable.request.fields.iter().any(|f| {
+                    f.name != "negative_prompt"
+                        && (matches!(f.ty.plain(), crate::interface::Type::Prompt(_))
+                            || f.name == "prompt")
+                });
+                if callable_has_prompt {
+                    has_prompt_entrypoint = true;
+                }
+                for field in &callable.request.fields {
+                    assert!(
+                        !FORBIDDEN_INPUT_FIELDS.contains(&field.name.as_str()),
+                        "{}/{} must not declare retired field {:?}",
+                        builtin.package,
+                        callable.name,
+                        field.name
+                    );
+                    for alias in field.aliases() {
+                        assert!(
+                            !matches!(alias, "instructions" | "prompt"),
+                            "{}/{}.{} must not alias {:?}",
+                            builtin.package,
+                            callable.name,
+                            field.name,
+                            alias
+                        );
+                    }
+                }
+                if callable_has_prompt {
+                    assert!(
+                        callable.retired_fields.contains_key("instructions"),
+                        "{}/{} prompt-bearing entrypoint must register `instructions` in retired_fields",
+                        builtin.package,
+                        callable.name
+                    );
+                }
+            }
+
+            if has_prompt_entrypoint {
+                prompt_bearing_count += 1;
+                assert!(
+                    iface.retired_fields.contains_key("instructions"),
+                    "{} prompt-bearing builtin must register `instructions` in retired_fields",
+                    builtin.package
+                );
+                assert!(
+                    retired_field_reason(builtin.package, "instructions").is_some(),
+                    "{} retired_field_reason must refuse `instructions`",
+                    builtin.package
+                );
+            }
+        }
+        assert!(prompt_bearing_count >= 22, "expected >=22 prompt-bearing builtins, got {prompt_bearing_count}");
+
+        // MiniMax-H3 hard-cut: single `prompt` + `duration_s` and all 5 retired keys refused loudly.
+        let h3 = find("minimax-h3").expect("minimax-h3 builtin");
+        let h3_iface = h3.interface();
+        for ep in ["generate", "edit"] {
+            let callable = h3_iface
+                .callables
+                .iter()
+                .find(|c| c.name == ep)
+                .unwrap_or_else(|| panic!("minimax-h3 missing {ep}"));
+            assert!(callable.field("prompt").is_some(), "minimax-h3/{ep} must declare `prompt`");
+            assert!(callable.field("duration_s").is_some(), "minimax-h3/{ep} must declare `duration_s`");
+            for retired in FORBIDDEN_INPUT_FIELDS {
+                assert!(
+                    callable.retired_fields.contains_key(*retired),
+                    "minimax-h3/{ep} must register `{retired}` in retired_fields"
+                );
+                assert!(
+                    retired_field_reason(&format!("minimax-h3/{ep}"), retired).is_some(),
+                    "retired_field_reason must refuse `{retired}` on minimax-h3/{ep}"
+                );
+            }
+        }
     }
 }

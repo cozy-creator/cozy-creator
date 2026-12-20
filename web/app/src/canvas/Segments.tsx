@@ -6,13 +6,11 @@ import { useConnection } from "../app/Connection"
 import { useSignal } from "../ui/signal"
 import { glimpseOf, isRenderAsked, type NodeRecord } from "./CanvasStore"
 import { useCanvasStore } from "./context"
-import { timedList } from "./controls"
 import { useFullScreen } from "./FullScreen"
 import { WalkedFrames } from "./Media"
 import { orbitOf } from "./Orbit"
 import { cutClock, FPS, framesIn, pickupAt, segmentAt, segmentsOf, segmentWords } from "./ranges"
 import { makes, type Shown, shownOf } from "./shown"
-import { rowsIn } from "./text"
 import { Playhead, Ruler, Transport } from "./timeline/Player"
 
 /** Where each of a take's segments after the first starts, in frames: `seams` in the result of the run that made it (se-130). None
@@ -177,13 +175,14 @@ export function LeadIn({ name, view }: { name: string; view: NodeRecord }) {
       ? `Keeps ${segmentWords(1, at)} of ${take} · redoes ${at + 1 === blocks.length ? at + 1 : `${at + 1}–${blocks.length}`}`
       : `Redoes ${take} from ${cutClock(going.out_frame / fps)}`
     : going.out_frame >= end ? `Continues ${take} from its end · ${cutClock(going.out_frame / fps)}` : `Continues ${take} from ${cutClock(going.out_frame / fps)}`
-  // The new part runs from the beats' clock at the cut to their end.
-  const beats = tools.get(view.asset?.tool ?? "")?.fields.find(timedList)
-  const timing = beats?.members?.find((member) => member.total)
-  const total = beats && timing ? rowsIn(store.valueOf(name, beats.field)).reduce((sum, row) => sum + (Number(row[timing.field] ?? timing.default) || 0), 0) : 0
+  // The new part runs for the tool's configured duration (`duration_s` / `duration`).
+  const durationField = tools
+    .get(view.asset?.tool ?? "")
+    ?.fields.find((field) => field.type === "number" && (field.field === "duration_s" || field.field === "duration"))
+  const total = durationField ? Number(store.valueOf(name, durationField.field) ?? durationField.default) || 0 : 0
   const gone = version?.latents && held && !held.has(version.latents) ? version.latents : null
   const keptSeconds = going.out_frame / fps
-  const newSeconds = Math.max(0, total - (going.beats_from ?? keptSeconds))
+  const newSeconds = own ? Math.max(0, total - keptSeconds) : Math.max(0, total)
   return (
     <div className="lead-in canvas-control" role="group" aria-label="Continues a video">
       <span className="lead-in-frame" style={{ aspectRatio: file.width && file.height ? file.width / file.height : 16 / 9 }}>

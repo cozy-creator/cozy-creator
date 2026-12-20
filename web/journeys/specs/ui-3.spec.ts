@@ -19,7 +19,7 @@ test("@gpu UI-3: Live Run + Takes UX & cl-1390 Draft Invariant", async ({ page }
 
   try {
     runCozy(["machine", "use", GPU_MACHINE], proj.projectDir)
-    const seedYaml = `hero:\n  kind: image\n  ${IMAGE_TOOL}:\n    instructions: "A weathered brass astrolabe on a wooden desk in soft window light"\n    aspect_ratio: "1:1"\n    megapixels: 1\n    turbo: true\n`
+    const seedYaml = `hero:\n  kind: image\n  ${IMAGE_TOOL}:\n    prompt: "A weathered brass astrolabe on a wooden desk in soft window light"\n    aspect_ratio: "1:1"\n    megapixels: 1\n    turbo: true\n`
     runCozy(["apply", "-f", "-"], proj.projectDir, seedYaml)
 
     await page.goto(`${proj.url}/nodes/hero`)

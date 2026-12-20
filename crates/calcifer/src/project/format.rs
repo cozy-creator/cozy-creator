@@ -44,7 +44,7 @@ pub(super) const ENHANCED: &str = "enhanced";
 /// Optional prompt rewriter override (`"native"` or explicit model ref; absent/null means default Qwen-4).
 pub(super) const REWRITER: &str = "rewriter";
 /// Primary positive prompt field names recognized by `Doc` without a loaded tool schema.
-pub(super) const PRIMARY_PROMPT_FIELDS: [&str; 3] = ["summary", INSTRUCTIONS, "prompt"];
+pub(super) const PRIMARY_PROMPT_FIELDS: [&str; 1] = [PROMPT];
 /// Negative prompt field name recognized by `Doc` and `Binder`.
 const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
 
@@ -53,9 +53,6 @@ const NEGATIVE_PROMPT_FIELD: &str = "negative_prompt";
 pub(crate) struct EnhancedPrompt {
     pub prompt: Option<String>,
     pub negative_prompt: Option<String>,
-    /// Enhanced beat descriptions for multi-beat video tools (`minimax-h3/generate`, `cl-1428`),
-    /// aligned 1-to-1 by index with the node's `beats` list (preserving beat durations/order).
-    pub beats: Option<Vec<String>>,
     /// The box shows this draft instead of Original, so a render sends it while `basis` holds.
     pub active: bool,
     /// The `Doc::basis` of the Original and references it was written from.
@@ -83,16 +80,8 @@ impl EnhancedPrompt {
         self.negative_prompt.as_deref().filter(|s| !s.trim().is_empty())
     }
 
-    pub(crate) fn beats_non_empty(&self) -> Option<&[String]> {
-        self.beats
-            .as_deref()
-            .filter(|b| b.iter().any(|s| !s.trim().is_empty()))
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
-        self.prompt_non_empty().is_none()
-            && self.negative_non_empty().is_none()
-            && self.beats_non_empty().is_none()
+        self.prompt_non_empty().is_none() && self.negative_non_empty().is_none()
     }
 
     pub(crate) fn to_value(&self) -> Value {
@@ -102,10 +91,6 @@ impl EnhancedPrompt {
         }
         if let Some(neg) = self.negative_non_empty() {
             map.insert(NEGATIVE_PROMPT_FIELD.to_owned(), json!(neg.trim_end()));
-        }
-        if let Some(beats) = self.beats_non_empty() {
-            let trimmed: Vec<String> = beats.iter().map(|s| s.trim_end().to_owned()).collect();
-            map.insert("beats".to_owned(), json!(trimmed));
         }
         if self.active {
             map.insert(ACTIVE.to_owned(), json!(true));
@@ -193,30 +178,6 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                         return Err(invalid(
                             ENHANCED,
                             format!("enhanced.{model_key}.negative_prompt must be a string or null."),
-                        ));
-                    }
-                },
-                "beats" => match v {
-                    Value::Null => {}
-                    Value::Array(items) => {
-                        let mut parsed = Vec::with_capacity(items.len());
-                        for item in items {
-                            let Some(s) = item.as_str() else {
-                                return Err(invalid(
-                                    ENHANCED,
-                                    format!("enhanced.{model_key}.beats must be an array of strings or null."),
-                                ));
-                            };
-                            parsed.push(s.trim_end().to_owned());
-                        }
-                        if parsed.iter().any(|s| !s.trim().is_empty()) {
-                            ep.beats = Some(parsed);
-                        }
-                    }
-                    _ => {
-                        return Err(invalid(
-                            ENHANCED,
-                            format!("enhanced.{model_key}.beats must be an array of strings or null."),
                         ));
                     }
                 },
@@ -343,10 +304,8 @@ pub(super) fn rewriter_choice(value: Option<&Value>) -> Result<Option<String>, E
 /// The reserved package Calcifer runs itself.
 const COZY: &str = "cozy";
 const FRAME: &str = "cozy/frame";
-/// A box's words for its tool.
-pub(super) const INSTRUCTIONS: &str = "instructions";
-/// What opens an asset's words.
-pub(super) const LEADS: [&str; 2] = ["summary", INSTRUCTIONS];
+/// A box's primary prompt field for its tool.
+pub(super) const PROMPT: &str = "prompt";
 /// What `cozy` reads of an edit or a frame.
 const TOOL_INPUTS: [&str; 6] = ["tracks", "fps", "aspect_ratio", "resolution", "video", "at"];
 
@@ -374,12 +333,15 @@ pub(super) fn kind_made_here(plain: &str) -> Option<&'static str> {
 pub(crate) fn starter() -> Written {
     const SHEET: &str = "The whole body from the front on the left, with nothing added to the body described and no ground under it. On the right, the same character has been spun a half turn, at the same size, so its back faces the viewer and nothing on its front can be seen. Two separate views, with no text.";
     let boxed = |name: &str, fields: Vec<(&str, Value)>| super::written::Boxed { name: name.to_owned(), fields: fields.into_iter().map(|(field, value)| (field.to_owned(), value)).collect(), ..Default::default() };
-    let still = |name: &str, description: &str, instructions: String| boxed(name, vec![
-        ("tool", json!("qwen-image-2/image")), ("aspect_ratio", json!("16:9")), ("instructions", json!(instructions)), ("description", json!(description)),
+    let still = |name: &str, description: &str, prompt: String| boxed(name, vec![
+        ("tool", json!("qwen-image-2/image")), ("aspect_ratio", json!("16:9")), ("prompt", json!(prompt)), ("description", json!(description)),
     ]);
     let character = |name: &str, description: &str| still(name, description, format!("<style> {description} {SHEET}"));
-    let shot = |name: &str, summary: &str, soundscape: &str, beats: Value| boxed(name, vec![
-        ("tool", json!("minimax-h3/generate")), ("aspect_ratio", json!("16:9")), ("summary", json!(format!("<style>\n{summary}"))), ("soundscape", json!(soundscape)), ("beats", beats),
+    let shot = |name: &str, duration_s: u64, summary: &str, description: &str, soundscape: &str| boxed(name, vec![
+        ("tool", json!("minimax-h3/generate")),
+        ("aspect_ratio", json!("16:9")),
+        ("duration_s", json!(duration_s)),
+        ("prompt", json!(format!("<style>\n[summary]\n{summary}\n\n[detailed_description]\n{description}\n\n[overall_soundscape]\n{soundscape}"))),
     ]);
     let coast = "A volcanic coast under a storm sky, with a dark sea on the left, lava cliffs on the right, and a small white crater city far away at the center.";
     let boxes = vec![
@@ -388,16 +350,27 @@ pub(crate) fn starter() -> Written {
         character("groudon", "Groudon, the colossal red legendary Pokémon with grey stone plates and huge claws."),
         still("coast", coast, format!("<style> {coast}")),
         boxed("edit", vec![("tool", json!("cozy/edit")), ("fps", json!(24)), ("tracks", json!([{"clips": ["<awaken>", "<erupt>", "<clash>"]}]))]),
-        shot("awaken", "<kyogre> bursts out of the stormy sea of <coast>.", "Howling wind, crashing waves, and rolling thunder.", json!([
-            {"duration": 6, "description": "A wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall."},
-        ])),
-        shot("erupt", "<groudon> claws its way out of the lava cliffs of <coast> and roars.", "Cracking rock, hissing lava, heavy footfalls, and a deep roar.", json!([
-            {"duration": 6, "description": "A wide shot from the rocks looks up at the lava cliffs of <coast>. The rock face cracks at the center of the frame, and <groudon> claws its way out, lava sliding off its stone plates in glowing strings. It rears up and roars toward the left. The camera pushes in at slow speed and shakes with each step."},
-        ])),
-        shot("clash", "<kyogre> and <groudon> fight on <coast> in one continuous shot with no cuts.", "Crashing surf, roaring fire, bursts of steam, and deep impacts.", json!([
-            {"duration": 14, "description": "A wide shot shows <kyogre> in the surf on the left, facing right, and <groudon> on the rocks on the right, facing left. <kyogre> surges forward and fires a thick column of water across the frame. It bursts into white steam against the stone plates of <groudon>."},
-            {"duration": 10, "description": "<groudon> breathes a wide torrent of orange fire across the surf, and <kyogre> erupts from the water at the shoreline. The two crash together chest to chest, and a wall of water and steam rushes toward the camera."},
-        ])),
+        shot(
+            "awaken",
+            6,
+            "<kyogre> bursts out of the stormy sea of <coast>.",
+            "A wide shot from the water's edge looks out over the stormy sea of <coast>, with lightning flickering behind the clouds. The water bulges at the center of the frame, and <kyogre> bursts out of it, facing right, with sheets of white water pouring off its fins. The camera tilts up at slow speed as heavy rain starts to fall.",
+            "Howling wind, crashing waves, and rolling thunder.",
+        ),
+        shot(
+            "erupt",
+            6,
+            "<groudon> claws its way out of the lava cliffs of <coast> and roars.",
+            "A wide shot from the rocks looks up at the lava cliffs of <coast>. The rock face cracks at the center of the frame, and <groudon> claws its way out, lava sliding off its stone plates in glowing strings. It rears up and roars toward the left. The camera pushes in at slow speed and shakes with each step.",
+            "Cracking rock, hissing lava, heavy footfalls, and a deep roar.",
+        ),
+        shot(
+            "clash",
+            15,
+            "<kyogre> and <groudon> fight on <coast> in one continuous shot with no cuts.",
+            "A wide shot shows <kyogre> in the surf on the left, facing right, and <groudon> on the rocks on the right, facing left. <kyogre> surges forward and fires a thick column of water across the frame, bursting into white steam against the stone plates of <groudon>. <groudon> answers with a wide torrent of orange fire across the surf as <kyogre> erupts from the water at the shoreline; the two crash together chest to chest, sending a wall of water and steam rushing toward the camera.",
+            "Crashing surf, roaring fire, bursts of steam, and deep impacts.",
+        ),
     ];
     Written { head: vec![], boxes }
 }
@@ -684,7 +657,7 @@ impl Doc {
         let makes = tool.as_ref().and_then(|tool| lock.makes.get(tool)).and_then(|kind| KINDS.iter().copied().find(|known| known == kind));
         // No tool and no images: it's words, in whichever field they stayed. A Text box keeps what a tool wrote on it once it's off (xs-204).
         let words = match node_kind.as_deref() { Some(TEXT) => true, Some(_) => false, None => held.is_none() };
-        let text = (tool.is_none() && pin.is_none() && words).then(|| body.get(TEXT).or_else(|| LEADS.iter().find_map(|field| body.get(*field)))).flatten().map(|words| text_of(Some(words)).trim_end().to_owned());
+        let text = (tool.is_none() && pin.is_none() && words).then(|| body.get(TEXT).or_else(|| body.get(PROMPT))).flatten().map(|words| text_of(Some(words)).trim_end().to_owned());
         let said = tool.as_deref().and_then(kind_made_here).or(node_kind.as_deref()).or(of_file).or(made).or(makes).or(text.as_ref().map(|_| TEXT));
         let kind = said.unwrap_or("image").to_owned();
         let description = text_of(body.get("description")).trim().to_owned();
@@ -980,10 +953,10 @@ impl Doc {
         self.assets[i].shown_enhanced().is_some() && !stand.get(i).is_some_and(|now| now.enhanced)
     }
 
-    /// What an Enhanced draft of asset `i` is written from: its Original prompt, optional multi-beat
-    /// descriptions, negative prompt, aspect ratio, edit_frame, tool/model/LoRA/rewriter settings,
+    /// What an Enhanced draft of asset `i` is written from: its Original prompt,
+    /// negative prompt, aspect ratio, edit_frame, tool/model/LoRA/rewriter settings,
     /// each box it mentions numbered as the key numbers it, and what each of those sends now (`reads`).
-    /// A rename of a referenced box changes nothing; changing any prompt/beat/setting/model/rewriter
+    /// A rename of a referenced box changes nothing; changing any prompt/setting/model/rewriter
     /// or referenced version/order invalidates the basis (`cl-1425` / `cl-1426`).
     pub(crate) fn basis(&self, i: usize, reads: &[ReadNow]) -> Option<String> {
         let asset = &self.assets[i];
@@ -991,37 +964,13 @@ impl Doc {
         let mut prompt = PRIMARY_PROMPT_FIELDS
             .iter()
             .find_map(|field| written.get(*field).filter(|value| value.as_str().is_some_and(|text| !text.trim().is_empty())))
-            .cloned()
-            .unwrap_or(Value::Null);
-        let mut beats: Option<Value> = written.get("beats").filter(|v| v.is_array()).cloned();
-        let has_prompt = prompt.as_str().is_some_and(|s| !s.trim().is_empty());
-        let has_beats = beats
-            .as_ref()
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|b| {
-                    b.get("description")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-                })
-            });
-        if !has_prompt && !has_beats {
-            return None;
-        }
+            .cloned()?;
         let mut order = vec![];
-        if has_prompt {
-            self.numbered(i, &mut prompt, &mut order);
-        }
-        if let Some(ref mut beats_val) = beats {
-            self.numbered(i, beats_val, &mut order);
-        }
+        self.numbered(i, &mut prompt, &mut order);
         let parts: Vec<String> = self.parts(i, reads, &mut order).into_iter().map(|(_, part)| part).collect();
         let mut payload = Map::new();
         payload.insert("prompt".to_owned(), prompt);
         payload.insert("parts".to_owned(), json!(parts));
-        if let Some(beats_val) = beats {
-            payload.insert("beats".to_owned(), beats_val);
-        }
         if let Some(neg) = written.get(NEGATIVE_PROMPT_FIELD).filter(|v| !v.is_null()) {
             payload.insert(NEGATIVE_PROMPT_FIELD.to_owned(), neg.clone());
         }
@@ -1472,7 +1421,6 @@ impl Doc {
         let active_enh = (!tool).then_some(active_enh).flatten();
         let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
-        let override_beats = active_enh.is_some_and(|ep| ep.beats.as_ref().is_some_and(|b| !b.is_empty()));
         let mut inputs: Value = Value::Object(
             (asset.written.as_ref().unwrap_or(&asset.inputs).iter())
                 .filter(|(field, _)| !tool || TOOL_INPUTS.contains(&field.as_str()))
@@ -1484,7 +1432,7 @@ impl Doc {
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
         own.insert("inputs".into(), inputs);
-        if override_pos || override_beats {
+        if override_pos {
             let tags = self.tags(i).cloned().unwrap_or_default();
             let mut carried_refs: Vec<Value> = Vec::new();
             for (field, value) in &asset.inputs {
@@ -1514,7 +1462,6 @@ impl Doc {
             let words = EnhancedPrompt {
                 prompt: ep.prompt.clone(),
                 negative_prompt: ep.negative_prompt.clone(),
-                beats: ep.beats.clone(),
                 ..Default::default()
             };
             own.insert(ENHANCED.into(), words.to_value());
@@ -1599,7 +1546,6 @@ impl Doc {
         }
         let asset = &self.assets[i];
         let active_enh = enhanced.then(|| asset.shown_enhanced_effective()).flatten();
-        let override_pos = active_enh.is_some_and(|ep| ep.prompt_non_empty().is_some());
         let override_neg = active_enh.is_some_and(|ep| ep.negative_non_empty().is_some());
         let inputs = &asset.inputs;
         let mut words = vec![];
@@ -1608,18 +1554,11 @@ impl Doc {
             if trimmed.contains(char::is_whitespace) {
                 words.push(trimmed);
             }
-        } else {
-            for field in LEADS {
-                if let Some(value) = inputs.get(field) {
-                    words_in(value, &mut words);
-                }
-            }
+        } else if let Some(value) = inputs.get(PROMPT) {
+            words_in(value, &mut words);
         }
         for (field, value) in inputs {
-            if LEADS.contains(&field.as_str()) {
-                continue;
-            }
-            if override_pos && field == "prompt" {
+            if field == PROMPT {
                 continue;
             }
             if override_neg && field == NEGATIVE_PROMPT_FIELD {
@@ -1667,7 +1606,7 @@ pub(crate) fn plain_tool(tool: &str, folder: &Folder) -> String {
     path.strip_prefix("_/").unwrap_or(path).to_owned()
 }
 
-/// Each mention under `value`, with where: `summary`, `beats.0.description`, `tracks.0.clips.1`.
+/// Each mention under `value`, with where: `prompt`, `tracks.0.clips.1`.
 fn said_in(value: &Value, place: String, found: &mut Vec<(String, String)>) {
     match value {
         Value::String(text) => found.extend(mentions(text).into_iter().map(|mention| (mention.to_owned(), place.clone()))),
@@ -1884,7 +1823,7 @@ mod tests {
                     fields: vec![
                         ("tool".into(), json!("qwen-image-2/image")),
                         ("asset_type".into(), json!("Character")),
-                        ("instructions".into(), json!("A red fox")),
+                        ("prompt".into(), json!("A red fox")),
                     ],
                     at: None,
                 },
@@ -1893,7 +1832,7 @@ mod tests {
                     name: "plain".into(),
                     fields: vec![
                         ("tool".into(), json!("qwen-image-2/image")),
-                        ("instructions".into(), json!("Untagged box")),
+                        ("prompt".into(), json!("Untagged box")),
                     ],
                     at: None,
                 },
@@ -1942,7 +1881,7 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!("minimax-h3/generate")),
-                        ("summary".into(), json!("<hero> walks down the street")),
+                        ("prompt".into(), json!("<hero> walks down the street")),
                     ],
                     at: None,
                 },
@@ -1990,7 +1929,7 @@ mod tests {
                     Boxed {
                         id: "e-id".into(),
                         name: "relight".into(),
-                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("instructions".into(), json!(prompt))],
+                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("prompt".into(), json!(prompt))],
                         at: None,
                     },
                 ],
@@ -2030,7 +1969,7 @@ mod tests {
                     Boxed {
                         id: "e-id".into(),
                         name: "relight".into(),
-                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("instructions".into(), json!("<edit:stage> warm sunlight"))],
+                        fields: vec![("tool".into(), json!("qwen-image-2/image")), ("prompt".into(), json!("<edit:stage> warm sunlight"))],
                         at: None,
                     },
                 ],
@@ -2041,11 +1980,11 @@ mod tests {
         let stand_renamed = doc_renamed.stand(&lock_renamed);
         assert_eq!(stand_edit[r_edit].inputs, stand_renamed[doc_renamed.find("relight").unwrap()].inputs);
 
-        // `reads_of` includes `instructions` when referencing `<edit:studio>`
+        // `reads_of` includes `prompt` when referencing `<edit:studio>`
         let reads = doc_edit.reads_of(r_edit, &stand_edit[r_edit].reads);
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].name, "studio");
-        assert_eq!(reads[0].at, vec!["instructions".to_owned()]);
+        assert_eq!(reads[0].at, vec!["prompt".to_owned()]);
 
         // Typo suggestion and bare `<edit:self>` preserve `edit:`
         assert!(doc_edit.not_there("edit:studo", &[], &lock).contains("did you mean <edit:studio>?"));
@@ -2065,7 +2004,7 @@ mod tests {
             ..Default::default()
         });
 
-        let make_doc = |box_name: &str, summary: &str| {
+        let make_doc = |box_name: &str, prompt: &str| {
             let written = Written {
                 head: vec![],
                 boxes: vec![
@@ -2073,7 +2012,7 @@ mod tests {
                     Boxed {
                         id: "s-id".into(),
                         name: "shot".into(),
-                        fields: vec![("tool".into(), json!("minimax-h3/generate")), ("summary".into(), json!(summary))],
+                        fields: vec![("tool".into(), json!("minimax-h3/generate")), ("prompt".into(), json!(prompt))],
                         at: None,
                     },
                 ],
@@ -2106,7 +2045,7 @@ mod tests {
         let reads = doc_ff.reads_of(s_ff, &stand_ff[s_ff].reads);
         assert_eq!(reads.len(), 1);
         assert_eq!(reads[0].name, "opening");
-        assert_eq!(reads[0].at, vec!["summary".to_owned()]);
+        assert_eq!(reads[0].at, vec!["prompt".to_owned()]);
         assert_eq!(doc_ff.upstream[s_ff], vec![doc_ff.find("opening").unwrap()]);
 
         // Typo suggestion and bare `<first-frame:self>` preserve the slot prefix
@@ -2141,7 +2080,7 @@ mod tests {
                         name: "shot".into(),
                         fields: vec![
                             ("tool".into(), json!("minimax-h3/generate")),
-                            ("summary".into(), json!("<hero> walks across the bridge")),
+                            ("prompt".into(), json!("<hero> walks across the bridge")),
                         ],
                         at: None,
                     },
@@ -2193,7 +2132,7 @@ mod tests {
         let build = |tool: &str, models: Option<Value>, enhanced: Value, original: &str| {
             let mut fields = vec![
                 ("tool".into(), json!(tool)),
-                ("instructions".into(), json!(original)),
+                ("prompt".into(), json!(original)),
                 ("enhanced".into(), enhanced),
             ];
             if let Some(m) = models {
@@ -2304,7 +2243,7 @@ mod tests {
                     name: "shot".into(),
                     fields: vec![
                         ("tool".into(), json!("ideogram-4-6/image")),
-                        ("instructions".into(), json!("<cast> at sunset")),
+                        ("prompt".into(), json!("<cast> at sunset")),
                         (
                             "enhanced".into(),
                             json!({
@@ -2387,7 +2326,7 @@ mod tests {
                     fields: vec![
                         ("node_kind".into(), json!("image")),
                         ("tool".into(), json!("cozy/auto")),
-                        ("instructions".into(), json!("<style> portrait of a ranger")),
+                        ("prompt".into(), json!("<style> portrait of a ranger")),
                     ],
                     at: None,
                 },
@@ -2398,6 +2337,43 @@ mod tests {
         assert!(doc.makes(idx));
         assert!(doc.tool(idx).is_none());
         assert_eq!(doc.assets[idx].kind, "image");
-        assert_eq!(doc.assets[idx].inputs["instructions"], json!("cinematic lighting portrait of a ranger"));
+        assert_eq!(doc.assets[idx].inputs["prompt"], json!("cinematic lighting portrait of a ranger"));
+    }
+
+    #[test]
+    fn starter_project_uses_canonical_prompt_and_duration_s_with_zero_retired_fields() {
+        let written = starter();
+        let retired = ["instructions", "summary", "beats", "soundscape", "music"];
+        let mut h3_shots = 0usize;
+        let mut stills = 0usize;
+        for b in &written.boxes {
+            for key in retired {
+                assert!(
+                    b.get(key).is_none(),
+                    "starter box {} must not contain retired key {key}",
+                    b.name
+                );
+            }
+            match b.get("tool").and_then(Value::as_str) {
+                Some("qwen-image-2/image") => {
+                    stills += 1;
+                    assert!(
+                        b.get("prompt").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+                        "starter still {} must have non-empty prompt",
+                        b.name
+                    );
+                }
+                Some("minimax-h3/generate") => {
+                    h3_shots += 1;
+                    let prompt = b.get("prompt").and_then(Value::as_str).unwrap_or_default();
+                    assert!(prompt.contains("[summary]"), "starter shot {} missing [summary]", b.name);
+                    let dur = b.get("duration_s").and_then(Value::as_f64).unwrap_or_default();
+                    assert!((5.0..=15.0).contains(&dur), "starter shot {} duration_s {dur} out of 5..=15", b.name);
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stills, 3);
+        assert_eq!(h3_shots, 3);
     }
 }

@@ -3093,14 +3093,13 @@ async fn auto_placing(host: &Host, hub: &str, kind: &str, folder: &FsPath) -> Op
 
 /// Builds the effective field map for a `cozy/auto`-routed call: keeps only fields declared by
 /// `callable`, overlays router-validated `plan.params` (which already preserves explicit user-set
-/// framing params), and fills required `beats` or primary media slots (`plate` / `image` / `video`)
-/// when a specialized concrete tool requires them.
+/// framing params), maps `duration` onto `duration_s` when declared, and fills required primary
+/// media slots (`plate` / `image` / `video`) when a specialized concrete tool requires them.
 fn build_auto_effective_fields(
     user_inputs: &Map<String, Value>,
     callable: &api::interface::Callable,
     plan: &crate::router::AutoRoutePlan,
     original_prompt: &str,
-    visible_prompt: &str,
 ) -> Map<String, Value> {
     let declared: HashSet<&str> = callable
         .request
@@ -3122,8 +3121,7 @@ fn build_auto_effective_fields(
             fields.insert(k.clone(), v.clone());
         }
     }
-    // Map cozy/auto's prompt text onto the routed tool's declared primary prompt field verbatim
-    // when the tool uses a different field name (e.g. `instructions` or `summary` vs `prompt`).
+    // Map cozy/auto's prompt text onto the routed tool's declared primary prompt field verbatim.
     if !plan.prompt_field.trim().is_empty()
         && declared.contains(plan.prompt_field.as_str())
         && !fields.contains_key(plan.prompt_field.as_str())
@@ -3134,24 +3132,14 @@ fn build_auto_effective_fields(
             Value::String(original_prompt.to_owned()),
         );
     }
-    if let Some(beats_field) = callable
-        .request
-        .fields
-        .iter()
-        .find(|f| f.name == "beats" && f.wire == api::interface::Wire::Required)
-        && !fields.contains_key(&beats_field.name)
-    {
-        let dur = user_inputs
+    if declared.contains("duration_s")
+        && !fields.contains_key("duration_s")
+        && let Some(dur) = user_inputs
             .get("duration")
             .or_else(|| plan.params.get("duration"))
-            .or_else(|| plan.params.get("duration_s"))
-            .and_then(Value::as_f64)
-            .map(|d| (d.round() as i64).clamp(1, 15))
-            .unwrap_or(6);
-        fields.insert(
-            "beats".to_owned(),
-            json!([{ "duration": dur, "description": visible_prompt }]),
-        );
+            .filter(|v| !v.is_null())
+    {
+        fields.insert("duration_s".to_owned(), dur.clone());
     }
     let missing_req_slots: Vec<String> = callable
         .request
@@ -6203,7 +6191,6 @@ impl Walk {
             let box_enhanced = doc.enhanced_in_force(i, stand);
             let mut auto_plan: Option<crate::router::AutoRoutePlan> = None;
             let mut auto_original_prompt = String::new();
-            let mut auto_visible_prompt = String::new();
             let effective_with = if is_auto {
                 let raw_inputs = doc.inputs_of(i);
                 let original_prompt = vlm_routes::original_prompt_of(&raw_inputs).ok_or_else(|| {
@@ -6276,7 +6263,6 @@ impl Walk {
                 }
                 let routed_tool = plan.tool.clone();
                 auto_original_prompt = original_prompt;
-                auto_visible_prompt = visible_prompt;
                 auto_plan = Some(plan);
                 routed_tool
             } else {
@@ -6328,7 +6314,6 @@ impl Walk {
                     &callable,
                     plan,
                     &auto_original_prompt,
-                    &auto_visible_prompt,
                 ),
                 None => base_fields,
             };
@@ -6348,7 +6333,7 @@ impl Walk {
             let callable_has_prompt = callable.request.fields.iter().any(|f| {
                 f.name != "negative_prompt"
                     && (matches!(f.ty.plain(), api::interface::Type::Prompt(_))
-                        || matches!(f.name.as_str(), "instructions" | "prompt" | "summary"))
+                        || f.name == "prompt")
             });
             let resolved_tool_meta =
                 crate::toolbox::tool_of(&self.host.api(), &effective_with, &self.folder().dir)
@@ -6390,17 +6375,7 @@ impl Walk {
                     if can_reuse_box {
                         box_enhanced
                     } else {
-                        let has_any_prompt = vlm_routes::original_prompt_of(&fields).is_some()
-                            || fields
-                                .get("beats")
-                                .and_then(Value::as_array)
-                                .is_some_and(|arr| {
-                                    arr.iter().any(|b| {
-                                        b.get("description")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|s| !s.trim().is_empty())
-                                    })
-                                });
+                        let has_any_prompt = vlm_routes::original_prompt_of(&fields).is_some();
                         if !has_any_prompt {
                             box_enhanced
                         } else {
@@ -6440,7 +6415,6 @@ impl Walk {
                             let ep = format::EnhancedPrompt {
                                 prompt: Some(r.prompt),
                                 negative_prompt: r.negative_prompt,
-                                beats: r.beats,
                                 active: true,
                                 basis: stand.get(i).and_then(|s| s.basis.clone()),
                                 rewriter: Some(r.rewriter_id),

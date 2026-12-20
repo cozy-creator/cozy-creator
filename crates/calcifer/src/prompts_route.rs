@@ -281,7 +281,7 @@ mod tests {
         let plan = AutoRoutePlan {
             tool: "sdxl/image".into(),
             model_key: "sdxl/image".into(),
-            prompt_field: "instructions".into(),
+            prompt_field: "prompt".into(),
             models_override: None,
             lora_override: None,
             params: BTreeMap::new(),

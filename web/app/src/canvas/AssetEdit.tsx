@@ -1,14 +1,10 @@
-import { useQuery } from "@tanstack/react-query"
 import { createContext, type Dispatch, type DragEvent, type PointerEvent, type ReactNode, type SetStateAction, useContext, useEffect, useId, useLayoutEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import type { ToolField } from "../api/calcifer"
-import { runFullQuery } from "../api/queries"
-import { useConnection } from "../app/Connection"
 import type { Media } from "../types"
 import { Icon } from "../ui/Icon"
 import { say } from "../ui/notes"
 import { useSignal } from "../ui/signal"
-import { progressOfBeats } from "./beatProgress"
 import type { CanvasStore, NodeRecord } from "./CanvasStore"
 import { carriedAt, carriedFile, LET_GO } from "./carry"
 import { ClipRange } from "./ClipRange"
@@ -74,7 +70,7 @@ interface Drawn {
   field: ToolField
   bound: Bound
   view: NodeRecord
-  /** Where it is in the box, as `data-field` says: `beats.0.description`. */
+  /** Where it is in the box, as `data-field` says: `prompt`, `control.0.image`. */
   place: string
   /** What a reader hears it called. */
   label: string
@@ -434,7 +430,7 @@ function Held({ name, mention, label, wrong, onRange, onOff }: { name: string; m
 }
 
 /** A drop target: a box or one of its versions, or `<name>` typed in it. What it can't take is refused at the drop, with why, and said as it's carried over. */
-function SlotField({ name, field, bound, view, label, place, siblings }: Drawn & { siblings?: Row }) {
+function SlotField({ name, field, bound, view, label, place }: Drawn) {
   const store = useCanvasStore()
   useSignal(store.names)
   const slot = useRef<HTMLDivElement>(null)
@@ -490,7 +486,6 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
     store.dropTargets.set(el, { over: () => {}, whyNot: (names) => names.map(refusal).find(Boolean) ?? null, drop: take })
     return () => void store.dropTargets.delete(el)
   })
-  const spans = field.spans ? spanOf(store, name, field, held[0], siblings) : null
   const refusing = useSignal(store.refusing)
   const [carried, setCarried] = useState(false)
   // A take carried over it says whether it takes it, and let go on it, it's that take.
@@ -638,29 +633,10 @@ function SlotField({ name, field, bound, view, label, place, siblings }: Drawn &
           )}
         </>
       )}
-      {spans && <span className={`spans ${spans.differs ? "warn" : ""}`}>{spans.says}</span>}
       {view.asset?.missing?.some((gone) => held.includes(gone)) && <span className="muted">No longer in this project</span>}
       <UnsupportedNote unused={(view.asset?.unused ?? []).filter((one) => one.at === place && held.includes(one.mention))} />
     </div>
   )
-}
-
-/** A slot whose video is the timeline of a list group's rows: both lengths, and a warning when they differ. */
-function spanOf(store: CanvasStore, name: string, field: ToolField, mention: string | undefined, siblings: Row | undefined) {
-  if (!mention || !field.spans) return null
-  const tool = store.tools.get().get(store.get(name)?.asset?.tool ?? "")
-  const group = (tool?.fields ?? []).find((held) => held.field === field.spans)
-  const rows = rowsIn(siblings ? siblings[field.spans] : store.valueOf(name, field.spans))
-  const total = group && totalOf(group, fullRows(group, rows))
-  const file = store.fileOf(mention, name)
-  if (!total || !file?.duration_ms || angleOf(mention)) return null
-  const fps = file.fps ?? FPS
-  const range = rangeOf(mention)
-  const frames = (range?.to ?? framesIn(file.duration_ms, fps)) - (range?.from ?? 0)
-  const seconds = Math.round((frames / fps) * 10) / 10
-  const differs = Math.abs(seconds - total.sum) >= 0.5
-  const unit = total.member.unit ?? "s"
-  return { differs, says: differs ? `${field.label} is ${seconds} ${unit}, but the ${group.label.toLowerCase()} add up to ${total.sum} ${unit}, so the ${field.label.toLowerCase()}'s length is used` : `${seconds} ${unit}` }
 }
 
 /** One row of a list, or a block: each member drawn by these same rules. */
@@ -679,7 +655,6 @@ function Members({ name, group, bound, view, place, label, focus = false }: { na
         label={member.type === "prompt" || member.type === "words" ? label : `${label}'s ${member.label.toLowerCase()}`}
         focus={focus && member.field === firstText}
         named={member.type === "group" || !(member.type === "prompt" || member.type === "words")}
-        siblings={row}
       />
     </WhenOff>
   )
@@ -694,25 +669,11 @@ function Members({ name, group, bound, view, place, label, focus = false }: { na
 
 /** Rows, each its members, with + and × down to its least and up to its most, dragged by the grip to reorder. A file holding fewer shows them, to write in, and holds them once one's touched. */
 function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
-  const store = useCanvasStore()
-  const { client } = useConnection()
-  const focused = useSignal(store.focusedName)
   const rows = fullRows(field, rowsIn(bound.value))
   const sections = useContext(Sections)
   const accordion = Boolean(sections) || (view.asset?.kind === "video" && view.ui.hereWords && timedList(field))
-  const run = accordion && focused === name ? watched(view)?.run : undefined
-  const live = view.run?.number === run ? view.run : undefined
-  const settled = (status: string | undefined) => status === "completed" || status === "failed" || status === "canceled"
-  const enabled = Boolean(store.projectId) && run !== undefined && !settled(live?.status)
-  const { data: full } = useQuery({
-    ...runFullQuery(client, store.projectId ?? "", run ?? 0, live?.settled_at_ms ?? 0),
-    enabled,
-    refetchInterval: (query) => enabled && !settled(query.state.data?.status) ? 1000 : false,
-    refetchIntervalInBackground: false,
-  })
-  const progress = run === undefined ? null : progressOfBeats(field, rows, full)
   const timing = field.members?.find((member) => member.total)
-  const cut = accordion && view.ui.continuing ? view.ui.continuing.beats_from ?? view.ui.continuing.out_frame / (view.ui.continuingFps ?? 24) : 0
+  const cut = accordion && view.ui.continuing ? view.ui.continuing.out_frame / (view.ui.continuingFps ?? 24) : 0
   let elapsed = 0
   const kept = rows.map((value) => {
     const duration = timing ? Number(value[timing.field] ?? timing.default) : NaN
@@ -805,8 +766,7 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
         drop()
       }}>
       {rows.map((value, i) => {
-        const status = progress?.[i]
-        const statusWord = status?.state === "skipped" ? "Skipped" : kept[i] || status?.state === "kept" ? "Kept" : status?.state === "completed" ? "Complete" : status?.state === "in_progress" ? "Generating" : run !== undefined && progress ? "Queued" : null
+        const statusWord = kept[i] ? "Kept" : null
         const handle = !kept[i] && rows.length - keptCount > 1 && <span className="grip canvas-control" role="button" aria-label={`Move ${called.toLowerCase()} ${i + 1}`} title="Drag to reorder" {...grip(i)}>⋮⋮</span>
         const remove = !kept[i] && rows.length > least && <button type="button" className="iconb canvas-control" aria-label={`Remove ${called.toLowerCase()} ${i + 1}`} title={`Remove ${called.toLowerCase()} ${i + 1}`} onClick={() => {
           bound.write(rows.filter((_, at) => at !== i))
@@ -817,10 +777,9 @@ function ListGroup({ name, field, bound, view, place, focus }: Drawn) {
         const duration = timing ? value[timing.field] ?? timing.default : undefined
         const rawPreview = previewMember && typeof value[previewMember.field] === "string" ? (value[previewMember.field] as string) : ""
         const preview = rawPreview.replace(/\s+/g, " ").trim()
-        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} data-beat-status={status?.state} key={i}>
+        return <div className={`beat ${accordion ? "beat-accordion" : ""} ${kept[i] ? "beat-kept" : rows.length > least ? "can-go" : ""} ${moving?.from === i ? "moving" : ""} ${moving && moving.to === i && moving.from !== i ? "landing" : ""}`} data-beat-index={i} data-beat-kept={kept[i] || undefined} key={i}>
           {accordion ? <>
             <div className="beat-heading">{handle}<button type="button" className="beat-toggle" aria-label={`${called} ${i + 1}${statusWord ? `, ${statusWord.toLowerCase()}` : ""}`} aria-expanded={open} aria-controls={`${panelId}-${i}`} onClick={() => setExpanded(open ? null : i)}><span className="beat-title"><b>{called} {i + 1}</b>{!open && preview && <span className="beat-preview" title={preview}>· “{preview}”</span>}</span>{statusWord && <span className="beat-status">{statusWord}</span>}{duration != null && <span>{String(duration)} {timing?.unit ?? ""}</span>}<Icon name="forward" /></button>{remove}</div>
-            {status && status.state !== "kept" && status.state !== "skipped" && <div className="beat-progress" role="progressbar" aria-label={`${called} ${i + 1} progress`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(status.completed * 100)}><span style={{ width: `${status.completed * 100}%` }} /></div>}
             <div className="beat-panel" id={`${panelId}-${i}`} data-open={open || undefined} aria-hidden={!open} inert={!open}>{body}</div>
           </> : <>{handle}{body}{remove}</>}
         </div>
@@ -862,7 +821,7 @@ function BlockGroup({ name, field, bound, view, place, label }: Drawn) {
 }
 
 /** One field, drawn by its type. */
-export function FieldControl(props: Drawn & { siblings?: Row }) {
+export function FieldControl(props: Drawn) {
   switch (props.field.type) {
     case "prompt":
     case "words":
@@ -964,7 +923,7 @@ export function RenderButton({ name, view }: { name: string; view: NodeRecord })
 const Sections = createContext<{ row: number | null; setRow: Dispatch<SetStateAction<number | null>> } | null>(null)
 
 /** What the frame holds while a take is written, as an image's prompt is held over it (cl-938, Paul 11-12): its main text (else its first
- *  slot), and the list of prompts that adds up to it (H3's beats). */
+ *  slot), and any timed prompt list declared by a custom tool. */
 export function framedOf(view: NodeRecord, fields: ToolField[]): ToolField[] {
   // A picture or a video with no tool asks nothing: its words are a tool's to ask for (Paul, 11-12, cl-933).
   // Never mount editable prompts while watching a rendering/queued take (Owner decision 2026-12-18).

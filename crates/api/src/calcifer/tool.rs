@@ -473,9 +473,6 @@ pub struct ToolField {
     /// A slot of several, in order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub multiple: bool,
-    /// A video slot whose length is this list's timeline: `beats`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spans: Option<String>,
     /// A group's fields.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<ToolField>,
@@ -557,7 +554,7 @@ pub fn auto_tool(kind: &str) -> Tool {
         _ => "image",
     });
     let mut fields = vec![ToolField {
-        field: "instructions".to_owned(),
+        field: "prompt".to_owned(),
         ty: FieldType::Prompt,
         label: "Prompt".to_owned(),
         required: true,
@@ -755,10 +752,17 @@ pub fn retired_option_reason(package_or_tool: &str, field: &str) -> Option<Strin
 
 /// Actionable remedy paired with [`retired_option_reason`] for a retired request field.
 pub fn retired_option_remedy(field: &str) -> &'static str {
-    if field == "face_identity" {
-        "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
-    } else {
-        "Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+    match field {
+        "face_identity" => {
+            "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
+        }
+        "instructions" => "Use `prompt` instead of `instructions`.",
+        "summary" | "beats" | "soundscape" | "music" => {
+            "Use `prompt` and `duration_s` instead of retired multi-beat fields."
+        }
+        _ => {
+            "Remove this option and use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference."
+        }
     }
 }
 
@@ -891,7 +895,7 @@ pub fn native_rewriter_for_callable(
 /// prompt enhancement (Owner decision 2026-12-18, `cl-1425` / `cl-1428`).
 ///
 /// Eligible tools are generative image/video/audio callables that declare a prompt-bearing field
-/// (`Type::Prompt(_)` or primary `instructions`/`prompt`/`summary`). Utility/helper callables
+/// (`Type::Prompt(_)` or primary `prompt`). Utility/helper callables
 /// (`quantize`, `upscale`, `think`, `retake`, `cozy/*`, VLM `ask`/`caption`/`write`, background
 /// removers, face extractors) are excluded so they never run through prompt enhancement.
 pub fn callable_enhancement_eligible(
@@ -959,8 +963,7 @@ pub fn enhancement_eligible(tool: &Tool) -> bool {
     }
     let has_prompt = tool.fields.iter().any(|f| {
         f.field != "negative_prompt"
-            && (matches!(f.ty, FieldType::Prompt)
-                || matches!(f.field.as_str(), "instructions" | "prompt" | "summary"))
+            && (matches!(f.ty, FieldType::Prompt) || f.field == "prompt")
     });
     if !has_prompt {
         return false;
@@ -1128,7 +1131,6 @@ fn field_of(field: &Field, default: Option<Value>) -> Option<ToolField> {
         out.ty = FieldType::Slot;
         out.accept = Some(kind.to_owned());
         (out.described, out.multiple, out.auto) = (described, multiple, false);
-        out.spans = text("spans");
     };
     match field.ty.plain() {
         Type::Str => out.auto = false,
@@ -1268,7 +1270,7 @@ mod tests {
                 "export": "image",
                 "request": {
                     "fields": [
-                        {"name": "instructions", "type": {"prompt": {"kinds": ["image"]}}, "wire": "optional"},
+                        {"name": "prompt", "type": {"prompt": {"kinds": ["image"]}}, "wire": "optional"},
                         {"name": "keep_unchanged", "type": "bool", "wire": "optional", "default": true}
                     ]
                 },
@@ -1303,7 +1305,7 @@ mod tests {
         assert_eq!(img.id, AUTO);
         assert_eq!(img.makes, "image");
         assert_eq!(img.label, "Auto");
-        assert_eq!(main_text(&img.fields).map(|f| f.field.as_str()), Some("instructions"));
+        assert_eq!(main_text(&img.fields).map(|f| f.field.as_str()), Some("prompt"));
         assert!(img.fields.iter().any(|f| f.field == "aspect_ratio" && f.ty == FieldType::Shape));
         let mp = img.fields.iter().find(|f| f.field == "megapixels").expect("cozy/auto image exposes megapixels");
         assert_eq!(mp.ty, FieldType::Number);
@@ -1318,7 +1320,7 @@ mod tests {
         let vid = auto_tool("video");
         assert_eq!(vid.id, AUTO);
         assert_eq!(vid.makes, "video");
-        assert_eq!(main_text(&vid.fields).map(|f| f.field.as_str()), Some("instructions"));
+        assert_eq!(main_text(&vid.fields).map(|f| f.field.as_str()), Some("prompt"));
         assert!(vid.fields.iter().any(|f| f.field == "aspect_ratio"));
         assert!(vid.fields.iter().any(|f| f.field == "duration"));
         assert!(!vid.fields.iter().any(|f| f.field == "megapixels"));
