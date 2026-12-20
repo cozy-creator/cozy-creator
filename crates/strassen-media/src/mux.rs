@@ -27,6 +27,8 @@ use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
 #[cfg(feature = "ffmpeg")]
 use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(feature = "ffmpeg")]
+use std::sync::mpsc::{self, Receiver, SyncSender};
+#[cfg(feature = "ffmpeg")]
 use std::thread::{self, JoinHandle};
 
 use serde::{Deserialize, Serialize};
@@ -1176,6 +1178,30 @@ pub struct Mp4WriteSummary {
     pub has_audio: bool,
 }
 
+/// Maximum RGB8 chunks queued in flight between GPU decode and the async `ffmpeg` stdin thread.
+#[cfg(feature = "ffmpeg")]
+const MP4_STDIN_QUEUE_CAPACITY: usize = 4;
+
+#[cfg(feature = "ffmpeg")]
+fn spawn_stdin_writer(
+    stdin: ChildStdin,
+    buf_capacity: usize,
+    rx: Receiver<Vec<u8>>,
+) -> JoinHandle<std::io::Result<()>> {
+    thread::spawn(move || {
+        let mut writer = BufWriter::with_capacity(buf_capacity, stdin);
+        while let Ok(chunk) = rx.recv() {
+            writer.write_all(&chunk)?;
+        }
+        if let Err(err) = writer.flush()
+            && err.kind() != ErrorKind::BrokenPipe
+        {
+            return Err(err);
+        }
+        Ok(())
+    })
+}
+
 /// Streaming BT.709 H.264/AAC MP4 writer accepting incremental RGB8 chunks so full-clip decoded
 /// frames never accumulate in RAM.
 #[cfg(feature = "ffmpeg")]
@@ -1186,7 +1212,8 @@ pub struct Mp4StreamWriter {
     frames_written: usize,
     audio_samples_written: usize,
     video_child: Option<Child>,
-    video_stdin: Option<BufWriter<ChildStdin>>,
+    video_tx: Option<SyncSender<Vec<u8>>>,
+    stdin_thread: Option<JoinHandle<std::io::Result<()>>>,
     stderr_thread: Option<JoinHandle<Vec<u8>>>,
     tmp_work_dir: Option<TempDirGuard>,
     tmp_video_path: Option<PathBuf>,
@@ -1322,6 +1349,9 @@ impl Mp4StreamWriter {
             }
         };
 
+        let (video_tx, video_rx) = mpsc::sync_channel::<Vec<u8>>(MP4_STDIN_QUEUE_CAPACITY);
+        let stdin_thread = spawn_stdin_writer(stdin, frame_bytes.min(4 * 1024 * 1024), video_rx);
+
         Ok(Self {
             config,
             ffmpeg_bin,
@@ -1329,10 +1359,8 @@ impl Mp4StreamWriter {
             frames_written: 0,
             audio_samples_written: 0,
             video_child: Some(child),
-            video_stdin: Some(BufWriter::with_capacity(
-                frame_bytes.min(4 * 1024 * 1024),
-                stdin,
-            )),
+            video_tx: Some(video_tx),
+            stdin_thread: Some(stdin_thread),
             stderr_thread,
             tmp_work_dir,
             tmp_video_path,
@@ -1342,32 +1370,57 @@ impl Mp4StreamWriter {
         })
     }
 
-    /// Stream an incremental RGB8 frame chunk (`frame_count` frames) directly into `ffmpeg`.
+    /// Stream an incremental RGB8 frame chunk (`frame_count` frames) into the bounded async
+    /// `ffmpeg` stdin writer queue (up to 4 chunks in flight).
     pub fn push_rgb8_chunk(&mut self, rgb8: &[u8], frame_count: usize) -> Result<()> {
+        self.validate_rgb8_chunk(rgb8.len(), frame_count)?;
+        if frame_count == 0 {
+            return Ok(());
+        }
+        self.send_rgb8_chunk(rgb8.to_vec(), frame_count)
+    }
+
+    /// Zero-copy variant of [`Self::push_rgb8_chunk`] taking ownership of an `RGB8` buffer.
+    pub fn push_rgb8_chunk_owned(&mut self, rgb8: Vec<u8>, frame_count: usize) -> Result<()> {
+        self.validate_rgb8_chunk(rgb8.len(), frame_count)?;
+        if frame_count == 0 {
+            return Ok(());
+        }
+        self.send_rgb8_chunk(rgb8, frame_count)
+    }
+
+    fn validate_rgb8_chunk(&self, byte_len: usize, frame_count: usize) -> Result<()> {
         if self.finished {
-            return Err(MediaError::Runtime(
-                "Mp4StreamWriter already finished".into(),
-            ));
+            return Err(MediaError::Runtime("Mp4StreamWriter already finished".into()));
         }
         let expected = self
             .frame_bytes
             .checked_mul(frame_count)
             .ok_or_else(|| MediaError::Geometry("RGB8 chunk byte size overflow".into()))?;
-        if rgb8.len() != expected {
+        if byte_len != expected {
             return Err(MediaError::Geometry(format!(
-                "RGB8 chunk byte len {} != {frame_count} frames * {} B = {expected}",
-                rgb8.len(),
+                "RGB8 chunk byte len {byte_len} != {frame_count} frames * {} B = {expected}",
                 self.frame_bytes
             )));
         }
-        if frame_count == 0 {
-            return Ok(());
+        Ok(())
+    }
+
+    fn send_rgb8_chunk(&mut self, rgb8: Vec<u8>, frame_count: usize) -> Result<()> {
+        let Some(tx) = self.video_tx.as_ref() else {
+            return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
+        };
+        if tx.send(rgb8).is_err() {
+            drop(self.video_tx.take());
+            if let Some(h) = self.stdin_thread.take() {
+                match h.join() {
+                    Ok(Err(err)) => return Err(err.into()),
+                    Ok(Ok(())) => {}
+                    Err(_) => return Err(MediaError::Runtime("ffmpeg stdin writer thread panicked".into())),
+                }
+            }
+            return Err(MediaError::Runtime("ffmpeg stdin closed".into()));
         }
-        let stdin = self
-            .video_stdin
-            .as_mut()
-            .ok_or_else(|| MediaError::Runtime("ffmpeg stdin closed".into()))?;
-        stdin.write_all(rgb8)?;
         self.frames_written += frame_count;
         Ok(())
     }
@@ -1417,13 +1470,21 @@ impl Mp4StreamWriter {
     /// configured, attaching container metadata, and cleaning up the private temp directory.
     pub fn finish(mut self) -> Result<Mp4WriteSummary> {
         self.finished = true;
-        if let Some(mut stdin) = self.video_stdin.take() {
-            if let Err(err) = stdin.flush()
-                && err.kind() != ErrorKind::BrokenPipe
-            {
-                return Err(err.into());
+        drop(self.video_tx.take());
+        let mut deferred_broken_pipe: Option<std::io::Error> = None;
+        if let Some(h) = self.stdin_thread.take() {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) if err.kind() == ErrorKind::BrokenPipe => {
+                    deferred_broken_pipe = Some(err);
+                }
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => {
+                    return Err(MediaError::Runtime(
+                        "ffmpeg stdin writer thread panicked".into(),
+                    ));
+                }
             }
-            drop(stdin);
         }
         if let Some(mut child) = self.video_child.take() {
             let status = child.wait()?;
@@ -1439,6 +1500,9 @@ impl Mp4StreamWriter {
                     stderr.trim()
                 )));
             }
+        }
+        if let Some(err) = deferred_broken_pipe {
+            return Err(err.into());
         }
         if let Some(mut spool) = self.audio_spool.take() {
             spool.flush()?;
@@ -1532,10 +1596,14 @@ impl Mp4StreamWriter {
 #[cfg(feature = "ffmpeg")]
 impl Drop for Mp4StreamWriter {
     fn drop(&mut self) {
-        drop(self.video_stdin.take());
+        drop(self.video_tx.take());
+        // Kill the child before joining `stdin_thread` so a blocked pipe write unblocks immediately.
         if let Some(mut child) = self.video_child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(h) = self.stdin_thread.take() {
+            let _ = h.join();
         }
         if let Some(h) = self.stderr_thread.take() {
             let _ = h.join();
@@ -2806,5 +2874,22 @@ mod tests {
         splice_mp4_packet_copy(&orbit_path, &rep_path, &out_path, 2, 6, 24).unwrap();
         assert!(Mp4Reader::probe(&out_path).unwrap().frame_count.unwrap_or(0) >= 6);
         assert!(splice_mp4_packet_copy(&orbit_path, &rep_path, &orbit_path, 2, 6, 24).is_err());
+
+        // 4. Bounded async stdin writer (> queue cap 4), early drop, and bad-preset error propagation.
+        let async_path = dir.path().join("async_multi.mp4");
+        let mut aw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(&async_path, w, h).with_preset("ultrafast")).unwrap();
+        for i in 0..7u8 {
+            let buf = vec![i.wrapping_mul(31); 2 * frame_bytes];
+            if i % 2 == 0 { aw.push_rgb8_chunk_owned(buf, 2).unwrap(); } else { aw.push_rgb8_chunk(&buf, 2).unwrap(); }
+        }
+        assert_eq!(aw.finish().unwrap().frames_written, 14);
+        assert_eq!(Mp4Reader::probe(&async_path).unwrap().frame_count, Some(14));
+
+        let mut dw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(dir.path().join("early_drop.mp4"), w, h).with_preset("ultrafast")).unwrap();
+        dw.push_rgb8_chunk_owned(vec![64u8; 4 * frame_bytes], 4).unwrap();
+        drop(dw);
+
+        let mut bw = Mp4StreamWriter::start(Mp4StreamWriterConfig::orbit_silent(dir.path().join("bad_preset.mp4"), w, h).with_preset("nonexistent_preset_ev025")).unwrap();
+        assert!(bw.push_rgb8_chunk_owned(vec![32u8; 2 * frame_bytes], 2).and_then(|()| bw.finish().map(|_| ())).is_err());
     }
 }

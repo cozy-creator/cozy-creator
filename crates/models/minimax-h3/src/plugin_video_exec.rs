@@ -834,8 +834,8 @@ pub struct MinimaxH3Session {
     pub model_cfg: MinimaxH3Config,
     pub pipeline: MinimaxH3Pipeline,
     pub video_encoder: Option<H3VaeEncoder>,
-    pub video_decoder: H3ViTDecoder,
-    pub audio_ctx: StepCtx,
+    pub video_decoder: Option<H3ViTDecoder>,
+    pub audio_ctx: Option<StepCtx>,
     pub audio_vae: Option<H3AudioVae>,
     active_turbo: bool,
     adapters_initialized: bool,
@@ -848,7 +848,8 @@ pub struct MinimaxH3Session {
 
 impl MinimaxH3Session {
     /// Load a fresh resident [`MinimaxH3Session`] onto `engine` from `weights`, validating Video
-    /// VAE and (optionally required) Audio VAE BEFORE allocating 18B DiT VRAM.
+    /// VAE and (optionally required) Audio VAE metadata BEFORE allocating 18B DiT VRAM, while
+    /// keeping `H3ViTDecoder` and `H3AudioVae` weight loading lazy until needed (`ev-025`).
     pub fn load_from_weights(
         engine: Arc<Engine>,
         weights: &WeightSlots,
@@ -864,6 +865,10 @@ impl MinimaxH3Session {
         let (trunk_name, _effective_trunk) = resolve_effective_trunk(primary_ck, requested_trunk);
         let (vae_ck, vae_comp_name, audio_vae_ck) =
             resolve_minimax_h3_vaes(&checkpoints, require_audio_vae)?;
+        if let Some(ck) = audio_vae_ck {
+            ck.component("audio_vae")
+                .map_err(|e| ModelError::Weights(format!("missing `audio_vae` component: {e}")))?;
+        }
 
         let comp = primary_ck
             .component(trunk_name)
@@ -904,28 +909,6 @@ impl MinimaxH3Session {
             init_profile,
             engine.arch(),
         );
-        let vae_dec_cfg = vae_ck
-            .component(vae_comp_name)
-            .ok()
-            .and_then(|c| {
-                H3ViTDecoderConfig::from_component(c, crate::video_vae::decoder::H3DecoderMode::Video3d)
-                    .ok()
-            })
-            .unwrap_or_else(H3ViTDecoderConfig::video_3d);
-        let v_dec_loader = live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(vae_ck),
-            vae_comp_name,
-            vae_quant_policy.clone(),
-        )?;
-        let video_decoder = H3ViTDecoder::load(vae_dec_cfg, &v_dec_loader)
-            .map_err(|e| ModelError::Execution(format!("H3ViTDecoder::load failed: {e}")))?;
-
-        let audio_ctx = build_audio_vae_step_ctx(&engine)?;
-        let audio_vae = match audio_vae_ck {
-            Some(ck) => Some(load_audio_vae_from_checkpoint(ck, &audio_ctx)?),
-            None => None,
-        };
         let vae_identity = format!("{}:{vae_comp_name}", vae_ck.id().sha256);
 
         Ok(Self {
@@ -933,9 +916,9 @@ impl MinimaxH3Session {
             model_cfg: cfg,
             pipeline,
             video_encoder: None,
-            video_decoder,
-            audio_ctx,
-            audio_vae,
+            video_decoder: None,
+            audio_ctx: None,
+            audio_vae: None,
             active_turbo: false,
             adapters_initialized: false,
             active_vae_quant_policy: vae_quant_policy,
@@ -944,6 +927,54 @@ impl MinimaxH3Session {
             vae_identity,
             reference_memo: H3ReferenceMemo::default_bounded(),
         })
+    }
+
+    fn ensure_video_decoder(
+        &mut self,
+        vae_ck: &Arc<Checkpoint>,
+        vae_comp_name: &str,
+        desired_quant_policy: QuantPolicy,
+    ) -> ModelResult<()> {
+        let identity = format!("{}:{vae_comp_name}", vae_ck.id().sha256);
+        if self.video_decoder.is_some()
+            && self.active_vae_quant_policy == desired_quant_policy
+            && self.vae_identity == identity
+        {
+            return Ok(());
+        }
+        let t0 = Instant::now();
+        self.video_decoder = None;
+        let vae_dec_cfg = vae_ck
+            .component(vae_comp_name)
+            .ok()
+            .and_then(|c| H3ViTDecoderConfig::from_component(c, crate::video_vae::decoder::H3DecoderMode::Video3d).ok())
+            .unwrap_or_else(H3ViTDecoderConfig::video_3d);
+        let loader = live_weight_loader(Arc::clone(&self.engine), Arc::clone(vae_ck), vae_comp_name, desired_quant_policy.clone())?;
+        self.video_decoder = Some(
+            H3ViTDecoder::load(vae_dec_cfg, &loader)
+                .map_err(|e| ModelError::Execution(format!("H3ViTDecoder::load failed: {e}")))?,
+        );
+        self.active_vae_quant_policy = desired_quant_policy;
+        self.vae_identity = identity;
+        tracing::info!(load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0), "MiniMax-H3 lazily loaded H3ViTDecoder post-denoise");
+        Ok(())
+    }
+
+    fn ensure_audio_vae(
+        &mut self,
+        audio_vae_ck: &Arc<Checkpoint>,
+        stage: &'static str,
+    ) -> ModelResult<(&H3AudioVae, &mut StepCtx)> {
+        if self.audio_ctx.is_none() {
+            self.audio_ctx = Some(build_audio_vae_step_ctx(&self.engine)?);
+        }
+        if self.audio_vae.is_none() {
+            let t0 = Instant::now();
+            let loaded = load_audio_vae_from_checkpoint(audio_vae_ck, self.audio_ctx.as_ref().expect("audio_ctx"))?;
+            tracing::info!(stage, load_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0), "MiniMax-H3 lazily loaded H3AudioVae");
+            self.audio_vae = Some(loaded);
+        }
+        Ok((self.audio_vae.as_ref().expect("audio_vae"), self.audio_ctx.as_mut().expect("audio_ctx")))
     }
 }
 
@@ -964,10 +995,14 @@ impl ModelSession for MinimaxH3Session {
     }
 
     fn release_scratch(&mut self) {
-        self.video_decoder.clear_graph_state();
+        if let Some(ref mut vdec) = self.video_decoder {
+            vdec.clear_graph_state();
+        }
         self.pipeline.set_dist(None);
         self.pipeline.clear_cached_ctx();
-        let _ = self.audio_ctx.release_idle_run_leases();
+        if let Some(ref mut actx) = self.audio_ctx {
+            let _ = actx.release_idle_run_leases();
+        }
         self.engine.release_ephemeral_buffers();
     }
 
@@ -1790,14 +1825,14 @@ pub fn trim_stereo_audio_latent_ticks(
 
 fn encode_audio_condition_rows(
     audio_vae: Option<&H3AudioVae>,
-    ctx: &StepCtx,
+    ctx: Option<&StepCtx>,
     left: &[f32],
     right: &[f32],
     a_channels: usize,
     allow_synthetic_fallbacks: bool,
 ) -> Result<Vec<f32>> {
     let n_samples = left.len().min(right.len());
-    if let Some(avae) = audio_vae {
+    if let (Some(avae), Some(ctx)) = (audio_vae, ctx) {
         let hop = avae.config().hop_length();
         let padded = n_samples.max(hop).div_ceil(hop) * hop;
         let mut stereo = vec![0.0f32; 2 * padded];
@@ -2009,6 +2044,16 @@ fn minimax_h3_request_needs_video_encoder(req: &MinimaxH3Request) -> bool {
         || req.retake.as_ref().is_some_and(|r| r.source_video.is_some())
 }
 
+fn minimax_h3_request_needs_audio_encoder(req: &MinimaxH3Request) -> bool {
+    req.guide_video.is_some()
+        || req
+            .references
+            .iter()
+            .any(|r| r.kind == RefKind::Audio || (r.kind == RefKind::Video && r.has_audio != Some(false)))
+        || req.pickup.as_ref().is_some_and(|p| p.take_video.is_some())
+        || req.retake.as_ref().is_some_and(|r| r.source_video.is_some())
+}
+
 // ============================================================================
 // Standard MiniMax-H3 Live Execution (generate / edit / retake / segment / orbit)
 // ============================================================================
@@ -2210,29 +2255,20 @@ pub fn execute_minimax_h3_on_session(
     eff_req.profile = eff_profile;
     eff_req.attention_backend = eff_attn_backend;
 
-    // Hot-reload H3ViTDecoder quantization policy if profile switched (e.g. Fast <-> Quality).
+    // Keep `H3ViTDecoder` strictly lazy until post-denoise Step 8, and only load `H3AudioVae`
+    // pre-denoise when the request actually carries audio/video conditioning that requires audio
+    // encoding (T2VA, FL2VA keyframes, and image-only Ref2VA defer Audio VAE until Step 7).
     let desired_vae_quant_policy = crate::video_vae::resolve_h3_vae_quant_policy(
         crate::video_vae::H3DecoderMode::Video3d,
         crate::video_vae::H3_VAE_INT8_MIN_TILE_TOKENS,
         eff_req.profile,
         session.engine.arch(),
     );
-    if session.active_vae_quant_policy != desired_vae_quant_policy {
-        let v_dec_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(vae_ck),
-            vae_comp_name,
-            desired_vae_quant_policy.clone(),
-        )?;
-        session.video_decoder = H3ViTDecoder::load(H3ViTDecoderConfig::video_3d(), &v_dec_loader)
-            .map_err(|e| ModelError::Execution(format!("H3ViTDecoder::load failed: {e}")))?;
-        session.active_vae_quant_policy = desired_vae_quant_policy;
-    }
 
-    if session.audio_vae.is_none()
+    if minimax_h3_request_needs_audio_encoder(&eff_req)
         && let Some(ck) = audio_vae_ck
     {
-        session.audio_vae = Some(load_audio_vae_from_checkpoint(ck, &session.audio_ctx)?);
+        let _ = session.ensure_audio_vae(ck, "pre_denoise")?;
     }
 
     let plate_adapter = plate
@@ -2576,7 +2612,7 @@ pub fn execute_minimax_h3_on_session(
     let memo_stats_before = session.reference_memo.stats();
     let video_encoder_ref = session.video_encoder.as_ref();
     let audio_vae_ref = session.audio_vae.as_ref();
-    let audio_ctx_ref = &session.audio_ctx;
+    let audio_ctx_ref = session.audio_ctx.as_ref();
     let mut ref_memo_opt = Some((&mut session.reference_memo, session.vae_identity.as_str()));
 
     let ((text_out, token_tags), prep_media) = if !has_media_prep {
@@ -3316,13 +3352,15 @@ pub fn execute_minimax_h3_on_session(
     // audio decode.
     drop(device_ctx);
     let low_vram_budget = engine.vram_budget_bytes() <= H3_LOW_VRAM_SCRATCH_BUDGET_BYTES;
-    if low_vram_budget
-        && engine.is_cuda()
-        && session.audio_ctx.scratch().capacity_bytes() > H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
-    {
-        session.audio_ctx = build_audio_vae_step_ctx(&engine)?;
+    if let Some(ref mut actx) = session.audio_ctx {
+        if low_vram_budget
+            && engine.is_cuda()
+            && actx.scratch().capacity_bytes() > H3_AUDIO_VAE_LOW_VRAM_CUDA_SCRATCH_BYTES
+        {
+            *actx = build_audio_vae_step_ctx(&engine)?;
+        }
+        let _ = actx.release_idle_run_leases();
     }
-    let _ = session.audio_ctx.release_idle_run_leases();
 
     // 4. Assemble `Ref2VaPackedPlan` with exact 5-stage RNG order.
     let mut plan = Ref2VaPackedPlan::build(
@@ -3659,11 +3697,13 @@ pub fn execute_minimax_h3_on_session(
         engine.release_ephemeral_buffers();
     }
 
-    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32).
+    // 7. Decode 32 kHz stereo audio (`H3AudioVae::decode_stereo` strict FP32), lazily loading
+    //    `H3AudioVae` post-denoise when no pre-denoise audio encoding ran.
     ctx.set_stage_phase("decoding", "peak_decode");
-    let (audio_left, audio_right) = if let Some(ref avae) = session.audio_vae {
-        session.audio_ctx.begin_step();
-        let decoded_stereo_res = session.audio_ctx.scope(|s| {
+    let (audio_left, audio_right) = if let Some(ck) = audio_vae_ck {
+        let (avae, actx) = session.ensure_audio_vae(ck, "post_denoise")?;
+        actx.begin_step();
+        let decoded_stereo_res = actx.scope(|s| {
             let aud_f32 = s.from_host_f32(
                 &target_audio_packed_f32,
                 [target_audio_rows, target_audio_cols],
@@ -3680,7 +3720,7 @@ pub fn execute_minimax_h3_on_session(
         });
         // Release `audio_ctx` scratch lease & auto-pins immediately after audio decode (never
         // re-arm with `begin_step()`, which would pin H3 weights for subsequent models on the GPU).
-        let _ = session.audio_ctx.release_idle_run_leases();
+        let _ = actx.release_idle_run_leases();
         decoded_stereo_res?
     } else {
         return Err(ModelError::Weights(
@@ -3821,12 +3861,16 @@ pub fn execute_minimax_h3_on_session(
 
     let latent_shape = [1, v_channels, decode_f_lat, decode_h_lat, decode_w_lat];
     let decode_attn_policy = eff_req.resolve_decoder_attention_policy(engine.arch())?;
+    session.ensure_video_decoder(vae_ck, vae_comp_name, desired_vae_quant_policy)?;
     let mut decode_state: (usize, Option<(usize, usize, Vec<f32>)>) = (0, None);
     let capture_tap = ctx.tap_enabled();
     decode_h3_video_with_canonical_tiling_and_oom_retry(
         &engine,
         Some(&mut session.pipeline),
-        &mut session.video_decoder,
+        session
+            .video_decoder
+            .as_mut()
+            .expect("H3ViTDecoder ensured above"),
         decode_video_ref,
         latent_shape,
         decode_attn_policy,
@@ -3856,7 +3900,11 @@ pub fn execute_minimax_h3_on_session(
                         .collect();
                     state.1 = Some((chunk.height, chunk.width, f32_frame));
                 }
-                writer.push_rgb8_chunk(slice, rel_hi - rel_lo)?;
+                if rel_lo == 0 && rel_hi == chunk.num_frames {
+                    writer.push_rgb8_chunk_owned(chunk.data, rel_hi - rel_lo)?;
+                } else {
+                    writer.push_rgb8_chunk(slice, rel_hi - rel_lo)?;
+                }
             }
             Ok(())
         },
@@ -4483,7 +4531,7 @@ pub fn execute_minimax_h3_upscale_on_session(
                 .into(),
         ));
     };
-    let (vae_ck, vae_comp_name, _) = resolve_minimax_h3_vaes(&checkpoints, false)?;
+    let (vae_ck, vae_comp_name, audio_vae_ck) = resolve_minimax_h3_vaes(&checkpoints, false)?;
 
     let mut eff_req = req.clone();
     eff_req.profile = ctx.profile();
@@ -4645,25 +4693,6 @@ pub fn execute_minimax_h3_upscale_on_session(
         eff_req.profile,
         session.engine.arch(),
     );
-    if session.active_vae_quant_policy != desired_vae_quant_policy {
-        let vae_dec_comp = vae_ck
-            .component(vae_comp_name)
-            .map_err(|e| ModelError::Weights(e.to_string()))?;
-        let vae_dec_cfg = H3ViTDecoderConfig::from_component(
-            vae_dec_comp,
-            crate::video_vae::decoder::H3DecoderMode::Video3d,
-        )
-        .map_err(|e| ModelError::InvalidInput(format!("upscale H3ViTDecoder config: {e}")))?;
-        let vae_dec_loader = live_weight_loader(
-            Arc::clone(&session.engine),
-            Arc::clone(vae_ck),
-            vae_comp_name,
-            desired_vae_quant_policy.clone(),
-        )?;
-        session.video_decoder = H3ViTDecoder::load(vae_dec_cfg, &vae_dec_loader)
-            .map_err(|e| ModelError::Execution(format!("upscale H3ViTDecoder init: {e}")))?;
-        session.active_vae_quant_policy = desired_vae_quant_policy;
-    }
 
     let engine = Arc::clone(&session.engine);
     let cfg = session.pipeline.config().clone();
@@ -4805,17 +4834,18 @@ pub fn execute_minimax_h3_upscale_on_session(
         * f64::from(H3_AUDIO_SAMPLING_RATE))
     .round()
     .max(1.0) as usize;
-    let silent_audio_rows: Vec<f32> = if session.audio_vae.is_some() {
+    let silent_audio_rows: Vec<f32> = if let Some(ck) = audio_vae_ck {
+        let (avae, actx) = session.ensure_audio_vae(ck, "pre_denoise")?;
         let zeros = vec![0.0_f32; silence_samples];
         let raw_res = encode_audio_condition_rows(
-            session.audio_vae.as_ref(),
-            &session.audio_ctx,
+            Some(avae),
+            Some(actx),
             &zeros,
             &zeros,
             a_channels,
             true,
         );
-        let _ = session.audio_ctx.release_idle_run_leases();
+        let _ = actx.release_idle_run_leases();
         let raw = raw_res?;
         trim_stereo_audio_latent_ticks(raw, a_channels, win_aud_latents)
     } else {
@@ -4988,10 +5018,14 @@ pub fn execute_minimax_h3_upscale_on_session(
     let mut delivered = 0usize;
     let latent_shape = [1, v_channels, latent_frames, target_lat_h, target_lat_w];
     let decode_attn_policy = eff_req.resolve_decoder_attention_policy(engine.arch())?;
+    session.ensure_video_decoder(vae_ck, vae_comp_name, desired_vae_quant_policy)?;
     decode_h3_video_with_canonical_tiling_and_oom_retry(
         &engine,
         None,
-        &mut session.video_decoder,
+        session
+            .video_decoder
+            .as_mut()
+            .expect("upscale H3ViTDecoder ensured above"),
         &refined_ncthw,
         latent_shape,
         decode_attn_policy,
@@ -5015,7 +5049,7 @@ pub fn execute_minimax_h3_upscale_on_session(
                 kept_w as usize,
                 kept_h as usize,
             );
-            writer.push_rgb8_chunk(&cropped, take)?;
+            writer.push_rgb8_chunk_owned(cropped, take)?;
             *del += take;
             Ok(())
         },
@@ -5210,4 +5244,46 @@ pub fn execute_orbit_on_session(
         Some(plan.caption),
     )?;
     Ok(ModelOutput::Video(emitted))
+}
+
+#[cfg(test)]
+mod lazy_vae_tests {
+    use super::*;
+    use crate::plugin_video_req::{H3ReferenceInput, PickupRequest, RetakeRequest};
+    use cozy_plugin_spec::StagedInputs;
+
+    #[test]
+    fn lazy_vae_pre_denoise_encoder_gating_covers_t2va_i2v_ref2va_edit_retake() {
+        let src = || MediaSource::InlineBytes(vec![0u8; 4]);
+        let t2va = MinimaxH3Request::from_payload(&json!({"prompt": "ocean waves"}), "generate", &StagedInputs::new()).unwrap();
+        assert!((minimax_h3_request_needs_video_encoder(&t2va), minimax_h3_request_needs_audio_encoder(&t2va)) == (false, false));
+
+        let mut i2v = t2va.clone();
+        i2v.first_frame = Some(src());
+        assert_eq!((minimax_h3_request_needs_video_encoder(&i2v), minimax_h3_request_needs_audio_encoder(&i2v)), (true, false));
+
+        let mut ref_img = t2va.clone();
+        ref_img.references.push(H3ReferenceInput { kind: RefKind::Image, source: src(), has_audio: None });
+        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_img), minimax_h3_request_needs_audio_encoder(&ref_img)), (true, false));
+
+        let mut ref_aud = t2va.clone();
+        ref_aud.references.push(H3ReferenceInput { kind: RefKind::Audio, source: src(), has_audio: Some(true) });
+        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_aud), minimax_h3_request_needs_audio_encoder(&ref_aud)), (false, true));
+
+        let mut ref_vid = t2va.clone();
+        ref_vid.references.push(H3ReferenceInput { kind: RefKind::Video, source: src(), has_audio: None });
+        assert_eq!((minimax_h3_request_needs_video_encoder(&ref_vid), minimax_h3_request_needs_audio_encoder(&ref_vid)), (true, true));
+
+        let mut edit = t2va.clone();
+        edit.guide_video = Some(src());
+        assert_eq!((minimax_h3_request_needs_video_encoder(&edit), minimax_h3_request_needs_audio_encoder(&edit)), (true, true));
+
+        let mut retake = t2va.clone();
+        retake.retake = Some(RetakeRequest { source_video: Some(src()), start_s: 1.0, end_s: 3.0, suffix_context: None });
+        assert_eq!((minimax_h3_request_needs_video_encoder(&retake), minimax_h3_request_needs_audio_encoder(&retake)), (true, true));
+
+        let mut pickup = t2va;
+        pickup.pickup = Some(PickupRequest { take_video: Some(src()), latents: None, own: false, out_frame: 24, beats_from: None, carry_frames: 24 });
+        assert_eq!((minimax_h3_request_needs_video_encoder(&pickup), minimax_h3_request_needs_audio_encoder(&pickup)), (true, true));
+    }
 }
