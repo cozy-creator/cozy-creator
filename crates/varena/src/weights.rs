@@ -148,13 +148,13 @@ pub struct FillTicket {
     pub published: bool,
 }
 
-fn drain_matching_events(
+fn drain_completed_events(
     events: &mut Vec<Arc<TrackedEvent>>,
     done: &[Arc<TrackedEvent>],
 ) -> Vec<Arc<TrackedEvent>> {
     let mut removed = Vec::new();
     events.retain(|ev| {
-        if done.iter().any(|d| Arc::ptr_eq(d, ev)) {
+        if !ev.is_failed() && (ev.is_completed() || done.iter().any(|d| Arc::ptr_eq(d, ev))) {
             removed.push(Arc::clone(ev));
             false
         } else {
@@ -168,12 +168,58 @@ struct SlabFenceInner {
     events: Vec<Arc<TrackedEvent>>,
     resources: Vec<Box<dyn FillResource>>,
     faulted: Option<Error>,
+    waiters_in_flight: usize,
 }
 
 /// Shared, reference-counted asynchronous DMA completion fence owned by a deduplicated
 /// [`PhysicalVmmSlab`] and shared by every [`WeightRegion`] aliasing that slab (`var-045`).
 pub(crate) struct SlabAsyncFence {
     inner: Mutex<SlabFenceInner>,
+}
+
+struct SlabFenceWaitGuard<'a> {
+    fence: &'a SlabAsyncFence,
+    events: Vec<Arc<TrackedEvent>>,
+    active: bool,
+}
+
+impl<'a> SlabFenceWaitGuard<'a> {
+    fn reconcile(
+        mut self,
+        synced: &[Arc<TrackedEvent>],
+        failed_err: Option<Error>,
+    ) -> Result<bool> {
+        let dec_waiter = self.active;
+        self.active = false;
+        let res = self
+            .fence
+            .finish_events_internal(synced, dec_waiter, failed_err);
+        self.events.clear();
+        res
+    }
+}
+
+impl Drop for SlabFenceWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let err = Error::Poisoned(
+            "off-lock slab async fence wait aborted before reconciliation".into(),
+        );
+        for ev in &self.events {
+            let _ = ev.record_failure(err.clone());
+        }
+        {
+            let mut inner = self.fence.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.waiters_in_flight = inner.waiters_in_flight.saturating_sub(1);
+            if inner.faulted.is_none() {
+                inner.faulted = Some(err);
+            }
+        }
+        self.events.clear();
+        self.active = false;
+    }
 }
 
 impl SlabAsyncFence {
@@ -183,31 +229,89 @@ impl SlabAsyncFence {
                 events,
                 resources,
                 faulted: None,
+                waiters_in_flight: 0,
             }),
         })
     }
 
     fn snapshot_events(&self) -> Result<Vec<Arc<TrackedEvent>>> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = inner.faulted {
             return Err(err.clone());
+        }
+        for ev in &inner.events {
+            if let Some(err) = ev.sticky_error() {
+                inner.faulted = Some(err.clone());
+                return Err(err);
+            }
         }
         Ok(inner.events.clone())
     }
 
+    fn begin_sync_wait(&self) -> Result<SlabFenceWaitGuard<'_>> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref err) = inner.faulted {
+            return Err(err.clone());
+        }
+        for ev in &inner.events {
+            if let Some(err) = ev.sticky_error() {
+                inner.faulted = Some(err.clone());
+                return Err(err);
+            }
+        }
+        if inner.events.is_empty() {
+            return Ok(SlabFenceWaitGuard {
+                fence: self,
+                events: Vec::new(),
+                active: false,
+            });
+        }
+        inner.waiters_in_flight = inner.waiters_in_flight.saturating_add(1);
+        Ok(SlabFenceWaitGuard {
+            fence: self,
+            events: inner.events.clone(),
+            active: true,
+        })
+    }
+
     fn record_fault(&self, err: Error) -> Error {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.faulted = Some(err.clone());
+        if inner.faulted.is_none() {
+            inner.faulted = Some(err.clone());
+        }
         err
     }
 
-    fn finish_events(&self, done: &[Arc<TrackedEvent>]) -> Result<bool> {
+    fn finish_events_internal(
+        &self,
+        done: &[Arc<TrackedEvent>],
+        dec_waiter: bool,
+        failed_err: Option<Error>,
+    ) -> Result<bool> {
         let (is_empty, to_retire, removed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if dec_waiter {
+                inner.waiters_in_flight = inner.waiters_in_flight.saturating_sub(1);
+            }
+            if let Some(err) = failed_err {
+                if inner.faulted.is_none() {
+                    inner.faulted = Some(err.clone());
+                }
+                return Err(err);
+            }
             if let Some(ref err) = inner.faulted {
                 return Err(err.clone());
             }
-            let removed = drain_matching_events(&mut inner.events, done);
+            for ev in &inner.events {
+                if let Some(err) = ev.sticky_error() {
+                    inner.faulted = Some(err.clone());
+                    return Err(err);
+                }
+            }
+            if inner.waiters_in_flight > 0 {
+                return Ok(false);
+            }
+            let removed = drain_completed_events(&mut inner.events, done);
             let is_empty = inner.events.is_empty();
             let to_retire = (is_empty && !inner.resources.is_empty())
                 .then(|| std::mem::take(&mut inner.resources));
@@ -233,8 +337,9 @@ impl SlabAsyncFence {
     }
 
     /// Non-blocking poll (Rung 1 safe): returns `Ok(true)` once every producer event is verified
-    /// complete (retiring host resources strictly off-lock), `Ok(false)` if still in-flight, or
-    /// `Err(err)` on any CUDA query error (quarantining resources!).
+    /// complete AND zero off-lock waiters remain in flight (retiring host resources strictly
+    /// off-lock), `Ok(false)` if still in-flight, or `Err(err)` on any CUDA query error
+    /// (quarantining resources!).
     fn poll_complete(&self) -> Result<bool> {
         let events = self.snapshot_events()?;
         let mut completed = Vec::new();
@@ -245,39 +350,45 @@ impl SlabAsyncFence {
                 Err(err) => return Err(self.record_fault(err)),
             }
         }
-        self.finish_events(&completed)
+        self.finish_events_internal(&completed, false, None)
     }
 
-    /// Blocking off-lock synchronization (Rung 2 / Rung 3 / Rung 4): calls `sync_event` strictly
-    /// outside any mutex while holding `Arc<TrackedEvent>` so concurrent polls cannot destroy the
-    /// handle mid-sync, retiring host resources only after every sync returns `Ok`.
-    fn sync_off_lock(&self) -> Result<()> {
-        let pending = self.snapshot_events()?;
-        let mut synced = Vec::with_capacity(pending.len());
-        for ev in &pending {
+    /// Blocking off-lock synchronization (Rung 2 / Rung 3 / Rung 4): marks `waiters_in_flight`
+    /// under lock before releasing it so concurrent polls cannot retire host resources or
+    /// discard a pending quarantine while `sync_event` is blocked. Retires host resources only
+    /// when `waiters_in_flight == 0 && faulted.is_none()` and every event completed.
+    fn sync_off_lock(&self) -> Result<bool> {
+        let guard = self.begin_sync_wait()?;
+        let mut synced = Vec::with_capacity(guard.events.len());
+        for ev in &guard.events {
             if let Err(err) = ev.sync() {
-                return Err(self.record_fault(err));
+                return guard.reconcile(&synced, Some(err));
             }
             synced.push(Arc::clone(ev));
         }
-        let _ = self.finish_events(&synced)?;
-        Ok(())
+        guard.reconcile(&synced, None)
     }
 
     /// Check whether all producer events have already completed without issuing driver calls.
     fn is_complete_fast(&self) -> Result<bool> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref err) = inner.faulted {
             return Err(err.clone());
         }
-        Ok(inner.events.is_empty())
+        for ev in &inner.events {
+            if let Some(err) = ev.sticky_error() {
+                inner.faulted = Some(err.clone());
+                return Err(err);
+            }
+        }
+        Ok(inner.waiters_in_flight == 0 && inner.events.is_empty())
     }
 }
 
 impl Drop for SlabAsyncFence {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        if inner.faulted.is_some() {
+        if inner.faulted.is_some() || inner.events.iter().any(|e| e.is_failed()) {
             // Quarantine: do NOT retire host buffers prematurely while DMA status is unknown!
             // Leak the boxed resources rather than freeing memory under a potentially live DMA.
             let leaked = std::mem::take(&mut inner.resources);
@@ -313,6 +424,10 @@ pub(crate) struct RegionInner {
     pub(crate) slabs: Vec<PhysicalSlab>,
     /// Last-consumer GPU event handles recorded by `Pin::into_fenced_region`.
     pub(crate) consumer_events: Vec<Arc<TrackedEvent>>,
+    /// Number of off-lock `sync_pending_fences_off_lock` waiters currently in flight.
+    /// Prevents concurrent `poll_consumer_events` / `unmap_if_unpinned_and_clear` from draining
+    /// or unmapping slabs before every in-flight waiter reconciles.
+    pub(crate) consumer_waiters_in_flight: usize,
     /// Consumer streams that were capturing at `try_into_fenced_region` time (event deferred).
     pub(crate) deferred_consumer_streams: Vec<u64>,
     /// Shared producer DMA fences (owned jointly with any deduplicated `PhysicalVmmSlab`s).
@@ -323,6 +438,116 @@ pub(crate) struct RegionInner {
     pub(crate) last_used_seq: u64,
     /// True if filled ahead of demand and not yet consumed.
     pub(crate) prefetched_unused: bool,
+}
+
+struct RegionSyncWaitGuard<'a> {
+    region: &'a WeightRegion,
+    consumer_events: Vec<Arc<TrackedEvent>>,
+    producer_fences: Vec<Arc<SlabAsyncFence>>,
+    active: bool,
+}
+
+impl<'a> RegionSyncWaitGuard<'a> {
+    fn begin(region: &'a WeightRegion) -> Self {
+        let mut inner = region.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.quarantined
+            || (inner.consumer_events.is_empty() && inner.producer_fences.is_empty())
+        {
+            return Self {
+                region,
+                consumer_events: Vec::new(),
+                producer_fences: Vec::new(),
+                active: false,
+            };
+        }
+        inner.consumer_waiters_in_flight = inner.consumer_waiters_in_flight.saturating_add(1);
+        Self {
+            region,
+            consumer_events: inner.consumer_events.clone(),
+            producer_fences: inner.producer_fences.clone(),
+            active: true,
+        }
+    }
+
+    fn reconcile(
+        mut self,
+        synced_cons: &[Arc<TrackedEvent>],
+        had_error: bool,
+    ) -> Option<Error> {
+        let was_active = self.active;
+        self.active = false;
+        let (removed, sticky_err) = {
+            let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if was_active {
+                inner.consumer_waiters_in_flight =
+                    inner.consumer_waiters_in_flight.saturating_sub(1);
+            }
+            let mut sticky_err: Option<Error> = None;
+            for ev in &inner.consumer_events {
+                if let Some(err) = ev.sticky_error() {
+                    inner.quarantined = true;
+                    if sticky_err.is_none() {
+                        sticky_err = Some(err);
+                    }
+                    break;
+                }
+            }
+            if sticky_err.is_none() {
+                for f in &inner.producer_fences {
+                    if let Err(err) = f.is_complete_fast() {
+                        inner.quarantined = true;
+                        sticky_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if had_error {
+                inner.quarantined = true;
+            }
+            let removed = if !inner.quarantined && inner.consumer_waiters_in_flight == 0 {
+                let removed = drain_completed_events(&mut inner.consumer_events, synced_cons);
+                inner
+                    .producer_fences
+                    .retain(|f| !matches!(f.is_complete_fast(), Ok(true)));
+                removed
+            } else {
+                Vec::new()
+            };
+            (removed, sticky_err)
+        };
+        drop(removed);
+        self.consumer_events.clear();
+        self.producer_fences.clear();
+        if let Some(ref err) = sticky_err {
+            self.region.mark_region_quarantined(err);
+        }
+        sticky_err
+    }
+}
+
+impl Drop for RegionSyncWaitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let err = Error::Poisoned(
+            "off-lock weight region fence wait aborted before reconciliation".into(),
+        );
+        for ev in &self.consumer_events {
+            let _ = ev.record_failure(err.clone());
+        }
+        self.region.manager.mark_poisoned(&err);
+        {
+            let mut inner = self.region.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.consumer_waiters_in_flight = inner.consumer_waiters_in_flight.saturating_sub(1);
+            inner.quarantined = true;
+            inner.filling = false;
+            self.region.fill_done.notify_all();
+        }
+        self.consumer_events.clear();
+        self.producer_fences.clear();
+        self.active = false;
+    }
 }
 
 /// Stable-VA weight region backed by 2 MiB VMM physical slabs managed by [`GpuMemoryManager`].
@@ -385,6 +610,7 @@ impl WeightRegion {
                 quarantined: false,
                 slabs: Vec::new(),
                 consumer_events: Vec::new(),
+                consumer_waiters_in_flight: 0,
                 deferred_consumer_streams: Vec::new(),
                 producer_fences: Vec::new(),
                 quarantined_resources: Vec::new(),
@@ -1270,12 +1496,30 @@ impl WeightRegion {
                 }
             }
         }
-        if !completed.is_empty() {
-            let removed = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                drain_matching_events(&mut inner.consumer_events, &completed)
+        let (removed, sticky_err) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sticky_err: Option<Error> = None;
+            for ev in &inner.consumer_events {
+                if let Some(err) = ev.sticky_error() {
+                    inner.quarantined = true;
+                    sticky_err = Some(err);
+                    break;
+                }
+            }
+            let removed = if !inner.quarantined
+                && inner.consumer_waiters_in_flight == 0
+                && !completed.is_empty()
+            {
+                drain_completed_events(&mut inner.consumer_events, &completed)
+            } else {
+                Vec::new()
             };
-            drop(removed);
+            (removed, sticky_err)
+        };
+        drop(removed);
+        if let Some(err) = sticky_err {
+            self.mark_region_quarantined(&err);
+            return Err(err);
         }
         Ok(())
     }
@@ -1284,6 +1528,7 @@ impl WeightRegion {
     pub(crate) fn has_pending_fences(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.quarantined
+            || inner.consumer_waiters_in_flight > 0
             || !inner.consumer_events.is_empty()
             || !inner.deferred_consumer_streams.is_empty()
         {
@@ -1298,22 +1543,21 @@ impl WeightRegion {
     /// Synchronize all pending consumer events and shared producer fences strictly OFF-LOCK
     /// (Rung 2 / Rung 3 / `reclaim_regions`).
     ///
-    /// Never treats a failed `sync_event` as completion: quarantines the region, poisons the
-    /// manager on sticky faults, and propagates the original error (`var-045`).
+    /// Marks `consumer_waiters_in_flight` under lock before releasing it so concurrent polls
+    /// cannot drain events or unmap slabs before every waiter reconciles. Never treats a failed
+    /// `sync_event` as completion: quarantines the region, poisons the manager on sticky faults,
+    /// and propagates the original error (`var-045`).
     pub(crate) fn sync_pending_fences_off_lock(&self) -> Result<()> {
         self.flush_deferred_consumer_streams()?;
-        let (consumer_evs, prod_fences) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.quarantined {
-                return Ok(());
-            }
-            (inner.consumer_events.clone(), inner.producer_fences.clone())
-        };
+        let wait_guard = RegionSyncWaitGuard::begin(self);
+        if !wait_guard.active {
+            return Ok(());
+        }
 
-        let mut synced_cons = Vec::with_capacity(consumer_evs.len());
+        let mut synced_cons = Vec::with_capacity(wait_guard.consumer_events.len());
         let mut first_err: Option<Error> = None;
 
-        for ev in &consumer_evs {
+        for ev in &wait_guard.consumer_events {
             match ev.sync() {
                 Ok(()) => synced_cons.push(Arc::clone(ev)),
                 Err(err) => {
@@ -1321,33 +1565,26 @@ impl WeightRegion {
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                    break;
                 }
             }
         }
 
-        let mut completed_fences: Vec<Arc<SlabAsyncFence>> = Vec::new();
-        for fence in prod_fences {
-            match fence.sync_off_lock() {
-                Ok(()) => completed_fences.push(fence),
-                Err(err) => {
+        if first_err.is_none() {
+            for fence in &wait_guard.producer_fences {
+                if let Err(err) = fence.sync_off_lock() {
                     self.mark_region_quarantined(&err);
                     if first_err.is_none() {
                         first_err = Some(err);
                     }
+                    break;
                 }
             }
         }
 
-        if !synced_cons.is_empty() || !completed_fences.is_empty() {
-            let removed = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let removed = drain_matching_events(&mut inner.consumer_events, &synced_cons);
-                inner
-                    .producer_fences
-                    .retain(|f| !completed_fences.iter().any(|c| Arc::ptr_eq(f, c)));
-                removed
-            };
-            drop(removed);
+        let reconcile_err = wait_guard.reconcile(&synced_cons, first_err.is_some());
+        if first_err.is_none() {
+            first_err = reconcile_err;
         }
 
         if let Some(err) = first_err {
@@ -1397,6 +1634,7 @@ impl WeightRegion {
                 || inner.filling
                 || inner.evicting
                 || inner.quarantined
+                || inner.consumer_waiters_in_flight > 0
                 || !inner.consumer_events.is_empty()
                 || !inner.deferred_consumer_streams.is_empty()
                 || prod_pending

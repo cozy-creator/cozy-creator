@@ -2023,6 +2023,7 @@ struct StrictEventBackend {
     map_while_mapped: AtomicUsize,
     state: Mutex<StrictEventState>,
     on_sync_enter: Mutex<Option<EventHook>>,
+    fail_next_sync_event: Mutex<Option<Error>>,
     on_unmap_enter: Mutex<Option<EventHook>>,
     on_mem_info: Mutex<Option<MemInfoHook>>,
 }
@@ -2037,9 +2038,13 @@ impl StrictEventBackend {
             map_while_mapped: AtomicUsize::new(0),
             state: Mutex::new(StrictEventState { next_event: 1, ..Default::default() }),
             on_sync_enter: Mutex::new(None),
+            fail_next_sync_event: Mutex::new(None),
             on_unmap_enter: Mutex::new(None),
             on_mem_info: Mutex::new(None),
         }
+    }
+    fn set_fail_next_sync_event(&self, err: Option<Error>) {
+        *self.fail_next_sync_event.lock().unwrap() = err;
     }
     fn set_stream_capturing(&self, stream: u64, on: bool) {
         let mut st = self.state.lock().unwrap();
@@ -2074,7 +2079,8 @@ impl crate::backend::VmmBackend for StrictEventBackend {
     fn nvml_process_used_bytes(&self, pid: u32) -> Option<u64> { self.inner.nvml_process_used_bytes(pid) }
     fn device_graph_mem_trim(&self) -> Result<()> { self.inner.device_graph_mem_trim() }
     fn mem_info(&self) -> Result<(usize, usize)> {
-        if let Some(f) = self.on_mem_info.lock().unwrap().clone() { f(); }
+        let hook = self.on_mem_info.lock().unwrap().clone();
+        if let Some(f) = hook { f(); }
         self.inner.mem_info()
     }
     fn map(&self, va: u64, b: usize, h: u64) -> Result<()> {
@@ -2085,7 +2091,8 @@ impl crate::backend::VmmBackend for StrictEventBackend {
         self.inner.map(va, b, h)
     }
     fn unmap(&self, va: u64, b: usize) -> Result<()> {
-        if let Some(f) = self.on_unmap_enter.lock().unwrap().clone() { f(va); }
+        let hook = self.on_unmap_enter.lock().unwrap().clone();
+        if let Some(f) = hook { f(va); }
         self.state.lock().unwrap().mapped_vas.remove(&va);
         self.inner.unmap(va, b)
     }
@@ -2107,16 +2114,44 @@ impl crate::backend::VmmBackend for StrictEventBackend {
         }
     }
     fn sync_event(&self, event: u64) -> Result<()> {
+        struct ActiveOpGuard<'a> {
+            state: &'a Mutex<StrictEventState>,
+            event: u64,
+            active: bool,
+        }
+        impl Drop for ActiveOpGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(ev) = st.events.get_mut(&self.event) {
+                        ev.active_ops = ev.active_ops.saturating_sub(1);
+                    }
+                }
+            }
+        }
         match self.state.lock().unwrap().events.get_mut(&event) {
             Some(ev) if !ev.destroyed && ev.captured => return Err(Error::Cuda { operation: "cuEventSynchronize", code: 907 }),
             Some(ev) if !ev.destroyed => ev.active_ops += 1,
             _ => return Err(self.record_uad("cuEventSynchronize")),
         }
-        if let Some(f) = self.on_sync_enter.lock().unwrap().clone() { f(event); }
+        let mut active_guard = ActiveOpGuard {
+            state: &self.state,
+            event,
+            active: true,
+        };
+        let hook = self.on_sync_enter.lock().unwrap().clone();
+        if let Some(f) = hook { f(event); }
         let mut st = self.state.lock().unwrap();
         let ev = st.events.get_mut(&event).unwrap();
         ev.active_ops -= 1;
+        active_guard.active = false;
         if ev.destroyed { return Err(self.record_uad("cuEventSynchronize")); }
+        drop(st);
+        if let Some(err) = self.fail_next_sync_event.lock().unwrap().take() {
+            return Err(err);
+        }
+        let mut st = self.state.lock().unwrap();
+        let ev = st.events.get_mut(&event).unwrap();
         ev.complete = true;
         Ok(())
     }
@@ -2199,6 +2234,7 @@ fn p0_off_lock_sync_event_vs_poll_destroy_event_zero_use_after_destroy() {
                 Some([0x7A; 32]),
             )
             .unwrap();
+        // SAFETY: mock stream ID 100 is valid for `StrictEventBackend`.
         #[allow(unsafe_code)]
         drop(unsafe { reg.use_on(100) }.unwrap());
         let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
@@ -2220,8 +2256,10 @@ fn p0_off_lock_sync_event_vs_poll_destroy_event_zero_use_after_destroy() {
         let reg = mgr
             .weight_region(2 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
             .unwrap();
+        // SAFETY: mock stream ID 1 is valid for `StrictEventBackend`.
         #[allow(unsafe_code)]
         let pin = unsafe { reg.use_on(1) }.unwrap();
+        // SAFETY: mock stream ID 1 is valid for `StrictEventBackend`.
         #[allow(unsafe_code)]
         let _ = unsafe { pin.try_into_fenced_region(&[1]) }.unwrap();
         let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
@@ -2232,6 +2270,290 @@ fn p0_off_lock_sync_event_vs_poll_destroy_event_zero_use_after_destroy() {
         );
         assert!(!mgr.is_poisoned());
         assert_eq!(backend.live_event_count(), 0);
+    }
+}
+
+fn run_strict_sync_race_with_outcome(
+    backend: &Arc<StrictEventBackend>,
+    fail_err: Option<Error>,
+    panic_in_sync: bool,
+    sync_fn: impl FnOnce() -> Result<()> + Send + 'static,
+    poll_fn: impl FnOnce(),
+) -> std::thread::Result<Result<()>> {
+    use std::sync::Barrier;
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let synced_ev = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let (e_c, r_c, s_c) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&synced_ev));
+    *backend.on_sync_enter.lock().unwrap() = Some(Arc::new(move |ev| {
+        s_c.store(ev, Ordering::Release);
+        e_c.wait();
+        r_c.wait();
+        if panic_in_sync {
+            panic!("simulated off-lock sync_event panic");
+        }
+    }));
+    backend.set_fail_next_sync_event(fail_err);
+    let t = std::thread::spawn(sync_fn);
+    entered.wait();
+    backend.set_event_complete(synced_ev.load(Ordering::Acquire), true);
+    poll_fn();
+    release.wait();
+    *backend.on_sync_enter.lock().unwrap() = None;
+    let res = t.join();
+    assert_eq!(backend.use_after_destroy.load(Ordering::Acquire), 0);
+    res
+}
+
+#[test]
+fn p0_failed_sync_vs_concurrent_poll_preserves_quarantine_zero_unmap_zero_reuse() {
+    use std::sync::Barrier;
+    let fault_700 = || Error::DeviceFault {
+        operation: "cuEventSynchronize",
+        code: 700,
+    };
+
+    // 2A-mock: Exact S1 reproducer on MockBackend (Thread A blocks in cuEventSynchronize and
+    // returns DeviceFault 700 while Thread B marks event Ready and calls trim_fast).
+    for poll_during_wait in [false, true] {
+        let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+        backend.set_events_start_pending(true);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let handle = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (e_c, r_c, h_c) = (Arc::clone(&entered), Arc::clone(&release), Arc::clone(&handle));
+        backend.set_on_sync_event(move |ev| {
+            h_c.store(ev, Ordering::Release);
+            e_c.wait();
+            r_c.wait();
+        });
+        backend.set_fail_next_sync_event(Some(fault_700()));
+
+        let mgr_t = Arc::clone(&mgr);
+        let t = std::thread::spawn(move || mgr_t.reclaim(2 * MIB));
+        entered.wait();
+        let freed = if poll_during_wait {
+            backend.set_event_complete(handle.load(Ordering::Acquire), true);
+            mgr.trim_fast().unwrap()
+        } else {
+            0
+        };
+        assert_eq!(freed, 0, "poll/trim MUST NOT unmap while off-lock wait is in flight");
+        release.wait();
+
+        let err = t.join().unwrap().expect_err("sync_event error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { operation: "cuEventSynchronize", code: 700 }));
+        assert!(mgr.is_poisoned(), "manager must be poisoned on CUDA error 700");
+        let stats = mgr.persistent_stats();
+        assert_eq!(stats.quarantined_count, 1, "poll_during_wait={poll_during_wait}");
+        assert_eq!(stats.quarantined_bytes, 2 * MIB);
+        assert_eq!(stats.pending_fence_bytes, 0);
+        assert_eq!(backend.allocated_bytes(), 2 * MIB, "0 bytes unmapped");
+        assert_eq!(backend.unmap_count(p), 0, "0 unmaps");
+        assert!(
+            matches!(mgr.alloc_persistent(2 * MIB, 1), Err(Error::Poisoned(_))),
+            "poisoned manager must refuse reuse"
+        );
+    }
+
+    // 2A-strict: Same S1 race on StrictEventBackend verifying zero UAD and zero leaked handles.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+        let mgr_t = Arc::clone(&mgr);
+        let err = run_strict_sync_race_with_outcome(
+            &backend,
+            Some(fault_700()),
+            false,
+            move || mgr_t.reclaim(2 * MIB).map(|_| ()),
+            || assert_eq!(mgr.trim_fast().unwrap(), 0),
+        )
+        .unwrap()
+        .expect_err("sync_event error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 2 * MIB);
+        assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+        assert_eq!(backend.inner.unmap_count(p), 0);
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 2B: Small-slab slot reuse race — Thread B observes query == Ready and calls trim_fast +
+    // alloc_persistent(1 MiB) while Thread A is blocked in failing sync_event(700).
+    // Slot s1 MUST NOT be reused (s3 != s1), 0 unmaps, and s1 is permanently quarantined.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let s1 = mgr.alloc_persistent(MIB, 1).unwrap();
+        let _s2 = mgr.alloc_persistent(MIB, 1).unwrap();
+        mgr.free_persistent(s1, 1).unwrap();
+        let mgr_t = Arc::clone(&mgr);
+        let err = run_strict_sync_race_with_outcome(
+            &backend,
+            Some(fault_700()),
+            false,
+            move || mgr_t.reclaim(2 * MIB).map(|_| ()),
+            || {
+                assert_eq!(mgr.trim_fast().unwrap(), 0);
+                let s3 = mgr.alloc_persistent(MIB, 2).unwrap();
+                assert_ne!(s3, s1, "slot s1 MUST NOT be reused while off-lock sync is in flight");
+                assert_eq!(backend.inner.allocated_bytes(), 4 * MIB);
+            },
+        )
+        .unwrap()
+        .expect_err("sync_event error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, MIB);
+        assert_eq!(backend.inner.unmap_count(s1), 0);
+        assert_eq!(backend.inner.allocated_bytes(), 4 * MIB);
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 2C: Two concurrent off-lock waiters on the same retirement: Waiter B succeeds after
+    // query == Ready (while Waiter A is still in flight), then Waiter A fails 700 -> Waiter B
+    // MUST NOT finalize while waiters_in_flight > 0, and failure wins permanently.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+        let mgr_a = Arc::clone(&mgr);
+        let err = run_strict_sync_race_with_outcome(
+            &backend,
+            Some(fault_700()),
+            false,
+            move || mgr_a.reclaim(2 * MIB).map(|_| ()),
+            || {
+                assert_eq!(mgr.trim_fast().unwrap(), 0);
+                let rep_b = mgr.reclaim(2 * MIB).unwrap();
+                assert_eq!(rep_b.reclaimed_bytes, 0);
+                assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+                assert_eq!(backend.inner.unmap_count(p), 0);
+            },
+        )
+        .unwrap()
+        .expect_err("Waiter A error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(mgr.persistent_stats().quarantined_count, 1);
+        assert_eq!(mgr.persistent_stats().quarantined_bytes, 2 * MIB);
+        assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+        assert_eq!(backend.inner.unmap_count(p), 0);
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 2D: Panic/unwind safety — if an off-lock waiter panics inside sync_event without reconciling,
+    // PersistentWaitGuard::drop quarantines permanently, poisons manager, and never leaks waiters.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let p = mgr.alloc_persistent(2 * MIB, 1).unwrap();
+        mgr.free_persistent(p, 1).unwrap();
+        let mgr_t = Arc::clone(&mgr);
+        let join_res = run_strict_sync_race_with_outcome(
+            &backend,
+            None,
+            true,
+            move || mgr_t.reclaim(2 * MIB).map(|_| ()),
+            || assert_eq!(mgr.trim_fast().unwrap(), 0),
+        );
+        assert!(join_res.is_err(), "waiter thread should unwind with panic");
+        assert!(mgr.is_poisoned());
+        let stats = mgr.persistent_stats();
+        assert_eq!(stats.quarantined_count, 1);
+        assert_eq!(stats.quarantined_bytes, 2 * MIB);
+        assert_eq!(stats.pending_fence_bytes, 0);
+        assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+        assert_eq!(backend.inner.unmap_count(p), 0);
+        assert_eq!(backend.live_event_count(), 0);
+    }
+
+    // 2E: SlabAsyncFence failing sync_event(700) vs concurrent trim_fast + evict_idle(false) ->
+    // host staging FillResource MUST NOT retire and WeightRegion MUST NOT unmap.
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let retired = Arc::new(AtomicBool::new(false));
+        let reg = mgr
+            .weight_region(
+                2 * MIB,
+                Arc::new(AsyncMockWeightSource::new(10, Arc::clone(&retired))),
+                Some("async-quarantine-race"),
+                Some([0x7B; 32]),
+            )
+            .unwrap();
+        // SAFETY: mock stream ID 100 is valid for `StrictEventBackend`.
+        #[allow(unsafe_code)]
+        drop(unsafe { reg.use_on(100) }.unwrap());
+        let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
+        let err = run_strict_sync_race_with_outcome(
+            &backend,
+            Some(fault_700()),
+            false,
+            move || mgr_t.reclaim_regions(&[reg_id], true).map(|_| ()),
+            || {
+                assert_eq!(mgr.trim_fast().unwrap(), 0);
+                assert_eq!(reg.evict_idle(false).unwrap(), 0);
+                assert!(!retired.load(Ordering::Acquire));
+                assert_eq!(reg.state(), RegionState::Mapped);
+            },
+        )
+        .unwrap()
+        .expect_err("SlabAsyncFence error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert!(!retired.load(Ordering::Acquire), "FillResource MUST remain quarantined");
+        assert_eq!(reg.state(), RegionState::Mapped);
+        assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
+    }
+
+    // 2F: WeightRegion::consumer_events failing sync_event(700) vs concurrent trim_fast +
+    // evict_idle(false) -> WeightRegion MUST remain quarantined and mapped (0 bytes unmapped).
+    {
+        let backend = Arc::new(StrictEventBackend::new(16 * MIB));
+        backend.events_start_pending.store(true, Ordering::Release);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let reg = mgr
+            .weight_region(2 * MIB, Arc::new(MockWeightSource::new(1)), None, None)
+            .unwrap();
+        // SAFETY: mock stream ID 1 is valid for `StrictEventBackend`.
+        #[allow(unsafe_code)]
+        let pin = unsafe { reg.use_on(1) }.unwrap();
+        // SAFETY: mock stream ID 1 is valid for `StrictEventBackend`.
+        #[allow(unsafe_code)]
+        let _ = unsafe { pin.try_into_fenced_region(&[1]) }.unwrap();
+        let (mgr_t, reg_id) = (Arc::clone(&mgr), reg.id());
+        let err = run_strict_sync_race_with_outcome(
+            &backend,
+            Some(fault_700()),
+            false,
+            move || mgr_t.reclaim_regions(&[reg_id], true).map(|_| ()),
+            || {
+                assert_eq!(mgr.trim_fast().unwrap(), 0);
+                assert_eq!(reg.evict_idle(false).unwrap(), 0);
+                assert_eq!(reg.state(), RegionState::Mapped);
+            },
+        )
+        .unwrap()
+        .expect_err("consumer_events error 700 must propagate");
+        assert!(matches!(err, Error::DeviceFault { code: 700, .. }));
+        assert!(mgr.is_poisoned());
+        assert_eq!(reg.state(), RegionState::Mapped);
+        assert_eq!(backend.inner.allocated_bytes(), 2 * MIB);
     }
 }
 
