@@ -632,6 +632,9 @@ pub struct DeviceKvCache {
     /// Device-resident causal FP16 mask (`Fp16 [n_seqs, max_batch_m, kv_capacity]`), updated by `ggml_set_kv_max`.
     pub d_mask_f16: Tensor,
     seq_len: usize,
+    dirty_rows: usize,
+    stale_end: usize,
+    last_scrubbed_rows: usize,
     high_water_chunks_2m: usize,
     va_fingerprint: u64,
 }
@@ -697,6 +700,9 @@ impl DeviceKvCache {
             d_kv_max,
             d_mask_f16,
             seq_len: 0,
+            dirty_rows: 0,
+            stale_end: 0,
+            last_scrubbed_rows: 0,
             high_water_chunks_2m: 0,
             va_fingerprint: fp,
         })
@@ -745,6 +751,18 @@ impl DeviceKvCache {
     pub fn high_water_chunks_2m(&self) -> usize {
         self.high_water_chunks_2m
     }
+
+    /// High-water rows written in the active generation (`<= kv_capacity`).
+    #[inline]
+    pub fn dirty_rows(&self) -> usize { self.dirty_rows }
+
+    /// Prior-turn written rows awaiting lazy scrubbing of `[written_end..stale_rows)` after [`Self::reset`].
+    #[inline]
+    pub fn stale_rows(&self) -> usize { self.stale_end }
+
+    /// Maximum rows scrubbed across owned slots by the latest [`Self::scrub_stale_from`].
+    #[inline]
+    pub fn last_scrubbed_rows(&self) -> usize { self.last_scrubbed_rows }
 
     /// Inspect immutable `(k_handle_id, v_handle_id)` anchor pair for `layer_idx`
     /// (resolving Gemma4 shared-KV aliases to the exact same handle IDs as their source layer!).
@@ -796,6 +814,9 @@ impl DeviceKvCache {
             )));
         }
         self.seq_len = new_seq_len;
+        if new_seq_len > self.dirty_rows {
+            self.dirty_rows = new_seq_len;
+        }
         let chunks = self.plan.vmm_growth_plan(new_seq_len).active_chunks_2m;
         if chunks > self.high_water_chunks_2m {
             self.high_water_chunks_2m = chunks;
@@ -803,9 +824,62 @@ impl DeviceKvCache {
         Ok(())
     }
 
+    /// O(1) reset to position `0` without reallocating K/V buffers or re-zeroing unused future
+    /// pages; preserves `#5046` finite-KV safety via lazy scrubbing of `[written_end..stale_rows)`.
+    pub fn reset(&mut self, ctx: &StepCtx) -> Result<()> {
+        self.stale_end = self.stale_end.max(self.dirty_rows);
+        self.dirty_rows = 0;
+        self.last_scrubbed_rows = 0;
+        self.update_seq_len(ctx, 0)
+    }
+
+    /// Lazily zero only the previously written overhang `[written_end..stale_rows)` per owned
+    /// slot, never touching overwritten `[0..written_end)` or unused future pages `[stale_rows..cap)`.
+    pub fn scrub_stale_from(&mut self, ctx: &StepCtx, written_end: usize) -> Result<usize> {
+        if written_end > self.plan.kv_capacity {
+            return Err(Error::Config(format!(
+                "DeviceKvCache::scrub_stale_from written_end={written_end} exceeds kv_capacity {}",
+                self.plan.kv_capacity
+            )));
+        }
+        if ctx.is_capturing() {
+            return Err(Error::Schedule("DeviceKvCache::scrub_stale_from forbidden during capture".into()));
+        }
+        let storage_dt = self.plan.kv_dtype.storage_dtype();
+        let mut max_scrubbed = 0usize;
+        if self.stale_end > 0 {
+            for slot in &mut self.slots {
+                let (start, end) = (written_end.min(slot.spec.physical_capacity), self.stale_end.min(slot.spec.physical_capacity));
+                if start < end {
+                    let count = end - start;
+                    max_scrubbed = max_scrubbed.max(count);
+                    let zeros = Tensor::from_host_bytes(
+                        vec![0u8; count * slot.spec.row_bytes],
+                        [1, 1, count, slot.spec.row_storage_elems], storage_dt,
+                    )?;
+                    for seq in 0..self.plan.n_seqs {
+                        for h in 0..slot.spec.num_kv_heads {
+                            let mut k_dst = slot.k.narrow(0, seq, 1)?.narrow(1, h, 1)?.narrow(2, start, count)?;
+                            let mut v_dst = slot.v.narrow(0, seq, 1)?.narrow(1, h, 1)?.narrow(2, start, count)?;
+                            copy_into(ctx, &zeros, &mut k_dst)?;
+                            copy_into(ctx, &zeros, &mut v_dst)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.stale_end = 0;
+        self.dirty_rows = self.dirty_rows.max(written_end);
+        self.last_scrubbed_rows = max_scrubbed;
+        Ok(max_scrubbed)
+    }
+
     /// Update `d_seq_len` in-place via a tiny H2D copy (`4 * n_seqs` bytes) without reallocating
     /// or moving any persistent buffer VA, and update 2 MiB VMM chunk high-water accounting.
     pub fn update_seq_len(&mut self, ctx: &StepCtx, new_seq_len: usize) -> Result<()> {
+        if new_seq_len > 0 && self.stale_end > 0 && !ctx.is_capturing() {
+            self.scrub_stale_from(ctx, new_seq_len)?;
+        }
         self.set_seq_len_host_only(new_seq_len)?;
         let seq_i32 = i32::try_from(new_seq_len)
             .map_err(|_| Error::Config("DeviceKvCache seq_len overflows i32".into()))?;
@@ -955,6 +1029,10 @@ impl DeviceKvCache {
             copy_into(ctx, &k_host, &mut k_dst)?;
             copy_into(ctx, &v_host, &mut v_dst)?;
         }
+        let written = abs_pos.saturating_add(1).min(self.plan.kv_capacity);
+        if written > self.dirty_rows {
+            self.dirty_rows = written;
+        }
         Ok(())
     }
 
@@ -999,6 +1077,10 @@ impl DeviceKvCache {
                 copy_into(ctx, &k_tok, &mut k_dst)?;
                 copy_into(ctx, &v_tok, &mut v_dst)?;
             }
+        }
+        let written = start_pos.saturating_add(n_tokens).min(self.plan.kv_capacity);
+        if written > self.dirty_rows {
+            self.dirty_rows = written;
         }
         Ok(())
     }
@@ -1077,6 +1159,12 @@ impl DeviceKvCache {
     pub fn sync_from_state_machine(&mut self, ctx: &StepCtx, kv_state: &KvCacheState) -> Result<()> {
         self.validate_host_prefix(kv_state)?;
         let seq_len = kv_state.kv_seq_len;
+        if seq_len == 0 {
+            return self.reset(ctx);
+        }
+        if self.dirty_rows > seq_len {
+            self.stale_end = self.stale_end.max(self.dirty_rows);
+        }
         for slot_idx in 0..self.slots.len() {
             let owner_layer = self.slots[slot_idx].spec.owner_layer;
             let visible = self.slots[slot_idx].spec.visible_range(seq_len);
@@ -1221,6 +1309,97 @@ mod e4m3_tests {
             for x in [448.0, 449.0, 480.0, f32::MAX, f32::INFINITY] {
                 check(signed(x), sign | 0x7e);
             }
+        }
+    }
+
+    #[test]
+    fn kv_reset_preserves_finite_invariant_without_realloc_or_touching_future_pages() {
+        use crate::config::QwenArch;
+        use strassen::{SmArch, engine::Engine};
+
+        let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1 << 20).unwrap();
+        let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
+        cfg.head_dim = 32;
+        for attn in &mut cfg.layer_attention {
+            if let LayerAttentionKind::FullAttention { head_dim, .. } = attn { *head_dim = 32; }
+        }
+        let owner = 0;
+
+        for kv_dtype in [KvDType::F16, KvDType::Bf16, KvDType::Q8_0, KvDType::Q4_0, KvDType::Fp8E4m3] {
+            let mut kv = DeviceKvCache::allocate(&ctx, KvCachePlan::from_config(&cfg, kv_dtype, 512, 2, 1).unwrap()).unwrap();
+            let (fp_before, anchors_before) = (kv.va_fingerprint(), kv.layer_va_anchors(owner));
+            let slot = kv.plan().slot_for_layer(owner).unwrap().clone();
+            let kv_dim = slot.num_kv_heads * slot.head_dim;
+
+            for pos in 0..20 {
+                let row = vec![(pos as f32 + 1.0) * 0.25; kv_dim];
+                kv.scatter_kv_token(&ctx, owner, pos, &row, &row).unwrap();
+            }
+            kv.update_seq_len(&ctx, 20).unwrap();
+
+            // Inject raw NaN bit patterns into row 15 (simulating dirty/recycled NaN rows, #5046).
+            let nan_bytes: Vec<u8> = match kv_dtype {
+                KvDType::F16 => (0..slot.head_dim).flat_map(|_| 0x7E00u16.to_le_bytes()).collect(),
+                KvDType::Bf16 => (0..slot.head_dim).flat_map(|_| 0x7FC0u16.to_le_bytes()).collect(),
+                KvDType::Fp8E4m3 => vec![0x7Fu8; slot.head_dim],
+                KvDType::Q8_0 => (0..slot.head_dim / 32).flat_map(|_| { let mut b = [1u8; 34]; b[..2].copy_from_slice(&0x7E00u16.to_le_bytes()); b }).collect(),
+                KvDType::Q4_0 => (0..slot.head_dim / 32).flat_map(|_| { let mut b = [0x99u8; 18]; b[..2].copy_from_slice(&0x7E00u16.to_le_bytes()); b }).collect(),
+            };
+            let nan_host = Tensor::from_host_bytes(nan_bytes, [1, 1, 1, slot.row_storage_elems], kv_dtype.storage_dtype()).unwrap();
+            let sentinel_host = Tensor::from_host_bytes(
+                kv_dtype.encode_f32_row(&vec![1.5_f32; slot.head_dim]).unwrap(),
+                [1, 1, 1, slot.row_storage_elems], kv_dtype.storage_dtype(),
+            ).unwrap();
+            {
+                let (k_buf, v_buf) = kv.layer_kv_mut(owner).unwrap();
+                for h in 0..slot.num_kv_heads {
+                    copy_into(&ctx, &nan_host, &mut k_buf.narrow(0, 0, 1).unwrap().narrow(1, h, 1).unwrap().narrow(2, 15, 1).unwrap()).unwrap();
+                    copy_into(&ctx, &nan_host, &mut v_buf.narrow(0, 0, 1).unwrap().narrow(1, h, 1).unwrap().narrow(2, 15, 1).unwrap()).unwrap();
+                }
+                // Sentinel in unused future page (row 300 >= dirty_rows=20) proves reset/scrub never touches future pages.
+                copy_into(&ctx, &sentinel_host, &mut k_buf.narrow(0, 0, 1).unwrap().narrow(1, 0, 1).unwrap().narrow(2, 300, 1).unwrap()).unwrap();
+                copy_into(&ctx, &sentinel_host, &mut v_buf.narrow(0, 0, 1).unwrap().narrow(1, 0, 1).unwrap().narrow(2, 300, 1).unwrap()).unwrap();
+            }
+            assert!(kv.read_kv_f32(&ctx, owner, 15).unwrap().1.iter().any(|v| v.is_nan()));
+
+            kv.reset(&ctx).unwrap();
+            assert_eq!((kv.va_fingerprint(), kv.layer_va_anchors(owner), kv.seq_len(), kv.stale_rows(), kv.last_scrubbed_rows()),
+                (fp_before, anchors_before, 0, 20, 0));
+
+            // Next turn writes 5 rows -> lazily zeros ONLY [5..20), clearing NaN at row 15 while preserving future row 300.
+            for pos in 0..5 {
+                let row = vec![-0.5_f32 * (pos as f32 + 1.0); kv_dim];
+                kv.scatter_kv_token(&ctx, owner, pos, &row, &row).unwrap();
+            }
+            kv.update_seq_len(&ctx, 5).unwrap();
+            assert_eq!((kv.va_fingerprint(), kv.stale_rows(), kv.last_scrubbed_rows()), (fp_before, 0, 15));
+            for pos in 5..KV_CAPACITY_ALIGN {
+                let (k, v) = kv.read_kv_f32(&ctx, owner, pos).unwrap();
+                assert!(k.iter().chain(&v).all(|&x| x == 0.0 && x.is_finite()), "{kv_dtype:?} row {pos} non-zero/non-finite");
+            }
+            let (k300, v300) = kv.read_kv_f32(&ctx, owner, 300).unwrap();
+            assert!(k300[..slot.head_dim].iter().all(|&x| x != 0.0) && v300[..slot.head_dim].iter().all(|&x| x != 0.0));
+
+            // Overwriting >= stale_rows scrubs 0 rows.
+            kv.reset(&ctx).unwrap();
+            kv.update_seq_len(&ctx, 30).unwrap();
+            assert_eq!((kv.stale_rows(), kv.last_scrubbed_rows()), (0, 0));
+        }
+
+        // Sliding-window ring slot clamps stale_rows cleanly to physical_capacity.
+        let mut swa_cfg = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+        for attn in &mut swa_cfg.layer_attention {
+            if let LayerAttentionKind::FullAttention { sliding_window: Some(w), .. } = attn { *w = 128; }
+        }
+        let mut swa_kv = DeviceKvCache::allocate(&ctx, KvCachePlan::from_config(&swa_cfg, KvDType::F16, 512, 2, 1).unwrap()).unwrap();
+        let swa_cap = swa_kv.plan().slot_for_layer(0).unwrap().physical_capacity;
+        swa_kv.update_seq_len(&ctx, swa_cap + 16).unwrap();
+        swa_kv.reset(&ctx).unwrap();
+        swa_kv.update_seq_len(&ctx, 8).unwrap();
+        assert_eq!(swa_kv.stale_rows(), 0);
+        for pos in 8..swa_cap {
+            let (k, v) = swa_kv.read_kv_f32(&ctx, 0, pos).unwrap();
+            assert!(k.iter().chain(&v).all(|&x| x == 0.0 && x.is_finite()));
         }
     }
 }

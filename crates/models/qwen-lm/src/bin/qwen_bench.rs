@@ -125,6 +125,7 @@ struct DecodeReport {
     device: String,
     memory_regime: String,
     prefill_tok_s: f64,
+    session_init_ms: f64,
     ttft_ms: f64,
     decode_tok_s: f64,
     decode_ms_per_tok: f64,
@@ -162,6 +163,7 @@ struct DecodeReport {
 struct ContextDecodeGate {
     #[serde(flatten)]
     measurement: ContextProof,
+    session_init_ms: f64,
     prefill_ms: f64,
     first_token: u32,
     prompt_text: Option<String>,
@@ -1956,6 +1958,23 @@ fn decoder_for(
     Ok(decoder)
 }
 
+/// Initial scratch reservation (16 MiB, grows on demand in 2 MiB VMM increments).
+const INITIAL_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+
+fn begin_prefill_ctx(engine: &Arc<Engine>, decode_ctx: &mut StepCtx) -> Result<StepCtx> {
+    if engine.is_cuda() {
+        decode_ctx.release_idle_run_leases()?;
+        engine.release_ephemeral_buffers();
+    }
+    StepCtx::with_engine(Arc::clone(engine), INITIAL_SCRATCH_BYTES)
+}
+
+fn finish_prefill_ctx(engine: &Arc<Engine>, prefill_ctx: StepCtx, decode_ctx: &mut StepCtx) {
+    drop(prefill_ctx);
+    let _ = engine.trim_device_graph_mempool();
+    decode_ctx.begin_step();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_graph(
     ctx: &mut StepCtx, model: &QwenLmModel, bank: Option<&GgmlWeightBank>,
@@ -1970,8 +1989,11 @@ fn verify_graph(
     let mut graph = QwenDecodeSession::new(
         ctx, model, "verify-graph", 102, mode, kv_dtype, capacity, grammar, true,
     )?;
-    let mut left = eager.prefill_prompt(ctx, model, bank, prompt)?;
-    let mut right = graph.prefill_prompt(ctx, model, bank, prompt)?;
+    let engine = Arc::clone(ctx.engine());
+    let prefill_ctx = begin_prefill_ctx(&engine, ctx)?;
+    let mut left = eager.prefill_prompt(&prefill_ctx, model, bank, prompt)?;
+    let mut right = graph.prefill_prompt(&prefill_ctx, model, bank, prompt)?;
+    finish_prefill_ctx(&engine, prefill_ctx, ctx);
     let mut diff = LogitDiff::default();
     diff.compare(&left, &right, model.config.vocab_size)?;
     let mut result = GraphVerification::default();
@@ -2016,8 +2038,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         .or_else(|| args.vram_cap_mib.map(|m| (m as f64) / 1024.0));
     let (engine, device_label) =
         build_engine(effective_vram_gib, args.force_cpu, args.sidecar.as_deref())?;
-    let scratch_bytes = 64 * 1024 * 1024;
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), INITIAL_SCRATCH_BYTES)?;
     engine.sync_compute()?;
     let load = Instant::now();
     let bundle = load_model_bundle_with_options(
@@ -2105,20 +2126,31 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
     } else {
         None
     };
+    if verification.is_some() && engine.is_cuda() {
+        ctx.release_idle_run_leases()?;
+        engine.release_ephemeral_buffers();
+        let _ = engine.release_cudnn_scratch();
+    }
+    engine.sync_compute()?;
+    let init_start = Instant::now();
+    let mut session = QwenDecodeSession::new(
+        &ctx, &bundle.model, "bench-main", 1, mode, args.kv_dtype, max_seq_len,
+        grammar.clone(), args.graph && streamed_runtime.is_none(),
+    )?;
+    session.warm_nextn(&bundle.model, bank_ref)?;
+    engine.sync_compute()?;
+    let session_init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
     let params = SamplingParams::default();
-    let mut run = |limit: usize, measured: bool| -> Result<_> {
-        engine.sync_compute()?;
+    let mut run = |ctx: &mut StepCtx, session: &mut QwenDecodeSession, limit: usize, measured: bool| -> Result<_> {
         mtp_decoder.reset_stats();
         if let Some(rt) = &mut streamed_runtime { rt.reset_stats(false); }
         let samples = if measured { VramSamples::start(&engine)? } else { None };
+        let prefill_ctx = begin_prefill_ctx(&engine, ctx)?;
+        engine.sync_compute()?;
         let request = stream::NativeProbe::start(&prompt_tokens, limit).map_err(Error::Io)?;
-        let mut session = QwenDecodeSession::new(
-            &ctx, &bundle.model, "bench-main", 1, mode, args.kv_dtype, max_seq_len,
-            grammar.clone(), args.graph && streamed_runtime.is_none(),
-        )?;
         let prefill = Instant::now();
         let mut logits = session.prefill_prompt_with_regime(
-            &ctx, &bundle.model, bank_ref, &request.prompt,
+            &prefill_ctx, &bundle.model, bank_ref, &request.prompt,
             bank_ref.and_then(GgmlWeightBank::host_ple), streamed_runtime.as_mut(),
         )?;
         engine.sync_compute()?;
@@ -2129,37 +2161,38 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
                 .transpose().map_err(|e| Error::Runtime(e.to_string()))?;
             Ok(sample_canonical(values, mask.as_ref(), &state.penalty_histogram, &[], params, state.pos_c))
         };
-        let mut anchor = sample(&mut session, &logits)?;
+        let mut anchor = sample(session, &logits)?;
         let mut generated = vec![anchor];
         let ttft_ms = request.emit(anchor).map_err(Error::Io)?.as_secs_f64() * 1000.0;
+        finish_prefill_ctx(&engine, prefill_ctx, ctx);
         let start = Instant::now();
         while generated.len() < limit && Some(anchor) != eos {
             let (committed, stop, next_token) = if let Some(rt) = &mut streamed_runtime {
                 let (step, next) = session.step_streamed_token(
-                    &mut ctx, &bundle.model, bank_ref, rt, anchor, eos,
+                    ctx, &bundle.model, bank_ref, rt, anchor, eos,
                 )?;
                 logits = next;
                 (vec![step.committed_token], step.hit_eos, None)
             } else if mtp_decoder.is_enabled() && grammar.is_none()
                 && params == SamplingParams::greedy() && engine.is_cuda()
-                && strassen::nn::has_ggml_ops(&ctx) && let Some(bank) = bank_ref
+                && strassen::nn::has_ggml_ops(ctx) && let Some(bank) = bank_ref
             {
                 let (step, next) = mtp_decoder.step_greedy(
-                    &mut ctx, &mut session, &bundle.model, bank, anchor, eos,
+                    ctx, session, &bundle.model, bank, anchor, eos,
                 )?;
                 (step.committed_tokens, step.hit_eos, Some(next))
             } else if mtp_decoder.is_enabled() {
                 let (step, next) = mtp_decoder.step_from_logits(
-                    &mut ctx, &mut session, &bundle.model, bank_ref, &logits, params, eos, None,
+                    ctx, session, &bundle.model, bank_ref, &logits, params, eos, None,
                 )?;
                 logits = next;
                 (step.committed_tokens, step.hit_eos, None)
             } else if session.can_use_device_greedy_argmax(params) {
-                let (step, tok) = session.step_greedy_token(&mut ctx, &bundle.model, bank_ref, anchor, eos)?;
+                let (step, tok) = session.step_greedy_token(ctx, &bundle.model, bank_ref, anchor, eos)?;
                 (step.committed_tokens, step.hit_eos, Some(tok))
             } else {
                 let (step, next) = session.step_from_logits(
-                    &mut ctx, &bundle.model, bank_ref, &logits, params, eos, None,
+                    ctx, &bundle.model, bank_ref, &logits, params, eos, None,
                 )?;
                 logits = next;
                 (step.committed_tokens, step.hit_eos, None)
@@ -2171,20 +2204,21 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
             if stop || generated.len() == limit { break; }
             anchor = match next_token {
                 Some(tok) => tok,
-                None => sample(&mut session, &logits)?,
+                None => sample(session, &logits)?,
             };
             generated.push(anchor);
         }
         engine.sync_compute()?;
         let seconds = start.elapsed().as_secs_f64().max(1e-9);
         let peak = VramSamples::finish(samples, &engine)?;
-        Ok((session, generated, prefill_tok_s, ttft_ms, seconds, peak))
+        Ok((generated, prefill_tok_s, ttft_ms, seconds, peak))
     };
     if args.warmup > 0 {
-        drop(run(args.warmup.saturating_add(1), false)?);
+        let _ = run(&mut ctx, &mut session, args.warmup.saturating_add(1), false)?;
+        session.reset(&ctx, &bundle.model, grammar.clone())?;
     }
-    let (mut session, generated, prefill_tok_s, ttft_ms, decode_s, peak_vram_mib) =
-        run(args.max_tokens, true)?;
+    let (generated, prefill_tok_s, ttft_ms, decode_s, peak_vram_mib) =
+        run(&mut ctx, &mut session, args.max_tokens, true)?;
     let measured = generated.len().saturating_sub(1) as f64;
     let decode_tok_s = measured / decode_s;
     let decode_ms_per_tok = if measured == 0.0 { 0.0 } else { 1000.0 * decode_s / measured };
@@ -2235,6 +2269,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         device: device_label,
         memory_regime: memory_regime.as_str().to_owned(),
         prefill_tok_s,
+        session_init_ms,
         ttft_ms,
         decode_tok_s,
         decode_ms_per_tok,
@@ -2293,18 +2328,62 @@ fn measure_context_decode_gate(
         Ok(cozytensors::sha256::hex(&cozytensors::sha256::digest(&ids)))
     };
     // Verification sessions have dropped before measuring a single user's decode.
-    let samples = VramSamples::start(engine)?;
+    if engine.is_cuda() {
+        ctx.release_idle_run_leases()?;
+        engine.release_ephemeral_buffers();
+        let _ = engine.release_cudnn_scratch();
+    }
     engine.sync_compute()?;
-    let request = stream::NativeProbe::start(&prompt, args.max_tokens).map_err(Error::Io)?;
+    let samples = VramSamples::start(engine)?;
+    let init_start = Instant::now();
     let mut sess = QwenDecodeSession::new(
         ctx, model, "qualify-ctx", 303, decoder.recommended_step_mode(), args.kv_dtype,
         capacity, None, true,
     )?;
+    sess.warm_nextn(model, bank)?;
+    let params = SamplingParams::greedy();
+    let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
+    // Warm KV/decode buffers and CUDA graphs ONCE per context length using a short prefix, then
+    // reset KV position to 0 so `NativeProbe::start` measures warm-session streamed TTFT
+    // (matching `llama-server` slot reuse) while reporting `session_init_ms` separately.
+    let step_once = |ctx: &mut StepCtx, sess: &mut QwenDecodeSession, decoder: &mut MtpSpeculativeDecoder,
+                     tok: &mut u32, logits: &mut Vec<f32>| -> Result<(Vec<u32>, usize, GraphRunOutcome)> {
+        if decoder.is_enabled() && cuda && let Some(weights) = bank {
+            let (step, next) = decoder.step_greedy(ctx, sess, model, weights, *tok, None)?;
+            *tok = next;
+            Ok((step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome))
+        } else if decoder.is_enabled() {
+            let (step, next) = decoder.step_from_logits(ctx, sess, model, bank, logits, params, None, None)?;
+            *logits = next;
+            *tok = sample_canonical(logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c);
+            Ok((step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome))
+        } else {
+            let (step, next) = sess.step_greedy_token(ctx, model, bank, *tok, None)?;
+            *tok = next;
+            Ok((step.committed_tokens, 1, step.graph_outcome.step_outcome))
+        }
+    };
+    {
+        let warm_prefill_ctx = begin_prefill_ctx(engine, ctx)?;
+        let mut warm_logits = sess.prefill_prompt(&warm_prefill_ctx, model, bank, &prompt[..prompt.len().min(8)])?;
+        finish_prefill_ctx(engine, warm_prefill_ctx, ctx);
+        let mut warm_tok = sample_canonical(
+            &warm_logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
+        );
+        for _ in 0..args.warmup.max(4) {
+            let _ = step_once(ctx, &mut sess, decoder, &mut warm_tok, &mut warm_logits)?;
+        }
+        sess.reset(ctx, model, None)?;
+        decoder.reset_stats();
+    }
+    let prefill_ctx = begin_prefill_ctx(engine, ctx)?;
+    engine.sync_compute()?;
+    let session_init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
+    let request = stream::NativeProbe::start(&prompt, args.max_tokens).map_err(Error::Io)?;
     let prefill = Instant::now();
-    let mut logits = sess.prefill_prompt(ctx, model, bank, &request.prompt)?;
+    let mut logits = sess.prefill_prompt(&prefill_ctx, model, bank, &request.prompt)?;
     engine.sync_compute()?;
     let pre_s = prefill.elapsed().as_secs_f64().max(1e-9);
-    let params = SamplingParams::greedy();
     let mut tok = sample_canonical(
         &logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
     );
@@ -2313,31 +2392,12 @@ fn measure_context_decode_gate(
     let mut generated = Vec::with_capacity(args.max_tokens);
     generated.push(tok);
     let ttft = request.emit(tok).map_err(Error::Io)?;
+    finish_prefill_ctx(engine, prefill_ctx, ctx);
     let mut timed = GraphVerification::default();
-    let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
     let start = Instant::now();
     while generated.len() < args.max_tokens {
         let anchor = tok;
-        let (committed, width, outcome) = if decoder.is_enabled() && cuda
-            && let Some(weights) = bank
-        {
-            let (step, next) = decoder.step_greedy(ctx, &mut sess, model, weights, anchor, None)?;
-            tok = next;
-            (step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome)
-        } else if decoder.is_enabled() {
-            let (step, next) = decoder.step_from_logits(
-                ctx, &mut sess, model, bank, &logits, params, None, None,
-            )?;
-            logits = next;
-            tok = sample_canonical(
-                &logits, None, &sess.session.decode.penalty_histogram, &[], params, sess.session.decode.pos_c,
-            );
-            (step.committed_tokens, step.drafts_proposed + 1, step.graph_outcome.step_outcome)
-        } else {
-            let (step, next) = sess.step_greedy_token(ctx, model, bank, tok, None)?;
-            tok = next;
-            (step.committed_tokens, 1, step.graph_outcome.step_outcome)
-        };
+        let (committed, width, outcome) = step_once(ctx, &mut sess, decoder, &mut tok, &mut logits)?;
         if committed.first() != Some(&anchor) {
             return Err(Error::Runtime("committed anchor differed from emitted token".into()));
         }
@@ -2372,7 +2432,7 @@ fn measure_context_decode_gate(
             graph_max_abs_diff: verify.max_abs_diff,
             graph_mean_abs_diff: verify.mean_abs_diff,
         },
-        first_token: generated[0], prefill_ms: pre_s * 1000.0, decode_tokens,
+        first_token: generated[0], session_init_ms, prefill_ms: pre_s * 1000.0, decode_tokens,
         prompt_text: tokenizer.map(|t| t.decode(&prompt, false)),
         passed,
     })
@@ -2384,8 +2444,7 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
     let budget = args.vram_cap_mib.map(|m| m as f64 / 1024.0).into_iter()
         .chain(args.gpu_vram_gib).reduce(f64::min);
     let (engine, device_label) = build_engine(budget, args.force_cpu, args.sidecar.as_deref())?;
-    let scratch_bytes = 64 * 1024 * 1024;
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), scratch_bytes)?;
+    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), INITIAL_SCRATCH_BYTES)?;
     let previous = args.swap_from.as_deref().map(|path| load_model_bundle(&engine, &ctx, path)).transpose()?;
     engine.sync_compute()?;
     let swap = previous.as_ref().map(|_| Instant::now());
@@ -2522,12 +2581,14 @@ fn run_qualify(args: &QualifyArgs) -> Result<QualifyReport> {
         )?;
         let fallback_mem = bank_ref.map_or(0, GgmlWeightBank::total_device_bytes)
             + lsess.kv_cache.plan().total_payload_bytes
-            + scratch_bytes;
+            + INITIAL_SCRATCH_BYTES;
+        let prefill_ctx = begin_prefill_ctx(&engine, &mut ctx)?;
         engine.sync_compute()?;
         let t0 = Instant::now();
-        let l_logits = lsess.prefill_prompt(&ctx, &bundle.model, bank_ref, &ltoks)?;
+        let l_logits = lsess.prefill_prompt(&prefill_ctx, &bundle.model, bank_ref, &ltoks)?;
         engine.sync_compute()?;
         let pre_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        finish_prefill_ctx(&engine, prefill_ctx, &mut ctx);
         let mut nt = sample_canonical(
             &l_logits,
             None,
@@ -3235,6 +3296,7 @@ mod tests {
             "quant",
             "device",
             "prefill_tok_s",
+            "session_init_ms",
             "ttft_ms",
             "decode_tok_s",
             "decode_ms_per_tok",
@@ -3697,6 +3759,8 @@ mod tests {
         assert!(!rep.ctx_1k.passed && !rep.ctx_16k.passed);
         assert_eq!(rep.ctx_1k.measurement.graph_replays_by_width.get(&3), Some(&0));
         assert!(rep.ctx_1k.measurement.ttft_ms > rep.ctx_1k.prefill_ms);
+        assert!(rep.ctx_1k.session_init_ms.is_finite() && rep.ctx_1k.session_init_ms > 0.0);
+        assert!(rep.ctx_16k.session_init_ms.is_finite() && rep.ctx_16k.session_init_ms > 0.0);
         assert_eq!(rep.ctx_1k.decode_tokens, 3);
         assert_eq!(rep.ctx_1k.measurement.generated_tokens, 4);
         assert_eq!(rep.ctx_1k.measurement.generated_ids_sha256.len(), 64);
@@ -3834,16 +3898,23 @@ mod tests {
 
     #[test]
     fn round3_warmup_preserves_first_tokens() {
-        for steps in [0, 2] {
-            let Command::Decode(mut args) = parse_args(&s(&[
-                "decode", "--model", "synthetic:qwen3", "--max-tokens", "4",
-                "--warmup", "0", "--cpu",
-            ])).unwrap() else { panic!() };
-            args.mtp_draft = steps;
-            let cold = run_decode(&args).unwrap();
-            args.warmup = 3;
-            let warm = run_decode(&args).unwrap();
-            assert_eq!(warm.output_text, cold.output_text);
+        for model in ["synthetic:qwen3", "synthetic:qwen35"] {
+            for steps in [0, 2] {
+                let Command::Decode(mut args) = parse_args(&s(&[
+                    "decode", "--model", model, "--max-tokens", "4", "--warmup", "0", "--cpu",
+                ])).unwrap() else { panic!() };
+                args.mtp_draft = steps;
+                let cold = run_decode(&args).unwrap();
+                args.warmup = 3;
+                let warm = run_decode(&args).unwrap();
+                assert_eq!(warm.output_text, cold.output_text);
+                for rep in [&cold, &warm] {
+                    assert!(rep.ttft_ms.is_finite() && rep.ttft_ms > 0.0);
+                    assert!(rep.session_init_ms.is_finite() && rep.session_init_ms > 0.0);
+                }
+                let json = serde_json::to_value(&warm).unwrap();
+                assert!(json.get("ttft_ms").is_some() && json.get("session_init_ms").is_some());
+            }
         }
     }
 }
