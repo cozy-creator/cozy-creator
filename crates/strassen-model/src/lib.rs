@@ -24,6 +24,15 @@ pub mod prepare;
 pub mod preview;
 pub mod text_encoder;
 pub mod weights;
+pub mod adapters;
+pub use crate::adapters::{AdapterStackCache, load_peft_lora_from_checkpoint};
+pub use crate::text_encoder::{ChatTemplate, encode_text_bf16};
+pub use crate::weights::{open_component_loader, load_checkpoint_tokenizer};
+pub mod session;
+pub mod vram;
+
+pub use crate::session::{GraphSessionState, VmmDenoiseSession};
+pub use crate::vram::run_vae_with_oom_retry;
 
 pub use crate::ctx::{
     BoundReferenceRecord, EmittedImage, EmittedSidecar, EmittedVideo, InvokeMeta, LocalRunHarness,
