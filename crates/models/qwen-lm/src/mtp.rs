@@ -13,6 +13,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -46,8 +47,6 @@ pub enum MtpDisableReason {
     DisabledForStreamedExperts,
     /// Checkpoint contains no `mtp.*` / `nextn.*` projection tensors.
     NoMtpWeightsInCheckpoint,
-    /// The upstream draft block consumes the full hyper-connection residual.
-    UnsupportedQwen4HyperConnections,
 }
 
 /// Optional single-layer MLP refinement inside checkpoints carrying `mtp.layers.0.mlp.*`.
@@ -83,32 +82,55 @@ pub struct MtpWeights {
 }
 
 impl MtpWeights {
-    /// Inspect `bank` for canonical `mtp.*` tensors and load them into [`MtpWeights`].
+    /// Inspect `bank` for canonical `mtp.*` / `nextn.*` tensors and load them into [`MtpWeights`].
     ///
     /// Gracefully returns `Ok(None)` when the checkpoint does not contain an MTP head.
     pub fn try_load_from_bank(
         model: &QwenLmModel,
         bank: &GgmlWeightBank,
     ) -> Result<Option<Self>> {
-        // b13235 qwen4exp.cpp:595-688 needs HC-wide residuals, per-stream
-        // projections, attention, MoE and a separate draft KV/indexer cache.
-        if matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
-            return Ok(None);
-        }
+        Self::try_load_from_banks(model, bank, None)
+    }
+
+    /// Inspect `target_bank` (and optional separate `--mtp-only` `draft_bank`) for canonical
+    /// `mtp.*` / `nextn.*` tensors and load them into [`MtpWeights`].
+    pub fn try_load_from_banks(
+        model: &QwenLmModel,
+        target_bank: &GgmlWeightBank,
+        draft_bank: Option<&GgmlWeightBank>,
+    ) -> Result<Option<Self>> {
         let d = model.config.hidden_size;
+        let carry_dim = model.config.mtp_carry_dim();
         let eps = model.config.rms_norm_eps;
         let zero_center = model.config.zero_centered_rmsnorm;
 
+        let source_bank = draft_bank.unwrap_or(target_bank);
+        let has_any_mtp_key = source_bank
+            .keys()
+            .any(|k| k.split('.').any(|seg| matches!(seg, "mtp" | "nextn")));
+        if !has_any_mtp_key {
+            return Ok(None);
+        }
+
         let trained = crate::cuda_decode::nextn::supported(&model.config);
         let suffix = format!("model.layers.{}.nextn", model.config.num_hidden_layers);
-        if trained {
-            if model.config.mtp.is_none() {
-                return Ok(None);
-            }
-            crate::cuda_decode::nextn::NextnBlock::load(model, bank)?;
-        }
+        let loaded_nextn = if trained {
+            Some(crate::cuda_decode::nextn::NextnBlock::load_from_banks(
+                model,
+                target_bank,
+                draft_bank,
+            )?)
+        } else {
+            None
+        };
+        let lookup_bank = loaded_nextn
+            .as_ref()
+            .map(|h| &h.bank)
+            .or(draft_bank)
+            .unwrap_or(target_bank);
         let fc = format!("{suffix}.eh_proj.weight");
         let fc_candidates = [
+            "nextn.eh_proj.weight",
             fc.as_str(),
             "mtp.fc.weight",
             "mtp.layers.0.fc.weight",
@@ -118,12 +140,12 @@ impl MtpWeights {
         let mut loaded_keys = Vec::new();
 
         for cand in fc_candidates {
-            if bank.get_ggml_matrix(cand, d, 2 * d)?.is_some() {
+            if lookup_bank.get_ggml_matrix(cand, d, 2 * d)?.is_some() {
                 found_fc = Some((cand.to_string(), None, true));
                 loaded_keys.push(cand.to_string());
                 break;
             }
-            if let Some(t) = bank.get_plain_matrix(cand, d, 2 * d)? {
+            if let Some(t) = lookup_bank.get_plain_matrix(cand, d, 2 * d)? {
                 found_fc = Some((cand.to_string(), Some(t.clone()), false));
                 loaded_keys.push(cand.to_string());
                 break;
@@ -134,10 +156,10 @@ impl MtpWeights {
             return Ok(None);
         };
 
-        let load_norm = |keys: &[&str], loaded: &mut Vec<String>| -> Option<Tensor> {
+        let load_norm = |keys: &[&str], expected_len: usize, loaded: &mut Vec<String>| -> Option<Tensor> {
             for &k in keys {
-                if let Some(entry) = bank.get(k)
-                    && entry.tensor.numel() == d
+                if let Some(entry) = lookup_bank.get(k)
+                    && entry.tensor.numel() == expected_len
                 {
                     loaded.push(k.to_string());
                     return Some(entry.tensor.clone());
@@ -148,32 +170,39 @@ impl MtpWeights {
 
         let pre_fc_norm_embedding = load_norm(
             &[
+                "nextn.enorm.weight",
                 &format!("{suffix}.enorm.weight"),
                 "mtp.pre_fc_norm_embedding.weight",
                 "mtp.enorm.weight",
                 "mtp.layers.0.enorm.weight",
             ],
+            d,
             &mut loaded_keys,
         );
         let pre_fc_norm_hidden = load_norm(
             &[
+                "nextn.hnorm.weight",
                 &format!("{suffix}.hnorm.weight"),
                 "mtp.pre_fc_norm_hidden.weight",
                 "mtp.hnorm.weight",
                 "mtp.layers.0.hnorm.weight",
             ],
+            carry_dim,
             &mut loaded_keys,
         );
         let post_norm = load_norm(
             &[
+                "nextn.hc_head_norm.weight",
+                "nextn.shared_head_norm.weight",
                 "mtp.norm.weight",
                 "mtp.shared_head.norm.weight",
                 "mtp.layers.0.shared_head.norm.weight",
             ],
+            carry_dim,
             &mut loaded_keys,
         );
 
-        let refinement_block = Self::try_load_refinement_block(bank, d, &mut loaded_keys)?;
+        let refinement_block = Self::try_load_refinement_block(lookup_bank, d, &mut loaded_keys)?;
 
         Ok(Some(Self {
             hidden_size: d,
@@ -297,11 +326,8 @@ impl MtpWeights {
         if k == 0 || model.config.vocab_size == 0 {
             return Ok(Vec::new());
         }
-        if matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
-            return Err(Error::Unsupported("Qwen4Exp requires an HC-aware draft block".into()));
-        }
         if crate::cuda_decode::nextn::supported(&model.config) {
-            return Err(Error::Unsupported("Qwen3.5 NextN requires session KV".into()));
+            return Err(Error::Unsupported("NextN requires session draft KV/indexer state".into()));
         }
         let d = self.hidden_size;
         let vocab = model.config.vocab_size;
@@ -636,18 +662,31 @@ pub struct MtpSpeculativeDecoder {
     active_steps: usize,
     memory_regime: MemoryRegime,
     weights: Option<MtpWeights>,
+    draft_bank: Option<Arc<GgmlWeightBank>>,
     disabled_reason: Option<MtpDisableReason>,
     allow_synthetic_carry_fallback: bool,
     stats: MtpStats,
 }
 
 impl MtpSpeculativeDecoder {
-    /// Create a decoder by inspecting `bank` for real `mtp.*` weights and enforcing `cr-421`
-    /// memory-regime rules (auto-disables under [`MemoryRegime::StreamedExperts`] and when `mtp.*`
-    /// weights are absent).
+    /// Create a decoder by inspecting `bank` for real `mtp.*` / `nextn.*` weights and enforcing
+    /// `cr-421` memory-regime rules (auto-disables under [`MemoryRegime::StreamedExperts`] and
+    /// when MTP weights are absent).
     pub fn new(
         model: &QwenLmModel,
         bank: Option<&GgmlWeightBank>,
+        requested_steps: usize,
+        memory_regime: MemoryRegime,
+    ) -> Result<Self> {
+        Self::new_with_draft(model, bank, None, requested_steps, memory_regime)
+    }
+
+    /// Create a decoder inspecting `target_bank` and an optional separate `--mtp-only` `draft_bank`
+    /// (e.g. a standalone Q4_K_M draft GGUF for Qwen4Exp).
+    pub fn new_with_draft(
+        model: &QwenLmModel,
+        target_bank: Option<&GgmlWeightBank>,
+        draft_bank: Option<Arc<GgmlWeightBank>>,
         requested_steps: usize,
         memory_regime: MemoryRegime,
     ) -> Result<Self> {
@@ -662,6 +701,7 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: None,
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::RequestedZeroSteps),
                 allow_synthetic_carry_fallback: false,
                 stats: MtpStats::default(),
@@ -673,19 +713,18 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: None,
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::DisabledForStreamedExperts),
                 allow_synthetic_carry_fallback: false,
                 stats: MtpStats::default(),
             });
         }
-        let weights = match bank {
-            Some(b) => MtpWeights::try_load_from_bank(model, b)?,
+        let weights = match target_bank {
+            Some(b) => MtpWeights::try_load_from_banks(model, b, draft_bank.as_deref())?,
             None => None,
         };
         let (active_steps, disabled_reason) = if weights.is_some() {
             (requested_steps, None)
-        } else if bank.is_some() && matches!(model.config.arch, crate::config::QwenArch::Qwen4Exp) {
-            (0, Some(MtpDisableReason::UnsupportedQwen4HyperConnections))
         } else {
             (0, Some(MtpDisableReason::NoMtpWeightsInCheckpoint))
         };
@@ -694,10 +733,17 @@ impl MtpSpeculativeDecoder {
             active_steps,
             memory_regime,
             weights,
+            draft_bank,
             disabled_reason,
             allow_synthetic_carry_fallback: false,
             stats: MtpStats::default(),
         })
+    }
+
+    /// Borrow the optional separate `--mtp-only` draft bank attached to this decoder.
+    #[inline]
+    pub fn draft_bank(&self) -> Option<&GgmlWeightBank> {
+        self.draft_bank.as_deref()
     }
 
     /// Create a decoder with explicitly constructed [`MtpWeights`] (still enforces `cr-421`
@@ -718,6 +764,7 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: Some(weights),
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::RequestedZeroSteps),
                 allow_synthetic_carry_fallback: false,
                 stats: MtpStats::default(),
@@ -729,6 +776,7 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: Some(weights),
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::DisabledForStreamedExperts),
                 allow_synthetic_carry_fallback: false,
                 stats: MtpStats::default(),
@@ -739,6 +787,7 @@ impl MtpSpeculativeDecoder {
             active_steps: requested_steps,
             memory_regime,
             weights: Some(weights),
+            draft_bank: None,
             disabled_reason: None,
             allow_synthetic_carry_fallback: false,
             stats: MtpStats::default(),
@@ -763,6 +812,7 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: None,
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::RequestedZeroSteps),
                 allow_synthetic_carry_fallback: true,
                 stats: MtpStats::default(),
@@ -774,6 +824,7 @@ impl MtpSpeculativeDecoder {
                 active_steps: 0,
                 memory_regime,
                 weights: None,
+                draft_bank: None,
                 disabled_reason: Some(MtpDisableReason::DisabledForStreamedExperts),
                 allow_synthetic_carry_fallback: true,
                 stats: MtpStats::default(),
@@ -784,6 +835,7 @@ impl MtpSpeculativeDecoder {
             active_steps: requested_steps,
             memory_regime,
             weights: None,
+            draft_bank: None,
             disabled_reason: None,
             allow_synthetic_carry_fallback: true,
             stats: MtpStats::default(),
@@ -928,7 +980,11 @@ impl MtpSpeculativeDecoder {
         let mut proposer = if enabled && self.weights.is_some()
             && crate::cuda_decode::nextn::supported(&model.config)
         {
-            Some(session.proposer(model, bank.ok_or_else(|| Error::Weights("NextN weight bank missing".into()))?)?)
+            Some(session.proposer_with_draft(
+                model,
+                bank.ok_or_else(|| Error::Weights("NextN weight bank missing".into()))?,
+                self.draft_bank.as_deref(),
+            )?)
         } else {
             None
         };
@@ -976,6 +1032,9 @@ impl MtpSpeculativeDecoder {
         req: &MtpGenerateRequest,
     ) -> Result<MtpGenerationReport> {
         self.reset_stats();
+        if self.is_enabled() && crate::cuda_decode::nextn::supported(&model.config) {
+            session.warm_nextn_with_draft(model, bank, self.draft_bank.as_deref())?;
+        }
         let mut cur_logits = session.prefill_prompt(ctx, model, bank, prompt_tokens)?;
         let mut anchor = if self.is_enabled() && req.sampling == SamplingParams::greedy()
             && req.draft_override.is_none() && session.session.decode.grammar.is_none()

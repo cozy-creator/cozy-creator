@@ -26,6 +26,9 @@ pub struct GdnSpec {
     pub value_head_dim: usize,
     pub conv_kernel_size: usize,
     pub rms_norm_eps: f32,
+    /// `true` for Qwen4Exp (`RMSNorm(o) * sigmoid(z)`, `qwen4exp.cpp:723-733`),
+    /// `false` for Qwen3.5/3.6 (`RMSNorm(o) * silu(z)`).
+    pub use_sigmoid_output_gate: bool,
 }
 
 impl GdnSpec {
@@ -254,7 +257,7 @@ impl GatedDeltaNetLayer {
                 dv,
             );
 
-            // 4. Per-head gated RMSNorm: `RMSNorm(o_h) * silu(z_h)`.
+            // 4. Per-head gated RMSNorm: `RMSNorm(o_h) * sigmoid(z_h)` (Qwen4Exp) or `silu(z_h)` (Qwen3.5).
             for local_t in 0..c_len {
                 let t = chunk_start + local_t;
                 for h in 0..hv {
@@ -269,7 +272,12 @@ impl GatedDeltaNetLayer {
                     let dst = &mut raw_out[t * val_dim + h * dv..t * val_dim + (h + 1) * dv];
                     for d_i in 0..dv {
                         let normed = o_h[d_i] * inv_rms * norm_w[d_i];
-                        dst[d_i] = normed * silu_f32(z_h[d_i]);
+                        let g_z = if self.spec.use_sigmoid_output_gate {
+                            sigmoid_f32(z_h[d_i])
+                        } else {
+                            silu_f32(z_h[d_i])
+                        };
+                        dst[d_i] = normed * g_z;
                     }
                 }
             }

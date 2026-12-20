@@ -672,6 +672,7 @@ impl StreamedExpertPlan {
                 crate::config::LayerAttentionKind::QsaSparseAttention {
                     head_dim,
                     num_kv_heads,
+                    indexer_num_heads,
                     indexer_dim,
                     ..
                 } => {
@@ -679,7 +680,8 @@ impl StreamedExpertPlan {
                     let q_dim = cfg.num_attention_heads * head_dim * q_mult;
                     let kv_dim = 2 * num_kv_heads * head_dim;
                     let o_dim = cfg.num_attention_heads * head_dim;
-                    backbone_elems += d * (q_dim + kv_dim + o_dim + 2 * indexer_dim);
+                    let idx_elems = d * (indexer_num_heads * indexer_dim + indexer_dim);
+                    backbone_elems += d * (q_dim + kv_dim + o_dim) + idx_elems;
                 }
                 crate::config::LayerAttentionKind::GatedDeltaNet {
                     num_k_heads,
@@ -718,6 +720,14 @@ impl StreamedExpertPlan {
             }
         }
 
+        if cfg.has_hyper_connections() {
+            let hc = cfg.hyper_connection_count;
+            let hc_lr = cfg.hyper_connection_low_rank;
+            let hc_dim = hc * d;
+            // Per layer: `hc_attn` + `hc_ffn` (`down`, `inject`, `up`, `norm`), plus `output_hc`.
+            let per_hc_block = hc_dim * (2 * hc_lr + hc) + hc_dim;
+            backbone_elems += cfg.num_hidden_layers * 2 * per_hc_block + hc_dim * (2 * hc_lr) + hc_dim;
+        }
         let backbone_bytes = bytes_for_elems(backbone_elems);
         let ple_table_bytes = cfg
             .ple

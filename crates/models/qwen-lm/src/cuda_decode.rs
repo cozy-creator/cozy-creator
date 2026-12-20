@@ -37,14 +37,17 @@ use strassen::nn::{
     AttnSpec, GGML_MATRIX_ROW_PADDING, GGML_MMVQ_MAX_BATCH_SIZE, GgmlFattnVecConfig, GgmlGdnConfig,
     GgmlGluOp, GgmlMmvqFusion, GgmlRopeMode, GgmlRopeParams, GgmlSsmConvConfig,
     GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, Linear, RMSNorm, RopeLayout, UlyssesMode,
-    UnaryOp, add_in_place, argmax_f32_into, cat, contiguous, copy_into, embedding_lookup,
-    gdn_decay_gate, gelu_tanh, ggml_add_rms_norm_q8_1_into, ggml_fattn_vec_graph,
-    ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq,
-    ggml_mmvq_glu_rows_into, ggml_mmvq_into, ggml_moe_mmq, ggml_moe_mmvq_into,
-    ggml_qsa_sparse_mask, ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into,
+    UnaryOp, add_in_place, argmax_f32_into, cat, contiguous, copy_into,
+    dilated_causal_conv1d_silu_f32, embedding_lookup, gdn_decay_gate, gelu_tanh,
+    ggml_add_rms_norm_q8_1_into, ggml_fattn_vec_graph,
+    ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_grouped_rms_norm_q8_1_into,
+    ggml_hc_post_add_into, ggml_hc_pre_gated, ggml_hc_pre_gated_into, ggml_kv_scatter,
+    ggml_lightning_indexer, ggml_mmq, ggml_mmvq_glu_rows_into, ggml_mmvq_into, ggml_moe_mmq,
+    ggml_moe_mmvq_into, ggml_qsa_build_mask_from_topk, ggml_qsa_scatter_and_pool_norm,
+    ggml_qsa_scatter_pooled, ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into,
     ggml_rope_mrope_in_place, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
     l2_normalize_rows_f32, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
-    moe_weighted_sum_f32, mul, ple_gather_conv_f32, scale_in_place, sigmoid_mul, silu,
+    moe_weighted_sum_f32, mul, ple_gate_value_f32, scale_in_place, sigmoid_mul, silu,
     swiglu_split, to_dtype, unary,
 };
 use strassen::tensor::{DType, StorageRef, Tensor};
@@ -60,11 +63,14 @@ use crate::kv_cache::{DeviceKvCache, KvCachePlan, KvDType};
 use crate::lora::LlmLoraSet;
 use crate::model::gemma4_ple::is_gemma4_audio_tensor_key;
 use crate::model::{
-    DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeMlpLayer, QsaAttentionLayer,
-    QwenLmModel, add_bias_2d_in_place, apply_layer_lora, apply_logit_softcapping,
-    apply_logit_softcapping_host, build_sliding_window_bias, inject_deepstack_in_place,
-    inject_vision_embeds_in_place, linear_forward_match_weight_dtype, mistral_attention_temp_scale,
-    next_rope_pos_after_prefill, rms_norm_match_weight_dtype,
+    DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, HcBlock, HcHead, MoeMlpLayer,
+    PleLayerProjection, QsaAttentionLayer, QwenLmModel, add_bias_2d_in_place, apply_layer_lora,
+    apply_logit_softcapping, apply_logit_softcapping_host, apply_qsa_rope_in_place,
+    build_sliding_window_bias, hc_combine_in_place, hc_head_mix_plain, hc_init_streams,
+    hc_mix_plain, hc_stream_mean, i32_slice_to_tensor, inject_deepstack_hc_in_place,
+    inject_deepstack_in_place, inject_vision_embeds_in_place, linear_forward_match_weight_dtype,
+    mistral_attention_temp_scale, next_rope_pos_after_prefill, qsa_argsort_descending_i32,
+    rms_norm_match_weight_dtype,
 };
 use crate::moe_stream::{
     HostPleDType, HostPleTable, MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertRuntime,
@@ -253,6 +259,7 @@ pub struct GgmlWeightBank {
     weights: BTreeMap<String, LoadedWeight>,
     projected_nextn: bool,
     host_ple: Option<HostPleTable>,
+    ple_scale: Option<f32>,
     layer_scalars: BTreeMap<usize, f32>,
 }
 
@@ -296,7 +303,22 @@ impl GgmlWeightBank {
             weights: BTreeMap::new(),
             projected_nextn: false,
             host_ple: None,
+            ple_scale: None,
             layer_scalars: BTreeMap::new(),
+        }
+    }
+
+    /// Optional PLE table scalar multiplier (`per_layer_token_embd.scale`), defaulting to `1.0`.
+    #[inline]
+    pub fn ple_scale(&self) -> f32 {
+        self.ple_scale.unwrap_or(1.0)
+    }
+
+    /// Record a parsed `per_layer_token_embd.scale` value (propagating into `host_ple` if present).
+    pub fn set_ple_scale(&mut self, scale: f32) {
+        self.ple_scale = Some(scale);
+        if let Some(ref mut hp) = self.host_ple {
+            hp.scale = scale;
         }
     }
 
@@ -826,11 +848,22 @@ impl GgmlWeightBank {
             if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && logical_shape.len() == 1
             {
                 logical_shape = vec![1, logical_shape[0]];
-            } else if canonical_key.ends_with(".linear_attn.conv1d.weight")
+            } else if (canonical_key.ends_with(".linear_attn.conv1d.weight")
+                || canonical_key.ends_with(".ple.conv1d.weight"))
                 && logical_shape.len() == 3
                 && logical_shape[1] == 1
             {
                 logical_shape = vec![logical_shape[0], logical_shape[2]];
+            } else if logical_shape.len() == 2
+                && (canonical_key.ends_with(".hc_attn.norm.weight")
+                    || canonical_key.ends_with(".hc_ffn.norm.weight")
+                    || canonical_key == "model.output_hc.norm.weight"
+                    || canonical_key.ends_with(".nextn.hc_head_norm.weight")
+                    || canonical_key.ends_with(".ple.norm_key.weight")
+                    || canonical_key.ends_with(".ple.norm_query.weight")
+                    || canonical_key.ends_with(".ple.norm_conv.weight"))
+            {
+                logical_shape = vec![logical_shape[0] * logical_shape[1]];
             } else if canonical_key.ends_with(".layer_scalar") && logical_shape.is_empty() {
                 logical_shape = vec![1];
             }
@@ -956,9 +989,7 @@ impl GgmlWeightBank {
                     {
                         let s = f32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
                         ple_scale = Some(s);
-                        if let Some(ref mut hp) = bank.host_ple {
-                            hp.scale = s;
-                        }
+                        bank.set_ple_scale(s);
                         continue;
                     }
 
@@ -1864,6 +1895,13 @@ pub struct DecodeGraphBuffers {
     pub d_hidden: Tensor,
     pub d_norm: Tensor,
     pub d_act_q8_1: Tensor,
+    /// Qwen4Exp Hyper-Connection wide residual `[batch_m, hc, d]` F32 (persists across layers;
+    /// MTP carry tap reads this BEFORE `output_hc`!).
+    pub d_res_hc: Option<Tensor>,
+    /// Qwen4Exp grouped RMSNorm output `[batch_m, hc, d]` F32.
+    pub d_hc_norm: Option<Tensor>,
+    /// Qwen4Exp Q8_1 buffer sized for `[batch_m, hc * d]` rows.
+    pub d_hc_act_q8_1: Option<Tensor>,
     pub d_logits: Tensor,
     /// Persistent greedy token IDs, one per verification row, written in the graph tail.
     pub d_argmax_id: Tensor,
@@ -1883,6 +1921,12 @@ pub struct DecodeGraphBuffers {
     pub d_qsa_pooled_keys: Vec<Tensor>,
     /// Reusable per-batch FP16 sparse causal attention mask (`Fp16 [1, batch_m, kv_capacity]`).
     pub d_qsa_mask_f16: Option<Tensor>,
+    /// Fixed-VA QSA decode scratch buffers (`qwen4exp.cpp` lightning indexer, zero `no_graph` escapes).
+    pub d_qsa_new_pool_scratch: Option<Tensor>,
+    pub d_qsa_new_pool_ids: Option<Tensor>,
+    pub d_qsa_new_pool_pos4: Option<Tensor>,
+    pub d_qsa_scores: Option<Tensor>,
+    pub d_qsa_topk_ids: Option<Tensor>,
     qsa_pool_sizes: Vec<usize>,
     // One fixed-VA pair per distinct window, independent of global KV geometry.
     ring_masks: BTreeMap<usize, (Tensor, Tensor)>,
@@ -1996,11 +2040,14 @@ impl DecodeGraphBuffers {
             })
             .max()
             .unwrap_or(0);
+        let hc_dim = cfg.mtp_carry_dim();
         let max_k = d
+            .max(hc_dim)
+            .max(cfg.hyper_connection_low_rank)
             .max(cfg.num_attention_heads * max_head_dim)
             .max(max_inter)
             .max(max_gdn_val)
-            .max(cfg.ple.as_ref().map_or(0, |p| p.embd_dim))
+            .max(cfg.ple.as_ref().map_or(0, |p| p.concat_dim().max(p.embd_dim)))
             .max(cfg.gemma4_ple_dim.unwrap_or(0));
 
         let n_seqs = kv_plan.n_seqs.max(1);
@@ -2015,6 +2062,16 @@ impl DecodeGraphBuffers {
         let d_seq_len = d_step_meta.narrow(0, batch_m * 6, n_seqs)?;
         let d_hidden = ctx.alloc_persistent([batch_m, d], DType::F32)?;
         let d_norm = ctx.alloc_persistent([batch_m, d], DType::F32)?;
+        let (d_res_hc, d_hc_norm, d_hc_act_q8_1) = if cfg.has_hyper_connections() {
+            let hc = cfg.hyper_connection_count;
+            (
+                Some(ctx.alloc_persistent_zeroed([batch_m, hc, d], DType::F32)?),
+                Some(ctx.alloc_persistent([batch_m, hc, d], DType::F32)?),
+                Some(ctx.alloc_persistent([batch_m * GgmlType::q8_1_row_bytes(hc_dim)], DType::U8)?),
+            )
+        } else {
+            (None, None, None)
+        };
         let moe_q8_bytes = cfg
             .layer_ffn
             .iter()
@@ -2189,21 +2246,26 @@ impl DecodeGraphBuffers {
                         pool_size,
                         ..
                     } => {
-                        let num_pools = kv_plan.kv_capacity.div_ceil(pool_size.max(1));
+                        let num_pools = (kv_plan.kv_capacity / pool_size.max(1)).max(1);
                         qsa_keys.push(
-                            ctx.alloc_persistent([kv_plan.kv_capacity, indexer_dim], DType::F32)?,
+                            ctx.alloc_persistent_zeroed(
+                                [kv_plan.kv_capacity, indexer_dim],
+                                DType::F32,
+                            )?,
                         );
-                        qsa_pools
-                            .push(ctx.alloc_persistent([num_pools, indexer_dim], DType::F32)?);
+                        qsa_pools.push(
+                            ctx.alloc_persistent_zeroed([num_pools, indexer_dim], DType::F32)?,
+                        );
                     }
                     LayerAttentionKind::FullAttention { .. } => {}
                 }
             }
             let (ple_hist, ple_hist_bk) = if let Some(ref ple) = cfg.ple {
                 let hist_w = ple.conv_kernel_size.saturating_sub(1) * ple.ngram_size.max(1);
+                let ple_ch = cfg.mtp_carry_dim();
                 if hist_w > 0 {
-                    let h0 = ctx.alloc_persistent([ple.embd_dim, hist_w], DType::F32)?;
-                    let h1 = ctx.alloc_persistent([ple.embd_dim, hist_w], DType::F32)?;
+                    let h0 = ctx.alloc_persistent_zeroed([ple_ch, hist_w], DType::F32)?;
+                    let h1 = ctx.alloc_persistent_zeroed([ple_ch, hist_w], DType::F32)?;
                     (Some(h0), Some(h1))
                 } else {
                     (None, None)
@@ -2216,10 +2278,34 @@ impl DecodeGraphBuffers {
             )
         };
 
-        let d_qsa_mask_f16 = if !d_qsa_key_caches.is_empty() {
-            Some(ctx.alloc_persistent([1, batch_m, kv_plan.kv_capacity], DType::Fp16)?)
+        let max_qsa_idx_dim = d_qsa_key_caches
+            .iter()
+            .filter_map(|t| t.dim(1).ok())
+            .max()
+            .unwrap_or(0);
+        let max_qsa_pools = d_qsa_pooled_keys
+            .iter()
+            .filter_map(|t| t.dim(0).ok())
+            .max()
+            .unwrap_or(0);
+        let (
+            d_qsa_mask_f16,
+            d_qsa_new_pool_scratch,
+            d_qsa_new_pool_ids,
+            d_qsa_new_pool_pos4,
+            d_qsa_scores,
+            d_qsa_topk_ids,
+        ) = if !d_qsa_key_caches.is_empty() {
+            (
+                Some(ctx.alloc_persistent([1, batch_m, kv_plan.kv_capacity], DType::Fp16)?),
+                Some(ctx.alloc_persistent([batch_m, max_qsa_idx_dim.max(1)], DType::F32)?),
+                Some(ctx.alloc_persistent([batch_m], DType::I32)?),
+                Some(ctx.alloc_persistent([4 * batch_m], DType::I32)?),
+                Some(ctx.alloc_persistent([batch_m, max_qsa_pools.max(1)], DType::F32)?),
+                Some(ctx.alloc_persistent([batch_m, max_qsa_pools.max(1)], DType::I32)?),
+            )
         } else {
-            None
+            (None, None, None, None, None, None)
         };
         let (d_ple_hash_rows, d_ple_staged_rows) = if let Some(ref ple) = cfg.ple {
             let nh = ple.num_heads.max(1);
@@ -2241,6 +2327,20 @@ impl DecodeGraphBuffers {
             &d_argmax_id,
         ] {
             fp = fnv_mix_u64(fp, persistent_id(t)?);
+        }
+        for opt in [
+            &d_res_hc,
+            &d_hc_norm,
+            &d_hc_act_q8_1,
+            &d_qsa_new_pool_scratch,
+            &d_qsa_new_pool_ids,
+            &d_qsa_new_pool_pos4,
+            &d_qsa_scores,
+            &d_qsa_topk_ids,
+        ] {
+            if let Some(t) = opt {
+                fp = fnv_mix_u64(fp, persistent_id(t)?);
+            }
         }
         if let Some(ref ws) = d_fattn_workspace {
             fp = fnv_mix_u64(fp, persistent_id(ws)?);
@@ -2325,6 +2425,9 @@ impl DecodeGraphBuffers {
             d_hidden,
             d_norm,
             d_act_q8_1,
+            d_res_hc,
+            d_hc_norm,
+            d_hc_act_q8_1,
             d_logits,
             d_argmax_id,
             d_fattn_workspace,
@@ -2340,6 +2443,11 @@ impl DecodeGraphBuffers {
             d_qsa_key_caches,
             d_qsa_pooled_keys,
             d_qsa_mask_f16,
+            d_qsa_new_pool_scratch,
+            d_qsa_new_pool_ids,
+            d_qsa_new_pool_pos4,
+            d_qsa_scores,
+            d_qsa_topk_ids,
             qsa_pool_sizes: cfg.layer_attention.iter().filter_map(|attn| match attn {
                 LayerAttentionKind::QsaSparseAttention { pool_size, .. } => Some((*pool_size).max(1)),
                 _ => None,
@@ -2363,6 +2471,8 @@ impl DecodeGraphBuffers {
             .d_gdn_states
             .iter_mut()
             .chain(&mut self.d_gdn_conv_states)
+            .chain(&mut self.d_qsa_key_caches)
+            .chain(&mut self.d_qsa_pooled_keys)
             .chain(&mut self.d_ple_conv_history)
         {
             zeros.resize(t.numel(), 0.0);
@@ -2808,10 +2918,24 @@ pub(crate) fn prefill_selected_cuda_with_vision_and_lora(
     vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>, capture: &mut LayerCapture,
 ) -> Result<Tensor> {
     let eff_lora = lora.or(model.lora.as_deref()).filter(|l| !l.is_empty());
-    prefill_cuda_impl_with_vision_lora(
+    let raw = prefill_cuda_impl_with_vision_lora(
         ctx, model, bank, token_ids, capture.depth, 0, Some(capture), None, None, None,
         None, None, None, None, None, None, vision, eff_lora,
-    )
+    )?;
+    if model.config.has_hyper_connections()
+        && let Some(ref ohc) = model.output_hc
+    {
+        return prefill_hc_head_mix_cuda(
+            ctx,
+            bank,
+            "model.output_hc",
+            ohc,
+            &raw,
+            model.config.rms_norm_eps,
+            model.config.zero_centered_rmsnorm,
+        );
+    }
+    Ok(raw)
 }
 
 /// CUDA GGML prompt prefill populating fixed-VA [`DeviceKvCache`], GDN recurrent/conv states,
@@ -2864,31 +2988,81 @@ fn prefill_into_device_kv_cuda(
         )?;
         let seq_len = token_ids.len();
         let d = model.config.hidden_size;
-        let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
-        let normed = rms_norm_match_weight_dtype(s, &model.final_norm, &last_row)?;
-        let last_h_f32 = s.to_host_f32(&to_dtype(s, &normed, DType::F32)?)?;
-        if kv_cache.plan().layers.len() > model.config.num_hidden_layers {
-            if start_pos != 0 {
-                return Err(Error::Config("NextN append requires target carry".into()));
-            }
-            let loaded_head;
-            let head = match nextn_head {
-                Some(head) => head,
-                None => {
-                    loaded_head = nextn::NextnBlock::load(model, bank)?;
-                    &loaded_head
-                }
-            };
-            head.ingest(
+        let (normed, last_h_f32) = if model.config.has_hyper_connections() {
+            let hc_dim = model.config.mtp_carry_dim();
+            let last_hc = contiguous(s, &last_h.narrow(0, seq_len - 1, 1)?)?;
+            // MTP carry tap reads `res_hc [hc * d]` BEFORE `output_hc_{norm,down,up}` (`qwen4exp.cpp:544`).
+            let carry_f32 = s.to_host_f32(&to_dtype(s, &last_hc.view([1, hc_dim])?, DType::F32)?)?;
+            let ohc = model.output_hc.as_ref().ok_or_else(|| {
+                Error::Config("HC model missing output_hc head".into())
+            })?;
+            let mixed = prefill_hc_head_mix_cuda(
                 s,
-                kv_cache,
-                0,
-                token_ids,
-                &vec![0.0; d],
-                &last_h,
-                Some(&model.final_norm),
-            )?;
-        }
+                bank,
+                "model.output_hc",
+                ohc,
+                &last_hc,
+                model.config.rms_norm_eps,
+                model.config.zero_centered_rmsnorm,
+            )?
+            .view([1, d])?;
+            if kv_cache.plan().layers.len() > model.config.num_hidden_layers
+                && (nextn_head.is_some() || model.config.mtp.is_some())
+            {
+                if start_pos != 0 {
+                    return Err(Error::Config("NextN append requires target carry".into()));
+                }
+                let loaded_head;
+                let head = match nextn_head {
+                    Some(head) => head,
+                    None => {
+                        loaded_head = nextn::NextnBlock::load(model, bank)?;
+                        &loaded_head
+                    }
+                };
+                head.ingest_with_qsa(
+                    s,
+                    kv_cache,
+                    Some(qsa_key_caches),
+                    Some(qsa_pooled_keys),
+                    0,
+                    token_ids,
+                    &vec![0.0; hc_dim],
+                    &last_h.view([seq_len, hc_dim])?,
+                    None,
+                )?;
+            }
+            (mixed, carry_f32)
+        } else {
+            let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
+            let normed = rms_norm_match_weight_dtype(s, &model.final_norm, &last_row)?;
+            let last_h_f32 = s.to_host_f32(&to_dtype(s, &normed, DType::F32)?)?;
+            if kv_cache.plan().layers.len() > model.config.num_hidden_layers
+                && (nextn_head.is_some() || model.config.mtp.is_some())
+            {
+                if start_pos != 0 {
+                    return Err(Error::Config("NextN append requires target carry".into()));
+                }
+                let loaded_head;
+                let head = match nextn_head {
+                    Some(head) => head,
+                    None => {
+                        loaded_head = nextn::NextnBlock::load(model, bank)?;
+                        &loaded_head
+                    }
+                };
+                head.ingest(
+                    s,
+                    kv_cache,
+                    0,
+                    token_ids,
+                    &vec![0.0; d],
+                    &last_h,
+                    Some(&model.final_norm),
+                )?;
+            }
+            (normed, last_h_f32)
+        };
         let mut logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj_with_lora(s, Some(bank), "lm_head.weight", lm_head, &normed, eff_lora)?
         } else if s.engine().is_cuda()
@@ -2966,10 +3140,11 @@ fn prefill_cuda_impl_with_vision_lora(
     let d = model.config.hidden_size;
     let n_layers = max_layers.min(model.layers.len());
     let lora = lora.filter(|l| !l.is_empty());
-    if start_pos != 0 || model.config.layer_attention.iter().take(n_layers)
-        .any(|a| matches!(a, LayerAttentionKind::QsaSparseAttention { .. }))
-    {
-        return Err(Error::Unsupported("past KV and QSA require incremental prefill".into()));
+    let has_hc = model.config.has_hyper_connections();
+    let eps = model.config.rms_norm_eps;
+    let add_one = model.config.zero_centered_rmsnorm;
+    if start_pos != 0 {
+        return Err(Error::Unsupported("past KV requires incremental prefill".into()));
     }
 
     // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`)
@@ -2981,6 +3156,11 @@ fn prefill_cuda_impl_with_vision_lora(
     if let Some(c) = capture.as_deref_mut() {
         c.record(ctx, 0, &h)?;
     }
+    let mut res_hc_opt: Option<Tensor> = if has_hc {
+        Some(hc_init_streams(ctx, &h, model.config.hyper_connection_count)?)
+    } else {
+        None
+    };
 
     // Optional Gemma-4 E2B Per-Layer Input precomputation (`[seq_len, L, d_ple]`).
     let gemma4_ple_inputs: Option<Tensor> = if let Some(ref gple) = model.gemma4_ple {
@@ -3005,41 +3185,33 @@ fn prefill_cuda_impl_with_vision_lora(
     let kv_pos_dev = ctx.from_host_i32(&kv_pos_data, [seq_len])?;
     let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
 
-    // Precompute PLE hash rows ONCE for the entire prompt if PLE is active; under
+    // Precompute exact 64-bit prime-multiplier PLE hash rows ONCE for the entire prompt; under
     // `MemoryRegime::HostPle`, deduplicate & upload ONLY the unique prompt rows to GPU!
-    let (ple_staged_table_dev, ple_hash_dev): (Option<Tensor>, Option<Tensor>) =
-        if let Some(ref ple_cfg) = model.config.ple {
-            let win = ple_window.cloned().unwrap_or_else(|| {
-                PleTokenWindow::new(
-                    ple_cfg.ngram_size,
-                    ple_cfg.num_heads,
-                    ple_cfg.table_rows,
-                    ple_cfg.eos_token_id,
-                    ple_cfg.image_token_id,
-                )
-            });
-            let rows = win.hash_candidates(token_ids);
-            if let Some(hp) = host_ple.or_else(|| bank.host_ple()) {
-                let (tbl, idx) = hp.stage_unique_for_prefill(ctx, &rows)?;
-                (Some(tbl), Some(idx))
-            } else {
-                let num_heads = ple_cfg.num_heads.max(1);
-                let mut flat = Vec::with_capacity(seq_len * num_heads);
-                for r in &rows {
-                    for &idx in r {
-                        flat.push(idx as i32);
-                    }
-                }
-                (None, Some(ctx.from_host_i32(&flat, [seq_len, num_heads])?))
-            }
+    let (ple_staged_table_dev, ple_hash_rows_host, ple_hash_dev): (
+        Option<Tensor>,
+        Option<Vec<Vec<usize>>>,
+        Option<Tensor>,
+    ) = if let Some(ref ple_cfg) = model.config.ple {
+        let win = ple_window
+            .cloned()
+            .unwrap_or_else(|| PleTokenWindow::from_ple_config(ple_cfg));
+        let rows = win.hash_candidates(token_ids);
+        if let Some(hp) = host_ple.or_else(|| bank.host_ple()) {
+            let (tbl, idx) = hp.stage_unique_for_prefill(ctx, &rows)?;
+            (Some(tbl), Some(rows), Some(idx))
         } else {
-            (None, None)
-        };
-    let last_ple_layer = model
-        .layers
-        .iter()
-        .take(n_layers)
-        .rposition(|l| l.ple_proj.is_some());
+            let num_heads = ple_cfg.num_heads.max(1);
+            let mut flat = Vec::with_capacity(seq_len * num_heads);
+            for r in &rows {
+                for &idx in r {
+                    flat.push(idx as i32);
+                }
+            }
+            (None, Some(rows), Some(ctx.from_host_i32(&flat, [seq_len, num_heads])?))
+        }
+    } else {
+        (None, None, None)
+    };
 
     // Identify Gemma4-style shared-KV source layers whose `(k_rot, v)` must survive across layers.
     let mut is_shared_kv_source = vec![false; n_layers];
@@ -3061,6 +3233,153 @@ fn prefill_cuda_impl_with_vision_lora(
         let prefix = format!("model.layers.{layer_idx}");
         let record_shared = is_shared_kv_source[layer_idx];
 
+        if let Some(ref mut res_hc) = res_hc_opt {
+            ctx.scope(|s| -> Result<()> {
+                // 1. PLE runs BEFORE `hc_attn` ONLY on `ple.layer_idx` (`qwen4exp.cpp:513`).
+                if let (Some(ple_cfg), Some(ple_proj), Some(hash_dev)) =
+                    (&model.config.ple, &layer.ple_proj, &ple_hash_dev)
+                {
+                    prefill_ple_hc_cuda(
+                        s,
+                        bank,
+                        &prefix,
+                        res_hc,
+                        ple_cfg,
+                        ple_staged_table_dev.as_ref(),
+                        model.ple_table.as_ref(),
+                        bank.ple_scale() * model.ple_scale,
+                        ple_proj,
+                        hash_dev,
+                        ple_hash_rows_host.as_deref(),
+                        ple_conv_history.as_deref_mut(),
+                        eps,
+                        add_one,
+                    )?;
+                }
+
+                // 2. Pre-attention HC mix -> Sequence mixing (GDN / QSA / Full) -> Post-block HC combine.
+                let hc_attn = layer.hc_attn.as_ref().ok_or_else(|| {
+                    Error::Config(format!("HC layer {layer_idx} missing hc_attn"))
+                })?;
+                let (x_norm, attn_inject) = prefill_hc_mix_cuda(
+                    s,
+                    bank,
+                    &format!("{prefix}.hc_attn"),
+                    hc_attn,
+                    res_hc,
+                    eps,
+                    add_one,
+                )?;
+                let x_2d = x_norm.view([seq_len, d])?;
+                let attn_out = match &layer.attention {
+                    DecoderAttention::Full(full) => prefill_full_attn_cuda(
+                        s,
+                        model,
+                        bank,
+                        layer_idx,
+                        full,
+                        &x_2d,
+                        &pos_dev,
+                        &kv_pos_dev,
+                        positions_3d,
+                        start_pos,
+                        kv_cache.as_deref_mut(),
+                        &mut shared_kv,
+                        record_shared,
+                        None,
+                        lora,
+                    )?,
+                    DecoderAttention::Qsa(qsa) => {
+                        let kc_opt = qsa_key_caches.as_deref_mut().and_then(|v| v.get_mut(qsa_idx));
+                        let pk_opt = qsa_pooled_keys.as_deref_mut().and_then(|v| v.get_mut(qsa_idx));
+                        qsa_idx += 1;
+                        prefill_qsa_attn_cuda(
+                            s,
+                            model,
+                            bank,
+                            layer_idx,
+                            qsa,
+                            &x_2d,
+                            &pos_dev,
+                            &kv_pos_dev,
+                            positions_3d,
+                            start_pos,
+                            kv_cache.as_deref_mut(),
+                            kc_opt,
+                            pk_opt,
+                            lora,
+                        )?
+                    }
+                    DecoderAttention::GatedDeltaNet(gdn) => {
+                        let s_opt = gdn_states.as_deref_mut().and_then(|v| v.get_mut(gdn_idx));
+                        let c_opt = gdn_conv_states.as_deref_mut().and_then(|v| v.get_mut(gdn_idx));
+                        gdn_idx += 1;
+                        prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt, lora)?
+                    }
+                };
+                hc_combine_in_place(s, res_hc, &attn_out, &attn_inject)?;
+
+                // 3. Pre-FFN HC mix -> Dense / MoE FFN -> Post-block HC combine.
+                let hc_ffn = layer.hc_ffn.as_ref().ok_or_else(|| {
+                    Error::Config(format!("HC layer {layer_idx} missing hc_ffn"))
+                })?;
+                let (x_ffn, ffn_inject) = prefill_hc_mix_cuda(
+                    s,
+                    bank,
+                    &format!("{prefix}.hc_ffn"),
+                    hc_ffn,
+                    res_hc,
+                    eps,
+                    add_one,
+                )?;
+                let ffn_out = match &layer.ffn {
+                    DecoderFfn::Dense(dense) => {
+                        let x_f2d = x_ffn.view([seq_len, d])?;
+                        let gate = prefill_linear_proj_with_lora(
+                            s, Some(bank), &format!("{prefix}.mlp.gate_proj.weight"),
+                            &dense.gate_proj, &x_f2d, lora,
+                        )?;
+                        let up = prefill_linear_proj_with_lora(
+                            s, Some(bank), &format!("{prefix}.mlp.up_proj.weight"),
+                            &dense.up_proj, &x_f2d, lora,
+                        )?;
+                        let act = if dense.use_geglu {
+                            mul(s, &gelu_tanh(s, &gate)?, &up)?
+                        } else {
+                            swiglu_split(s, &gate, &up)?
+                        };
+                        prefill_linear_proj_with_lora(
+                            s, Some(bank), &format!("{prefix}.mlp.down_proj.weight"),
+                            &dense.down_proj, &act, lora,
+                        )?
+                        .view([1, seq_len, d])?
+                    }
+                    DecoderFfn::Moe(moe) => {
+                        if let Some(rt) = streamed.as_deref_mut() {
+                            forward_moe_streamed_cuda_or_host(
+                                s, Some(bank), &prefix, layer_idx, moe, &x_ffn, seq_len, d, rt,
+                            )?
+                        } else {
+                            forward_moe_dense_or_ggml(s, Some(bank), &prefix, moe, &x_ffn, seq_len, d)?
+                        }
+                    }
+                };
+                hc_combine_in_place(s, res_hc, &ffn_out, &ffn_inject)
+            })?;
+            if let Some(vis) = vision
+                && let Some(ds_feat) = vis.deepstack_features.get(layer_idx)
+            {
+                inject_deepstack_hc_in_place(ctx, res_hc, &vis.image_pad_indices, ds_feat)?;
+            }
+            if let Some(c) = capture.as_deref_mut()
+                && c.wants(layer_idx + 1)
+            {
+                let mean = hc_stream_mean(ctx, res_hc)?;
+                c.record(ctx, layer_idx + 1, &mean)?;
+            }
+            continue;
+        }
+
         let run_layer = |s: &StepCtx,
                          h_buf: &mut Tensor,
                          kv_c: &mut Option<&mut DeviceKvCache>,
@@ -3074,6 +3393,29 @@ fn prefill_cuda_impl_with_vision_lora(
                          q_idx: &mut usize,
                          rt_opt: &mut Option<&mut StreamedExpertRuntime>|
          -> Result<()> {
+            // Non-HC PLE fallback (runs before attention on `ple.layer_idx` when hc == 1).
+            if let (Some(ple_cfg), Some(ple_proj), Some(hash_dev)) =
+                (&model.config.ple, &layer.ple_proj, &ple_hash_dev)
+            {
+                let mut h_hc1 = h_buf.view([seq_len, 1, d])?;
+                prefill_ple_hc_cuda(
+                    s,
+                    bank,
+                    &prefix,
+                    &mut h_hc1,
+                    ple_cfg,
+                    ple_staged_table_dev.as_ref(),
+                    model.ple_table.as_ref(),
+                    bank.ple_scale() * model.ple_scale,
+                    ple_proj,
+                    hash_dev,
+                    ple_hash_rows_host.as_deref(),
+                    ple_h.as_deref_mut(),
+                    eps,
+                    add_one,
+                )?;
+            }
+
             // The residual is the only attention output consumed by this
             // layer's FFN. Shared KV sources also publish tensors to later
             // layers and therefore must keep their outer lifetime.
@@ -3113,59 +3455,30 @@ fn prefill_cuda_impl_with_vision_lora(
                         lora,
                     )?,
                     DecoderAttention::Qsa(qsa) => {
-                        if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
-                            && *q_idx < kcs.len()
-                            && *q_idx < pks.len()
-                        {
-                            let sa = format!("{prefix}.self_attn");
-                            let ik_raw = prefill_linear_proj(
-                                s,
-                                Some(bank),
-                                &format!("{sa}.indexer_k_proj.weight"),
-                                &qsa.indexer_k_proj,
-                                &x_2d,
-                            )?;
-                            let ik_f32 = to_dtype(s, &ik_raw, DType::F32)?;
-                            let kv_cap = kcs[*q_idx].dim(0)?;
-                            ggml_qsa_sparse_mask(
-                                s,
-                                None,
-                                &ik_f32,
-                                kv_pos,
-                                &mut kcs[*q_idx],
-                                &mut pks[*q_idx],
-                                None,
-                                seq_len,
-                                qsa.indexer_dim,
-                                qsa.pool_size.max(1),
-                                qsa.top_k_blocks.max(1),
-                                kv_cap,
-                            )?;
-                        }
+                        let kc_opt = qsa_k.as_deref_mut().and_then(|v| v.get_mut(*q_idx));
+                        let pk_opt = qsa_p.as_deref_mut().and_then(|v| v.get_mut(*q_idx));
                         *q_idx += 1;
-                        prefill_full_attn_cuda(
+                        prefill_qsa_attn_cuda(
                             s,
                             model,
                             bank,
                             layer_idx,
-                            &qsa.full,
+                            qsa,
                             &x_2d,
                             pos_dev,
                             kv_pos,
                             positions_3d,
                             start_pos,
                             kv_c.as_deref_mut(),
-                            sh_kv,
-                            record_shared,
-                            None,
+                            kc_opt,
+                            pk_opt,
                             lora,
                         )?
                     }
                     DecoderAttention::GatedDeltaNet(gdn) => {
                         let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
                         let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
-                        let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt, lora)?;
-                        out
+                        prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt, lora)?
                     }
                 };
 
@@ -3201,70 +3514,6 @@ fn prefill_cuda_impl_with_vision_lora(
             }
             if matches!(&layer.attention, DecoderAttention::GatedDeltaNet(_)) {
                 *g_idx += 1;
-            }
-
-            // GPU-native Qwen4Exp PLE injection during prefill (supports both GPU-resident PLE and
-            // `MemoryRegime::HostPle` unique-row staged GPU tables with zero OOM!).
-            let ple_table_ref = ple_staged_table_dev
-                .as_ref()
-                .or_else(|| model.ple_table.as_ref().map(|t| t.as_tensor()));
-            if let (Some(ple_cfg), Some(ple_table), Some(ple_proj), Some(hash_dev)) = (
-                &model.config.ple,
-                ple_table_ref,
-                &layer.ple_proj,
-                &ple_hash_dev,
-            ) {
-                let d_ple = ple_cfg.embd_dim;
-                let is_last_ple = last_ple_layer == Some(layer_idx);
-                let mut conved = s.alloc([seq_len, d_ple], DType::F32)?;
-                if is_last_ple && let Some(hist_ref) = ple_h.as_deref_mut() {
-                    let mut next_hist = s.alloc_like(hist_ref)?;
-                    ple_gather_conv_f32(
-                        s,
-                        ple_table,
-                        hash_dev,
-                        ple_proj.conv_weight.as_tensor(),
-                        Some(hist_ref),
-                        &mut conved,
-                        Some(&mut next_hist),
-                        ple_cfg.conv_kernel_size,
-                        ple_cfg.ngram_size.max(1),
-                    )?;
-                    copy_into(s, &next_hist, hist_ref)?;
-                } else {
-                    ple_gather_conv_f32(
-                        s,
-                        ple_table,
-                        hash_dev,
-                        ple_proj.conv_weight.as_tensor(),
-                        ple_h.as_deref(),
-                        &mut conved,
-                        None,
-                        ple_cfg.conv_kernel_size,
-                        ple_cfg.ngram_size.max(1),
-                    )?;
-                }
-                let h_2d = h_buf.view([seq_len, d])?;
-                let gate_raw = prefill_linear_proj(
-                    s,
-                    Some(bank),
-                    &format!("{prefix}.ple.gate_proj.weight"),
-                    &ple_proj.gate_proj,
-                    &h_2d,
-                )?;
-                let gate_f32 = to_dtype(s, &gate_raw, DType::F32)?;
-                let gated_f32 = sigmoid_mul(s, &conved, &gate_f32)?;
-                let gated_in = to_dtype(s, &gated_f32, h_buf.dtype())?;
-                let ple_out = prefill_linear_proj(
-                    s,
-                    Some(bank),
-                    &format!("{prefix}.ple.out_proj.weight"),
-                    &ple_proj.out_proj,
-                    &gated_in,
-                )?
-                .view([1, seq_len, d])?;
-                let ple_cast = to_dtype(s, &ple_out, h_buf.dtype())?;
-                add_in_place(s, h_buf, &ple_cast)?;
             }
 
             // Dense and GPU-resident MoE FFNs have no cross-row dependencies; keep
@@ -3402,7 +3651,662 @@ fn prefill_cuda_impl_with_vision_lora(
         }
     }
 
-    Ok(h)
+    Ok(res_hc_opt.unwrap_or(h))
+}
+
+/// Prefill Hyper-Connection pre-block mixer supporting both GGML-quantized and plain weights
+/// (either merged `down_inject` or separate `down` + `inject`).
+#[allow(clippy::too_many_arguments)]
+fn prefill_hc_mix_cuda(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    hc_prefix: &str,
+    hc_block: &HcBlock,
+    res_hc: &Tensor,
+    eps: f32,
+    add_one: bool,
+) -> Result<(Tensor, Tensor)> {
+    let orig_dtype = res_hc.dtype();
+    let seq_len = res_hc.dim(0)?;
+    let hc = res_hc.dim(1)?;
+    let hidden = res_hc.dim(2)?;
+    let hc_dim = hc * hidden;
+    let hc_lr = hc_block.up.in_features;
+    let inv_hc = 1.0_f32 / (hc as f32);
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+
+    let x_f32 = if orig_dtype == DType::F32 {
+        res_hc.clone()
+    } else {
+        to_dtype(ctx, res_hc, DType::F32)?
+    };
+    let norm_w = bank
+        .get(&format!("{hc_prefix}.norm.weight"))
+        .map(|e| &e.tensor)
+        .unwrap_or_else(|| hc_block.norm.as_tensor());
+    let mut xn = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(ctx, &x_f32, Some(norm_w), eps, add_one, None, Some(&mut xn))?;
+    let xn_2d = xn.view([seq_len, hc_dim])?;
+
+    let di_key = format!("{hc_prefix}.down_inject.weight");
+    let (lo, inject) = if use_cuda_ggml
+        && let Some((di_u8, di_ty, _)) = bank.get_ggml_matrix(&di_key, hc_lr + hc, hc_dim)?
+    {
+        let mut lo_inj = ggml_mmq(ctx, di_u8, di_ty, &xn_2d, hc_lr + hc, hc_dim, None)?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else if let Some(di_plain) = bank.get_plain_matrix(&di_key, hc_lr + hc, hc_dim)? {
+        let mut lo_inj = strassen::nn::bmm_nt_f32(ctx, &xn_2d, &to_dtype(ctx, di_plain, DType::F32)?)?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else if let Some(ref di_lin) = hc_block.down_inject {
+        let mut lo_inj = to_dtype(
+            ctx,
+            &prefill_linear_proj(ctx, Some(bank), &di_key, di_lin, &xn_2d)?,
+            DType::F32,
+        )?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else {
+        let down_lin = hc_block
+            .down
+            .as_ref()
+            .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing down projection")))?;
+        let inj_lin = hc_block
+            .inject
+            .as_ref()
+            .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing inject projection")))?;
+        let mut lo = to_dtype(
+            ctx,
+            &prefill_linear_proj(
+                ctx,
+                Some(bank),
+                &format!("{hc_prefix}.down.weight"),
+                down_lin,
+                &xn_2d,
+            )?,
+            DType::F32,
+        )?;
+        scale_in_place(ctx, &mut lo, inv_hc)?;
+        let mut inj = to_dtype(
+            ctx,
+            &prefill_linear_proj(
+                ctx,
+                Some(bank),
+                &format!("{hc_prefix}.inject.weight"),
+                inj_lin,
+                &xn_2d,
+            )?,
+            DType::F32,
+        )?;
+        scale_in_place(ctx, &mut inj, inv_hc)?;
+        (lo, inj)
+    };
+
+    let lo_silu = silu(ctx, &lo)?;
+    let gate = to_dtype(
+        ctx,
+        &prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{hc_prefix}.up.weight"),
+            &hc_block.up,
+            &lo_silu,
+        )?,
+        DType::F32,
+    )?
+    .view([seq_len, hc, hidden])?;
+    let mixed_f32 = ggml_hc_pre_gated(ctx, &xn, &gate, inv_hc)?;
+    let mixed = if orig_dtype == DType::F32 {
+        mixed_f32
+    } else {
+        to_dtype(ctx, &mixed_f32, orig_dtype)?
+    };
+    Ok((mixed.view([1, seq_len, hidden])?, inject))
+}
+
+/// Prefill output Hyper-Connection head (`output_hc_{norm,down,up}`, no `inject`).
+fn prefill_hc_head_mix_cuda(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    head_prefix: &str,
+    head: &HcHead,
+    res_hc: &Tensor,
+    eps: f32,
+    add_one: bool,
+) -> Result<Tensor> {
+    let orig_dtype = res_hc.dtype();
+    let seq_len = res_hc.dim(0)?;
+    let hc = res_hc.dim(1)?;
+    let hidden = res_hc.dim(2)?;
+    let hc_dim = hc * hidden;
+    let inv_hc = 1.0_f32 / (hc as f32);
+
+    let x_f32 = if orig_dtype == DType::F32 {
+        res_hc.clone()
+    } else {
+        to_dtype(ctx, res_hc, DType::F32)?
+    };
+    let norm_w = bank
+        .get(&format!("{head_prefix}.norm.weight"))
+        .map(|e| &e.tensor)
+        .unwrap_or_else(|| head.norm.as_tensor());
+    let mut xn = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(ctx, &x_f32, Some(norm_w), eps, add_one, None, Some(&mut xn))?;
+    let xn_2d = xn.view([seq_len, hc_dim])?;
+    let mut lo = to_dtype(
+        ctx,
+        &prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{head_prefix}.down.weight"),
+            &head.down,
+            &xn_2d,
+        )?,
+        DType::F32,
+    )?;
+    scale_in_place(ctx, &mut lo, inv_hc)?;
+    let lo_silu = silu(ctx, &lo)?;
+    let gate = to_dtype(
+        ctx,
+        &prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{head_prefix}.up.weight"),
+            &head.up,
+            &lo_silu,
+        )?,
+        DType::F32,
+    )?
+    .view([seq_len, hc, hidden])?;
+    let mixed_f32 = ggml_hc_pre_gated(ctx, &xn, &gate, inv_hc)?;
+    let mixed = if orig_dtype == DType::F32 {
+        mixed_f32
+    } else {
+        to_dtype(ctx, &mixed_f32, orig_dtype)?
+    };
+    mixed.view([1, seq_len, hidden])
+}
+
+/// Faithful Qwen4Exp PLE prefill block (`qwen4exp.cpp:1540-1647`), executing BEFORE `hc_attn` on
+/// `ple.layer_idx` with concatenated heads, signed-sqrt dot gate, dilated causal Conv1d+SiLU,
+/// and `res_hc += gated + conv_out` (supporting both GPU-resident PLE and `HostPle`).
+#[allow(clippy::too_many_arguments)]
+fn prefill_ple_hc_cuda(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    layer_prefix: &str,
+    res_hc: &mut Tensor,
+    ple_cfg: &crate::config::PleConfig,
+    staged_table_dev: Option<&Tensor>,
+    resident_table: Option<&strassen::weights::WeightTensor>,
+    resident_scale: f32,
+    ple_proj: &PleLayerProjection,
+    hash_dev: &Tensor,
+    hash_rows_host: Option<&[Vec<usize>]>,
+    ple_conv_history: Option<&mut Tensor>,
+    eps: f32,
+    add_one: bool,
+) -> Result<()> {
+    let orig_dtype = res_hc.dtype();
+    let seq_len = res_hc.dim(0)?;
+    let hc = res_hc.dim(1)?;
+    let hidden = res_hc.dim(2)?;
+    let hc_dim = hc * hidden;
+    let n_heads = ple_cfg.num_heads.max(1);
+    let d_head = ple_cfg.embd_dim;
+    let concat_dim = n_heads * d_head;
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+
+    // 1. Gather `[seq_len * n_heads, d_head]` rows and CONCATENATE into `[seq_len, n_heads * d_head]`.
+    let emb_f32 = if let Some(staged_tbl) = staged_table_dev {
+        if use_cuda_ggml {
+            let flat_idx = hash_dev.view([seq_len * n_heads])?;
+            let mut gathered = ctx.alloc([seq_len * n_heads, d_head], DType::F32)?;
+            ggml_get_rows(ctx, staged_tbl, GgmlType::F32, &flat_idx, &mut gathered, d_head)?;
+            gathered.view([seq_len, concat_dim])?
+        } else {
+            let tbl_host = ctx.to_host_f32(staged_tbl)?;
+            let idx_bytes = ctx.to_host_bytes(hash_dev)?;
+            let mut out = vec![0.0_f32; seq_len * concat_dim];
+            for (slot, chunk) in idx_bytes.chunks_exact(4).enumerate().take(seq_len * n_heads) {
+                let row = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+                out[slot * d_head..(slot + 1) * d_head]
+                    .copy_from_slice(&tbl_host[row * d_head..(row + 1) * d_head]);
+            }
+            ctx.from_host_f32(&out, [seq_len, concat_dim])?
+        }
+    } else if let Some(res_wt) = resident_table {
+        let mut emb = if use_cuda_ggml && let Some(gt) = GgmlType::from_dtype(res_wt.dtype) {
+            let flat_idx = hash_dev.view([seq_len * n_heads])?;
+            let mut gathered = ctx.alloc([seq_len * n_heads, d_head], DType::F32)?;
+            ggml_get_rows(ctx, res_wt.as_tensor(), gt, &flat_idx, &mut gathered, d_head)?;
+            gathered.view([seq_len, concat_dim])?
+        } else {
+            let flat_ids: Vec<u32> = if let Some(rows) = hash_rows_host {
+                rows.iter().flat_map(|r| r.iter().map(|&v| v as u32)).collect()
+            } else {
+                let b = ctx.to_host_bytes(hash_dev)?;
+                b.chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                    .collect()
+            };
+            to_dtype(ctx, &embedding_lookup(ctx, res_wt, &flat_ids)?, DType::F32)?
+                .view([seq_len, concat_dim])?
+        };
+        if (resident_scale - 1.0_f32).abs() > 1e-7 {
+            scale_in_place(ctx, &mut emb, resident_scale)?;
+        }
+        emb
+    } else {
+        return Err(Error::Config("prefill_ple_hc_cuda: missing both HostPle and resident PLE table".into()));
+    };
+
+    // 2. Project key `[T, hc*d]` & value `[T, d]`, grouped RMSNorm on key & query (`res_hc`).
+    let key_raw = to_dtype(
+        ctx,
+        &prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{layer_prefix}.ple.key.weight"),
+            &ple_proj.key_proj,
+            &emb_f32,
+        )?,
+        DType::F32,
+    )?;
+    let value = to_dtype(
+        ctx,
+        &prefill_linear_proj(
+            ctx,
+            Some(bank),
+            &format!("{layer_prefix}.ple.value.weight"),
+            &ple_proj.value_proj,
+            &emb_f32,
+        )?,
+        DType::F32,
+    )?;
+    let mut key = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &key_raw.view([seq_len, hc, hidden])?,
+        Some(ple_proj.norm_key.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut key),
+    )?;
+    let x_f32 = if orig_dtype == DType::F32 {
+        res_hc.clone()
+    } else {
+        to_dtype(ctx, res_hc, DType::F32)?
+    };
+    let mut query = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &x_f32,
+        Some(ple_proj.norm_query.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut query),
+    )?;
+
+    // 3. Signed-sqrt per-stream dot gate -> grouped RMSNorm -> dilated causal Conv1d + SiLU.
+    let mut gated = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ple_gate_value_f32(ctx, &key, &query, &value, &mut gated)?;
+    let mut normed = ctx.alloc([seq_len, hc, hidden], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &gated,
+        Some(ple_proj.norm_conv.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut normed),
+    )?;
+    let conv_w_f32 = to_dtype(ctx, ple_proj.conv_weight.as_tensor(), DType::F32)?;
+    let mut conv_out = ctx.alloc([seq_len, hc_dim], DType::F32)?;
+    if let Some(hist_ref) = ple_conv_history {
+        let mut next_hist = ctx.alloc_like(hist_ref)?;
+        dilated_causal_conv1d_silu_f32(
+            ctx,
+            &normed.view([seq_len, hc_dim])?,
+            &conv_w_f32,
+            Some(hist_ref),
+            &mut conv_out,
+            Some(&mut next_hist),
+            ple_cfg.conv_kernel_size,
+            ple_cfg.ngram_size.max(1),
+        )?;
+        copy_into(ctx, &next_hist, hist_ref)?;
+    } else {
+        dilated_causal_conv1d_silu_f32(
+            ctx,
+            &normed.view([seq_len, hc_dim])?,
+            &conv_w_f32,
+            None,
+            &mut conv_out,
+            None,
+            ple_cfg.conv_kernel_size,
+            ple_cfg.ngram_size.max(1),
+        )?;
+    }
+    add_in_place(ctx, &mut gated, &conv_out.view([seq_len, hc, hidden])?)?;
+    let delta = if orig_dtype == DType::F32 {
+        gated
+    } else {
+        to_dtype(ctx, &gated, orig_dtype)?
+    };
+    add_in_place(ctx, res_hc, &delta)
+}
+
+/// Faithful Qwen4Exp bulk QSA sparse attention prefill (`qwen4exp.cpp:895-1214`):
+/// - Populates `qsa_key_cache` & `qsa_pooled_keys` via `ggml_qsa_scatter_and_pool_norm`, RoPE at
+///   `p * kpool`, and `ggml_qsa_scatter_pooled` on EVERY prefill (both fast-path & sparse!).
+/// - Fast-path dense causal SDPA for `[0..min(seq_len, (n_top_pool + 1) * kpool - 1))`.
+/// - Sparse tiled path (`TILE = 512`) using `ggml_lightning_indexer`, `ggml_argsort_f32`, and
+///   `ggml_qsa_build_mask_from_topk` (`n_tail = (pos + 1) % kpool`).
+#[allow(clippy::too_many_arguments)]
+fn prefill_qsa_attn_cuda(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    layer_idx: usize,
+    qsa: &QsaAttentionLayer,
+    x_2d: &Tensor,
+    pos_dev: &Tensor,
+    kv_pos_dev: &Tensor,
+    positions_3d: Option<&[Vec<i64>; 3]>,
+    _start_pos: usize,
+    mut kv_cache: Option<&mut DeviceKvCache>,
+    qsa_key_cache_dst: Option<&mut Tensor>,
+    qsa_pooled_keys_dst: Option<&mut Tensor>,
+    lora: Option<&LlmLoraSet>,
+) -> Result<Tensor> {
+    let seq_len = x_2d.dim(0)?;
+    let d = model.config.hidden_size;
+    let full = &qsa.full;
+    let sa = format!("model.layers.{layer_idx}.self_attn");
+    let q_out_dim = full.q_proj.out_features;
+    let kv_dim = full.num_kv_heads * full.head_dim;
+    let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    let eps = model.config.rms_norm_eps;
+    let add_one = model.config.zero_centered_rmsnorm;
+    let kpool = qsa.pool_size.max(1);
+    let n_top_pool = qsa.top_k_blocks.max(1);
+    let idx_dim = qsa.indexer_dim;
+    let n_idx_h = qsa.indexer_num_heads;
+    let idx_rotary_dim = full.rotary_dim.min(idx_dim) & !1;
+
+    // 1. Project Q, K, V (+ optional QKV/QK fusion), QK-norm, RoPE, and KV scatter.
+    let (q_raw, fused_kv_raw) = if use_cuda_ggml
+        && let Some((qkv_u8, qkv_type, _)) =
+            bank.get_ggml_matrix(&format!("{sa}.qkv_proj.weight"), q_out_dim + 2 * kv_dim, d)?
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 { to_dtype(ctx, x_2d, DType::Bf16)? } else { x_2d.clone() };
+        let qkv_f32 = ggml_mmq(ctx, qkv_u8, qkv_type, &x_mmq, q_out_dim + 2 * kv_dim, d, None)?;
+        let qkv = if x_2d.dtype() == DType::F32 { qkv_f32 } else { to_dtype(ctx, &qkv_f32, x_2d.dtype())? };
+        let (mut q_s, mut k_s, mut v_s) = (
+            contiguous(ctx, &qkv.narrow(1, 0, q_out_dim)?)?,
+            contiguous(ctx, &qkv.narrow(1, q_out_dim, kv_dim)?)?,
+            contiguous(ctx, &qkv.narrow(1, q_out_dim + kv_dim, kv_dim)?)?,
+        );
+        if let Some(l) = lora {
+            l.apply_delta(ctx, &format!("{sa}.q_proj.weight"), x_2d, &mut q_s)?;
+            l.apply_delta(ctx, &format!("{sa}.k_proj.weight"), x_2d, &mut k_s)?;
+            l.apply_delta(ctx, &format!("{sa}.v_proj.weight"), x_2d, &mut v_s)?;
+        }
+        (q_s, Some((k_s, v_s)))
+    } else if use_cuda_ggml
+        && let Some((qk_u8, qk_type, _)) =
+            bank.get_ggml_matrix(&format!("{sa}.qk_proj.weight"), q_out_dim + kv_dim, d)?
+        && let Some(vp) = full.v_proj.as_ref()
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 { to_dtype(ctx, x_2d, DType::Bf16)? } else { x_2d.clone() };
+        let qk_f32 = ggml_mmq(ctx, qk_u8, qk_type, &x_mmq, q_out_dim + kv_dim, d, None)?;
+        let qk = if x_2d.dtype() == DType::F32 { qk_f32 } else { to_dtype(ctx, &qk_f32, x_2d.dtype())? };
+        let (mut q_s, mut k_s) = (
+            contiguous(ctx, &qk.narrow(1, 0, q_out_dim)?)?,
+            contiguous(ctx, &qk.narrow(1, q_out_dim, kv_dim)?)?,
+        );
+        if let Some(l) = lora {
+            l.apply_delta(ctx, &format!("{sa}.q_proj.weight"), x_2d, &mut q_s)?;
+            l.apply_delta(ctx, &format!("{sa}.k_proj.weight"), x_2d, &mut k_s)?;
+        }
+        let v_s = prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d, lora)?;
+        (q_s, Some((k_s, v_s)))
+    } else {
+        (
+            prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.q_proj.weight"), &full.q_proj, x_2d, lora)?,
+            None,
+        )
+    };
+    let (mut q, attn_gate) = if full.output_gated {
+        let qg = q_raw.view([seq_len, full.num_heads, full.head_dim * 2])?;
+        (
+            contiguous(ctx, &qg.narrow(2, 0, full.head_dim)?)?.view([1, seq_len, full.num_heads, full.head_dim])?,
+            Some(contiguous(ctx, &qg.narrow(2, full.head_dim, full.head_dim)?)?.view([1, seq_len, full.num_heads * full.head_dim])?),
+        )
+    } else {
+        (q_raw.view([1, seq_len, full.num_heads, full.head_dim])?, None)
+    };
+    if let Some(ref qn) = full.q_norm {
+        q = rms_norm_match_weight_dtype(ctx, qn, &q)?;
+    }
+    let (k_raw, v_raw) = if let Some(kv_pair) = fused_kv_raw {
+        kv_pair
+    } else {
+        let kp = full.k_proj.as_ref().ok_or_else(|| Error::Config(format!("QSA layer {layer_idx} missing k_proj")))?;
+        let vp = full.v_proj.as_ref().ok_or_else(|| Error::Config(format!("QSA layer {layer_idx} missing v_proj")))?;
+        (
+            prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.k_proj.weight"), kp, x_2d, lora)?,
+            prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d, lora)?,
+        )
+    };
+    let mut k = k_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?;
+    let v = v_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?;
+    if let Some(ref kn) = full.k_norm {
+        k = rms_norm_match_weight_dtype(ctx, kn, &k)?;
+    }
+
+    let rope_mode = rope_mode_for_model(&model.config);
+    let mut q_rot = contiguous(ctx, &q)?;
+    let mut k_rot = contiguous(ctx, &k)?;
+    if use_cuda_ggml {
+        let mut rq = GgmlRopeParams::contiguous(
+            rope_mode, full.head_dim, full.num_heads, seq_len, 1, full.rotary_dim,
+            model.config.max_position_embeddings, full.rope_theta as f32,
+        );
+        rq.sections = [model.config.mrope_section[0] as i32, model.config.mrope_section[1] as i32, model.config.mrope_section[2] as i32, 0];
+        rq.inplace = true;
+        ggml_rope_mrope_in_place(ctx, &mut q_rot, pos_dev, None, &rq)?;
+        let mut rk = GgmlRopeParams::contiguous(
+            rope_mode, full.head_dim, full.num_kv_heads, seq_len, 1, full.rotary_dim,
+            model.config.max_position_embeddings, full.rope_theta as f32,
+        );
+        rk.sections = rq.sections;
+        rk.inplace = true;
+        ggml_rope_mrope_in_place(ctx, &mut k_rot, pos_dev, None, &rk)?;
+    } else {
+        let layout = if model.config.rope_is_neox { RopeLayout::SplitHalf } else { RopeLayout::Interleaved };
+        let rt = build_layer_rope_table_with_layout(
+            ctx, seq_len, full.head_dim, full.rotary_dim, full.rope_theta, false,
+            model.config.mrope_layout, model.config.mrope_section, positions_3d, layout,
+        )?;
+        rt.apply_qk_in_place(ctx, &mut q_rot, &mut k_rot, None, None)?;
+    }
+    if let Some(ref mut kv) = kv_cache
+        && let Some(slot_spec) = kv.plan().slot_for_layer(layer_idx).cloned()
+    {
+        let kv_dtype = kv.kv_dtype();
+        let k_f32 = to_dtype(ctx, &k_rot, DType::F32)?;
+        let v_f32 = to_dtype(ctx, &v, DType::F32)?;
+        let (k_cache, v_cache) = kv.layer_kv_mut(layer_idx)?;
+        ggml_kv_scatter(
+            ctx, &k_f32, &v_f32, kv_pos_dev, k_cache, v_cache, kv_dtype.ggml_type(),
+            1, seq_len, full.num_kv_heads, full.head_dim, slot_spec.physical_capacity, false,
+        )?;
+    }
+
+    // 2. Always populate raw indexer K cache & pooled normalized+RoPE keys (`p * kpool`).
+    let ik_raw = to_dtype(
+        ctx,
+        &prefill_linear_proj(ctx, Some(bank), &format!("{sa}.indexer_k_proj.weight"), &qsa.indexer_k_proj, x_2d)?,
+        DType::F32,
+    )?;
+    let mut temp_kc;
+    let key_cache_ref = match qsa_key_cache_dst {
+        Some(kc) => kc,
+        None => {
+            temp_kc = ctx.alloc([seq_len, idx_dim], DType::F32)?;
+            &mut temp_kc
+        }
+    };
+    let n_complete_pools = seq_len / kpool;
+    let mut temp_pk;
+    let pooled_keys_ref = match qsa_pooled_keys_dst {
+        Some(pk) => pk,
+        None => {
+            temp_pk = ctx.alloc([n_complete_pools.max(1), idx_dim], DType::F32)?;
+            &mut temp_pk
+        }
+    };
+    let mut new_pool_scratch = ctx.alloc([seq_len, idx_dim], DType::F32)?;
+    let mut new_pool_ids = ctx.alloc([seq_len], DType::I32)?;
+    let mut new_pool_pos4 = ctx.alloc([4 * seq_len], DType::I32)?;
+    ggml_qsa_scatter_and_pool_norm(
+        ctx,
+        &ik_raw,
+        kv_pos_dev,
+        qsa.indexer_k_norm.weight.as_ref().map(|w| w.as_tensor()),
+        eps,
+        add_one,
+        key_cache_ref,
+        &mut new_pool_scratch,
+        &mut new_pool_ids,
+        &mut new_pool_pos4,
+        kpool,
+    )?;
+    if n_complete_pools > 0 {
+        apply_qsa_rope_in_place(
+            ctx,
+            &mut new_pool_scratch.view([seq_len, 1, idx_dim])?,
+            &new_pool_pos4,
+            None,
+            &model.config,
+            idx_dim,
+            1,
+            idx_rotary_dim,
+            full.rope_theta,
+        )?;
+        ggml_qsa_scatter_pooled(ctx, &new_pool_scratch, &new_pool_ids, pooled_keys_ref)?;
+    }
+
+    // 3. Fast-path dense causal prefix `[0..dense_prefix)` + sparse tiles (`TILE = 512`) beyond.
+    let run_sdpa = |q_t: &Tensor, k_t: &Tensor, v_t: &Tensor, causal: bool, bias: Option<&Tensor>| -> Result<Tensor> {
+        let mut spec = AttnSpec::new()
+            .with_layer(layer_idx)
+            .with_causal(causal)
+            .with_ulysses(UlyssesMode::Disabled);
+        if let Some(b) = bias {
+            spec = spec.with_row_bias(b);
+        }
+        if ctx.engine().is_cuda() && q_t.dtype() == DType::F32 {
+            let out_bf16 = full.attn.forward(
+                ctx,
+                &to_dtype(ctx, q_t, DType::Bf16)?,
+                &to_dtype(ctx, k_t, DType::Bf16)?,
+                &to_dtype(ctx, v_t, DType::Bf16)?,
+                spec,
+            )?;
+            to_dtype(ctx, &out_bf16, x_2d.dtype())
+        } else {
+            full.attn.forward(ctx, q_t, k_t, v_t, spec)
+        }
+    };
+
+    let dense_prefix = seq_len.min((n_top_pool + 1).saturating_mul(kpool).saturating_sub(1));
+    let attn = if dense_prefix >= seq_len {
+        run_sdpa(&q_rot, &k_rot, &v, true, None)?
+    } else {
+        let iq_raw = to_dtype(
+            ctx,
+            &prefill_linear_proj(ctx, Some(bank), &format!("{sa}.indexer_q_proj.weight"), &qsa.indexer_q_proj, x_2d)?,
+            DType::F32,
+        )?;
+        let mut iq_norm = rms_norm_match_weight_dtype(
+            ctx,
+            &qsa.indexer_q_norm,
+            &iq_raw.view([1, seq_len, n_idx_h, idx_dim])?,
+        )?
+        .view([seq_len, n_idx_h, idx_dim])?;
+        if use_cuda_ggml {
+            apply_qsa_rope_in_place(
+                ctx, &mut iq_norm, pos_dev, None, &model.config, idx_dim, n_idx_h, idx_rotary_dim, full.rope_theta,
+            )?;
+        } else {
+            let layout = if model.config.rope_is_neox { RopeLayout::SplitHalf } else { RopeLayout::Interleaved };
+            let rt_idx = build_layer_rope_table_with_layout(
+                ctx, seq_len, idx_dim, idx_rotary_dim, full.rope_theta, false,
+                model.config.mrope_layout, model.config.mrope_section, positions_3d, layout,
+            )?;
+            let mut iq_4d = iq_norm.view([1, seq_len, n_idx_h, idx_dim])?;
+            rt_idx.apply_in_place(ctx, &mut iq_4d, None)?;
+        }
+
+        const QSA_TILE: usize = 512;
+        let mut chunks: Vec<Tensor> = Vec::new();
+        if dense_prefix > 0 {
+            let q_d = contiguous(ctx, &q_rot.narrow(1, 0, dense_prefix)?)?;
+            let k_d = contiguous(ctx, &k_rot.narrow(1, 0, dense_prefix)?)?;
+            let v_d = contiguous(ctx, &v.narrow(1, 0, dense_prefix)?)?;
+            chunks.push(run_sdpa(&q_d, &k_d, &v_d, true, None)?);
+        }
+        let mut start = dense_prefix;
+        while start < seq_len {
+            let tile_len = (seq_len - start).min(QSA_TILE);
+            let kv_len = start + tile_len;
+            let n_pools_tile = (kv_len / kpool).max(1);
+            let q_tile = contiguous(ctx, &q_rot.narrow(1, start, tile_len)?)?;
+            let k_pref = contiguous(ctx, &k_rot.narrow(1, 0, kv_len)?)?;
+            let v_pref = contiguous(ctx, &v.narrow(1, 0, kv_len)?)?;
+            let iq_tile = contiguous(ctx, &iq_norm.narrow(0, start, tile_len)?)?;
+            let d_pos_tile = kv_pos_dev.narrow(0, start, tile_len)?;
+            let pooled_view = pooled_keys_ref.narrow(0, 0, n_pools_tile)?;
+            let mut scores = ctx.alloc([tile_len, n_pools_tile], DType::F32)?;
+            ggml_lightning_indexer(ctx, &iq_tile, &pooled_view, &d_pos_tile, &mut scores, kpool)?;
+            let mut topk_ids = ctx.alloc([tile_len, n_pools_tile], DType::I32)?;
+            qsa_argsort_descending_i32(ctx, &scores, &mut topk_ids)?;
+            let mut mask = ctx.alloc([tile_len, kv_len], DType::F32)?;
+            ggml_qsa_build_mask_from_topk(
+                ctx, &topk_ids, &scores, &d_pos_tile, &mut mask, n_top_pool, kpool,
+            )?;
+            chunks.push(run_sdpa(&q_tile, &k_pref, &v_pref, false, Some(&mask))?);
+            start += tile_len;
+        }
+        if chunks.len() == 1 {
+            chunks.pop().expect("non-empty")
+        } else {
+            let refs: Vec<&Tensor> = chunks.iter().collect();
+            cat(ctx, &refs, 1)?
+        }
+    };
+
+    let mut flat = attn.view([1, seq_len, full.num_heads * full.head_dim])?;
+    if let Some(ref g) = attn_gate {
+        flat = sigmoid_mul(ctx, &flat, g)?;
+    }
+    let flat_2d = flat.view([seq_len, full.num_heads * full.head_dim])?;
+    let out_2d = prefill_linear_proj_with_lora(
+        ctx, Some(bank), &format!("{sa}.o_proj.weight"), &full.o_proj, &flat_2d, lora,
+    )?;
+    out_2d.view([1, seq_len, d])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3741,6 +4645,20 @@ fn prefill_gdn_cuda(
                         contiguous(ctx, &qkvz_f32.narrow(1, qkv_dim, val_dim)?)?,
                     )
                 }
+            } else if let Some(w_plain) =
+                bank.get_plain_matrix(&format!("{la}.in_proj_qkvz.weight"), qkv_dim + val_dim, d)?
+            {
+                let x_f32 = to_dtype(ctx, &x_2d, DType::F32)?;
+                let w_f32 = to_dtype(ctx, w_plain, DType::F32)?;
+                let qkvz_f32 = strassen::nn::bmm_nt_f32(ctx, &x_f32, &w_f32)?;
+                if seq_len == 1 {
+                    (qkvz_f32.narrow(1, 0, qkv_dim)?, qkvz_f32.narrow(1, qkv_dim, val_dim)?)
+                } else {
+                    (
+                        contiguous(ctx, &qkvz_f32.narrow(1, 0, qkv_dim)?)?,
+                        contiguous(ctx, &qkvz_f32.narrow(1, qkv_dim, val_dim)?)?,
+                    )
+                }
             } else {
                 (
                     prefill_linear_proj(
@@ -3884,7 +4802,7 @@ fn prefill_gdn_cuda(
             copy_into(ctx, &state_out.view([hv, dk, dv])?, s_out)?;
         }
 
-        // Exact per-head gated RMSNorm: `RMSNorm(o_h, gdn.norm_weight) * silu(z_h)`.
+        // Exact per-head gated RMSNorm: `RMSNorm(o_h, gdn.norm_weight) * (sigmoid(z_h) or silu(z_h))`.
         let head_norm = RMSNorm {
             weight: Some(gdn.norm_weight.clone()),
             dim: dv,
@@ -3894,8 +4812,12 @@ fn prefill_gdn_cuda(
         let o_normed =
             rms_norm_f32(ctx, &head_norm, &gdn_dst.view([seq_len * hv, dv])?)?.view([seq_len, val_dim])?;
         let z_f32 = to_dtype(ctx, &z, DType::F32)?;
-        let z_silu = silu(ctx, &z_f32)?;
-        let gated = mul(ctx, &o_normed, &z_silu)?;
+        let gated = if gdn.spec.use_sigmoid_output_gate {
+            sigmoid_mul(ctx, &o_normed, &z_f32)?
+        } else {
+            let z_silu = silu(ctx, &z_f32)?;
+            mul(ctx, &o_normed, &z_silu)?
+        };
         let gated_cast = to_dtype(ctx, &gated, x_norm.dtype())?;
         let proj = prefill_linear_proj_with_lora(
             ctx,
@@ -4503,7 +5425,11 @@ fn layer_attn_needs_fp32_norm(
             let q_out = full.q_proj.out_features;
             let kv_out = full.num_kv_heads * full.head_dim;
             let idx_ok = bank
-                .get_ggml_matrix(&format!("{sa}.indexer_q_proj.weight"), qsa.indexer_dim, d)?
+                .get_ggml_matrix(
+                    &format!("{sa}.indexer_q_proj.weight"),
+                    qsa.indexer_num_heads * qsa.indexer_dim,
+                    d,
+                )?
                 .is_some()
                 && bank
                     .get_ggml_matrix(&format!("{sa}.indexer_k_proj.weight"), qsa.indexer_dim, d)?
@@ -4675,12 +5601,8 @@ pub fn record_cuda_whole_token_decode_graph_with_lora(
     )
 }
 
-fn needs_incremental_prefill(cfg: &QwenLmConfig, base_pos: usize) -> bool {
+fn needs_incremental_prefill(_cfg: &QwenLmConfig, base_pos: usize) -> bool {
     base_pos != 0
-        || cfg
-            .layer_attention
-            .iter()
-            .any(|attn| matches!(attn, LayerAttentionKind::QsaSparseAttention { .. }))
 }
 
 fn validate_decode_layers(cfg: &QwenLmConfig, bank: &GgmlWeightBank, streamed: bool) -> Result<()> {
@@ -4754,11 +5676,13 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
     let lora = lora.filter(|l| !l.is_empty());
     let m = bufs.batch_m;
     let d = model.config.hidden_size;
+    let has_hc = model.config.has_hyper_connections();
+    let eps = model.config.rms_norm_eps;
+    let add_one = model.config.zero_centered_rmsnorm;
     let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
     if use_cuda_ggml {
         validate_decode_layers(&model.config, bank, streamed.is_some())?;
     }
-    let last_ple_layer = model.layers.iter().rposition(|l| l.ple_proj.is_some());
     let lm_has_lora = lora.is_some_and(|l| l.has_target("lm_head.weight"));
     let lm_is_ggml = if !use_cuda_ggml {
         false
@@ -4770,7 +5694,8 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
             .is_some()
     };
 
-    // 1 + 2. Refresh device `KV_max[]` / causal mask + embedding gather (`ggml_get_rows`) into `d_hidden`.
+    // 1 + 2. Refresh device `KV_max[]` / causal mask + embedding gather (`ggml_get_rows`) into `d_hidden`
+    //        (and broadcast `hc` times into `d_res_hc` for Qwen4Exp Hyper-Connections).
     ctx.scope(|s| {
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.embed_kv_max_us), || {
             kv_cache.refresh_kv_max_from_seq_len(s, &bufs.d_seq_len, m)?;
@@ -4796,6 +5721,18 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
             }
             if model.config.scale_embeddings {
                 scale_in_place(s, &mut bufs.d_hidden, (d as f32).sqrt())?;
+            }
+            if has_hc {
+                let res_hc = bufs
+                    .d_res_hc
+                    .as_mut()
+                    .ok_or_else(|| Error::Config("HC decode missing d_res_hc".into()))?;
+                let init = hc_init_streams(
+                    s,
+                    &bufs.d_hidden.view([1, m, d])?,
+                    model.config.hyper_connection_count,
+                )?;
+                copy_into(s, &init, res_hc)?;
             }
             Ok(())
         })
@@ -4827,34 +5764,31 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
     // 3. Full transformer layer stack — 100% monolithic, ZERO `ctx.no_graph` escapes!
     for (layer_idx, layer) in model.layers.iter().enumerate() {
         let lp = format!("model.layers.{layer_idx}");
-        if !input_norm_done {
-            let attn_need_fp32_norm =
-                layer_attn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml, lora)?;
+
+        // 3a. Optional GPU-native Qwen4Exp PLE injection runs BEFORE `hc_attn` ONLY on `ple.layer_idx`
+        //     (`qwen4exp.cpp:513`), supporting both resident GPU PLE and `HostPle` fixed-VA staged rows!
+        if let (Some(ple_cfg), Some(ple_proj)) = (&model.config.ple, &layer.ple_proj)
+            && (bank.has_host_ple() || model.ple_table.is_some())
+            && bufs.d_ple_hash_rows.is_some()
+        {
             ctx.scope(|s| {
-                time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
-                    rms_norm_to_q8_1_fused_or_plain(
-                        s,
-                        &layer.input_layernorm,
-                        &bufs.d_hidden,
-                        &mut bufs.d_act_q8_1,
-                        &mut bufs.d_norm,
-                        attn_need_fp32_norm,
-                        use_cuda_ggml,
-                    )
-                })
+                decode_ple_hc_graph_layer(
+                    s,
+                    model,
+                    bank,
+                    &lp,
+                    ple_cfg,
+                    ple_proj,
+                    bufs,
+                    use_cuda_ggml,
+                )
             })?;
         }
 
-        let has_ple_on_layer = model.config.ple.is_some()
-            && (bank.has_host_ple() || model.ple_table.is_some())
-            && layer.ple_proj.is_some()
-            && bufs.d_ple_hash_rows.is_some();
+        // 3b. Pre-attention HC mix (`hc_attn`) OR standard RMSNorm (`input_layernorm`) + attention.
         let ffn_need_fp32_norm = streamed.is_some()
             || layer_ffn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml, lora)?;
-        let fused_post_attn = if use_cuda_ggml
-            && layer.post_attn_out_norm.is_none()
-            && !has_ple_on_layer
-        {
+        let fused_post_attn = if !has_hc && use_cuda_ggml && layer.post_attn_out_norm.is_none() {
             Some(FusedNextNorm {
                 norm: &layer.post_attention_layernorm,
                 need_fp32_norm: ffn_need_fp32_norm,
@@ -4863,135 +5797,100 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
             None
         };
 
-        match &layer.attention {
-            DecoderAttention::Full(full) => {
-                decode_full_attn_graph_layer(
-                    ctx,
-                    model,
-                    bank,
-                    kv_cache,
-                    bufs,
-                    layer_idx,
-                    full,
-                    None,
-                    layer.post_attn_out_norm.as_ref(),
-                    fused_post_attn,
-                    rope_mode,
-                    prof.as_deref_mut(),
-                    lora,
-                )?;
-            }
-            DecoderAttention::Qsa(qsa) => {
-                decode_full_attn_graph_layer(
-                    ctx,
-                    model,
-                    bank,
-                    kv_cache,
-                    bufs,
-                    layer_idx,
-                    &qsa.full,
-                    Some((qsa, qsa_idx)),
-                    layer.post_attn_out_norm.as_ref(),
-                    fused_post_attn,
-                    rope_mode,
-                    prof.as_deref_mut(),
-                    lora,
-                )?;
-                qsa_idx += 1;
-            }
-            DecoderAttention::GatedDeltaNet(gdn) => {
-                decode_gdn_graph_layer(
-                    ctx,
-                    bank,
-                    &lp,
-                    gdn,
-                    layer.post_attn_out_norm.as_ref(),
-                    fused_post_attn,
-                    bufs,
-                    gdn_idx,
-                    prof.as_deref_mut(),
-                    lora,
-                )?;
-                gdn_idx += 1;
-            }
-        }
+        ctx.scope(|s| {
+            let attn_hc_inject: Option<Tensor> = if has_hc {
+                let hc_attn = layer.hc_attn.as_ref().ok_or_else(|| {
+                    Error::Config(format!("HC layer {layer_idx} missing hc_attn"))
+                })?;
+                time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
+                    decode_hc_mix_into(
+                        s,
+                        bank,
+                        &format!("{lp}.hc_attn"),
+                        hc_attn,
+                        bufs,
+                        eps,
+                        add_one,
+                        use_cuda_ggml,
+                    )
+                })
+                .map(Some)?
+            } else {
+                if !input_norm_done {
+                    let attn_need_fp32_norm =
+                        layer_attn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml, lora)?;
+                    time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
+                        rms_norm_to_q8_1_fused_or_plain(
+                            s,
+                            &layer.input_layernorm,
+                            &bufs.d_hidden,
+                            &mut bufs.d_act_q8_1,
+                            &mut bufs.d_norm,
+                            attn_need_fp32_norm,
+                            use_cuda_ggml,
+                        )
+                    })?;
+                }
+                None
+            };
 
-        // Optional GPU-native Qwen4Exp PLE injection inside the single monolithic CUDA graph
-        // (supports both resident GPU PLE and `MemoryRegime::HostPle` fixed-VA staged rows!).
-        let ple_table_opt = if bank.has_host_ple() {
-            bufs.d_ple_staged_rows.as_ref()
-        } else {
-            model.ple_table.as_ref().map(|t| t.as_tensor())
-        };
-        if let (Some(ple_cfg), Some(ple_table), Some(ple_proj)) =
-            (&model.config.ple, ple_table_opt, &layer.ple_proj)
-            && let Some(ref hash_rows) = bufs.d_ple_hash_rows
-        {
-            let is_last_ple = last_ple_layer == Some(layer_idx);
-            let d_ple = ple_cfg.embd_dim;
-            let hash_rows = hash_rows.clone();
-            let ple_table = ple_table.clone();
-            ctx.scope(|s| {
-                let mut conved = s.alloc([m, d_ple], DType::F32)?;
-                if is_last_ple && let Some(ref mut hist_ref) = bufs.d_ple_conv_history {
-                    let mut next_hist = s.alloc_like(hist_ref)?;
-                    ple_gather_conv_f32(
+            match &layer.attention {
+                DecoderAttention::Full(full) => {
+                    decode_full_attn_graph_layer(
                         s,
-                        &ple_table,
-                        &hash_rows,
-                        ple_proj.conv_weight.as_tensor(),
-                        Some(hist_ref),
-                        &mut conved,
-                        Some(&mut next_hist),
-                        ple_cfg.conv_kernel_size,
-                        ple_cfg.ngram_size.max(1),
-                    )?;
-                    copy_into(s, &next_hist, hist_ref)?;
-                } else {
-                    ple_gather_conv_f32(
-                        s,
-                        &ple_table,
-                        &hash_rows,
-                        ple_proj.conv_weight.as_tensor(),
-                        bufs.d_ple_conv_history.as_ref(),
-                        &mut conved,
+                        model,
+                        bank,
+                        kv_cache,
+                        bufs,
+                        layer_idx,
+                        full,
                         None,
-                        ple_cfg.conv_kernel_size,
-                        ple_cfg.ngram_size.max(1),
+                        layer.post_attn_out_norm.as_ref(),
+                        fused_post_attn,
+                        attn_hc_inject.as_ref(),
+                        rope_mode,
+                        prof.as_deref_mut(),
+                        lora,
                     )?;
                 }
-                if use_cuda_ggml {
-                    ggml_quantize_q8_1_into(s, &bufs.d_hidden, &mut bufs.d_act_q8_1)?;
+                DecoderAttention::Qsa(qsa) => {
+                    decode_full_attn_graph_layer(
+                        s,
+                        model,
+                        bank,
+                        kv_cache,
+                        bufs,
+                        layer_idx,
+                        &qsa.full,
+                        Some((qsa, qsa_idx)),
+                        layer.post_attn_out_norm.as_ref(),
+                        fused_post_attn,
+                        attn_hc_inject.as_ref(),
+                        rope_mode,
+                        prof.as_deref_mut(),
+                        lora,
+                    )?;
+                    qsa_idx += 1;
                 }
-                let mut gate = s.alloc([m, d_ple], DType::F32)?;
-                decode_linear_proj_into(
-                    s,
-                    Some(bank),
-                    &format!("{lp}.ple.gate_proj.weight"),
-                    &ple_proj.gate_proj,
-                    &bufs.d_hidden,
-                    &bufs.d_act_q8_1,
-                    &mut gate,
-                    None,
-                )?;
-                let gated = sigmoid_mul(s, &conved, &gate)?;
-                if use_cuda_ggml {
-                    ggml_quantize_q8_1_into(s, &gated, &mut bufs.d_act_q8_1)?;
+                DecoderAttention::GatedDeltaNet(gdn) => {
+                    decode_gdn_graph_layer(
+                        s,
+                        bank,
+                        &lp,
+                        gdn,
+                        layer.post_attn_out_norm.as_ref(),
+                        fused_post_attn,
+                        attn_hc_inject.as_ref(),
+                        bufs,
+                        gdn_idx,
+                        prof.as_deref_mut(),
+                        lora,
+                    )?;
+                    gdn_idx += 1;
                 }
-                let mut ple_out = s.alloc([m, d], DType::F32)?;
-                decode_linear_proj_into(
-                    s,
-                    Some(bank),
-                    &format!("{lp}.ple.out_proj.weight"),
-                    &ple_proj.out_proj,
-                    &gated,
-                    &bufs.d_act_q8_1,
-                    &mut ple_out,
-                    None,
-                )?;
-                add_in_place(s, &mut bufs.d_hidden, &ple_out)
-            })?;
-        }
+            }
+            Ok(())
+        })?;
 
         // Next norm fused with FFN residual add (either next layer's `input_layernorm` or `final_norm`).
         let (next_norm, next_need_fp32) = if layer_idx + 1 < model.layers.len() {
@@ -5006,7 +5905,11 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
         let has_gemma4_ple_on_layer = model.gemma4_ple.is_some()
             && gemma4_ple_inputs.is_some()
             && layer.gemma4_ple.is_some();
-        let fused_post_ffn = if use_cuda_ggml
+        let next_layer_has_ple = layer_idx + 1 < model.layers.len()
+            && model.layers[layer_idx + 1].ple_proj.is_some();
+        let fused_post_ffn = if !has_hc
+            && !next_layer_has_ple
+            && use_cuda_ggml
             && layer.post_ffn_out_norm.is_none()
             && !has_gemma4_ple_on_layer
             && layer_scalar.is_none_or(|s| s == 1.0)
@@ -5019,10 +5922,30 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
             None
         };
 
-        // Post-attention / pre-FFN RMSNorm (skipped if already fused with attention residual!) -> Dense or MoE FFN!
+        // Post-attention / pre-FFN HC mix (`hc_ffn`) OR RMSNorm -> Dense or MoE FFN!
         let mut did_fuse_next = false;
         ctx.scope(|s| {
-            if fused_post_attn.is_none() {
+            let ffn_hc_inject: Option<Tensor> = if has_hc {
+                let hc_ffn = layer.hc_ffn.as_ref().ok_or_else(|| {
+                    Error::Config(format!("HC layer {layer_idx} missing hc_ffn"))
+                })?;
+                time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
+                    decode_hc_mix_into(
+                        s,
+                        bank,
+                        &format!("{lp}.hc_ffn"),
+                        hc_ffn,
+                        bufs,
+                        eps,
+                        add_one,
+                        use_cuda_ggml,
+                    )
+                })
+                .map(Some)?
+            } else {
+                None
+            };
+            if !has_hc && fused_post_attn.is_none() {
                 time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                     rms_norm_to_q8_1_fused_or_plain(
                         s,
@@ -5126,7 +6049,17 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
                             )
                         },
                     )?;
-                    if let Some(fnext) = fused_post_ffn {
+                    if let Some(inject) = ffn_hc_inject.as_ref() {
+                        let res_hc = bufs
+                            .d_res_hc
+                            .as_mut()
+                            .ok_or_else(|| Error::Config("HC FFN missing d_res_hc".into()))?;
+                        time_decode_stage(
+                            s,
+                            prof.as_deref_mut().map(|p| &mut p.ffn_down_resid_us),
+                            || ggml_hc_post_add_into(s, &down_out, None, inject, 2.0_f32, res_hc),
+                        )?;
+                    } else if let Some(fnext) = fused_post_ffn {
                         time_decode_stage(
                             s,
                             prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us),
@@ -5173,6 +6106,7 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
                             moe,
                             layer.post_ffn_out_norm.as_ref(),
                             fused_post_ffn,
+                            ffn_hc_inject.as_ref(),
                             bufs,
                             rt,
                             prof.as_deref_mut(),
@@ -5185,6 +6119,7 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
                             moe,
                             layer.post_ffn_out_norm.as_ref(),
                             fused_post_ffn,
+                            ffn_hc_inject.as_ref(),
                             bufs,
                             prof.as_deref_mut(),
                         )?;
@@ -5213,11 +6148,27 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
         input_norm_done = did_fuse_next;
     }
 
-    // 4. Final RMSNorm (skipped if already fused with last layer's FFN residual add!) + `lm_head`
-    //    (or tied quantized `embed_tokens`) `mmvq` -> `d_logits`, followed by multi-SM device-side
-    //    greedy `argmax_f32_into` (`d_argmax_id`, 4 B D2H!) inside the monolithic CUDA graph tail.
+    // 4. Final output HC head (`output_hc_{norm,down,up}`, leaving `d_res_hc` untouched for MTP carry!)
+    //    OR final RMSNorm (skipped if already fused with last layer's FFN residual add!) + `lm_head`
+    //    `mmvq` -> `d_logits`, followed by multi-SM device-side greedy `argmax_f32_into` (`d_argmax_id`).
     ctx.scope(|s| {
-        if !input_norm_done {
+        if has_hc {
+            let ohc = model.output_hc.as_ref().ok_or_else(|| {
+                Error::Config("HC decode missing output_hc head".into())
+            })?;
+            time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
+                decode_hc_head_mix_into(
+                    s,
+                    bank,
+                    "model.output_hc",
+                    ohc,
+                    bufs,
+                    eps,
+                    add_one,
+                    use_cuda_ggml,
+                )
+            })?;
+        } else if !input_norm_done {
             time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                 rms_norm_to_q8_1_fused_or_plain(
                     s,
@@ -5291,6 +6242,385 @@ fn record_cuda_whole_token_decode_graph_with_lora_inner(
     Ok(())
 }
 
+/// Whole-token CUDA-graph Hyper-Connection pre-block mixer (`qwen4exp.cpp:360-427`):
+/// writes mixed `[m, d]` into `bufs.d_norm` + `bufs.d_act_q8_1`, returns `raw_inject [m, hc]` F32.
+#[allow(clippy::too_many_arguments)]
+fn decode_hc_mix_into(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    hc_prefix: &str,
+    hc_block: &HcBlock,
+    bufs: &mut DecodeGraphBuffers,
+    eps: f32,
+    add_one: bool,
+    use_cuda_ggml: bool,
+) -> Result<Tensor> {
+    let m = bufs.batch_m;
+    let res_hc = bufs
+        .d_res_hc
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing d_res_hc")))?
+        .clone();
+    let hc = res_hc.dim(1)?;
+    let d = res_hc.dim(2)?;
+    let hc_dim = hc * d;
+    let hc_lr = hc_block.up.in_features;
+    let inv_hc = 1.0_f32 / (hc as f32);
+
+    let mut hc_norm = bufs
+        .d_hc_norm
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing d_hc_norm")))?
+        .clone();
+    let mut hc_q8 = bufs
+        .d_hc_act_q8_1
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing d_hc_act_q8_1")))?
+        .clone();
+    let norm_w = bank
+        .get(&format!("{hc_prefix}.norm.weight"))
+        .map(|e| &e.tensor)
+        .unwrap_or_else(|| hc_block.norm.as_tensor());
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &res_hc,
+        Some(norm_w),
+        eps,
+        add_one,
+        if use_cuda_ggml { Some(&mut hc_q8) } else { None },
+        Some(&mut hc_norm),
+    )?;
+    let xn_2d = hc_norm.view([m, hc_dim])?;
+
+    let di_key = format!("{hc_prefix}.down_inject.weight");
+    let (lo, inject) = if use_cuda_ggml
+        && let Some((di_u8, di_ty, _)) = bank.get_ggml_matrix(&di_key, hc_lr + hc, hc_dim)?
+    {
+        let mut lo_inj = ctx.alloc([m, hc_lr + hc], DType::F32)?;
+        ggml_mmvq_into(ctx, di_u8, di_ty, &hc_q8, &mut lo_inj, hc_lr + hc, hc_dim, m, None)?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else if let Some(di_plain) = bank.get_plain_matrix(&di_key, hc_lr + hc, hc_dim)? {
+        let mut lo_inj = strassen::nn::bmm_nt_f32(ctx, &xn_2d, &to_dtype(ctx, di_plain, DType::F32)?)?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else if let Some(ref di_lin) = hc_block.down_inject {
+        let mut lo_inj = ctx.alloc([m, hc_lr + hc], DType::F32)?;
+        decode_linear_proj_into(ctx, Some(bank), &di_key, di_lin, &xn_2d, &hc_q8, &mut lo_inj, None)?;
+        scale_in_place(ctx, &mut lo_inj, inv_hc)?;
+        let lo = contiguous(ctx, &lo_inj.narrow(1, 0, hc_lr)?)?;
+        let inj = contiguous(ctx, &lo_inj.narrow(1, hc_lr, hc)?)?;
+        (lo, inj)
+    } else {
+        let down_lin = hc_block
+            .down
+            .as_ref()
+            .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing down projection")))?;
+        let inj_lin = hc_block
+            .inject
+            .as_ref()
+            .ok_or_else(|| Error::Config(format!("{hc_prefix}: missing inject projection")))?;
+        let mut lo = ctx.alloc([m, hc_lr], DType::F32)?;
+        decode_linear_proj_into(
+            ctx, Some(bank), &format!("{hc_prefix}.down.weight"), down_lin, &xn_2d, &hc_q8, &mut lo, None,
+        )?;
+        scale_in_place(ctx, &mut lo, inv_hc)?;
+        let mut inj = ctx.alloc([m, hc], DType::F32)?;
+        decode_linear_proj_into(
+            ctx, Some(bank), &format!("{hc_prefix}.inject.weight"), inj_lin, &xn_2d, &hc_q8, &mut inj, None,
+        )?;
+        scale_in_place(ctx, &mut inj, inv_hc)?;
+        (lo, inj)
+    };
+
+    let lo_silu = silu(ctx, &lo)?;
+    if use_cuda_ggml {
+        ggml_quantize_q8_1_into(ctx, &lo_silu, &mut bufs.d_act_q8_1)?;
+    }
+    let mut gate = ctx.alloc([m, hc_dim], DType::F32)?;
+    decode_linear_proj_into(
+        ctx,
+        Some(bank),
+        &format!("{hc_prefix}.up.weight"),
+        &hc_block.up,
+        &lo_silu,
+        &bufs.d_act_q8_1,
+        &mut gate,
+        None,
+    )?;
+    ggml_hc_pre_gated_into(ctx, &hc_norm, &gate.view([m, hc, d])?, inv_hc, &mut bufs.d_norm)?;
+    if use_cuda_ggml {
+        ggml_quantize_q8_1_into(ctx, &bufs.d_norm, &mut bufs.d_act_q8_1)?;
+    }
+    Ok(inject)
+}
+
+/// Whole-token CUDA-graph output Hyper-Connection head (`output_hc_{norm,down,up}`, no `inject`):
+/// leaves `bufs.d_res_hc` untouched for MTP carry and writes `[m, d]` into `bufs.d_norm` + `d_act_q8_1`.
+#[allow(clippy::too_many_arguments)]
+fn decode_hc_head_mix_into(
+    ctx: &StepCtx,
+    bank: &GgmlWeightBank,
+    head_prefix: &str,
+    head: &HcHead,
+    bufs: &mut DecodeGraphBuffers,
+    eps: f32,
+    add_one: bool,
+    use_cuda_ggml: bool,
+) -> Result<()> {
+    let m = bufs.batch_m;
+    let res_hc = bufs
+        .d_res_hc
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{head_prefix}: missing d_res_hc")))?
+        .clone();
+    let hc = res_hc.dim(1)?;
+    let d = res_hc.dim(2)?;
+    let hc_dim = hc * d;
+    let hc_lr = head.down.out_features;
+    let inv_hc = 1.0_f32 / (hc as f32);
+
+    let mut hc_norm = bufs
+        .d_hc_norm
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{head_prefix}: missing d_hc_norm")))?
+        .clone();
+    let mut hc_q8 = bufs
+        .d_hc_act_q8_1
+        .as_ref()
+        .ok_or_else(|| Error::Config(format!("{head_prefix}: missing d_hc_act_q8_1")))?
+        .clone();
+    let norm_w = bank
+        .get(&format!("{head_prefix}.norm.weight"))
+        .map(|e| &e.tensor)
+        .unwrap_or_else(|| head.norm.as_tensor());
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &res_hc,
+        Some(norm_w),
+        eps,
+        add_one,
+        if use_cuda_ggml { Some(&mut hc_q8) } else { None },
+        Some(&mut hc_norm),
+    )?;
+    let xn_2d = hc_norm.view([m, hc_dim])?;
+    let mut lo = ctx.alloc([m, hc_lr], DType::F32)?;
+    decode_linear_proj_into(
+        ctx,
+        Some(bank),
+        &format!("{head_prefix}.down.weight"),
+        &head.down,
+        &xn_2d,
+        &hc_q8,
+        &mut lo,
+        None,
+    )?;
+    scale_in_place(ctx, &mut lo, inv_hc)?;
+    let lo_silu = silu(ctx, &lo)?;
+    if use_cuda_ggml {
+        ggml_quantize_q8_1_into(ctx, &lo_silu, &mut bufs.d_act_q8_1)?;
+    }
+    let mut gate = ctx.alloc([m, hc_dim], DType::F32)?;
+    decode_linear_proj_into(
+        ctx,
+        Some(bank),
+        &format!("{head_prefix}.up.weight"),
+        &head.up,
+        &lo_silu,
+        &bufs.d_act_q8_1,
+        &mut gate,
+        None,
+    )?;
+    ggml_hc_pre_gated_into(ctx, &hc_norm, &gate.view([m, hc, d])?, inv_hc, &mut bufs.d_norm)?;
+    if use_cuda_ggml {
+        ggml_quantize_q8_1_into(ctx, &bufs.d_norm, &mut bufs.d_act_q8_1)?;
+    }
+    Ok(())
+}
+
+/// Whole-token CUDA-graph faithful Qwen4Exp PLE layer (`qwen4exp.cpp:1540-1647`), executing
+/// BEFORE `hc_attn` on `ple.layer_idx` with zero `no_graph` escapes!
+#[allow(clippy::too_many_arguments)]
+fn decode_ple_hc_graph_layer(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    layer_prefix: &str,
+    ple_cfg: &crate::config::PleConfig,
+    ple_proj: &PleLayerProjection,
+    bufs: &mut DecodeGraphBuffers,
+    use_cuda_ggml: bool,
+) -> Result<()> {
+    let m = bufs.batch_m;
+    let d = model.config.hidden_size;
+    let has_hc = model.config.has_hyper_connections();
+    let hc = model.config.hyper_connection_count.max(1);
+    let hc_dim = hc * d;
+    let n_heads = ple_cfg.num_heads.max(1);
+    let d_head = ple_cfg.embd_dim;
+    let concat_dim = n_heads * d_head;
+    let eps = model.config.rms_norm_eps;
+    let add_one = model.config.zero_centered_rmsnorm;
+
+    // 1. Gather concatenated head embeddings `[m, n_heads * d_head]` F32.
+    let emb = if bank.has_host_ple() {
+        let staged = bufs
+            .d_ple_staged_rows
+            .as_ref()
+            .ok_or_else(|| Error::Config("HostPle decode missing d_ple_staged_rows".into()))?;
+        staged.view([m, concat_dim])?
+    } else {
+        let res_wt = model
+            .ple_table
+            .as_ref()
+            .ok_or_else(|| Error::Config("resident PLE decode missing model.ple_table".into()))?;
+        let hash_rows = bufs
+            .d_ple_hash_rows
+            .as_ref()
+            .ok_or_else(|| Error::Config("PLE decode missing d_ple_hash_rows".into()))?;
+        let mut out = if use_cuda_ggml
+            && let Some((tbl_u8, gt, _)) =
+                bank.get_ggml_matrix("model.ple_embed.weight", ple_cfg.table_rows, d_head)?
+        {
+            let mut g = ctx.alloc([m * n_heads, d_head], DType::F32)?;
+            ggml_get_rows(ctx, tbl_u8, gt, &hash_rows.view([m * n_heads])?, &mut g, d_head)?;
+            g.view([m, concat_dim])?
+        } else if use_cuda_ggml && let Some(gt) = GgmlType::from_dtype(res_wt.dtype) {
+            let mut g = ctx.alloc([m * n_heads, d_head], DType::F32)?;
+            ggml_get_rows(ctx, res_wt.as_tensor(), gt, &hash_rows.view([m * n_heads])?, &mut g, d_head)?;
+            g.view([m, concat_dim])?
+        } else if ctx.is_capturing() {
+            // CPU mock graph-capture forbids `to_host_bytes`; keep deterministic zero buffer.
+            ctx.alloc([m, concat_dim], DType::F32)?
+        } else {
+            let raw = ctx.to_host_bytes(hash_rows)?;
+            let ids: Vec<u32> = raw
+                .chunks_exact(4)
+                .take(m * n_heads)
+                .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as u32)
+                .collect();
+            to_dtype(ctx, &embedding_lookup(ctx, res_wt, &ids)?, DType::F32)?
+                .view([m, concat_dim])?
+        };
+        let scale = bank.ple_scale() * model.ple_scale;
+        if (scale - 1.0_f32).abs() > 1e-7 {
+            scale_in_place(ctx, &mut out, scale)?;
+        }
+        out
+    };
+
+    // 2. Project key `[m, hc*d]` & value `[m, d]`.
+    if use_cuda_ggml {
+        ggml_quantize_q8_1_into(ctx, &emb, &mut bufs.d_act_q8_1)?;
+    }
+    let mut key_raw = ctx.alloc([m, hc_dim], DType::F32)?;
+    decode_linear_proj_into(
+        ctx,
+        Some(bank),
+        &format!("{layer_prefix}.ple.key.weight"),
+        &ple_proj.key_proj,
+        &emb,
+        &bufs.d_act_q8_1,
+        &mut key_raw,
+        None,
+    )?;
+    let mut value = ctx.alloc([m, d], DType::F32)?;
+    decode_linear_proj_into(
+        ctx,
+        Some(bank),
+        &format!("{layer_prefix}.ple.value.weight"),
+        &ple_proj.value_proj,
+        &emb,
+        &bufs.d_act_q8_1,
+        &mut value,
+        None,
+    )?;
+
+    // 3. Grouped RMSNorm on key & query (`d_res_hc` or `d_hidden`), signed-sqrt dot gate,
+    //    grouped RMSNorm on gated, dilated causal Conv1d + SiLU, residual update.
+    let mut key_norm = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &key_raw.view([m, hc, d])?,
+        Some(ple_proj.norm_key.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut key_norm),
+    )?;
+    let x_cur = if has_hc {
+        bufs.d_res_hc
+            .as_ref()
+            .ok_or_else(|| Error::Config("HC PLE missing d_res_hc".into()))?
+            .clone()
+    } else {
+        bufs.d_hidden.view([m, 1, d])?
+    };
+    let mut query_norm = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &x_cur,
+        Some(ple_proj.norm_query.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut query_norm),
+    )?;
+    let mut gated = ctx.alloc([m, hc, d], DType::F32)?;
+    ple_gate_value_f32(ctx, &key_norm, &query_norm, &value, &mut gated)?;
+    let mut normed = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &gated,
+        Some(ple_proj.norm_conv.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut normed),
+    )?;
+    let conv_w_f32 = to_dtype(ctx, ple_proj.conv_weight.as_tensor(), DType::F32)?;
+    let mut conv_out = ctx.alloc([m, hc_dim], DType::F32)?;
+    if let Some(ref mut hist_ref) = bufs.d_ple_conv_history {
+        let mut next_hist = ctx.alloc_like(hist_ref)?;
+        dilated_causal_conv1d_silu_f32(
+            ctx,
+            &normed.view([m, hc_dim])?,
+            &conv_w_f32,
+            Some(hist_ref),
+            &mut conv_out,
+            Some(&mut next_hist),
+            ple_cfg.conv_kernel_size,
+            ple_cfg.ngram_size.max(1),
+        )?;
+        copy_into(ctx, &next_hist, hist_ref)?;
+    } else {
+        dilated_causal_conv1d_silu_f32(
+            ctx,
+            &normed.view([m, hc_dim])?,
+            &conv_w_f32,
+            None,
+            &mut conv_out,
+            None,
+            ple_cfg.conv_kernel_size,
+            ple_cfg.ngram_size.max(1),
+        )?;
+    }
+    add_in_place(ctx, &mut gated, &conv_out.view([m, hc, d])?)?;
+    if has_hc {
+        let res_hc = bufs
+            .d_res_hc
+            .as_mut()
+            .ok_or_else(|| Error::Config("HC PLE missing d_res_hc".into()))?;
+        add_in_place(ctx, res_hc, &gated)
+    } else {
+        add_in_place(ctx, &mut bufs.d_hidden, &gated.view([m, d])?)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_full_attn_graph_layer(
     ctx: &StepCtx,
@@ -5303,6 +6633,7 @@ fn decode_full_attn_graph_layer(
     qsa_opt: Option<(&QsaAttentionLayer, usize)>,
     post_attn_out_norm: Option<&RMSNorm>,
     fused_post_attn: Option<FusedNextNorm<'_>>,
+    hc_post_inject: Option<&Tensor>,
     rope_mode: GgmlRopeMode,
     mut prof: Option<&mut DecodeStageProfile>,
     lora: Option<&LlmLoraSet>,
@@ -5330,8 +6661,17 @@ fn decode_full_attn_graph_layer(
             && qsa_idx < bufs.d_qsa_key_caches.len()
             && qsa_idx < bufs.d_qsa_pooled_keys.len()
         {
-            let mut iq = s.alloc([m, qsa.indexer_dim], DType::F32)?;
-            let mut ik = s.alloc([m, qsa.indexer_dim], DType::F32)?;
+            let idx_dim = qsa.indexer_dim;
+            let n_idx_h = qsa.indexer_num_heads;
+            let kpool = qsa.pool_size.max(1);
+            let n_top_pool = qsa.top_k_blocks.max(1);
+            let n_pools = bufs.d_qsa_pooled_keys[qsa_idx].dim(0)?;
+            let idx_rotary_dim = qsa.full.rotary_dim.min(idx_dim) & !1;
+            let eps = model.config.rms_norm_eps;
+            let add_one = model.config.zero_centered_rmsnorm;
+
+            let mut iq = s.alloc([m, n_idx_h * idx_dim], DType::F32)?;
+            let mut ik = s.alloc([m, idx_dim], DType::F32)?;
             decode_linear_proj_into(
                 s,
                 Some(bank),
@@ -5352,21 +6692,120 @@ fn decode_full_attn_graph_layer(
                 &mut ik,
                 None,
             )?;
-            ggml_qsa_sparse_mask(
+
+            let new_pool_scratch = bufs
+                .d_qsa_new_pool_scratch
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing d_qsa_new_pool_scratch".into()))?
+                .clone();
+            let mut new_pool_scratch_v = if new_pool_scratch.dim(1)? == idx_dim {
+                new_pool_scratch
+            } else {
+                contiguous(s, &new_pool_scratch.narrow(1, 0, idx_dim)?)?
+            };
+            let mut new_pool_ids = bufs
+                .d_qsa_new_pool_ids
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing d_qsa_new_pool_ids".into()))?
+                .clone();
+            let mut new_pool_pos4 = bufs
+                .d_qsa_new_pool_pos4
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing d_qsa_new_pool_pos4".into()))?
+                .clone();
+            ggml_qsa_scatter_and_pool_norm(
                 s,
-                Some(&iq),
                 &ik,
                 &bufs.d_kv_pos,
+                qsa.indexer_k_norm.weight.as_ref().map(|w| w.as_tensor()),
+                eps,
+                add_one,
                 &mut bufs.d_qsa_key_caches[qsa_idx],
-                &mut bufs.d_qsa_pooled_keys[qsa_idx],
-                bufs.d_qsa_mask_f16.as_mut(),
-                m,
-                qsa.indexer_dim,
-                qsa.pool_size.max(1),
-                qsa.top_k_blocks.max(1),
-                kv_cache.kv_capacity(),
+                &mut new_pool_scratch_v,
+                &mut new_pool_ids,
+                &mut new_pool_pos4,
+                kpool,
             )?;
-            use_qsa_mask = bufs.d_qsa_mask_f16.is_some();
+            if use_cuda_ggml {
+                apply_qsa_rope_in_place(
+                    s,
+                    &mut new_pool_scratch_v.view([m, 1, idx_dim])?,
+                    &new_pool_pos4,
+                    None,
+                    &model.config,
+                    idx_dim,
+                    1,
+                    idx_rotary_dim,
+                    qsa.full.rope_theta,
+                )?;
+            }
+            ggml_qsa_scatter_pooled(
+                s,
+                &new_pool_scratch_v,
+                &new_pool_ids,
+                &mut bufs.d_qsa_pooled_keys[qsa_idx],
+            )?;
+
+            let mut iq_norm = rms_norm_f32(
+                s,
+                &qsa.indexer_q_norm,
+                &iq.view([1, m, n_idx_h, idx_dim])?,
+            )?
+            .view([m, n_idx_h, idx_dim])?;
+            if use_cuda_ggml {
+                apply_qsa_rope_in_place(
+                    s,
+                    &mut iq_norm,
+                    &bufs.d_pos,
+                    None,
+                    &model.config,
+                    idx_dim,
+                    n_idx_h,
+                    idx_rotary_dim,
+                    qsa.full.rope_theta,
+                )?;
+            }
+            let scores_buf = bufs
+                .d_qsa_scores
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing d_qsa_scores".into()))?
+                .clone();
+            let mut scores = if scores_buf.dim(1)? == n_pools {
+                scores_buf
+            } else {
+                s.alloc([m, n_pools], DType::F32)?
+            };
+            let topk_buf = bufs
+                .d_qsa_topk_ids
+                .as_ref()
+                .ok_or_else(|| Error::Config("missing d_qsa_topk_ids".into()))?
+                .clone();
+            let mut topk_ids = if topk_buf.dim(1)? == n_pools {
+                topk_buf
+            } else {
+                s.alloc([m, n_pools], DType::I32)?
+            };
+            ggml_lightning_indexer(
+                s,
+                &iq_norm,
+                &bufs.d_qsa_pooled_keys[qsa_idx],
+                &bufs.d_kv_pos,
+                &mut scores,
+                kpool,
+            )?;
+            qsa_argsort_descending_i32(s, &scores, &mut topk_ids)?;
+            if let Some(ref mut mask_f16) = bufs.d_qsa_mask_f16 {
+                ggml_qsa_build_mask_from_topk(
+                    s,
+                    &topk_ids,
+                    &scores,
+                    &bufs.d_kv_pos,
+                    mask_f16,
+                    n_top_pool,
+                    kpool,
+                )?;
+                use_qsa_mask = true;
+            }
         }
 
         let q_out_dim = full.q_proj.out_features;
@@ -5692,7 +7131,15 @@ fn decode_full_attn_graph_layer(
             )
         })?;
 
-        if let Some(fnext) = fused_post_attn {
+        if let Some(inject) = hc_post_inject {
+            let res_hc = bufs
+                .d_res_hc
+                .as_mut()
+                .ok_or_else(|| Error::Config("HC attention missing d_res_hc".into()))?;
+            time_decode_stage(s, prof.map(|p| &mut p.o_proj_resid_us), || {
+                ggml_hc_post_add_into(s, &o_out, None, inject, 2.0_f32, res_hc)
+            })
+        } else if let Some(fnext) = fused_post_attn {
             time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                 ggml_add_rms_norm_q8_1_into(
                     s,
@@ -5730,6 +7177,7 @@ fn decode_gdn_graph_layer(
     gdn: &GatedDeltaNetLayer,
     post_attn_out_norm: Option<&RMSNorm>,
     fused_post_attn: Option<FusedNextNorm<'_>>,
+    hc_post_inject: Option<&Tensor>,
     bufs: &mut DecodeGraphBuffers,
     gdn_idx: usize,
     mut prof: Option<&mut DecodeStageProfile>,
@@ -5807,6 +7255,21 @@ fn decode_gdn_graph_layer(
                         m,
                         None,
                     )?;
+                    (
+                        slice_cols(&qkvz, 0, qkv_dim)?,
+                        slice_cols(&qkvz, qkv_dim, val_dim)?,
+                    )
+                } else if let Some(w_plain) = bank.get_plain_matrix(
+                    &format!("{la}.in_proj_qkvz.weight"),
+                    qkv_dim + val_dim,
+                    d,
+                )? {
+                    let w_f32 = if w_plain.dtype() == DType::F32 {
+                        w_plain.clone()
+                    } else {
+                        to_dtype(s, w_plain, DType::F32)?
+                    };
+                    let qkvz = strassen::nn::bmm_nt_f32(s, &bufs.d_norm, &w_f32)?;
                     (
                         slice_cols(&qkvz, 0, qkv_dim)?,
                         slice_cols(&qkvz, qkv_dim, val_dim)?,
@@ -5986,7 +7449,7 @@ fn decode_gdn_graph_layer(
 
         let mut o_out = s.alloc([m, d], DType::F32)?;
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.o_proj_resid_us), || {
-            // Exact per-head gated RMSNorm: `RMSNorm(o_h, gdn.norm_weight) * silu(z_h)`.
+            // Exact per-head gated RMSNorm: `RMSNorm(o_h, gdn.norm_weight) * (sigmoid(z_h) or silu(z_h))`.
             let head_norm = RMSNorm {
                 weight: Some(gdn.norm_weight.clone()),
                 dim: dv,
@@ -5995,8 +7458,12 @@ fn decode_gdn_graph_layer(
             };
             let o_normed =
                 rms_norm_f32(s, &head_norm, &gdn_dst.view([m * hv, dv])?)?.view([m, val_dim])?;
-            let z_silu = silu(s, &z)?;
-            let gated = mul(s, &o_normed, &z_silu)?;
+            let gated = if gdn.spec.use_sigmoid_output_gate {
+                sigmoid_mul(s, &o_normed, &z)?
+            } else {
+                let z_silu = silu(s, &z)?;
+                mul(s, &o_normed, &z_silu)?
+            };
             if use_cuda_ggml {
                 ggml_quantize_q8_1_into(s, &gated, &mut bufs.d_act_q8_1)?;
             }
@@ -6013,7 +7480,15 @@ fn decode_gdn_graph_layer(
             )
         })?;
 
-        if let Some(fnext) = fused_post_attn {
+        if let Some(inject) = hc_post_inject {
+            let res_hc = bufs
+                .d_res_hc
+                .as_mut()
+                .ok_or_else(|| Error::Config("HC GDN missing d_res_hc".into()))?;
+            time_decode_stage(s, prof.map(|p| &mut p.o_proj_resid_us), || {
+                ggml_hc_post_add_into(s, &o_out, None, inject, 2.0_f32, res_hc)
+            })
+        } else if let Some(fnext) = fused_post_attn {
             time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                 ggml_add_rms_norm_q8_1_into(
                     s,
@@ -6051,6 +7526,7 @@ fn decode_moe_graph_layer(
     moe: &MoeMlpLayer,
     post_ffn_out_norm: Option<&RMSNorm>,
     fused_post_ffn: Option<FusedNextNorm<'_>>,
+    hc_post_inject: Option<&Tensor>,
     bufs: &mut DecodeGraphBuffers,
     mut prof: Option<&mut DecodeStageProfile>,
 ) -> Result<bool> {
@@ -6359,6 +7835,16 @@ fn decode_moe_graph_layer(
     )?;
 
     if have_acc {
+        if let Some(inject) = hc_post_inject {
+            let res_hc = bufs
+                .d_res_hc
+                .as_mut()
+                .ok_or_else(|| Error::Config("HC MoE missing d_res_hc".into()))?;
+            time_decode_stage(ctx, prof.map(|p| &mut p.ffn_down_resid_us), || {
+                ggml_hc_post_add_into(ctx, &acc, None, inject, 2.0_f32, res_hc)
+            })?;
+            return Ok(false);
+        }
         if let Some(fnext) = fused_post_ffn {
             time_decode_stage(ctx, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                 ggml_add_rms_norm_q8_1_into(
@@ -6404,6 +7890,7 @@ fn decode_moe_streamed_cuda_layer(
     moe: &MoeMlpLayer,
     post_ffn_out_norm: Option<&RMSNorm>,
     fused_post_ffn: Option<FusedNextNorm<'_>>,
+    hc_post_inject: Option<&Tensor>,
     bufs: &mut DecodeGraphBuffers,
     rt: &mut StreamedExpertRuntime,
     mut prof: Option<&mut DecodeStageProfile>,
@@ -6532,6 +8019,16 @@ fn decode_moe_streamed_cuda_layer(
     }
     rt.record_segment_boundary();
 
+    if let Some(inject) = hc_post_inject {
+        let res_hc = bufs
+            .d_res_hc
+            .as_mut()
+            .ok_or_else(|| Error::Config("HC streamed MoE missing d_res_hc".into()))?;
+        time_decode_stage(ctx, prof.map(|p| &mut p.ffn_down_resid_us), || {
+            ggml_hc_post_add_into(ctx, &acc, None, inject, 2.0_f32, res_hc)
+        })?;
+        return Ok(false);
+    }
     if let Some(fnext) = fused_post_ffn {
         time_decode_stage(ctx, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
             ggml_add_rms_norm_q8_1_into(
@@ -6638,7 +8135,7 @@ pub fn decode_state_config_from_model(
     let (ple_channels, ple_conv_kernel, ple_ngram_size, ple_num_heads, ple_table_rows, ple_eos, ple_img) =
         if let Some(ref ple) = cfg.ple {
             (
-                ple.embd_dim,
+                cfg.mtp_carry_dim(),
                 ple.conv_kernel_size,
                 ple.ngram_size,
                 ple.num_heads,
@@ -6655,12 +8152,12 @@ pub fn decode_state_config_from_model(
             (
                 mtp.head_identity.clone(),
                 mtp.num_kv_heads * mtp.head_dim,
-                mtp.hidden_size,
+                cfg.mtp_carry_dim(),
                 mtp.indexer_dim,
                 mtp.pool_size,
             )
         } else {
-            ("none".into(), 0, cfg.hidden_size, 0, 1)
+            ("none".into(), 0, cfg.mtp_carry_dim(), 0, 1)
         };
 
     DecodeStateConfig {
@@ -6781,6 +8278,9 @@ fn forward_incremental_batch_inner(
     }
     let m = tokens.len();
     let d = model.config.hidden_size;
+    let has_hc = model.config.has_hyper_connections();
+    let eps = model.config.rms_norm_eps;
+    let add_one = model.config.zero_centered_rmsnorm;
     let base_pos = committed.pos_c;
     let lora = lora.or(model.lora.as_deref()).filter(|l| !l.is_empty());
     let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
@@ -6791,6 +8291,11 @@ fn forward_incremental_batch_inner(
     if let Some(vis) = vision {
         inject_vision_embeds_in_place(ctx, &mut h, vis)?;
     }
+    let mut res_hc_opt: Option<Tensor> = if has_hc {
+        Some(hc_init_streams(ctx, &h, model.config.hyper_connection_count)?)
+    } else {
+        None
+    };
     let gemma4_ple_inputs: Option<Tensor> = if let Some(ref gple) = model.gemma4_ple {
         Some(gple.compute_per_layer_inputs(ctx, tokens, &h.view([m, d])?)?)
     } else {
@@ -6823,7 +8328,56 @@ fn forward_incremental_batch_inner(
     let mut ple_recorded = false;
 
     for (layer_idx, layer) in model.layers.iter().enumerate() {
-        let x_norm = rms_norm_match_weight_dtype(ctx, &layer.input_layernorm, &h)?;
+        // 1. Optional Qwen4Exp PLE runs BEFORE `hc_attn` / `input_layernorm` ONLY on `ple.layer_idx`.
+        if let (Some(ple_cfg), Some(ple_proj), Some(hash_rows)) =
+            (&model.config.ple, &layer.ple_proj, &ple_hash_rows)
+            && (host_ple.is_some() || model.ple_table.is_some())
+        {
+            if let Some(ref mut res_hc) = res_hc_opt {
+                incremental_ple_step_hc(
+                    ctx,
+                    res_hc,
+                    ple_cfg,
+                    model.ple_table.as_ref().map(|t| t.as_tensor()),
+                    model.ple_scale,
+                    host_ple,
+                    ple_proj,
+                    committed,
+                    hash_rows,
+                    eps,
+                    add_one,
+                    if !ple_recorded { Some(&mut ple_cols_all) } else { None },
+                )?;
+            } else {
+                let mut h_hc1 = h.view([m, 1, d])?;
+                incremental_ple_step_hc(
+                    ctx,
+                    &mut h_hc1,
+                    ple_cfg,
+                    model.ple_table.as_ref().map(|t| t.as_tensor()),
+                    model.ple_scale,
+                    host_ple,
+                    ple_proj,
+                    committed,
+                    hash_rows,
+                    eps,
+                    add_one,
+                    if !ple_recorded { Some(&mut ple_cols_all) } else { None },
+                )?;
+            }
+            ple_recorded = true;
+        }
+
+        // 2. Pre-attention HC mix (`hc_attn`) OR standard `input_layernorm`.
+        let (x_norm, attn_hc_inject) = if let Some(ref res_hc) = res_hc_opt {
+            let hc_attn = layer.hc_attn.as_ref().ok_or_else(|| {
+                Error::Config(format!("HC layer {layer_idx} missing hc_attn"))
+            })?;
+            let (mixed, inject) = hc_mix_plain(ctx, res_hc, hc_attn, eps, add_one)?;
+            (mixed, Some(inject))
+        } else {
+            (rms_norm_match_weight_dtype(ctx, &layer.input_layernorm, &h)?, None)
+        };
         let x_2d = x_norm.view([m, d])?;
 
         let attn_out = match &layer.attention {
@@ -6866,57 +8420,107 @@ fn forward_incremental_batch_inner(
                 let qsa_idx = next_qsa_idx;
                 next_qsa_idx += 1;
 
-                let iq = ctx.to_host_f32(&linear_forward_match_weight_dtype(
+                let iq_raw = to_dtype(
                     ctx,
-                    &qsa.indexer_q_proj,
-                    &x_2d,
-                )?)?;
-                let ik = ctx.to_host_f32(&linear_forward_match_weight_dtype(
+                    &linear_forward_match_weight_dtype(ctx, &qsa.indexer_q_proj, &x_2d)?,
+                    DType::F32,
+                )?;
+                let ik_raw = to_dtype(
                     ctx,
-                    &qsa.indexer_k_proj,
-                    &x_2d,
-                )?)?;
+                    &linear_forward_match_weight_dtype(ctx, &qsa.indexer_k_proj, &x_2d)?,
+                    DType::F32,
+                )?;
+                let ik = ctx.to_host_f32(&ik_raw)?;
                 let idim = qsa.indexer_dim;
+                let n_idx_h = qsa.indexer_num_heads;
+                let kpool = qsa.pool_size.max(1);
+                let idx_rotary_dim = qsa.full.rotary_dim.min(idim) & !1;
 
                 // Scratch clone of committed QSA indexer so rejected drafts never touch committed state.
                 let mut scratch_qsa = QsaIndexerState {
                     num_layers: 1,
                     indexer_dim: idim,
-                    pool_size: qsa.pool_size.max(1),
+                    pool_size: kpool,
                     key_cache: vec![committed.qsa_indexer.key_cache[qsa_idx].clone()],
                     pooled_keys: vec![committed.qsa_indexer.pooled_keys[qsa_idx].clone()],
                     stale_pos: committed.qsa_indexer.stale_pos,
                     device_len: None,
                 };
-                let mut qsa_allowed_per_t = Vec::with_capacity(m);
                 for t in 0..m {
                     let k_vec = ik[t * idim..(t + 1) * idim].to_vec();
                     qsa_k_all[t][qsa_idx] = k_vec.clone();
                     scratch_qsa.append_position(&[k_vec]).map_err(|e| {
                         Error::Runtime(format!("QSA scratch indexer update failed: {e}"))
                     })?;
-                    let cur_abs = base_pos + t;
-                    let pool = qsa.pool_size.max(1);
-                    let my_pool = cur_abs / pool;
-                    let iq_t = &iq[t * idim..(t + 1) * idim];
-                    let num_complete = scratch_qsa.pooled_keys[0].len();
-                    let mut scores: Vec<(usize, f32)> = (0..num_complete.min(my_pool + 1))
-                        .map(|p| {
-                            let pk = &scratch_qsa.pooled_keys[0][p];
-                            let dot: f32 = iq_t.iter().zip(pk).map(|(&a, &b)| a * b).sum();
-                            (p, dot)
-                        })
-                        .collect();
-                    scores.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                    let mut selected = vec![false; my_pool + 1];
-                    selected[my_pool] = true;
-                    for &(p, _) in scores.iter().take(qsa.top_k_blocks.max(1)) {
-                        if p < selected.len() {
-                            selected[p] = true;
-                        }
-                    }
-                    qsa_allowed_per_t.push((pool, selected));
                 }
+                let n_pools = scratch_qsa.pooled_keys[0].len();
+                let qsa_allowed_per_t = if n_pools == 0 {
+                    None
+                } else {
+                    let kv_len = base_pos + m;
+                    let mut pooled_flat = Vec::with_capacity(n_pools * idim);
+                    for pk in &scratch_qsa.pooled_keys[0] {
+                        pooled_flat.extend_from_slice(pk);
+                    }
+                    let pooled_mean = ctx.from_host_f32(&pooled_flat, [1, n_pools, 1, idim])?;
+                    let mut pooled_norm = rms_norm_match_weight_dtype(ctx, &qsa.indexer_k_norm, &pooled_mean)?
+                        .view([n_pools, 1, idim])?;
+                    let pool_pos_i64: Vec<i64> = (0..n_pools).map(|p| (p * kpool) as i64).collect();
+                    let pool_pos4_i32: Vec<i32> = pool_pos_i64.iter().map(|&p| p as i32).collect::<Vec<_>>().repeat(4);
+                    let d_pool_pos4 = i32_slice_to_tensor(ctx, &pool_pos4_i32, [4 * n_pools])?;
+                    apply_qsa_rope_in_place(
+                        ctx,
+                        &mut pooled_norm,
+                        &d_pool_pos4,
+                        Some(&pool_pos_i64),
+                        &model.config,
+                        idim,
+                        1,
+                        idx_rotary_dim,
+                        qsa.full.rope_theta,
+                    )?;
+                    let pooled_2d = pooled_norm.view([n_pools, idim])?;
+
+                    let mut iq_4d = rms_norm_match_weight_dtype(
+                        ctx,
+                        &qsa.indexer_q_norm,
+                        &iq_raw.view([1, m, n_idx_h, idim])?,
+                    )?;
+                    let mut iq_vals = ctx.to_host_f32(&iq_4d)?;
+                    apply_rope_host_at_positions(
+                        &mut iq_vals,
+                        m,
+                        n_idx_h,
+                        idim,
+                        idx_rotary_dim,
+                        qsa.full.rope_theta,
+                        false,
+                        model.config.rope_is_neox,
+                        rope_base_pos,
+                        model.config.mrope_layout,
+                        model.config.mrope_section,
+                        positions_3d,
+                    );
+                    iq_4d = ctx.from_host_f32(&iq_vals, [m, n_idx_h, idim])?;
+
+                    let pos_i32: Vec<i32> = (0..m).map(|t| (base_pos + t) as i32).collect();
+                    let d_pos = i32_slice_to_tensor(ctx, &pos_i32, [m])?;
+                    let mut scores = ctx.alloc([m, n_pools], DType::F32)?;
+                    ggml_lightning_indexer(ctx, &iq_4d, &pooled_2d, &d_pos, &mut scores, kpool)?;
+                    let mut topk_ids = ctx.alloc([m, n_pools], DType::I32)?;
+                    qsa_argsort_descending_i32(ctx, &scores, &mut topk_ids)?;
+                    let mut mask = ctx.alloc([m, kv_len], DType::F32)?;
+                    ggml_qsa_build_mask_from_topk(
+                        ctx, &topk_ids, &scores, &d_pos, &mut mask, qsa.top_k_blocks.max(1), kpool,
+                    )?;
+                    let mask_vals = ctx.to_host_f32(&mask)?;
+                    let mut allowed = Vec::with_capacity(m);
+                    for t in 0..m {
+                        let row = &mask_vals[t * kv_len..(t + 1) * kv_len];
+                        allowed.push(row.iter().map(|&v| v > f32::NEG_INFINITY).collect());
+                    }
+                    Some(allowed)
+                };
 
                 incremental_full_attn_step(
                     ctx,
@@ -6929,7 +8533,7 @@ fn forward_incremental_batch_inner(
                     base_pos,
                     rope_base_pos,
                     positions_3d,
-                    Some(&qsa_allowed_per_t),
+                    qsa_allowed_per_t.as_deref(),
                     &mut kv_k_all,
                     &mut kv_v_all,
                     lora,
@@ -6953,40 +8557,27 @@ fn forward_incremental_batch_inner(
             }
         };
 
-        let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
-            rms_norm_match_weight_dtype(ctx, pn, &attn_out)?
+        if let (Some(res_hc), Some(inject)) = (res_hc_opt.as_mut(), attn_hc_inject.as_ref()) {
+            hc_combine_in_place(ctx, res_hc, &attn_out, inject)?;
         } else {
-            attn_out
-        };
-        add_in_place(ctx, &mut h, &attn_resid)?;
-
-        // Optional Qwen4Exp PLE injection (supports both resident `model.ple_table` AND
-        // `MemoryRegime::HostPle` active-row gathering from `HostPleTable` with bit-exact parity!).
-        if let (Some(ple_cfg), Some(ple_proj), Some(hash_rows)) =
-            (&model.config.ple, &layer.ple_proj, &ple_hash_rows)
-            && (host_ple.is_some() || model.ple_table.is_some())
-        {
-            let ple_delta = incremental_ple_step(
-                ctx,
-                &h,
-                ple_cfg,
-                model.ple_table.as_ref().map(|t| t.as_tensor()),
-                host_ple,
-                ple_proj,
-                committed,
-                hash_rows,
-                if !ple_recorded {
-                    Some(&mut ple_cols_all)
-                } else {
-                    None
-                },
-            )?;
-            ple_recorded = true;
-            add_in_place(ctx, &mut h, &ple_delta)?;
+            let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
+                rms_norm_match_weight_dtype(ctx, pn, &attn_out)?
+            } else {
+                attn_out
+            };
+            add_in_place(ctx, &mut h, &attn_resid)?;
         }
 
-        // Post-attention / pre-FFN RMSNorm + Dense or MoE FFN (resident or streamed-expert!).
-        let x_ffn = rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, &h)?;
+        // 3. Post-attention / pre-FFN HC mix (`hc_ffn`) OR `post_attention_layernorm` + FFN.
+        let (x_ffn, ffn_hc_inject) = if let Some(ref res_hc) = res_hc_opt {
+            let hc_ffn = layer.hc_ffn.as_ref().ok_or_else(|| {
+                Error::Config(format!("HC layer {layer_idx} missing hc_ffn"))
+            })?;
+            let (mixed, inject) = hc_mix_plain(ctx, res_hc, hc_ffn, eps, add_one)?;
+            (mixed, Some(inject))
+        } else {
+            (rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, &h)?, None)
+        };
         let ffn_out = match &layer.ffn {
             DecoderFfn::Dense(dense) => {
                 incremental_dense_mlp(ctx, layer_idx, dense, &x_ffn, m, d, lora)?
@@ -6999,12 +8590,16 @@ fn forward_incremental_batch_inner(
                 }
             }
         };
-        let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
-            rms_norm_match_weight_dtype(ctx, pn, &ffn_out)?
+        if let (Some(res_hc), Some(inject)) = (res_hc_opt.as_mut(), ffn_hc_inject.as_ref()) {
+            hc_combine_in_place(ctx, res_hc, &ffn_out, inject)?;
         } else {
-            ffn_out
-        };
-        add_in_place(ctx, &mut h, &ffn_resid)?;
+            let ffn_resid = if let Some(ref pn) = layer.post_ffn_out_norm {
+                rms_norm_match_weight_dtype(ctx, pn, &ffn_out)?
+            } else {
+                ffn_out
+            };
+            add_in_place(ctx, &mut h, &ffn_resid)?;
+        }
         if let (Some(gple), Some(all_ple), Some(lple)) =
             (&model.gemma4_ple, &gemma4_ple_inputs, &layer.gemma4_ple)
         {
@@ -7022,14 +8617,29 @@ fn forward_incremental_batch_inner(
         if let Some(vis) = vision
             && let Some(ds_feat) = vis.deepstack_features.get(layer_idx)
         {
-            inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds_feat)?;
+            if let Some(ref mut res_hc) = res_hc_opt {
+                inject_deepstack_hc_in_place(ctx, res_hc, &vis.image_pad_indices, ds_feat)?;
+            } else {
+                inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds_feat)?;
+            }
         }
     }
 
-    // Final RMSNorm + lm_head (or tied embed_tokens) -> per-position logits.
-    let h_final = rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?;
-    let h_final_2d = h_final.view([m, d])?;
-    let h_final_host = ctx.to_host_f32(&h_final_2d)?;
+    // Final output HC head (`output_hc`, with MTP carry tap BEFORE `output_hc`!) OR `final_norm`.
+    let (h_final_2d, carry_host, carry_stride) = if let Some(ref res_hc) = res_hc_opt {
+        let hc_dim = model.config.mtp_carry_dim();
+        let carry = ctx.to_host_f32(&res_hc.view([m, hc_dim])?)?;
+        let ohc = model.output_hc.as_ref().ok_or_else(|| {
+            Error::Config("HC incremental decode missing output_hc head".into())
+        })?;
+        let h_final = hc_head_mix_plain(ctx, res_hc, ohc, eps, add_one)?;
+        (h_final.view([m, d])?, carry, hc_dim)
+    } else {
+        let h_final = rms_norm_match_weight_dtype(ctx, &model.final_norm, &h)?;
+        let h_2d = h_final.view([m, d])?;
+        let carry = ctx.to_host_f32(&h_2d)?;
+        (h_2d, carry, d)
+    };
 
     let mut logits_t = if let Some(ref lm_head) = model.lm_head {
         linear_forward_match_weight_dtype(ctx, lm_head, &h_final_2d)?
@@ -7055,21 +8665,23 @@ fn forward_incremental_batch_inner(
 
     for t in 0..m {
         logits.push(logits_flat[t * vocab..(t + 1) * vocab].to_vec());
-        let h_row = &h_final_host[t * d..(t + 1) * d];
+        let c_row = &carry_host[t * carry_stride..(t + 1) * carry_stride];
 
-        // Deterministic MTP KV / indexer / carry-row projection derived directly from `h_final[t]`.
+        // Deterministic MTP KV / indexer / carry-row projection derived directly from carry row.
         let mtp_k: Vec<f32> = (0..mtp_kv_dim)
-            .map(|i| h_row[i % d] * 0.5_f32)
+            .map(|i| c_row[i % carry_stride] * 0.5_f32)
             .collect();
         let mtp_v: Vec<f32> = (0..mtp_kv_dim)
-            .map(|i| h_row[(i + 1) % d] * 0.5_f32)
+            .map(|i| c_row[(i + 1) % carry_stride] * 0.5_f32)
             .collect();
         let mtp_indexer_k: Vec<f32> = (0..mtp_idx_dim)
-            .map(|i| h_row[i % d] * 0.25_f32)
+            .map(|i| c_row[i % carry_stride] * 0.25_f32)
             .collect();
-        let mtp_next_pending_h: Vec<f32> = (0..mtp_h_dim)
-            .map(|i| h_row[i % d])
-            .collect();
+        let mtp_next_pending_h: Vec<f32> = if mtp_h_dim == carry_stride {
+            c_row.to_vec()
+        } else {
+            (0..mtp_h_dim).map(|i| c_row[i % carry_stride]).collect()
+        };
 
         let gdn_tokens: Vec<PendingGdnToken> = gdn_toks_all[t]
             .iter()
@@ -7112,7 +8724,7 @@ fn incremental_full_attn_step(
     base_pos: usize,
     rope_base_pos: usize,
     positions_3d: Option<&[Vec<i64>; 3]>,
-    qsa_allowed: Option<&[(usize, Vec<bool>)]>,
+    qsa_allowed: Option<&[Vec<bool>]>,
     kv_k_all: &mut [Vec<Vec<f32>>],
     kv_v_all: &mut [Vec<Vec<f32>>],
     lora: Option<&LlmLoraSet>,
@@ -7250,11 +8862,10 @@ fn incremental_full_attn_step(
             let mut max_score = f32::NEG_INFINITY;
 
             for pos in min_k..=abs_q {
-                if let Some((pool, selected)) = qsa_filter {
-                    let p_idx = pos / (*pool);
-                    if !selected.get(p_idx).copied().unwrap_or(false) {
-                        continue;
-                    }
+                if let Some(allowed_row) = qsa_filter
+                    && !allowed_row.get(pos).copied().unwrap_or(false)
+                {
+                    continue;
                 }
                 let k_row = if pos < base_pos {
                     &committed_k[pos][h_kv * hd..(h_kv + 1) * hd]
@@ -7417,7 +9028,12 @@ fn incremental_gdn_step(
             let dst = &mut raw_out[t * val_dim + h * dv..t * val_dim + (h + 1) * dv];
             for di in 0..dv {
                 let normed = o_h[di] * inv_rms * norm_w[di];
-                dst[di] = normed * silu_f32(z_h[di]);
+                let gate_v = if gdn.spec.use_sigmoid_output_gate {
+                    sigmoid_f32(z_h[di])
+                } else {
+                    silu_f32(z_h[di])
+                };
+                dst[di] = normed * gate_v;
             }
         }
     }
@@ -7428,102 +9044,132 @@ fn incremental_gdn_step(
     to_dtype(ctx, &proj, DType::F32)?.view([1, m, d])
 }
 
+/// Faithful Qwen4Exp incremental PLE step (`qwen4exp.cpp:1540-1647`) supporting both GPU/CPU
+/// resident `model.ple_table` AND `MemoryRegime::HostPle` with bit-exact parity.
 #[allow(clippy::too_many_arguments)]
-fn incremental_ple_step(
+fn incremental_ple_step_hc(
     ctx: &StepCtx,
-    h: &Tensor,
+    res_hc: &mut Tensor,
     ple_cfg: &crate::config::PleConfig,
     ple_table: Option<&Tensor>,
+    ple_scale: f32,
     host_ple: Option<&HostPleTable>,
-    ple_proj: &crate::model::PleLayerProjection,
+    ple_proj: &PleLayerProjection,
     committed: &DecodeStateMachine,
     hash_rows: &[Vec<usize>],
+    eps: f32,
+    add_one: bool,
     record_cols: Option<&mut Vec<Vec<f32>>>,
-) -> Result<Tensor> {
+) -> Result<()> {
     let m = hash_rows.len();
-    let d = h.dim(2)?;
-    let d_ple = ple_cfg.embd_dim;
+    let hc = res_hc.dim(1)?;
+    let d = res_hc.dim(2)?;
+    let hc_dim = hc * d;
+    let d_head = ple_cfg.embd_dim;
+    let n_heads = ple_cfg.num_heads.max(1);
+    let concat_dim = n_heads * d_head;
     let k = ple_cfg.conv_kernel_size;
     let dilation = ple_cfg.ngram_size.max(1);
 
-    let staged_host_rows = if let Some(hp) = host_ple {
-        Some(hp.gather_staged_rows_f32(hash_rows)?)
+    // 1. Gather and CONCATENATE `n_heads` rows per token into `[m, n_heads * d_head]` F32.
+    let emb_flat = if let Some(hp) = host_ple {
+        hp.gather_staged_rows_f32(hash_rows)?
     } else {
-        None
-    };
-    let table_f32 = if staged_host_rows.is_none() {
         let tbl = ple_table.ok_or_else(|| {
-            Error::Config("incremental_ple_step requires either host_ple or model.ple_table".into())
+            Error::Config("incremental_ple_step_hc requires either host_ple or model.ple_table".into())
         })?;
-        Some(ctx.to_host_f32(tbl)?)
-    } else {
-        None
+        let table_f32 = ctx.to_host_f32(tbl)?;
+        let mut flat = Vec::with_capacity(m * concat_dim);
+        for rows_t in hash_rows {
+            for &row in rows_t {
+                let src = &table_f32[row * d_head..(row + 1) * d_head];
+                if (ple_scale - 1.0_f32).abs() > 1e-7 {
+                    flat.extend(src.iter().map(|&v| v * ple_scale));
+                } else {
+                    flat.extend_from_slice(src);
+                }
+            }
+        }
+        flat
     };
-    let conv_w = ctx.to_host_f32(ple_proj.conv_weight.as_tensor())?;
+    let emb = ctx.from_host_f32(&emb_flat, [m, concat_dim])?;
+
+    // 2. Project key `[m, hc*d]` & value `[m, d]`, grouped RMSNorm on key & query (`res_hc`).
+    let key_raw = to_dtype(
+        ctx,
+        &linear_forward_match_weight_dtype(ctx, &ple_proj.key_proj, &emb)?,
+        DType::F32,
+    )?;
+    let value = to_dtype(
+        ctx,
+        &linear_forward_match_weight_dtype(ctx, &ple_proj.value_proj, &emb)?,
+        DType::F32,
+    )?;
+    let mut key = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &key_raw.view([m, hc, d])?,
+        Some(ple_proj.norm_key.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut key),
+    )?;
+    let mut query = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        res_hc,
+        Some(ple_proj.norm_query.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut query),
+    )?;
+
+    // 3. Signed-sqrt dot gate -> grouped RMSNorm -> record `normed` into `ple_cols_all` ->
+    //    dilated causal Conv1d + SiLU using committed history -> `res_hc += gated + conv_out`.
+    let mut gated = ctx.alloc([m, hc, d], DType::F32)?;
+    ple_gate_value_f32(ctx, &key, &query, &value, &mut gated)?;
+    let mut normed = ctx.alloc([m, hc, d], DType::F32)?;
+    ggml_grouped_rms_norm_q8_1_into(
+        ctx,
+        &gated,
+        Some(ple_proj.norm_conv.as_tensor()),
+        eps,
+        add_one,
+        None,
+        Some(&mut normed),
+    )?;
+    let normed_2d = normed.view([m, hc_dim])?;
+    if let Some(out_cols) = record_cols {
+        let normed_host = ctx.to_host_f32(&normed_2d)?;
+        for t in 0..m {
+            out_cols[t] = normed_host[t * hc_dim..(t + 1) * hc_dim].to_vec();
+        }
+    }
 
     let mut local_conv = committed.ple_conv.clone();
     local_conv.flush();
     let hist_w = local_conv.history_width();
-
-    let mut conved = vec![0.0_f32; m * d_ple];
-    let inv_heads = 1.0_f32 / (ple_cfg.num_heads.max(1) as f32);
-    let mut rec_cols = record_cols;
-    let mut staged_cursor = 0usize;
-
-    for (t, rows_t) in hash_rows.iter().enumerate() {
-        let mut col = vec![0.0_f32; d_ple];
-        if let Some(ref staged) = staged_host_rows {
-            for _ in rows_t {
-                let src = &staged[staged_cursor * d_ple..(staged_cursor + 1) * d_ple];
-                for c in 0..d_ple {
-                    col[c] += src[c] * inv_heads;
-                }
-                staged_cursor += 1;
-            }
-        } else if let Some(ref tbl) = table_f32 {
-            for &row in rows_t {
-                let src = &tbl[row * d_ple..(row + 1) * d_ple];
-                for c in 0..d_ple {
-                    col[c] += src[c] * inv_heads;
-                }
-            }
-        }
-        if let Some(ref mut out_cols) = rec_cols {
-            out_cols[t] = col.clone();
-        }
-        for c in 0..d_ple {
-            let w = &conv_w[c * k..(c + 1) * k];
-            let mut acc = 0.0_f32;
-            for (tap, &w_tap) in w.iter().enumerate().take(k) {
-                let lag = (k - 1 - tap) * dilation;
-                let sample = if lag == 0 {
-                    col[c]
-                } else if lag <= hist_w {
-                    local_conv.history[c * hist_w + (hist_w - lag)]
-                } else {
-                    0.0_f32
-                };
-                acc += sample * w_tap;
-            }
-            conved[t * d_ple + c] = acc;
-            if hist_w > 0 {
-                let hist = &mut local_conv.history[c * hist_w..(c + 1) * hist_w];
-                hist.copy_within(1..hist_w, 0);
-                hist[hist_w - 1] = col[c];
-            }
-        }
-    }
-
-    let h_2d = h.view([m, d])?;
-    let gate = to_dtype(
+    let hist_in = if hist_w > 0 && local_conv.channels == hc_dim {
+        Some(ctx.from_host_f32(&local_conv.history, [hc_dim, hist_w])?)
+    } else {
+        None
+    };
+    let conv_w_f32 = to_dtype(ctx, ple_proj.conv_weight.as_tensor(), DType::F32)?;
+    let mut conv_out = ctx.alloc([m, hc_dim], DType::F32)?;
+    dilated_causal_conv1d_silu_f32(
         ctx,
-        &linear_forward_match_weight_dtype(ctx, &ple_proj.gate_proj, &h_2d)?,
-        DType::F32,
+        &normed_2d,
+        &conv_w_f32,
+        hist_in.as_ref(),
+        &mut conv_out,
+        None,
+        k,
+        dilation,
     )?;
-    let ple_t = ctx.from_host_f32(&conved, [m, d_ple])?;
-    let gated = sigmoid_mul(ctx, &ple_t, &gate)?;
-    let out_2d = linear_forward_match_weight_dtype(ctx, &ple_proj.out_proj, &gated)?;
-    to_dtype(ctx, &out_2d, DType::F32)?.view([1, m, d])
+    add_in_place(ctx, &mut gated, &conv_out.view([m, hc, d])?)?;
+    add_in_place(ctx, res_hc, &gated)
 }
 
 fn incremental_dense_mlp(
@@ -7837,13 +9483,16 @@ impl QwenDecodeSession {
         let kv_plan = KvCachePlan::from_config(&layout, kv_dtype, max_seq_len, max_batch_m, 1)?;
         let kv_cache = DeviceKvCache::allocate(ctx, kv_plan)?;
         let state_cfg = decode_state_config_from_model(&model.config, step_mode, kv_cache.kv_capacity());
-        let sm = DecodeStateMachine::new(state_cfg, grammar)
+        let mut sm = DecodeStateMachine::new(state_cfg, grammar)
             .map_err(|e| Error::Config(format!("DecodeStateMachine init failed: {e}")))?;
+        if let Some(ref ple) = model.config.ple {
+            sm.set_ple_exact_params(ple);
+        }
         let session = ChatSessionState::new(session_id, sm);
         let graph_cache = DecodeGraphCache::new(16, cuda_graphs_enabled);
 
         let mut buffers_by_m = BTreeMap::new();
-        let b1 = DecodeGraphBuffers::allocate(ctx, &model.config, kv_cache.plan(), 1)?;
+        let b1 = DecodeGraphBuffers::allocate(ctx, &layout, kv_cache.plan(), 1)?;
         let shared = b1.shared_state();
         buffers_by_m.insert(1, b1);
         for m in 2..=max_batch_m {
@@ -7851,7 +9500,7 @@ impl QwenDecodeSession {
                 m,
                 DecodeGraphBuffers::allocate_with_shared_state(
                     ctx,
-                    &model.config,
+                    &layout,
                     kv_cache.plan(),
                     m,
                     Some(&shared),
@@ -8100,7 +9749,11 @@ impl QwenDecodeSession {
                             s, model, bank, &mut self.kv_cache, b1, streamed.as_deref_mut(), None, lora_ref,
                         ))?;
                         let pending = if offset + 1 == prompt_tokens.len() {
-                            Some(ctx.to_host_f32(&b1.d_hidden)?)
+                            if let Some(ref res_hc) = b1.d_res_hc {
+                                Some(ctx.to_host_f32(&res_hc.view([1, model.config.mtp_carry_dim()])?)?)
+                            } else {
+                                Some(ctx.to_host_f32(&b1.d_hidden)?)
+                            }
                         } else { None };
                         self.session.decode.step_undrafted_device_token(token, pending)
                             .map_err(|e| Error::Runtime(e.to_string()))?;
@@ -8150,7 +9803,7 @@ impl QwenDecodeSession {
                 return Ok(last_logits);
             }
 
-            let fwd = ctx.scope(|s| {
+            let mut fwd = ctx.scope(|s| {
                 forward_incremental_batch_inner(
                     s,
                     model,
@@ -8163,13 +9816,22 @@ impl QwenDecodeSession {
                     lora_ref,
                 )
             })?;
+            if let Some(ref head) = self.nextn {
+                head.populate_cpu_verify_outputs(
+                    ctx,
+                    base_pos,
+                    prompt_tokens,
+                    &self.session.decode.mtp.pending_h,
+                    &mut fwd.verify_outputs,
+                )?;
+            }
             for (i, (&tok, out)) in prompt_tokens
                 .iter()
                 .zip(fwd.verify_outputs)
                 .enumerate()
             {
                 let abs_pos = base_pos + i;
-                let n_slots = self.kv_cache.plan().slots.len();
+                let n_slots = self.kv_cache.plan().slots.len().min(out.kv_k.len());
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
                     self.kv_cache.scatter_kv_token(
@@ -8246,8 +9908,17 @@ impl QwenDecodeSession {
                         Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
                     })?;
             } else {
-                let out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
-                let n_slots = self.kv_cache.plan().slots.len();
+                let mut out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
+                if let Some(ref head) = self.nextn {
+                    head.populate_cpu_verify_outputs(
+                        ctx,
+                        base_pos,
+                        &[tok],
+                        &self.session.decode.mtp.pending_h,
+                        std::slice::from_mut(&mut out0),
+                    )?;
+                }
+                let n_slots = self.kv_cache.plan().slots.len().min(out0.kv_k.len());
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
                     self.kv_cache.scatter_kv_token(
@@ -8500,6 +10171,20 @@ impl QwenDecodeSession {
         };
 
         if !kv_already_scattered_on_device {
+            if let Some(ref head) = self.nextn {
+                let mut committed_seq = Vec::with_capacity(commit_count);
+                committed_seq.extend_from_slice(&plan.effective_drafts[..accepted_drafts]);
+                if let Some(b) = bonus_token {
+                    committed_seq.push(b);
+                }
+                head.populate_cpu_verify_outputs(
+                    ctx,
+                    base_pos,
+                    &committed_seq,
+                    &self.session.decode.mtp.pending_h,
+                    &mut staged_outputs[..commit_count],
+                )?;
+            }
             self.session.decode.stage_verify_outputs(staged_outputs)
                 .map_err(|e| Error::Runtime(format!("stage_verify_outputs failed: {e}")))?;
         }
@@ -8517,9 +10202,9 @@ impl QwenDecodeSession {
 
         // 4. Scatter ONLY accepted KV rows (when host-backed) and update `d_seq_len` to `pos_c`!
         if !kv_already_scattered_on_device {
-            let n_slots = self.kv_cache.plan().slots.len();
             for (i, (ks, vs)) in accepted_kv_rows.iter().enumerate() {
                 let abs_pos = base_pos + i;
+                let n_slots = self.kv_cache.plan().slots.len().min(ks.len());
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
                     self.kv_cache
@@ -8626,7 +10311,7 @@ impl QwenDecodeSession {
             })?;
             // The greedy path transfers M IDs instead of M full vocabularies.
             let vocab = model.config.vocab_size;
-            let d = model.config.hidden_size;
+            let carry_dim = model.config.mtp_carry_dim();
             let (winners, flat_logits) = if winners_only {
                 let bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
                 let ids = checked_winners(&bytes, m, vocab)?;
@@ -8635,7 +10320,11 @@ impl QwenDecodeSession {
                 (None, ctx.to_host_f32(&bufs.d_logits)?)
             };
             let flat_hidden = if self.session.decode.step_mode.draft_len() > 0 {
-                ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
+                if let Some(ref res_hc) = bufs.d_res_hc {
+                    ctx.to_host_f32(&res_hc.view([m, carry_dim])?)?
+                } else {
+                    ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
+                }
             } else {
                 Vec::new()
             };
@@ -8645,7 +10334,7 @@ impl QwenDecodeSession {
                     winners,
                     logits: flat_logits.chunks_exact(vocab).map(<[f32]>::to_vec).collect(),
                     verify_outputs: Vec::new(),
-                    device_hidden: flat_hidden.chunks_exact(d).map(<[f32]>::to_vec).collect(),
+                    device_hidden: flat_hidden.chunks_exact(carry_dim).map(<[f32]>::to_vec).collect(),
                 },
                 true,
             ));
@@ -9300,8 +10989,17 @@ impl QwenDecodeSession {
                         Error::Runtime(format!("step_undrafted_device_token failed: {e}"))
                     })?;
             } else {
-                let out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
-                let n_slots = self.kv_cache.plan().slots.len();
+                let mut out0 = fwd.verify_outputs.into_iter().next().expect("host m=1 output");
+                if let Some(ref head) = self.nextn {
+                    head.populate_cpu_verify_outputs(
+                        ctx,
+                        base_pos,
+                        &[tok0],
+                        &self.session.decode.mtp.pending_h,
+                        std::slice::from_mut(&mut out0),
+                    )?;
+                }
+                let n_slots = self.kv_cache.plan().slots.len().min(out0.kv_k.len());
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
                     self.kv_cache.scatter_kv_token(
@@ -9462,6 +11160,15 @@ impl QwenDecodeSession {
         };
 
         if !kv_on_dev {
+            if let Some(ref head) = self.nextn {
+                head.populate_cpu_verify_outputs(
+                    ctx,
+                    base_pos,
+                    &candidates[..commit_count],
+                    &self.session.decode.mtp.pending_h,
+                    &mut verify_fwd.verify_outputs[..commit_count],
+                )?;
+            }
             self.session.decode.stage_verify_outputs(verify_fwd.verify_outputs)
                 .map_err(|e| Error::Runtime(format!("MTP stage_verify_outputs failed: {e}")))?;
         }
@@ -9484,9 +11191,9 @@ impl QwenDecodeSession {
         }.map_err(|e| Error::Runtime(format!("MTP commit_accepted failed: {e}")))?;
 
         if !kv_on_dev {
-            let n_slots = self.kv_cache.plan().slots.len();
             for (i, (ks, vs)) in accepted_kv_rows.iter().enumerate() {
                 let abs_pos = base_pos + i;
+                let n_slots = self.kv_cache.plan().slots.len().min(ks.len());
                 for slot_idx in 0..n_slots {
                     let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
                     self.kv_cache.scatter_kv_token(
@@ -10211,5 +11918,595 @@ mod pr_l4_tests {
         let mut s_plain = QwenDecodeSession::new(&ctx, &model_base, "p", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
         let p_plain = s_plain.prefill_prompt(&ctx, &model_base, Some(&bank), &tokens).unwrap();
         assert_eq!(max_diff(&p_zero, &p_plain), 0.0, "session strength=0.0 must have exact 0.0 diff");
+    }
+}
+
+#[cfg(test)]
+mod pr_l3b_qwen4_faithful_tests {
+    use super::*;
+    use crate::config::QwenArch;
+    use crate::state_machine::ple_ngram_hash_exact_u64;
+    use crate::tokenizer::{GgufValue, parse_gguf_header};
+    use std::io::Cursor;
+    use strassen::engine::Engine;
+    use strassen::weights::WeightLoader;
+    use strassen::{QuantLane, SmArch};
+
+    fn write_gguf_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+    fn write_kv_str(buf: &mut Vec<u8>, key: &str, val: &str) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_gguf_str(buf, val);
+    }
+    fn write_kv_u32(buf: &mut Vec<u8>, key: &str, val: u32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&4u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+    fn write_kv_f32(buf: &mut Vec<u8>, key: &str, val: f32) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&val.to_le_bytes());
+    }
+    fn write_kv_u32_arr(buf: &mut Vec<u8>, key: &str, vals: &[u32]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&4u32.to_le_bytes()); // UINT32
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn write_kv_u64_arr(buf: &mut Vec<u8>, key: &str, vals: &[u64]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&10u32.to_le_bytes()); // UINT64
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    fn write_kv_bool_arr(buf: &mut Vec<u8>, key: &str, vals: &[bool]) {
+        write_gguf_str(buf, key);
+        buf.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        buf.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        buf.extend_from_slice(&(vals.len() as u64).to_le_bytes());
+        for &v in vals {
+            buf.push(u8::from(v));
+        }
+    }
+
+    #[test]
+    fn pr_l3b_u64_prime_ple_hash_eos_cut_concat_heads_and_conv_history_carry() {
+        // 1. Binary GGUF v3 round-trip of 45-bit uint64 prime multipliers (MUST NOT truncate to i32!).
+        let primes: [u64; 3] = [1_000_000_007, 35_184_372_088_777, 17_592_186_044_423];
+        let offsets: [u64; 2] = [0, 16];
+        let vocabs: [u64; 2] = [16, 16];
+        let mut kv_bytes = Vec::new();
+        let mut n_kv = 0u64;
+        let bump = |n: &mut u64| *n += 1;
+        write_kv_str(&mut kv_bytes, "general.architecture", "qwen4exp"); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.block_count", 2); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.embedding_length", 16); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.feed_forward_length", 32); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.head_count", 2); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.head_count_kv", 1); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.key_length", 16); bump(&mut n_kv);
+        write_kv_f32(&mut kv_bytes, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.hyper_connection.count", 4); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.hyper_connection.low_rank", 8); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ssm.conv_kernel", 4); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ssm.inner_size", 32); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ssm.state_size", 8); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ssm.time_step_rank", 4); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ssm.group_count", 2); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.expert_count", 4); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.expert_used_count", 2); bump(&mut n_kv);
+        write_kv_u32_arr(&mut kv_bytes, "qwen4exp.expert_feed_forward_length", &[32, 32]); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.expert_shared_feed_forward_length", 32); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.indexer.head_count", 2); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.indexer.key_length", 8); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.attention.indexer.top_k", 8); bump(&mut n_kv);
+        write_kv_u32_arr(&mut kv_bytes, "qwen4exp.attention.compress_ratios", &[0, 4]); bump(&mut n_kv);
+        write_kv_bool_arr(&mut kv_bytes, "qwen4exp.attention.recurrent_layers", &[true, false]); bump(&mut n_kv);
+        write_kv_u32_arr(&mut kv_bytes, "qwen4exp.ple.layers", &[0]); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ple.ngram_size", 3); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ple.heads_per_ngram", 1); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ple.conv_kernel", 4); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.ple.eos_token_id", 99); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.embedding_length_per_layer_input", 8); bump(&mut n_kv);
+        write_kv_u64_arr(&mut kv_bytes, "qwen4exp.ple.layer_multipliers", &primes); bump(&mut n_kv);
+        write_kv_u64_arr(&mut kv_bytes, "qwen4exp.ple.head_offsets", &offsets); bump(&mut n_kv);
+        write_kv_u64_arr(&mut kv_bytes, "qwen4exp.ple.head_vocab_sizes", &vocabs); bump(&mut n_kv);
+        write_kv_u32(&mut kv_bytes, "qwen4exp.vocab_size", 128); bump(&mut n_kv);
+
+        let mut gguf = Vec::new();
+        gguf.extend_from_slice(b"GGUF");
+        gguf.extend_from_slice(&3u32.to_le_bytes());
+        gguf.extend_from_slice(&0u64.to_le_bytes()); // n_tensors = 0
+        gguf.extend_from_slice(&n_kv.to_le_bytes());
+        gguf.extend_from_slice(&kv_bytes);
+
+        let hdr = parse_gguf_header(&mut Cursor::new(&gguf)).expect("parse GGUF v3 header");
+        assert_eq!(
+            hdr.kv.get("qwen4exp.ple.layer_multipliers"),
+            Some(&GgufValue::U64Array(primes.to_vec())),
+            "45-bit PLE primes MUST survive GGUF parsing intact as U64Array"
+        );
+        let tok_meta = [crate::tokenizer::GgufTensorMeta {
+            name: "token_embd.weight".to_owned(),
+            dims_ggml: vec![16, 128],
+            ggml_type: 0,
+            offset: 0,
+        }];
+        let parsed_cfg = QwenLmConfig::from_gguf_kv(&hdr.kv, &tok_meta).expect("QwenLmConfig::from_gguf_kv");
+        assert_eq!(parsed_cfg.arch, QwenArch::Qwen4Exp);
+        assert_eq!(parsed_cfg.hyper_connection_count, 4);
+        assert_eq!(parsed_cfg.hyper_connection_low_rank, 8);
+        let parsed_ple = parsed_cfg.ple.as_ref().expect("parsed PLE config");
+        assert_eq!(parsed_ple.layer_idx, 0);
+        assert_eq!(parsed_ple.layer_multipliers, primes);
+        assert_eq!(parsed_ple.head_offsets, vec![0u32, 16u32]);
+        assert_eq!(parsed_ple.head_vocab_sizes, vec![16u32, 16u32]);
+        assert_eq!(parsed_ple.concat_dim(), 16);
+        assert!(matches!(
+            parsed_cfg.layer_attention[1],
+            LayerAttentionKind::QsaSparseAttention { indexer_num_heads: 2, indexer_dim: 8, pool_size: 4, top_k_blocks: 2, .. }
+        ));
+
+        // 2. Exact `ple_ngram_hash_exact_u64` + EOS `cut` semantics (`qwen4exp.cpp:1465-1492`).
+        let eos = 99u32;
+        let ref_hash = |ctx0: u64, ctx1: u64, ctx2: u64| -> Vec<usize> {
+            let m2 = ctx0.wrapping_mul(primes[0]) ^ ctx1.wrapping_mul(primes[1]);
+            let m3 = m2 ^ ctx2.wrapping_mul(primes[2]);
+            vec![
+                (m2 % vocabs[0] + offsets[0]) as usize,
+                (m3 % vocabs[1] + offsets[1]) as usize,
+            ]
+        };
+        // Case A: current token IS EOS (99) — MUST NOT cut its own predecessors [5, 7]!
+        assert_eq!(
+            ple_ngram_hash_exact_u64(&[5, 7, eos], 3, 1, eos, &primes, &offsets, &vocabs),
+            ref_hash(99, 7, 5),
+            "EOS as current token must NOT cut its own predecessors"
+        );
+        // Case B: predecessor s=1 IS EOS (99) — MUST cut s=1 AND s=2 to EOS (ignoring older 5)!
+        assert_eq!(
+            ple_ngram_hash_exact_u64(&[5, eos, 12], 3, 1, eos, &primes, &offsets, &vocabs),
+            ref_hash(12, 99, 99),
+            "EOS predecessor at s=1 must cut all earlier context to EOS"
+        );
+        // Case C: only 1 predecessor [7] — s=1 is 7, missing s=2 cuts to EOS!
+        assert_eq!(
+            ple_ngram_hash_exact_u64(&[7, 12], 3, 1, eos, &primes, &offsets, &vocabs),
+            ref_hash(12, 7, 99),
+            "missing predecessor beyond start of sequence must read as EOS"
+        );
+
+        // 3. Single-shot prefill vs chunked prefill -> incremental decode PLE conv history carry!
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(engine.clone(), 8 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp);
+        let ple = cfg.ple.as_ref().expect("tiny Qwen4Exp PLE");
+        assert_eq!(ple.layer_idx, 0);
+        assert_eq!(ple.concat_dim(), ple.num_heads * ple.embd_dim);
+
+        let model = QwenLmModel::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 314),
+        )
+        .unwrap();
+        assert!(model.layers[0].ple_proj.is_some(), "PLE must attach to layer ple.layer_idx=0");
+        assert!(model.layers[1].ple_proj.is_none(), "PLE must NOT attach to non-PLE layer 1");
+
+        // 12 tokens > hist_w = (4-1)*3 = 9 so dilated causal conv1d+SiLU history fully wraps!
+        let tokens: Vec<u32> = vec![3, 5, 7, 11, 13, 17, 19, 23, 29, 2, 4, 6];
+        let h_single = model.forward_prefill_with_vision(&ctx, &tokens, None).unwrap();
+        let last_h_single = contiguous(&ctx, &h_single.narrow(1, tokens.len() - 1, 1).unwrap())
+            .unwrap()
+            .view([1, cfg.hidden_size])
+            .unwrap();
+        let logits_single = ctx.to_host_f32(&model.lm_head_forward(&ctx, &last_h_single).unwrap()).unwrap();
+
+        // Chunked prefill (7 tokens) -> incremental single-token decode (5 tokens) carrying PLE conv history!
+        let mut sess = QwenDecodeSession::new(
+            &ctx,
+            &model,
+            "ple-carry",
+            701,
+            DecodeStepMode::SingleStepOverlap,
+            KvDType::F16,
+            64,
+            None,
+            false,
+        )
+        .unwrap();
+        let mut last_logits = sess.prefill_prompt(&ctx, &model, None, &tokens[..7]).unwrap();
+        for &next_tok in &tokens[7..] {
+            let mut forced = vec![-1e6_f32; cfg.vocab_size];
+            forced[next_tok as usize] = 1e6;
+            let (sum, nl) = sess
+                .step_from_logits(&mut ctx, &model, None, &forced, SamplingParams::greedy(), None, None)
+                .unwrap();
+            assert_eq!(sum.committed_tokens, vec![next_tok]);
+            last_logits = nl;
+        }
+        let max_diff = logits_single
+            .iter()
+            .zip(&last_logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 5e-3,
+            "single-shot PLE prefill vs chunked prefill->decode conv history carry diverged: max_diff={max_diff}"
+        );
+    }
+
+    #[test]
+    fn pr_l3b_faithful_hc_pre_post_output_hc_and_gdn_sigmoid_scalar_parity() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp);
+        let model = QwenLmModel::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(engine.clone(), QuantLane::Bf16, 77),
+        )
+        .unwrap();
+
+        // 1. Structural invariants: NO `input_layernorm`/`post_attention_layernorm`/`final_norm` weights!
+        assert!(model.output_hc.is_some(), "Qwen4Exp must load output_hc");
+        assert!(model.final_norm.weight.is_none(), "Qwen4Exp has NO output_norm weight");
+        for (i, layer) in model.layers.iter().enumerate() {
+            assert!(layer.hc_attn.is_some(), "layer {i} missing hc_attn");
+            assert!(layer.hc_ffn.is_some(), "layer {i} missing hc_ffn");
+            assert!(layer.input_layernorm.weight.is_none(), "layer {i} must not load input_layernorm");
+            assert!(layer.post_attention_layernorm.weight.is_none(), "layer {i} must not load post_attention_layernorm");
+        }
+
+        // 2. Faithful HC pre/post + merged `down_inject` vs separate `down`+`inject` vs f64 scalar reference.
+        let hc = cfg.hyper_connection_count;
+        let d = cfg.hidden_size;
+        let hc_dim = hc * d;
+        let lr = cfg.hyper_connection_low_rank;
+        let t_len = 3usize;
+        let eps = cfg.rms_norm_eps;
+        let add_one = cfg.zero_centered_rmsnorm;
+
+        let x_vals: Vec<f32> = (0..t_len * hc_dim)
+            .map(|i| ((i as f32 * 0.37).sin()) * 0.8)
+            .collect();
+        let x_t = ctx.from_host_f32(&x_vals, [t_len, hc, d]).unwrap();
+        let hc_merged = model.layers[0].hc_attn.as_ref().unwrap();
+        let w_norm = ctx.to_host_f32(hc_merged.norm.as_tensor()).unwrap();
+        let w_di = ctx
+            .to_host_f32(hc_merged.down_inject.as_ref().unwrap().weight.as_tensor())
+            .unwrap();
+        let w_down = w_di[..lr * hc_dim].to_vec();
+        let w_inj = w_di[lr * hc_dim..(lr + hc) * hc_dim].to_vec();
+        let w_up = ctx.to_host_f32(hc_merged.up.weight.as_tensor()).unwrap();
+
+        // Split `down_inject` into separate `down` (`[lr, hc_dim]`) + `inject` (`[hc, hc_dim]`)
+        // to prove merged AND separate HC paths are bit-equivalent AND match scalar f64 math!
+        let mut down_dev = ctx.alloc_persistent([lr, hc_dim], DType::F32).unwrap();
+        ctx.upload_f32_into(&mut down_dev, &w_down).unwrap();
+        let mut inj_dev = ctx.alloc_persistent([hc, hc_dim], DType::F32).unwrap();
+        ctx.upload_f32_into(&mut inj_dev, &w_inj).unwrap();
+        let mut sep_map = BTreeMap::new();
+        sep_map.insert("down.weight".to_owned(), down_dev);
+        sep_map.insert("inject.weight".to_owned(), inj_dev);
+        let sep_loader = WeightLoader::from_persistent_tensors(sep_map);
+        let hc_sep = HcBlock {
+            norm: hc_merged.norm.clone(),
+            down_inject: None,
+            down: Some(sep_loader.linear("down", hc_dim, lr).unwrap()),
+            inject: Some(sep_loader.linear("inject", hc_dim, hc).unwrap()),
+            up: hc_merged.up.clone(),
+        };
+
+        let (mixed_sep, inj_sep) = hc_mix_plain(&ctx, &x_t, &hc_sep, eps, add_one).unwrap();
+        let (mixed_mrg, inj_mrg) = hc_mix_plain(&ctx, &x_t, hc_merged, eps, add_one).unwrap();
+        let mixed_sep_h = ctx.to_host_f32(&mixed_sep).unwrap();
+        let inj_sep_h = ctx.to_host_f32(&inj_sep).unwrap();
+        let mixed_mrg_h = ctx.to_host_f32(&mixed_mrg).unwrap();
+        let inj_mrg_h = ctx.to_host_f32(&inj_mrg).unwrap();
+
+        // Exact f64 scalar reference for `hc_mix` (`qwen4exp.cpp:360-427`).
+        let mut ref_mixed = vec![0.0_f32; t_len * d];
+        let mut ref_inj = vec![0.0_f32; t_len * hc];
+        let inv_hc = 1.0_f64 / hc as f64;
+        for t in 0..t_len {
+            let mut xn = vec![0.0_f64; hc_dim];
+            for s in 0..hc {
+                let base = t * hc_dim + s * d;
+                let ms: f64 = x_vals[base..base + d]
+                    .iter()
+                    .map(|&v| f64::from(v) * f64::from(v))
+                    .sum::<f64>()
+                    / d as f64;
+                let rrms = 1.0 / (ms + f64::from(eps)).sqrt();
+                for c in 0..d {
+                    let g = f64::from(w_norm[s * d + c]) + if add_one { 1.0 } else { 0.0 };
+                    xn[s * d + c] = f64::from(x_vals[base + c]) * rrms * g;
+                }
+            }
+            let mut lo_silu = vec![0.0_f64; lr];
+            for r in 0..lr {
+                let dot: f64 = (0..hc_dim)
+                    .map(|k| xn[k] * f64::from(w_down[r * hc_dim + k]))
+                    .sum();
+                let lo = dot * inv_hc;
+                lo_silu[r] = lo / (1.0 + (-lo).exp());
+            }
+            for s in 0..hc {
+                let dot: f64 = (0..hc_dim)
+                    .map(|k| xn[k] * f64::from(w_inj[s * hc_dim + k]))
+                    .sum();
+                ref_inj[t * hc + s] = (dot * inv_hc) as f32;
+            }
+            for c in 0..d {
+                let mut acc = 0.0_f64;
+                for s in 0..hc {
+                    let row = s * d + c;
+                    let g_dot: f64 = (0..lr)
+                        .map(|r| lo_silu[r] * f64::from(w_up[row * lr + r]))
+                        .sum();
+                    let sig = 1.0 / (1.0 + (-g_dot).exp());
+                    acc += xn[row] * sig;
+                }
+                ref_mixed[t * d + c] = (acc * inv_hc) as f32;
+            }
+        }
+        let max_diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff(&mixed_sep_h, &ref_mixed) < 2e-3, "hc_mix separate != scalar ref: {}", max_diff(&mixed_sep_h, &ref_mixed));
+        assert!(max_diff(&inj_sep_h, &ref_inj) < 2e-3, "hc_inject separate != scalar ref: {}", max_diff(&inj_sep_h, &ref_inj));
+        assert!(max_diff(&mixed_sep_h, &mixed_mrg_h) < 2e-3, "merged down_inject mixed != separate: {}", max_diff(&mixed_sep_h, &mixed_mrg_h));
+        assert!(max_diff(&inj_sep_h, &inj_mrg_h) < 2e-3, "merged down_inject inject != separate: {}", max_diff(&inj_sep_h, &inj_mrg_h));
+
+        // Post-block `hc_combine_in_place` (`res + block_out * 2*sigmoid(inject)`) vs scalar ref.
+        let blk_vals: Vec<f32> = (0..t_len * d).map(|i| ((i as f32 * 0.19).cos()) * 0.5).collect();
+        let blk_t = ctx.from_host_f32(&blk_vals, [1, t_len, d]).unwrap();
+        let mut res_t = ctx.from_host_f32(&x_vals, [t_len, hc, d]).unwrap();
+        hc_combine_in_place(&ctx, &mut res_t, &blk_t, &inj_sep).unwrap();
+        let res_h = ctx.to_host_f32(&res_t).unwrap();
+        let mut ref_comb = vec![0.0_f32; t_len * hc_dim];
+        for t in 0..t_len {
+            for s in 0..hc {
+                let w = 2.0_f64 / (1.0 + (-f64::from(ref_inj[t * hc + s])).exp());
+                for c in 0..d {
+                    let idx = t * hc_dim + s * d + c;
+                    ref_comb[idx] = (f64::from(x_vals[idx]) + f64::from(blk_vals[t * d + c]) * w) as f32;
+                }
+            }
+        }
+        assert!(max_diff(&res_h, &ref_comb) < 1e-5, "hc_combine_in_place != scalar 2*sigmoid ref");
+
+        // `output_hc` head mixer (no `inject`, no `output_norm`) vs scalar ref.
+        let ohc = model.output_hc.as_ref().unwrap();
+        let head_out = ctx.to_host_f32(&hc_head_mix_plain(&ctx, &res_t, ohc, eps, add_one).unwrap()).unwrap();
+        let oh_norm = ctx.to_host_f32(ohc.norm.as_tensor()).unwrap();
+        let oh_down = ctx.to_host_f32(ohc.down.weight.as_tensor()).unwrap();
+        let oh_up = ctx.to_host_f32(ohc.up.weight.as_tensor()).unwrap();
+        let mut ref_head = vec![0.0_f32; t_len * d];
+        for t in 0..t_len {
+            let mut xn = vec![0.0_f64; hc_dim];
+            for s in 0..hc {
+                let base = t * hc_dim + s * d;
+                let ms: f64 = res_h[base..base + d].iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / d as f64;
+                let rrms = 1.0 / (ms + f64::from(eps)).sqrt();
+                for c in 0..d {
+                    let g = f64::from(oh_norm[s * d + c]) + if add_one { 1.0 } else { 0.0 };
+                    xn[s * d + c] = f64::from(res_h[base + c]) * rrms * g;
+                }
+            }
+            let mut lo_silu = vec![0.0_f64; lr];
+            for r in 0..lr {
+                let dot: f64 = (0..hc_dim).map(|k| xn[k] * f64::from(oh_down[r * hc_dim + k])).sum();
+                let lo = dot * inv_hc;
+                lo_silu[r] = lo / (1.0 + (-lo).exp());
+            }
+            for c in 0..d {
+                let mut acc = 0.0_f64;
+                for s in 0..hc {
+                    let row = s * d + c;
+                    let g_dot: f64 = (0..lr).map(|r| lo_silu[r] * f64::from(oh_up[row * lr + r])).sum();
+                    acc += xn[row] / (1.0 + (-g_dot).exp());
+                }
+                ref_head[t * d + c] = (acc * inv_hc) as f32;
+            }
+        }
+        assert!(max_diff(&head_out, &ref_head) < 2e-3, "output_hc head mix != scalar ref: {}", max_diff(&head_out, &ref_head));
+
+        // 3. GDN output gate: `Qwen4Exp` uses `sigmoid(z)` (`qwen4exp.cpp:723-733`), `Qwen35` stays `silu(z)`.
+        let DecoderAttention::GatedDeltaNet(gdn_q4) = &model.layers[0].attention else {
+            panic!("expected GDN at layer 0 of tiny Qwen4Exp");
+        };
+        assert!(gdn_q4.spec.use_sigmoid_output_gate, "Qwen4Exp GDN must use sigmoid(z) output gate");
+        let q35_model = QwenLmModel::load(
+            QwenLmConfig::tiny_for_arch(QwenArch::Qwen35),
+            &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 77),
+        )
+        .unwrap();
+        let DecoderAttention::GatedDeltaNet(gdn_q35) = &q35_model.layers[0].attention else {
+            panic!("expected GDN at layer 0 of tiny Qwen35");
+        };
+        assert!(!gdn_q35.spec.use_sigmoid_output_gate, "Qwen35 GDN must keep silu(z) output gate");
+
+        let gdn_in = ctx.from_host_f32(&blk_vals, [1, t_len, d]).unwrap();
+        let out_sig = ctx.to_host_f32(&gdn_q4.forward_prefill_chunked(&ctx, &gdn_in, 64).unwrap()).unwrap();
+        let mut gdn_silu = gdn_q4.clone();
+        gdn_silu.spec.use_sigmoid_output_gate = false;
+        let out_silu = ctx.to_host_f32(&gdn_silu.forward_prefill_chunked(&ctx, &gdn_in, 64).unwrap()).unwrap();
+        assert!(
+            max_diff(&out_sig, &out_silu) > 1e-3,
+            "sigmoid(z) vs silu(z) GDN gate must produce distinct outputs"
+        );
+        // Step-by-step incremental `incremental_gdn_step` (with `use_sigmoid_output_gate = true`)
+        // must match chunked prefill `forward_prefill_chunked`!
+        let sm_cfg = decode_state_config_from_model(&cfg, DecodeStepMode::SingleStepOverlap, 32);
+        let sm = DecodeStateMachine::new(sm_cfg, None).unwrap();
+        let mut gdn_toks_all = vec![vec![None; 1]; t_len];
+        let mut gdn_conv_all = vec![vec![Vec::new(); 1]; t_len];
+        let y_inc = incremental_gdn_step(
+            &ctx,
+            0,
+            gdn_q4,
+            &gdn_in,
+            &sm,
+            0,
+            &mut gdn_toks_all,
+            &mut gdn_conv_all,
+            None,
+        )
+        .unwrap();
+        let step_outs = ctx.to_host_f32(&y_inc).unwrap();
+        assert!(
+            max_diff(&out_sig, &step_outs) < 2e-3,
+            "Qwen4Exp GDN sigmoid(z) chunked prefill != incremental step: {}",
+            max_diff(&out_sig, &step_outs)
+        );
+    }
+
+    #[test]
+    fn pr_l3b_qsa_bulk_prefill_fast_and_sparse_matches_incremental_decode_and_zero_tail() {
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(engine.clone(), 8 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp);
+        assert!(!needs_incremental_prefill(&cfg, 0), "QSA bulk prefill MUST run at base_pos=0");
+        assert!(needs_incremental_prefill(&cfg, 1), "non-zero base_pos must stay incremental");
+
+        let LayerAttentionKind::QsaSparseAttention { pool_size: kpool, top_k_blocks: n_top_pool, .. } =
+            cfg.layer_attention[1]
+        else {
+            panic!("expected QSA at layer 1 of tiny Qwen4Exp");
+        };
+        assert_eq!((kpool, n_top_pool), (4, 2)); // dense_prefix_limit = (2+1)*4 - 1 = 11
+
+        // 1. Exact `n_tail = (pos + 1) % kpool` mask invariants:
+        //    - At pos = 11: (11+1) % 4 == 0 => n_tail == 0 => ONLY 2*4 = 8 unmasked cells!
+        //    - At pos = 13: (13+1) % 4 == 2 => n_tail == 2 => 2*4 + 2 = 10 unmasked cells (12, 13 kept)!
+        let scores = ctx.from_host_f32(&[0.5, 2.0, 1.0, 0.5, 2.0, 1.0], [2, 3]).unwrap();
+        let mut topk = ctx.alloc([2, 3], DType::I32).unwrap();
+        qsa_argsort_descending_i32(&ctx, &scores, &mut topk).unwrap();
+        let d_pos = i32_slice_to_tensor(&ctx, &[11, 13], [2]).unwrap();
+        let mut mask = ctx.alloc([2, 14], DType::F32).unwrap();
+        ggml_qsa_build_mask_from_topk(&ctx, &topk, &scores, &d_pos, &mut mask, n_top_pool, kpool).unwrap();
+        let mask_vals = ctx.to_host_f32(&mask).unwrap();
+        // Row 0 (pos = 11): pools 1 (cells 4..8) and 2 (cells 8..12) selected; pool 0 (0..4) & future (12..14) = -inf.
+        let row0_live: Vec<usize> = mask_vals[0..14]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v == 0.0).then_some(i))
+            .collect();
+        assert_eq!(row0_live, vec![4, 5, 6, 7, 8, 9, 10, 11], "pos=11 must have n_tail=0 (exact 8 cells)");
+        // Row 1 (pos = 13): pools 1 (4..8) & 2 (8..12) + tail cells (12, 13) selected = 10 cells.
+        let row1_live: Vec<usize> = mask_vals[14..28]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| (v == 0.0).then_some(i))
+            .collect();
+        assert_eq!(row1_live, vec![4, 5, 6, 7, 8, 9, 10, 11, 12, 13], "pos=13 must have n_tail=2 (exact 10 cells)");
+
+        // 2. Compare bulk QSA prefill (`model::forward_prefill` AND `prefill_into_device_kv_cuda`)
+        //    against step-by-step incremental `QwenDecodeSession` on BOTH:
+        //    - Fast-path dense prefix (`seq_len = 8 <= 11`)
+        //    - Sparse path (`seq_len = 16 > 11`, crossing `pos = 11` & `pos = 15` where `n_tail == 0`!)
+        let model = QwenLmModel::load(
+            cfg.clone(),
+            &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 2026),
+        )
+        .unwrap();
+        let bank = GgmlWeightBank::new();
+
+        for &seq_len in &[8usize, 16usize] {
+            let tokens: Vec<u32> = (0..seq_len).map(|i| ((i * 5 + 3) % cfg.vocab_size) as u32).collect();
+
+            // (A) Bulk `QwenLmModel::forward_prefill_with_vision` (`forward_qsa_prefill_tiled`).
+            let h_bulk = model.forward_prefill_with_vision(&ctx, &tokens, None).unwrap();
+            let last_h_bulk = contiguous(&ctx, &h_bulk.narrow(1, seq_len - 1, 1).unwrap())
+                .unwrap()
+                .view([1, cfg.hidden_size])
+                .unwrap();
+            let logits_bulk = ctx.to_host_f32(&model.lm_head_forward(&ctx, &last_h_bulk).unwrap()).unwrap();
+
+            // (B) Bulk `prefill_into_device_kv_cuda` (`prefill_qsa_attn_cuda` + QSA cache population!).
+            let kv_plan = KvCachePlan::from_config(&cfg, KvDType::F16, 32, 1, 1).unwrap();
+            let mut kv_cache = DeviceKvCache::allocate(&ctx, kv_plan).unwrap();
+            let mut bufs = DecodeGraphBuffers::allocate(&ctx, &cfg, kv_cache.plan(), 1).unwrap();
+            let ple_win = PleTokenWindow::from_ple_config(cfg.ple.as_ref().unwrap());
+            let (logits_cuda_bulk, _carry) = prefill_into_device_kv_cuda(
+                &ctx,
+                &model,
+                &bank,
+                &tokens,
+                0,
+                &mut kv_cache,
+                &mut bufs.d_gdn_states,
+                &mut bufs.d_gdn_conv_states,
+                &mut bufs.d_qsa_key_caches,
+                &mut bufs.d_qsa_pooled_keys,
+                bufs.d_ple_conv_history.as_mut(),
+                Some(&ple_win),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            // Verify fast-path AND sparse path BOTH populated `d_qsa_key_caches` and `d_qsa_pooled_keys`!
+            let kc_host = ctx.to_host_f32(&bufs.d_qsa_key_caches[0]).unwrap();
+            let pk_host = ctx.to_host_f32(&bufs.d_qsa_pooled_keys[0]).unwrap();
+            assert!(
+                kc_host.iter().any(|&v| v.abs() > 1e-6),
+                "seq_len={seq_len}: bulk QSA prefill must populate d_qsa_key_caches"
+            );
+            assert!(
+                pk_host.iter().any(|&v| v.abs() > 1e-6),
+                "seq_len={seq_len}: bulk QSA prefill must populate d_qsa_pooled_keys"
+            );
+
+            // (C) Step-by-step single-token incremental decode (`QwenDecodeSession`).
+            let mut sess = QwenDecodeSession::new(
+                &ctx,
+                &model,
+                format!("qsa-inc-{seq_len}"),
+                800 + seq_len as u64,
+                DecodeStepMode::SingleStepOverlap,
+                KvDType::F16,
+                32,
+                None,
+                false,
+            )
+            .unwrap();
+            let mut logits_inc = sess.prefill_prompt(&ctx, &model, None, &tokens[..1]).unwrap();
+            for &tok in &tokens[1..] {
+                let mut forced = vec![-1e6_f32; cfg.vocab_size];
+                forced[tok as usize] = 1e6;
+                let (_, nl) = sess
+                    .step_from_logits(&mut ctx, &model, None, &forced, SamplingParams::greedy(), None, None)
+                    .unwrap();
+                logits_inc = nl;
+            }
+
+            let max_diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+            assert!(
+                max_diff(&logits_bulk, &logits_cuda_bulk) < 1e-4,
+                "seq_len={seq_len}: bulk forward_prefill QSA != prefill_into_device_kv_cuda QSA: diff={}",
+                max_diff(&logits_bulk, &logits_cuda_bulk)
+            );
+            assert!(
+                max_diff(&logits_bulk, &logits_inc) < 5e-3,
+                "seq_len={seq_len}: bulk forward_prefill QSA != step-by-step incremental: diff={}",
+                max_diff(&logits_bulk, &logits_inc)
+            );
+            assert!(
+                max_diff(&logits_cuda_bulk, &logits_inc) < 5e-3,
+                "seq_len={seq_len}: prefill_into_device_kv_cuda QSA != step-by-step incremental: diff={}",
+                max_diff(&logits_cuda_bulk, &logits_inc)
+            );
+        }
     }
 }

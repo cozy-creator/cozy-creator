@@ -40,6 +40,7 @@ pub enum GgufValue {
     Str(String),
     StrArray(Vec<String>),
     I32Array(Vec<i32>),
+    U64Array(Vec<u64>),
     F32Array(Vec<f32>),
     BoolArray(Vec<bool>),
     Other,
@@ -98,9 +99,42 @@ impl GgufValue {
         }
     }
 
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            Self::U64(v) => Some(v),
+            Self::U32(v) => Some(u64::from(v)),
+            Self::I32(v) if v >= 0 => Some(v as u64),
+            Self::I64(v) if v >= 0 => Some(v as u64),
+            _ => None,
+        }
+    }
+
     pub fn as_i32_slice(&self) -> Option<&[i32]> {
         match self {
             Self::I32Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64_slice(&self) -> Option<&[u64]> {
+        match self {
+            Self::U64Array(a) => Some(a.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn as_u64_vec(&self) -> Option<Vec<u64>> {
+        match self {
+            Self::U64Array(a) => Some(a.clone()),
+            Self::I32Array(a) => a.iter().map(|&v| u64::try_from(v).ok()).collect(),
+            _ => None,
+        }
+    }
+
+    pub fn as_usize_vec(&self) -> Option<Vec<usize>> {
+        match self {
+            Self::U64Array(a) => a.iter().map(|&v| usize::try_from(v).ok()).collect(),
+            Self::I32Array(a) => a.iter().map(|&v| usize::try_from(v).ok()).collect(),
             _ => None,
         }
     }
@@ -215,7 +249,14 @@ fn should_keep_array_key(key: &str) -> bool {
         || key.ends_with(".attention.head_count_kv")
         || key.ends_with(".attention.head_count")
         || key.ends_with(".attention.sliding_window_pattern")
+        || key.ends_with(".attention.compress_ratios")
+        || key.ends_with(".attention.recurrent_layers")
         || key.ends_with(".feed_forward_length")
+        || key.ends_with(".expert_feed_forward_length")
+        || key.ends_with(".ple.layers")
+        || key.ends_with(".ple.layer_multipliers")
+        || key.ends_with(".ple.head_offsets")
+        || key.ends_with(".ple.head_vocab_sizes")
 }
 
 fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Result<GgufValue> {
@@ -244,7 +285,13 @@ fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Resu
                     arr.push(read_gguf_str(r)?);
                 }
                 Ok(GgufValue::StrArray(arr))
-            } else if keep_array && matches!(elem_type, 0..=5 | 10 | 11) {
+            } else if keep_array && matches!(elem_type, 10 | 11) {
+                let mut arr = Vec::with_capacity(count_usize);
+                for _ in 0..count_usize {
+                    arr.push(read_u64(r)?);
+                }
+                Ok(GgufValue::U64Array(arr))
+            } else if keep_array && matches!(elem_type, 0..=5) {
                 let mut arr = Vec::with_capacity(count_usize);
                 for _ in 0..count_usize {
                     let v = match elem_type {
@@ -253,7 +300,6 @@ fn read_gguf_value<R: Read>(r: &mut R, vtype: u32, keep_array: bool) -> io::Resu
                         2 => i32::from(read_u16(r)?),
                         3 => i32::from(read_u16(r)? as i16),
                         4 | 5 => read_u32(r)? as i32,
-                        10 | 11 => read_u64(r)? as i32,
                         _ => unreachable!(),
                     };
                     arr.push(v);
@@ -433,11 +479,17 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
         "token_embd.weight" => return "model.embed_tokens.weight".to_owned(),
         "output_norm.weight" => return "model.norm.weight".to_owned(),
         "output.weight" => return "lm_head.weight".to_owned(),
+        "output_hc_norm.weight" => return "model.output_hc.norm.weight".to_owned(),
+        "output_hc_down.weight" => return "model.output_hc.down.weight".to_owned(),
+        "output_hc_up.weight" => return "model.output_hc.up.weight".to_owned(),
         "per_layer_token_embd.weight" if post_block_norms => {
             return "model.embed_tokens_per_layer.weight".to_owned();
         }
         "per_layer_token_embd.weight" | "engram_embd.weight" => {
             return "model.ple_embed.weight".to_owned();
+        }
+        "per_layer_token_embd.scale" | "engram_embd.scale" => {
+            return "model.ple_embed.scale".to_owned();
         }
         "per_layer_model_proj.weight" => {
             return "model.per_layer_model_projection.weight".to_owned();
@@ -467,8 +519,25 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
             "attn_output.bias" => "self_attn.o_proj.bias",
             "attn_q_norm.weight" => "self_attn.q_norm.weight",
             "attn_k_norm.weight" => "self_attn.k_norm.weight",
-            "attn_indexer_q.weight" | "qsa_indexer_q.weight" => "self_attn.indexer_q_proj.weight",
-            "attn_indexer_k.weight" | "qsa_indexer_k.weight" => "self_attn.indexer_k_proj.weight",
+            "indexer.q_proj.weight" | "attn_indexer_q.weight" | "qsa_indexer_q.weight" => {
+                "self_attn.indexer_q_proj.weight"
+            }
+            "indexer.k_proj.weight" | "attn_indexer_k.weight" | "qsa_indexer_k.weight" => {
+                "self_attn.indexer_k_proj.weight"
+            }
+            "indexer.q_norm.weight" => "self_attn.indexer_q_norm.weight",
+            "indexer.k_norm.weight" => "self_attn.indexer_k_norm.weight",
+            // Qwen4Exp low-rank gated Hyper-Connections (`qwen4exp.cpp`).
+            "hc_attn_norm.weight" => "hc_attn.norm.weight",
+            "hc_attn_down.weight" => "hc_attn.down.weight",
+            "hc_attn_up.weight" => "hc_attn.up.weight",
+            "hc_attn_inject.weight" => "hc_attn.inject.weight",
+            "hc_attn_down_inject.weight" => "hc_attn.down_inject.weight",
+            "hc_ffn_norm.weight" => "hc_ffn.norm.weight",
+            "hc_ffn_down.weight" => "hc_ffn.down.weight",
+            "hc_ffn_up.weight" => "hc_ffn.up.weight",
+            "hc_ffn_inject.weight" => "hc_ffn.inject.weight",
+            "hc_ffn_down_inject.weight" => "hc_ffn.down_inject.weight",
             "ffn_gate.weight" => "mlp.gate_proj.weight",
             "ffn_up.weight" => "mlp.up_proj.weight",
             "ffn_down.weight" => "mlp.down_proj.weight",
@@ -483,16 +552,23 @@ pub fn map_gguf_tensor_name_with_options(name: &str, post_block_norms: bool) -> 
             "ffn_gate_inp_shexp.weight" => "mlp.shared_expert_gate.weight",
             // Hybrid Gated DeltaNet / SSM linear-attention projections (Qwen3.5 / Qwen4).
             "attn_qkv.weight" | "ssm_in.weight" => "linear_attn.in_proj_qkv.weight",
+            "attn_qkv_gate.weight" => "linear_attn.in_proj_qkvz.weight",
             "attn_gate.weight" | "ssm_z.weight" => "linear_attn.in_proj_z.weight",
             "ssm_alpha.weight" => "linear_attn.in_proj_a.weight",
             "ssm_beta.weight" => "linear_attn.in_proj_b.weight",
-            "ssm_ba.weight" => "linear_attn.in_proj_ba.weight",
+            "ssm_ba.weight" | "ssm_beta_alpha.weight" => "linear_attn.in_proj_ba.weight",
             "ssm_a" | "ssm_a.weight" => "linear_attn.A_log",
             "ssm_dt.bias" => "linear_attn.dt_bias",
             "ssm_conv1d.weight" => "linear_attn.conv1d.weight",
             "ssm_norm.weight" => "linear_attn.norm.weight",
             "ssm_out.weight" => "linear_attn.out_proj.weight",
-            // Qwen4Exp PLE per-layer conv + projection weights.
+            // Qwen4Exp PLE per-layer key/value/norm/conv weights (`qwen4exp.cpp`).
+            "ple_key.weight" => "ple.key.weight",
+            "ple_value.weight" => "ple.value.weight",
+            "ple_norm_key.weight" => "ple.norm_key.weight",
+            "ple_norm_query.weight" => "ple.norm_query.weight",
+            "ple_norm_conv.weight" => "ple.norm_conv.weight",
+            "ple_conv1d.weight" => "ple.conv1d.weight",
             "ple_conv.weight" | "engram_conv.weight" => "ple.conv.weight",
             "ple_gate.weight" | "engram_gate.weight" => "ple.gate_proj.weight",
             "ple_out.weight" | "engram_out.weight" => "ple.out_proj.weight",

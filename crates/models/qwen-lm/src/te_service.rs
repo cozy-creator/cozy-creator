@@ -45,9 +45,10 @@ use crate::cuda_decode::{
 };
 use crate::lora::LlmLoraSet;
 use crate::model::{
-    QwenLmModel, inject_deepstack_in_place, inject_vision_embeds_in_place,
-    next_rope_pos_after_prefill,
+    QwenLmModel, hc_init_streams, hc_stream_mean, inject_deepstack_hc_in_place,
+    inject_deepstack_in_place, inject_vision_embeds_in_place, next_rope_pos_after_prefill,
 };
+use crate::moe_stream::{HostPleDType, HostPleTable, PLE_AUTO_HOST_MIN_BYTES};
 use crate::model::gemma4_ple::is_gemma4_audio_tensor_key;
 use crate::prefill::{
     HiddenStatePacking, LayerCapture, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
@@ -605,6 +606,7 @@ impl NativeTextEncoderService {
 
         let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
         let mut model = QwenLmModel::load(cfg, &loader)?;
+        model.ple_scale = bank.ple_scale();
         for (i, layer) in model.layers.iter_mut().enumerate() {
             if layer.layer_scalar.is_none() {
                 layer.layer_scalar = bank.layer_scalar(i);
@@ -720,6 +722,55 @@ impl NativeTextEncoderService {
             r.read_exact(&mut raw).map_err(Error::Io)?;
 
             let canonical_key = map_gguf_tensor_name_with_options(&meta.name, cfg.post_block_norms);
+            if canonical_key == "model.ple_embed.scale"
+                && gtype == GgmlType::F32
+                && raw.len() >= 4
+            {
+                let s = f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+                bank.set_ple_scale(s);
+                continue;
+            }
+            if canonical_key == "model.ple_embed.weight"
+                && shape.len() == 2
+                && (gtype.is_mmvq_mmq_weight()
+                    || gtype == GgmlType::F8E4m3
+                    || raw.len() > PLE_AUTO_HOST_MIN_BYTES)
+            {
+                let ple_dt = if gtype.is_mmvq_mmq_weight() {
+                    HostPleDType::Ggml(gtype)
+                } else {
+                    HostPleDType::from_plain_dtype(ggml_plain_dtype(gtype, &meta.name)?)?
+                };
+                let hp = HostPleTable::new(shape[0], shape[1], ple_dt, bank.ple_scale(), raw)?;
+                bank.set_host_ple(hp);
+                continue;
+            }
+            if let Some(prefix) = canonical_key.strip_suffix(".linear_attn.in_proj_ba.weight")
+                && shape.len() == 2
+                && shape[0].is_multiple_of(2)
+            {
+                let half_rows = shape[0] / 2;
+                let cols = shape[1];
+                let half_bytes = half_rows * row_bytes;
+                let b_key = format!("{prefix}.linear_attn.in_proj_b.weight");
+                let a_key = format!("{prefix}.linear_attn.in_proj_a.weight");
+                if gtype.is_mmvq_mmq_weight() {
+                    bank.register_ggml_raw(&ctx, b_key, vec![half_rows, cols], gtype, &raw[..half_bytes])?;
+                    bank.register_ggml_raw(&ctx, a_key, vec![half_rows, cols], gtype, &raw[half_bytes..2 * half_bytes])?;
+                } else {
+                    let dt = ggml_plain_dtype(gtype, &meta.name)?;
+                    for (k, bytes) in [
+                        (b_key, raw[..half_bytes].to_vec()),
+                        (a_key, raw[half_bytes..2 * half_bytes].to_vec()),
+                    ] {
+                        let mut dev = ctx.alloc_persistent([half_rows, cols], dt)?;
+                        let host = Tensor::from_host_bytes(bytes, [half_rows, cols], dt)?;
+                        copy_into(&ctx, &host, &mut dev)?;
+                        bank.register_plain_tensor(k, vec![half_rows, cols], dev)?;
+                    }
+                }
+                continue;
+            }
             if let Some(prefix) = canonical_key.strip_suffix(".mlp.experts.gate_up_proj.weight")
                 && shape.len() == 3
                 && shape[1].is_multiple_of(2)
@@ -760,11 +811,22 @@ impl NativeTextEncoderService {
 
             if canonical_key.ends_with(".mlp.shared_expert_gate.weight") && shape.len() == 1 {
                 shape = vec![1, shape[0]];
-            } else if canonical_key.ends_with(".linear_attn.conv1d.weight")
+            } else if (canonical_key.ends_with(".linear_attn.conv1d.weight")
+                || canonical_key.ends_with(".ple.conv1d.weight"))
                 && shape.len() == 3
                 && shape[1] == 1
             {
                 shape = vec![shape[0], shape[2]];
+            } else if shape.len() == 2
+                && (canonical_key.ends_with(".hc_attn.norm.weight")
+                    || canonical_key.ends_with(".hc_ffn.norm.weight")
+                    || canonical_key == "model.output_hc.norm.weight"
+                    || canonical_key.ends_with(".nextn.hc_head_norm.weight")
+                    || canonical_key.ends_with(".ple.norm_key.weight")
+                    || canonical_key.ends_with(".ple.norm_query.weight")
+                    || canonical_key.ends_with(".ple.norm_conv.weight"))
+            {
+                shape = vec![shape[0] * shape[1]];
             } else if canonical_key.ends_with(".layer_scalar") && shape.is_empty() {
                 shape = vec![1];
             }
@@ -807,6 +869,7 @@ impl NativeTextEncoderService {
 
         let loader = WeightLoader::from_persistent_tensors(bank.plain_tensors_map());
         let mut model = QwenLmModel::load(cfg, &loader)?;
+        model.ple_scale = bank.ple_scale();
         for (i, layer) in model.layers.iter_mut().enumerate() {
             if layer.layer_scalar.is_none() {
                 layer.layer_scalar = bank.layer_scalar(i);
@@ -1720,6 +1783,20 @@ fn encode_plain_prefill_with_lora(
     }
     capture.record(ctx, 0, &h)?;
     let (mut shared_kv, pos3) = (vec![None; model.layers.len()], vision.and_then(|v| v.mrope_positions.as_ref()));
+    if model.config.has_hyper_connections() {
+        let mut res_hc = hc_init_streams(ctx, &h, model.config.hyper_connection_count)?;
+        for i in 0..capture.depth {
+            model.forward_layer_prefill_hc_with_lora(ctx, &model.layers[i], &mut res_hc, token_ids, pos3, &mut shared_kv, lora)?;
+            if let Some(vis) = vision && let Some(ds) = vis.deepstack_features.get(i) {
+                inject_deepstack_hc_in_place(ctx, &mut res_hc, &vis.image_pad_indices, ds)?;
+            }
+            if capture.wants(i + 1) {
+                let mean = hc_stream_mean(ctx, &res_hc)?;
+                capture.record(ctx, i + 1, &mean)?;
+            }
+        }
+        return capture.finish(ctx, model, &res_hc, spec, &mask);
+    }
     for i in 0..capture.depth {
         model.forward_layer_prefill_with_lora(ctx, &model.layers[i], &mut h, token_ids, pos3, &mut shared_kv, lora)?;
         if let Some(vis) = vision && let Some(ds) = vis.deepstack_features.get(i) {
@@ -1941,6 +2018,8 @@ fn json_value_to_gguf_value(val: &serde_json::Value) -> GgufValue {
                         .filter_map(|v| v.as_i64().and_then(|x| i32::try_from(x).ok()))
                         .collect(),
                 )
+            } else if arr.iter().all(|v| v.as_u64().is_some()) {
+                GgufValue::U64Array(arr.iter().filter_map(serde_json::Value::as_u64).collect())
             } else if arr.iter().all(|v| v.is_boolean()) {
                 GgufValue::BoolArray(arr.iter().filter_map(serde_json::Value::as_bool).collect())
             } else if arr.iter().all(|v| v.as_f64().is_some()) {
