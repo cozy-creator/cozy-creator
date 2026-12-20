@@ -2,8 +2,8 @@
 //!
 //! Architecture invariants (`cr-402`, `cr-419`, `cr-420`, Owner decisions 2026-12-18):
 //! - Strictly `#![forbid(unsafe_code)]` and `#![deny(unreachable_pub)]`.
-//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-media`, `serde`, `serde_json`,
-//!   and `thiserror` — **ZERO `cozy-runtime` dependency!**
+//! - Depends ONLY on `cozy-plugin-spec`, `strassen`, `strassen-components`, `strassen-media`,
+//!   `serde`, `serde_json`, and `thiserror` — **ZERO `cozy-runtime` dependency!**
 //! - Exposes [`ModelPlugin`], [`ErasedModelPlugin`], [`RunCtx`], [`DenoiseLoop`], fixed-VA
 //!   [`SlotPool`], [`LatentRgbPreviewer`], [`TextEncoderService`], [`WeightSlots`], and the
 //!   `cr-420` pre-rewrite parity oracle ([`TapRecorder`], [`OracleReport`],
@@ -17,6 +17,7 @@ pub mod ctx;
 pub mod denoise;
 pub mod error;
 pub mod geometry;
+pub mod image_pipeline;
 pub mod layout;
 pub mod media;
 pub mod oracle;
@@ -27,6 +28,7 @@ pub mod prepare;
 pub mod preview;
 pub mod session;
 pub mod text_encoder;
+pub mod vae;
 pub mod vae_window;
 pub mod vram;
 pub mod weights;
@@ -54,6 +56,16 @@ pub use crate::ctx::{
 pub use crate::denoise::{DenoiseConfig, DenoiseLoop, DenoiseStats, DenoiseStep, DenoiseStepOutput, SlotPool};
 pub use crate::error::{ModelError, Result};
 pub use crate::geometry::{CanvasSizeSpec, apply_primary_edit_frame_rgb};
+pub use crate::image_pipeline::{
+    CfgMode, DecodedOutputImage, ImageDiffusionModel, ImagePipeline, ImagePipelineSession,
+    ImagePlan, LoadCtx, PluginRequest, STEP_VERIFIER_RESOURCE_KEY, StagedAssets,
+    blend_cfg_host_f32,
+};
+pub use crate::vae::{
+    FluxVaeAdapter, ImageVae, LatentNorm, QwenImageVaeAdapter, SdxlAutoencoderKlAdapter,
+    VaeExecutionHelper, VaeHandle, VaeTileStep, tensor_neg1_1_to_rgb_image,
+    tensor_neg1_1_to_rgba_image,
+};
 pub use crate::media::{DeferredStagedMedia, collect_prompt_and_direct_refs, decode_staged_image_rgb};
 pub use crate::output::{MuxedVideo, WorkDirGuard, emit_rgb8_image, emit_rgba8_image, finalize_video_output, mux_rgb8_mp4};
 pub use crate::oracle::{
