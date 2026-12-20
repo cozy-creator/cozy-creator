@@ -846,14 +846,12 @@ impl Service {
                 self.engine.root.parent().unwrap_or_else(|| self.engine.run_data_root())
             };
             let disk = || crate::reclaim::measure(disk_root).map(|d| crate::reclaim::Disk { available: d.available.saturating_sub(incoming), ..d });
-            let writer = self.store_writer.lock().unwrap().clone();
             let mut swept = crate::reclaim::sweep(&crate::reclaim::Caches {
                 engine: &self.engine,
                 catalog: &self.catalog,
                 bound: &bound,
                 kernels: kernels.as_ref(),
                 memo: pool.as_ref().and_then(|pool| pool.memo()),
-                store_writer: writer.as_ref(),
                 disk: &disk,
             })?;
             if let Some(calls) = self.calls().filter(|_| all) {
