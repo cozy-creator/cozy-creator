@@ -6351,7 +6351,11 @@ pub fn ensure_cudnn_reclaim_hook_registered(mgr: &Arc<varena::GpuMemoryManager>)
                 {
                     return 0;
                 }
-                release_loaded_cudnn_scratch_reporting(dev)
+                release_loaded_cudnn_scratch(dev);
+                // Return 0 so varena Rung 3 Step C (`poll_persistent_locked`) and Rung 4
+                // (`PersistentWaitGuard`) credit the exact unmapped `PersistentPool` bytes once
+                // stream fences complete, instead of phantom- or double-counting async retirements.
+                0
             },
         )))
     });
