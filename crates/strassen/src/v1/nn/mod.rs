@@ -48,9 +48,7 @@ pub use ggml::{
     ggml_set_kv_max, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
 };
 pub use kv_cache::{PrefixKvCache, PrefixKvCacheSpec, PrefixKvPlacement};
-pub use linear::{
-    Linear, LinearPrologue, PreparedFp8Input, PreparedInt8Input, PreparedW4a8Weight,
-};
+pub use linear::{Linear, LinearPrologue, PreparedW4a8Weight};
 pub use moe::{
     MoeRouting, MoeRoutingDevice, embedding_lookup, has_moe_grouped_gemm_swiglu,
     moe_combine_scatter_add, moe_combine_scatter_add_device, moe_gather_rows,

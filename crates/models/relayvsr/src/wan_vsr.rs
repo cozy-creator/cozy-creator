@@ -830,16 +830,15 @@ impl WanAttention {
         q.view([b, n, self.heads, self.head_dim])
     }
 
-    /// Project and full-width RMSNorm self-attention Q/K/V sharing one ConvRot-256 INT8 activation
-    /// quantization across `to_q`, `to_k`, `to_v` (zero overhead on BF16/FP8/CPU).
+    /// Project and full-width RMSNorm self-attention Q/K/V (automatically sharing quantized
+    /// activations across `to_q`, `to_k`, `to_v` via `QuantActCache`).
     fn qkv(&self, ctx: &StepCtx, x: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let (b, n) = (x.dim(0)?, x.dim(1)?);
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.to_q, &self.to_k, &self.to_v])?;
-        let q = self.to_q.forward_prepared(ctx, &prep)?;
+        let q = self.to_q.forward(ctx, x)?;
         let q = self.norm_q.forward(ctx, &q)?;
-        let k = self.to_k.forward_prepared(ctx, &prep)?;
+        let k = self.to_k.forward(ctx, x)?;
         let k = self.norm_k.forward(ctx, &k)?;
-        let v = self.to_v.forward_prepared(ctx, &prep)?;
+        let v = self.to_v.forward(ctx, x)?;
         Ok((
             q.view([b, n, self.heads, self.head_dim])?,
             k.view([b, n, self.heads, self.head_dim])?,
@@ -850,10 +849,9 @@ impl WanAttention {
     /// Project and full-width RMSNorm keys + values -> `([B, N, heads, head_dim], [B, N, heads, head_dim])`.
     fn keys_values(&self, ctx: &StepCtx, x: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, n) = (x.dim(0)?, x.dim(1)?);
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.to_k, &self.to_v])?;
-        let k = self.to_k.forward_prepared(ctx, &prep)?;
+        let k = self.to_k.forward(ctx, x)?;
         let k = self.norm_k.forward(ctx, &k)?;
-        let v = self.to_v.forward_prepared(ctx, &prep)?;
+        let v = self.to_v.forward(ctx, x)?;
         Ok((
             k.view([b, n, self.heads, self.head_dim])?,
             v.view([b, n, self.heads, self.head_dim])?,

@@ -193,16 +193,15 @@ impl FlashAttention {
         } else {
             (&self.key, &self.value)
         };
-        let prep = Linear::prepare_int8_input(ctx, x, &[&self.query, k_proj, v_proj])?;
         let q = self
             .query
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, x)?
             .view([b, n, self.heads, self.head_dim])?;
         let k_raw = k_proj
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, x)?
             .view([b, n, self.kv_heads, self.head_dim])?;
         let v_raw = v_proj
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, x)?
             .view([b, n, self.kv_heads, self.head_dim])?;
         let k = self.key_norm.forward(ctx, &k_raw)?;
         let v = self.value_norm.forward(ctx, &v_raw)?;

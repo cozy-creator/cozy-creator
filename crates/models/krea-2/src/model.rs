@@ -619,15 +619,10 @@ impl Krea2Attention {
             )));
         }
         ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let prep = Linear::prepare_int8_input(
-                s,
-                x,
-                &[&self.to_q, &self.to_k, &self.to_v, &self.to_gate],
-            )?;
-            let q_lin = self.to_q.forward_prepared(s, &prep)?;
-            let k_lin = self.to_k.forward_prepared(s, &prep)?;
-            let v_lin = self.to_v.forward_prepared(s, &prep)?;
-            let gate = self.to_gate.forward_prepared(s, &prep)?;
+            let q_lin = self.to_q.forward(s, x)?;
+            let k_lin = self.to_k.forward(s, x)?;
+            let v_lin = self.to_v.forward(s, x)?;
+            let gate = self.to_gate.forward(s, x)?;
 
             let q_4d = q_lin.view([b, seq, self.num_heads, self.head_dim])?;
             let k_4d = k_lin.view([b, seq, self.num_kv_heads, self.head_dim])?;
@@ -727,9 +722,8 @@ impl Krea2SwiGLU {
             )));
         }
         ctx.scoped_out([b, seq, self.dim], x.dtype(), |s, out| {
-            let prep = Linear::prepare_int8_input(s, x, &[&self.gate, &self.up])?;
-            let g = self.gate.forward_prepared(s, &prep)?;
-            let u = self.up.forward_prepared(s, &prep)?;
+            let g = self.gate.forward(s, x)?;
+            let u = self.up.forward(s, x)?;
             self.down.forward_swiglu_split_into(s, &g, &u, out)
         })
     }

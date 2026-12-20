@@ -664,10 +664,9 @@ impl H3ViTDecoderBlock {
         //    affine-less QK-RMSNorm + partial RoPE.
         let attn_out = ctx.scoped_out([batch, seq_len, dim], act_dtype, |s, out| {
             let n1 = rms_norm_fp32_preserve_dtype(s, &self.norm1, h, act_dtype)?;
-            let n1_prep = Linear::prepare_int8_input(s, &n1, &[&self.to_q, &self.to_k, &self.to_v])?;
-            let q_lin = self.to_q.forward_prepared(s, &n1_prep)?;
-            let k_lin = self.to_k.forward_prepared(s, &n1_prep)?;
-            let v_lin = self.to_v.forward_prepared(s, &n1_prep)?;
+            let q_lin = self.to_q.forward(s, &n1)?;
+            let k_lin = self.to_k.forward(s, &n1)?;
+            let v_lin = self.to_v.forward(s, &n1)?;
 
             let q_4d = q_lin.view([batch, seq_len, heads, head_dim])?;
             let k_4d = k_lin.view([batch, seq_len, heads, head_dim])?;

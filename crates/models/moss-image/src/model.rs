@@ -474,8 +474,8 @@ impl MossPinnedModules {
 
 /// One MOSS-Image single-stream DiT block (`layers.{i}`, 10 tensors; 42 blocks = 420 tensors).
 ///
-/// Attention uses modulated RMSNorm + separate `q/k/v` sharing one [`Linear::prepare_int8_input`]
-/// quantization/ConvRot pass (keeping `N = 3072` in Banded L2-swizzle, producing 100% contiguous
+/// Attention uses modulated RMSNorm + separate `q/k/v` sharing quantized activations via
+/// `QuantActCache` (keeping `N = 3072` in Banded L2-swizzle, producing 100% contiguous
 /// Q/K/V for cuDNN 9 SDPA & `KvCacheOp::StaticPrefix`, and avoiding 3× padded LoRA cache entries
 /// on `edit_lora`) + fused per-head QK-RMSNorm + split-half 4D RoPE + `proj_o`; FFN uses modulated
 /// RMSNorm + packed `ffn_up_gate` (`[up | gate]`, `up` FIRST, `gate` SECOND) +
@@ -593,22 +593,17 @@ impl MossDiTBlock {
                     let o = s.scoped_out([seq, d], hidden.dtype(), |o_s, o_out| {
                         let attn_out = o_s.scoped_out([seq, d], hidden.dtype(), |in_s, out| {
                             let norm_a = self.norm1.forward_adaln(in_s, hidden, &m[0], &m[1])?;
-                            let prep_qkv = Linear::prepare_int8_input(
-                                in_s,
-                                &norm_a,
-                                &[&self.proj_q, &self.proj_k, &self.proj_v],
-                            )?;
                             let mut q = self
                                 .proj_q
-                                .forward_prepared(in_s, &prep_qkv)?
+                                .forward(in_s, &norm_a)?
                                 .view([1, seq, h, hd])?;
                             let mut k = self
                                 .proj_k
-                                .forward_prepared(in_s, &prep_qkv)?
+                                .forward(in_s, &norm_a)?
                                 .view([1, seq, h, hd])?;
                             let v = self
                                 .proj_v
-                                .forward_prepared(in_s, &prep_qkv)?
+                                .forward(in_s, &norm_a)?
                                 .view([1, seq, h, hd])?;
                             rope.apply_qk_in_place(
                                 in_s,
@@ -653,8 +648,8 @@ impl MossDiTBlock {
 
     /// Execute one non-skipped CFG DiT block in-place over packed `[s_cond + s_uncond, dim]`
     /// (`[cond_tokens; uncond_tokens]`) using batched `M = s_cond + s_uncond` Q/K/V/O GEMMs
-    /// (sharing one [`Linear::prepare_int8_input`] pass across `proj_q`/`proj_k`/`proj_v` so
-    /// `N = 3072` stays in Banded L2-swizzle and Q/K/V remain 100% contiguous!), fused
+    /// (automatically sharing quantized activations across `proj_q`/`proj_k`/`proj_v` via
+    /// `QuantActCache` so `N = 3072` stays in Banded L2-swizzle and Q/K/V remain 100% contiguous!), fused
     /// attention-residual + `norm2` AdaLN (`cr-370`), SiTU FFN, and gated residuals:
     /// - When `same_seq_and_rope && s_cond == s_uncond`: runs `B = 2` batched QK-RMSNorm + 4D RoPE
     ///   + FlashAttention directly on contiguous Q/K/V views.
@@ -693,14 +688,9 @@ impl MossDiTBlock {
                             o_s.scoped_out([total_seq, d], joint_packed.dtype(), |in_s, out| {
                                 let norm_a =
                                     self.norm1.forward_adaln(in_s, joint_packed, &m[0], &m[1])?;
-                                let prep_qkv = Linear::prepare_int8_input(
-                                    in_s,
-                                    &norm_a,
-                                    &[&self.proj_q, &self.proj_k, &self.proj_v],
-                                )?;
-                                let q_all = self.proj_q.forward_prepared(in_s, &prep_qkv)?;
-                                let k_all = self.proj_k.forward_prepared(in_s, &prep_qkv)?;
-                                let v_all = self.proj_v.forward_prepared(in_s, &prep_qkv)?;
+                                let q_all = self.proj_q.forward(in_s, &norm_a)?;
+                                let k_all = self.proj_k.forward(in_s, &norm_a)?;
+                                let v_all = self.proj_v.forward(in_s, &norm_a)?;
 
                                 if same_seq_and_rope && s_cond == s_uncond {
                                     let mut q = q_all.view([2, s_cond, h, hd])?;

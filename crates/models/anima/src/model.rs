@@ -445,18 +445,17 @@ impl CosmosAttention {
         let h = self.num_heads;
         let d = self.head_dim;
 
-        let prep = Linear::prepare_int8_input(ctx, hidden, &[&self.to_q, &self.to_k, &self.to_v])?;
         let mut q = self
             .to_q
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, hidden)?
             .view([b, s, h, d])?;
         let mut k = self
             .to_k
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, hidden)?
             .view([b, s, h, d])?;
         let v = self
             .to_v
-            .forward_prepared(ctx, &prep)?
+            .forward(ctx, hidden)?
             .view([b, s, h, d])?;
 
         rope.apply_qk_in_place(ctx, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
@@ -486,15 +485,13 @@ impl CosmosAttention {
             .to_q
             .forward_with_prologue(ctx, hidden, q_prologue)?
             .view([b, sq, h, d])?;
-        let prep_kv =
-            Linear::prepare_int8_input(ctx, encoder_hidden, &[&self.to_k, &self.to_v])?;
         let k_raw = self
             .to_k
-            .forward_prepared(ctx, &prep_kv)?
+            .forward(ctx, encoder_hidden)?
             .view([b, sk, h, d])?;
         let v = self
             .to_v
-            .forward_prepared(ctx, &prep_kv)?
+            .forward(ctx, encoder_hidden)?
             .view([b, sk, h, d])?;
 
         let q = self.norm_q.forward(ctx, &q_raw)?;
@@ -1106,26 +1103,6 @@ mod tests {
             })
             .unwrap();
         assert_eq!(fused_proj, unfused_proj);
-
-        // 4. Self-attention prepared QKV matches separate Q/K/V calls bit-for-bit.
-        let prep = Linear::prepare_int8_input(
-            &ctx,
-            &hidden,
-            &[&block.attn1.to_q, &block.attn1.to_k, &block.attn1.to_v],
-        )
-        .unwrap();
-        assert_eq!(
-            block.attn1.to_q.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
-            block.attn1.to_q.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
-        );
-        assert_eq!(
-            block.attn1.to_k.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
-            block.attn1.to_k.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
-        );
-        assert_eq!(
-            block.attn1.to_v.forward_prepared(&ctx, &prep).unwrap().to_host_f32(&ctx).unwrap(),
-            block.attn1.to_v.forward(&ctx, &hidden).unwrap().to_host_f32(&ctx).unwrap(),
-        );
     }
 
     #[test]

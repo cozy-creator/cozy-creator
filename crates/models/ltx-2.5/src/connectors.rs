@@ -864,18 +864,17 @@ impl Ltx25ConnectorAttn {
                 Some(g) => Some(g.forward(s, x)?),
                 None => None,
             };
-            let prep = Linear::prepare_int8_input(s, x, &[&self.to_q, &self.to_k, &self.to_v])?;
             let mut q = self
                 .to_q
-                .forward_prepared(s, &prep)?
+                .forward(s, x)?
                 .view([batch, seq_len, h, hd])?;
             let mut k = self
                 .to_k
-                .forward_prepared(s, &prep)?
+                .forward(s, x)?
                 .view([batch, seq_len, h, hd])?;
             let v = self
                 .to_v
-                .forward_prepared(s, &prep)?
+                .forward(s, x)?
                 .view([batch, seq_len, h, hd])?;
 
             rope.apply_qk_in_place(s, &mut q, &mut k, Some(&self.norm_q), Some(&self.norm_k))?;
