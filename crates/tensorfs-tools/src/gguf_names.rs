@@ -403,6 +403,9 @@ mod tests {
     fn maps_gemma4_48_layers_with_layer_scalar_and_norms() {
         let cases = [
             ("token_embd.weight", "model.language_model.embed_tokens.weight"),
+            ("per_layer_token_embd.weight", "model.language_model.embed_tokens_per_layer.weight"),
+            ("per_layer_model_proj.weight", "model.language_model.per_layer_model_projection.weight"),
+            ("per_layer_proj_norm.weight", "model.language_model.per_layer_projection_norm.weight"),
             ("output_norm.weight", "model.language_model.norm.weight"),
             ("output.weight", "lm_head.weight"),
             ("blk.0.attn_norm.weight", "model.language_model.layers.0.input_layernorm.weight"),
@@ -418,6 +421,9 @@ mod tests {
             ("blk.47.ffn_up.weight", "model.language_model.layers.47.mlp.up_proj.weight"),
             ("blk.47.ffn_down.weight", "model.language_model.layers.47.mlp.down_proj.weight"),
             ("blk.47.post_ffw_norm.weight", "model.language_model.layers.47.post_feedforward_layernorm.weight"),
+            ("blk.34.inp_gate.weight", "model.language_model.layers.34.per_layer_input_gate.weight"),
+            ("blk.34.proj.weight", "model.language_model.layers.34.per_layer_projection.weight"),
+            ("blk.34.post_norm.weight", "model.language_model.layers.34.post_per_layer_input_norm.weight"),
             ("blk.47.layer_output_scale.weight", "model.language_model.layers.47.layer_scalar"),
         ];
         for (gguf, hf) in cases {

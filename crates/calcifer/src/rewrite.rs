@@ -3679,7 +3679,8 @@ mod tests {
         assert_eq!(qwen_i2i.presence_penalty, Some(0.0));
         assert_eq!(qwen_i2i.max_tokens, 24_000);
 
-        // 7. LTX-2.5 selects Gemma-4 `:text_encoder` component with Gemma-4 stop tokens.
+        // 7. LTX-2.5 selects generative Gemma-4-E2B-it (`expander` slot, NOT the encode-only
+        //    `gemma4_unified` `text_encoder`) with Gemma-4 stop tokens.
         let ltx = resolve_rewriter_override(
             Some("native"),
             "ltx-2.5/generate",
@@ -3699,10 +3700,7 @@ mod tests {
         )
         .unwrap()
         .expect("ltx native plan");
-        assert_eq!(
-            ltx.checkpoint,
-            "igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0:text_encoder"
-        );
+        assert_eq!(ltx.checkpoint, "google/gemma-4-e2b-it@0.2.0");
         assert!(ltx.stop.iter().any(|s| s == "<turn|>"));
 
         // 8. Kandinsky-6 selects `:text_encoder,tokenizer` components cleanly.

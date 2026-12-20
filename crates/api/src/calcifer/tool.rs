@@ -1339,7 +1339,7 @@ mod tests {
             ("flux.3-klein/image", "FLUX.3 Klein Upsampler", "expander"),
             ("p-h3-image/generate", "P-H3-Image Upsampler", "expander"),
             ("ideogram-4-6/image", "Ideogram 4.6 Magic Prompt", "magic_prompt_lora"),
-            ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "text_encoder"),
+            ("ltx-2.5/generate", "LTX-2.5 Gemma-4 Upsampler", "expander"),
             ("kandinsky-6/generate", "Kandinsky 6.0 Expander", "text_encoder"),
             ("hunyuan-image-3/image", "HunyuanImage 3.0 Think", "model"),
         ] {

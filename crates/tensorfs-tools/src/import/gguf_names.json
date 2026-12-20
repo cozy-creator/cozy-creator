@@ -244,6 +244,9 @@
     "llama_cpp_only": ["rope_freqs", "blk.{bid}.rope_freqs"],
     "tensors": {
       "token_embd": "model.language_model.embed_tokens",
+      "per_layer_token_embd": "model.language_model.embed_tokens_per_layer",
+      "per_layer_model_proj": "model.language_model.per_layer_model_projection",
+      "per_layer_proj_norm": "model.language_model.per_layer_projection_norm",
       "output_norm": "model.language_model.norm",
       "output": "lm_head",
       "blk.{bid}.attn_norm": "model.language_model.layers.{bid}.input_layernorm",
@@ -259,6 +262,9 @@
       "blk.{bid}.ffn_up": "model.language_model.layers.{bid}.mlp.up_proj",
       "blk.{bid}.ffn_down": "model.language_model.layers.{bid}.mlp.down_proj",
       "blk.{bid}.post_ffw_norm": "model.language_model.layers.{bid}.post_feedforward_layernorm",
+      "blk.{bid}.inp_gate": "model.language_model.layers.{bid}.per_layer_input_gate",
+      "blk.{bid}.proj": "model.language_model.layers.{bid}.per_layer_projection",
+      "blk.{bid}.post_norm": "model.language_model.layers.{bid}.post_per_layer_input_norm",
       "blk.{bid}.layer_output_scale.weight": "model.language_model.layers.{bid}.layer_scalar",
       "blk.{bid}.layer_output_scale": "model.language_model.layers.{bid}.layer_scalar"
     }

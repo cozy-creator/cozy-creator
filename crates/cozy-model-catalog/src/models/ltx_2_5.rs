@@ -86,6 +86,26 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
     },
+    // Separate generative Gemma-4 instruct checkpoint for prompt enhancement: upstream
+    // `Lightricks/LTX-2` fine-tuned `gemma4_unified` (`text_encoder`) strictly for diffusion
+    // conditioning (encode-only; autoregressive generation outputs random gibberish).
+    SlotSpec {
+        name: "expander",
+        kind: SlotKind::Upsampler,
+        required: false,
+        default_ref: Some("google/gemma-4-e2b-it@0.2.0"),
+        class: Some("VisionLM"),
+        components: &["model"],
+        component_use: &[
+            ("ask", &["model"]),
+        ],
+        loras: Some(&[]),
+        needs: Some("false"),
+        phase: Some("decode"),
+        min_bits: Some(4),
+        encoded_leaves: Some("accept"),
+        ..SlotSpec::EMPTY
+    },
 ];
 
 const RETAKE_SLOTS: &[SlotSpec] = &[
@@ -388,10 +408,10 @@ pub const SPEC: ModelSpec = ModelSpec {
         edit_first: true,
         native_rewriter: Some(NativeRewriterSpec {
             label: "LTX-2.5 Gemma-4 Upsampler",
-            description: "LTX-2.5 native Gemma-4-12B video prompt upsampler",
+            description: "LTX-2.5 native Gemma-4-E2B-it video prompt upsampler",
             target: "qwen3.5/ask",
-            t2i_slots: &["text_encoder"],
-            i2i_slots: &["text_encoder"],
+            t2i_slots: &["expander"],
+            i2i_slots: &["expander"],
             excluded_entrypoints: &["retake"],
             system_t2i: NativeSystemPrompt::Static(LTX25_GEMMA4_T2V_SYSTEM_PROMPT),
             system_i2i: NativeSystemPrompt::Static(LTX25_GEMMA4_I2V_SYSTEM_PROMPT),

@@ -314,4 +314,41 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn ltx_2_5_native_rewriter_uses_on_demand_generative_gemma4_expander_not_encode_only_text_encoder() {
+        let nr = models::ltx_2_5::SPEC
+            .prompting
+            .native_rewriter
+            .expect("ltx-2.5 native_rewriter");
+        assert_eq!(nr.t2i_slots, &["expander"]);
+        assert_eq!(nr.i2i_slots, &["expander"]);
+        assert!(!nr.t2i_slots.contains(&"text_encoder"));
+        assert!(!nr.i2i_slots.contains(&"text_encoder"));
+
+        let gen_ep = models::ltx_2_5::SPEC
+            .entrypoints
+            .iter()
+            .find(|ep| ep.name == "generate")
+            .expect("ltx-2.5 generate entrypoint");
+        let slots = gen_ep.slots.expect("ltx-2.5 generate slots");
+        let expander = slots
+            .iter()
+            .find(|s| s.name == "expander")
+            .expect("ltx-2.5 expander slot");
+        assert!(!expander.required);
+        assert_eq!(expander.default_ref, Some("google/gemma-4-e2b-it@0.2.0"));
+        assert_eq!(expander.needs, Some("false"));
+        assert_eq!(expander.components, &["model"]);
+
+        let te = slots
+            .iter()
+            .find(|s| s.name == "text_encoder")
+            .expect("ltx-2.5 text_encoder slot");
+        assert!(te.required);
+        assert_eq!(
+            te.default_ref,
+            Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0")
+        );
+    }
 }
