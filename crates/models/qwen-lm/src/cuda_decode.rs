@@ -2802,81 +2802,92 @@ fn prefill_cuda_impl(
                          q_idx: &mut usize,
                          rt_opt: &mut Option<&mut StreamedExpertRuntime>|
          -> Result<()> {
-            let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
-            let x_2d = x_norm.view([seq_len, d])?;
+            // The residual is the only attention output consumed by this
+            // layer's FFN. Shared KV sources also publish tensors to later
+            // layers and therefore must keep their outer lifetime.
+            let mut attention = |s: &StepCtx| -> Result<()> {
+                let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
+                let x_2d = x_norm.view([seq_len, d])?;
 
-            let attn_out = match &layer.attention {
-                DecoderAttention::Full(full) => prefill_full_attn_cuda(
-                    s,
-                    model,
-                    bank,
-                    layer_idx,
-                    full,
-                    &x_2d,
-                    &pos_dev,
-                    kv_c.as_deref_mut(),
-                    sh_kv,
-                    record_shared,
-                )?,
-                DecoderAttention::Qsa(qsa) => {
-                    if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
-                        && *q_idx < kcs.len()
-                        && *q_idx < pks.len()
-                    {
-                        let sa = format!("{prefix}.self_attn");
-                        let ik_raw = prefill_linear_proj(
-                            s,
-                            Some(bank),
-                            &format!("{sa}.indexer_k_proj.weight"),
-                            &qsa.indexer_k_proj,
-                            &x_2d,
-                        )?;
-                        let ik_f32 = to_dtype(s, &ik_raw, DType::F32)?;
-                        let kv_cap = kcs[*q_idx].dim(0)?;
-                        ggml_qsa_sparse_mask(
-                            s,
-                            None,
-                            &ik_f32,
-                            &pos_dev,
-                            &mut kcs[*q_idx],
-                            &mut pks[*q_idx],
-                            None,
-                            seq_len,
-                            qsa.indexer_dim,
-                            qsa.pool_size.max(1),
-                            qsa.top_k_blocks.max(1),
-                            kv_cap,
-                        )?;
-                    }
-                    *q_idx += 1;
-                    prefill_full_attn_cuda(
+                let attn_out = match &layer.attention {
+                    DecoderAttention::Full(full) => prefill_full_attn_cuda(
                         s,
                         model,
                         bank,
                         layer_idx,
-                        &qsa.full,
+                        full,
                         &x_2d,
                         &pos_dev,
                         kv_c.as_deref_mut(),
                         sh_kv,
                         record_shared,
-                    )?
-                }
-                DecoderAttention::GatedDeltaNet(gdn) => {
-                    let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
-                    let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
-                    let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
-                    *g_idx += 1;
-                    out
-                }
-            };
+                    )?,
+                    DecoderAttention::Qsa(qsa) => {
+                        if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
+                            && *q_idx < kcs.len()
+                            && *q_idx < pks.len()
+                        {
+                            let sa = format!("{prefix}.self_attn");
+                            let ik_raw = prefill_linear_proj(
+                                s,
+                                Some(bank),
+                                &format!("{sa}.indexer_k_proj.weight"),
+                                &qsa.indexer_k_proj,
+                                &x_2d,
+                            )?;
+                            let ik_f32 = to_dtype(s, &ik_raw, DType::F32)?;
+                            let kv_cap = kcs[*q_idx].dim(0)?;
+                            ggml_qsa_sparse_mask(
+                                s,
+                                None,
+                                &ik_f32,
+                                &pos_dev,
+                                &mut kcs[*q_idx],
+                                &mut pks[*q_idx],
+                                None,
+                                seq_len,
+                                qsa.indexer_dim,
+                                qsa.pool_size.max(1),
+                                qsa.top_k_blocks.max(1),
+                                kv_cap,
+                            )?;
+                        }
+                        *q_idx += 1;
+                        prefill_full_attn_cuda(
+                            s,
+                            model,
+                            bank,
+                            layer_idx,
+                            &qsa.full,
+                            &x_2d,
+                            &pos_dev,
+                            kv_c.as_deref_mut(),
+                            sh_kv,
+                            record_shared,
+                        )?
+                    }
+                    DecoderAttention::GatedDeltaNet(gdn) => {
+                        let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
+                        let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
+                        let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
+                        *g_idx += 1;
+                        out
+                    }
+                };
 
-            let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
-                rms_norm_match_weight_dtype(s, pn, &attn_out)?
-            } else {
-                attn_out
+                let attn_resid = if let Some(ref pn) = layer.post_attn_out_norm {
+                    rms_norm_match_weight_dtype(s, pn, &attn_out)?
+                } else {
+                    attn_out
+                };
+                add_in_place(s, h_buf, &attn_resid)?;
+                Ok(())
             };
-            add_in_place(s, h_buf, &attn_resid)?;
+            if record_shared {
+                attention(s)?;
+            } else {
+                s.scope(attention)?;
+            }
 
             // GPU-native Qwen4Exp PLE injection during prefill (supports both GPU-resident PLE and
             // `MemoryRegime::HostPle` unique-row staged GPU tables with zero OOM!).
