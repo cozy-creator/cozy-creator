@@ -1699,6 +1699,10 @@ engine_sha256?: string,
  */
 sidecar_schema_hash?: string | null,
 /**
+ * Lowercase 64-hex SHA-256 digest of the active on-disk/loaded Strassen kernel sidecar library.
+ */
+sidecar_sha256?: string | null,
+/**
  * `os/arch`.
  */
 platform: string,

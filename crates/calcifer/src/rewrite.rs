@@ -3386,7 +3386,8 @@ mod tests {
             .is_none()
         );
 
-        // 1. MiniMax-H3-Image PE uses its own xhigh/JSON PE system/user prompt, top_k=20, and unwraps expanded_caption JSON.
+        // 1. MiniMax-H3-Image PE leaves `system` empty so `cozy-llama` loads the checkpoint's
+        //    verbatim `prompt/t2i/*` & `prompt/edit/*` author assets, with top_k=20 and thinking=true.
         let mm = resolve_rewriter_override(
             Some("native"),
             "minimax-h3-image/generate",
@@ -3407,9 +3408,8 @@ mod tests {
         .unwrap()
         .expect("minimax-h3-image native plan");
         assert_eq!(mm.target, "qwen3.5/ask");
-        assert!(mm.system.contains("Reasoning effort is set to xhigh"));
-        assert!(mm.system.contains("expanded_caption and aspect_ratio"));
-        assert!(mm.user.contains("input_text: a sunlit harbor"));
+        assert!(mm.system.is_empty());
+        assert_eq!(mm.user, "a sunlit harbor");
         assert!(mm.thinking);
         assert_eq!(mm.temperature, 1.0);
         assert_eq!(mm.top_k, Some(20));
@@ -3502,11 +3502,7 @@ mod tests {
         );
         assert_eq!(ideo.user, "Aspect ratio: 3:4\nPrompt: poster reading ALPINE");
         assert_eq!(ideo.top_k, Some(20));
-        assert!(
-            ideo.t2i_brief
-                .as_ref()
-                .is_some_and(|b| b.system.contains("structured image-generation briefs"))
-        );
+        assert!(ideo.t2i_brief.is_none());
 
         let ideo_i2i = resolve_rewriter_override(
             Some("native"),

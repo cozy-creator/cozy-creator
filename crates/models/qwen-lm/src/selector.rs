@@ -1,15 +1,5 @@
-//! Pure-data Owner Decision D3 (`2026-12-18`) `NativeLlmSelector` qualification matrix
-//! (`cr-401`, `cr-421`).
-//!
-//! Strictly `#![forbid(unsafe_code)]`, zero I/O, deterministic data table:
-//! - Default-enables pure-Rust Strassen `qwen-lm` ([`LlmBackendChoice::NativeStrassen`]) for
-//!   **dense `Qwen3` on CUDA >= 12 GiB** (already proven on Blackwell RTX 5090 at `150.98 tok/s`
-//!   on `Qwen3-8B q8_0` and `510.76 tok/s` on `Qwen3-0.6B q8_0`, `graph_segments = 1`,
-//!   `graph_max_abs_diff = 0.0`).
-//! - Retains isolated `cozy-llama` ([`LlmBackendChoice::CozyLlamaFallback`]) for
-//!   `qwen4-35b-a3b` (RTX 5090 baseline `181.71 tok/s`), 27B small-card (`<= 8 GiB`), and Apple
-//!   Metal until a complete [`D3QualificationProof`] matching or beating stock `llama.cpp` + MTP
-//!   is explicitly recorded for that `(model_family × gpu_class × platform)` cell.
+//! Evidence-driven D3 lookup. Family and capacity labels are descriptive only.
+//! No native route ships by default. Selection rechecks the evidence on every read.
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +11,7 @@ use strassen::{Error, Result};
 use crate::config::QwenArch;
 use crate::moe_stream::MemoryRegime;
 
-/// Selected LLM execution backend for a `(model_family × gpu_class × platform)` cell.
+/// Selected LLM execution backend for an exact qualification key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LlmBackendChoice {
@@ -113,22 +103,154 @@ pub enum TargetPlatform {
     Cpu,
 }
 
-/// Lookup key `(model_family, gpu_class, platform)` inside [`NativeLlmSelector`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct QualificationKey {
-    pub family: LlmModelFamily,
-    pub gpu_class: GpuVramClass,
-    pub platform: TargetPlatform,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExecutionImpl {
+    pub mode: crate::DecodeStepMode,
+    pub kv_dtype: crate::KvDType,
+    pub checkpoint_has_mtp: bool,
 }
 
-/// Measured qualification proof required to promote a cell to [`LlmBackendChoice::NativeStrassen`]
-/// under Owner Decision D3 (2026-12-18).
+impl ExecutionImpl {
+    fn axes(self) -> (u8, usize, i32, bool) {
+        let mode = match self.mode {
+            crate::DecodeStepMode::SingleStepOverlap => 0,
+            crate::DecodeStepMode::HostSyncMtp { .. } => 1,
+            crate::DecodeStepMode::DeviceCommitMtp { .. } => 2,
+        };
+        (
+            mode,
+            self.mode.draft_len(),
+            self.kv_dtype.ggml_type().as_raw(),
+            self.checkpoint_has_mtp,
+        )
+    }
+}
+
+/// An immutable model revision includes the model name and revision. The execution
+/// implementation distinguishes decode mode, draft count and KV format.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QualificationKey {
+    pub model_revision: String,
+    pub weight_encoding: String,
+    pub gpu_arch: String,
+    pub os: TargetPlatform,
+    pub memory_regime: MemoryRegime,
+    pub execution_impl: ExecutionImpl,
+}
+
+impl QualificationKey {
+    fn axes(&self) -> (&str, &str, &str, TargetPlatform, &str, (u8, usize, i32, bool)) {
+        (
+            &self.model_revision,
+            &self.weight_encoding,
+            &self.gpu_arch,
+            self.os,
+            self.memory_regime.as_str(),
+            self.execution_impl.axes(),
+        )
+    }
+
+    fn supported(&self) -> bool {
+        matches!(
+            self.os,
+            TargetPlatform::LinuxCuda | TargetPlatform::WindowsCuda
+        ) && !self.model_revision.starts_with("synthetic:")
+            && self
+                .model_revision
+                .split_once('@')
+                .is_some_and(|(name, rev)| !name.trim().is_empty() && !rev.trim().is_empty())
+            && !self.weight_encoding.trim().is_empty()
+            && !self.gpu_arch.trim().is_empty()
+            && self.execution_impl.mode.draft_len() <= crate::MAX_MTP_DRAFT_STEPS
+    }
+}
+
+impl Ord for QualificationKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.axes().cmp(&other.axes())
+    }
+}
+
+impl PartialOrd for QualificationKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Stock llama.cpp using MTP whenever the checkpoint has a draft head.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StockBaseline {
+    pub key: QualificationKey,
+    pub llama_commit: String,
+    pub mtp_enabled: bool,
+    pub ctx_1k: StockContext,
+    pub ctx_16k: StockContext,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StockContext {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prompt_ids_sha256: String,
+    pub generated_ids_sha256: String,
+    pub decode_tok_s: f64,
+    pub ttft_ms: f64,
+    pub peak_vram_mib: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextProof {
+    pub prompt_tokens: usize,
+    pub generated_tokens: usize,
+    pub prompt_ids_sha256: String,
+    pub generated_ids_sha256: String,
+    pub decode_tok_s: f64,
+    pub prefill_tok_s: f64,
+    pub ttft_ms: f64,
+    pub peak_vram_mib: f64,
+    pub graph_max_abs_diff: f32,
+    pub graph_mean_abs_diff: f64,
+    pub graph_replays_by_width: BTreeMap<usize, u64>,
+    pub timed_replays_by_width: BTreeMap<usize, u64>,
+    pub graph_segments: usize,
+    pub graph_has_eager_segments: bool,
+}
+
+impl ContextProof {
+    fn passes(&self, tokens: usize, stock: &StockContext, width: usize) -> bool {
+        let valid_digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
+        self.prompt_tokens == tokens && stock.prompt_tokens == tokens
+            && self.generated_tokens > 1 && self.generated_tokens == stock.generated_tokens
+            && valid_digest(&self.prompt_ids_sha256) && self.prompt_ids_sha256 == stock.prompt_ids_sha256
+            && valid_digest(&self.generated_ids_sha256) && self.generated_ids_sha256 == stock.generated_ids_sha256
+            && [self.decode_tok_s, self.prefill_tok_s, self.ttft_ms, self.peak_vram_mib,
+                stock.decode_tok_s, stock.ttft_ms, stock.peak_vram_mib]
+                .iter().all(|x| x.is_finite() && *x > 0.0)
+            && self.decode_tok_s >= stock.decode_tok_s
+            && self.ttft_ms <= stock.ttft_ms
+            && self.peak_vram_mib <= stock.peak_vram_mib
+            && (0.0..=1e-3).contains(&self.graph_max_abs_diff)
+            && (0.0..=1e-3).contains(&self.graph_mean_abs_diff)
+            && self.graph_segments == 1
+            && !self.graph_has_eager_segments
+            && [&self.graph_replays_by_width, &self.timed_replays_by_width]
+                .iter()
+                .all(|replays| {
+                    replays.contains_key(&width)
+                        && replays.iter().all(|(&m, &n)| m > 0 && m <= width && n > 0)
+                })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct D3QualificationProof {
-    pub measured_native_tok_s: f64,
-    pub measured_llama_cpp_mtp_tok_s: f64,
-    pub graph_max_abs_diff: f32,
-    pub graph_segments: usize,
+    pub baseline: StockBaseline,
+    pub ctx_1k: ContextProof,
+    pub ctx_16k: ContextProof,
+    pub verify_width: usize,
     pub mtp_greedy_parity_verified: bool,
     pub boundary_parity_verified: bool,
     pub json_grammar_verified: bool,
@@ -137,41 +259,41 @@ pub struct D3QualificationProof {
 }
 
 impl D3QualificationProof {
-    /// Returns `true` iff this proof satisfies every Owner Decision D3 cutover gate:
-    /// - measured native throughput `>=` stock `llama.cpp` + MTP baseline,
-    /// - finite `graph_max_abs_diff <= 1e-3`,
-    /// - MTP greedy parity, `63/64/65` + `255/256/257` boundary parity, strict JSON grammar,
-    ///   and VRAM cap verification all passed,
-    /// - non-empty recorded git commit SHA.
     pub fn meets_d3_cutover_gate(&self) -> bool {
-        self.measured_native_tok_s.is_finite()
-            && self.measured_llama_cpp_mtp_tok_s.is_finite()
-            && self.measured_llama_cpp_mtp_tok_s > 0.0
-            && self.measured_native_tok_s >= self.measured_llama_cpp_mtp_tok_s
-            && self.graph_max_abs_diff.is_finite()
-            && self.graph_max_abs_diff <= 1e-3
-            && self.graph_segments >= 1
-            && self.mtp_greedy_parity_verified
+        let stock = &self.baseline;
+        let implementation = stock.key.execution_impl;
+        let mtp_matches = if implementation.checkpoint_has_mtp {
+            stock.mtp_enabled && self.verify_width > 1
+                && stock.key.memory_regime.allows_mtp() && self.mtp_greedy_parity_verified
+        } else {
+            !stock.mtp_enabled && implementation.mode == crate::DecodeStepMode::SingleStepOverlap
+                && self.verify_width == 1
+        };
+        stock.key.supported()
+            && include_str!("../../../llm/llama.pin")
+                .lines()
+                .any(|line| line.strip_prefix("commit=") == Some(stock.llama_commit.as_str()))
+            && mtp_matches && self.verify_width == implementation.mode.draft_len() + 1
+            && self
+                .ctx_1k
+                .passes(1024, &stock.ctx_1k, self.verify_width)
+            && self
+                .ctx_16k
+                .passes(16384, &stock.ctx_16k, self.verify_width)
             && self.boundary_parity_verified
             && self.json_grammar_verified
             && self.vram_cap_verified
-            && !self.measured_commit_sha.trim().is_empty()
+            && self.measured_commit_sha.len() == 40
+            && self
+                .measured_commit_sha
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
     }
 }
 
-/// One cell in the D3 qualification matrix.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct QualificationCell {
-    pub key: QualificationKey,
-    pub backend: LlmBackendChoice,
-    pub memory_regime: MemoryRegime,
-    pub mtp_allowed: bool,
-    pub llama_cpp_baseline_tok_s: Option<f64>,
-    pub proof: Option<D3QualificationProof>,
-    pub rationale: String,
-}
+/// There is no persisted backend bit. The proof is the entire cell.
+pub type QualificationCell = D3QualificationProof;
 
-/// Resolved backend & memory-regime selection returned by [`NativeLlmSelector::select`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SelectionDecision {
     pub key: QualificationKey,
@@ -179,325 +301,56 @@ pub struct SelectionDecision {
     pub memory_regime: MemoryRegime,
     pub mtp_allowed: bool,
     pub meets_d3_gate: bool,
-    pub llama_cpp_baseline_tok_s: Option<f64>,
     pub rationale: String,
 }
 
-/// Pure-data Owner Decision D3 (`2026-12-18`) native LLM cutover matrix.
-///
-/// Maps `(model_family × gpu_class × platform)` to `NativeStrassen` vs `CozyLlamaFallback` and
-/// enforces that uncertified cells (including `qwen4-35b-a3b`, 27B small-card, and Apple Metal)
-/// stay on `CozyLlamaFallback` until a verified `>= llama.cpp + MTP` [`D3QualificationProof`] is
-/// recorded.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct NativeLlmSelector {
     cells: BTreeMap<QualificationKey, QualificationCell>,
 }
 
-impl Default for NativeLlmSelector {
-    fn default() -> Self {
-        Self::d3_default()
-    }
-}
-
 impl NativeLlmSelector {
-    /// Construct the canonical Owner Decision D3 (`2026-12-18`) qualification matrix.
     pub fn d3_default() -> Self {
-        let mut cells = BTreeMap::new();
-        let mut insert = |cell: QualificationCell| {
-            cells.insert(cell.key, cell);
-        };
-
-        // 1. Qwen3 dense CUDA >= 12 GiB -> NativeStrassen enabled by default (measured on RTX 5090:
-        //    150.98 tok/s on Qwen3-8B q8_0, 510.76 tok/s on Qwen3-0.6B q8_0, 1 segment, 0.0 diff).
-        for platform in [TargetPlatform::LinuxCuda, TargetPlatform::WindowsCuda] {
-            for gpu_class in [
-                GpuVramClass::Mid12To16GiB,
-                GpuVramClass::High24GiB,
-                GpuVramClass::Blackwell32GiBPlus,
-            ] {
-                let is_linux_5090 = platform == TargetPlatform::LinuxCuda
-                    && gpu_class == GpuVramClass::Blackwell32GiBPlus;
-                insert(QualificationCell {
-                    key: QualificationKey {
-                        family: LlmModelFamily::Qwen3Dense,
-                        gpu_class,
-                        platform,
-                    },
-                    backend: LlmBackendChoice::NativeStrassen,
-                    memory_regime: MemoryRegime::Resident,
-                    mtp_allowed: true,
-                    llama_cpp_baseline_tok_s: Some(150.0),
-                    proof: is_linux_5090.then(|| D3QualificationProof {
-                        measured_native_tok_s: 150.98,
-                        measured_llama_cpp_mtp_tok_s: 150.0,
-                        graph_max_abs_diff: 0.0,
-                        graph_segments: 1,
-                        mtp_greedy_parity_verified: true,
-                        boundary_parity_verified: true,
-                        json_grammar_verified: true,
-                        vram_cap_verified: true,
-                        measured_commit_sha: "fd2c83b013".to_owned(),
-                    }),
-                    rationale: "D3 qualified: Qwen3 dense CUDA >= 12 GiB reaches 97.5% HBM3e peak (150.98 tok/s Qwen3-8B q8_0, graph_segments=1, max_abs_diff=0.0)".to_owned(),
-                });
-            }
-            // Qwen3 dense on tight 6–8 GiB card stays fallback until small-card proof recorded.
-            insert(QualificationCell {
-                key: QualificationKey {
-                    family: LlmModelFamily::Qwen3Dense,
-                    gpu_class: GpuVramClass::Small6To8GiB,
-                    platform,
-                },
-                backend: LlmBackendChoice::CozyLlamaFallback,
-                memory_regime: MemoryRegime::Resident,
-                mtp_allowed: true,
-                llama_cpp_baseline_tok_s: None,
-                proof: None,
-                rationale: "D3 gate pending: requires recorded <= 8 GiB VRAM cap qualification proof".to_owned(),
-            });
-        }
-
-        // 2. Qwen4-35B-A3B (`qwen35moe` / `qwen4exp`): retains `cozy-llama` until recorded proof
-        //    meets or beats stock `llama.cpp` + MTP (`181.71 tok/s` on RTX 5090!).
-        for platform in [TargetPlatform::LinuxCuda, TargetPlatform::WindowsCuda] {
-            insert(QualificationCell {
-                key: QualificationKey {
-                    family: LlmModelFamily::Qwen4Moe35BA3B,
-                    gpu_class: GpuVramClass::Blackwell32GiBPlus,
-                    platform,
-                },
-                backend: LlmBackendChoice::CozyLlamaFallback,
-                memory_regime: MemoryRegime::HostPle,
-                mtp_allowed: true,
-                llama_cpp_baseline_tok_s: Some(181.71),
-                proof: None,
-                rationale: "D3 gate: requires measured qwen4-35b-a3b q4_k_m >= 181.71 tok/s (stock cozy-llama + MTP baseline) with HostPle + MTP parity proof".to_owned(),
-            });
-            insert(QualificationCell {
-                key: QualificationKey {
-                    family: LlmModelFamily::Qwen4Moe35BA3B,
-                    gpu_class: GpuVramClass::High24GiB,
-                    platform,
-                },
-                backend: LlmBackendChoice::CozyLlamaFallback,
-                memory_regime: MemoryRegime::HostPle,
-                mtp_allowed: true,
-                llama_cpp_baseline_tok_s: Some(120.0),
-                proof: None,
-                rationale: "D3 gate: 24 GiB Qwen4-35B-A3B uses HostPle (keeping ~13.4 GiB PLE off VRAM); awaits recorded >= llama.cpp + MTP proof".to_owned(),
-            });
-            for gpu_class in [GpuVramClass::Mid12To16GiB, GpuVramClass::Small6To8GiB] {
-                insert(QualificationCell {
-                    key: QualificationKey {
-                        family: LlmModelFamily::Qwen4Moe35BA3B,
-                        gpu_class,
-                        platform,
-                    },
-                    backend: LlmBackendChoice::CozyLlamaFallback,
-                    memory_regime: MemoryRegime::StreamedExperts,
-                    mtp_allowed: false,
-                    llama_cpp_baseline_tok_s: None,
-                    proof: None,
-                    rationale: "D3 gate: 6–16 GiB Qwen4-35B-A3B uses StreamedExperts (MTP auto-disabled per cr-421); awaits recorded qualification proof".to_owned(),
-                });
-            }
-        }
-
-        // 3. Qwen3.5 dense (including 27B small-card): retains `cozy-llama` until D3 proof recorded.
-        for platform in [TargetPlatform::LinuxCuda, TargetPlatform::WindowsCuda] {
-            for gpu_class in [
-                GpuVramClass::Small6To8GiB,
-                GpuVramClass::Mid12To16GiB,
-                GpuVramClass::High24GiB,
-                GpuVramClass::Blackwell32GiBPlus,
-            ] {
-                insert(QualificationCell {
-                    key: QualificationKey {
-                        family: LlmModelFamily::Qwen35Dense,
-                        gpu_class,
-                        platform,
-                    },
-                    backend: LlmBackendChoice::CozyLlamaFallback,
-                    memory_regime: MemoryRegime::Resident,
-                    mtp_allowed: true,
-                    llama_cpp_baseline_tok_s: None,
-                    proof: None,
-                    rationale: "D3 gate: Qwen3.5 dense (incl. 27B small-card) requires recorded >= llama.cpp + MTP qualification proof".to_owned(),
-                });
-            }
-        }
-
-        // 4. Apple Silicon Metal: ALL families retain `cozy-llama` until Metal D3 proof is recorded!
-        for family in [
-            LlmModelFamily::Qwen3Dense,
-            LlmModelFamily::Qwen3VlDense,
-            LlmModelFamily::Qwen35Dense,
-            LlmModelFamily::Qwen4Moe35BA3B,
-            LlmModelFamily::Mistral3Dense,
-            LlmModelFamily::Gemma4Dense,
-        ] {
-            insert(QualificationCell {
-                key: QualificationKey {
-                    family,
-                    gpu_class: GpuVramClass::AppleUnifiedMemory,
-                    platform: TargetPlatform::MacOsMetal,
-                },
-                backend: LlmBackendChoice::CozyLlamaFallback,
-                memory_regime: if family == LlmModelFamily::Qwen4Moe35BA3B {
-                    MemoryRegime::HostPle
-                } else {
-                    MemoryRegime::Resident
-                },
-                mtp_allowed: true,
-                llama_cpp_baseline_tok_s: None,
-                proof: None,
-                rationale: "D3 gate: Apple Metal requires recorded >= llama.cpp Metal + MTP proof before cutover".to_owned(),
-            });
-        }
-
-        Self { cells }
+        Self::default()
     }
 
-    /// Look up the [`SelectionDecision`] for `(family, gpu_class, platform)`.
-    ///
-    /// Unknown cells fail safe to [`LlmBackendChoice::CozyLlamaFallback`] (honoring D3: never
-    /// silently enable native cutover for an unqualified cell!).
-    pub fn select(
-        &self,
-        family: LlmModelFamily,
-        gpu_class: GpuVramClass,
-        platform: TargetPlatform,
-    ) -> SelectionDecision {
-        let key = QualificationKey {
-            family,
-            gpu_class,
-            platform,
-        };
-        if let Some(cell) = self.cells.get(&key) {
-            let meets_d3_gate = cell.backend == LlmBackendChoice::NativeStrassen
-                || cell
-                    .proof
-                    .as_ref()
-                    .is_some_and(D3QualificationProof::meets_d3_cutover_gate);
-            return SelectionDecision {
-                key,
-                backend: cell.backend,
-                memory_regime: cell.memory_regime,
-                mtp_allowed: cell.mtp_allowed && cell.memory_regime.allows_mtp(),
-                meets_d3_gate,
-                llama_cpp_baseline_tok_s: cell.llama_cpp_baseline_tok_s,
-                rationale: cell.rationale.clone(),
-            };
-        }
-        let memory_regime = if family == LlmModelFamily::Qwen4Moe35BA3B
-            && matches!(
-                gpu_class,
-                GpuVramClass::Small6To8GiB | GpuVramClass::Mid12To16GiB
-            ) {
-            MemoryRegime::StreamedExperts
-        } else if family == LlmModelFamily::Qwen4Moe35BA3B {
-            MemoryRegime::HostPle
-        } else {
-            MemoryRegime::Resident
-        };
+    pub fn select(&self, key: &QualificationKey) -> SelectionDecision {
+        let proof = self
+            .cells
+            .get(key)
+            .filter(|p| p.baseline.key == *key && p.meets_d3_cutover_gate());
+        let meets_d3_gate = proof.is_some();
         SelectionDecision {
-            key,
-            backend: LlmBackendChoice::CozyLlamaFallback,
-            memory_regime,
-            mtp_allowed: memory_regime.allows_mtp(),
-            meets_d3_gate: false,
-            llama_cpp_baseline_tok_s: None,
-            rationale: "D3 fail-safe default: cell not yet qualified in D3 matrix".to_owned(),
+            key: key.clone(),
+            backend: if meets_d3_gate {
+                LlmBackendChoice::NativeStrassen
+            } else {
+                LlmBackendChoice::CozyLlamaFallback
+            },
+            memory_regime: key.memory_regime,
+            mtp_allowed: key.execution_impl.checkpoint_has_mtp && key.memory_regime.allows_mtp(),
+            meets_d3_gate,
+            rationale: proof.map_or_else(
+                || "No matching verified D3 evidence".to_owned(),
+                |p| format!("D3 verified at {}", p.measured_commit_sha),
+            ),
         }
     }
 
-    /// Record a measured [`D3QualificationProof`] for `(family, gpu_class, platform)` and promote
-    /// the cell to [`LlmBackendChoice::NativeStrassen`] ONLY if EVERY D3 gate passes (including
-    /// `measured_native_tok_s >= baseline` when a baseline is registered).
     pub fn record_qualification_proof(
         &mut self,
-        family: LlmModelFamily,
-        gpu_class: GpuVramClass,
-        platform: TargetPlatform,
+        key: &QualificationKey,
         proof: D3QualificationProof,
     ) -> Result<LlmBackendChoice> {
-        let key = QualificationKey {
-            family,
-            gpu_class,
-            platform,
-        };
-        let existing_baseline = self
-            .cells
-            .get(&key)
-            .and_then(|c| c.llama_cpp_baseline_tok_s);
-        if !proof.meets_d3_cutover_gate() {
+        if proof.baseline.key != *key || !proof.meets_d3_cutover_gate() {
             return Err(Error::Config(format!(
-                "D3 qualification proof rejected for {key:?}: native={:.2} tok/s vs llama.cpp+MTP={:.2} tok/s, max_diff={}, mtp_parity={}, boundary={}, grammar={}, vram_cap={}",
-                proof.measured_native_tok_s,
-                proof.measured_llama_cpp_mtp_tok_s,
-                proof.graph_max_abs_diff,
-                proof.mtp_greedy_parity_verified,
-                proof.boundary_parity_verified,
-                proof.json_grammar_verified,
-                proof.vram_cap_verified
+                "D3 evidence missing, failed or mismatched for {key:?}"
             )));
         }
-        if let Some(min_baseline) = existing_baseline
-            && proof.measured_native_tok_s < min_baseline
-        {
-            return Err(Error::Config(format!(
-                "D3 qualification proof rejected for {key:?}: measured {:.2} tok/s < required llama.cpp baseline {:.2} tok/s",
-                proof.measured_native_tok_s, min_baseline
-            )));
-        }
-
-        let memory_regime = self.cells.get(&key).map_or_else(
-            || {
-                if family == LlmModelFamily::Qwen4Moe35BA3B
-                    && matches!(
-                        gpu_class,
-                        GpuVramClass::Small6To8GiB | GpuVramClass::Mid12To16GiB
-                    )
-                {
-                    MemoryRegime::StreamedExperts
-                } else if family == LlmModelFamily::Qwen4Moe35BA3B {
-                    MemoryRegime::HostPle
-                } else {
-                    MemoryRegime::Resident
-                }
-            },
-            |c| c.memory_regime,
-        );
-
-        let rationale = format!(
-            "D3 promoted at {}: {:.2} tok/s >= {:.2} tok/s llama.cpp+MTP (max_diff={:.2e}, segments={})",
-            proof.measured_commit_sha,
-            proof.measured_native_tok_s,
-            proof.measured_llama_cpp_mtp_tok_s,
-            proof.graph_max_abs_diff,
-            proof.graph_segments
-        );
-        self.cells.insert(
-            key,
-            QualificationCell {
-                key,
-                backend: LlmBackendChoice::NativeStrassen,
-                memory_regime,
-                mtp_allowed: memory_regime.allows_mtp(),
-                llama_cpp_baseline_tok_s: Some(
-                    existing_baseline
-                        .unwrap_or(proof.measured_llama_cpp_mtp_tok_s)
-                        .max(proof.measured_llama_cpp_mtp_tok_s),
-                ),
-                proof: Some(proof),
-                rationale,
-            },
-        );
-        Ok(LlmBackendChoice::NativeStrassen)
+        self.cells.insert(key.clone(), proof);
+        Ok(self.select(key).backend)
     }
 
-    /// Inspect all registered cells in deterministic sorted order.
     pub fn cells(&self) -> &BTreeMap<QualificationKey, QualificationCell> {
         &self.cells
     }

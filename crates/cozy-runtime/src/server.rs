@@ -660,6 +660,7 @@ struct LlmSidecarVramDonor {
     slot: Arc<Mutex<Option<CozyLlamaClient>>>,
     warm_resident_tes: Arc<Mutex<Vec<WarmLoadedTeEntry>>>,
     in_flight: Arc<AtomicU32>,
+    preserve_matching_te: Arc<AtomicBool>,
     child_pid: Arc<AtomicU32>,
     loaded_vram_bytes: Arc<AtomicU64>,
     shared_daemon: Arc<Mutex<Option<(PathBuf, u32)>>>,
@@ -681,6 +682,7 @@ impl LlmSidecarVramDonor {
             slot: Arc::clone(&cache.slot),
             warm_resident_tes: Arc::clone(&cache.warm_resident_tes),
             in_flight: Arc::clone(&cache.in_flight),
+            preserve_matching_te: Arc::clone(&cache.preserve_matching_te),
             child_pid: Arc::clone(&cache.child_pid),
             loaded_vram_bytes: Arc::clone(&cache.loaded_vram_bytes),
             shared_daemon: Arc::clone(&cache.shared_daemon),
@@ -774,7 +776,10 @@ impl LlmSidecarVramDonor {
         wanted_bytes: u64,
         probe: impl Fn(u32) -> Option<u64>,
     ) -> bool {
-        if wanted_bytes == 0 || self.in_flight.load(Ordering::Acquire) > 0 {
+        if wanted_bytes == 0
+            || self.in_flight.load(Ordering::Acquire) > 0
+            || self.preserve_matching_te.load(Ordering::Acquire)
+        {
             return true;
         }
         if self.rpc_vram_bytes() == Some(0) {
@@ -834,7 +839,9 @@ impl LlmSidecarVramDonor {
                 .rpc_vram_bytes()
                 .unwrap_or(FALLBACK_LLM_SIDECAR_VRAM_BYTES),
         };
-        let idle = if self.in_flight.load(Ordering::Acquire) > 0 {
+        let idle = if self.in_flight.load(Ordering::Acquire) > 0
+            || self.preserve_matching_te.load(Ordering::Acquire)
+        {
             0
         } else {
             held
@@ -865,6 +872,7 @@ impl varena::ReclaimHook for LlmSidecarVramDonor {
         }) {
             if wanted_bytes > 0
                 && self.in_flight.load(Ordering::Acquire) == 0
+                && !self.preserve_matching_te.load(Ordering::Acquire)
                 && self.rpc_vram_bytes() == Some(0)
             {
                 let released = self.reconcile_external_vram(0);
@@ -875,7 +883,9 @@ impl varena::ReclaimHook for LlmSidecarVramDonor {
             return 0;
         }
         let mut guard = self.slot.lock().unwrap_or_else(|e| e.into_inner());
-        if self.in_flight.load(Ordering::Acquire) > 0 {
+        if self.in_flight.load(Ordering::Acquire) > 0
+            || self.preserve_matching_te.load(Ordering::Acquire)
+        {
             return 0;
         }
         let taken = guard.take();
@@ -3015,10 +3025,7 @@ impl ExecutorSession {
             crate::ulysses_runtime::compiled_parallel_capabilities()
         };
         let previews = u32::from(self.supports_live_previews());
-        let sidecar_schema_hash = Some(format!(
-            "0x{:016x}",
-            strassen::internal::kernels::SIDECAR_SCHEMA_HASH
-        ));
+        let (sidecar_sha256, sidecar_schema_hash) = self.resolve_hello_sidecar_identity();
         Frame {
             reply: "hello".into(),
             ok: true,
@@ -3040,9 +3047,72 @@ impl ExecutorSession {
                 parallel_capabilities,
                 step_yield: 1,
                 sidecar_schema_hash,
+                sidecar_sha256,
             },
             ..Frame::default()
         }
+    }
+
+    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` from an actually loaded or
+    /// configured on-disk sidecar file; NEVER fabricates compile-time `SIDECAR_SCHEMA_HASH` (`cl-1446`).
+    fn resolve_hello_sidecar_identity(&self) -> (Option<String>, Option<String>) {
+        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity() {
+            let matches = match self.config.sidecar_path.as_deref() {
+                None => true,
+                Some(p) if p.is_file() => loaded.path == p,
+                Some(p) if p.is_dir() => loaded.path.starts_with(p),
+                Some(_) => false,
+            };
+            if matches {
+                return (Some(loaded.sha256), loaded.schema_hash.map(|h| format!("0x{h:016x}")));
+            }
+        }
+        let Some(cfg) = self.config.sidecar_path.as_deref().filter(|p| !p.as_os_str().is_empty()) else {
+            return (None, None);
+        };
+        let resolved: Option<(PathBuf, Option<SmArch>)> = if cfg.is_file() {
+            let arch = strassen::internal::kernels::expected_arch_from_sidecar_filename(cfg)
+                .or_else(|| self.config.target_arch_explicit.then_some(self.config.target_arch));
+            Some((cfg.to_path_buf(), arch))
+        } else if !cfg.is_dir() {
+            None
+        } else if cfg!(target_os = "macos") {
+            let m = cfg.join("strassen_kernels_apple.metallib");
+            m.is_file().then_some((m, None))
+        } else {
+            let live_arch = if self.config.target_arch_explicit {
+                Some(self.config.target_arch)
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    let dev = if self.devices.trim().is_empty() { 0 } else { parse_first_cuda_device(&self.devices) };
+                    strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(dev)
+                        .ok()
+                        .and_then(SmArch::from_sm_code)
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    None
+                }
+            };
+            live_arch
+                .and_then(|a| {
+                    let c = cfg.join(a.sidecar_filename());
+                    c.is_file().then_some((c, Some(a)))
+                })
+                .or_else(|| {
+                    let mut found: Vec<_> = fs::read_dir(cfg).ok()?.flatten().filter_map(|e| {
+                        let p = e.path();
+                        let a = p.is_file().then(|| strassen::internal::kernels::expected_arch_from_sidecar_filename(&p))??;
+                        (p.file_name()?.to_str()? == a.sidecar_filename()).then_some((p, Some(a)))
+                    }).collect();
+                    (found.len() == 1).then(|| found.pop().unwrap())
+                })
+        };
+        let Some((path, arch)) = resolved else { return (None, None); };
+        strassen::internal::kernels::probe_sidecar_identity(&path, arch)
+            .map(|info| (Some(info.sha256), info.schema_hash.map(|h| format!("0x{h:016x}"))))
+            .unwrap_or((None, None))
     }
 
     /// Returns `true` only when the active runtime/module actually emits live preview frames
@@ -5010,9 +5080,9 @@ impl ExecutorSession {
         incoming_name: &str,
         devs: &[i32],
         geom: Option<&DenoiseGeometry>,
-    ) -> (u64, u64, Vec<Arc<strassen::engine::Engine>>) {
+    ) -> varena::Result<(u64, u64, Vec<Arc<strassen::engine::Engine>>)> {
         let Some(&dev) = devs.first() else {
-            return (0, 0, Vec::new());
+            return Ok((0, 0, Vec::new()));
         };
         let cu_rt =
             strassen::internal::cuda_ffi::CudaBlockGraphRuntime::new_on_device_scoped(dev, 0).ok();
@@ -5043,7 +5113,7 @@ impl ExecutorSession {
             ))
         };
         let Some((raw_live_free, raw_total_vram)) = query_mem() else {
-            return (0, 0, Vec::new());
+            return Ok((0, 0, Vec::new()));
         };
         let total_vram = effective_gpu_capacity_bytes(
             raw_total_vram,
@@ -5060,7 +5130,7 @@ impl ExecutorSession {
             dev_ctx.snapshot().accounted_used_vram_bytes,
         );
         let Some(incoming) = self.constructions.get(incoming_name) else {
-            return (0, total_vram, Vec::new());
+            return Ok((0, total_vram, Vec::new()));
         };
         let verified_peak = incoming.effective_verified_peak_vram_for_geometry(geom);
         let weight_bytes = incoming.estimated_gpu_weight_bytes();
@@ -5124,6 +5194,31 @@ impl ExecutorSession {
             },
         );
         let final_required = effective_post_te_headroom_bytes(0, post_te_required_headroom, false);
+        let mut all_incoming_region_ids: Vec<u64> = Vec::new();
+        let mut incoming_owner_ids_by_dev: Vec<(i32, u64)> = Vec::new();
+        for &d in devs {
+            let mut dev_regions: Vec<u64> = Vec::new();
+            for eng in &incoming_engines {
+                if eng.device_ordinal() == d {
+                    for rid in eng.varena_weight_region_ids() {
+                        if !dev_regions.contains(&rid) {
+                            dev_regions.push(rid);
+                        }
+                        if !all_incoming_region_ids.contains(&rid) {
+                            all_incoming_region_ids.push(rid);
+                        }
+                    }
+                    if let Some(oid) = eng.varena_owner_id()
+                        && !incoming_owner_ids_by_dev.contains(&(d, oid))
+                    {
+                        incoming_owner_ids_by_dev.push((d, oid));
+                    }
+                }
+            }
+            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                mgr.set_upcoming_region_order(&dev_regions);
+            }
+        }
         let worker_state = Arc::clone(&self.worker_state);
         let shared_flux2_vae = self.shared_flux2_vae.clone();
         let relieved = run_pre_invoke_vram_relief(
@@ -5133,9 +5228,28 @@ impl ExecutorSession {
             preserve_matching_te,
             &query_free,
             |req| {
-                devs.iter().fold(0u64, |acc, &d| {
-                    acc.saturating_add(crate::gpu_residency::ensure_free_vram(d, req))
-                })
+                let _region_protect = varena::protect_reclaim_regions(&all_incoming_region_ids);
+                let _owner_protects: Vec<varena::ReclaimProtectGuard> = incoming_owner_ids_by_dev
+                    .iter()
+                    .filter_map(|&(d, oid)| {
+                        varena::GpuMemoryManager::get(d).map(|mgr| {
+                            mgr.protect_reclaim(varena::ReclaimProtect::NONE.with_hook_owner(oid))
+                        })
+                    })
+                    .collect();
+                let _te_preserve_guards: Vec<_> = devs
+                    .iter()
+                    .map(|&d| {
+                        worker_state
+                            .llm_client_for_gpu(d)
+                            .preserve_matching_te_guard(preserve_matching_te)
+                    })
+                    .collect();
+                crate::gpu_residency::try_ensure_free_vram_across_devices_with(
+                    devs,
+                    req,
+                    crate::gpu_residency::try_ensure_free_vram,
+                )
             },
             || {
                 let dev_llm = worker_state.llm_client_for_gpu(dev);
@@ -5171,7 +5285,7 @@ impl ExecutorSession {
                     let _ = crate::gpu_residency::trim_gpu_fast(dev);
                 }
             },
-        );
+        )?;
         if relieved {
             self.enforce_host_ram_budget_excluding(Some(incoming_name));
             self.sync_vram_authority_for_devices(devs);
@@ -5183,7 +5297,7 @@ impl ExecutorSession {
                 "completed pre-invoke VRAM pressure relief"
             );
         }
-        (final_required, total_vram, incoming_engines)
+        Ok((final_required, total_vram, incoming_engines))
     }
 
     fn on_release(&mut self, constructions: &[String]) {
@@ -6092,23 +6206,78 @@ impl ExecutorSession {
         // `verified_peak_vram()` + safety headroom vs. live `cuMemGetInfo_v2` free VRAM — with
         // zero GPU-size magic thresholds.
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-        struct PostTeHeadroomGuard(SharedLlmClientCache);
+        struct PostTeHeadroomGuard {
+            llm: SharedLlmClientCache,
+            devices: Vec<i32>,
+        }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         impl Drop for PostTeHeadroomGuard {
             fn drop(&mut self) {
-                self.0.clear_post_te_headroom_context();
+                self.llm.clear_post_te_headroom_context();
+                for &d in &self.devices {
+                    if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                        mgr.clear_upcoming_region_order();
+                    }
+                }
             }
         }
         #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
         let (_post_te_headroom_guard, _active_model_leases) =
             if !target_devs.is_empty() {
                 let invoke_geom = prepared_app.geometry.as_ref();
-                let (required_headroom, effective_total_vram, incoming_engines) = self
+                let (required_headroom, effective_total_vram, incoming_engines) = match self
                     .relieve_vram_pressure_for_invoke(
                         &invoke.construction,
                         &target_devs,
                         invoke_geom,
-                    );
+                    ) {
+                    Ok(triple) => triple,
+                    Err(err) => {
+                        for &d in &target_devs {
+                            if let Some(mgr) = varena::GpuMemoryManager::get(d) {
+                                mgr.clear_upcoming_region_order();
+                            }
+                        }
+                        tracing::error!(
+                            construction = %invoke.construction,
+                            request_id = %invoke.request_id,
+                            devices = ?target_devs,
+                            error = %err,
+                            "pre-invoke varena ensure_free_vram failed"
+                        );
+                        let (variant_name, block_count, verified_peak) = self
+                            .constructions
+                            .get(&invoke.construction)
+                            .map(|c| {
+                                (
+                                    c.variant_name(),
+                                    c.block_count(),
+                                    c.effective_verified_peak_vram_for_geometry(invoke_geom),
+                                )
+                            })
+                            .unwrap_or_else(|| (invoke.construction.clone(), 0, 0));
+                        clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
+                        let mut frame = invoke_error_to_frame(
+                            map_varena_reclaim_invoke_err(err),
+                            invoke.request_id,
+                            &variant_name,
+                            block_count,
+                            verified_peak,
+                            t0,
+                        )?;
+                        if let Some(reason) = frame_cuda_poisoned_reason(&frame) {
+                            frame.quiescent = false;
+                            if frame.poisoned.is_empty() {
+                                frame.poisoned = reason.clone();
+                            }
+                            if let Some(ref mut outcome) = frame.outcome {
+                                outcome.code = CUDA_CONTEXT_POISONED_CODE.into();
+                            }
+                            self.poison_cuda_context_for(&target_devs, &reason);
+                        }
+                        return Ok(frame);
+                    }
+                };
                 invoke_llm_cache.set_post_te_headroom_context(
                     required_headroom,
                     effective_total_vram,
@@ -6123,7 +6292,13 @@ impl ExecutorSession {
                         ctx.acquire_model_lease(&invoke.construction)
                     })
                     .collect();
-                (Some(PostTeHeadroomGuard(invoke_llm_cache.clone())), leases)
+                (
+                    Some(PostTeHeadroomGuard {
+                        llm: invoke_llm_cache.clone(),
+                        devices: target_devs.clone(),
+                    }),
+                    leases,
+                )
             } else {
                 (None, Vec::new())
             };
@@ -6791,6 +6966,25 @@ fn map_strassen_invoke_err(err: Error) -> InvokeError {
                 InvokeError::ExecutionFailed(message)
             }
         }
+    }
+}
+
+#[cfg_attr(
+    not(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows")))),
+    allow(dead_code)
+)]
+fn map_varena_reclaim_invoke_err(err: varena::Error) -> InvokeError {
+    let message = format!("pre-invoke VRAM reclaim failed: {err}");
+    match err {
+        varena::Error::Poisoned(_) => InvokeError::Categorized {
+            code: CUDA_CONTEXT_POISONED_CODE,
+            message,
+        },
+        other if other.is_oom() => InvokeError::Categorized {
+            code: "device_out_of_memory",
+            message,
+        },
+        _ => map_strassen_invoke_err(Error::Kernel(message)),
     }
 }
 
@@ -7845,18 +8039,18 @@ fn run_pre_invoke_vram_relief(
     incoming_weights_still_resident: bool,
     preserve_matching_te: bool,
     mut query_free: impl FnMut() -> Option<u64>,
-    mut varena_ensure_free: impl FnMut(u64) -> u64,
+    mut varena_ensure_free: impl FnMut(u64) -> varena::Result<u64>,
     mut reclaim_idle_llm: impl FnMut(),
     mut demote_ulysses_follower: impl FnMut(),
     mut clear_shared_flux2_vae: impl FnMut(),
-) -> bool {
+) -> varena::Result<bool> {
     if initial_free >= required_free {
-        return false;
+        return Ok(false);
     }
-    let varena_freed = varena_ensure_free(required_free);
+    let varena_freed = varena_ensure_free(required_free)?;
     let mut still_short = || query_free().is_some_and(|f| f < required_free);
     if !still_short() {
-        return varena_freed > 0;
+        return Ok(varena_freed > 0);
     }
     let mut llm_reclaimed = false;
     if incoming_weights_still_resident && !preserve_matching_te {
@@ -7872,7 +8066,7 @@ fn run_pre_invoke_vram_relief(
     if !llm_reclaimed && still_short() {
         reclaim_idle_llm();
     }
-    true
+    Ok(true)
 }
 
 /// Resolve the exact physical GPU ordinal(s) owning a construction's warm runner:
@@ -14312,12 +14506,13 @@ mod tests {
                 |req| {
                     assert_eq!(req, 12 * gib);
                     record("varena");
-                    if satisfy_at == "varena" { 8 * gib } else { 0 }
+                    Ok(if satisfy_at == "varena" { 8 * gib } else { 0 })
                 },
                 || record("llm"),
                 || record("ulysses"),
                 || record("vae"),
-            );
+            )
+            .expect("successful pre-invoke relief must return Ok");
             (relieved, steps.into_inner())
         };
         assert_eq!(run(12 * gib, false, true, "none"), (false, vec![]));
@@ -14328,6 +14523,28 @@ mod tests {
             (true, vec!["varena", "ulysses", "vae", "llm"])
         );
         assert_eq!(run(4 * gib, true, false, "llm"), (true, vec!["varena", "llm"]));
+
+        // S3 follow-up: reclaim errors MUST propagate cleanly as Err instead of collapsing into Ok(0).
+        let err = run_pre_invoke_vram_relief(
+            4 * gib,
+            12 * gib,
+            true,
+            true,
+            || Some(4 * gib),
+            |_| Err(varena::Error::Poisoned("sticky fault".into())),
+            || panic!("fallback must not run after fatal varena error"),
+            || panic!("fallback must not run after fatal varena error"),
+            || panic!("fallback must not run after fatal varena error"),
+        )
+        .expect_err("varena error must propagate out of pre-invoke relief");
+        assert!(matches!(err, varena::Error::Poisoned(_)));
+        assert!(matches!(
+            map_varena_reclaim_invoke_err(err),
+            InvokeError::Categorized {
+                code: CUDA_CONTEXT_POISONED_CODE,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -16114,9 +16331,10 @@ mod tests {
         assert!(hello.ok);
         assert_eq!(hello.hello.option_b_worker, 0);
         assert_eq!(
-            hello.hello.sidecar_schema_hash.as_deref(),
-            Some(format!("0x{:016x}", strassen::internal::kernels::SIDECAR_SCHEMA_HASH).as_str())
+            hello.hello.sidecar_schema_hash, None,
+            "Hello must not fabricate compile-time SIDECAR_SCHEMA_HASH when no sidecar is configured or loaded"
         );
+        assert_eq!(hello.hello.sidecar_sha256, None);
         assert!(
             hello
                 .hello
@@ -16189,6 +16407,33 @@ mod tests {
         });
         assert!(!load_refused.ok);
         assert_eq!(load_refused.code, "custom_gpu_kernel_isolation_required");
+    }
+
+    #[test]
+    fn hello_reports_real_on_disk_sidecar_sha256_and_tracks_modifications() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let name = if cfg!(target_os = "macos") {
+            "strassen_kernels_apple.metallib".to_owned()
+        } else {
+            SmArch::Sm120.sidecar_filename()
+        };
+        let file = dir.path().join(name);
+        fs::write(&file, b"authentic-sidecar-bytes-v1").expect("write v1");
+        let sha_v1 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v1");
+        let session = ExecutorSession::new(ServerConfig {
+            sidecar_path: Some(dir.path().to_path_buf()),
+            ..ServerConfig::default()
+        });
+        let h1 = session.on_hello();
+        assert!(h1.ok);
+        assert_eq!(h1.hello.sidecar_sha256.as_deref(), Some(sha_v1.as_str()));
+        assert_eq!(h1.hello.sidecar_schema_hash, None);
+
+        fs::write(&file, b"tampered-or-stale-sidecar-bytes-v2").expect("write v2");
+        let sha_v2 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v2");
+        assert_ne!(sha_v1, sha_v2);
+        let h2 = session.on_hello();
+        assert_eq!(h2.hello.sidecar_sha256.as_deref(), Some(sha_v2.as_str()));
     }
 
     #[test]
@@ -17845,6 +18090,40 @@ mod tests {
         assert_eq!(
             mgr2.external_vram_bytes_by_kind(varena::ExternalVramKind::InProcessLlmGrant),
             0
+        );
+
+        // 3. `preserve_matching_te_guard(true)` MUST short-circuit `LlmSidecarVramDonor` so
+        //    `varena` Rung 4 does not unload a matching TE that `server.rs` intends to keep,
+        //    and dropping the guard restores normal reclaimability.
+        cache.child_pid.store(4242, Ordering::Release);
+        cache.record_memory_snapshot(Some(LlmMemorySnapshot {
+            device: Some(0),
+            vram_live_bytes: Some(4 * GIB_U64),
+            loaded_constructions: 1,
+            resident_weight_bytes: 4 * GIB_U64,
+            ..Default::default()
+        }));
+        assert!(!donor2.should_short_circuit_reclaim_with_probe(2 * GIB_U64, |_| Some(4 * GIB_U64)));
+        assert_eq!(donor2.holdings_with_probe(|_| Some(4 * GIB_U64)), (4 * GIB_U64, 4 * GIB_U64));
+        {
+            let _preserve = cache.preserve_matching_te_guard(true);
+            assert!(
+                donor2.should_short_circuit_reclaim_with_probe(2 * GIB_U64, |_| Some(4 * GIB_U64)),
+                "preserve_matching_te guard must prevent Rung 4 from evicting matching TE"
+            );
+            assert_eq!(
+                donor2.holdings_with_probe(|_| Some(4 * GIB_U64)),
+                (4 * GIB_U64, 0),
+                "preserved matching TE must report 0 reclaimable idle bytes"
+            );
+            assert_eq!(
+                <LlmSidecarVramDonor as varena::ReclaimHook>::reclaim(donor2.as_ref(), 2 * GIB),
+                0
+            );
+        }
+        assert!(
+            !donor2.should_short_circuit_reclaim_with_probe(2 * GIB_U64, |_| Some(4 * GIB_U64)),
+            "dropping preserve_matching_te guard must restore normal donor reclaimability"
         );
     }
 }

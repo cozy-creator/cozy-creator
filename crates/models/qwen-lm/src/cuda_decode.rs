@@ -69,6 +69,8 @@ use crate::state_machine::{
 };
 use crate::tokenizer::map_gguf_tensor_name_with_options;
 
+pub(crate) mod nextn;
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -225,6 +227,7 @@ pub fn canonicalize_qwen_tensor_key(name: &str, post_block_norms: bool) -> Strin
 #[derive(Debug, Default, Clone)]
 pub struct GgmlWeightBank {
     weights: BTreeMap<String, LoadedWeight>,
+    projected_nextn: bool,
     host_ple: Option<HostPleTable>,
 }
 
@@ -233,6 +236,7 @@ impl GgmlWeightBank {
     pub fn new() -> Self {
         Self {
             weights: BTreeMap::new(),
+            projected_nextn: false,
             host_ple: None,
         }
     }
@@ -1608,6 +1612,42 @@ pub struct DecodeGraphCache {
     cache: GraphCache<DecodeGraphSlotMeta>,
     owner: GraphOwner<DecodeGraphSlotMeta>,
     step_graph: StepGraph,
+    // Released after the captured graph objects, so a slot cannot be reclaimed early.
+    namespace: Option<std::sync::Arc<()>>,
+}
+
+#[derive(Default)]
+struct DecodeNamespaces(Vec<std::sync::Weak<()>>);
+
+impl DecodeNamespaces {
+    fn acquire(&mut self) -> Result<(u16, std::sync::Arc<()>)> {
+        // Recycle the lowest vacant namespace. Engine graph slots are bounded
+        // and persist across owners, so an ever-increasing counter leaks slots.
+        let index = self.0.iter().position(|owner| owner.strong_count() == 0)
+            .unwrap_or(self.0.len());
+        let ns = u16::try_from(0x8000 + index)
+            .map_err(|_| Error::Schedule("too many live Qwen graph sessions".into()))?;
+        let owner = std::sync::Arc::new(());
+        if index == self.0.len() {
+            self.0.push(std::sync::Arc::downgrade(&owner));
+        } else {
+            self.0[index] = std::sync::Arc::downgrade(&owner);
+        }
+        Ok((ns, owner))
+    }
+}
+
+#[test]
+fn live_qwen_graph_owners_do_not_collide_or_leak_slots() {
+    let mut pool = DecodeNamespaces::default();
+    let (first, lease) = pool.acquire().unwrap();
+    let (second, _other) = pool.acquire().unwrap();
+    assert_ne!(first, second);
+    drop(lease);
+    for _ in 0..4096 {
+        assert_eq!(pool.acquire().unwrap().0, first);
+    }
+    assert_eq!(pool.0.len(), 2);
 }
 
 impl std::fmt::Debug for DecodeGraphCache {
@@ -1630,6 +1670,7 @@ impl DecodeGraphCache {
             cache,
             owner,
             step_graph,
+            namespace: None,
         }
     }
 
@@ -1644,6 +1685,13 @@ impl DecodeGraphCache {
         key: &DecodeGraphKey,
         mut record: impl FnMut(&mut StepCtx) -> Result<()>,
     ) -> Result<DecodeGraphRunOutcome> {
+        if self.step_graph.is_enabled() && self.namespace.is_none() {
+            static POOL: std::sync::Mutex<DecodeNamespaces> =
+                std::sync::Mutex::new(DecodeNamespaces(Vec::new()));
+            let (ns, lease) = POOL.lock().unwrap_or_else(|e| e.into_inner()).acquire()?;
+            self.step_graph = StepGraph::with_slot_namespace(true, ns);
+            self.namespace = Some(lease);
+        }
         let structural_key = key.to_graph_key()?;
         let fp = structural_key.fingerprint();
         let phase_id = u16::from(key.has_mtp);
@@ -1750,6 +1798,9 @@ pub struct DecodeGraphBuffers {
     pub d_qsa_pooled_keys: Vec<Tensor>,
     /// Reusable per-batch FP16 sparse causal attention mask (`Fp16 [1, batch_m, kv_capacity]`).
     pub d_qsa_mask_f16: Option<Tensor>,
+    qsa_pool_sizes: Vec<usize>,
+    // One fixed-VA pair per distinct window, independent of global KV geometry.
+    ring_masks: BTreeMap<usize, (Tensor, Tensor)>,
     /// Pre-step uploaded PLE multi-head hash rows (`I32 [batch_m, num_heads]`).
     pub d_ple_hash_rows: Option<Tensor>,
     /// Pre-step staged PLE rows (`F32 [batch_m * num_heads, d_ple]`) for `MemoryRegime::HostPle`
@@ -2087,7 +2138,20 @@ impl DecodeGraphBuffers {
             fp = fnv_mix_u64(fp, persistent_id(ph)?);
         }
 
-        Ok(Self {
+        let mut ring_masks = BTreeMap::new();
+        for sl in &kv_plan.slots {
+            if let Some(window) = sl.sliding_window
+                && let std::collections::btree_map::Entry::Vacant(e) = ring_masks.entry(window)
+            {
+                let mask = ctx.alloc_persistent([n_seqs, batch_m, sl.physical_capacity], DType::Fp16)?;
+                let limit = ctx.alloc_persistent([n_seqs, batch_m.div_ceil(2)], DType::I32)?;
+                fp = fnv_mix_u64(fp, persistent_id(&mask)?);
+                fp = fnv_mix_u64(fp, persistent_id(&limit)?);
+                e.insert((mask, limit));
+            }
+        }
+        let mut buffers = Self {
+            ring_masks,
             batch_m,
             n_seqs,
             d_step_meta,
@@ -2112,12 +2176,34 @@ impl DecodeGraphBuffers {
             d_qsa_key_caches,
             d_qsa_pooled_keys,
             d_qsa_mask_f16,
+            qsa_pool_sizes: cfg.layer_attention.iter().filter_map(|attn| match attn {
+                LayerAttentionKind::QsaSparseAttention { pool_size, .. } => Some((*pool_size).max(1)),
+                _ => None,
+            }).collect(),
             d_ple_hash_rows,
             d_ple_staged_rows,
             d_ple_conv_history,
             d_ple_conv_history_backup,
             va_fingerprint: fp,
-        })
+        };
+        if shared.is_none() {
+            buffers.clear_history(ctx)?;
+        }
+        Ok(buffers)
+    }
+
+    fn clear_history(&mut self, ctx: &StepCtx) -> Result<()> {
+        let mut zeros = Vec::new();
+        for t in self
+            .d_gdn_states
+            .iter_mut()
+            .chain(&mut self.d_gdn_conv_states)
+            .chain(&mut self.d_ple_conv_history)
+        {
+            zeros.resize(t.numel(), 0.0);
+            ctx.upload_f32_into(t, &zeros)?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2202,6 +2288,26 @@ impl DecodeGraphBuffers {
                 positions_1d.len(),
                 self.batch_m
             )));
+        }
+        for (&window, (mask, limit)) in &mut self.ring_masks {
+            let cap = mask.dim(2)?;
+            let mut row = vec![0xfc00u16; mask.numel()];
+            for sequence in row.chunks_exact_mut(self.batch_m * cap) {
+                for (dest, &pos) in sequence.chunks_exact_mut(cap).zip(positions_1d) {
+                    let end = usize::try_from(pos)
+                        .map_err(|_| Error::Config("negative SWA position".into()))? + 1;
+                    for k in end.saturating_sub(window.max(1))..end {
+                        dest[k % cap] = 0;
+                    }
+                }
+            }
+            let bytes = row.into_iter().flat_map(u16::to_le_bytes).collect();
+            let src = Tensor::from_host_bytes(bytes, mask.shape(), DType::Fp16)?;
+            copy_into(ctx, &src, mask)?;
+            let bound = (seq_len.max(0) as usize).min(cap).next_multiple_of(128).min(cap);
+            let bytes = (bound as i32).to_le_bytes().repeat(limit.numel());
+            let src = Tensor::from_host_bytes(bytes, limit.shape(), DType::I32)?;
+            copy_into(ctx, &src, limit)?;
         }
         let total_i32 = self.batch_m * 5 + self.n_seqs;
         let mut bytes = Vec::with_capacity(total_i32 * 4);
@@ -2551,8 +2657,17 @@ fn prefill_into_device_kv_cuda(
         let seq_len = token_ids.len();
         let d = model.config.hidden_size;
         let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
-        let last_h_f32 = s.to_host_f32(&to_dtype(s, &last_row, DType::F32)?)?;
         let normed = rms_norm_match_weight_dtype(s, &model.final_norm, &last_row)?;
+        let last_h_f32 = s.to_host_f32(&to_dtype(s, &normed, DType::F32)?)?;
+        if kv_cache.plan().layers.len() > model.config.num_hidden_layers {
+            if start_pos != 0 {
+                return Err(Error::Config("NextN append requires target carry".into()));
+            }
+            let head = nextn::NextnBlock::load(model, bank)?;
+            let h = to_dtype(s, &last_h, DType::F32)?.view([seq_len,d])?;
+            let normalized = rms_norm_f32(s,&model.final_norm,&h)?;
+            head.ingest(s, kv_cache, 0, token_ids, &vec![0.;d], &normalized)?;
+        }
         let logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
         } else if s.engine().is_cuda()
@@ -2598,6 +2713,11 @@ fn prefill_cuda_impl(
     let seq_len = token_ids.len();
     let d = model.config.hidden_size;
     let n_layers = max_layers.min(model.layers.len());
+    if start_pos != 0 || model.config.layer_attention.iter().take(n_layers)
+        .any(|a| matches!(a, LayerAttentionKind::QsaSparseAttention { .. }))
+    {
+        return Err(Error::Unsupported("past KV and QSA require incremental prefill".into()));
+    }
 
     // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`).
     let mut h = embed_tokens_cuda_or_plain(ctx, model, bank, token_ids)?;
@@ -3984,8 +4104,80 @@ pub fn record_cuda_whole_token_decode_graph(
     record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv_cache, bufs, None, None)
 }
 
+fn needs_incremental_prefill(cfg: &QwenLmConfig, base_pos: usize) -> bool {
+    base_pos != 0
+        || cfg.layer_attention.iter().any(|attn| {
+            matches!(
+                attn,
+                LayerAttentionKind::QsaSparseAttention { .. }
+                    | LayerAttentionKind::FullAttention {
+                        sliding_window: Some(_),
+                        ..
+                    }
+            )
+        })
+}
+
+fn validate_decode_layers(cfg: &QwenLmConfig, bank: &GgmlWeightBank, streamed: bool) -> Result<()> {
+    if cfg.attention_temperature_beta.is_some()
+        || cfg.layer_attention.iter().any(|a| {
+            matches!(
+                a,
+                LayerAttentionKind::FullAttention {
+                    proportional_rope: true,
+                    ..
+                }
+            )
+        })
+    {
+        return Err(Error::Unsupported(
+            "CUDA decode lacks temperature scaling or proportional RoPE".into(),
+        ));
+    }
+    for (i, attn) in cfg.layer_attention.iter().enumerate() {
+        if let LayerAttentionKind::GatedDeltaNet {
+            num_k_heads,
+            num_v_heads,
+            key_head_dim: dk,
+            value_head_dim: dv,
+            conv_kernel_size,
+        } = *attn
+        {
+            let channels = 2 * num_k_heads * dk + num_v_heads * dv;
+            if dk != dv
+                || !matches!(dv, 16 | 32 | 64 | 128)
+                || conv_kernel_size != 4
+                || !channels.is_multiple_of(128)
+            {
+                return Err(Error::Unsupported(format!(
+                    "GDN layer {i}: unsupported CUDA dk={dk}, dv={dv}, conv={conv_kernel_size}, channels={channels}"
+                )));
+            }
+        }
+    }
+    if !streamed {
+        let d = cfg.hidden_size;
+        for (i, ffn) in cfg.layer_ffn.iter().enumerate() {
+            if let LayerFfnKind::MoeSwiGlu {
+                num_experts,
+                expert_intermediate_size: h,
+                ..
+            } = *ffn
+            {
+                for (name, rows, cols) in [("gate", h, d), ("up", h, d), ("down", d, h)] {
+                    let key = format!("model.layers.{i}.mlp.experts.{name}_proj.weight");
+                    if bank.get_ggml_moe_stack(&key, num_experts, rows, cols)?.is_none() {
+                        return Err(Error::Weights(format!("missing packed MoE stack {key}")));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn record_cuda_whole_token_decode_graph_inner(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     model: &QwenLmModel,
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
@@ -3996,6 +4188,9 @@ fn record_cuda_whole_token_decode_graph_inner(
     let m = bufs.batch_m;
     let d = model.config.hidden_size;
     let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
+    if use_cuda_ggml {
+        validate_decode_layers(&model.config, bank, streamed.is_some())?;
+    }
     let last_ple_layer = model.layers.iter().rposition(|l| l.ple_proj.is_some());
     let lm_is_ggml = if !use_cuda_ggml {
         false
@@ -4011,6 +4206,10 @@ fn record_cuda_whole_token_decode_graph_inner(
     ctx.scope(|s| {
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.embed_kv_max_us), || {
             kv_cache.refresh_kv_max_from_seq_len(s, &bufs.d_seq_len, m)?;
+            // The NextN embedding is the learned projection of two normalized inputs.
+            if bank.projected_nextn {
+                return Ok(());
+            }
             if use_cuda_ggml {
                 if let Some((emb_u8, emb_type, _)) =
                     bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
@@ -4212,7 +4411,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                 layer_attn_needs_fp32_norm(model, bank, layer_idx + 1, use_cuda_ggml)?,
             )
         } else {
-            (&model.final_norm, !lm_is_ggml)
+            (&model.final_norm, !lm_is_ggml || model.config.mtp.is_some())
         };
         let fused_post_ffn = if use_cuda_ggml && layer.post_ffn_out_norm.is_none() {
             Some(FusedNextNorm {
@@ -4419,7 +4618,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     &bufs.d_hidden,
                     &mut bufs.d_act_q8_1,
                     &mut bufs.d_norm,
-                    !lm_is_ggml,
+                    !lm_is_ggml || model.config.mtp.is_some(),
                     use_cuda_ggml,
                 )
             })?;
@@ -4472,7 +4671,7 @@ fn record_cuda_whole_token_decode_graph_inner(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_full_attn_graph_layer(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     model: &QwenLmModel,
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
@@ -4497,6 +4696,12 @@ fn decode_full_attn_graph_layer(
     // RoPE -> GPU `ggml_kv_scatter` -> optional GPU `ggml_qsa_sparse_mask` -> `ggml_fattn_vec_graph`
     // -> optional output gate -> O-proj `mmvq` -> fused `add_rms_norm_q8_1` (or residual add)!
     ctx.scope(|s| {
+        if use_cuda_ggml && let Some((_, i)) = qsa_opt
+            && (i >= bufs.d_qsa_key_caches.len() || i >= bufs.d_qsa_pooled_keys.len()
+                || bufs.d_qsa_mask_f16.is_none())
+        {
+            return Err(Error::Config("missing QSA indexer or sparse mask".into()));
+        }
         let mut use_qsa_mask = false;
         if let Some((qsa, qsa_idx)) = qsa_opt
             && qsa_idx < bufs.d_qsa_key_caches.len()
@@ -4790,14 +4995,22 @@ fn decode_full_attn_graph_layer(
                 parallel_blocks: pb,
             };
             if use_cuda_ggml {
-                let mask_view = if use_qsa_mask && let Some(ref qm) = bufs.d_qsa_mask_f16 {
+                let ring = full.sliding_window.map(|window| bufs.ring_masks.get(&window)
+                    .ok_or_else(|| Error::Config("missing physical SWA mask".into()))).transpose()?;
+                let mask_view = if let Some((mask, _)) = ring {
+                    mask.clone()
+                } else if use_qsa_mask && let Some(ref qm) = bufs.d_qsa_mask_f16 {
                     qm.clone()
                 } else {
                     kv_cache.d_mask_f16.narrow(1, 0, m)?
                 };
                 let ncols = if m == 1 { 1 } else { 2 };
                 let ntiles_x = m.div_ceil(ncols);
-                let kv_max_view = kv_cache.d_kv_max.narrow(1, 0, ntiles_x)?;
+                let kv_max_view = if let Some((_, limit)) = ring {
+                    limit.clone()
+                } else {
+                    kv_cache.d_kv_max.narrow(1, 0, ntiles_x)?
+                };
                 ggml_fattn_vec_graph(
                     s,
                     &q_fattn,
@@ -4868,7 +5081,7 @@ fn decode_full_attn_graph_layer(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_gdn_graph_layer(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     bank: &GgmlWeightBank,
     layer_prefix: &str,
     gdn: &GatedDeltaNetLayer,
@@ -5034,7 +5247,7 @@ fn decode_gdn_graph_layer(
             let conv_w = to_dtype(s, gdn.conv1d_weight.as_tensor(), DType::F32)?;
             let mut conv_silu = s.alloc([1, m, qkv_dim], DType::F32)?;
             let mut conv_store = s.alloc_like(&bufs.d_gdn_conv_states[gdn_idx])?;
-            if use_cuda_ggml && gdn.spec.conv_kernel_size == 4 && qkv_dim.is_multiple_of(128) {
+            if use_cuda_ggml {
                 let hist = 3i64;
                 let scfg = GgmlSsmConvStateConfig {
                     state_sc: hist,
@@ -5204,7 +5417,7 @@ fn decode_moe_graph_layer(
         bufs.d_moe_weights.as_mut(),
         bufs.d_moe_ids.as_mut(),
     ) else {
-        return Ok(false);
+        return Err(Error::Config("missing MoE routing buffers".into()));
     };
 
     let mut acc = ctx.alloc([m, d], DType::F32)?;
@@ -5337,6 +5550,8 @@ fn decode_moe_graph_layer(
                     )?
                 };
                 (Some(ids_topk), Some((act, dn_u8, dn_type)))
+            } else if use_cuda_ggml {
+                return Err(Error::Weights(format!("{layer_prefix}: incomplete packed MoE stack")));
             } else {
                 (None, None)
             };
@@ -5880,6 +6095,9 @@ fn forward_incremental_batch_inner(
     host_ple: Option<&HostPleTable>,
     mut streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<IncrementalForwardOutput> {
+    if committed.device_owned {
+        return Err(Error::Unsupported("cannot read device-only prefix on the host".into()));
+    }
     if tokens.is_empty() {
         return Err(Error::Config(
             "forward_incremental_batch requires at least 1 token".into(),
@@ -6747,8 +6965,10 @@ pub struct QwenDecodeSession {
     pub session: ChatSessionState,
     pub kv_cache: DeviceKvCache,
     pub graph_cache: DecodeGraphCache,
+    engine: std::sync::Arc<strassen::engine::Engine>,
     buffers_by_m: BTreeMap<usize, DecodeGraphBuffers>,
     last_committed_token: Option<u32>,
+    nextn: Option<std::sync::Arc<nextn::NextnBlock>>,
 }
 
 impl QwenDecodeSession {
@@ -6766,7 +6986,8 @@ impl QwenDecodeSession {
         cuda_graphs_enabled: bool,
     ) -> Result<Self> {
         let max_batch_m = (step_mode.draft_len() + 1).clamp(1, GGML_MMVQ_MAX_BATCH_SIZE);
-        let kv_plan = KvCachePlan::from_config(&model.config, kv_dtype, max_seq_len, max_batch_m, 1)?;
+        let layout = nextn::cache_layout(&model.config, ctx.engine().is_cuda() && step_mode.draft_len() > 0)?;
+        let kv_plan = KvCachePlan::from_config(&layout, kv_dtype, max_seq_len, max_batch_m, 1)?;
         let kv_cache = DeviceKvCache::allocate(ctx, kv_plan)?;
         let state_cfg = decode_state_config_from_model(&model.config, step_mode, kv_cache.kv_capacity());
         let sm = DecodeStateMachine::new(state_cfg, grammar)
@@ -6796,8 +7017,10 @@ impl QwenDecodeSession {
             session,
             kv_cache,
             graph_cache,
+            engine: ctx.engine().clone(),
             buffers_by_m,
             last_committed_token: None,
+            nextn: None,
         })
     }
 
@@ -6841,11 +7064,17 @@ impl QwenDecodeSession {
     /// AND Qwen4Exp with QSA + PLE!) executes end-to-end on GPU via `GgmlWeightBank` + ONE
     /// monolithic captured CUDA graph with zero CPU forward re-execution.
     fn can_run_pure_cuda_graph_decode(
+        &self,
         ctx: &StepCtx,
         _model: &QwenLmModel,
         weights: Option<&GgmlWeightBank>,
-    ) -> bool {
-        ctx.engine().is_cuda() && has_ggml_ops(ctx) && weights.is_some()
+    ) -> Result<bool> {
+        let cuda = ctx.engine().is_cuda() && has_ggml_ops(ctx) && weights.is_some();
+        let state = &self.session.decode;
+        if state.is_overrun() || (state.pos_c != 0 && state.device_owned != cuda) {
+            return Err(Error::Config("decode requires an intact prefix on the same backend".into()));
+        }
+        Ok(cuda)
     }
 
     /// Most recently committed token ID (or `None` before prefill).
@@ -6881,7 +7110,7 @@ impl QwenDecodeSession {
         weights: Option<&GgmlWeightBank>,
         prompt_tokens: &[u32],
         host_ple: Option<&HostPleTable>,
-        streamed: Option<&mut StreamedExpertRuntime>,
+        mut streamed: Option<&mut StreamedExpertRuntime>,
     ) -> Result<Vec<f32>> {
         if prompt_tokens.is_empty() {
             return Err(Error::Config("prefill_prompt requires at least 1 token".into()));
@@ -6889,12 +7118,50 @@ impl QwenDecodeSession {
         let saved_grammar = self.session.decode.grammar.take();
         let fwd_res = (|| -> Result<Vec<f32>> {
             let base_pos = self.session.decode.pos_c;
-            if Self::can_run_pure_cuda_graph_decode(ctx, model, weights)
+            if self.can_run_pure_cuda_graph_decode(ctx, model, weights)?
                 && let Some(bank) = weights
             {
+                if base_pos != 0 && self.kv_cache.plan().layers.len() > model.config.num_hidden_layers {
+                    return self.append_nextn(ctx, model, bank, prompt_tokens);
+                }
                 let b1 = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
                     Error::Config("QwenDecodeSession: missing m=1 buffers for CUDA prefill".into())
                 })?;
+                validate_decode_layers(&model.config, bank, streamed.is_some())?;
+                if base_pos.saturating_add(prompt_tokens.len()) > self.session.decode.capacity {
+                    return Err(Error::Config("prefill exceeds KV capacity".into()));
+                }
+                if needs_incremental_prefill(&model.config, base_pos) {
+                    // The bulk path attends only within the new chunk. Use the
+                    // actual decode kernels for past KV, ring attention and QSA.
+                    if host_ple.is_some() && !bank.has_host_ple() {
+                        return Err(Error::Unsupported("incremental CUDA PLE requires a staged bank".into()));
+                    }
+                    for (offset, &token) in prompt_tokens.iter().enumerate() {
+                        let pos = base_pos + offset;
+                        b1.upload_step_inputs(ctx, &[token], &[pos as i32])?;
+                        if model.config.ple.is_some() {
+                            let rows = self.session.decode.ple_window.hash_candidates(&[token]);
+                            if let Some(hp) = host_ple.or_else(|| bank.host_ple()) {
+                                b1.upload_ple_staged_rows(ctx, hp, &rows)?;
+                            } else {
+                                b1.upload_ple_hash_rows(ctx, &rows)?;
+                            }
+                        }
+                        ctx.scope(|s| record_cuda_whole_token_decode_graph_inner(
+                            s, model, bank, &mut self.kv_cache, b1, streamed.as_deref_mut(), None
+                        ))?;
+                        let pending = if offset + 1 == prompt_tokens.len() {
+                            Some(ctx.to_host_f32(&b1.d_hidden)?)
+                        } else { None };
+                        self.session.decode.step_undrafted_device_token(token, pending)
+                            .map_err(|e| Error::Runtime(e.to_string()))?;
+                        self.last_committed_token = Some(token);
+                        self.kv_cache.set_seq_len_host_only(pos + 1)?;
+                    }
+                    self.kv_cache.update_seq_len(ctx, self.session.decode.pos_c)?;
+                    return ctx.to_host_f32(&b1.d_logits);
+                }
                 let ple_win = self.session.decode.ple_window.clone();
                 let (last_logits, last_hidden) = prefill_into_device_kv_cuda(
                     ctx,
@@ -6987,7 +7254,7 @@ impl QwenDecodeSession {
     ) -> Result<(DecodeStepSummary, Vec<f32>)> {
         let step_mode = self.session.decode.step_mode;
         let base_pos = self.session.decode.pos_c;
-        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+        let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
         if step_mode.draft_len() == 0 {
             let mask: Option<TokenMask> = self
@@ -7277,6 +7544,7 @@ impl QwenDecodeSession {
             .verify_draft(accepted_drafts, bonus_token)
             .map_err(|e| Error::Runtime(format!("verify_draft failed: {e}")))?;
         let committed_tokens = if kv_already_scattered_on_device {
+            self.catch_up(ctx, model, weights, &verify.pending_commit_tokens, &device_hidden)?;
             self.session.decode.commit_device_verified(&device_hidden)
         } else {
             self.session.decode.commit_accepted()
@@ -7353,7 +7621,7 @@ impl QwenDecodeSession {
         ctx.begin_step();
 
         let positions: Vec<i32> = (0..m).map(|j| (base_pos + j) as i32).collect();
-        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+        let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
         let new_seq_len = base_pos + m;
         if pure_cuda {
             self.kv_cache.set_seq_len_host_only(new_seq_len)?;
@@ -7385,7 +7653,7 @@ impl QwenDecodeSession {
             let d = model.config.hidden_size;
             let flat_logits = ctx.to_host_f32(&bufs.d_logits)?;
             let flat_hidden = if self.session.decode.step_mode.draft_len() > 0 {
-                ctx.to_host_f32(&bufs.d_hidden)?
+                ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
             } else {
                 Vec::new()
             };
@@ -7470,7 +7738,7 @@ impl QwenDecodeSession {
             ));
         }
         let base_pos = self.session.decode.pos_c;
-        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+        let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
         if pure_cuda && let Some(bank) = weights {
             ctx.begin_step();
@@ -7594,7 +7862,10 @@ impl QwenDecodeSession {
         token: u32,
     ) -> Result<DecodeStageProfile> {
         let base_pos = self.session.decode.pos_c;
-        let new_seq_len = (base_pos + 1).min(self.kv_cache.kv_capacity());
+        if base_pos >= self.kv_cache.kv_capacity() {
+            return Err(Error::Config("no spare KV position for profiling".into()));
+        }
+        let new_seq_len = base_pos + 1;
         ctx.begin_step();
         let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
             Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
@@ -7622,7 +7893,15 @@ impl QwenDecodeSession {
             ..DecodeStageProfile::default()
         };
         let kv = &mut self.kv_cache;
-        record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv, bufs, None, Some(&mut prof))?;
+        // Reuse the speculative backup slots. A profile must not advance the
+        // recurrent prefix or evict the oldest committed sliding-window key.
+        if kv.plan().slots.iter().any(|sl| sl.sliding_window.is_some() && base_pos >= sl.physical_capacity) {
+            return Err(Error::Unsupported("profile requires spare ring capacity".into()));
+        }
+        bufs.backup_gdn_states(ctx)?;
+        let result = record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv, bufs, None, Some(&mut prof));
+        bufs.restore_gdn_states(ctx)?;
+        result?;
         prof.total_us = prof.embed_kv_max_us
             + prof.rms_norm_q8_us
             + prof.qkv_mmvq_us
@@ -7646,6 +7925,7 @@ impl QwenDecodeSession {
         req: &DecodeGenerateRequest,
     ) -> Result<DecodeGenerateOutput> {
         let mut cur_logits = self.prefill_prompt(ctx, model, weights, prompt_tokens)?;
+        let prompt_end = self.session.decode.pos_c;
         let mut generated = Vec::new();
         let mut total_steps = 0usize;
         let mut total_accepted_drafts = 0usize;
@@ -7698,7 +7978,7 @@ impl QwenDecodeSession {
         }
 
         let mut step_idx = 0usize;
-        while generated.len() < req.max_new_tokens {
+        'generating: while generated.len() < req.max_new_tokens {
             let draft_ov = req
                 .draft_override
                 .as_ref()
@@ -7724,7 +8004,7 @@ impl QwenDecodeSession {
                     // Accepted run exceeded requested max_new_tokens -> host-owned Overrun!
                     self.session
                         .decode
-                        .mark_overrun(prompt_tokens.len() + generated.len());
+                        .mark_overrun(prompt_end + generated.len());
                     stopped_on_overrun = true;
                     break;
                 }
@@ -7736,10 +8016,10 @@ impl QwenDecodeSession {
                     if tok_idx + 1 < summary.committed_tokens.len() {
                         self.session
                             .decode
-                            .mark_overrun(prompt_tokens.len() + generated.len());
+                            .mark_overrun(prompt_end + generated.len());
                         stopped_on_overrun = true;
                     }
-                    break;
+                    break 'generating;
                 }
                 if req.eos_token_id == Some(tok) {
                     stopped_on_eos = true;
@@ -7794,7 +8074,7 @@ impl QwenDecodeSession {
         }
         let base_pos = self.session.decode.pos_c;
         let segs_before = streamed.stats().graph_segments;
-        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+        let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
         if pure_cuda && let Some(bank) = weights {
             ctx.begin_step();
@@ -7925,7 +8205,7 @@ impl QwenDecodeSession {
     {
         let base_pos = self.session.decode.pos_c;
         let max_k = self.session.decode.step_mode.draft_len();
-        let pure_cuda = Self::can_run_pure_cuda_graph_decode(ctx, model, weights);
+        let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
         let mask0: Option<TokenMask> = self
             .session
@@ -7969,6 +8249,7 @@ impl QwenDecodeSession {
                 self.run_graph_forward_batch(ctx, model, weights, &[tok0], base_pos)?;
             let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
             if kv_on_dev {
+                self.catch_up(ctx, model, weights, &[tok0], &fwd.device_hidden)?;
                 self.session
                     .decode
                     .step_undrafted_device_token(tok0, fwd.device_hidden.into_iter().next())
@@ -8149,6 +8430,7 @@ impl QwenDecodeSession {
                 .map_err(|e| Error::Runtime(format!("MTP verify_draft(full) failed: {e}")))?;
         }
         let committed_tokens = if kv_on_dev {
+            self.catch_up(ctx, model, weights, &candidates[..commit_count], &verify_fwd.device_hidden)?;
             self.session.decode.commit_device_verified(&verify_fwd.device_hidden)
         } else {
             self.session.decode.commit_accepted()
@@ -8202,22 +8484,152 @@ impl QwenDecodeSession {
         &mut self,
         key: ChatPrefixKey,
     ) -> std::result::Result<PrefixSnapshot, StateMachineError> {
-        self.session.decode.capture_prefix_snapshot(key)
+        // Pageable snapshots share one limit, independent of the pinned upload cache.
+        static HOST: std::sync::OnceLock<std::sync::Arc<strassen::weights::GlobalPinnedHostBudget>> = std::sync::OnceLock::new();
+        let budget = HOST.get_or_init(|| strassen::weights::GlobalPinnedHostBudget::with_limit(
+            usize::try_from(strassen::weights::host_memory_budget().total).unwrap_or(0),
+        ));
+        self.capture_with_budget(key, budget)
+    }
+
+    pub(crate) fn capture_with_budget(&mut self, key: ChatPrefixKey, host: &std::sync::Arc<strassen::weights::GlobalPinnedHostBudget>)
+        -> std::result::Result<PrefixSnapshot, StateMachineError> {
+        if !self.session.decode.device_owned {
+            let mut snap = self.session.decode.capture_prefix_snapshot(key)?;
+            snap.session_model = Some(self.model_id);
+            return Ok(snap);
+        }
+        self.session.decode.validate_snapshot_phase()?;
+        let capture = || -> Result<_> {
+            let state = &self.session.decode;
+            if state.pos_c != self.kv_cache.seq_len() {
+                return Err(Error::Config("inconsistent committed prefix length".into()));
+            }
+            let views = self.prefix_views(state.pos_c)?;
+            // Charge the retained image once, including recurrent host mirrors. The
+            // cross-process pending charge covers readback until the OS sees the pages.
+            let bytes = views.iter().try_fold(0usize, |n, t| n.checked_add(t.byte_len()))
+                .ok_or_else(|| Error::Config("prefix size overflow".into()))?;
+            let budget = self.engine.vram_budget_bytes();
+            if budget != 0 && bytes as u64 > budget {
+                return Err(Error::Config("prefix exceeds session working set".into()));
+            }
+            let charged = bytes.checked_add(state.snapshot_host_bytes(&key))
+                .ok_or_else(|| Error::Config("prefix charge overflow".into()))?;
+            let (reservation, _pending) = if self.engine.is_cuda() {
+                host.try_reserve_live_for_alloc(charged).map(|(r, p)| (r, Some(p)))
+            } else {
+                // CPU tensor fixtures never perform a CUDA transfer or pin pages.
+                host.try_reserve(charged).map(|r| (r, None))
+            }.ok_or_else(|| Error::Config(format!("insufficient prefix host budget for {charged} B")))?;
+            let ctx = StepCtx::with_engine(self.engine.clone(), 0)?;
+            let tensors = views.iter().map(|t| {
+                Tensor::from_host_bytes(ctx.to_host_bytes(t)?, t.shape(), t.dtype())
+            }).collect::<Result<_>>()?;
+            Ok(std::sync::Arc::new(crate::state_machine::DevicePrefix {
+                model: self.model_id, plan: self.kv_cache.plan().clone(), tensors, _reservation: reservation,
+            }))
+        };
+        let image = capture().map_err(|e| StateMachineError::InvalidDimensions(e.to_string()))?;
+        self.session.decode.capture_with_device(key, Some(image))
+    }
+
+    // Keep exactly the live bytes, including packed quantization metadata. A
+    // wrapped head has at most two contiguous spans. Never re-encode a KV row.
+    fn prefix_views(&self, len: usize) -> Result<Vec<Tensor>> {
+        let mut views = Vec::new();
+        for slot in &self.kv_cache.plan().slots {
+            let (k, v) = self.kv_cache.layer_kv(slot.owner_layer)?;
+            let range = slot.visible_range(len);
+            for tensor in [k, v] {
+                for head in 0..slot.num_kv_heads {
+                    let mut pos = range.start;
+                    while pos < range.end {
+                        let start = slot.physical_slot_for(pos)?;
+                        let count = (range.end - pos).min(slot.physical_capacity - start);
+                        views.push(tensor.narrow(1, head, 1)?.narrow(2, start, count)?);
+                        pos += count;
+                    }
+                }
+            }
+        }
+        let b = self.buffers_by_m.get(&1)
+            .ok_or_else(|| Error::Config("missing prefix history".into()))?;
+        views.extend(
+            b.d_gdn_states
+                .iter()
+                .chain(&b.d_gdn_conv_states)
+                .chain(&b.d_ple_conv_history)
+                .cloned(),
+        );
+        if b.d_qsa_key_caches.len() != b.d_qsa_pooled_keys.len()
+            || b.d_qsa_key_caches.len() != b.qsa_pool_sizes.len()
+        {
+            return Err(Error::Config("incomplete prefix QSA state".into()));
+        }
+        for (i, (keys, pools)) in b.d_qsa_key_caches.iter().zip(&b.d_qsa_pooled_keys).enumerate() {
+            let width = b.qsa_pool_sizes[i];
+            if len > 0 {
+                views.push(keys.narrow(0, 0, len)?);
+            }
+            if len >= width {
+                views.push(pools.narrow(0, 0, len / width)?);
+            }
+        }
+        Ok(views)
     }
 
     /// Restore both `cr-417` [`DecodeStateMachine`] AND fixed-VA [`DeviceKvCache`] from `snapshot`
     /// without reallocating or moving any KV virtual addresses.
-    pub fn restore_prefix_snapshot(
-        &mut self,
-        ctx: &StepCtx,
-        snapshot: &PrefixSnapshot,
-    ) -> Result<()> {
-        self.session
-            .decode
-            .restore_prefix_snapshot(snapshot)
+    pub fn restore_prefix_snapshot(&mut self, ctx: &StepCtx, snapshot: &PrefixSnapshot) -> Result<()> {
+        if ctx.is_capturing() || !std::sync::Arc::ptr_eq(&self.engine, ctx.engine()) {
+            return Err(Error::Config("prefix restore needs the owning engine outside capture".into()));
+        }
+        if snapshot.session_model.is_some_and(|id| id != self.model_id) {
+            return Err(Error::Config("prefix model mismatch".into()));
+        }
+        let mut candidate = self.session.decode.clone();
+        candidate
+            .restore_committed(snapshot)
             .map_err(|e| Error::Runtime(format!("restore_prefix_snapshot failed: {e}")))?;
-        self.kv_cache
-            .sync_from_state_machine(ctx, &self.session.decode.kv)?;
+        if let Some(image) = &snapshot.device {
+            let plan = self.kv_cache.plan();
+            if image.model != self.model_id
+                || image.plan.kv_dtype != plan.kv_dtype
+                || image.plan.slots != plan.slots
+                || image.plan.layers != plan.layers
+                || image.plan.n_seqs != plan.n_seqs
+            {
+                return Err(Error::Config("device prefix model or layout mismatch".into()));
+            }
+            let views = self.prefix_views(snapshot.pos_c)?;
+            if views.len() != image.tensors.len() || views.iter().zip(&image.tensors).any(|(t, src)| {
+                t.shape() != src.shape() || t.dtype() != src.dtype() || !t.is_contiguous()
+            }) {
+                return Err(Error::Config("device prefix shape or dtype mismatch".into()));
+            }
+            for t in &views { t.validate_live()?; }
+            // A driver fault cannot safely be rolled back. Quarantine the session
+            // until the final fence succeeds and all cursors can publish together.
+            self.session.decode.mark_overrun(0);
+            for (mut dst, src) in views.into_iter().zip(&image.tensors) {
+                copy_into(ctx, src, &mut dst)?;
+            }
+            self.kv_cache.update_seq_len(ctx, snapshot.pos_c)?;
+        } else {
+            if self.engine.is_cuda() && snapshot.pos_c != 0 {
+                return Err(Error::Config("CUDA restore requires a device prefix".into()));
+            }
+            self.kv_cache.validate_host_prefix(&candidate.kv)?;
+            self.session.decode.mark_overrun(0);
+            self.kv_cache.sync_from_state_machine(ctx, &candidate.kv)?;
+            if snapshot.pos_c == 0 {
+                self.buffers_by_m.get_mut(&1)
+                    .ok_or_else(|| Error::Config("missing prefix history".into()))?.clear_history(ctx)?;
+            }
+        }
+        self.engine.sync_compute()?;
+        self.session.decode = candidate;
         self.last_committed_token = snapshot.committed_tokens.last().copied();
         Ok(())
     }
@@ -8249,3 +8661,6 @@ fn softplus_f32(x: f32) -> f32 {
 fn silu_f32(x: f32) -> f32 {
     x * sigmoid_f32(x)
 }
+
+#[cfg(test)]
+mod decode_regression;

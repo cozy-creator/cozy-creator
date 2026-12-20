@@ -188,6 +188,126 @@ pub(crate) struct ProvisionedEnv {
     pub(crate) target_os: &'static str,
 }
 
+/// Real on-disk identity of the active local GPU kernel sidecar library (`cl-1446`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActiveSidecarIdentity {
+    pub(crate) path: PathBuf,
+    pub(crate) sha256: String,
+    pub(crate) schema_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveSidecarStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ActiveSidecarStamp {
+    fn read(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let ino = std::os::unix::fs::MetadataExt::ino(&meta);
+        Some(Self { path: path.to_path_buf(), len: meta.len(), modified: meta.modified().ok(), #[cfg(unix)] ino })
+    }
+}
+
+/// Locate the active on-disk kernel sidecar file inside `sidecar_dir` matching `gpus` for `target`.
+pub(crate) fn resolve_active_sidecar_file(
+    sidecar_dir: &Path,
+    gpus: &[Gpu],
+    target: &str,
+) -> Option<(PathBuf, Option<String>)> {
+    if sidecar_dir.as_os_str().is_empty() {
+        return None;
+    }
+    if sidecar_dir.is_file() {
+        let sm = strassen_kernels::expected_arch_from_sidecar_filename(sidecar_dir)
+            .map(|a| a.as_str().to_owned())
+            .or_else(|| (sidecar_dir.file_name().and_then(|n| n.to_str()) == Some(STRASSEN_APPLE_METALLIB)).then(|| "apple".to_owned()));
+        return Some((sidecar_dir.to_path_buf(), sm));
+    }
+    if !sidecar_dir.is_dir() {
+        return None;
+    }
+    let os = if target.contains("windows") { "windows" } else if target.contains("apple") || target.contains("darwin") { "macos" } else { "linux" };
+    match detect_gpu_backend(gpus, os)? {
+        GpuBackend::Metal => {
+            let p = sidecar_dir.join(STRASSEN_APPLE_METALLIB);
+            p.is_file().then(|| (p, Some("apple".to_owned())))
+        }
+        GpuBackend::Cuda(sms) => sms.into_iter().find_map(|sm| {
+            let p = sidecar_dir.join(sidecar_asset_and_local_name(target, &sm)?.1);
+            p.is_file().then_some((p, Some(sm)))
+        }),
+    }
+}
+
+/// Stamp-keyed cache (`(path, len, mtime, ino)`) for inspecting the active on-disk GPU sidecar.
+#[derive(Default)]
+pub(crate) struct ActiveSidecarCache {
+    cached: Mutex<Option<(ActiveSidecarStamp, ActiveSidecarIdentity)>>,
+}
+
+impl ActiveSidecarCache {
+    pub(crate) fn clear(&self) {
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub(crate) fn inspect(&self, sidecar_dir: &Path, gpus: &[Gpu], target: &str) -> Option<ActiveSidecarIdentity> {
+        self.inspect_with(
+            sidecar_dir, gpus, target,
+            strassen_kernels::pins::strict_kernel_pins_enabled(),
+            allow_unpinned_kernels_for_executors() || strassen_kernels::pins::allow_unpinned_kernels_active(),
+            |sm| strassen_kernels::pins::expected_sha256(target, sm),
+            super::binary::probe_strassen_sidecar_schema_hash,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn inspect_with<P, E>(
+        &self,
+        sidecar_dir: &Path,
+        gpus: &[Gpu],
+        target: &str,
+        strict_pins: bool,
+        allow_unpinned: bool,
+        expected_pin_sha: E,
+        probe_schema: P,
+    ) -> Option<ActiveSidecarIdentity>
+    where
+        E: FnOnce(&str) -> Option<&'static str>,
+        P: FnOnce(&Path, &[&Path]) -> Result<Option<String>, String>,
+    {
+        let (path, sm) = resolve_active_sidecar_file(sidecar_dir, gpus, target)?;
+        let stamp = ActiveSidecarStamp::read(&path)?;
+        if let Some((cached_stamp, cached_id)) = self.cached.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *cached_stamp == stamp {
+                return Some(cached_id.clone());
+            }
+        }
+        let sha256 = strassen_kernels::pins::sha256_file(&path).ok()?;
+        let is_metal = sm.as_deref() == Some("apple")
+            || path.file_name().and_then(|n| n.to_str()) == Some(STRASSEN_APPLE_METALLIB);
+        let safe_to_probe = !is_metal
+            && (allow_unpinned
+                || match sm.as_deref().and_then(expected_pin_sha) {
+                    Some(exp) => sha256.eq_ignore_ascii_case(exp),
+                    None => !strict_pins,
+                });
+        let schema_hash = if safe_to_probe {
+            probe_schema(&path, &[path.parent().unwrap_or(sidecar_dir)]).ok().flatten()
+        } else {
+            None
+        };
+        let id = ActiveSidecarIdentity { path, sha256, schema_hash };
+        *self.cached.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamp, id.clone()));
+        Some(id)
+    }
+}
+
 /// Abstraction over HTTP fetching for deterministic offline unit tests.
 pub(crate) trait Transport {
     /// Fetches UTF-8 text from `url`. Returns `Ok(None)` on HTTP 404, `Err` on network/429/5xx.
@@ -2696,6 +2816,12 @@ impl SidecarHealer {
             allow_unpinned_kernels,
             state: Mutex::new(HealerState::default()),
         })
+    }
+
+    /// Non-blocking read of the last verified sidecar library directory, if any.
+    pub(crate) fn cached_lib_dir(&self) -> Option<PathBuf> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_env.as_ref().map(|env| env.lib_dir.clone())
     }
 
     /// Ensures the host's required GPU sidecars are present and ABI-compatible before spawning

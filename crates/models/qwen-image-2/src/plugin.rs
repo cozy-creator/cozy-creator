@@ -20,7 +20,7 @@ use cozy_model_catalog::models::qwen_image_2::{
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{AttentionPolicy, InferenceProfile, LoraSet, ModelWorkload, parse_lora_key};
@@ -31,10 +31,8 @@ use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
-#[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error};
-use strassen_components::media::{ImageOutputFormat, SourceImage, encode_image_rgba};
+use strassen_components::media::SourceImage;
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
@@ -44,6 +42,9 @@ use strassen_media::edit_preserve::{KeepUnchangedConfig, preserve_unchanged_rgba
 use strassen_media::fit::SizeRule;
 use strassen_media::image::composite_rgba8_over_white;
 use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
+use strassen_model::NormalizedModelPlugin;
+use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
+use strassen_model::media::decode_staged_image_rgba;
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, RunProgressSink,
@@ -77,9 +78,6 @@ pub const QWEN2_MAX_REFERENCES: usize = 10;
 /// Maximum number of extra prompt references on `qwen-image-2/upscale` (reserving slot 0 for
 /// the primary restoration `image`).
 pub const QWEN2_UPSCALE_MAX_EXTRA_REFERENCES: usize = QWEN2_MAX_REFERENCES - 1;
-
-/// Actionable Rule #2 refusal message for retired `keep_unchanged`.
-const QWEN2_RETIRED_KEEP_UNCHANGED_MSG: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
 /// Official Qwen-Image 2.1 transparency prompt prefix (`Qwen/Qwen-Image-2.1/README.md`).
 pub const QWEN2_TRANSPARENT_PROMPT_PREFIX: &str = "This is an RGBA image with transparency. ";
@@ -268,107 +266,6 @@ pub fn qwen_image_2_text_encode_request(
         req = req.with_expected_hidden_dim(dim);
     }
     req
-}
-
-// ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Wire input contract for `qwen-image-2/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "Qwen-Image-2.1, the 40-step base model.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct QwenImage2GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `qwen-image-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "Qwen-Image-2.1 with Alibaba PAI's Fun Acc: the same inputs, in 4 steps.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct QwenImage2GenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `qwen-image-2/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct QwenImage2ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub image: Option<Value>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `qwen-image-2/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "Qwen Image 2.1 restores the picture at the size asked: Turbo with the Restore LoRA edits it from noise, the picture its reference at the canvas's size.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct QwenImage2UpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    pub edit_frame: Option<cozy_model_catalog::shared::EditFrame>,
-    #[cozy(default = false)]
-    pub transparent: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -568,50 +465,11 @@ fn load_qwen_image_2_adapter_stack(
     Ok(adapters)
 }
 
-/// Bounded LRU cache of pre-parsed `(Qwen2AdapterStack, Arc<LoraSet>)` bundles kept on a warm
-/// [`QwenImage2Session`] so toggling `turbo=true <-> turbo=false` swaps in O(1) (`< 1 ms`).
-struct Qwen2AdapterStackCache {
-    capacity: usize,
-    entries: Vec<(Vec<ActiveQwen2AdapterKey>, Qwen2AdapterStack, Arc<LoraSet>)>,
-}
+struct Qwen2AdapterStackCache(
+    strassen_model::AdapterStackCache<Vec<ActiveQwen2AdapterKey>, (Qwen2AdapterStack, Arc<LoraSet>)>,
+);
 
 impl Qwen2AdapterStackCache {
-    const DEFAULT_CAPACITY: usize = 4;
-
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: Vec::new(),
-        }
-    }
-
-    fn take(
-        &mut self,
-        key: &[ActiveQwen2AdapterKey],
-    ) -> Option<(Qwen2AdapterStack, Arc<LoraSet>)> {
-        let pos = self.entries.iter().position(|(k, _, _)| k.as_slice() == key)?;
-        let (_, stack, lora_set) = self.entries.remove(pos);
-        Some((stack, lora_set))
-    }
-
-    fn stash(
-        &mut self,
-        key: Vec<ActiveQwen2AdapterKey>,
-        stack: Qwen2AdapterStack,
-        lora_set: Arc<LoraSet>,
-    ) {
-        if key.is_empty() && stack.is_empty() {
-            return;
-        }
-        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
-            self.entries.remove(pos);
-        }
-        if self.entries.len() >= self.capacity {
-            self.entries.remove(0);
-        }
-        self.entries.push((key, stack, lora_set));
-    }
-
     fn swap_on_pipeline<F>(
         &mut self,
         pipeline: &mut QwenImage2Pipeline,
@@ -625,20 +483,25 @@ impl Qwen2AdapterStackCache {
         if active_key.as_slice() == requested_key {
             return Ok(true);
         }
-        let (prev_stack, prev_loras) = pipeline.take_adapter_state();
-        let prev_key = std::mem::take(active_key);
-        self.stash(prev_key, prev_stack, prev_loras);
-
-        if let Some((cached_stack, cached_loras)) = self.take(requested_key) {
-            pipeline.set_adapter_state(cached_stack, cached_loras);
-            *active_key = requested_key.to_vec();
-            return Ok(true);
+        // Resolve the next stack before changing the currently usable pipeline.
+        let requested = requested_key.to_vec();
+        let cached = self.0.take(&requested);
+        let hit = cached.is_some();
+        let (stack, loras) = match cached {
+            Some(pair) => pair,
+            None => {
+                let stack = load_fn()?;
+                let loras = stack.compose_lora_set();
+                (stack, loras)
+            }
+        };
+        let previous = pipeline.take_adapter_state();
+        let old_key = std::mem::replace(active_key, requested);
+        if !old_key.is_empty() || !previous.0.is_empty() {
+            self.0.stash(old_key, previous);
         }
-        let stack = load_fn()?;
-        let lora_set = stack.compose_lora_set();
-        pipeline.set_adapter_state(stack, lora_set);
-        *active_key = requested_key.to_vec();
-        Ok(false)
+        pipeline.set_adapter_state(stack, loras);
+        Ok(hit)
     }
 }
 
@@ -815,12 +678,6 @@ pub enum QwenImage2NoiseSource {
 }
 
 #[derive(Debug, Clone)]
-struct PreparedReference {
-    media: StagedMedia,
-    is_edit: bool,
-}
-
-#[derive(Debug, Clone)]
 struct NormalizedQwenImage2Request {
     entrypoint: String,
     prompt_text: String,
@@ -835,7 +692,7 @@ struct NormalizedQwenImage2Request {
     turbo: bool,
     upscale: bool,
     upscale_source_prepended: bool,
-    references: Vec<PreparedReference>,
+    references: Vec<StagedMedia>,
     has_edit_target: bool,
     promoted_edit_from_index: Option<usize>,
     edit_frame: Option<EditFrame>,
@@ -921,117 +778,22 @@ impl NormalizedQwenImage2Request {
 
     fn resolve_staged(&mut self, staged: &StagedInputs) -> Result<()> {
         for (i, r) in self.references.iter_mut().enumerate() {
-            r.media
-                .resolve(&format!("reference_images[{i}]"), MediaKind::Image, staged)?;
+            r.resolve(&format!("reference_images[{i}]"), MediaKind::Image, staged)?;
         }
         Ok(())
     }
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
+fn collect_references(mut prompt: PromptInput) -> Result<(String, Vec<StagedMedia>, bool, Option<usize>)> {
+    if prompt.references.len() > QWEN2_MAX_REFERENCES {
+        return Err(ModelError::InvalidInput(format!(
+            "Qwen-Image 2.1 supports at most {limit} reference images (got {})",
+            prompt.references.len(), limit = QWEN2_MAX_REFERENCES
+        )));
     }
-}
-
-fn parse_single_wire_ref(field: &str, item: Value) -> Result<PreparedReference> {
-    match item {
-        Value::Object(mut obj) => {
-            let role_str = match obj.remove("role") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.role` must be a string (`reference` or `edit`)"
-                    )));
-                }
-            };
-            let is_edit =
-                parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-            let media = StagedMedia::from_wire_value(field, Value::Object(obj))?;
-            Ok(PreparedReference { media, is_edit })
-        }
-        other => {
-            let media = StagedMedia::from_wire_value(field, other)?;
-            Ok(PreparedReference {
-                media,
-                is_edit: false,
-            })
-        }
-    }
-}
-
-fn collect_references(
-    prompt: PromptInput,
-    explicit_refs: Option<Vec<Value>>,
-) -> Result<(String, Vec<PreparedReference>, bool, Option<usize>)> {
-    let mut out = Vec::new();
-    let mut edit_idx: Option<usize> = None;
-    let mut promoted_from: Option<usize> = None;
-
-    if let Some(arr) = explicit_refs
-        && !arr.is_empty()
-    {
-        if arr.len() > QWEN2_MAX_REFERENCES {
-            return Err(ModelError::InvalidInput(format!(
-                "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
-                arr.len()
-            )));
-        }
-        for (i, item) in arr.into_iter().enumerate() {
-            let parsed = parse_single_wire_ref(&format!("reference_images[{i}]"), item)?;
-            if parsed.is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
-            }
-            out.push(parsed);
-        }
-    } else if !prompt.references.is_empty() {
-        if prompt.references.len() > QWEN2_MAX_REFERENCES {
-            return Err(ModelError::InvalidInput(format!(
-                "Qwen-Image 2.1 supports at most {QWEN2_MAX_REFERENCES} reference images (got {})",
-                prompt.references.len()
-            )));
-        }
-        for r in prompt.references {
-            let is_edit =
-                parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-            if is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
-            }
-            out.push(PreparedReference {
-                media: r.media,
-                is_edit,
-            });
-        }
-    }
-
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-        edit_idx = Some(0);
-        promoted_from = Some(idx);
-    }
-
-    Ok((prompt.text, out, edit_idx.is_some(), promoted_from))
+    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?;
+    let images = prompt.references.into_iter().map(|r| r.media).collect();
+    Ok((prompt.text, images, edit.is_some(), edit.filter(|&i| i > 0)))
 }
 
 fn convert_catalog_edit_frame(
@@ -1070,20 +832,15 @@ struct CommonQwen2Fields {
     seed: Option<u64>,
     steps: Option<i64>,
     turbo: bool,
-    num_images: u32,
     upscale: bool,
     upscale_image: Option<StagedMedia>,
-    disallowed_image: Option<Value>,
     edit_frame: Option<cozy_model_catalog::shared::EditFrame>,
     transparent: bool,
-    references: Option<Vec<Value>>,
-    output_format: Option<String>,
 }
 
 fn normalize_qwen2(
     entrypoint: &str,
     fields: CommonQwen2Fields,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedQwenImage2Request> {
     let CommonQwen2Fields {
         prompt,
@@ -1094,22 +851,12 @@ fn normalize_qwen2(
         seed,
         steps: raw_steps,
         turbo,
-        num_images,
         upscale,
         upscale_image,
-        disallowed_image,
         edit_frame: edit_frame_raw,
         transparent,
-        references: explicit_refs,
-        output_format,
     } = fields;
 
-    if !upscale && disallowed_image.is_some_and(|v| !v.is_null()) {
-        return Err(ModelError::InvalidInput(
-            "`image` is only accepted by `qwen-image-2/upscale`; use `<edit:name>` or `reference_images` on `generate`/`image`"
-                .into(),
-        ));
-    }
     if let Some(mp) = megapixels
         && (!mp.is_finite() || mp <= 0.0)
     {
@@ -1119,7 +866,7 @@ fn normalize_qwen2(
     }
 
     let (prompt_text, mut references, has_edit_ref, promoted_edit_from_index) =
-        collect_references(prompt, explicit_refs)?;
+        collect_references(prompt)?;
 
     let mut upscale_source_prepended = false;
     if upscale && let Some(img) = upscale_image {
@@ -1131,10 +878,7 @@ fn normalize_qwen2(
         }
         references.insert(
             0,
-            PreparedReference {
-                media: img,
-                is_edit: false,
-            },
+            img,
         );
         upscale_source_prepended = true;
     }
@@ -1187,22 +931,6 @@ fn normalize_qwen2(
         None => default_steps(eff_turbo),
     };
 
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
-        )));
-    }
-
-    let output_format = match output_format.as_deref() {
-        Some(s) => ImageFormat::parse(s)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "Qwen-Image 2.1 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
     let seed = seed.unwrap_or(42);
 
     Ok(NormalizedQwenImage2Request {
@@ -1219,7 +947,7 @@ fn normalize_qwen2(
         explicit_dimensions,
         steps,
         seed,
-        num_images,
+        num_images: 1,
         turbo: eff_turbo,
         upscale,
         upscale_source_prepended,
@@ -1228,27 +956,17 @@ fn normalize_qwen2(
         promoted_edit_from_index,
         edit_frame,
         transparent,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
 
 fn consume_generate_inputs(
-    inputs: QwenImage2GenerateInputs,
+    inputs: GenerateInput,
+    width: Option<u32>,
+    height: Option<u32>,
     explicit_mp_present: bool,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedQwenImage2Request> {
-    let QwenImage2GenerateInputsFields {
-        catalog,
-        width,
-        height,
-        steps,
-        num_images,
-        turbo,
-        references,
-        image,
-        output_format,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         aspect_ratio,
@@ -1256,7 +974,7 @@ fn consume_generate_inputs(
         seed,
         edit_frame,
         transparent,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_qwen2(
         "generate",
         CommonQwen2Fields {
@@ -1266,37 +984,21 @@ fn consume_generate_inputs(
             width,
             height,
             seed,
-            steps,
-            turbo,
-            num_images,
+            steps: None,
+            turbo: false,
             upscale: false,
             upscale_image: None,
-            disallowed_image: image,
             edit_frame,
             transparent,
-            references,
-            output_format,
         },
-        meta,
     )
 }
 
 fn consume_generate_turbo_inputs(
-    inputs: QwenImage2GenerateTurboInputs,
+    inputs: GenerateTurboInput,
+    steps: Option<i64>,
     explicit_mp_present: bool,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedQwenImage2Request> {
-    let QwenImage2GenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        steps,
-        num_images,
-        turbo,
-        references,
-        image,
-        output_format,
-    } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         aspect_ratio,
@@ -1304,46 +1006,30 @@ fn consume_generate_turbo_inputs(
         seed,
         edit_frame,
         transparent,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_qwen2(
         "generate_turbo",
         CommonQwen2Fields {
             prompt,
             aspect_ratio,
             megapixels: explicit_mp_present.then_some(megapixels),
-            width,
-            height,
+            width: None,
+            height: None,
             seed,
             steps,
-            turbo,
-            num_images,
+            turbo: true,
             upscale: false,
             upscale_image: None,
-            disallowed_image: image,
             edit_frame,
             transparent,
-            references,
-            output_format,
         },
-        meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: QwenImage2ImageInputs,
+    inputs: ImageInput,
     explicit_mp_present: bool,
-    meta: &PrepareMeta,
 ) -> Result<NormalizedQwenImage2Request> {
-    let QwenImage2ImageInputsFields {
-        catalog,
-        width,
-        height,
-        steps,
-        num_images,
-        references,
-        image,
-        output_format,
-    } = inputs.into_fields();
     let ImageInputFields {
         instructions,
         turbo,
@@ -1352,101 +1038,55 @@ fn consume_image_inputs(
         seed,
         edit_frame,
         transparent,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_qwen2(
         "image",
         CommonQwen2Fields {
             prompt: instructions,
             aspect_ratio,
             megapixels: explicit_mp_present.then_some(megapixels),
-            width,
-            height,
+            width: None,
+            height: None,
             seed,
-            steps,
+            steps: None,
             turbo,
-            num_images,
             upscale: false,
             upscale_image: None,
-            disallowed_image: image,
             edit_frame,
             transparent,
-            references,
-            output_format,
         },
-        meta,
     )
 }
 
-fn consume_upscale_inputs(
-    inputs: QwenImage2UpscaleInputs,
-    meta: &PrepareMeta,
-) -> Result<NormalizedQwenImage2Request> {
-    let QwenImage2UpscaleInputsFields {
-        catalog,
-        aspect_ratio,
-        width,
-        height,
-        steps,
-        num_images,
-        turbo,
-        edit_frame,
-        transparent,
-        references,
-        output_format,
-    } = inputs.into_fields();
+fn consume_upscale_inputs(inputs: UpscaleInput) -> Result<NormalizedQwenImage2Request> {
     let UpscaleInputFields {
         image,
         prompt,
         megapixels,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_qwen2(
         "upscale",
         CommonQwen2Fields {
             prompt,
-            aspect_ratio,
+            aspect_ratio: None,
             megapixels: Some(megapixels),
-            width,
-            height,
+            width: None,
+            height: None,
             seed,
-            steps,
-            turbo,
-            num_images,
+            steps: None,
+            turbo: true,
             upscale: true,
             upscale_image: Some(image),
-            disallowed_image: None,
-            edit_frame,
-            transparent,
-            references,
-            output_format,
+            edit_frame: None,
+            transparent: false,
         },
-        meta,
     )
 }
 
 // ============================================================================
 // Image Decoding / Resize / VAE Retry Helpers
 // ============================================================================
-
-fn decode_staged_image_rgba(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgba, digest))
-}
 
 fn resize_rgba8_and_rgb8(
     rgba: &[u8],
@@ -1514,6 +1154,7 @@ fn is_qwen2_oom(err: &QwenImage2Error) -> bool {
 
 fn map_qwen2_vae_err(stage: &str, err: QwenImage2Error) -> ModelError {
     match err {
+        QwenImage2Error::Executor(Error::Cancelled) => ModelError::Cancelled,
         QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
             ModelError::Strassen(Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {msg}")))
         }
@@ -1533,45 +1174,11 @@ fn run_qwen2_vae_with_oom_retry<T>(
     needed_bytes: u64,
     mut op: impl FnMut(&mut QwenImage2Session, Option<&RowStripConfig>) -> std::result::Result<T, QwenImage2Error>,
 ) -> Result<T> {
-    if query_engine_free_vram(engine).is_some_and(|free| free < needed_bytes) {
-        ctx.relieve_vram_for_decode(engine, needed_bytes, false);
-    }
-    let initial_strips = query_engine_free_vram(engine)
-        .is_some_and(|free| free < needed_bytes)
-        .then(RowStripConfig::default);
-    let first = {
-        let sess = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-            .expect("QwenImage2Session attached");
-        op(sess, initial_strips.as_ref())
-    };
-    match first {
-        Ok(val) => Ok(val),
-        Err(err) if is_qwen2_oom(&err) => {
-            tracing::warn!(
-                stage,
-                error = %err,
-                was_striped = initial_strips.is_some(),
-                "qwen-image-2 VAE hit OOM; aggressively relieving VRAM and retrying with halo row-strips"
-            );
-            ctx.relieve_vram_for_decode(engine, needed_bytes, true);
-            let _ = engine.release_cudnn_scratch();
-            let fallback = RowStripConfig::default();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                .expect("QwenImage2Session attached");
-            op(sess, Some(&fallback)).map_err(|e| map_qwen2_vae_err(stage, e))
-        }
-        Err(err) => Err(map_qwen2_vae_err(stage, err)),
-    }
-}
-
-fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
-    engine
-        .mem_info()
-        .map(|(used, total)| total.saturating_sub(used))
+    strassen_model::run_vae_with_oom_retry(ctx, engine, needed_bytes, |ctx, use_strips| {
+        let strips = use_strips.then(RowStripConfig::default);
+        op(ctx.session_as_mut::<QwenImage2Session>()?, strips.as_ref())
+            .map_err(|e| map_qwen2_vae_err(stage, e))
+    })
 }
 
 /// Live [`RunCallbacks`] bridging Qwen-Image 2.1's per-step progress and cooperative cancel.
@@ -1621,7 +1228,7 @@ impl QwenImage2Session {
             primary_checkpoint,
             primary_sha256: primary_sha256.into(),
             active_adapters: Vec::new(),
-            adapter_cache: Qwen2AdapterStackCache::new(Qwen2AdapterStackCache::DEFAULT_CAPACITY),
+            adapter_cache: Qwen2AdapterStackCache(strassen_model::AdapterStackCache::new(4)),
             engine,
         }
     }
@@ -1730,20 +1337,10 @@ impl QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-
         // Hot-swap Fun Acc PDD, Restore LoRA, composed views, and caller LoRAs in O(1).
         let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a QwenImage2Session".into())
-                })?;
+            let sess = ctx.ensure_session::<QwenImage2Session>(self)?;
             sess.sync_adapters(&weights, req.turbo)?;
             let pdd_plan = sess.pipeline.adapters().pdd_plan();
             (
@@ -1771,7 +1368,7 @@ impl QwenImage2Plugin {
         let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
         let mut bound_refs: Vec<BoundReferenceRecord> = Vec::with_capacity(req.references.len());
         for (idx, r) in req.references.iter().enumerate() {
-            let (w, h, rgba, digest) = decode_staged_image_rgba(&r.media)?;
+            let (w, h, rgba, digest) = decode_staged_image_rgba(r)?;
             ref_decoded.push((w, h, rgba));
             bound_refs.push(BoundReferenceRecord {
                 digest,
@@ -1974,10 +1571,6 @@ impl QwenImage2Plugin {
         engine.set_planned_denoise_steps(Some(actual_steps));
 
         let num_images = req.num_images.max(1);
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
         let cancel_arc = Arc::clone(ctx.cancellation());
         let yield_gate_arc = ctx.yield_gate().cloned();
         let tap_enabled = ctx.tap_enabled();
@@ -2095,33 +1688,11 @@ impl QwenImage2Plugin {
                 rgba = preserved;
             }
 
-            if ctx.tap_enabled() {
-                let img_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-                ctx.tap_f32(
-                    "image",
-                    None,
-                    vec![out_h as usize, out_w as usize, 4],
-                    &img_f32,
-                );
-                let mut rgb8 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-                for px in rgba.as_chunks::<4>().0 {
-                    rgb8.extend_from_slice(&px[..3]);
-                }
-                ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-            }
-
-            let encoded = encode_image_rgba(&rgba, out_w, out_h, media_format)
-                .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-            ctx.progress((img_idx as usize) + 1, num_images as usize);
-
-            let artifact = ctx.emit_image(
-                encoded,
-                req.output_format,
-                out_w,
-                out_h,
-                Some(img_seed),
-                Some(effective_prompt.clone()),
+            let artifact = emit_rgba8_image_with_taps(
+                ctx, &rgba, out_w, out_h, req.output_format,
+                Some(img_seed), Some(effective_prompt.clone()), false, ImageTaps::Every,
             )?;
+            ctx.progress((img_idx as usize) + 1, num_images as usize);
             artifacts.push(artifact);
         }
 
@@ -2148,7 +1719,7 @@ impl QwenImage2Plugin {
 }
 
 impl ModelPlugin for QwenImage2Plugin {
-    type Inputs = QwenImage2GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &QWEN_IMAGE_2_SPEC
@@ -2227,9 +1798,9 @@ impl ModelPlugin for QwenImage2Plugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(active_dit),
+            let dit_loader = strassen_model::open_component_loader(
+                &engine,
+                active_dit,
                 "transformer",
                 quant_policy,
             )?
@@ -2241,9 +1812,9 @@ impl ModelPlugin for QwenImage2Plugin {
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
             let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
                 .unwrap_or_else(|_| QwenImage21VaeConfig::qwen_image_21());
-            let vae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_source),
+            let vae_loader = strassen_model::open_component_loader(
+                &engine,
+                vae_source,
                 "vae",
                 QuantPolicy::force_bf16(),
             )?;
@@ -2279,11 +1850,6 @@ impl ModelPlugin for QwenImage2Plugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
         let ep_name = match entrypoint {
             "" | "generate" => "generate",
             "generate_turbo" => "generate_turbo",
@@ -2296,15 +1862,7 @@ impl ModelPlugin for QwenImage2Plugin {
                 )));
             }
         };
-        if let Some(obj) = normalized_payload.as_object()
-            && obj.contains_key("keep_unchanged")
-        {
-            return Err(ModelError::Schema(SchemaError::RetiredField {
-                entrypoint: ep_name,
-                field: "keep_unchanged".to_owned(),
-                reason: QWEN2_RETIRED_KEEP_UNCHANGED_MSG.to_owned(),
-            }));
-        }
+        let mut normalized_payload = self.normalize_request(ep_name, payload)?;
 
         let explicit_mp_present = normalized_payload
             .as_object()
@@ -2313,20 +1871,25 @@ impl ModelPlugin for QwenImage2Plugin {
 
         let req = match ep_name {
             "generate" => {
-                let inputs = QwenImage2GenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(inputs, explicit_mp_present, meta)?
+                let width = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
+                let height = strassen_model::prepare::take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
+                let inputs = GenerateInput::from_wire_value(normalized_payload)?;
+                consume_generate_inputs(inputs, width, height, explicit_mp_present)?
             }
             "generate_turbo" => {
-                let inputs = QwenImage2GenerateTurboInputs::from_wire_value(normalized_payload)?;
-                consume_generate_turbo_inputs(inputs, explicit_mp_present, meta)?
+                let steps = strassen_model::prepare::take_wire_field(
+                    &mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"],
+                )?;
+                let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
+                consume_generate_turbo_inputs(inputs, steps, explicit_mp_present)?
             }
             "image" => {
-                let inputs = QwenImage2ImageInputs::from_wire_value(normalized_payload)?;
-                consume_image_inputs(inputs, explicit_mp_present, meta)?
+                let inputs = ImageInput::from_wire_value(normalized_payload)?;
+                consume_image_inputs(inputs, explicit_mp_present)?
             }
             "upscale" => {
-                let inputs = QwenImage2UpscaleInputs::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(inputs, meta)?
+                let inputs = UpscaleInput::from_wire_value(normalized_payload)?;
+                consume_upscale_inputs(inputs)?
             }
             _ => unreachable!(),
         };
@@ -2397,16 +1960,12 @@ impl ModelPlugin for QwenImage2Plugin {
         let adjustments = req.adjustments.clone();
         let turbo = req.turbo;
         Ok(PreparedInvocation {
-            entrypoint: req.entrypoint.clone(),
-            request: Box::new(req),
             features,
             geometry: Some(geometry),
             adjustments,
             text_pre_encode,
             turbo,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(req.entrypoint.clone(), req)
         })
     }
 
@@ -2415,15 +1974,7 @@ impl ModelPlugin for QwenImage2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedQwenImage2Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "QwenImage2Plugin received mismatched prepared request".into(),
-                )
-            })?;
-        req.resolve_staged(staged)
+        prepared.request_mut::<NormalizedQwenImage2Request>()?.resolve_staged(staged)
     }
 
     fn run_prepared(
@@ -2431,20 +1982,11 @@ impl ModelPlugin for QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedQwenImage2Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "QwenImage2Plugin received mismatched prepared request".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedQwenImage2Request>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, false, &meta)?;
+        let mut req = consume_generate_inputs(inputs, None, None, false)?;
         req.resolve_staged(ctx.staged_inputs())?;
         self.execute_normalized(ctx, req)
     }
@@ -2552,8 +2094,8 @@ mod plugin_tests {
         };
         let (dit_ck, vae_ck) = (mk("transformer", "Dit"), mk("vae", "Vae"));
         let meta = PrepareMeta::default();
-        let p_base = plugin.prepare("generate", json!({"prompt": "fox", "turbo": false}), &meta).unwrap();
-        let p_turbo = plugin.prepare("generate", json!({"prompt": "fox", "turbo": true}), &meta).unwrap();
+        let p_base = plugin.prepare("image", json!({"instructions": "fox", "turbo": false}), &meta).unwrap();
+        let p_turbo = plugin.prepare("image", json!({"instructions": "fox", "turbo": true}), &meta).unwrap();
 
         let mut w_base = WeightSlots::new();
         w_base.insert_checkpoint("transformer", Arc::clone(&dit_ck), Some("transformer".into()));
@@ -2576,5 +2118,113 @@ mod plugin_tests {
 
         let oom = map_qwen2_vae_err("decode", QwenImage2Error::Executor(Error::OutOfMemory("oom".into())));
         assert!(matches!(oom, ModelError::Strassen(Error::OutOfMemory(_))));
+    }
+
+
+    // Construct the session and adapters without running a model step.
+    fn adapter_fixture() -> QwenImage2Session {
+        let engine = Engine::cpu(strassen::SmArch::Sm89);
+        let cfg = crate::QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 8,
+            out_channels: 8,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            context_in_dim: 32,
+            timestep_embed_dim: 16,
+            mlp_ratio: 2,
+            axes_dims_rope: [4, 6, 6],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let pipeline = QwenImage2Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg,
+            strassen::QuantLane::Bf16,
+            42,
+            false,
+        )
+        .unwrap();
+        QwenImage2Session::from_pipeline(engine, pipeline, None, "fixture")
+    }
+
+    #[test]
+    fn adapter_replacement_failure_keeps_active_state_and_cached_restore() {
+        use strassen::adapter::{LoraAdapter, LoraFormat};
+        let mut session = adapter_fixture();
+        let key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "user".into(),
+                sha256: sha.into(),
+                kind: "standard_lora",
+            }]
+        };
+        let stack = |name: &str| {
+            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                -0.5,
+                Vec::new(),
+            ))
+        };
+        let active = &mut session.active_adapters;
+        let pipeline = &mut session.pipeline;
+        let cache = &mut session.adapter_cache;
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || Ok(stack("a")))
+                .unwrap()
+        );
+        let failure = cache.swap_on_pipeline(pipeline, active, &key("b"), || {
+            Err(ModelError::Weights("unreadable replacement".into()))
+        });
+        assert!(matches!(failure, Err(ModelError::Weights(_))));
+        assert_eq!(*active, key("a"));
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("b"), || Ok(stack("b")))
+                .unwrap()
+        );
+        assert!(
+            cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || panic!(
+                    "lost cached adapter"
+                ))
+                .unwrap()
+        );
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert_eq!(pipeline.adapters().caller_loras[0].strength, -0.5);
+    }
+
+    #[test]
+    fn vae_retry_preserves_cancellation_and_only_retries_oom() {
+        let session = adapter_fixture();
+        let engine = Arc::clone(&session.engine);
+        let mut harness = strassen_model::LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_session(Box::new(session));
+        let mut ctx = harness.ctx().unwrap();
+        let mut attempts = Vec::new();
+        let result = run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "decode", 0, |_, strips| {
+            attempts.push(strips.is_some());
+            if attempts.len() == 1 {
+                Err(Error::OutOfMemory("fixture".into()).into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, [false, true]);
+        let mut calls = 0;
+        let result: Result<()> =
+            run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "encode", 0, |_, _| {
+                calls += 1;
+                Err(Error::Cancelled.into())
+            });
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(ModelError::Cancelled)));
     }
 }

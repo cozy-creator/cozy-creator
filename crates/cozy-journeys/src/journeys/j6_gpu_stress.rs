@@ -26,8 +26,6 @@ use crate::{
     media::{VideoVerifyOptions, verify_image, verify_mp4},
 };
 
-const BG_DENOISE_WAIT_TIMEOUT: Duration = Duration::from_secs(240);
-
 /// Measured per-run GPU execution & peak VRAM telemetry inspected by `J6a` (`M06`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunVramTelemetry {
@@ -1156,24 +1154,7 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 
     // 2. Poll live run/machine status until the background video job has ACTUALLY entered
     //    denoising steps (`step >= 1`) BEFORE firing foreground interactive requests!
-    let mut bg_denoise = wait_for_bg_denoising_step(runner, &scratch.path, &machine).await?;
-    let missing_run_id = bg_denoise
-        .get("run_id")
-        .and_then(Value::as_str)
-        .is_none_or(|s| s.trim().is_empty());
-    if missing_run_id
-        && let Some(id) = receipt
-            .get("run_id")
-            .or_else(|| receipt.get("id"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-        && let Some(obj) = bg_denoise.as_object_mut()
-    {
-        obj.insert("run_id".to_owned(), Value::String(id));
-    }
-
+    let mut bg_denoise = wait_for_bg_denoising_step(runner, &scratch.path, &machine, &config.video_tool).await?;
     // 3. Fire 3 concurrent foreground **interactive priority** requests via `cozy route`
     //    (`POST /v1/prompts/route` -> Calcifer `router::route_extended` -> `RequestPriority::Interactive`),
     //    using distinct unique prompts so every call executes live on the pinned machine.
@@ -1316,92 +1297,111 @@ pub async fn run_j6b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
     }))
 }
 
-/// Poll `cozy run ls --json` and `cozy machine show <machine> --json` until the background video
-/// render has actually entered denoising (`step >= 1`). Fails fast if the video finishes, fails,
-/// cancels, or times out before denoising begins.
+/// Calcifer sets "stalled" from the worker's liveness meters. Confirm the same
+/// verdict on a second sample in case the heartbeat arrived ahead of the next
+/// machine status frame. Time estimates, poll counts and run age are not evidence.
+#[derive(Default)]
+struct DenoiseWatch {
+    stalled: Option<StallSample>,
+}
+
+#[derive(PartialEq)]
+struct StallSample {
+    run: String,
+    since_ms: i64,
+    stage: String,
+    heartbeat_ms: i64,
+    completed: u64,
+    bytes: u64,
+    stage_fraction: Option<f64>,
+}
+
+impl DenoiseWatch {
+    fn observe(&mut self, run: &Value, machine: &str, tool: &str) -> Result<Option<Value>, JourneyError> {
+        let id = run["id"].as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+            JourneyError::Assertion("background video run is missing its id".into())
+        })?;
+        let status = run["status"].as_str().unwrap_or_default();
+        // The optional prompt enhancer can finish in this project before
+        // Calcifer submits the video. Its completion is not the video's.
+        let target = run["target"].as_str().unwrap_or_default();
+        let bare_target = target.split('@').next().unwrap_or_default();
+        let is_video = bare_target.trim_start_matches("_/") == tool.trim_start_matches("_/");
+        if !is_video && status == "completed" {
+            self.stalled = None;
+            return Ok(None);
+        }
+        if matches!(status, "failed" | "canceled" | "completed") {
+            return Err(JourneyError::Assertion(format!(
+                "background video render {id} ended with status={status} before J6b observed active denoising"
+            )));
+        }
+
+        let progress = run.get("progress").filter(|v| !v.is_null()).cloned()
+            .map(serde_json::from_value::<api::calcifer::Progress>)
+            .transpose()
+            .map_err(|e| JourneyError::Assertion(format!("invalid progress for {id}: {e}")))?
+            .unwrap_or_default();
+        if let Some(since) = run.pointer("/stalled/since_ms").and_then(Value::as_i64)
+            && run.pointer("/stalled/machine").and_then(Value::as_str) == Some(machine)
+        {
+            let sample = StallSample {
+                run: id.to_owned(),
+                since_ms: since,
+                stage: progress.stage.clone(),
+                heartbeat_ms: progress.at_ms,
+                completed: progress.completed,
+                bytes: progress.bytes_done,
+                stage_fraction: progress.stage_fraction,
+            };
+            if self.stalled.as_ref() == Some(&sample) {
+                return Err(JourneyError::Assertion(format!(
+                    "background video render {id} on {machine} stalled since {since} ms in {:?} (last heartbeat {}, completed {}, bytes {})",
+                    progress.stage, progress.at_ms, progress.completed, progress.bytes_done
+                )));
+            }
+            self.stalled = Some(sample);
+            return Ok(None);
+        }
+        self.stalled = None;
+        if is_video && status == "in_progress"
+            && matches!(progress.own_stage(), "denoise" | "denoising")
+            && progress.completed >= 1 && progress.total >= 2 && progress.unit.is_empty()
+        {
+            return Ok(Some(json!({
+                "source": "run.progress",
+                "run_id": id,
+                "stage": progress.stage,
+                "step": progress.completed,
+                "steps": progress.total,
+            })));
+        }
+        Ok(None)
+    }
+}
+
+/// Follow project runs on the target machine. Machine activity lists shared
+/// downloads and installations rather than denoising steps.
 async fn wait_for_bg_denoising_step(
     runner: &CozyRunner,
     project_dir: &std::path::Path,
     machine: &str,
+    video_tool: &str,
 ) -> Result<Value, JourneyError> {
     let started = Instant::now();
-    let mut last_state = String::from("unknown");
+    let mut watch = DenoiseWatch::default();
     loop {
-        if started.elapsed() > BG_DENOISE_WAIT_TIMEOUT {
-            return Err(JourneyError::Assertion(format!(
-                "timed out after {}s waiting for background video render on `{machine}` to enter denoising step >= 1 (last state: {last_state})",
-                BG_DENOISE_WAIT_TIMEOUT.as_secs()
-            )));
-        }
-
-        // Check project runs list for the active video run's progress.
-        if let Ok(runs_doc) = runner.run_json(
+        let runs = runner.run_json(
             "poll bg_video run progress",
-            &["run", "ls", "--limit", "5", "--json"],
+            &["run", "ls", "--on", machine, "--limit", "1", "--json"],
             project_dir,
-        ) && let Some(runs) = runs_doc.get("runs").and_then(Value::as_array)
-            && let Some(bg) = runs.first()
+        )?;
+        if let Some(bg) = runs.pointer("/runs/0")
+            && let Some(mut observed) = watch.observe(bg, machine, video_tool)?
         {
-            let status = bg.get("status").and_then(Value::as_str).unwrap_or_default();
-            let run_id = bg.get("id").and_then(Value::as_str).unwrap_or_default();
-            last_state = format!("run={run_id} status={status}");
-            if matches!(status, "failed" | "canceled") {
-                return Err(JourneyError::Assertion(format!(
-                    "background video render {run_id} terminated prematurely with status={status} before entering denoising"
-                )));
-            }
-            if status == "completed" {
-                return Err(JourneyError::Assertion(format!(
-                    "background video render {run_id} already completed before J6b observed step >= 1 (cannot test active preemption)"
-                )));
-            }
-            if let Some(progress) = bg.get("progress") {
-                let completed = progress.get("completed").and_then(Value::as_u64).unwrap_or(0);
-                let total = progress.get("total").and_then(Value::as_u64).unwrap_or(0);
-                let unit = progress.get("unit").and_then(Value::as_str).unwrap_or_default();
-                let stage = progress.get("stage").and_then(Value::as_str).unwrap_or_default();
-                last_state = format!(
-                    "run={run_id} status={status} stage={stage} step={completed}/{total} unit={unit:?}"
-                );
-                // Empty unit indicates denoising steps (non-empty e.g. "tokens" or byte transfer is not denoising).
-                if completed >= 1 && unit.is_empty() && total >= 2 {
-                    return Ok(json!({
-                        "source": "run.progress",
-                        "run_id": run_id,
-                        "stage": stage,
-                        "step": completed,
-                        "steps": total,
-                        "wait_ms": started.elapsed().as_millis() as u64,
-                    }));
-                }
-            }
+            observed["wait_ms"] = json!(started.elapsed().as_millis() as u64);
+            return Ok(observed);
         }
-
-        // Secondary live check via `cozy machine show <machine> --json` running activity.
-        if let Ok(shown) = runner.run_json(
-            "poll machine activity for bg_video step",
-            &["machine", "show", machine, "--json"],
-            project_dir,
-        ) && let Some(activity) = shown.pointer("/status/activity").and_then(Value::as_array)
-        {
-            for op in activity {
-                let step = op.get("step").and_then(Value::as_u64).unwrap_or(0);
-                let steps = op.get("steps").and_then(Value::as_u64).unwrap_or(0);
-                let stage = op.get("stage").and_then(Value::as_str).unwrap_or_default();
-                let gpus = op.get("gpus").and_then(Value::as_array).cloned().unwrap_or_default();
-                if step >= 1 && steps >= 2 && !gpus.is_empty() {
-                    return Ok(json!({
-                        "source": "machine.status.activity",
-                        "stage": stage,
-                        "step": step,
-                        "steps": steps,
-                        "gpus": gpus,
-                        "wait_ms": started.elapsed().as_millis() as u64,
-                    }));
-                }
-            }
-        }
-
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -1409,6 +1409,56 @@ async fn wait_for_bg_denoising_step(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn j6b_progress_and_heartbeats_outlive_the_old_deadline() {
+        let mut watch = DenoiseWatch::default();
+        let mut run = json!({
+            "id":"bg", "target":"_/ltx-2.5/generate@0.4.0", "status":"in_progress",
+            "progress":{"stage":"load", "at_ms":1, "bytes_done":100},
+            "stalled":{"machine":"pod", "since_ms":1}
+        });
+        for at in [1, 121_000, 242_000, 363_000] {
+            run["progress"]["at_ms"] = json!(at);
+            assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        }
+        run["progress"]["bytes_done"] = json!(200);
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        run["stalled"] = Value::Null;
+        run["progress"] = json!({"stage":"denoising","completed":1,"total":12});
+        let result = watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().unwrap();
+        assert_eq!(result["run_id"], "bg");
+        assert_eq!(result["step"], 1);
+    }
+
+    #[test]
+    fn j6b_does_not_treat_enhancement_or_loading_as_denoising() {
+        let mut watch = DenoiseWatch::default();
+        let mut run = json!({"id":"pe", "target":"_/qwen4/ask@1", "status":"completed"});
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        run["status"] = json!("in_progress");
+        run["progress"] = json!({"stage":"loading","completed":1,"total":2});
+        run["target"] = json!("_/ltx-2.5/generate@0.4.0");
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+    }
+
+    #[test]
+    fn j6b_requires_confirmed_worker_stall_or_terminal_status() {
+        let mut watch = DenoiseWatch::default();
+        let mut run = json!({"id":"bg", "target":"_/ltx-2.5/generate@0.4.0", "status":"in_progress"});
+        for _ in 0..500 {
+            assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        }
+        run["stalled"] = json!({"machine":"pod", "since_ms":42});
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        run["id"] = json!("retry");
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap().is_none());
+        assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap_err().to_string().contains("stalled"));
+        for status in ["failed", "canceled", "completed"] {
+            run["status"] = json!(status);
+            assert!(watch.observe(&run, "pod", "ltx-2.5/generate").unwrap_err().to_string().contains(status));
+        }
+    }
 
     fn observed_route_response(machine: &str, effective_priority: &str) -> Value {
         json!({

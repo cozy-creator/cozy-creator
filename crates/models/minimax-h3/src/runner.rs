@@ -16,6 +16,9 @@ use strassen::adapter::{
 };
 use strassen::ctx::StepCtx;
 use strassen::internal::dist::UlyssesPlan;
+use strassen::internal::weights::{
+    GlobalPinnedHostBudget, PinnedHostReservation, global_pinned_host_budget,
+};
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
@@ -52,6 +55,58 @@ use crate::{H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, KeyframeAnchor, MinimaxH3Varian
 /// Maximum elapsed wall time inside a single slow low-VRAM striped DiT block before emitting an
 /// early mid-block liveness heartbeat (`GV-82`). Fast blocks emit once on block completion.
 const H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Chosen host-RAM staging mode for MiniMax-H3 striped attention after host-budget admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum H3HostStagingPlan {
+    /// Fast single-pass Q/K/V staging (`3 * B * S * inner * 2` B coexisting before first release).
+    FullQkv { reserved_bytes: usize },
+    /// Rechunked fallback staging ONLY attention output (`1 * B * S * inner * 2` B).
+    OutputOnlyRechunked { reserved_bytes: usize },
+}
+
+/// Reserve host-RAM budget BEFORE allocating MiniMax-H3 striped host staging buffers: charges
+/// 3× Q/K/V first, falls back to 1× output-only per-group rechunking when 3× exceeds budget, or
+/// refuses with `Error::OutOfMemory` before allocating when even 1× does not fit.
+pub fn admit_h3_striped_host_staging(
+    budget: &Arc<GlobalPinnedHostBudget>,
+    admission_bytes: Option<i64>,
+    batch: usize,
+    seq_len: usize,
+    inner_dim: usize,
+) -> strassen::Result<(H3HostStagingPlan, PinnedHostReservation)> {
+    let one_buf = batch
+        .checked_mul(seq_len)
+        .and_then(|n| n.checked_mul(inner_dim))
+        .and_then(|n| n.checked_mul(2))
+        .ok_or_else(|| strassen::Error::OutOfMemory("MiniMax-H3 host staging size overflow".into()))?;
+    let qkv = one_buf.checked_mul(3);
+    let reserve = |bytes: usize| match admission_bytes {
+        Some(adm) => budget.try_reserve_admitted(bytes, adm),
+        None => budget.try_reserve_live(bytes),
+    };
+    if let Some(full) = qkv
+        && let Some(res) = reserve(full)
+    {
+        return Ok((H3HostStagingPlan::FullQkv { reserved_bytes: full }, res));
+    }
+    if let Some(res) = reserve(one_buf) {
+        tracing::warn!(
+            requested_qkv_bytes = qkv.unwrap_or(usize::MAX),
+            fallback_output_only_bytes = one_buf,
+            remaining_budget_bytes = budget.remaining_bytes(),
+            "MiniMax-H3 striped 3x Q/K/V host staging exceeds host-RAM budget; rechunking to 1x output-only staging"
+        );
+        return Ok((H3HostStagingPlan::OutputOnlyRechunked { reserved_bytes: one_buf }, res));
+    }
+    Err(strassen::Error::OutOfMemory(format!(
+        "MiniMax-H3 striped host staging refused before allocation: needs {} B (3x Q/K/V) or {} B (1x fallback), host budget remaining={} B (limit={} B)",
+        qkv.unwrap_or(usize::MAX),
+        one_buf,
+        budget.remaining_bytes(),
+        budget.limit_bytes(),
+    )))
+}
 
 /// Sub-step DiT block progress metadata emitted during low-VRAM activation striping
 /// (`forward_striped`) so hosts can emit liveness heartbeats well inside the 30 s
@@ -1090,6 +1145,7 @@ impl MinimaxH3Block {
         segments: &[PackedSegment],
         stripe: H3ActivationStripeConfig,
         mut on_block_progress: Option<&mut dyn FnMut(H3BlockProgress)>,
+        host_budget_override: Option<(&Arc<GlobalPinnedHostBudget>, Option<i64>)>,
     ) -> strassen::Result<()> {
         let s_r = packed_hidden.dim(0)?;
         if s_r == 0 {
@@ -1157,12 +1213,25 @@ impl MinimaxH3Block {
         let row_bytes_full = self.inner_dim * 2;
 
         enum StripedAttnAccum {
-            HostGroups(Vec<Vec<u8>>),
+            HostGroups(Vec<Vec<u8>>, PinnedHostReservation),
             Device(Tensor),
         }
 
         ctx.scope_mut(|s| {
-            let attn_accum = if stripe.host_stage_attn_out {
+            let (host_budget, host_admission) =
+                host_budget_override.unwrap_or_else(|| (global_pinned_host_budget(), None));
+            let host_staged = if stripe.host_stage_attn_out {
+                Some(admit_h3_striped_host_staging(
+                    host_budget,
+                    host_admission,
+                    1,
+                    s_r,
+                    self.inner_dim,
+                )?)
+            } else {
+                None
+            };
+            let attn_accum = if let Some((H3HostStagingPlan::FullQkv { .. }, host_res)) = host_staged {
                 // Phase 1a (host-staged): Single-pass chunked Q/K/V projection + QK-norm + RoPE
                 // across ALL `heads` ONCE per block, scattered into per-head-group host buffers
                 // (`[s_r, h_g, hd]` BF16) — eliminating redundant 7×/14× full-head GEMMs while
@@ -1270,8 +1339,10 @@ impl MinimaxH3Block {
                         drop(v_bytes);
 
                         if use_sparse_full_group {
+                            let q_bytes = std::mem::take(&mut q_or_o_host[g]);
                             let mut q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
-                            s_grp.upload_bf16_into(&mut q_grp, &q_or_o_host[g])?;
+                            s_grp.upload_bf16_into(&mut q_grp, &q_bytes)?;
+                            drop(q_bytes);
                             let mut o_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
                             group_attn.forward_into(
                                 s_grp,
@@ -1319,15 +1390,24 @@ impl MinimaxH3Block {
                 }
                 drop(k_host);
                 drop(v_host);
-                StripedAttnAccum::HostGroups(q_or_o_host)
+                StripedAttnAccum::HostGroups(q_or_o_host, host_res)
             } else {
-                // Device-staged (graph-capturable) striped path: per head-group attention into
-                // device `dev_buf`, executing full-group Sol sparse on sparse blocks/steps and
-                // query-chunked dense SDPA otherwise.
-                let dev_buf = s.alloc([s_r, self.inner_dim], DType::Bf16)?;
-                for &(h_start, h_g) in &group_ranges {
+                // Device-staged (graph-capturable) OR 1× output-only host-staged rechunked path.
+                let mut rechunk_host = match host_staged {
+                    Some((H3HostStagingPlan::OutputOnlyRechunked { .. }, host_res)) => {
+                        Some((vec![Vec::new(); group_ranges.len()], host_res))
+                    }
+                    _ => None,
+                };
+                let dev_buf = if rechunk_host.is_none() {
+                    Some(s.alloc([s_r, self.inner_dim], DType::Bf16)?)
+                } else {
+                    None
+                };
+                for (g, &(h_start, h_g)) in group_ranges.iter().enumerate() {
                     s.check_cancelled()?;
                     let group_attn = Attention::new(h_g, hd);
+                    let mut host_out_slot = rechunk_host.as_mut().map(|(groups, _)| &mut groups[g]);
                     s.scope(|s_grp| {
                         let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
                         let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
@@ -1396,9 +1476,17 @@ impl MinimaxH3Block {
                                 make_attn_spec(),
                                 &mut o_grp,
                             )?;
-                            let o_2d = o_grp.view([s_r, h_g * hd])?;
-                            let mut dst = dev_buf.narrow(1, h_start * hd, h_g * hd)?;
-                            copy_into(s_grp, &o_2d, &mut dst)
+                            if let Some(out_buf) = host_out_slot.as_deref_mut() {
+                                *out_buf = s_grp.to_host_bytes(&o_grp)?;
+                                Ok(())
+                            } else {
+                                let o_2d = o_grp.view([s_r, h_g * hd])?;
+                                let mut dst = dev_buf
+                                    .as_ref()
+                                    .expect("device staging buffer")
+                                    .narrow(1, h_start * hd, h_g * hd)?;
+                                copy_into(s_grp, &o_2d, &mut dst)
+                            }
                         } else {
                             s_grp.chunked(s_r, q_chunk, |cs, range| {
                                 let len = range.end - range.start;
@@ -1439,6 +1527,10 @@ impl MinimaxH3Block {
                                 })
                             })?;
 
+                            let grp_row_bytes = h_g * hd * 2;
+                            if let Some(out_buf) = host_out_slot.as_deref_mut() {
+                                out_buf.resize(s_r * grp_row_bytes, 0);
+                            }
                             s_grp.chunked(s_r, q_chunk, |cs, range| {
                                 let len = range.end - range.start;
                                 let mut q_g_c =
@@ -1480,11 +1572,20 @@ impl MinimaxH3Block {
                                     make_attn_spec(),
                                     &mut o_g_c,
                                 )?;
-                                let o_2d = o_g_c.view([len, h_g * hd])?;
-                                let mut dst = dev_buf
-                                    .narrow(0, range.start, len)?
-                                    .narrow(1, h_start * hd, h_g * hd)?;
-                                copy_into(cs, &o_2d, &mut dst)
+                                if let Some(out_buf) = host_out_slot.as_deref_mut() {
+                                    let chunk_bytes = cs.to_host_bytes(&o_g_c)?;
+                                    out_buf[range.start * grp_row_bytes..range.end * grp_row_bytes]
+                                        .copy_from_slice(&chunk_bytes);
+                                    Ok(())
+                                } else {
+                                    let o_2d = o_g_c.view([len, h_g * hd])?;
+                                    let mut dst = dev_buf
+                                        .as_ref()
+                                        .expect("device staging buffer")
+                                        .narrow(0, range.start, len)?
+                                        .narrow(1, h_start * hd, h_g * hd)?;
+                                    copy_into(cs, &o_2d, &mut dst)
+                                }
                             })
                         }
                     })?;
@@ -1496,14 +1597,18 @@ impl MinimaxH3Block {
                         last_heartbeat = Instant::now();
                     }
                 }
-                StripedAttnAccum::Device(dev_buf)
+                if let Some((o_groups, host_res)) = rechunk_host {
+                    StripedAttnAccum::HostGroups(o_groups, host_res)
+                } else {
+                    StripedAttnAccum::Device(dev_buf.expect("device staging buffer"))
+                }
             };
 
             // Phase 2: All `k_grp`/`v_grp` buffers are now freed. Stream assembled `attn_out`
             // chunks directly into the already-mapped scratch slab (`cs.alloc` + `upload_bf16_into`,
             // zero extra persistent `DeviceBuf` allocation!) for `to_out` + fused residual +
             // `norm2` + SwiGLU FFN + residual.
-            let mut gather_buf = if matches!(attn_accum, StripedAttnAccum::HostGroups(_)) {
+            let mut gather_buf = if matches!(attn_accum, StripedAttnAccum::HostGroups(..)) {
                 vec![0u8; ffn_chunk * row_bytes_full]
             } else {
                 Vec::new()
@@ -1523,7 +1628,7 @@ impl MinimaxH3Block {
                 s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
                     let len = range.end - range.start;
                     let a_sub = match &attn_accum {
-                        StripedAttnAccum::HostGroups(o_groups) => {
+                        StripedAttnAccum::HostGroups(o_groups, _) => {
                             let chunk_bytes = len * row_bytes_full;
                             for (g, &(h_start, h_g)) in group_ranges.iter().enumerate() {
                                 let col_off = h_start * hd * 2;
@@ -1599,6 +1704,7 @@ impl MinimaxH3Block {
                 segments,
                 sc,
                 on_block_progress,
+                None,
             );
         }
         let s_r = packed_hidden.dim(0)?;
@@ -6138,5 +6244,87 @@ mod tests {
             );
             let _ = &a_dense_f32;
         }
+    }
+
+    #[test]
+    fn h3_768p_15s_host_staging_counts_3x_qkv_sol_workspace_and_enforces_host_budget() {
+        let model = MinimaxH3Model::fl2va();
+        let geom = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
+        assert_eq!(geom.total_tokens, 109_190);
+        let inner = model.config.attn_inner_dim();
+        let stripe = model
+            .recommended_activation_striping(Some(6u64 << 30), geom.total_tokens)
+            .expect("6 GiB 15s 768p must select striping");
+        let bd = model.estimate_activation_breakdown_striped(1, geom.total_tokens, stripe);
+
+        // Exact 3x coexisting Q/K/V host staging: 109,190 * 56 * 128 * 2 * 3 = 4,696,043,520 B (~4.37 GiB).
+        let expected_1x: u64 = 109_190 * 56 * 128 * 2;
+        let expected_3x: u64 = expected_1x * 3;
+        assert_eq!((expected_1x, expected_3x), (1_565_347_840, 4_696_043_520));
+        assert_eq!(bd.host_output_only_staging_bytes, expected_1x);
+        assert_eq!(bd.host_staging_bytes, expected_3x);
+
+        // 4-head Sol sparse workspace at 109,190 tokens is ~188.6 MiB (~197.8 MB) > 48 MiB.
+        let sparse_h_g = (stripe.head_group_size as u64 / 2).max(1);
+        let sol_ws = crate::estimate_sol_sparse_workspace_bytes(1, sparse_h_g, 109_190, 109_190, 128);
+        assert_eq!(bd.sol_workspace_bytes, sol_ws);
+        assert!(sol_ws > 180 * 1024 * 1024 && sol_ws < 210 * 1024 * 1024, "got {sol_ws} B");
+        assert!(bd.workspace_bytes >= sol_ws && bd.peak_live_bytes >= bd.sparse_phase_peak_bytes);
+
+        // Budget admission: 5 GiB -> 3x FullQkv; 2 GiB -> 1x OutputOnlyRechunked; 1 GiB / low OS -> OOM.
+        let b_5g = GlobalPinnedHostBudget::with_limit(5usize << 30);
+        let (p_full, r_full) = admit_h3_striped_host_staging(&b_5g, Some(i64::MAX), 1, 109_190, inner as usize).unwrap();
+        assert_eq!(p_full, H3HostStagingPlan::FullQkv { reserved_bytes: expected_3x as usize });
+        assert_eq!(b_5g.used_bytes(), expected_3x as usize);
+        drop(r_full);
+        assert_eq!(b_5g.used_bytes(), 0);
+
+        let b_2g = GlobalPinnedHostBudget::with_limit(2usize << 30);
+        let (p_rechunk, r_rechunk) = admit_h3_striped_host_staging(&b_2g, Some(i64::MAX), 1, 109_190, inner as usize).unwrap();
+        assert_eq!(p_rechunk, H3HostStagingPlan::OutputOnlyRechunked { reserved_bytes: expected_1x as usize });
+        drop(r_rechunk);
+        assert_eq!(b_2g.used_bytes(), 0);
+
+        let b_1g = GlobalPinnedHostBudget::with_limit(1usize << 30);
+        assert!(admit_h3_striped_host_staging(&b_1g, Some(i64::MAX), 1, 109_190, inner as usize).unwrap_err().is_oom());
+        assert!(admit_h3_striped_host_staging(&b_5g, Some((1usize << 30) as i64), 1, 109_190, inner as usize).unwrap_err().is_oom());
+
+        // Real CPU block parity: 1x OutputOnlyRechunked matches 3x FullQkv, and <1x refuses cleanly.
+        let mut cfg = mini_h3_config();
+        cfg.num_layers = 1;
+        let engine = Engine::cpu(SmArch::Sm90);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let mut weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        let mut ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+        let (s_r, h, inner_t, rdim) = (16usize, cfg.hidden_size as usize, cfg.attn_inner_dim() as usize, cfg.rotary_dim());
+        let cos_t = ctx.from_host_f32(&vec![1.0_f32; s_r * (rdim / 2)], [s_r, rdim / 2]).unwrap();
+        let sin_t = ctx.from_host_f32(&vec![0.0_f32; s_r * (rdim / 2)], [s_r, rdim / 2]).unwrap();
+        let rope = RopeTable::from_cos_sin(cos_t, sin_t, rdim, RopeLayout::SplitHalf).unwrap();
+        let init_bf16 = f32_slice_to_bf16_bytes(&(0..s_r * h).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect::<Vec<_>>());
+        let segs = [PackedSegment { start: 0, len: s_r, t_slot: 0, tag: H3_VIDEO_TAG }];
+        let sc = H3ActivationStripeConfig { query_chunk_tokens: 5, head_group_size: 2, ffn_chunk_tokens: 6, host_stage_attn_out: true };
+        let one_buf = s_r * inner_t * 2;
+        let (mut x_3x, mut x_1x, mut x_0x) = (
+            ctx.alloc_persistent([s_r, h], DType::Bf16).unwrap(),
+            ctx.alloc_persistent([s_r, h], DType::Bf16).unwrap(),
+            ctx.alloc_persistent([s_r, h], DType::Bf16).unwrap(),
+        );
+        for x in [&mut x_3x, &mut x_1x, &mut x_0x] {
+            ctx.upload_bf16_into(x, &init_bf16).unwrap();
+        }
+        let (b3, b1, b0) = (
+            GlobalPinnedHostBudget::with_limit(one_buf * 3),
+            GlobalPinnedHostBudget::with_limit(one_buf),
+            GlobalPinnedHostBudget::with_limit(one_buf - 1),
+        );
+        weights.blocks.for_each(&mut ctx, None, |c, idx, blk| {
+            blk.forward_striped(c, idx, 1, 0, 1, s_r, 0, &mut x_3x, None, &rope, &segs, sc, None, Some((&b3, Some(i64::MAX))))?;
+            blk.forward_striped(c, idx, 1, 0, 1, s_r, 0, &mut x_1x, None, &rope, &segs, sc, None, Some((&b1, Some(i64::MAX))))?;
+            assert!(blk.forward_striped(c, idx, 1, 0, 1, s_r, 0, &mut x_0x, None, &rope, &segs, sc, None, Some((&b0, Some(i64::MAX)))).unwrap_err().is_oom());
+            Ok(())
+        }).unwrap();
+        let max_diff = ctx.to_host_f32(&x_3x).unwrap().iter().zip(ctx.to_host_f32(&x_1x).unwrap().iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
+        assert!(max_diff <= 1e-4, "1x rechunked staging diverged from 3x Q/K/V: {max_diff}");
+        assert_eq!((b3.used_bytes(), b1.used_bytes(), b0.used_bytes()), (0, 0, 0));
     }
 }

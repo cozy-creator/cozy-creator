@@ -345,8 +345,9 @@ async fn await_flight(
     }
 }
 
-/// Executes stage 1 (`t2i_brief`) when a native enhancer declares a two-stage T2I brief -> caption
-/// pipeline (e.g. Ideogram 4.6 Magic Prompt), rewriting `chat_req.user` with the expanded brief.
+/// Executes optional stage 1 (`t2i_brief`) when a custom native enhancer declares a two-stage
+/// T2I brief -> caption pipeline, falling back cleanly to the original draft user turn if stage 1
+/// returns a malformed non-JSON reply instead of aborting the whole enhancement.
 pub(crate) async fn run_t2i_brief_stage(
     backend: &VlmBackend,
     brief_stage: Option<&::api::prompt_compiler::NativeBriefStage>,
@@ -358,7 +359,17 @@ pub(crate) async fn run_t2i_brief_stage(
     let mut brief_req = chat_req.clone();
     brief_req.system = stage.system.clone();
     let raw_brief = vlm::complete_chat(backend, brief_req).await?;
-    chat_req.user = ::api::prompt_compiler::format_brief_stage_followup(stage, &raw_brief)?;
+    match ::api::prompt_compiler::format_brief_stage_followup(stage, &raw_brief) {
+        Ok(followup) => {
+            chat_req.user = followup;
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "native prompt enhancer stage-1 brief reply was malformed; falling back to direct single-pass captioning"
+            );
+        }
+    }
     Ok(())
 }
 

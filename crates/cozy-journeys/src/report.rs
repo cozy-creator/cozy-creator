@@ -89,6 +89,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_executor_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_sidecar_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_sidecar_schema_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pod_sidecar_abi_version: Option<u32>,
@@ -191,6 +193,7 @@ pub fn build_receipt(summary: &SuiteSummary, ctx: &ReceiptContext) -> std::io::R
         pod_git_sha: pod.and_then(|p| p.git_sha.clone()),
         pod_engine_sha256: pod.and_then(|p| p.engine_sha256.clone()),
         pod_executor_sha256: pod.and_then(|p| p.executor_sha256.clone()),
+        pod_sidecar_sha256: pod.and_then(|p| p.sidecar_sha256.clone()),
         pod_sidecar_schema_hash: pod.and_then(|p| p.sidecar_schema_hash.clone()),
         pod_sidecar_abi_version: pod.and_then(|p| p.sidecar_abi_version),
         pod_candidate_verified: pod.map(|p| p.verified),

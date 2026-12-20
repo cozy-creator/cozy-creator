@@ -9,12 +9,28 @@
 
 use std::ffi::{c_int, c_void};
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
 #[cfg(feature = "cuda")]
 use libloading::Library;
 
-#[cfg(any(feature = "cuda", test))]
 use crate::{Error, Result};
+
+/// Runtime identity observed from an actually verified/loaded kernel sidecar file (`cl-1446`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedSidecarIdentity {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub schema_hash: Option<u64>,
+    pub built_sm: Option<crate::SmArch>,
+}
+
+static LOADED_SIDECAR_IDENTITY: RwLock<Option<LoadedSidecarIdentity>> = RwLock::new(None);
+
+/// Return the identity of the kernel sidecar loaded via [`KernelSidecarBundle::load_for_arch`].
+pub fn loaded_sidecar_identity() -> Option<LoadedSidecarIdentity> {
+    LOADED_SIDECAR_IDENTITY.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Typed pre-`dlopen` kernel sidecar verification failures (`cl-1446`).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -79,6 +95,8 @@ pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
 pub struct KernelSidecarBundle {
     _lib: Library,
     built_sm: crate::SmArch,
+    sha256: String,
+    schema_hash: u64,
     elementwise: Option<StrassenElementwiseBundle>,
     cudnn: Option<StrassenCudnnBundle>,
     ltx_ops: Option<StrassenLtxOpsBundle>,
@@ -257,60 +275,98 @@ pub fn expected_arch_from_sidecar_filename(path: &Path) -> Option<crate::SmArch>
 
 /// Verified header metadata returned by [`probe_sidecar_abi`].
 #[cfg(feature = "cuda")]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidecarProbeInfo {
     pub abi_version: u32,
     pub schema_hash: u64,
     pub built_sm: crate::SmArch,
+    pub sha256: String,
+}
+
+#[cfg(feature = "cuda")]
+fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<Library> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd as _;
+        let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
+        // SAFETY: Loading the exact open fd whose bytes were just hashed/verified (zero TOCTOU).
+        let lib = unsafe { Library::new(&fd_path) }
+            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {} (via {fd_path}): {e}", path.display())))?;
+        drop(file);
+        Ok(lib)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        drop(file);
+        // SAFETY: Loading a native Strassen kernel sidecar library at `path`.
+        unsafe { Library::new(path) }
+            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {e}", path.display())))
+    }
+}
+
+fn open_and_hash_sidecar(path: &Path) -> Result<(std::fs::File, String)> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| Error::Kernel(format!("failed to open Strassen kernel sidecar {}: {e}", path.display())))?;
+    let sha256 = crate::pins::sha256_reader(&mut file)
+        .map_err(|e| Error::Kernel(format!("failed to hash Strassen kernel sidecar {}: {e}", path.display())))?;
+    Ok((file, sha256))
 }
 
 /// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`
 /// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, [`SIDECAR_SCHEMA_HASH`],
-/// compiled `(built_sm, built_os)` (checking explicit `expected_arch` or the SM encoded in `path`'s
-/// filename), and required non-null slots.
+/// compiled `(built_sm, built_os)`, and required non-null slots, returning its actual SHA-256.
 #[cfg(feature = "cuda")]
 pub fn probe_sidecar_abi(
     path: &Path,
     expected_arch: Option<crate::SmArch>,
 ) -> Result<SidecarProbeInfo> {
-    // SAFETY: Loading a staged/installed native Strassen kernel sidecar to probe its
-    // single `kernel_table() -> *const RawKernelTable` export.
-    let lib = unsafe { Library::new(path) }.map_err(|e| {
-        Error::Kernel(format!(
-            "failed to load Strassen kernel sidecar {}: {e}",
-            path.display()
-        ))
-    })?;
+    let (file, sha256) = open_and_hash_sidecar(path)?;
+    let lib = dlopen_open_sidecar(file, path)?;
     let effective_expected = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
     let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
-    Ok(SidecarProbeInfo {
-        abi_version: table.abi_version,
-        schema_hash: table.schema_hash,
-        built_sm,
-    })
+    Ok(SidecarProbeInfo { abi_version: table.abi_version, schema_hash: table.schema_hash, built_sm, sha256 })
 }
 
-/// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`
-/// export against [`SIDECAR_ABI_VERSION`], `size_of::<RawKernelTable>()`, [`SIDECAR_SCHEMA_HASH`],
-/// compiled `(built_sm, built_os)` (including filename-encoded SM), and required non-null slots.
+/// Dynamically open a Strassen kernel sidecar library at `path` and validate its `kernel_table()`.
 #[cfg(feature = "cuda")]
 pub fn probe_sidecar_abi_version(path: &Path) -> Result<u32> {
     probe_sidecar_abi(path, None).map(|info| info.abi_version)
 }
 
-/// Verify an already-opened sidecar file against its compiled-in SHA-256 pin BEFORE `dlopen`
-/// (`cl-1446`).
-///
-/// - When `allow_unpinned` is `true` (explicit `--allow-unpinned-kernels` or dev `--strassen`
-///   hot-swap), skips the SHA-256 check while leaving ABI/schema/SM validation enforced.
-/// - Otherwise, if a valid compiled-in pin exists for `effective_arch`, hashes `file` and fails
-///   closed with [`SidecarError::DigestMismatch`] on any mismatch.
-/// - When `strict_pins` is `true` and `allow_unpinned` is `false`, ALSO fails closed if
-///   `effective_arch` is `None` ([`SidecarError::UnknownArch`]) or has no compiled-in pin
-///   ([`SidecarError::MissingPin`]).
+/// Inspect an on-disk kernel sidecar file and return its actual SHA-256 (always hashed from disk)
+/// plus `schema_hash`/`built_sm` ONLY when `--features cuda` is enabled and pre-`dlopen` digest
+/// verification passes. Never fabricates [`SIDECAR_SCHEMA_HASH`] or `dlopen`s unverified libraries.
+pub fn probe_sidecar_identity(
+    path: &Path,
+    expected_arch: Option<crate::SmArch>,
+) -> Result<LoadedSidecarIdentity> {
+    let (file, sha256) = open_and_hash_sidecar(path)?;
+    #[cfg(feature = "cuda")]
+    {
+        let eff = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
+        let ok = check_sidecar_digest_value(
+            &sha256, path, eff,
+            crate::pins::strict_kernel_pins_enabled(),
+            crate::pins::allow_unpinned_kernels_active(),
+            crate::pins::expected_sha256_for_arch,
+        ).is_ok();
+        if ok
+            && let Ok(lib) = dlopen_open_sidecar(file, path)
+            && let Ok((table, built_sm)) = load_raw_kernel_table(&lib, path, eff)
+        {
+            return Ok(LoadedSidecarIdentity {
+                path: path.to_path_buf(), sha256, schema_hash: Some(table.schema_hash), built_sm: Some(built_sm),
+            });
+        }
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = (file, expected_arch);
+    Ok(LoadedSidecarIdentity { path: path.to_path_buf(), sha256, schema_hash: None, built_sm: None })
+}
+
 #[cfg(any(feature = "cuda", test))]
-fn verify_open_sidecar_digest(
-    file: &mut std::fs::File,
+fn check_sidecar_digest_value(
+    actual_sha: &str,
     path: &Path,
     effective_arch: Option<crate::SmArch>,
     strict_pins: bool,
@@ -322,30 +378,37 @@ fn verify_open_sidecar_digest(
     }
     match effective_arch {
         Some(arch) => match expected_sha_lookup(arch) {
-            Some(expected_sha) => {
-                let actual_sha = crate::pins::sha256_reader(file).unwrap_or_default();
-                if !actual_sha.eq_ignore_ascii_case(expected_sha) {
-                    return Err(SidecarError::DigestMismatch {
-                        path: path.to_path_buf(),
-                        arch,
-                        expected: expected_sha.to_ascii_lowercase(),
-                        actual: actual_sha,
-                    });
-                }
-                Ok(())
+            Some(expected_sha) if !actual_sha.eq_ignore_ascii_case(expected_sha) => {
+                Err(SidecarError::DigestMismatch {
+                    path: path.to_path_buf(), arch,
+                    expected: expected_sha.to_ascii_lowercase(), actual: actual_sha.to_owned(),
+                })
             }
+            Some(_) => Ok(()),
             None if strict_pins => Err(SidecarError::MissingPin {
-                path: path.to_path_buf(),
-                target: crate::pins::CURRENT_TARGET,
-                arch,
+                path: path.to_path_buf(), target: crate::pins::CURRENT_TARGET, arch,
             }),
             None => Ok(()),
         },
-        None if strict_pins => Err(SidecarError::UnknownArch {
-            path: path.to_path_buf(),
-        }),
+        None if strict_pins => Err(SidecarError::UnknownArch { path: path.to_path_buf() }),
         None => Ok(()),
     }
+}
+
+/// Verify an already-opened sidecar file against its compiled-in SHA-256 pin BEFORE `dlopen`,
+/// returning the lowercase 64-hex SHA-256 digest of `file` (`cl-1446`).
+#[cfg(any(feature = "cuda", test))]
+fn verify_open_sidecar_digest(
+    file: &mut std::fs::File,
+    path: &Path,
+    effective_arch: Option<crate::SmArch>,
+    strict_pins: bool,
+    allow_unpinned: bool,
+    expected_sha_lookup: impl Fn(crate::SmArch) -> Option<&'static str>,
+) -> std::result::Result<String, SidecarError> {
+    let actual_sha = crate::pins::sha256_reader(file).unwrap_or_default();
+    check_sidecar_digest_value(&actual_sha, path, effective_arch, strict_pins, allow_unpinned, expected_sha_lookup)?;
+    Ok(actual_sha)
 }
 
 #[cfg(feature = "cuda")]
@@ -384,7 +447,7 @@ impl KernelSidecarBundle {
                 path.display()
             ))
         })?;
-        verify_open_sidecar_digest(
+        let actual_sha = verify_open_sidecar_digest(
             &mut file,
             path,
             effective_expected,
@@ -392,36 +455,21 @@ impl KernelSidecarBundle {
             allow_unpinned,
             expected_sha_lookup,
         )?;
-        #[cfg(target_os = "linux")]
-        let lib = {
-            use std::os::fd::AsRawFd as _;
-            let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
-            // SAFETY: Loading the exact open file descriptor whose bytes were just SHA-256
-            // verified (when pinned/strict), eliminating path-swap TOCTOU before `dlopen`.
-            let lib = unsafe { Library::new(&fd_path) }.map_err(|e| {
-                Error::Kernel(format!(
-                    "failed to load Strassen kernel sidecar {} (via {fd_path}): {e}",
-                    path.display()
-                ))
-            })?;
-            drop(file);
-            lib
-        };
-        #[cfg(not(target_os = "linux"))]
-        let lib = {
-            drop(file);
-            // SAFETY: Loading a verified native Strassen kernel library.
-            unsafe { Library::new(path) }.map_err(|e| {
-                Error::Kernel(format!(
-                    "failed to load Strassen kernel sidecar {}: {e}",
-                    path.display()
-                ))
-            })?
-        };
+        let lib = dlopen_open_sidecar(file, path)?;
         let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
+        *LOADED_SIDECAR_IDENTITY
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(LoadedSidecarIdentity {
+            path: path.to_path_buf(),
+            sha256: actual_sha.clone(),
+            schema_hash: Some(table.schema_hash),
+            built_sm: Some(built_sm),
+        });
         Ok(Self {
             _lib: lib,
             built_sm,
+            sha256: actual_sha,
+            schema_hash: table.schema_hash,
             elementwise: StrassenElementwiseBundle::try_from_table(&table),
             cudnn: StrassenCudnnBundle::try_from_table(&table),
             ltx_ops: StrassenLtxOpsBundle::try_from_table(&table),
@@ -438,6 +486,18 @@ impl KernelSidecarBundle {
     #[inline]
     pub fn built_sm(&self) -> crate::SmArch {
         self.built_sm
+    }
+
+    /// Lowercase 64-hex SHA-256 digest of the exact file descriptor loaded into this bundle.
+    #[inline]
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// 64-bit ABI schema hash reported by the loaded sidecar's `kernel_table()`.
+    #[inline]
+    pub fn schema_hash(&self) -> u64 {
+        self.schema_hash
     }
 
     /// Auto-discover and open the OS-appropriate per-SM kernel sidecar library for `arch`.
@@ -1049,13 +1109,20 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         // 2. A genuinely built sm89 sidecar passes for sm89, and fails loudly if loaded for sm120.
         let genuine_sm89 = build_fake_sidecar(89, "libstrassen_kernels_sm89.so");
         let probed = probe_sidecar_abi(&genuine_sm89, None).expect("genuine sm89 probe must pass");
+        let genuine_sha = crate::pins::sha256_file(&genuine_sm89).expect("hash genuine sm89");
         assert_eq!(probed.built_sm, crate::SmArch::Sm89);
         assert_eq!(probed.abi_version, SIDECAR_ABI_VERSION);
         assert_eq!(probed.schema_hash, SIDECAR_SCHEMA_HASH);
+        assert_eq!(probed.sha256, genuine_sha);
 
         let bundle = KernelSidecarBundle::load_for_arch(&genuine_sm89, Some(crate::SmArch::Sm89))
             .expect("genuine sm89 load_for_arch(Sm89) must pass");
         assert_eq!(bundle.built_sm(), crate::SmArch::Sm89);
+        assert_eq!(bundle.sha256(), genuine_sha);
+        assert_eq!(bundle.schema_hash(), SIDECAR_SCHEMA_HASH);
+        let recorded = loaded_sidecar_identity().expect("loaded_sidecar_identity must be recorded");
+        assert_eq!(recorded.sha256, genuine_sha);
+        assert_eq!(recorded.schema_hash, Some(SIDECAR_SCHEMA_HASH));
         drop(bundle);
 
         let wrong_gpu_err =
@@ -1091,6 +1158,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         let bundle = KernelSidecarBundle {
             _lib: this_lib,
             built_sm: crate::SmArch::Sm120,
+            sha256: String::new(),
+            schema_hash: empty.schema_hash,
             elementwise: None,
             cudnn: None,
             ltx_ops: None,
@@ -1173,9 +1242,9 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             .unwrap_err();
         assert!(matches!(err, SidecarError::UnknownArch { .. }));
 
-        // 5. Explicit dev-only allow_unpinned bypasses SHA-256 pin refusal.
+        // 5. Explicit dev-only allow_unpinned bypasses SHA-256 pin refusal and still returns real digest.
         let mut f = std::fs::File::open(&blob).unwrap();
-        verify_open_sidecar_digest(
+        let unpinned_sha = verify_open_sidecar_digest(
             &mut f,
             &blob,
             Some(crate::SmArch::Sm120),
@@ -1184,6 +1253,23 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             |_| Some(wrong_sha),
         )
         .expect("allow_unpinned=true bypasses digest check");
+        assert_eq!(unpinned_sha, authentic_sha);
+    }
+
+    #[test]
+    fn probe_sidecar_identity_tracks_on_disk_byte_modifications() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let blob = dir.path().join("libstrassen_kernels_sm120.so");
+        std::fs::write(&blob, b"authentic-kernel-v1").expect("write v1");
+        let sha_v1 = crate::pins::sha256_file(&blob).expect("hash v1");
+        let id_v1 = probe_sidecar_identity(&blob, Some(crate::SmArch::Sm120)).expect("probe v1");
+        assert_eq!((id_v1.sha256.as_str(), id_v1.schema_hash), (sha_v1.as_str(), None));
+
+        std::fs::write(&blob, b"tampered-or-stale-kernel-v2").expect("write v2");
+        let sha_v2 = crate::pins::sha256_file(&blob).expect("hash v2");
+        assert_ne!(sha_v1, sha_v2);
+        let id_v2 = probe_sidecar_identity(&blob, Some(crate::SmArch::Sm120)).expect("probe v2");
+        assert_eq!((id_v2.sha256.as_str(), id_v2.schema_hash), (sha_v2.as_str(), None));
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]

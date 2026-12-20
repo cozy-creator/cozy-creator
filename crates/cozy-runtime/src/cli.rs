@@ -242,13 +242,14 @@ fn run_check_sidecar_abi(
             "expected_abi_version": expected,
             "schema_hash": schema_hash,
             "built_sm": built_sm,
+            "sha256": info.sha256,
             "status": "ok",
         });
         println!("{}", serde_json::to_string(&payload)?);
     } else {
         println!(
-            "abi_version={} schema_hash={schema_hash} built_sm={built_sm}",
-            info.abi_version
+            "abi_version={} schema_hash={schema_hash} built_sm={built_sm} sha256={}",
+            info.abi_version, info.sha256
         );
     }
     Ok(())
@@ -278,6 +279,19 @@ fn apply_worker_incarnation(worker_incarnation: Option<u64>) -> strassen::Result
     Ok(())
 }
 
+fn validate_allow_unpinned_kernels_cli(
+    requested: bool,
+    build_allowed: bool,
+) -> strassen::Result<()> {
+    if requested && !build_allowed {
+        return Err(strassen::Error::Config(
+            "--allow-unpinned-kernels is only available in dev builds (debug or `--features dev-unpinned-kernels`)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn run(cli: Cli) -> strassen::Result<()> {
     if cli.worker_incarnation == Some(0) {
         return Err(strassen::Error::Config(
@@ -293,7 +307,12 @@ fn run(cli: Cli) -> strassen::Result<()> {
         let expected_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
         return run_check_sidecar_abi(&sidecar_path, expected_arch, cli.json);
     }
+    validate_allow_unpinned_kernels_cli(
+        cli.allow_unpinned_kernels,
+        strassen::internal::kernels::pins::allow_unpinned_kernels_build_allowed(),
+    )?;
     if cli.allow_unpinned_kernels {
+        strassen::internal::kernels::pins::set_allow_unpinned_kernels(true);
         tracing::warn!(
             "--allow-unpinned-kernels active: allowing unpinned local kernel sidecars (ABI/schema_hash/SM checks remain enforced)"
         );
@@ -553,5 +572,17 @@ mod tests {
         .expect("parse --worker-incarnation 0");
         let err = run(zero_cli).expect_err("--worker-incarnation 0 must be rejected");
         assert!(err.to_string().contains("--worker-incarnation"));
+    }
+
+    #[test]
+    fn allow_unpinned_kernels_cli_refused_on_non_dev_builds() {
+        validate_allow_unpinned_kernels_cli(false, false).unwrap();
+        validate_allow_unpinned_kernels_cli(false, true).unwrap();
+        validate_allow_unpinned_kernels_cli(true, true).unwrap();
+
+        let err = validate_allow_unpinned_kernels_cli(true, false)
+            .expect_err("non-dev build must refuse --allow-unpinned-kernels");
+        assert!(err.to_string().contains("--allow-unpinned-kernels"));
+        assert!(err.to_string().contains("dev builds"));
     }
 }

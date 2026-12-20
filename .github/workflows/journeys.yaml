@@ -248,13 +248,17 @@ jobs:
             pnpm --dir web/app build
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
+                PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
+                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --release -p cozy-journeys --bin cozy-journeys
                 COZY_BIN="$PWD/target/release/cozy"
                 JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
                 ;;
               rc-dev)
-                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+                PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
+                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --profile rc-dev -p cozy-journeys --bin cozy-journeys
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
@@ -375,11 +379,15 @@ jobs:
             pnpm --dir web/app build
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
+                PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
+                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 COZY_BIN="$PWD/target/release/cozy"
                 ;;
               rc-dev)
-                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+                PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
+                scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 ;;
               *)
@@ -550,22 +558,25 @@ jobs:
           else
             pnpm --dir web/app install --frozen-lockfile
             pnpm --dir web/app build
+            PINS_FILE="$RUNNER_TEMP/kernel-pins.toml"
+            scripts/ci/fetch-verified-kernel-pins.sh "$PINS_FILE" linux-x86_64
             case "$BUILD_PROFILE" in
               release)
-                cargo build --locked --release -p cozy --bin cozy --features dev-unpinned-kernels
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --release -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --release --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/release/cozy"
                 JOURNEYS_BIN="$PWD/target/release/cozy-journeys"
                 EVAL_BIN="$PWD/target/release/cozy-eval"
                 ;;
               debug)
-                cargo build --locked --bin cozy --bin cozy-journeys --bin cozy-eval
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
+                cargo build --locked --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/debug/cozy"
                 JOURNEYS_BIN="$PWD/target/debug/cozy-journeys"
                 EVAL_BIN="$PWD/target/debug/cozy-eval"
                 ;;
               *)
-                cargo build --locked --profile rc-dev -p cozy --bin cozy --features dev-unpinned-kernels
+                COZY_KERNEL_PINS_FILE="$PINS_FILE" cargo build --locked --profile rc-dev -p cozy --bin cozy --features strict-kernel-pins-linux-x86_64
                 cargo build --locked --profile rc-dev --bin cozy-journeys --bin cozy-eval
                 COZY_BIN="$PWD/target/rc-dev/cozy"
                 JOURNEYS_BIN="$PWD/target/rc-dev/cozy-journeys"
@@ -573,6 +584,9 @@ jobs:
                 ;;
             esac
           fi
+          "$COZY_BIN" __cozy_runtime --print-kernel-pins \
+            | jq -e '.strict == true and (.pins | length) >= 8' >/dev/null \
+            || { echo "::error::GPU candidate cozy binary does not carry strict compiled-in KERNEL_PINS"; exit 1; }
           SIDECAR_ARG=""
           if [ -n "$CANDIDATE_SIDECAR" ]; then
             if [[ "$CANDIDATE_SIDECAR" == https://* ]]; then
@@ -747,7 +761,7 @@ jobs:
             echo "rental_id=$accepted_id" >> "$GITHUB_OUTPUT"
           fi
           echo "Rented GPU pod ready: $final_pod (rental_id=${accepted_id:-none}, SKU=$SKU, gpus=$GPUS, usd_cap=$USD_CAP)"
-      - name: Install candidate on rented pod & verify engine_version, git SHA, and SIDECAR_SCHEMA_HASH (xs-277)
+      - name: Install candidate on rented pod & verify engine_version, git SHA, sidecar_sha256, and SIDECAR_SCHEMA_HASH (xs-277)
         id: install_candidate
         env:
           ISO_HOME: ${{ steps.signin.outputs.iso_home }}
@@ -767,14 +781,12 @@ jobs:
           expected_ver=$("$COZY_BIN" --version | awk 'NR==1 {sub(/^cozy[[:space:]]+/, ""); print}')
           [ -n "$expected_ver" ] || { echo "::error::failed to read candidate engine version from $COZY_BIN --version"; exit 1; }
 
-          expected_schema_hash=""
-          pins_out=$("$COZY_BIN" __cozy_runtime --print-kernel-pins 2>/dev/null || true)
-          if [ -n "$pins_out" ]; then
-            expected_schema_hash=$(jq -r '.sidecar_schema_hash // .kernel_schema_hash // .schema_hash // empty' <<< "$pins_out" 2>/dev/null || true)
-            if [ -z "$expected_schema_hash" ]; then
-              expected_schema_hash=$(awk -F= '/^(sidecar_schema_hash|kernel_schema_hash|schema_hash|SIDECAR_SCHEMA_HASH)=/{print $2; exit}' <<< "$pins_out" | tr -d '[:space:]"')
-            fi
-          fi
+          pins_out=$("$COZY_BIN" __cozy_runtime --print-kernel-pins)
+          jq -e '.strict == true and (.pins | length) >= 8' <<< "$pins_out" >/dev/null \
+            || { echo "::error::candidate $COZY_BIN does not carry strict compiled-in KERNEL_PINS"; exit 1; }
+          expected_schema_hash=$(jq -r '.sidecar_schema_hash // .kernel_schema_hash // .schema_hash // empty' <<< "$pins_out")
+          [ -n "$expected_schema_hash" ] \
+            || { echo "::error::candidate $COZY_BIN --print-kernel-pins omitted schema_hash"; exit 1; }
 
           update_args=(machine update "$POD" --engine "$COZY_BIN")
           if [ -n "$CANDIDATE_SIDECAR" ]; then
@@ -792,12 +804,10 @@ jobs:
           pod_commit=$(jq -r '.status.commit // .status.node.commit // empty' <<< "$shown")
           pod_engine_sha=$(jq -r '.status.engine_sha256 // .status.node.engine_sha256 // empty' <<< "$shown")
           pod_exec_sha=$(jq -r '.status.executor_sha256 // .status.node.executor_sha256 // empty' <<< "$shown")
+          pod_platform=$(jq -r '.status.platform // .status.node.platform // empty' <<< "$shown")
+          pod_gpu_family=$(jq -r '.status.gpus[0].family // .status.node.gpus[0].family // empty' <<< "$shown")
+          pod_sidecar_sha=$(jq -r '.status.sidecar_sha256 // .status.node.sidecar_sha256 // empty' <<< "$shown")
           pod_schema_hash=$(jq -r '.status.sidecar_schema_hash // .status.kernel_schema_hash // .status.schema_hash // .status.node.sidecar_schema_hash // empty' <<< "$shown")
-
-          if [ -z "$pod_schema_hash" ]; then
-            pod_logs=$("$COZY_BIN" machine logs "$POD" --lines 250 2>/dev/null || true)
-            pod_schema_hash=$(grep -oE '(sidecar_schema_hash|kernel_schema_hash|SIDECAR_SCHEMA_HASH)=[A-Za-z0-9_-]+' <<< "$pod_logs" | tail -n 1 | cut -d= -f2 || true)
-          fi
 
           [ "$pod_state" = "ready" ] \
             || { echo "::error::pod $POD state is '$pod_state' != ready after candidate install"; exit 1; }
@@ -817,12 +827,38 @@ jobs:
             echo "::error::pod $POD engine_sha256 '$pod_engine_sha' != candidate binary sha256 '$COZY_SHA'"
             exit 1
           fi
-          if [ -n "$expected_schema_hash" ]; then
-            [ -n "$pod_schema_hash" ] \
-              || { echo "::error::pod $POD did not report SIDECAR_SCHEMA_HASH (expected $expected_schema_hash)"; exit 1; }
-            [ "${pod_schema_hash,,}" = "${expected_schema_hash,,}" ] \
-              || { echo "::error::pod $POD SIDECAR_SCHEMA_HASH '$pod_schema_hash' != expected '$expected_schema_hash'"; exit 1; }
+
+          # Resolve the exact expected SHA-256 of the pod's GPU sidecar library from compiled-in
+          # KERNEL_PINS (or explicit local --strassen candidate file) and fail closed on any stale
+          # or missing sidecar digest (`cl-1446`).
+          pod_os="${pod_platform%%/*}"
+          pod_arch="${pod_platform#*/}"
+          [ -n "$pod_os" ] && [ -n "$pod_arch" ] && [ "$pod_os" != "$pod_platform" ] \
+            || { echo "::error::pod $POD omitted valid status.platform (got '$pod_platform')"; exit 1; }
+          pod_sm=$(echo "${pod_gpu_family,,}" | sed -E 's/^apple.*$/apple/; s/^sm_?([0-9]+).*$/sm\1/')
+          [ -n "$pod_sm" ] \
+            || { echo "::error::pod $POD omitted status.gpus[0].family (cannot resolve expected kernel pin)"; exit 1; }
+
+          if [ -n "$CANDIDATE_SIDECAR" ] && [ -f "$CANDIDATE_SIDECAR" ]; then
+            expected_sidecar_sha=$(sha256sum "$CANDIDATE_SIDECAR" | awk '{print tolower($1)}')
+          else
+            expected_sidecar_sha=$(jq -r --arg os "${pod_os,,}" --arg arch "${pod_arch,,}" --arg sm "$pod_sm" '
+              .pins[]
+              | select(.os == $os and .arch == $arch and .sm == $sm)
+              | .sha256 | ascii_downcase
+            ' <<< "$pins_out" | head -n 1)
           fi
+          [[ "$expected_sidecar_sha" =~ ^[0-9a-f]{64}$ ]] \
+            || { echo "::error::failed to resolve expected 64-hex sidecar SHA-256 pin for ${pod_os}/${pod_arch}/${pod_sm} from candidate KERNEL_PINS"; exit 1; }
+          [ -n "$pod_sidecar_sha" ] \
+            || { echo "::error::pod $POD did not report status.sidecar_sha256 (expected $expected_sidecar_sha for ${pod_os}/${pod_arch}/${pod_sm})"; exit 1; }
+          [ "${pod_sidecar_sha,,}" = "$expected_sidecar_sha" ] \
+            || { echo "::error::pod $POD status.sidecar_sha256 '$pod_sidecar_sha' != expected pin '$expected_sidecar_sha' (${pod_os}/${pod_arch}/${pod_sm}) — stale or tampered kernel sidecar"; exit 1; }
+
+          [ -n "$pod_schema_hash" ] \
+            || { echo "::error::pod $POD did not report status.sidecar_schema_hash (expected $expected_schema_hash)"; exit 1; }
+          [ "${pod_schema_hash,,}" = "${expected_schema_hash,,}" ] \
+            || { echo "::error::pod $POD status.sidecar_schema_hash '$pod_schema_hash' != expected '$expected_schema_hash'"; exit 1; }
 
           jq -n \
             --arg pod_name "$POD" \
@@ -830,8 +866,11 @@ jobs:
             --arg git_sha "$pod_commit" \
             --arg engine_sha256 "$pod_engine_sha" \
             --arg executor_sha256 "$pod_exec_sha" \
+            --arg sidecar_sha256 "$pod_sidecar_sha" \
+            --arg expected_sidecar_sha256 "$expected_sidecar_sha" \
             --arg sidecar_schema_hash "$pod_schema_hash" \
             --arg expected_schema_hash "$expected_schema_hash" \
+            --arg pod_sm "$pod_sm" \
             '{
               pod_name: $pod_name,
               pod_candidate_verified: true,
@@ -839,10 +878,13 @@ jobs:
               pod_git_sha: $git_sha,
               pod_engine_sha256: (if $engine_sha256 == "" then null else $engine_sha256 end),
               pod_executor_sha256: (if $executor_sha256 == "" then null else $executor_sha256 end),
-              pod_sidecar_schema_hash: (if $sidecar_schema_hash == "" then null else $sidecar_schema_hash end),
-              expected_sidecar_schema_hash: (if $expected_schema_hash == "" then null else $expected_schema_hash end)
+              pod_gpu_sm: $pod_sm,
+              pod_sidecar_sha256: $sidecar_sha256,
+              expected_sidecar_sha256: $expected_sidecar_sha256,
+              pod_sidecar_schema_hash: $sidecar_schema_hash,
+              expected_sidecar_schema_hash: $expected_schema_hash
             }' > "$RUNNER_TEMP/gpu-artifacts/pod-candidate.json"
-          echo "Verified candidate on pod $POD: version=$pod_ver commit=$pod_commit schema_hash=${pod_schema_hash:-unreported}"
+          echo "Verified candidate on pod $POD: version=$pod_ver commit=$pod_commit sm=$pod_sm sidecar_sha256=$pod_sidecar_sha schema_hash=$pod_schema_hash"
       - name: Snapshot benchmark ledger (read-only, isolated from journey process tree)
         env:
           TRACKER_LEDGER_KEY: ${{ secrets.TRACKER_LEDGER_KEY }}
@@ -968,6 +1010,7 @@ jobs:
               pod_git_sha: $pod.pod_git_sha,
               pod_engine_sha256: $pod.pod_engine_sha256,
               pod_executor_sha256: $pod.pod_executor_sha256,
+              pod_sidecar_sha256: $pod.pod_sidecar_sha256,
               pod_sidecar_schema_hash: $pod.pod_sidecar_schema_hash,
               pod_candidate_verified: ($pod.pod_candidate_verified // false),
               scope: $scope,

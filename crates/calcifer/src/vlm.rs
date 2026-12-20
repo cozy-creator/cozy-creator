@@ -411,6 +411,15 @@ pub(crate) async fn stream_chat(
     backend: &VlmBackend,
     req: ChatRequest,
 ) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
+    stream_chat_with_id(backend, req).await.map(|(_, stream)| stream)
+}
+
+type ChatStream = BoxStream<'static, Result<String, Error>>;
+
+async fn stream_chat_with_id(
+    backend: &VlmBackend,
+    req: ChatRequest,
+) -> Result<(RunId, ChatStream), Error> {
     if is_canceled(req.cancel.as_ref()) {
         return Err(Error::new(
             Kind::Conflict,
@@ -460,6 +469,93 @@ pub(crate) async fn complete_chat(backend: &VlmBackend, req: ChatRequest) -> Res
         out.push_str(&chunk?);
     }
     Ok(out.trim().to_owned())
+}
+
+/// Evidence from the completed VLM attempt. A requested priority or a placement
+/// quote is never evidence that the machine executed the call at that priority.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+pub(crate) struct ChatExecution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) executed_machine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) effective_priority: Option<::api::machine::RequestPriority>,
+}
+
+#[derive(Default)]
+struct RunningAttempts {
+    priorities: std::collections::HashMap<(String, String), ::api::machine::RequestPriority>,
+}
+
+impl RunningAttempts {
+    fn observe(&mut self, id: &RunId, machine: &str, queue: &[::api::machine::Queued]) {
+        for entry in queue {
+            if entry.own && entry.running && crate::store::calcifer_id(&entry.run) == id.as_str() {
+                self.priorities.insert((machine.to_owned(), entry.run.clone()), entry.priority);
+            }
+        }
+    }
+
+    fn observe_machines(&mut self, api: &Api, id: &RunId) {
+        let seen = crate::machines::lock(&api.machines.seen);
+        for (name, state) in seen.iter() {
+            if let Some(queue) = state.frame.as_ref().and_then(|f| f.queue.as_deref()) {
+                self.observe(id, name, queue);
+            }
+        }
+    }
+
+    fn settled(
+        &self,
+        machine: Option<&str>,
+        sent_id: &str,
+        outcome: Option<&::api::machine::Outcome>,
+    ) -> ChatExecution {
+        let Some(machine) = machine.filter(|s| !s.trim().is_empty()) else {
+            return ChatExecution::default();
+        };
+        if !outcome.is_some_and(|o| o.status == "succeeded" && !o.memoized) {
+            return ChatExecution::default();
+        }
+        let key = (machine.to_owned(), sent_id.to_owned());
+        ChatExecution {
+            executed_machine: Some(machine.to_owned()),
+            effective_priority: self.priorities.get(&key).copied(),
+        }
+    }
+}
+
+/// Watch the existing Engine status stream alongside this response. Completed
+/// roots leave the status queue, so retain the observation until the winning
+/// attempt and actual machine are known from the settled run journal.
+pub(crate) async fn complete_chat_with_execution(
+    backend: &VlmBackend,
+    req: ChatRequest,
+) -> Result<(String, ChatExecution), Error> {
+    let VlmBackend::CalciferRun { api, .. } = backend;
+    let mut changed = api.calcifer.machines_changed();
+    let (id, mut stream) = stream_chat_with_id(backend, req).await?;
+    let mut seen = RunningAttempts::default();
+    seen.observe_machines(api, &id);
+    let mut out = String::new();
+    loop {
+        tokio::select! {
+            item = stream.next() => match item {
+                Some(chunk) => out.push_str(&chunk?),
+                None => break,
+            },
+            Ok(()) = changed.changed() => seen.observe_machines(api, &id),
+        }
+    }
+    let execution = api.calcifer.run_store(id.as_str())
+        .and_then(|store| store.run(id.as_str()))
+        .ok()
+        .flatten()
+        .map(|row| {
+            let machine = row.machine.as_deref().map(|name| api.calcifer.machine_name_now(name));
+            seen.settled(machine.as_deref(), row.sent_id().as_str(), row.outcome.as_ref())
+        })
+        .unwrap_or_default();
+    Ok((out.trim().to_owned(), execution))
 }
 
 fn is_canceled(cancel: Option<&watch::Receiver<bool>>) -> bool {
@@ -764,7 +860,7 @@ async fn stream_calcifer_run(
     checkpoint: &str,
     loras: &[String],
     req: ChatRequest,
-) -> Result<BoxStream<'static, Result<String, Error>>, Error> {
+) -> Result<(RunId, ChatStream), Error> {
     let mut image_digests = Vec::with_capacity(req.images.len());
     for img in &req.images {
         if let Some(sha) = &img.file_sha256 {
@@ -989,6 +1085,7 @@ async fn stream_calcifer_run(
         }
     }
 
+    let id = submitted.run.id.clone();
     let state = CalciferRunStreamState {
         guard: CalciferRunGuard {
             api: api.clone(),
@@ -1089,7 +1186,7 @@ async fn stream_calcifer_run(
         }
     });
 
-    Ok(s.boxed())
+    Ok((id, s.boxed()))
 }
 
 #[cfg(test)]
@@ -1097,6 +1194,55 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn observed_route_uses_only_completed_machine_and_matching_running_attempt() {
+        use ::api::machine::{Outcome, Queued, RequestPriority};
+
+        let mut attempts = RunningAttempts::default();
+        let id = RunId::mint([42; 12]);
+        let mut root = Queued {
+            own: true,
+            run: id.to_string(),
+            priority: RequestPriority::Interactive,
+            ..Default::default()
+        };
+        let success = Outcome { status: "succeeded".into(), ..Default::default() };
+        let done = |seen: &RunningAttempts| {
+            seen.settled(Some("pod"), id.as_str(), Some(&success))
+        };
+        attempts.observe(&id, "pod", &[root.clone()]);
+        assert_eq!(done(&attempts).effective_priority, None, "only queued");
+        root.running = true;
+        attempts.observe(&id, "elsewhere", &[root.clone()]);
+        root.own = false;
+        attempts.observe(&id, "pod", &[root.clone()]);
+        root.own = true;
+        root.run = RunId::mint([1; 12]).to_string();
+        attempts.observe(&id, "pod", &[root.clone()]);
+        let missing = serde_json::to_value(done(&attempts)).unwrap();
+        assert_eq!(missing, json!({"executed_machine": "pod"}));
+
+        root.run = id.to_string();
+        attempts.observe(&id, "pod", &[root.clone()]);
+        assert_eq!(
+            serde_json::to_value(done(&attempts)).unwrap(),
+            json!({"executed_machine": "pod", "effective_priority": "interactive"})
+        );
+        root.run = format!("{id}~2");
+        assert_eq!(attempts.settled(Some("pod"), &root.run, Some(&success)).effective_priority, None);
+        root.priority = RequestPriority::Background;
+        attempts.observe(&id, "pod", &[root.clone()]);
+        let retry = attempts.settled(Some("pod"), &root.run, Some(&success));
+        assert_eq!(retry.effective_priority, Some(RequestPriority::Background));
+
+        let memo = Outcome { memoized: true, ..success.clone() };
+        for outcome in [Some(&memo), None] {
+            let unseen = attempts.settled(Some("pod"), id.as_str(), outcome);
+            assert_eq!(serde_json::to_value(unseen).unwrap(), json!({}));
+        }
+        assert_eq!(attempts.settled(None, id.as_str(), Some(&success)), ChatExecution::default());
+    }
 
     #[test]
     fn default_qwen4_checkpoint_matches_builtin_qwen4_ask_slot_default() {

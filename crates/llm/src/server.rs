@@ -67,7 +67,9 @@ use crate::mmproj::{
 };
 use crate::model_need::{AnswerDemux, IpcObjectFetcher, SharedWriter, SwappableObjectFetcher};
 use crate::qwen_vlm_app::{
-    is_qwen_vlm_entrypoint, parse_seed as parse_qwen_seed, QwenVlmRequest,
+    is_qwen_vlm_entrypoint, parse_seed as parse_qwen_seed, CheckpointPromptDefaults,
+    H3ImagePeAssets, QwenVlmRequest, H3_IMAGE_PE_EDIT_TASK_ASSET, H3_IMAGE_PE_T2I_SYSTEM_ASSET,
+    H3_IMAGE_PE_T2I_TASK_ASSET,
 };
 #[cfg(any(feature = "llama", test))]
 use crate::qwen_vlm_app::{QwenVlmResponseKind, ThinkStreamFilter};
@@ -675,6 +677,23 @@ fn handle_cached_gguf_load_error(
             ),
         )),
     }
+}
+
+/// Reads a `minimaxai/minimax-h3-image-pe` checkpoint's verbatim `prompt/{t2i,edit}/*.txt` assets.
+fn read_checkpoint_h3_image_pe_assets(checkpoint: &Checkpoint) -> Option<H3ImagePeAssets> {
+    let req = [H3_IMAGE_PE_T2I_SYSTEM_ASSET, H3_IMAGE_PE_T2I_TASK_ASSET, H3_IMAGE_PE_EDIT_TASK_ASSET];
+    let comp_name = ["model", "prompt_upsampler", "text_encoder"]
+        .into_iter()
+        .find(|n| checkpoint.component(n).is_ok_and(|c| req.iter().all(|a| c.assets.contains_key(*a))))
+        .or_else(|| checkpoint.components().iter().find(|c| req.iter().all(|a| c.assets.contains_key(*a))).map(|c| c.name.as_str()))?;
+    let read = |asset: &str| {
+        checkpoint.asset(comp_name, asset).ok().and_then(|b| String::from_utf8(b).ok()).filter(|s| !s.trim().is_empty())
+    };
+    Some(H3ImagePeAssets {
+        t2i_system: read(H3_IMAGE_PE_T2I_SYSTEM_ASSET)?.trim().to_owned(),
+        t2i_task: read(H3_IMAGE_PE_T2I_TASK_ASSET)?,
+        edit_task: read(H3_IMAGE_PE_EDIT_TASK_ASSET)?,
+    })
 }
 
 /// Reads a checkpoint's embedded `system_prompt.txt` asset verbatim (trimmed), if present.
@@ -3770,31 +3789,33 @@ impl ExecutorServer {
                 }
             }
             PreparedRequest::QwenVlm(vlm_req) => {
-                let (arch, checkpoint_system) = match self.constructions.get(&invoke.construction) {
-                    Some(c) => {
-                        let default_system = if vlm_req.system.trim().is_empty() {
-                            read_checkpoint_default_system_prompt(&c.checkpoint)
+                let (arch, h3_pe, checkpoint_system) = match self.constructions.get(&invoke.construction) {
+                    Some(c) if vlm_req.system.trim().is_empty() => {
+                        if let Some(a) = read_checkpoint_h3_image_pe_assets(&c.checkpoint) {
+                            (c.plan.architecture(), Some(a), None)
                         } else {
-                            None
-                        };
-                        (c.plan.architecture(), default_system)
+                            (c.plan.architecture(), None, read_checkpoint_default_system_prompt(&c.checkpoint))
+                        }
                     }
-                    None => (None, None),
+                    Some(c) => (c.plan.architecture(), None, None),
+                    None => (None, None, None),
                 };
-                if let Some(sys) = checkpoint_system.as_deref() {
-                    tracing::info!(
-                        construction = %invoke.construction,
-                        system_bytes = sys.len(),
-                        "applied checkpoint embedded system_prompt.txt for Qwen VLM invoke"
-                    );
-                }
-                let turn_requests = match vlm_req.materialize_turns_for_arch_and_system(
+                let prompt_defaults = if let Some(ref a) = h3_pe {
+                    tracing::info!(construction = %invoke.construction, "applied checkpoint embedded MiniMax-H3-Image-PE prompt assets");
+                    CheckpointPromptDefaults::H3ImagePe(a)
+                } else if let Some(sys) = checkpoint_system.as_deref() {
+                    tracing::info!(construction = %invoke.construction, system_bytes = sys.len(), "applied checkpoint embedded system_prompt.txt for Qwen VLM invoke");
+                    CheckpointPromptDefaults::SystemPrompt(sys)
+                } else {
+                    CheckpointPromptDefaults::None
+                };
+                let turn_requests = match vlm_req.materialize_turns_for_arch_and_defaults(
                     &invoke.inputs,
                     None,
                     invoke.scratch.as_deref(),
                     Some(&cancel_flag),
                     arch,
-                    checkpoint_system.as_deref(),
+                    prompt_defaults,
                 ) {
                     Ok(reqs) => reqs,
                     Err(detail) => {

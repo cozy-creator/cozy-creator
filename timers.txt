@@ -140,7 +140,6 @@ crates/cozy-eval/src/runner.rs | run_command_with_timeout#2 | recv_timeout | 2s 
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#3 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-eval/src/runner.rs | run_command_with_timeout#4 | recv_timeout | 250ms | n | sampling cadence slice for eval command output
 crates/cozy-journeys/src/harness.rs | http_client | timeout | 15s | a | per-request HTTP timeout when verifying live Calcifer project page responds HTTP 200
-crates/cozy-journeys/src/journeys/j6_gpu_stress.rs | wait_for_bg_denoising_step | elapsed_cmp | dyn | b | J6b journey test harness bound waiting for background video render to enter denoising
 crates/cozy-runtime/src/llm_client.rs | CozyLlamaClient::probe_shared_daemon_endpoint | set_read_timeout | SHARED_DAEMON_PROBE_TIMEOUT | a | single-call local socket health probe read bound
 crates/cozy-runtime/src/llm_client.rs | CozyLlamaClient::probe_shared_daemon_endpoint | set_write_timeout | SHARED_DAEMON_PROBE_TIMEOUT | a | single-call local socket health probe write bound
 crates/cozy-runtime/src/llm_client.rs | SharedDaemonSpawnLock::acquire | elapsed_cmp | 25ms | n | sampling cadence checking lock holder liveness
@@ -221,6 +220,7 @@ crates/llm/src/qwen_vlm_app.rs | run_media_tool_bounded#2 | recv_timeout | 2s | 
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during striped attention QKV staging
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped#2 | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during host-staged striped attention
 crates/models/minimax-h3/src/runner.rs | MinimaxH3Block::forward_striped#3 | elapsed_cmp | H3_STRIPED_MID_BLOCK_HEARTBEAT_INTERVAL | n | mid-block progress heartbeat throttle during device-staged striped attention
+crates/models/qwen-lm/src/bin/qwen_bench.rs | VramSamples::start | recv_timeout | 5ms | n | sample device VRAM usage during load and decode
 crates/platform/src/contain/scope.rs | end_members | elapsed_cmp | dyn | e | TERM-to-KILL / D-state stillness window after deciding to end scope
 crates/platform/src/contain/scope.rs | wait_empty | elapsed_cmp | SAMPLE | n | sampling cadence while monitoring exiting scope members
 crates/platform/src/contain/scope.rs | wait_empty#2 | elapsed_cmp | dyn | e | D-state stillness confirmation window (platform::contain::STALL)

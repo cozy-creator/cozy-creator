@@ -357,24 +357,8 @@ pub trait ModelPlugin: Send + Sync {
                 self.spec().id
             )));
         }
-        if let Some(obj) = payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(expected), k)?;
-            }
-        }
-        let inputs = Self::Inputs::from_wire_value(payload)?;
-        Ok(PreparedInvocation {
-            entrypoint: expected.to_owned(),
-            request: Box::new(inputs),
-            features: BTreeMap::new(),
-            geometry: None,
-            adjustments: Vec::new(),
-            text_pre_encode: None,
-            turbo: false,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
-        })
+        let inputs = crate::NormalizedModelPlugin::parse_inputs::<Self::Inputs>(self, payload)?;
+        Ok(PreparedInvocation::new(expected, inputs))
     }
 
     /// Resolve staged media references inside a [`PreparedInvocation`] once `Invoke.inputs` arrive.

@@ -116,6 +116,9 @@ jobs:
 
   unit-tests:
     name: Deterministic Rust invariant unit & integration tests (D5 — ${{ matrix.shard }})
+    # Owner decision (2026-12-19): feature -> rc/* PR CI stays fast build + lint (~2-3 min);
+    # keep unit tests intact and runnable on workflow_dispatch / master without bottlenecking RC PRs.
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/master')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -160,6 +163,11 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --lib --tests ${{ matrix.packages }}
+      - name: Run qwen-lm lib, integration & qwen_bench unit tests
+        if: matrix.shard == 'video-image'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p qwen-lm --lib --tests --bin qwen-bench
 
   check-macos:
     name: Cross-OS Rust workspace check (macOS arm64)

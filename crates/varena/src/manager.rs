@@ -27,7 +27,7 @@ use crate::regime::{
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
 use crate::weights::{
-    ActiveLoopPlan, AheadWorker, LoopPlan, RegionClass, RegionState, Source, WeightRegion,
+    ActiveLoopPlan, AheadWorker, LoopPlan, RegionState, Source, WeightRegion,
 };
 
 /// Unique identifier for a [`WeightRegion`] on a [`GpuMemoryManager`].
@@ -91,6 +91,10 @@ thread_local! {
     /// Thread-local stack of active [`ReclaimProtect`] scopes (e.g. an active engine excluding
     /// its own `WarmCache` hook during self-triggered allocations).
     static ACTIVE_RECLAIM_PROTECTS: RefCell<Vec<ReclaimProtect>> = const { RefCell::new(Vec::new()) };
+    /// Thread-local active sets of protected [`RegionId`]s excluded from Rung 2 & Rung 4 weight
+    /// eviction (e.g. incoming warm construction regions during pre-invoke `ensure_free_vram`).
+    static ACTIVE_PROTECTED_REGIONS: RefCell<Vec<(u64, HashSet<RegionId>)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 #[inline]
@@ -124,6 +128,16 @@ fn is_hook_owner_protected(owner_id: Option<u64>, explicit: ReclaimProtect) -> b
             .borrow()
             .iter()
             .any(|p| p.hook_owner_id == Some(oid))
+    })
+}
+
+#[inline]
+fn is_region_protected(region_id: RegionId) -> bool {
+    ACTIVE_PROTECTED_REGIONS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .any(|(_, set)| set.contains(&region_id))
     })
 }
 
@@ -161,6 +175,40 @@ impl Drop for ReclaimProtectGuard {
         ACTIVE_RECLAIM_PROTECTS.with(|stack| {
             let _ = stack.borrow_mut().pop();
         });
+    }
+}
+
+/// RAII thread-local guard excluding a set of [`RegionId`]s (e.g. an incoming construction's warm
+/// weight regions) from Rung 2 & Rung 4 weight eviction on the current thread until dropped.
+#[must_use = "dropping ProtectedRegionsGuard immediately removes weight-region reclaim protection"]
+pub struct ProtectedRegionsGuard {
+    guard_id: Option<u64>,
+}
+
+/// Push a thread-local [`ProtectedRegionsGuard`] excluding every region in `region_ids` from
+/// Rung 2 & Rung 4 eviction on the current thread until dropped.
+pub fn protect_reclaim_regions(region_ids: &[RegionId]) -> ProtectedRegionsGuard {
+    if region_ids.is_empty() {
+        return ProtectedRegionsGuard { guard_id: None };
+    }
+    let guard_id = next_id();
+    let set: HashSet<RegionId> = region_ids.iter().copied().collect();
+    ACTIVE_PROTECTED_REGIONS.with(|stack| stack.borrow_mut().push((guard_id, set)));
+    ProtectedRegionsGuard {
+        guard_id: Some(guard_id),
+    }
+}
+
+impl Drop for ProtectedRegionsGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.guard_id.take() {
+            ACTIVE_PROTECTED_REGIONS.with(|stack| {
+                let mut s = stack.borrow_mut();
+                if let Some(pos) = s.iter().rposition(|(gid, _)| *gid == id) {
+                    s.remove(pos);
+                }
+            });
+        }
     }
 }
 
@@ -952,6 +1000,12 @@ impl GpuMemoryManager {
     /// `WarmCache` hook during self-triggered allocations).
     pub fn protect_reclaim(&self, protect: ReclaimProtect) -> ReclaimProtectGuard {
         ReclaimProtectGuard::push(protect)
+    }
+
+    /// Push a thread-local [`ProtectedRegionsGuard`] excluding `region_ids` from Rung 2 & Rung 4
+    /// weight eviction on the current thread until dropped.
+    pub fn protect_regions(&self, region_ids: &[RegionId]) -> ProtectedRegionsGuard {
+        protect_reclaim_regions(region_ids)
     }
 
     fn checked_atomic_sub(&self, counter: &AtomicUsize, bytes: usize, label: &'static str) {
@@ -2625,7 +2679,7 @@ impl GpuMemoryManager {
         let mut best_in_plan: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
 
         for reg in candidates {
-            if reg.is_nccl_registered() {
+            if reg.is_nccl_registered() || is_region_protected(reg.id()) {
                 continue;
             }
             let (eligible, lru) = {
@@ -2908,7 +2962,7 @@ impl GpuMemoryManager {
         let mut pinned_bytes = 0usize;
         for r in &live_regions {
             reserved_bytes = reserved_bytes.saturating_add(r.rounded_bytes());
-            if r.state() == RegionState::Pinned || r.region_class() == RegionClass::NcclRegistered {
+            if r.state() == RegionState::Pinned || r.is_nccl_registered() {
                 pinned_bytes = pinned_bytes.saturating_add(r.rounded_bytes());
             }
         }

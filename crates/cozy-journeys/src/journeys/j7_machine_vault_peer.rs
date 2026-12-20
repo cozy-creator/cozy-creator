@@ -93,17 +93,22 @@ pub fn validate_hotswap_transition(
             }
         }
         if let Some(exp_sc) = input.expected.sidecar_sha256.as_deref() {
-            match input.after.strassen_sha256.as_deref() {
+            match input
+                .after
+                .sidecar_sha256
+                .as_deref()
+                .or(input.after.strassen_sha256.as_deref())
+            {
                 Some(got) if got.eq_ignore_ascii_case(exp_sc) => {}
                 Some(got) => {
                     return Err(JourneyError::Assertion(format!(
-                        "J7b hot-swap sidecar digest mismatch (M13) on pod `{}`: strassen_sha256={got} != candidate {exp_sc}",
+                        "J7b hot-swap sidecar digest mismatch (M13) on pod `{}`: sidecar_sha256={got} != candidate {exp_sc}",
                         input.after.pod_name
                     )));
                 }
                 None => {
                     return Err(JourneyError::Assertion(format!(
-                        "J7b hot-swap failed (M13) on pod `{}`: pod omitted strassen_sha256 after swap (expected candidate {exp_sc})",
+                        "J7b hot-swap failed (M13) on pod `{}`: pod omitted sidecar_sha256 after swap (expected candidate {exp_sc})",
                         input.after.pod_name
                     )));
                 }
@@ -709,12 +714,14 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
         "commit_before": before.pointer("/status/commit"),
         "engine_before": before.pointer("/status/engine_sha256").or_else(|| before.pointer("/status/node/engine_sha256")),
         "executor_before": before.pointer("/status/executor_sha256").or_else(|| before.pointer("/status/node/executor_sha256")),
+        "sidecar_sha256_before": before.pointer("/status/sidecar_sha256").or_else(|| before.pointer("/status/node/sidecar_sha256")),
         "sidecar_schema_before": before.pointer("/status/sidecar_schema_hash").or_else(|| before.pointer("/status/kernel_schema_hash")),
         "state_after": after.get("state"),
         "version_after": after.pointer("/status/version"),
         "commit_after": after.pointer("/status/commit"),
         "engine_after": after.pointer("/status/engine_sha256").or_else(|| after.pointer("/status/node/engine_sha256")),
         "executor_after": after.pointer("/status/executor_sha256").or_else(|| after.pointer("/status/node/executor_sha256")),
+        "sidecar_sha256_after": after.pointer("/status/sidecar_sha256").or_else(|| after.pointer("/status/node/sidecar_sha256")),
         "sidecar_schema_after": after.pointer("/status/sidecar_schema_hash").or_else(|| after.pointer("/status/kernel_schema_hash")),
         "post_swap_sha256": post.sha256,
         "post_swap_image": metrics,

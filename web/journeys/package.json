@@ -8,6 +8,8 @@
     "typecheck": "tsc --noEmit -p .",
     "test:cpu": "playwright test --grep-invert @gpu",
     "test:gpu": "playwright test --grep @gpu",
+    "smoke": "playwright test --config smoke.config.ts",
+    "smoke:typing": "playwright test --config typing.config.ts",
     "test:all": "playwright test"
   },
   "devDependencies": {

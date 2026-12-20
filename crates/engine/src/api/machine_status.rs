@@ -190,10 +190,6 @@ fn changed(last: &v1::StatusFrame, next: &v1::StatusFrame) -> bool {
     moved || still(last) != still(next)
 }
 
-fn compiled_sidecar_schema_hash() -> String {
-    format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH)
-}
-
 pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
     let mut capabilities = vec![
         v1::node_cap::CARRIED_OBJECTS.into(),
@@ -219,7 +215,6 @@ pub(super) fn identity_frame(identity: &MachineIdentity) -> v1::StatusFrame {
             executor_backend: crate::native_executor::status_executor_backend().into(),
             engine_sha256: identity.updates.engine_digest(),
             executor_sha256: identity.updates.engine_digest(),
-            sidecar_schema_hash: Some(compiled_sidecar_schema_hash()),
             ..Default::default()
         },
         boot_id: identity.authority.boot_id.clone(),
@@ -394,8 +389,9 @@ async fn pictured(
         let pool = runs.service.pool();
         let resident = pool.as_deref().map(|pool| pool.resident()).unwrap_or_default();
         let mut frame = picture(&identity, held, resident);
-        if let Some(hash) = pool.as_deref().map(|pool| pool.sidecar_schema_hash()) {
-            frame.node.sidecar_schema_hash = Some(hash);
+        if let Some((sha256, schema_hash)) = pool.as_deref().map(|pool| pool.sidecar_identity()) {
+            frame.node.sidecar_sha256 = sha256;
+            frame.node.sidecar_schema_hash = schema_hash;
         }
         if let Some(vault) = runs.service.engine.sealed_vault() {
             frame.vault_scopes = vault.scope_statuses();
@@ -647,14 +643,14 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "devices": "" }))
                 .unwrap();
         let config = config.checked().unwrap();
-        let pool = crate::gpu_service::Pool::new(&dir.path().join("gpu"), config, store).unwrap();
+        let pool = crate::gpu_service::Pool::new(&dir.path().join("gpu"), config, store.clone()).unwrap();
+
+        // Idle CPU-only pool MUST NOT fabricate compile-time SIDECAR_SCHEMA_HASH or sidecar_sha256.
+        assert_eq!(pool.observed_sidecar_identity(), (None, None));
+        assert_eq!(pool.sidecar_identity(), (None, None));
 
         let expected = format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH);
-        // Idle fallback before any worker spawns must match compiled-in SIDECAR_SCHEMA_HASH.
-        assert_eq!(pool.observed_sidecar_schema_hash(), None);
-        assert_eq!(pool.sidecar_schema_hash(), expected);
-
-        // Live Strassen worker Hello overrides observed schema hash and flows into NodeStatus JSON.
+        let expected_sha = "a".repeat(64);
         let fake_bin = dir.path().join("cozy-bin");
         fs::write(&fake_bin, b"stub").unwrap();
         let native = crate::native_executor::NativeExecutor::StrassenMultiCall(fake_bin);
@@ -662,24 +658,25 @@ mod tests {
             runtime_version: format!("cozy-runtime/{}", env!("CARGO_PKG_VERSION")),
             option_b_worker: 1,
             sidecar_schema_hash: Some(expected.clone()),
+            sidecar_sha256: Some(expected_sha.clone()),
             ..executor_api::Hello::default()
         };
         pool.record_strassen_hello(&native, &hello);
-        assert_eq!(
-            pool.observed_sidecar_schema_hash().as_deref(),
-            Some(expected.as_str())
-        );
+        assert_eq!(pool.observed_sidecar_identity(), (Some(expected_sha.clone()), Some(expected.clone())));
 
+        let (sidecar_sha256, sidecar_schema_hash) = pool.sidecar_identity();
         let frame = v1::StatusFrame {
             node: v1::NodeStatus {
                 phase: v1::NodePhase::Ready,
-                sidecar_schema_hash: Some(pool.sidecar_schema_hash()),
+                sidecar_schema_hash,
+                sidecar_sha256,
                 ..Default::default()
             },
             ..Default::default()
         };
         let frame_json = serde_json::to_value(&frame).unwrap();
         assert_eq!(frame_json["sidecar_schema_hash"], expected);
+        assert_eq!(frame_json["sidecar_sha256"], expected_sha);
 
         let machine_status = ::api::calcifer::MachineStatus {
             node: frame.node.clone(),
@@ -694,6 +691,70 @@ mod tests {
         machine.status = Some(machine_status);
         let show_json = serde_json::to_value(&machine).unwrap();
         assert_eq!(show_json["status"]["sidecar_schema_hash"], expected);
-        assert!(expected.starts_with("0x") && expected.len() == 18);
+        assert_eq!(show_json["status"]["sidecar_sha256"], expected_sha);
+
+        // On-disk GPU sidecar inspection: modifying bytes MUST change reported sidecar_sha256!
+        let sidecar_dir = dir.path().join("sidecars");
+        fs::create_dir_all(&sidecar_dir).unwrap();
+        let (compute_cap, local_name) = if cfg!(target_os = "macos") {
+            ("apple9", ::api::sidecars::STRASSEN_APPLE_METALLIB.to_owned())
+        } else {
+            ("8.9", ::api::sidecars::sidecar_asset_and_local_name(platform::release::TARGET, "sm89").unwrap().1)
+        };
+        let sidecar_file = sidecar_dir.join(&local_name);
+        fs::write(&sidecar_file, b"authentic-sm89-sidecar-v1").unwrap();
+        let sha_v1 = strassen_kernels::pins::sha256_file(&sidecar_file).unwrap();
+        let gpu_cfg = serde_json::from_value::<crate::gpu_service::GpuConfig>(serde_json::json!({
+            "devices": "0", "sidecar_dir": sidecar_dir,
+            "inventory": [{
+                "device_index": 0, "device_name": "RTX 4090", "device_uuid": "GPU-test-0",
+                "driver_version": "570.0", "memory_bytes": 25769803776u64,
+                "pci_bus_id": "0000:01:00.0", "compute_cap": compute_cap,
+            }],
+        }))
+        .unwrap()
+        .checked()
+        .unwrap();
+        let gpu_pool = crate::gpu_service::Pool::new(&dir.path().join("gpu2"), gpu_cfg, store).unwrap();
+        assert_eq!(gpu_pool.sidecar_identity(), (Some(sha_v1.clone()), None));
+
+        fs::write(&sidecar_file, b"tampered-or-stale-sm89-sidecar-v2-longer").unwrap();
+        let sha_v2 = strassen_kernels::pins::sha256_file(&sidecar_file).unwrap();
+        assert_ne!(sha_v1, sha_v2);
+        assert_eq!(gpu_pool.sidecar_identity().0.as_deref(), Some(sha_v2.as_str()));
+
+        #[cfg(unix)]
+        {
+            let tmp = sidecar_dir.join("swap.tmp");
+            fs::write(&tmp, b"tampered-or-stale-sm89-sidecar-v3-longer").unwrap();
+            fs::rename(&tmp, &sidecar_file).unwrap();
+            let sha_v3 = strassen_kernels::pins::sha256_file(&sidecar_file).unwrap();
+            assert_ne!(sha_v2, sha_v3);
+            assert_eq!(gpu_pool.sidecar_identity().0.as_deref(), Some(sha_v3.as_str()));
+        }
+
+        // Strict cache never ABI-probes a digest-mismatched sidecar, and surfaces probed schema_hash on match.
+        let cache = crate::machine::local_sidecars::ActiveSidecarCache::default();
+        let gpus = vec![crate::machine::receipt::Gpu {
+            device_index: 0, device_name: "RTX 4090".into(), device_uuid: "GPU-test-0".into(),
+            driver_version: "570.0".into(), memory_bytes: 25_769_803_776,
+            pci_bus_id: "0000:01:00.0".into(), compute_cap: compute_cap.into(), memory_class: String::new(),
+        }];
+        let cur_sha = strassen_kernels::pins::sha256_file(&sidecar_file).unwrap();
+        let mismatch = cache.inspect_with(
+            &sidecar_dir, &gpus, platform::release::TARGET, true, false,
+            |_| Some("0000000000000000000000000000000000000000000000000000000000000000"),
+            |_, _| panic!("strict mode must never ABI-probe a digest-mismatched sidecar"),
+        ).unwrap();
+        assert_eq!((mismatch.sha256.as_str(), mismatch.schema_hash), (cur_sha.as_str(), None));
+        if !cfg!(target_os = "macos") {
+            cache.clear();
+            let pin_static: &'static str = Box::leak(cur_sha.clone().into_boxed_str());
+            let matched = cache.inspect_with(
+                &sidecar_dir, &gpus, platform::release::TARGET, true, false,
+                |_| Some(pin_static), |_, _| Ok(Some("0xfeedfacecafebeef".into())),
+            ).unwrap();
+            assert_eq!((matched.sha256.as_str(), matched.schema_hash.as_deref()), (cur_sha.as_str(), Some("0xfeedfacecafebeef")));
+        }
     }
 }

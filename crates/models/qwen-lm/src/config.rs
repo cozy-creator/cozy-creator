@@ -72,14 +72,14 @@ impl QwenArch {
             | "OpenJevModel"
             | "qwen3_5"
             | "qwen3_5_text"
-            | "qwen35" => Some(Self::Qwen35),
+            | "qwen35" | "qwen36" | "qwen3_6" | "qwen3_6_text" => Some(Self::Qwen35),
             "Qwen3_5MoeForConditionalGeneration"
             | "Qwen3_5MoeForCausalLM"
             | "Qwen3_5MoeModel"
             | "Qwen3_5MoeTextModel"
             | "qwen3_5_moe"
             | "qwen3_5_moe_text"
-            | "qwen35moe" => Some(Self::Qwen35Moe),
+            | "qwen35moe" | "qwen36moe" | "qwen3_6_moe" | "qwen3_6_moe_text" => Some(Self::Qwen35Moe),
             "Qwen4ExpForConditionalGeneration"
             | "Qwen4ExpForCausalLM"
             | "Qwen4MoeForConditionalGeneration"
@@ -396,6 +396,7 @@ impl QwenLmConfig {
                         || !num_v_heads.is_multiple_of(*num_k_heads)
                         || *key_head_dim == 0
                         || *value_head_dim == 0
+                        || key_head_dim != value_head_dim
                         || *conv_kernel_size == 0
                     {
                         return Err(Error::Config(format!(
@@ -765,8 +766,29 @@ impl QwenLmConfig {
             })
         };
 
-        let num_hidden_layers = get_u("block_count")
+        // GGUF stores all serialized blocks, including the trained NextN suffix
+        // (llama.cpp b13235, llama_hparams::n_layer). HF already counts the target.
+        let all_blocks = get_u("block_count")
             .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.block_count")))?;
+        let nextn = match kv.get(&format!("{arch_str}.nextn_predict_layers")) {
+            Some(value) => value.as_usize().ok_or_else(|| {
+                Error::Config(format!("invalid {arch_str}.nextn_predict_layers"))
+            })?,
+            None => 0,
+        };
+        if all_blocks > 512 || nextn >= all_blocks {
+            return Err(Error::Config(format!(
+                "invalid {arch_str} block_count={all_blocks}, nextn_predict_layers={nextn}"
+            )));
+        }
+        let num_hidden_layers = all_blocks - nextn;
+        // Keep draft-only Q/K norms, gate dimensions and routers out of target
+        // geometry inference. The weight bank still retains those tensors.
+        let tensors: Vec<_> = tensors.iter().filter(|t| {
+            !t.name.strip_prefix("blk.").and_then(|s| s.split_once('.'))
+                .and_then(|(i, _)| i.parse::<usize>().ok())
+                .is_some_and(|i| i >= num_hidden_layers)
+        }).collect();
         let hidden_size = get_u("embedding_length")
             .ok_or_else(|| Error::Config(format!("GGUF missing {arch_str}.embedding_length")))?;
         let num_attention_heads = get_u_or_first_pos("attention.head_count")
@@ -886,11 +908,11 @@ impl QwenLmConfig {
         let arch_lc = arch_str.to_ascii_lowercase();
         let arch = if arch_lc.starts_with("qwen4") || has_qsa || has_ple {
             QwenArch::Qwen4Exp
-        } else if (arch_lc == "qwen35moe" || arch_lc == "qwen3_5_moe")
+        } else if matches!(arch_lc.as_str(), "qwen35moe" | "qwen3_5_moe" | "qwen36moe" | "qwen3_6_moe" | "qwen3.6_moe")
             || (has_gdn && num_experts > 0)
         {
             QwenArch::Qwen35Moe
-        } else if arch_lc == "qwen35" || arch_lc == "qwen3_5" || has_gdn {
+        } else if matches!(arch_lc.as_str(), "qwen35" | "qwen3_5" | "qwen36" | "qwen3_6" | "qwen3.6") || has_gdn {
             QwenArch::Qwen35
         } else if matches!(
             arch_lc.as_str(),
@@ -1095,11 +1117,12 @@ impl QwenLmConfig {
                 })
             });
 
-        let mtp_draft_kv = get_u("nextn_predict_layers")
-            .or_else(|| get_u("mtp.block_count"))
-            .or_else(|| get_u("mtp.draft_tokens"));
-        let mtp = if has_mtp_tensors || mtp_draft_kv.is_some_and(|n| n > 0) {
-            let max_draft_tokens = mtp_draft_kv.unwrap_or(3).clamp(1, 3);
+        let draft_width = get_u("mtp.draft_tokens");
+        let mtp = if nextn > 0 || has_mtp_tensors || get_u("mtp.block_count").unwrap_or(0) > 0
+            || draft_width.unwrap_or(0) > 0
+        {
+            // One NextN block can be applied repeatedly during a speculative step.
+            let max_draft_tokens = draft_width.unwrap_or(3).clamp(1, 3);
             let mtp_indexer_dim = tensors
                 .iter()
                 .find(|t| t.name.contains("mtp") && t.name.contains("indexer_q"))

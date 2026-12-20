@@ -754,22 +754,20 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
         let payload = if flow_map {
             json!({
                 "prompt": "a tiny crystal teapot on velvet",
-                "width": 64,
-                "height": 64,
+                "aspect_ratio": "1:1",
+                "megapixels": 0.00390625,
                 "steps": 2,
-                "seed": 7,
-                "output_format": "png"
+                "seed": 7
             })
         } else {
             json!({
                 "prompt": "a tiny crystal teapot on velvet",
                 "negative_prompt": "blurry",
-                "width": 64,
-                "height": 64,
+                "aspect_ratio": "1:1",
+                "megapixels": 0.00390625,
                 "steps": 2,
                 "guidance": 3.5,
-                "seed": 7,
-                "output_format": "webp"
+                "seed": 7
             })
         };
 
@@ -793,14 +791,7 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
                 assert_eq!(img.width, 64);
                 assert_eq!(img.height, 64);
                 assert_eq!(img.seed, Some(7));
-                assert_eq!(
-                    img.format,
-                    if flow_map {
-                        ImageFormat::Png
-                    } else {
-                        ImageFormat::Webp
-                    }
-                );
+                assert_eq!(img.format, ImageFormat::Webp);
                 assert!(img.byte_len > 0);
                 assert!(img.sha256.is_some());
             }

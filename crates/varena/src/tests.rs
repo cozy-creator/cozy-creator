@@ -20,7 +20,7 @@ use crate::regime::{
 };
 use crate::scratch::ScratchArena;
 use crate::weights::{
-    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionClass, RegionState, Source,
+    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionState, Source,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1306,7 +1306,7 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
     let owner = mgr.register_owner("ulysses-comm");
 
-    // 1. WeightRegion marked `RegionClass::NcclRegistered` MUST NEVER be evicted by reclaim or demote!
+    // 1. WeightRegion whose VA range is NCCL-pinned MUST NEVER be evicted by reclaim or demote!
     let reg_nccl = owner
         .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None)
         .unwrap();
@@ -1318,8 +1318,9 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
         drop(unsafe { reg_nccl.use_on(1) }.unwrap());
         drop(unsafe { reg_std.use_on(1) }.unwrap());
     }
-    reg_nccl.set_region_class(RegionClass::NcclRegistered);
-    assert_eq!(reg_nccl.region_class(), RegionClass::NcclRegistered);
+    let reg_nccl_pin_guard = mgr
+        .register_nccl_pinned_range_guard(reg_nccl.ptr(), 4 * MIB)
+        .unwrap();
     assert!(reg_nccl.is_nccl_registered());
 
     // 2. ScratchArena with first 2 MiB registered with NCCL, second 2 MiB unpinned:
@@ -1369,7 +1370,7 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
     assert_eq!(reg_nccl.state(), RegionState::Mapped);
 
     // Deregister everything -> now reclaim / unmap / free succeed cleanly!
-    reg_nccl.set_region_class(RegionClass::Standard);
+    drop(reg_nccl_pin_guard);
     drop(arena_pin_guard);
     assert!(mgr.unregister_nccl_pinned_range(comm_pin_id));
 
@@ -3084,4 +3085,59 @@ fn finding7_per_stream_trim_fast_reclaim_regions_and_acquire_with_reclaim() {
     // Once STREAM_A exits capture, STREAM_A's skipped 2 MiB slab reclaims cleanly.
     drop(_cap_a);
     assert_eq!(mgr.trim_fast().unwrap(), 2 * MIB);
+}
+
+#[test]
+fn protect_reclaim_regions_preserves_incoming_warm_weights_across_rungs() {
+    let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend, 0);
+
+    let w_incoming = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), Some("incoming"), None)
+        .unwrap();
+    let w_sibling = mgr
+        .weight_region(4 * MIB, Arc::new(MockWeightSource::new(2)), Some("sibling"), None)
+        .unwrap();
+
+    // Load incoming FIRST so it has an OLDER LRU sequence than sibling!
+    #[allow(unsafe_code)]
+    {
+        drop(unsafe { w_incoming.use_on(0) }.unwrap());
+        drop(unsafe { w_sibling.use_on(0) }.unwrap());
+    }
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(w_sibling.state(), RegionState::Mapped);
+
+    let last_resort_calls = Arc::new(AtomicUsize::new(0));
+    let lr_clone = Arc::clone(&last_resort_calls);
+    let _donor = mgr.register_hook(Arc::new(FnReclaimHook::new(
+        "test-last-resort-donor",
+        HookPriority::LastResort,
+        move |target| {
+            lr_clone.fetch_add(1, Ordering::AcqRel);
+            target
+        },
+    )));
+
+    // 1. Protect incoming's region: even though incoming is older LRU, ensure_free_vram MUST evict
+    //    sibling first and never touch incoming or the LastResort donor.
+    let protect = mgr.protect_regions(&[w_incoming.id()]);
+    let freed1 = mgr.ensure_free_vram(12 * MIB).unwrap();
+    assert_eq!(freed1, 4 * MIB);
+    assert_eq!(w_sibling.state(), RegionState::Unmapped);
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(last_resort_calls.load(Ordering::Acquire), 0);
+
+    // 2. Ask for even more headroom while incoming is still protected: Rung 2 & Rung 4 MUST skip
+    //    incoming and invoke the LastResort donor hook instead of wiping incoming warm weights.
+    let freed2 = mgr.ensure_free_vram(16 * MIB).unwrap();
+    assert_eq!(freed2, 4 * MIB);
+    assert_eq!(w_incoming.state(), RegionState::Mapped);
+    assert_eq!(last_resort_calls.load(Ordering::Acquire), 1);
+
+    // 3. Dropping the guard restores normal evictability.
+    drop(protect);
+    let report = mgr.reclaim(4 * MIB).unwrap();
+    assert_eq!(report.reclaimed_bytes, 4 * MIB);
+    assert_eq!(w_incoming.state(), RegionState::Unmapped);
 }

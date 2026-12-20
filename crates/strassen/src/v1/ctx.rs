@@ -804,6 +804,23 @@ impl StepCtx {
         Tensor::from_persistent(handle, shape, dtype)
     }
 
+    /// Allocate persistent storage initialized to all zero bits. On CUDA,
+    /// order the clear on the compute stream before any kernel can read it.
+    pub fn alloc_persistent_zeroed(&self, shape: impl IntoShape, dtype: DType) -> Result<Tensor> {
+        let tensor = self.alloc_persistent(shape, dtype)?;
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() && tensor.byte_len() != 0 {
+            let cuda = self.engine.cuda_inner()?;
+            cuda.memset_d8_async(cuda.resolve_va(&tensor)?, 0, tensor.byte_len())?;
+        }
+        #[cfg(feature = "metal")]
+        if self.engine.is_metal() && tensor.byte_len() != 0 {
+            self.engine.upload_into_persistent(&tensor, &vec![0; tensor.byte_len()])?;
+        }
+        // CPU persistent storage is already zeroed by alloc_persistent_backing.
+        Ok(tensor)
+    }
+
     /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
@@ -2169,5 +2186,33 @@ mod tests {
         let _t2 = ctx.alloc([16, 16], DType::F32).unwrap();
         let events = ctx.telemetry().timeline;
         assert!(events.iter().any(|e| e.kind == "release_idle_run_leases"));
+    }
+
+    #[test]
+    fn engine_release_all_idle_run_leases_invalidates_epoch_for_all_session_step_ctxs() {
+        let engine = Engine::cpu(strassen_kernels::SmArch::Sm89);
+        let host_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let model_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+
+        host_ctx.begin_step();
+        model_ctx.begin_step();
+        let _a = host_ctx.alloc([8, 8], DType::F32).unwrap();
+        let _b = model_ctx.alloc([8, 8], DType::F32).unwrap();
+        let epoch_before = engine.scratch_slab_epoch();
+        assert_eq!(host_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_before);
+        assert_eq!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_before);
+
+        // End of invocation on Engine releases leases for BOTH host_ctx and model-owned model_ctx.
+        engine.release_all_idle_run_leases().unwrap();
+        let epoch_after = engine.scratch_slab_epoch();
+        assert!(epoch_after > epoch_before);
+        assert!(!engine.has_active_scratch_leases());
+
+        // Both contexts observe the stale epoch and rematerialize cleanly on next begin_step/alloc.
+        assert_ne!(host_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+        assert_ne!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+        model_ctx.begin_step();
+        let _c = model_ctx.alloc([8, 8], DType::F32).unwrap();
+        assert_eq!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
     }
 }

@@ -68,7 +68,7 @@ pub mod weights;
 #[cfg(feature = "cuda")]
 pub use weights::{
     Fill, FillDestination, FillOwners, FillResource, FillRetirement, FillSession, FillTicket,
-    LoopPlan, Pin, Region, RegionClass, RegionState, Source, WeightRegion,
+    LoopPlan, Pin, Region, RegionState, Source, WeightRegion,
 };
 
 /// Single-authority per-GPU `GpuMemoryManager`, 4-rung `reclaim()`, capture/replay guards,
@@ -78,9 +78,9 @@ pub mod manager;
 #[cfg(feature = "cuda")]
 pub use manager::{
     AdaptiveOp, CaptureGuard, ExternalVramKind, GpuMemoryManager, NcclPinnedRangeGuard,
-    OwnerHandle, ReclaimProtect, ReclaimProtectGuard, ReclaimReport, ReclaimRung, RegionId,
-    ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats, nvml_process_used_bytes,
-    run_adaptive,
+    OwnerHandle, ProtectedRegionsGuard, ReclaimProtect, ReclaimProtectGuard, ReclaimReport,
+    ReclaimRung, RegionId, ReplayGuard, Stats, WorkingScope, device_free_bytes, device_stats,
+    nvml_process_used_bytes, protect_reclaim_regions, run_adaptive,
 };
 
 #[cfg(all(test, feature = "cuda"))]

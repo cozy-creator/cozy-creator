@@ -1,7 +1,7 @@
 //! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for Krea 2 (Raw & Turbo)
 //! (`_/krea-2`, `cr-407` Wave 2A).
 //!
-//! Single-source-of-truth schema flattened directly from [`cozy_model_catalog::models::krea_2`],
+//! Single-source-of-truth schema parsed directly from [`cozy_model_catalog::models::krea_2`],
 //! compiled under `#![forbid(unsafe_code)]`, `#![deny(unreachable_pub)]`,
 //! `#![deny(unused_variables)]`, and `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every
 //! advertised field is guaranteed to be consumed.
@@ -19,7 +19,7 @@ use cozy_model_catalog::models::krea_2::{
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, OutputArtifact,
-    PromptInput, SchemaError, StagedInputs, StagedMedia,
+    PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
 use strassen::adapter::{
@@ -41,7 +41,6 @@ use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
 use strassen_components::fixture::convert_bytes_to_f32;
-use strassen_components::media::{ImageOutputFormat, encode_image_rgba};
 use strassen_components::rope::persist_rope;
 #[cfg(feature = "cuda")]
 use strassen_components::vae::qwen_image::QwenImage21VaeConfig;
@@ -50,15 +49,17 @@ use strassen_components::vae::qwen_image::{
     postprocess_decoded_tensor,
 };
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_media::fit::SizeRule;
 use strassen_media::resize::{
     RoundingMode, center_crop_rgb_u8, resize_cover_crop_rgb8, resize_lanczos3_rgb8,
 };
+use strassen_model::NormalizedModelPlugin;
+use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
+use strassen_model::media::decode_staged_image_rgb;
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, DenoiseConfig,
     DenoiseLoop, DenoiseStepOutput, ModelError, ModelPlugin, ModelSession,
     PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool, TapSample, TextEncodeRequest,
-    TextEncodeRgbImage, WeightSlots,
+    TextEncodeRgbImage, VmmDenoiseSession, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -80,8 +81,6 @@ use crate::pipeline::{
     Krea2GenerateParams, Krea2Vae, krea_cfg_combine_tensor, pack_krea2_latents,
     unpack_krea2_latents,
 };
-
-const RETIRED_KEEP_UNCHANGED_REASON: &str = "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.";
 
 const SLOT_LATENTS: &str = "krea2.latents";
 const SLOT_V_COND: &str = "krea2.v_cond";
@@ -405,97 +404,6 @@ pub fn krea2_text_encode_request_with_pictures(
         req = req.with_expected_hidden_dim(dim);
     }
     req
-}
-
-// ============================================================================
-// Typed `#[derive(ModelInputs)]` Entrypoint Contracts (Single Source of Truth)
-// ============================================================================
-
-/// Wire input contract for `krea-2/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Krea2GenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(staged_media(image))]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "mode")]
-    pub control_mode: Option<String>,
-    #[cozy(staged_media(image))]
-    pub control_image: Option<StagedMedia>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `krea-2/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Krea2GenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = true)]
-    pub turbo: bool,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(staged_media(image))]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "mode")]
-    pub control_mode: Option<String>,
-    #[cozy(staged_media(image))]
-    pub control_image: Option<StagedMedia>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `krea-2/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct Krea2ImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    pub negative_prompt: Option<String>,
-    #[cozy(staged_media(image))]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "mode")]
-    pub control_mode: Option<String>,
-    #[cozy(staged_media(image))]
-    pub control_image: Option<StagedMedia>,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    pub output_format: Option<String>,
 }
 
 // ============================================================================
@@ -914,12 +822,6 @@ pub enum Krea2NoiseSource {
 }
 
 #[derive(Debug, Clone)]
-struct PreparedReference {
-    media: StagedMedia,
-    is_edit: bool,
-}
-
-#[derive(Debug, Clone)]
 struct NormalizedKrea2Request {
     entrypoint: String,
     prompt_text: String,
@@ -940,7 +842,7 @@ struct NormalizedKrea2Request {
     mask_image: Option<StagedMedia>,
     init_image: Option<StagedMedia>,
     denoise: Option<f64>,
-    references: Vec<PreparedReference>,
+    references: Vec<StagedMedia>,
     has_edit_target: bool,
     output_format: ImageFormat,
     adjustments: Vec<Value>,
@@ -1016,115 +918,22 @@ impl NormalizedKrea2Request {
             init.resolve("init_image", MediaKind::Image, staged)?;
         }
         for (i, r) in self.references.iter_mut().enumerate() {
-            r.media
-                .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
+            r.resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
         }
         Ok(())
     }
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
+fn collect_references(mut prompt: PromptInput) -> Result<(String, Vec<StagedMedia>, bool)> {
+    if prompt.references.len() > 8 {
+        return Err(ModelError::InvalidInput(format!(
+            "Krea 2 supports at most {limit} reference images (got {})",
+            prompt.references.len(), limit = 8
+        )));
     }
-}
-
-fn parse_single_wire_ref(field: &str, item: Value) -> Result<PreparedReference> {
-    match item {
-        Value::Object(mut obj) => {
-            let role_str = match obj.remove("role") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(s)) => Some(s),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.role` must be a string (`reference` or `edit`)"
-                    )));
-                }
-            };
-            let is_edit =
-                parse_role_is_edit(role_str.as_deref()).map_err(ModelError::InvalidInput)?;
-            let media = StagedMedia::from_wire_value(field, Value::Object(obj))?;
-            Ok(PreparedReference { media, is_edit })
-        }
-        other => {
-            let media = StagedMedia::from_wire_value(field, other)?;
-            Ok(PreparedReference {
-                media,
-                is_edit: false,
-            })
-        }
-    }
-}
-
-fn collect_references(
-    prompt: PromptInput,
-    explicit_refs: Option<Vec<Value>>,
-) -> Result<(String, Vec<PreparedReference>, bool)> {
-    let mut out = Vec::new();
-    let mut edit_idx: Option<usize> = None;
-
-    if let Some(arr) = explicit_refs
-        && !arr.is_empty()
-    {
-        if arr.len() > 8 {
-            return Err(ModelError::InvalidInput(format!(
-                "Krea 2 supports at most 8 reference images (got {})",
-                arr.len()
-            )));
-        }
-        for (i, item) in arr.into_iter().enumerate() {
-            let parsed = parse_single_wire_ref(&format!("reference_images[{i}]"), item)?;
-            if parsed.is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
-            }
-            out.push(parsed);
-        }
-    } else if !prompt.references.is_empty() {
-        if prompt.references.len() > 8 {
-            return Err(ModelError::InvalidInput(format!(
-                "Krea 2 supports at most 8 reference images (got {})",
-                prompt.references.len()
-            )));
-        }
-        for r in prompt.references {
-            let is_edit =
-                parse_role_is_edit(r.role.as_deref()).map_err(ModelError::InvalidInput)?;
-            if is_edit {
-                if edit_idx.is_some() {
-                    return Err(ModelError::InvalidInput(
-                        "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                    ));
-                }
-                edit_idx = Some(out.len());
-            }
-            out.push(PreparedReference {
-                media: r.media,
-                is_edit,
-            });
-        }
-    }
-
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-        edit_idx = Some(0);
-    }
-
-    Ok((prompt.text, out, edit_idx.is_some()))
+    let edit = strassen_model::media::order_edit_reference(&mut prompt, true)?;
+    let images = prompt.references.into_iter().map(|r| r.media).collect();
+    Ok((prompt.text, images, edit.is_some()))
 }
 
 fn parse_aspect_pair_u32(aspect: Option<&AspectRatio>) -> (u32, u32) {
@@ -1142,23 +951,15 @@ struct CommonKrea2Fields {
     prompt: PromptInput,
     aspect_ratio: Option<AspectRatio>,
     megapixels: Option<f64>,
-    width: Option<u32>,
-    height: Option<u32>,
     seed: Option<u64>,
     steps: Option<i64>,
     guidance: Option<f64>,
     negative_prompt: Option<String>,
     turbo: bool,
-    num_images: u32,
     image: Option<StagedMedia>,
-    init_image: Option<StagedMedia>,
     denoise: Option<f64>,
     control: Vec<Value>,
-    control_mode: Option<String>,
-    control_image: Option<StagedMedia>,
     mask: Option<StagedMedia>,
-    references: Option<Vec<Value>>,
-    output_format: Option<String>,
 }
 
 fn normalize_common(
@@ -1170,23 +971,15 @@ fn normalize_common(
         prompt,
         aspect_ratio,
         megapixels,
-        width: explicit_w,
-        height: explicit_h,
         seed,
         steps: raw_steps,
         guidance: raw_guidance,
         negative_prompt,
         turbo,
-        num_images,
         image,
-        mut init_image,
         denoise,
         control,
-        control_mode: raw_control_mode,
-        mut control_image,
         mask: mask_image,
-        references: explicit_refs,
-        output_format,
     } = fields;
 
     if let Some(mp) = megapixels
@@ -1204,37 +997,10 @@ fn normalize_common(
         )));
     }
 
-    let ep_lower = entrypoint.to_ascii_lowercase();
-    let (mut control_mode, mut explicit_control_mode) = if ep_lower.contains("depth") {
-        (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth), true)
-    } else if ep_lower.contains("pose") {
-        (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Pose), true)
-    } else if ep_lower.contains("lineart") {
-        (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Lineart), true)
-    } else if ep_lower.contains("inpaint") {
-        (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint), true)
-    } else if ep_lower.contains("edit") {
-        (Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit), true)
-    } else {
-        (Krea2ControlMode::Base, false)
-    };
-
-    if let Some(mode_str) = raw_control_mode.as_deref() {
-        control_mode = match mode_str.trim().to_ascii_lowercase().as_str() {
-            "" | "base" | "generate" | "text_to_image" => Krea2ControlMode::Base,
-            "edit" => Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit),
-            "depth" => Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Depth),
-            "pose" => Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Pose),
-            "lineart" => Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Lineart),
-            "inpaint" => Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint),
-            other => {
-                return Err(ModelError::InvalidInput(format!(
-                    "unsupported Krea 2 `control_mode` {other:?} (expected base, edit, depth, pose, lineart, or inpaint)"
-                )));
-            }
-        };
-        explicit_control_mode = true;
-    }
+    let mut control_mode = Krea2ControlMode::Base;
+    let mut explicit_control_mode = false;
+    let mut control_image: Option<StagedMedia> = None;
+    let mut init_image: Option<StagedMedia> = None;
 
     let mut control_strength: f32 = 1.0;
     if !control.is_empty() {
@@ -1310,7 +1076,7 @@ fn normalize_common(
         }
     }
 
-    let (prompt_text, references, has_edit_target) = collect_references(prompt, explicit_refs)?;
+    let (prompt_text, references, has_edit_target) = collect_references(prompt)?;
 
     if !references.is_empty() && control_mode == Krea2ControlMode::Base && !explicit_control_mode {
         control_mode = Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Edit);
@@ -1322,39 +1088,15 @@ fn normalize_common(
     } else {
         KREA2_RAW_DEFAULT_MEGAPIXELS
     };
-    let explicit_dimensions =
-        explicit_w.is_some() || explicit_h.is_some() || aspect_ratio.is_some();
+    let explicit_dimensions = aspect_ratio.is_some();
 
     let aspect_ratio_str = aspect_ratio.as_ref().map(|a| a.as_str().to_owned());
     let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
     let target_mp = megapixels.unwrap_or(default_mp);
-    let (ar_w, ar_h) = resolve_krea2_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
+    let (mut width, mut height) =
+        resolve_krea2_size(rw, rh, target_mp).map_err(ModelError::InvalidInput)?;
 
     let mut adjustments = Vec::new();
-    let size_rule = SizeRule::new(KREA2_PIXEL_STRIDE, 64, 4096);
-    let (mut width, mut height) = if explicit_w.is_some() || explicit_h.is_some() {
-        let req_w = u64::from(explicit_w.unwrap_or(ar_w));
-        let req_h = u64::from(explicit_h.unwrap_or(ar_h));
-        if req_w == 0 || req_h == 0 {
-            return Err(ModelError::InvalidInput(
-                "`width` and `height` must be positive integers".into(),
-            ));
-        }
-        let (sw, sh, warning) = size_rule.snap_explicit_size(req_w, req_h);
-        if let Some(msg) = warning {
-            adjustments.push(json!({
-                "field": "size",
-                "kind": "adjusted",
-                "requested": format!("{req_w}x{req_h}"),
-                "applied": format!("{sw}x{sh}"),
-                "reason": msg,
-                "source": "handler",
-            }));
-        }
-        (sw, sh)
-    } else {
-        (ar_w, ar_h)
-    };
 
     let mut eff_megapixels = megapixels;
     let edit_armed = !references.is_empty()
@@ -1414,22 +1156,6 @@ fn normalize_common(
         None => default_guidance(&meta.variant_name, eff_turbo),
     };
 
-    if meta.single_image_output && num_images > 1 {
-        return Err(ModelError::InvalidInput(format!(
-            "entrypoint {entrypoint:?} declares a single-image output schema and cannot return num_images={num_images}"
-        )));
-    }
-
-    let output_format = match output_format.as_deref() {
-        Some(s) => ImageFormat::parse(s)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "Krea 2 supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
-
     let seed = seed.unwrap_or(42);
 
     Ok(NormalizedKrea2Request {
@@ -1444,7 +1170,7 @@ fn normalize_common(
         steps,
         guidance_scale,
         seed,
-        num_images,
+        num_images: 1,
         turbo: eff_turbo,
         control_mode,
         control_image,
@@ -1454,27 +1180,15 @@ fn normalize_common(
         denoise,
         references,
         has_edit_target,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
 
 fn consume_generate_inputs(
-    inputs: Krea2GenerateInputs,
+    inputs: GenerateInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedKrea2Request> {
-    let Krea2GenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        init_image,
-        control_mode,
-        control_image,
-        references,
-        output_format,
-    } = inputs.into_fields();
     let GenerateInputFields {
         prompt,
         aspect_ratio,
@@ -1487,53 +1201,31 @@ fn consume_generate_inputs(
         guidance,
         negative_prompt,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_common(
         "generate",
         CommonKrea2Fields {
             prompt,
             aspect_ratio,
             megapixels,
-            width,
-            height,
             seed,
             steps,
             guidance,
             negative_prompt,
-            turbo,
-            num_images,
+            turbo: false,
             image,
-            init_image,
             denoise,
             control,
-            control_mode,
-            control_image,
             mask,
-            references,
-            output_format,
         },
         meta,
     )
 }
 
 fn consume_generate_turbo_inputs(
-    inputs: Krea2GenerateTurboInputs,
+    inputs: GenerateTurboInput,
     meta: &PrepareMeta,
 ) -> Result<NormalizedKrea2Request> {
-    let Krea2GenerateTurboInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        guidance,
-        negative_prompt,
-        init_image,
-        control_mode,
-        control_image,
-        references,
-        output_format,
-    } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         aspect_ratio,
@@ -1544,54 +1236,32 @@ fn consume_generate_turbo_inputs(
         denoise,
         control,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     normalize_common(
         "generate_turbo",
         CommonKrea2Fields {
             prompt,
             aspect_ratio,
             megapixels,
-            width,
-            height,
             seed,
             steps,
-            guidance,
-            negative_prompt,
-            turbo,
-            num_images,
+            guidance: None,
+            negative_prompt: None,
+            turbo: true,
             image,
-            init_image,
             denoise,
             control,
-            control_mode,
-            control_image,
             mask,
-            references,
-            output_format,
         },
         meta,
     )
 }
 
 fn consume_image_inputs(
-    inputs: Krea2ImageInputs,
+    inputs: ImageInput,
     explicit_mp_present: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedKrea2Request> {
-    let Krea2ImageInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        negative_prompt,
-        init_image,
-        control_mode,
-        control_image,
-        references,
-        output_format,
-    } = inputs.into_fields();
     let ImageInputFields {
         instructions,
         turbo,
@@ -1602,7 +1272,7 @@ fn consume_image_inputs(
         denoise,
         control,
         mask,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     let mp_opt = if explicit_mp_present {
         Some(megapixels as f64)
     } else {
@@ -1614,23 +1284,15 @@ fn consume_image_inputs(
             prompt: instructions,
             aspect_ratio,
             megapixels: mp_opt,
-            width,
-            height,
             seed,
-            steps,
-            guidance,
-            negative_prompt,
+            steps: None,
+            guidance: None,
+            negative_prompt: None,
             turbo,
-            num_images,
             image,
-            init_image,
             denoise,
             control,
-            control_mode,
-            control_image,
             mask,
-            references,
-            output_format,
         },
         meta,
     )
@@ -1640,40 +1302,9 @@ fn consume_image_inputs(
 // Image Conditioning Helpers
 // ============================================================================
 
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
-}
-
 fn decode_staged_image_rgba(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let (w, h, rgba) = strassen_media::image::decode_image_file_rgba(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgba))
+    let path = strassen_model::media::staged_image_path(media)?;
+    Ok(strassen_media::image::decode_image_file_rgba(path)?)
 }
 
 fn resize_for_vlm_max_side(
@@ -1968,7 +1599,7 @@ fn encode_krea2_conditioning(
         edit_sources.push((w, h, rgb));
     }
     for (idx, r) in req.references.iter().enumerate() {
-        let (w, h, rgb, digest) = decode_staged_image_rgb(&r.media)?;
+        let (w, h, rgb, digest) = decode_staged_image_rgb(r)?;
         bound_refs.push(BoundReferenceRecord {
             digest,
             role: if req.has_edit_target && idx == 0 {
@@ -2218,12 +1849,23 @@ impl Krea2Session {
             let dim = self.transformer.config.dim;
             let (lora_set, img_in_override) =
                 load_krea2_adapters(&self.engine, dim, &adapter_slots)?;
-            self.loras = lora_set;
+            // Validate the control projection before publishing the new adapter set.
             self.transformer.set_img_in_override(img_in_override)?;
+            self.loras = lora_set;
             self.invalidate_graphs();
             self.active_adapters = requested_keys;
         }
         Ok(())
+    }
+}
+
+impl VmmDenoiseSession for Krea2Session {
+    fn suspend_vmm_plans(&mut self) {
+        self.transformer.suspend_vmm_plans();
+    }
+
+    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
+        self.transformer.resume_vmm_plans(loras, allow)
     }
 }
 
@@ -2309,20 +1951,10 @@ impl Krea2Plugin {
         // Fail loudly before any LLM or GPU work if required control/reference images are missing.
         req.validate_control_inputs()?;
 
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-
         // Hot-swap built-in control adapters + caller PEFT LoRAs on `Krea2Session`.
         let (cfg, dit_dominant_lane, vae, stride, session_loras) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a Krea2Session".into())
-                })?;
+            let sess = ctx.ensure_session::<Krea2Session>(self)?;
             sess.sync_adapters(&weights, &req)?;
             let vae = sess.vae.as_ref().map(Arc::clone).ok_or_else(|| {
                 ModelError::Weights(
@@ -2369,7 +2001,7 @@ impl Krea2Plugin {
             && req.has_edit_target
             && let Some(first_ref) = req.references.first()
         {
-            let (sw, sh, _, _) = decode_staged_image_rgb(&first_ref.media)?;
+            let (sw, sh, _, _) = decode_staged_image_rgb(first_ref)?;
             Some((sw, sh))
         } else {
             None
@@ -2415,10 +2047,7 @@ impl Krea2Plugin {
             .with_cancel(Arc::clone(&cancel_tok));
 
         let encoded_cond = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .expect("Krea2Session attached");
+            let sess = ctx.session_as_mut::<Krea2Session>()?;
             encode_krea2_conditioning(
                 &vae_ctx,
                 &sess.transformer,
@@ -2595,10 +2224,7 @@ impl Krea2Plugin {
 
         // 6. Borrow persistent `SlotPool` from warm session.
         let mut warm_slots = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .expect("Krea2Session attached");
+            let sess = ctx.session_as_mut::<Krea2Session>()?;
             std::mem::take(&mut sess.slots)
         };
 
@@ -2695,10 +2321,6 @@ impl Krea2Plugin {
         .with_slots(warm_slots);
 
         let num_images = req.num_images.max(1);
-        let media_format = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
         let mut artifacts = Vec::with_capacity(num_images as usize);
         let mut peak_vram_bytes = 0u64;
         let has_channel_control = encoded_cond.channel_control.is_some();
@@ -2747,28 +2369,8 @@ impl Krea2Plugin {
                 denoiser.run(
                     ctx,
                     &schedule,
-                    |c| {
-                        let eng = Arc::clone(c.engine());
-                        eng.sync_compute()?;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                        {
-                            sess.transformer.suspend_vmm_plans();
-                        }
-                        Ok(eng.reclaim_own_vmm_weights() as u64)
-                    },
-                    |c| {
-                        let allow_plan_activate = !use_graphs || last_step_completed.get() >= 1;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                        {
-                            sess.transformer
-                                .resume_vmm_plans(&loras_for_resume, allow_plan_activate)?;
-                        }
-                        Ok(())
-                    },
+                    Krea2Session::suspend,
+                    |c| Krea2Session::resume(c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1),
                     |c, slots, step| {
                         let capture_v0 = step.step_index == 0 && c.tap_enabled();
                         let mut latents = slots
@@ -2950,33 +2552,11 @@ impl Krea2Plugin {
                 let out_w = decoded.width;
                 let out_h = decoded.height;
                 let rgba = decoded.into_rgba8();
-                if ctx.tap_enabled() {
-                    let img_f32: Vec<f32> = rgba.iter().map(|&b| f32::from(b) / 255.0).collect();
-                    ctx.tap_f32(
-                        "image",
-                        None,
-                        vec![out_h as usize, out_w as usize, 4],
-                        &img_f32,
-                    );
-                    let mut rgb8 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-                    for px in rgba.as_chunks::<4>().0 {
-                        rgb8.extend_from_slice(&px[..3]);
-                    }
-                    ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-                }
-
-                let encoded = encode_image_rgba(&rgba, out_w, out_h, media_format)
-                    .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-                ctx.progress((img_idx as usize) + 1, num_images as usize);
-
-                let artifact = ctx.emit_image(
-                    encoded,
-                    req.output_format,
-                    out_w,
-                    out_h,
-                    Some(img_seed),
-                    Some(req.prompt_text.clone()),
+                let artifact = emit_rgba8_image_with_taps(
+                    ctx, &rgba, out_w, out_h, req.output_format,
+                    Some(img_seed), Some(req.prompt_text.clone()), false, ImageTaps::Every,
                 )?;
+                ctx.progress((img_idx as usize) + 1, num_images as usize);
                 artifacts.push(artifact);
             }
             Ok(())
@@ -3015,7 +2595,7 @@ impl Krea2Plugin {
 }
 
 impl ModelPlugin for Krea2Plugin {
-    type Inputs = Krea2GenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &KREA2_SPEC
@@ -3062,18 +2642,18 @@ impl ModelPlugin for Krea2Plugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(active_dit),
+            let dit_loader = strassen_model::open_component_loader(
+                &engine,
+                active_dit,
                 "transformer",
                 quant_policy,
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
 
-            let vae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_source),
+            let vae_loader = strassen_model::open_component_loader(
+                &engine,
+                vae_source,
                 "vae",
                 QuantPolicy::force_bf16(),
             )?;
@@ -3103,11 +2683,6 @@ impl ModelPlugin for Krea2Plugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
         let ep_name = match entrypoint {
             "" | "generate" => "generate",
             "generate_turbo" => "generate_turbo",
@@ -3119,15 +2694,7 @@ impl ModelPlugin for Krea2Plugin {
                 )));
             }
         };
-        if let Some(obj) = normalized_payload.as_object()
-            && obj.contains_key("keep_unchanged")
-        {
-            return Err(ModelError::Schema(SchemaError::RetiredField {
-                entrypoint: ep_name,
-                field: "keep_unchanged".to_owned(),
-                reason: RETIRED_KEEP_UNCHANGED_REASON.to_owned(),
-            }));
-        }
+        let normalized_payload = self.normalize_request(ep_name, payload)?;
 
         let explicit_mp_present = normalized_payload
             .as_object()
@@ -3136,15 +2703,15 @@ impl ModelPlugin for Krea2Plugin {
 
         let req = match ep_name {
             "generate" => {
-                let inputs = Krea2GenerateInputs::from_wire_value(normalized_payload)?;
+                let inputs = GenerateInput::from_wire_value(normalized_payload)?;
                 consume_generate_inputs(inputs, meta)?
             }
             "generate_turbo" => {
-                let inputs = Krea2GenerateTurboInputs::from_wire_value(normalized_payload)?;
+                let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
                 consume_generate_turbo_inputs(inputs, meta)?
             }
             "image" => {
-                let inputs = Krea2ImageInputs::from_wire_value(normalized_payload)?;
+                let inputs = ImageInput::from_wire_value(normalized_payload)?;
                 consume_image_inputs(inputs, explicit_mp_present, meta)?
             }
             _ => unreachable!(),
@@ -3192,16 +2759,12 @@ impl ModelPlugin for Krea2Plugin {
         let adjustments = req.adjustments.clone();
         let turbo = req.turbo;
         Ok(PreparedInvocation {
-            entrypoint: req.entrypoint.clone(),
-            request: Box::new(req),
             features,
             geometry: Some(geometry),
             adjustments,
             text_pre_encode,
             turbo,
-            variant_override: None,
-            lora_activations: BTreeMap::new(),
-            session_key_tags: BTreeMap::new(),
+            ..PreparedInvocation::new(req.entrypoint.clone(), req)
         })
     }
 
@@ -3210,13 +2773,7 @@ impl ModelPlugin for Krea2Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedKrea2Request>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput("Krea2Plugin received mismatched prepared request".into())
-            })?;
-        req.resolve_staged(staged)
+        prepared.request_mut::<NormalizedKrea2Request>()?.resolve_staged(staged)
     }
 
     fn run_prepared(
@@ -3224,13 +2781,7 @@ impl ModelPlugin for Krea2Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedKrea2Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput("Krea2Plugin received mismatched prepared request".into())
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedKrea2Request>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {

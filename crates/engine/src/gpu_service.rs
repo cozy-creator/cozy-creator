@@ -1182,6 +1182,8 @@ pub(crate) struct Pool {
     prewarm: prewarm::Prewarm,
     /// Optional single-flight on-demand sidecar self-healer checked before spawning native GPU executors.
     sidecar_healer: Mutex<Option<Arc<crate::machine::local_sidecars::SidecarHealer>>>,
+    /// Stamp-keyed cache of the active on-disk GPU kernel sidecar's real SHA-256 and probed ABI schema hash.
+    active_sidecar_cache: crate::machine::local_sidecars::ActiveSidecarCache,
     /// Cached Option B per-GPU worker `Hello` capabilities keyed by `(canonical_binary, multi_call)`,
     /// populated lazily via a zero-CUDA one-shot `Hello` probe and from live Strassen worker sessions.
     strassen_capabilities: Mutex<BTreeMap<(PathBuf, bool), CachedStrassenCapabilities>>,
@@ -1205,6 +1207,7 @@ struct CachedStrassenCapabilities {
     option_b_worker: bool,
     parallel_capabilities: Vec<executor_api::ParallelCapability>,
     sidecar_schema_hash: Option<String>,
+    sidecar_sha256: Option<String>,
     probe_failed: bool,
 }
 
@@ -1776,6 +1779,7 @@ impl Pool {
                 ahead: Default::default(),
                 prewarm: Default::default(),
                 sidecar_healer: Mutex::new(None),
+                active_sidecar_cache: Default::default(),
                 strassen_capabilities: Mutex::new(BTreeMap::new()),
                 strassen_probe_lock: Mutex::new(()),
                 active_llm_lanes: Mutex::new(BTreeMap::new()),
@@ -3690,32 +3694,55 @@ impl Pool {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
+                sidecar_sha256: hello
+                    .sidecar_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 probe_failed: false,
             },
         );
     }
 
-    /// Most recently observed non-empty `Hello::sidecar_schema_hash` from a Strassen worker, if any.
-    pub(crate) fn observed_sidecar_schema_hash(&self) -> Option<String> {
-        self.strassen_capabilities
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|caps| !caps.probe_failed)
-            .find_map(|caps| {
-                caps.sidecar_schema_hash
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
+    /// Most recently observed `(sidecar_sha256, sidecar_schema_hash)` from a live Strassen `Hello`.
+    pub(crate) fn observed_sidecar_identity(&self) -> (Option<String>, Option<String>) {
+        let non_empty = |v: &Option<String>| {
+            v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        };
+        let caps = self.strassen_capabilities.lock().unwrap();
+        let sha = caps.values().filter(|c| !c.probe_failed).find_map(|c| non_empty(&c.sidecar_sha256));
+        let schema = caps.values().filter(|c| !c.probe_failed).find_map(|c| non_empty(&c.sidecar_schema_hash));
+        (sha, schema)
     }
 
-    /// Live worker `Hello::sidecar_schema_hash`, falling back to this binary's compiled-in
-    /// `SIDECAR_SCHEMA_HASH` (`0x{:016x}`) while idle.
-    pub(crate) fn sidecar_schema_hash(&self) -> String {
-        self.observed_sidecar_schema_hash()
-            .unwrap_or_else(|| format!("0x{:016x}", strassen_kernels::abi::SIDECAR_SCHEMA_HASH))
+    /// Inspect the active on-disk GPU kernel sidecar for this pool's GPU inventory (stamp-cached).
+    pub(crate) fn on_disk_sidecar_identity(
+        &self,
+    ) -> Option<crate::machine::local_sidecars::ActiveSidecarIdentity> {
+        let dir = self
+            .sidecar_healer
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|h| h.cached_lib_dir())
+            .or_else(|| self.config.sidecar_dir.clone())?;
+        self.active_sidecar_cache.inspect(&dir, &self.config.inventory, platform::release::TARGET)
+    }
+
+    /// Runtime-verified `(sidecar_sha256, sidecar_schema_hash)` for `/v1/status`: prefers live
+    /// worker `Hello`, falling back to the actual on-disk resolved GPU sidecar while idle.
+    /// NEVER fabricates the compile-time `SIDECAR_SCHEMA_HASH` constant (`cl-1446`).
+    pub(crate) fn sidecar_identity(&self) -> (Option<String>, Option<String>) {
+        let (obs_sha, obs_schema) = self.observed_sidecar_identity();
+        if obs_sha.is_some() && obs_schema.is_some() {
+            return (obs_sha, obs_schema);
+        }
+        let on_disk = self.on_disk_sidecar_identity();
+        (
+            obs_sha.or_else(|| on_disk.as_ref().map(|id| id.sha256.clone())),
+            obs_schema.or_else(|| on_disk.and_then(|id| id.schema_hash)),
+        )
     }
 
     /// Query cached Option B `Hello` capabilities for `(binary, multi_call)`, optionally running
@@ -3811,6 +3838,12 @@ impl Pool {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned),
+                    sidecar_sha256: hello
+                        .sidecar_sha256
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
                     probe_failed: false,
                 };
                 self.strassen_capabilities
@@ -3833,6 +3866,7 @@ impl Pool {
                         option_b_worker: false,
                         parallel_capabilities: Vec::new(),
                         sidecar_schema_hash: None,
+                        sidecar_sha256: None,
                         probe_failed: true,
                     },
                 );
@@ -5706,6 +5740,10 @@ impl Pool {
     }
 
     fn retire_native_executors_inner(&self, _retire_node_daemons: bool) -> io::Result<()> {
+        // Clear cached worker Hello observations and on-disk sidecar stamps so hot-swapped
+        // kernels immediately reflect their new SHA-256 on `/v1/status` (`cl-1446`).
+        self.strassen_capabilities.lock().unwrap().clear();
+        self.active_sidecar_cache.clear();
         let mut victims: Vec<Session> = Vec::new();
         {
             let mut sessions = self.sessions.lock().unwrap();
@@ -5815,6 +5853,7 @@ impl Pool {
             self.ended(&plan, start);
         }
         self.strassen_capabilities.lock().unwrap().clear();
+        self.active_sidecar_cache.clear();
         self.stop_watchers();
         match first_error {
             Some(error) => Err(error),
@@ -8761,7 +8800,9 @@ import json, os, socket, struct, sys, threading
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH",
+    "NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER", "NCCL_RUNTIME_CONNECT",
+    "NCCL_NVLS_ENABLE",
 ]
 MULTI_LANE = {multi_lane}
 PARALLEL_CAPS = {parallel_caps_json}
@@ -9132,7 +9173,9 @@ import json, os, socket, struct, sys
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH",
+    "NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER", "NCCL_RUNTIME_CONNECT",
+    "NCCL_NVLS_ENABLE",
 ]
 MAP_LOG = {map_log:?}
 
@@ -9736,7 +9779,9 @@ import json, os, socket, struct, sys
 
 SEALED_NAMES = [
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "OMP_NUM_THREADS",
-    "TMPDIR", "CUDA_CACHE_PATH", "NCCL_NVLS_ENABLE",
+    "TMPDIR", "CUDA_CACHE_PATH",
+    "NCCL_GRAPH_REGISTER", "NCCL_LOCAL_REGISTER", "NCCL_RUNTIME_CONNECT",
+    "NCCL_NVLS_ENABLE",
 ]
 ARGV_LOG = {argv_log:?}
 

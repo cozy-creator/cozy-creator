@@ -1553,6 +1553,21 @@ impl Drop for DenoisePlanGuard {
     }
 }
 
+/// RAII guard returned by [`Engine::idle_run_lease_guard`] that invokes
+/// [`Engine::release_all_idle_run_leases`] on drop (covering normal completion, early `?` error,
+/// cancellation, and panic/unwind).
+#[derive(Debug)]
+#[must_use = "dropping IdleRunLeaseGuard immediately releases idle run leases"]
+pub struct IdleRunLeaseGuard {
+    engine: Arc<Engine>,
+}
+
+impl Drop for IdleRunLeaseGuard {
+    fn drop(&mut self) {
+        let _ = self.engine.release_all_idle_run_leases();
+    }
+}
+
 /// Unified safe execution engine wrapping either a live CUDA runtime (`--features cuda`) or a
 /// deterministic CPU reference/dry-run backend ([`Engine::cpu`]).
 #[derive(Debug)]
@@ -1981,12 +1996,10 @@ impl Engine {
     pub fn mem_info(&self) -> Option<(u64, u64)> {
         #[cfg(feature = "cuda")]
         if let EngineBackend::Cuda(c) = &self.backend {
-            let _ctx = c.driver.push_context(c.context).ok();
-            if let Ok(rt) = c.runtime.lock()
-                && let Ok((free, total)) = rt.mem_info()
-            {
-                return Some((total.saturating_sub(free) as u64, total as u64));
-            }
+            // A sampler must never contend with launch_graph's runtime.try_lock().
+            // The device backend binds its own context for the same cuMemGetInfo call.
+            let (free, total) = c.varena_device.raw_mem_info().ok()?;
+            return Some((total.saturating_sub(free) as u64, total as u64));
         }
         #[cfg(feature = "metal")]
         if let EngineBackend::Metal(m) = &self.backend {
@@ -3437,6 +3450,125 @@ impl Engine {
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => metal.ctx.sync(),
         }
+    }
+
+    /// Fence pending GPU work and release ALL idle scratch leases (across every `StepCtx` bound to
+    /// this `Engine`, including session-owned contexts such as audio VAE or pipeline contexts) and
+    /// all auto-pinned weight regions while preserving fixed-VA scratch reservations and captured
+    /// `StepGraph`s.
+    ///
+    /// Bumps [`Self::scratch_slab_epoch`] so every retained `StepCtx` bound to this `Engine`
+    /// transparently verifies, remaps, and re-acquires its `ScratchUseGuard` lease on its next
+    /// `begin_step()`, `alloc()`, or `StepGraph::run()`.
+    pub fn release_all_idle_run_leases(&self) -> Result<()> {
+        match &self.backend {
+            EngineBackend::Cpu(_) => {
+                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            #[cfg(feature = "cuda")]
+            EngineBackend::Cuda(cuda) => {
+                if cuda.capturing.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                let _ctx = cuda.driver.push_context(cuda.context).ok();
+                cuda.sync_compute_stream()?;
+                let _ = cuda.driver.synchronize_stream(cuda.copy_stream);
+                let _ = cuda.varena_upload.sync_copy_stream();
+                cuda.clear_active_scratch_leases();
+                cuda.conv_slabs_unmapped.store(true, Ordering::Release);
+                cuda.release_auto_pinned_regions(true);
+                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+            #[cfg(feature = "metal")]
+            EngineBackend::Metal(metal) => {
+                metal.ctx.sync()?;
+                self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
+                Ok(())
+            }
+        }
+    }
+
+    /// Create an RAII guard that releases all idle scratch leases and auto-pinned weight regions
+    /// on this `Engine` when dropped.
+    pub fn idle_run_lease_guard(self: &Arc<Self>) -> IdleRunLeaseGuard {
+        IdleRunLeaseGuard {
+            engine: Arc::clone(self),
+        }
+    }
+
+    /// Returns `true` if this `Engine` currently holds any active CUDA scratch or conv2d lease.
+    pub fn has_active_scratch_leases(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return cuda.has_active_scratch_leases();
+        }
+        false
+    }
+
+    /// Return `varena::RegionId`s owned by this `Engine` (`weight_regions` + `baked_block_overlays`)
+    /// ordered soonest-needed first (`PinnedShared` first, then ascending block index `0..N`),
+    /// suitable for `varena::protect_reclaim_regions` and `set_upcoming_region_order`.
+    pub fn varena_weight_region_ids(&self) -> Vec<u64> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let mut entries: Vec<(bool, Option<usize>, String, u64)> = Vec::new();
+            {
+                let map = cuda
+                    .weight_regions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for bound in map.values() {
+                    if let Some(region) = bound.varena_region() {
+                        entries.push((
+                            bound.layout.kind == BlockGroupKind::PinnedShared,
+                            parse_trailing_block_index(&bound.layout.name),
+                            bound.layout.name.clone(),
+                            region.id(),
+                        ));
+                    }
+                }
+            }
+            {
+                let overlays = cuda
+                    .baked_block_overlays
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                for overlay in overlays.values() {
+                    entries.push((
+                        overlay.is_pinned_shared,
+                        parse_trailing_block_index(&overlay.group),
+                        overlay.group.clone(),
+                        overlay.region.id(),
+                    ));
+                }
+            }
+            entries.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            let mut out = Vec::with_capacity(entries.len());
+            for (_, _, _, id) in entries {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            return out;
+        }
+        Vec::new()
+    }
+
+    /// Return this `Engine`'s `varena::OwnerHandle::id()` on CUDA (`None` on CPU / Metal) so
+    /// callers can exclude its `WarmCache` reclaim hook via `varena::ReclaimProtect`.
+    pub fn varena_owner_id(&self) -> Option<u64> {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            return Some(cuda.varena_owner.id());
+        }
+        None
     }
 
     /// Free the backing scratch slab associated with `arena_id` (called by `Drop for StepCtx`).

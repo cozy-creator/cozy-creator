@@ -4,12 +4,12 @@
 //!
 //! Architecture invariants:
 //! - Strictly `#![forbid(unsafe_code)]`, ZERO `cozy-runtime` dependency.
-//! - Every declared entrypoint parses a typed `#[derive(ModelInputs)]` contract flattening
+//! - Every declared entrypoint parses a typed `#[derive(ModelInputs)]` contract from
 //!   `cozy_model_catalog::models::moss_image::*`.
 //! - Uses Strassen's `DenoiseLoop`, fixed-VA `SlotPool` (`MossStepLayout`),
 //!   `StepGraph`, `StepYieldGate` (`suspend_vmm_plans` / `resume_vmm_plans`),
 //!   `MossSnappedSchedule`, Gaussian `strassen::noise::Noise`, `MossVae` (`SharedFlux2VaeHandle`),
-//!   and `encode_image_rgba`.
+//!   and `emit_rgba8_image`.
 //! - Emits canonical `cr-420` oracle parity taps (`text.hidden`, `v.step0`, `latent.final`,
 //!   `image`) whenever `ctx.tap_enabled()` is active.
 
@@ -21,6 +21,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use cozy_model_catalog::models::moss_image::{
+    GenerateInputFields, ImageInputFields, EditInputFields, ControlInputFields,
+    TextToImageInputFields, ImageToImageInputFields, UpscaleInputFields,
     ControlInput, EditInput, GenerateInput, ImageInput, ImageToImageInput,
     SPEC as MOSS_IMAGE_SPEC, TextToImageInput, UpscaleInput,
 };
@@ -39,12 +41,9 @@ use strassen::graph::StepGraph;
 use strassen::nn::RopeTable;
 use strassen::noise::Noise;
 use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
-#[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::fixture::{f32_to_bf16_bytes, noise_start_latent_bf16};
-use strassen_components::media::encode_image_rgba;
 use strassen_components::rope::persist_rope;
 use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
@@ -53,9 +52,10 @@ use strassen_components::vae::{
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
 use strassen_media::fit::SizeRule;
-use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb};
 use strassen_media::resize::{RoundingMode, downsample_rgb8_max_pixels, resize_cover_crop_rgb8};
+use strassen_model::prepare::take_wire_field;
 use strassen_model::{
+    decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool,
     TextEncodeRequest, TextEncodeRgbImage, WeightSlots,
@@ -88,199 +88,9 @@ const MOSS_MAX_SIDE: u32 = 4096;
 const MOSS_CORESIDENT_VAE_MIN_VRAM: u64 = 20 * 1024 * 1024 * 1024;
 const MOSS_VAE_MIN_FREE_VRAM: u64 = 2 * 1024 * 1024 * 1024;
 
-// ============================================================================
-// Typed Wire Input Contracts (flattening cozy-model-catalog::models::moss_image)
-// ============================================================================
-
-/// Wire input contract for `moss-image/generate` (flattens catalog [`GenerateInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "MOSS-Image from the text (`text_to_image`); with a control map, `control` under its kind's LoRA slot (at the map's strength); else with pictures mentioned, `edit` under the `edit_lora` slot (Moss-Image-Edit).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/image` (flattens catalog [`ImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image",
-    summary = "MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossImageCanvasInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/edit` (flattens catalog [`EditInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "edit",
-    summary = "`generate` with pictures, Moss-Image-Edit stacked on `model` by its caller.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossEditInputs {
-    #[cozy(flatten)]
-    pub catalog: EditInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/control` (flattens catalog [`ControlInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "control",
-    summary = "`generate` under its first control map, the kind's adapter stacked on `model` by its caller.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossControlInputs {
-    #[cozy(flatten)]
-    pub catalog: ControlInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/text_to_image` (flattens catalog [`TextToImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "text_to_image",
-    summary = "MOSS-Image SFT, 50 Euler steps at CFG 3, with `regions` laid out as upstream's layout JSON.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossTextToImageInputs {
-    #[cozy(flatten)]
-    pub catalog: TextToImageInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(alias = "reference_images", alias = "pictures")]
-    pub references: Option<Vec<Value>>,
-    #[cozy(staged_media(image), alias = "image")]
-    pub init_image: Option<StagedMedia>,
-    #[cozy(alias = "strength")]
-    pub denoise: Option<f64>,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/image_to_image` (flattens catalog [`ImageToImageInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "image_to_image",
-    summary = "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossImageToImageInputs {
-    #[cozy(flatten)]
-    pub catalog: ImageToImageInput,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(default = false)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
-
-/// Wire input contract for `moss-image/upscale` (flattens catalog [`UpscaleInput`]).
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "upscale",
-    summary = "The picture larger: `remake` at the size asked, from `UPSCALE_PROMPT` (50-step schedule, CFG 3).",
-    retired("keep_unchanged" => "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference.")
-)]
-pub struct MossUpscaleInputs {
-    #[cozy(flatten)]
-    pub catalog: UpscaleInput,
-    #[cozy(staged_media(image), alias = "instructions")]
-    pub prompt: Option<PromptInput>,
-    pub negative_prompt: Option<String>,
-    pub aspect_ratio: Option<AspectRatio>,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    #[cozy(alias = "batch_size", default = 1, range(1..=16))]
-    pub num_images: u32,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-    #[cozy(alias = "guidance_scale")]
-    pub guidance: Option<f64>,
-    #[cozy(default = false)]
-    pub turbo: bool,
-    #[cozy(default = true)]
-    pub upscale: bool,
-    pub output_format: Option<String>,
-}
+// Keep the public type names tied to the catalog contracts.
+pub type MossGenerateInputs = GenerateInput;
+pub type MossEditInputs = EditInput;
 
 // ============================================================================
 // Control Kinds, Qwen3.5 Text Encode Builder & Normalized Request
@@ -595,38 +405,19 @@ fn parse_direct_references_and_controls(
     Ok((refs, ctrls))
 }
 
-fn parse_prompt_references(prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
-    let text = prompt.text;
-    let mut out = Vec::with_capacity(prompt.references.len());
-    let mut edit_idx: Option<usize> = None;
-    for pref in prompt.references {
-        let is_edit = parse_role_is_edit(pref.role.as_deref()).map_err(ModelError::InvalidInput)?;
-        if is_edit {
-            if edit_idx.is_some() {
-                return Err(ModelError::InvalidInput(
-                    "only one image reference may have `role: \"edit\"` per run; use plain `<name>` for additional references".into(),
-                ));
-            }
-            edit_idx = Some(out.len());
-        }
-        out.push(PreparedReference {
-            media: pref.media,
-            is_edit,
-        });
-    }
-    if out.len() > MOSS_MAX_REFERENCES {
+fn parse_prompt_references(mut prompt: PromptInput) -> Result<(String, Vec<PreparedReference>)> {
+    let has_edit = strassen_model::media::order_edit_reference(&mut prompt, true)?.is_some();
+    if prompt.references.len() > MOSS_MAX_REFERENCES {
         return Err(ModelError::InvalidInput(format!(
             "MOSS-Image supports at most {MOSS_MAX_REFERENCES} reference images (got {})",
-            out.len()
+            prompt.references.len()
         )));
     }
-    if let Some(idx) = edit_idx
-        && idx > 0
-    {
-        let edited = out.remove(idx);
-        out.insert(0, edited);
-    }
-    Ok((text, out))
+    let refs = prompt.references.into_iter().enumerate().map(|(idx, r)| PreparedReference {
+        media: r.media,
+        is_edit: idx == 0 && has_edit,
+    }).collect();
+    Ok((prompt.text, refs))
 }
 
 fn parse_control_array(raw: Vec<Value>) -> Result<Vec<PreparedControl>> {
@@ -722,28 +513,29 @@ fn parse_aspect_pair_u32(aspect_ratio: Option<&AspectRatio>) -> (u32, u32) {
     (w, h)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn normalize_moss_request(
-    entrypoint: &str,
-    prompt_input: PromptInput,
-    negative_prompt: Option<String>,
-    aspect_ratio: Option<AspectRatio>,
-    megapixels: Option<f64>,
+#[derive(Default)]
+struct RenderOptions {
     width_opt: Option<u32>,
     height_opt: Option<u32>,
-    seed_opt: Option<u64>,
-    steps_opt: Option<i64>,
-    guidance_opt: Option<f64>,
     num_images: u32,
-    turbo: bool,
     direct_references: Option<Vec<Value>>,
-    control_raw: Vec<Value>,
     init_image: Option<StagedMedia>,
     denoise_opt: Option<f64>,
     upscale: bool,
-    regions_raw: Option<Vec<Value>>,
-    output_format_opt: Option<String>,
+}
+
+fn normalize_moss_request(
+    entrypoint: &str,
+    fields: GenerateInputFields,
+    options: RenderOptions,
 ) -> Result<NormalizedMossRequest> {
+    let GenerateInputFields {
+        prompt: prompt_input, aspect_ratio, megapixels, seed: seed_opt, steps: steps_opt,
+        guidance: guidance_opt, negative_prompt, regions: regions_raw, control: control_raw,
+    } = fields;
+    let RenderOptions {
+        width_opt, height_opt, num_images, direct_references, init_image, denoise_opt, upscale,
+    } = options;
     let ep_lower = entrypoint.to_ascii_lowercase();
     let is_i2i = ep_lower == "image_to_image" || ep_lower == "img2img";
     let (prompt_text, prompt_refs) = parse_prompt_references(prompt_input)?;
@@ -784,16 +576,6 @@ fn normalize_moss_request(
         }
         None => default_denoise,
     };
-
-    let output_format = match output_format_opt.as_deref() {
-        Some(raw) => ImageFormat::parse(raw)?,
-        None => ImageFormat::Webp,
-    };
-    if output_format == ImageFormat::Jpeg {
-        return Err(ModelError::InvalidInput(
-            "MOSS-Image supports lossless `webp` or `png` output_format".into(),
-        ));
-    }
 
     let is_edit = !references.is_empty() && !is_control;
 
@@ -889,7 +671,7 @@ fn normalize_moss_request(
         guidance_scale,
         seed,
         num_images: num_images.max(1),
-        turbo,
+        turbo: false,
         upscale,
         denoise,
         has_edit_target,
@@ -897,7 +679,7 @@ fn normalize_moss_request(
         controls,
         init_image,
         regions,
-        output_format,
+        output_format: ImageFormat::Webp,
         adjustments,
     })
 }
@@ -1008,332 +790,6 @@ fn build_prepared_invocation(
     }
 }
 
-fn consume_generate_inputs(inputs: MossGenerateInputs) -> Result<NormalizedMossRequest> {
-    let MossGenerateInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::GenerateInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        steps,
-        guidance,
-        negative_prompt,
-        regions,
-        control,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "generate",
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        references,
-        control,
-        init_image,
-        denoise,
-        upscale,
-        regions,
-        output_format,
-    )
-}
-
-fn consume_image_inputs(inputs: MossImageCanvasInputs) -> Result<NormalizedMossRequest> {
-    let MossImageCanvasInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::ImageInputFields {
-        instructions,
-        aspect_ratio,
-        megapixels,
-        negative_prompt,
-        seed,
-        control,
-        regions,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "image",
-        instructions,
-        negative_prompt,
-        aspect_ratio,
-        Some(megapixels as f64),
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        references,
-        control,
-        init_image,
-        denoise,
-        upscale,
-        regions,
-        output_format,
-    )
-}
-
-fn consume_edit_inputs(inputs: MossEditInputs) -> Result<NormalizedMossRequest> {
-    let MossEditInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::EditInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        steps,
-        guidance,
-        negative_prompt,
-        regions,
-        control,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "edit",
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        references,
-        control,
-        init_image,
-        denoise,
-        upscale,
-        regions,
-        output_format,
-    )
-}
-
-fn consume_control_inputs(inputs: MossControlInputs) -> Result<NormalizedMossRequest> {
-    let MossControlInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::ControlInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        steps,
-        guidance,
-        negative_prompt,
-        regions,
-        control,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "control",
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        references,
-        control,
-        init_image,
-        denoise,
-        upscale,
-        regions,
-        output_format,
-    )
-}
-
-fn consume_text_to_image_inputs(inputs: MossTextToImageInputs) -> Result<NormalizedMossRequest> {
-    let MossTextToImageInputsFields {
-        catalog,
-        width,
-        height,
-        num_images,
-        turbo,
-        references,
-        init_image,
-        denoise,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::TextToImageInputFields {
-        prompt,
-        aspect_ratio,
-        megapixels,
-        seed,
-        steps,
-        guidance,
-        negative_prompt,
-        regions,
-        control,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "text_to_image",
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        references,
-        control,
-        init_image,
-        denoise,
-        upscale,
-        regions,
-        output_format,
-    )
-}
-
-fn consume_i2i_inputs(inputs: MossImageToImageInputs) -> Result<NormalizedMossRequest> {
-    let MossImageToImageInputsFields {
-        catalog,
-        aspect_ratio,
-        width,
-        height,
-        num_images,
-        turbo,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::ImageToImageInputFields {
-        image,
-        prompt,
-        strength,
-        megapixels,
-        steps,
-        guidance,
-        negative_prompt,
-        seed,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "image_to_image",
-        PromptInput {
-            text: prompt,
-            references: Vec::new(),
-        },
-        negative_prompt,
-        aspect_ratio,
-        megapixels,
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        None,
-        Vec::new(),
-        Some(image),
-        Some(strength),
-        upscale,
-        None,
-        output_format,
-    )
-}
-
-fn consume_upscale_inputs(inputs: MossUpscaleInputs) -> Result<NormalizedMossRequest> {
-    let MossUpscaleInputsFields {
-        catalog,
-        prompt,
-        negative_prompt,
-        aspect_ratio,
-        width,
-        height,
-        num_images,
-        steps,
-        guidance,
-        turbo,
-        upscale,
-        output_format,
-    } = inputs.into_fields();
-    let cozy_model_catalog::models::moss_image::UpscaleInputFields {
-        image,
-        megapixels,
-        denoise,
-        seed,
-    } = catalog.into_fields();
-    normalize_moss_request(
-        "upscale",
-        prompt.unwrap_or_default(),
-        negative_prompt,
-        aspect_ratio,
-        Some(megapixels as f64),
-        width,
-        height,
-        seed,
-        steps,
-        guidance,
-        num_images,
-        turbo,
-        None,
-        Vec::new(),
-        Some(image),
-        Some(denoise),
-        upscale,
-        None,
-        output_format,
-    )
-}
-
 // ============================================================================
 // Resident Warm Session (`MossImageSession: ModelSession`)
 // ============================================================================
@@ -1397,6 +853,16 @@ impl MossImageSession {
     fn clear_graphs(&mut self) {
         let _ = self.engine.sync_compute();
         self.graph.clear_and_destroy(&self.engine);
+    }
+}
+
+impl VmmDenoiseSession for MossImageSession {
+    fn suspend_vmm_plans(&mut self) {
+        self.transformer.suspend_vmm_plans();
+    }
+
+    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
+        self.transformer.resume_vmm_plans(loras, allow)
     }
 }
 
@@ -1531,16 +997,6 @@ impl MossImagePlugin {
         }
     }
 
-    fn require_session_mut<'a>(ctx: &'a mut RunCtx<'_>) -> Result<&'a mut MossImageSession> {
-        ctx.session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-            .ok_or_else(|| {
-                ModelError::Execution(
-                    "MOSS-Image requires a resident MossImageSession attached to RunCtx".into(),
-                )
-            })
-    }
-
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -1630,7 +1086,7 @@ impl MossImagePlugin {
         let effective_negative = req.effective_negative_prompt();
 
         let (model_cfg, dit_dominant_lane, session_loras, use_graphs) = {
-            let sess = Self::require_session_mut(ctx)?;
+            let sess = ctx.session_as_mut::<MossImageSession>()?;
             (
                 sess.transformer.config.clone(),
                 sess.transformer.manifest.dominant_lane(),
@@ -1763,7 +1219,7 @@ impl MossImagePlugin {
             || ctx.weights().has_slot("model")
         {
             let weights_clone = ctx.weights().clone();
-            let sess = Self::require_session_mut(ctx)?;
+            let sess = ctx.session_as_mut::<MossImageSession>()?;
             Some(Self::resolve_vae_handle(
                 &mut sess.shared_vae,
                 &weights_clone,
@@ -2070,28 +1526,10 @@ impl MossImagePlugin {
                 denoiser.run(
                     ctx,
                     &schedule,
-                    |c| {
-                        let eng = Arc::clone(c.engine());
-                        eng.sync_compute()?;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-                        {
-                            sess.transformer.suspend_vmm_plans();
-                        }
-                        Ok(eng.reclaim_own_vmm_weights() as u64)
-                    },
-                    |c| {
-                        let allow_plan_activate = !use_graphs || last_step_completed.get() >= 1;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-                        {
-                            sess.transformer
-                                .resume_vmm_plans(&loras_for_resume, allow_plan_activate)?;
-                        }
-                        Ok(())
-                    },
+                    MossImageSession::suspend,
+                    |c| MossImageSession::resume(
+                        c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1,
+                    ),
                     |c, slots, step| {
                         let timestep = (step.sigma_now * time_scale) as f32;
                         let dt = (step.sigma_next - step.sigma_now) as f32;
@@ -2174,21 +1612,12 @@ impl MossImagePlugin {
 
         // Always return fixed-VA `SlotPool` to `MossImageSession`!
         let reclaimed_slots = denoiser.into_slots();
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<MossImageSession>())
-        {
-            sess.slots = reclaimed_slots;
-        }
+        ctx.session_as_mut::<MossImageSession>()?.slots = reclaimed_slots;
         batch_result?;
 
         // 8. Decode every denoised latent through `MossVae`, encode PNG/WebP, and emit!
         Self::trim_dit_for_vae_if_tight(&dit_engine);
         let tile_cfg = VaeTileConfig::full();
-        let media_fmt = match req.output_format {
-            ImageFormat::Png => ImageOutputFormat::Png,
-            ImageFormat::Webp | ImageFormat::Jpeg => ImageOutputFormat::Webp,
-        };
 
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());
         let mut final_out_dims = (eff_w, eff_h);
@@ -2230,33 +1659,11 @@ impl MossImagePlugin {
             };
             final_out_dims = (out_w, out_h);
 
-            if idx == 0 && ctx.tap_enabled() {
-                let img_f32: Vec<f32> = rgba8.iter().map(|&b| f32::from(b) / 255.0).collect();
-                ctx.tap_f32(
-                    "image",
-                    None,
-                    vec![out_h as usize, out_w as usize, 4],
-                    &img_f32,
-                );
-                let mut rgb8 = Vec::with_capacity((out_w as usize) * (out_h as usize) * 3);
-                for px in rgba8.as_chunks::<4>().0 {
-                    rgb8.extend_from_slice(&px[..3]);
-                }
-                ctx.tap_recorder_mut().set_decoded_rgb(rgb8);
-            }
-
-            let encoded_bytes = encode_image_rgba(&rgba8, out_w, out_h, media_fmt).map_err(|e| {
-                ModelError::Execution(format!("MOSS-Image image encode failed: {e}"))
-            })?;
             ctx.set_stage("decoding");
             ctx.progress(idx + 1, num_images as usize);
-            let artifact = ctx.emit_image(
-                encoded_bytes,
-                req.output_format,
-                out_w,
-                out_h,
-                Some(img_seed),
-                Some(compiled_prompt.clone()),
+            let artifact = emit_rgba8_image(
+                ctx, &rgba8, out_w, out_h, req.output_format, Some(img_seed),
+                Some(compiled_prompt.clone()), false,
             )?;
             artifacts.push(artifact);
         }
@@ -2298,47 +1705,11 @@ fn synthetic_latent_preview_rgb(latent_f32: &[f32], width: u32, height: u32) -> 
     rgb
 }
 
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
-}
-
 impl ModelPlugin for MossImagePlugin {
-    type Inputs = MossGenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &MOSS_IMAGE_SPEC
-    }
-
-    fn wire_fields_for_entrypoint(
-        &self,
-        entrypoint: &str,
-    ) -> Option<&'static [cozy_plugin_spec::InputFieldSpec]> {
-        match entrypoint {
-            "" | "generate" => Some(MossGenerateInputs::FIELDS),
-            "image" => Some(MossImageCanvasInputs::FIELDS),
-            "edit" => Some(MossEditInputs::FIELDS),
-            "control" => Some(MossControlInputs::FIELDS),
-            "text_to_image" => Some(MossTextToImageInputs::FIELDS),
-            "image_to_image" => Some(MossImageToImageInputs::FIELDS),
-            "upscale" => Some(MossUpscaleInputs::FIELDS),
-            _ => None,
-        }
     }
 
     fn load_session(
@@ -2364,13 +1735,8 @@ impl ModelPlugin for MossImagePlugin {
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
                     .unwrap_or_else(QuantPolicy::auto);
-                let loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(ckpt),
-                    comp_name,
-                    quant_policy,
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
+                let loader = strassen_model::open_component_loader(&engine, ckpt, comp_name, quant_policy)?
+                    .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
                 MOSSImageTransformer::load(dit_cfg, &loader)?
             }
             #[cfg(not(feature = "cuda"))]
@@ -2407,50 +1773,103 @@ impl ModelPlugin for MossImagePlugin {
         payload: Value,
         meta: &PrepareMeta,
     ) -> Result<PreparedInvocation> {
-        let ep = if entrypoint.is_empty() {
-            "generate"
-        } else {
-            entrypoint
+        let ep = match entrypoint {
+            "" => "generate",
+            "img2img" => "image_to_image",
+            other => other,
         };
-        let normalized_payload = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
-        if let Some(obj) = normalized_payload.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
-
-        let normalized = match ep {
+        let mut normalized_payload = self.normalize_request(ep, payload)?;
+        let (fields, options) = match ep {
             "generate" => {
-                let inputs = MossGenerateInputs::from_wire_value(normalized_payload)?;
-                consume_generate_inputs(inputs)?
+                let width = take_wire_field(&mut normalized_payload, "generate", "width", &[])?;
+                let height = take_wire_field(&mut normalized_payload, "generate", "height", &[])?;
+                let provided = normalized_payload.get("num_images").or_else(|| normalized_payload.get("batch_size")).is_some();
+                let num_images = take_wire_field::<u32>(&mut normalized_payload, "generate", "num_images", &["batch_size"])?;
+                if provided && num_images.is_none() {
+                    return Err(cozy_plugin_spec::SchemaError::InvalidType {
+                        field: "num_images".into(), message: "expected a count".into(),
+                    }.into());
+                }
+                let num_images = num_images.unwrap_or(1);
+                if !(1..=16).contains(&num_images) {
+                    return Err(cozy_plugin_spec::SchemaError::OutOfRangeI64 {
+                        field: "num_images".into(), value: num_images.into(), min: 1, max: 16,
+                    }.into());
+                }
+                (GenerateInput::from_wire_value(normalized_payload)?.into_fields(), RenderOptions {
+                    width_opt: width, height_opt: height, num_images,
+                    ..Default::default()
+                })
             }
             "image" => {
-                let inputs = MossImageCanvasInputs::from_wire_value(normalized_payload)?;
-                consume_image_inputs(inputs)?
+                let ImageInputFields {
+                    instructions, aspect_ratio, megapixels, negative_prompt, seed, control,
+                    regions,
+                } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    seed, steps: None, guidance: None, negative_prompt, regions, control,
+                }, RenderOptions::default())
             }
             "edit" => {
-                let inputs = MossEditInputs::from_wire_value(normalized_payload)?;
-                consume_edit_inputs(inputs)?
+                let references = take_wire_field(&mut normalized_payload, "edit", "references", &["reference_images", "pictures"])?;
+                let EditInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                } = EditInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                }, RenderOptions {
+                    direct_references: references,
+                    ..Default::default()
+                })
             }
             "control" => {
-                let inputs = MossControlInputs::from_wire_value(normalized_payload)?;
-                consume_control_inputs(inputs)?
+                let ControlInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                } = ControlInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                }, RenderOptions::default())
             }
             "text_to_image" => {
-                let inputs = MossTextToImageInputs::from_wire_value(normalized_payload)?;
-                consume_text_to_image_inputs(inputs)?
+                let TextToImageInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                } = TextToImageInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt, aspect_ratio, megapixels, seed, steps, guidance, negative_prompt,
+                    regions, control,
+                }, RenderOptions::default())
             }
-            "image_to_image" | "img2img" => {
-                let inputs = MossImageToImageInputs::from_wire_value(normalized_payload)?;
-                consume_i2i_inputs(inputs)?
+            "image_to_image" => {
+                let ImageToImageInputFields {
+                    image, prompt, strength, megapixels, steps, guidance, negative_prompt, seed,
+                } = ImageToImageInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: PromptInput { text: prompt, references: Vec::new(), },
+                    aspect_ratio: None, megapixels, seed, steps, guidance, negative_prompt,
+                    regions: None, control: Vec::new(),
+                }, RenderOptions {
+                    init_image: Some(image), denoise_opt: Some(strength),
+                    ..Default::default()
+                })
             }
             "upscale" => {
-                let inputs = MossUpscaleInputs::from_wire_value(normalized_payload)?;
-                consume_upscale_inputs(inputs)?
+                let UpscaleInputFields {
+                    image, megapixels, denoise, seed,
+                } = UpscaleInput::from_wire_value(normalized_payload)?.into_fields();
+                (GenerateInputFields {
+                    prompt: PromptInput::default(), aspect_ratio: None,
+                    megapixels: Some(megapixels as f64), seed, steps: None, guidance: None,
+                    negative_prompt: None, regions: None, control: Vec::new(),
+                }, RenderOptions {
+                    init_image: Some(image), denoise_opt: Some(denoise), upscale: true,
+                    ..Default::default()
+                })
             }
             other => {
                 return Err(ModelError::InvalidInput(format!(
@@ -2459,6 +1878,7 @@ impl ModelPlugin for MossImagePlugin {
                 )));
             }
         };
+        let normalized = normalize_moss_request(ep, fields, options)?;
 
         if meta.single_image_output && normalized.num_images > 1 {
             return Err(ModelError::InvalidInput(format!(
@@ -2475,14 +1895,7 @@ impl ModelPlugin for MossImagePlugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedMossRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "MOSS-Image received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedMossRequest>()?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media
                 .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
@@ -2499,6 +1912,7 @@ impl ModelPlugin for MossImagePlugin {
             .flatten();
         let first_ctrl_dims = req.controls.first().and_then(|c| probe_staged_image_dims(&c.media));
         let init_dims = req.init_image.as_ref().and_then(probe_staged_image_dims);
+        let activations = req.companion_lora_activations();
         if let Ok((w, h)) = req.resolve_effective_dimensions(first_ref_dims, first_ctrl_dims, init_dims) {
             prepared.geometry = Some(
                 DenoiseGeometry::image(w, h)
@@ -2507,7 +1921,7 @@ impl ModelPlugin for MossImagePlugin {
                     .with_batch(if req.guidance_scale > 1.0 { 2 } else { 1 }),
             );
         }
-        prepared.lora_activations = req.companion_lora_activations();
+        prepared.lora_activations = activations;
         Ok(())
     }
 
@@ -2516,19 +1930,12 @@ impl ModelPlugin for MossImagePlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedMossRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "MOSS-Image received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.into_request::<NormalizedMossRequest>()?;
         self.execute_normalized(ctx, req)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let mut req = consume_generate_inputs(inputs)?;
+        let mut req = normalize_moss_request("generate", inputs.into_fields(), RenderOptions::default())?;
         for (i, r) in req.references.iter_mut().enumerate() {
             r.media.resolve(
                 &format!("references[{i}]"),
@@ -2555,6 +1962,23 @@ mod plugin_regression_tests {
     use cozy_plugin_spec::ResolvedStagedMedia;
 
     use super::*;
+
+    #[test]
+    fn catalog_normalization_preserves_runtime_fields_and_rejects_ambiguous_input() {
+        let plugin = MossImagePlugin::new();
+        let meta = PrepareMeta::default();
+        let prepared = plugin.prepare("", json!({
+            "prompt": "skyline", "width": 1024, "height": 1024, "seed": 42, "batch_size": 1
+        }), &meta).unwrap();
+        let req = prepared.into_request::<NormalizedMossRequest>().unwrap();
+        assert_eq!((req.width, req.height, req.seed, req.num_images), (1024, 1024, 42, 1));
+        assert!(plugin.prepare("generate", json!({"width": "bad"}), &meta).is_err());
+        for bad in [json!({"batch_size":2,"num_images":1}), json!({"num_images":0}),
+                    json!({"batch_size":17}), json!({"num_images":null})] {
+            assert!(plugin.prepare("generate", bad, &meta).is_err());
+        }
+    }
+
 
     #[test]
     fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_matches_54bf79feb5_rng() {

@@ -16,6 +16,7 @@ use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
 use crate::dit::HyNomasDiT;
+use crate::kv_cache::KvStorageDtype;
 
 /// Canonical tensor count of `HyNomasTransformer3DModel` / `HY-Nomas-G/2-32324-MMDiT` (8.553B).
 ///
@@ -674,113 +675,231 @@ pub fn resolve_hy_nomas_canvas(
     strassen_media::fit::video_canvas(rule, aspect, first_frame)
 }
 
-/// Build a Stage-1 [`DryRunTape`] for one Hy-Nomas `MMDoubleStreamBlock` + `ActionModule` step,
-/// explicitly declaring [`DynamicBound::KvGrowthBound`] for the single active layer's multi-turn
-/// sliding-window K/V assembly (`past_frames` history + active segment).
-pub fn build_hy_nomas_step_tape(
-    cfg: &HyNomasConfig,
-    batch: u32,
-    frames: u32,
-    height: u32,
-    width: u32,
-    text_tokens: u32,
-) -> DryRunTape {
-    let b = batch.max(1) as usize;
-    let lat_h = ((height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-    let lat_w = ((width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
-    let lat_t = ((frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
-    let img_tokens = lat_t.saturating_mul(lat_h).saturating_mul(lat_w);
-    let txt_tokens = (text_tokens as usize).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS);
-    let total = img_tokens.saturating_add(txt_tokens);
-    let b_img = b.saturating_mul(img_tokens);
-    let b_txt = b.saturating_mul(txt_tokens);
-    let b_total = b.saturating_mul(total);
-    let d = cfg.hidden_size;
-    let ff = cfg.mlp_hidden_size;
-    let heads = cfg.num_heads;
-    let hd = cfg.head_dim;
-    let cam_d = cfg.camera_attention_dim;
+/// Parameters for phase-by-phase Hy-Nomas VRAM & host-RAM accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HyNomasTurnMemoryRequest {
+    pub batch: u32,
+    pub frames: u32,
+    pub height: u32,
+    pub width: u32,
+    pub text_tokens: u32,
+    pub committed_history_frames: usize,
+    pub retained_text_tokens: usize,
+    pub commit_text_head_tokens: usize,
+    pub kv_storage: KvStorageDtype,
+    pub decoder: DecoderKind,
+    pub active_dtype: DType,
+    pub update_kv_cache: bool,
+}
 
-    // Per-layer active K/V assembly growth bound (`[hist | cur]` in BF16): only one layer executes
-    // inside `ctx.scope` at a time, while archived segments live on host RAM (`HyNomasKvCache`).
-    let hist_tokens = cfg
-        .past_frames
-        .saturating_mul(lat_h)
-        .saturating_mul(lat_w);
-    let max_kv_tokens = hist_tokens.saturating_add(total);
-    let bytes_per_kv_token = (b as u64)
-        .saturating_mul(heads as u64)
-        .saturating_mul(hd as u64)
-        .saturating_mul(4); // K + V in BF16 (2 bytes each) for ONE active layer
+/// Phase-by-phase VRAM & host-RAM breakdown separating 1-layer scratch from persistent N-layer
+/// KV cache residency and post-denoise decoder overlap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HyNomasMemoryBreakdown {
+    pub single_layer_scratch_bytes: u64,
+    pub single_layer_kv_staging_bytes: u64,
+    pub persistent_kv_gpu_bytes: u64,
+    pub post_commit_persistent_kv_gpu_bytes: u64,
+    pub persistent_kv_host_bytes: u64,
+    pub post_commit_persistent_kv_host_bytes: u64,
+    pub decoder_working_bytes: u64,
+    pub denoise_peak_gpu_bytes: u64,
+    pub decode_overlap_peak_gpu_bytes: u64,
+    pub decode_offloaded_peak_gpu_bytes: u64,
+}
+
+/// Result of VRAM admission planning for a Hy-Nomas turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HyNomasKvAdmission {
+    pub effective_storage: KvStorageDtype,
+    pub downgraded_to_int8: bool,
+    pub release_gpu_kv_before_decode: bool,
+    pub breakdown: HyNomasMemoryBreakdown,
+}
+
+#[inline]
+fn dtype_elem_bytes(dtype: DType) -> u64 {
+    match dtype { DType::F32 | DType::I32 => 4, DType::Bf16 | DType::Fp16 => 2, _ => 1 }
+}
+
+#[inline]
+fn hy_nomas_hist_tokens(retained_frames: usize, height: u32, width: u32, retained_text_tokens: usize) -> u64 {
+    let lat_h = ((height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    let lat_w = ((width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    (retained_frames as u64).saturating_mul(lat_h).saturating_mul(lat_w).saturating_add(retained_text_tokens as u64)
+}
+
+#[inline]
+fn hy_nomas_non_kv_persistent_bytes(cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest) -> u64 {
+    let b = req.batch.max(1) as u64;
+    let lat_h = ((req.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    let lat_w = ((req.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as u64;
+    let lat_t = ((req.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as u64;
+    let img = lat_t * lat_h * lat_w;
+    let txt = (req.text_tokens as u64).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS as u64);
+    let elem = dtype_elem_bytes(req.active_dtype);
+    b * (cfg.in_channels as u64) * img * (4 + elem)
+        + b * txt * (cfg.text_embed_dim as u64) * elem
+        + b * (img + txt) * (cfg.hidden_size as u64) * elem
+}
+
+/// Persistent GPU VRAM bytes across ALL `cfg.num_layers` (`Float` -> GPU tensors; `Int8` -> `0`).
+#[allow(clippy::too_many_arguments)]
+pub fn hy_nomas_persistent_kv_gpu_bytes(
+    cfg: &HyNomasConfig, batch: u32, retained_frames: usize, height: u32, width: u32,
+    retained_text_tokens: usize, storage: KvStorageDtype, active_dtype: DType,
+) -> u64 {
+    if !matches!(storage, KvStorageDtype::Float) { return 0; }
+    let hist = hy_nomas_hist_tokens(retained_frames, height, width, retained_text_tokens);
+    hist.saturating_mul((batch.max(1) as u64) * (cfg.num_heads as u64) * (cfg.head_dim as u64) * 2 * dtype_elem_bytes(active_dtype))
+        .saturating_mul(cfg.num_layers as u64)
+}
+
+/// Active host-RAM bytes across ALL `cfg.num_layers` under `KvStorageDtype::Int8`.
+pub fn hy_nomas_persistent_kv_host_bytes(
+    cfg: &HyNomasConfig, batch: u32, retained_frames: usize, height: u32, width: u32,
+    retained_text_tokens: usize, storage: KvStorageDtype,
+) -> u64 {
+    if !matches!(storage, KvStorageDtype::Int8) { return 0; }
+    let hist = hy_nomas_hist_tokens(retained_frames, height, width, retained_text_tokens);
+    hist.saturating_mul((batch.max(1) as u64) * (cfg.num_heads as u64) * ((cfg.head_dim as u64) + 4) * 2)
+        .saturating_mul(cfg.num_layers as u64)
+}
+
+/// Working GPU output + window-activation bytes required by `decoder` during post-denoise decode.
+pub fn hy_nomas_decoder_working_bytes(
+    decoder: DecoderKind, batch: u32, frames: u32, height: u32, width: u32, active_dtype: DType,
+) -> u64 {
+    let frame_b = (batch.max(1) as u64) * 3 * (height as u64) * (width as u64) * dtype_elem_bytes(active_dtype);
+    let scratch_frames: u64 = match decoder { DecoderKind::PixelUmm => 200, DecoderKind::DcAeV => 96 };
+    frame_b.saturating_mul((frames.max(1) as u64).saturating_add(scratch_frames))
+}
+
+/// Resident DiT and decoder weight/baseline VRAM floors `(denoise_floor, decode_floor)`.
+pub fn estimate_hy_nomas_resident_weight_floor_bytes(
+    cfg: &HyNomasConfig, decoder: DecoderKind, dit_lane: QuantLane, include_cuda_baseline: bool,
+) -> (u64, u64) {
+    let (d, ff, cam_d) = (cfg.hidden_size as u64, cfg.mlp_hidden_size as u64, cfg.camera_attention_dim as u64);
+    let bpe: u64 = match dit_lane { QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise | QuantLane::Nvfp4 => 1, _ => 2 };
+    let dit_pinned = (2 * (4 * d * d + 2 * d * ff) + (cfg.text_embed_dim as u64) * d) * 2;
+    let one_block = (20 * d * d + 4 * d * ff) * bpe + (2 * d * cam_d + 2 * cam_d * (cfg.camera_embed_dim as u64)) * 2;
+    let cuda_base = if include_cuda_baseline { 512 * 1024 * 1024_u64 } else { 0 };
+    let dec_weights = if cfg.hidden_size >= 1024 {
+        match decoder { DecoderKind::PixelUmm => 1536 * 1024 * 1024_u64, DecoderKind::DcAeV => 512 * 1024 * 1024_u64 }
+    } else { 0 };
+    (dit_pinned.saturating_add(one_block * 2).saturating_add(cuda_base), dec_weights.saturating_add(cuda_base))
+}
+
+/// Stage-1 [`DryRunTape`] for one Hy-Nomas step with explicit KV storage: keeps
+/// [`DynamicBound::KvGrowthBound`] strictly 1-layer while charging persistent N-layer GPU KV
+/// separately in `persistent_bytes`.
+pub fn build_hy_nomas_step_tape_for_kv(cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest) -> DryRunTape {
+    let b = req.batch.max(1) as usize;
+    let lat_h = ((req.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+    let lat_w = ((req.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1)) as usize;
+    let lat_t = ((req.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
+    let img_tokens = lat_t * lat_h * lat_w;
+    let txt_tokens = (req.text_tokens as usize).clamp(1, HY_NOMAS_MAX_TEXT_TOKENS);
+    let total = img_tokens + txt_tokens;
+    let (b_img, b_txt, b_total) = (b * img_tokens, b * txt_tokens, b * total);
+    let (d, ff, heads, hd, cam_d) = (cfg.hidden_size, cfg.mlp_hidden_size, cfg.num_heads, cfg.head_dim, cfg.camera_attention_dim);
+
+    let retained_frames = req.committed_history_frames.min(cfg.past_frames);
+    let hist_tokens = hy_nomas_hist_tokens(retained_frames, req.height, req.width, req.retained_text_tokens) as usize;
+    let bytes_per_kv_token = (b as u64) * (heads as u64) * (hd as u64) * 2 * dtype_elem_bytes(req.active_dtype);
 
     let mut tape = DryRunTape::new("hy_nomas_double_stream_action_step");
+    tape.record_op(TapeOp::new("img_txt_adaln_qkv", vec![vec![b_img, d], vec![b_txt, d]], vec![vec![b_total, d], vec![b_total, d], vec![b_total, d]], req.active_dtype).with_release_after(2));
     tape.record_op(
-        TapeOp::new(
-            "img_txt_adaln_qkv",
-            vec![vec![b_img, d], vec![b_txt, d]],
-            vec![
-                vec![b_total, d],
-                vec![b_total, d],
-                vec![b_total, d],
-            ],
-            DType::Bf16,
-        )
-        .with_release_after(2),
+        TapeOp::new("joint_kv_sdpa", vec![vec![b, total, heads, hd]], vec![vec![b_total, d]], req.active_dtype)
+            .with_dynamic_bound(DynamicBound::KvGrowthBound { initial_tokens: total, max_tokens: hist_tokens + total, bytes_per_token: bytes_per_kv_token })
+            .with_release_after(3),
     );
-    tape.record_op(
-        TapeOp::new(
-            "joint_kv_sdpa",
-            vec![vec![b, total, heads, hd]],
-            vec![vec![b_total, d]],
-            DType::Bf16,
-        )
-        .with_dynamic_bound(DynamicBound::KvGrowthBound {
-            initial_tokens: total,
-            max_tokens: max_kv_tokens,
-            bytes_per_token: bytes_per_kv_token,
-        })
-        .with_release_after(3),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "img_txt_mlp",
-            vec![vec![b_total, d]],
-            vec![vec![b_total, ff], vec![b_total, d]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
-    tape.record_op(
-        TapeOp::new(
-            "se3_action_module",
-            vec![vec![b_img, d]],
-            vec![vec![b_img, cam_d], vec![b_img, d]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
+    tape.record_op(TapeOp::new("img_txt_mlp", vec![vec![b_total, d]], vec![vec![b_total, ff], vec![b_total, d]], req.active_dtype).with_release_after(4));
+    tape.record_op(TapeOp::new("se3_action_module", vec![vec![b_img, d]], vec![vec![b_img, cam_d], vec![b_img, d]], req.active_dtype).with_release_after(4));
 
-    // Persistent FP32 denoised latent `[B, C, T_lat, H_lat, W_lat]`, text conditioning,
-    // cross-layer BF16 hidden streams (`img + txt`), and transient single-layer dequantized
-    // `past_frames` KV prefix read by `HyNomasKvCache::read_layer_history` before concat.
-    let latent_bytes = (b as u64)
-        .saturating_mul(cfg.in_channels as u64)
-        .saturating_mul(img_tokens as u64)
-        .saturating_mul(4);
-    let text_bytes = (b_txt as u64)
-        .saturating_mul(cfg.text_embed_dim as u64)
-        .saturating_mul(2);
-    let hidden_stream_bytes = (b_total as u64)
-        .saturating_mul(d as u64)
-        .saturating_mul(2);
-    let hist_kv_staging_bytes = (hist_tokens as u64).saturating_mul(bytes_per_kv_token);
-    tape.set_persistent_bytes(
-        latent_bytes
-            .saturating_add(text_bytes)
-            .saturating_add(hidden_stream_bytes)
-            .saturating_add(hist_kv_staging_bytes),
+    let staging = if matches!(req.kv_storage, KvStorageDtype::Int8) { (hist_tokens as u64).saturating_mul(bytes_per_kv_token) } else { 0 };
+    let persistent_kv = hy_nomas_persistent_kv_gpu_bytes(
+        cfg, req.batch, retained_frames, req.height, req.width, req.retained_text_tokens, req.kv_storage, req.active_dtype,
     );
+    tape.set_persistent_bytes(hy_nomas_non_kv_persistent_bytes(cfg, req).saturating_add(staging).saturating_add(persistent_kv));
     tape
+}
+
+/// Stage-1 [`DryRunTape`] for a canonical subsequent-turn Hy-Nomas step under default BF16 Float KV.
+pub fn build_hy_nomas_step_tape(cfg: &HyNomasConfig, batch: u32, frames: u32, height: u32, width: u32, text_tokens: u32) -> DryRunTape {
+    build_hy_nomas_step_tape_for_kv(cfg, &HyNomasTurnMemoryRequest {
+        batch, frames, height, width, text_tokens, committed_history_frames: cfg.past_frames,
+        retained_text_tokens: 0, commit_text_head_tokens: 0, kv_storage: KvStorageDtype::Float,
+        decoder: cfg.decoder_kind, active_dtype: DType::Bf16, update_kv_cache: true,
+    })
+}
+
+/// Phase-by-phase [`HyNomasMemoryBreakdown`] separating 1-layer scratch, persistent N-layer KV, and decoder overlap.
+pub fn estimate_hy_nomas_memory_breakdown(cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest) -> HyNomasMemoryBreakdown {
+    let lat_t = ((req.frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1)) as usize;
+    let pre_f = req.committed_history_frames.min(cfg.past_frames);
+    let post_f = if req.update_kv_cache { req.committed_history_frames.saturating_add(lat_t).min(cfg.past_frames) } else { pre_f };
+    let post_t = if req.update_kv_cache { req.retained_text_tokens.saturating_add(req.commit_text_head_tokens) } else { req.retained_text_tokens };
+
+    let persistent_kv_gpu_bytes = hy_nomas_persistent_kv_gpu_bytes(cfg, req.batch, pre_f, req.height, req.width, req.retained_text_tokens, req.kv_storage, req.active_dtype);
+    let post_commit_persistent_kv_gpu_bytes = hy_nomas_persistent_kv_gpu_bytes(cfg, req.batch, post_f, req.height, req.width, post_t, req.kv_storage, req.active_dtype);
+    let persistent_kv_host_bytes = hy_nomas_persistent_kv_host_bytes(cfg, req.batch, pre_f, req.height, req.width, req.retained_text_tokens, req.kv_storage);
+    let post_commit_persistent_kv_host_bytes = hy_nomas_persistent_kv_host_bytes(cfg, req.batch, post_f, req.height, req.width, post_t, req.kv_storage);
+
+    let pre_hist = hy_nomas_hist_tokens(pre_f, req.height, req.width, req.retained_text_tokens);
+    let single_layer_kv_staging_bytes = if matches!(req.kv_storage, KvStorageDtype::Int8) {
+        pre_hist.saturating_mul((req.batch.max(1) as u64) * (cfg.num_heads as u64) * (cfg.head_dim as u64) * 2 * dtype_elem_bytes(req.active_dtype))
+    } else { 0 };
+
+    let plan = DevicePrepPlan::prepare(&build_hy_nomas_step_tape_for_kv(cfg, req), &OfflineUnknownResolver, 1);
+    let single_layer_scratch_bytes = plan.activation_peak_bytes.saturating_add(plan.dynamic_bound_peak_bytes).saturating_add(hy_nomas_non_kv_persistent_bytes(cfg, req));
+    let denoise_peak_gpu_bytes = single_layer_scratch_bytes.saturating_add(single_layer_kv_staging_bytes).saturating_add(persistent_kv_gpu_bytes);
+    let decoder_working_bytes = hy_nomas_decoder_working_bytes(req.decoder, req.batch, req.frames, req.height, req.width, req.active_dtype);
+    HyNomasMemoryBreakdown {
+        single_layer_scratch_bytes,
+        single_layer_kv_staging_bytes,
+        persistent_kv_gpu_bytes,
+        post_commit_persistent_kv_gpu_bytes,
+        persistent_kv_host_bytes,
+        post_commit_persistent_kv_host_bytes,
+        decoder_working_bytes,
+        denoise_peak_gpu_bytes,
+        decode_overlap_peak_gpu_bytes: post_commit_persistent_kv_gpu_bytes.saturating_add(decoder_working_bytes),
+        decode_offloaded_peak_gpu_bytes: decoder_working_bytes,
+    }
+}
+
+/// Admit a Hy-Nomas turn against `vram_budget_bytes`: automatically falls back to `Int8` KV or
+/// releases GPU Float KV to the lossless CPU archive before decode when needed, else `OutOfMemory`.
+pub fn plan_hy_nomas_kv_admission(
+    cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest, vram_budget_bytes: u64,
+    denoise_weight_floor_bytes: u64, decode_weight_floor_bytes: u64,
+) -> Result<HyNomasKvAdmission> {
+    let avail_denoise = vram_budget_bytes.saturating_sub(denoise_weight_floor_bytes);
+    let avail_decode = vram_budget_bytes.saturating_sub(decode_weight_floor_bytes);
+    let bd_req = estimate_hy_nomas_memory_breakdown(cfg, req);
+    if bd_req.denoise_peak_gpu_bytes.max(bd_req.post_commit_persistent_kv_gpu_bytes) <= avail_denoise
+        && bd_req.decode_offloaded_peak_gpu_bytes <= avail_decode
+    {
+        let release_gpu_kv_before_decode = matches!(req.kv_storage, KvStorageDtype::Float)
+            && bd_req.post_commit_persistent_kv_gpu_bytes > 0
+            && bd_req.decode_overlap_peak_gpu_bytes > avail_decode;
+        return Ok(HyNomasKvAdmission { effective_storage: req.kv_storage, downgraded_to_int8: false, release_gpu_kv_before_decode, breakdown: bd_req });
+    }
+    if matches!(req.kv_storage, KvStorageDtype::Float) {
+        let mut int8_req = *req;
+        int8_req.kv_storage = KvStorageDtype::Int8;
+        let bd_int8 = estimate_hy_nomas_memory_breakdown(cfg, &int8_req);
+        if bd_int8.denoise_peak_gpu_bytes <= avail_denoise && bd_int8.decode_offloaded_peak_gpu_bytes <= avail_decode {
+            return Ok(HyNomasKvAdmission { effective_storage: KvStorageDtype::Int8, downgraded_to_int8: true, release_gpu_kv_before_decode: false, breakdown: bd_int8 });
+        }
+    }
+    Err(Error::OutOfMemory(format!(
+        "Hy-Nomas ({}x{}x{}, {} layers, {:?}) exceeds VRAM budget {} B: denoise={} B (floor={} B), decode={} B (floor={} B)",
+        req.width, req.height, req.frames, cfg.num_layers, req.kv_storage, vram_budget_bytes,
+        bd_req.denoise_peak_gpu_bytes, denoise_weight_floor_bytes, bd_req.decoder_working_bytes, decode_weight_floor_bytes,
+    )))
 }
 
 /// [`DitArchitecture`] implementation for `HyNomasTransformer3DModel` (`ModelFamily::HyNomas`).
