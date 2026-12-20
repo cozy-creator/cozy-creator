@@ -19,7 +19,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,8 +40,9 @@ use strassen::tensor::{DType, Tensor};
 use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, StepYieldGate};
 use strassen_media::mux::{
-    Mp4AudioConfig, Mp4Reader, Mp4StreamWriter, Mp4StreamWriterConfig, try_decode_wav_stereo_f32,
+    Mp4Reader, try_decode_wav_stereo_f32,
 };
+use strassen_model::output::{fast_mp4_config as build_ltx25_mp4_config, mux_frames};
 use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, LoadedAdapterSlot, ModelError, ModelPlugin,
     ModelSession, PrepareMeta, PreparedInvocation, QUANT_POLICY_RESOURCE_KEY, Result, RunCtx,
@@ -425,51 +426,9 @@ struct NormalizedLtx25Request {
     adjustments: Vec<Value>,
 }
 
-fn normalize_prompt_field(
-    obj: &mut serde_json::Map<String, Value>,
-    field: &str,
-) -> Result<()> {
-    let Some(val) = obj.get(field).cloned() else {
-        return Ok(());
-    };
-    match val {
-        Value::Null => {
-            obj.insert(field.to_owned(), Value::String(String::new()));
-            Ok(())
-        }
-        Value::String(_) => Ok(()),
-        Value::Object(ref map) => {
-            let text = match map.get("text") {
-                None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => s.clone(),
-                Some(_) => {
-                    return Err(ModelError::InvalidInput(format!(
-                        "`{field}.text` must be a string"
-                    )));
-                }
-            };
-            obj.insert(field.to_owned(), Value::String(text));
-            Ok(())
-        }
-        other => Err(ModelError::InvalidInput(format!(
-            "`{field}` must be a string or structured prompt object, got {other}"
-        ))),
-    }
-}
-
 fn normalize_wire_payload(mut payload: Value) -> Result<(Value, bool, bool)> {
-    if payload.is_null() {
-        payload = json!({});
-    }
-    let Some(obj) = payload.as_object_mut() else {
-        return Err(ModelError::InvalidInput(
-            "LTX-2.5 request payload must be a JSON object".into(),
-        ));
-    };
-    normalize_prompt_field(obj, "prompt")?;
-    normalize_prompt_field(obj, "instructions")?;
-    normalize_prompt_field(obj, "negative_prompt")?;
-
+    strassen_model::prepare::normalize_text_fields(&mut payload, "LTX-2.5")?;
+    let obj = payload.as_object_mut().expect("normalized text request");
     let explicit_dfr_present = obj.get("dfr").is_some_and(|v| !v.is_null());
     let explicit_duration_present = obj.get("duration_s").is_some_and(|v| !v.is_null())
         || obj.get("duration").is_some_and(|v| !v.is_null());
@@ -498,15 +457,6 @@ fn normalize_wire_payload(mut payload: Value) -> Result<(Value, bool, bool)> {
         if let Some(c) = canonical {
             obj.insert("redo".to_owned(), Value::String(c.to_owned()));
         }
-    }
-
-    // Normalize empty string aspect_ratio to null.
-    if obj
-        .get("aspect_ratio")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim().is_empty())
-    {
-        obj.insert("aspect_ratio".to_owned(), Value::Null);
     }
 
     Ok((payload, explicit_dfr_present, explicit_duration_present))
@@ -901,16 +851,11 @@ fn build_prepared_invocation(
     let adjustments = req.adjustments.clone();
 
     PreparedInvocation {
-        entrypoint: entrypoint.to_owned(),
-        request: Box::new(req),
         features,
         geometry,
         adjustments,
         text_pre_encode,
-        turbo: false,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
+        ..PreparedInvocation::new(entrypoint, req)
     }
 }
 
@@ -1452,28 +1397,6 @@ fn resolve_ltx25_mux_fps(fps: f64, probe_rational: Option<(u32, u32)>) -> (u32, 
     (n, d, f64::from(n) / f64::from(d))
 }
 
-fn build_ltx25_mp4_config(
-    mp4_path: &Path,
-    width: u32,
-    height: u32,
-    fps_rational: (u32, u32),
-    audio_sample_rate: Option<u32>,
-) -> Mp4StreamWriterConfig {
-    let (fps_num, fps_den) = fps_rational;
-    let mut cfg = Mp4StreamWriterConfig::new(mp4_path, width, height).with_preset("ultrafast");
-    cfg = if fps_den <= 1 {
-        cfg.with_fps(fps_num.max(1))
-    } else {
-        cfg.with_fps_rational(fps_num.max(1), fps_den)
-    };
-    cfg.audio = audio_sample_rate.map(|sr| Mp4AudioConfig {
-        sample_rate: sr,
-        channels: 2,
-        bitrate_kbps: 192,
-    });
-    cfg
-}
-
 fn mux_ltx25_mp4(
     work_dir: &Path,
     width: u32,
@@ -1491,30 +1414,15 @@ fn mux_ltx25_mp4(
         fps_rational,
         audio_waveform.map(|(_, _shape, sr)| sr),
     );
-    let mut writer = Mp4StreamWriter::start(cfg)
-        .map_err(|e| ModelError::Execution(format!("MP4 mux start: {e}")))?;
-    writer
-        .push_rgb8_chunk(rgb_all, num_frames as usize)
-        .map_err(|e| ModelError::Execution(format!("MP4 mux video push: {e}")))?;
-    if let Some((wav, shape, _sr)) = audio_waveform {
-        let channels = shape[1];
+    let stereo = audio_waveform.and_then(|(wav, shape, _)| {
         let samples = shape[2];
-        if channels == 2 && wav.len() >= 2 * samples {
-            let (left, right) = wav[..2 * samples].split_at(samples);
-            writer
-                .push_audio_stereo_f32(left, right)
-                .map_err(|e| ModelError::Execution(format!("MP4 mux audio push: {e}")))?;
-        } else if channels == 1 && wav.len() >= samples {
-            let mono = &wav[..samples];
-            writer
-                .push_audio_stereo_f32(mono, mono)
-                .map_err(|e| ModelError::Execution(format!("MP4 mux mono audio push: {e}")))?;
+        match shape[1] {
+            2 => wav.get(..samples.checked_mul(2)?).map(|pair| pair.split_at(samples)),
+            1 => wav.get(..samples).map(|mono| (mono, mono)),
+            _ => None,
         }
-    }
-    let _summary = writer
-        .finish()
-        .map_err(|e| ModelError::Execution(format!("MP4 mux finish: {e}")))?;
-    fs::read(&mp4_path).map_err(|e| ModelError::Execution(format!("read muxed MP4: {e}")))
+    });
+    mux_frames(cfg, num_frames, rgb_all, stereo)
 }
 
 fn mux_ltx25_sound_retake_mp4(
@@ -1743,29 +1651,6 @@ fn staged_path<'a>(media: &'a StagedMedia, field: &str) -> Result<&'a Path> {
                 "LTX-2.5 staged media field `{field}` was not resolved"
             ))
         })
-}
-
-fn resolve_work_dir(ctx: &RunCtx<'_>) -> Result<(PathBuf, Option<PathBuf>)> {
-    if let Some(dir) = ctx.work_dir() {
-        return Ok((dir.to_path_buf(), None));
-    }
-    let dir = std::env::temp_dir().join(format!(
-        "cozy-ltx25-plugin-{}-{}",
-        std::process::id(),
-        NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
-    ));
-    fs::create_dir_all(&dir)
-        .map_err(|e| ModelError::Execution(format!("create temp work_dir: {e}")))?;
-    Ok((dir.clone(), Some(dir)))
-}
-
-struct TempDirCleanup(Option<PathBuf>);
-impl Drop for TempDirCleanup {
-    fn drop(&mut self) {
-        if let Some(ref p) = self.0 {
-            let _ = fs::remove_dir_all(p);
-        }
-    }
 }
 
 /// Live [`RunCallbacks`] adapter bridging LTX-2.5's 4 denoise loops directly into
@@ -2396,61 +2281,6 @@ impl Ltx25Plugin {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finalize_video_output(
-        &self,
-        ctx: &mut RunCtx<'_>,
-        mp4_bytes: Vec<u8>,
-        width: u32,
-        height: u32,
-        num_frames: u32,
-        fps: f64,
-        has_audio: bool,
-        audio_sample_rate: u32,
-        seed: u64,
-        prompt: String,
-        peak_vram_bytes: u64,
-    ) -> Result<ModelOutput> {
-        let artifact = ctx.emit_video(
-            mp4_bytes,
-            "video/mp4",
-            width,
-            height,
-            fps,
-            num_frames,
-            has_audio,
-            Some(seed),
-            Some(prompt.clone()),
-        )?;
-
-        let meta = ctx.run_meta_mut();
-        meta.prompt = prompt.clone();
-        meta.width = width;
-        meta.height = height;
-        meta.seed = seed;
-        meta.audio_sample_rate = audio_sample_rate;
-        meta.peak_vram_bytes = peak_vram_bytes;
-
-        meta.video_fields.insert("num_frames".into(), json!(num_frames));
-        meta.video_fields.insert("fps".into(), json!(fps));
-        meta.video_fields.insert("has_audio".into(), json!(has_audio));
-        meta.video_fields
-            .insert("audio_sample_rate".into(), json!(audio_sample_rate));
-        meta.video_fields.insert("seed".into(), json!(seed));
-
-        meta.extra_doc_fields.insert("width".into(), json!(width));
-        meta.extra_doc_fields.insert("height".into(), json!(height));
-        meta.extra_doc_fields
-            .insert("num_frames".into(), json!(num_frames));
-        meta.extra_doc_fields.insert("fps".into(), json!(fps));
-        meta.extra_doc_fields
-            .insert("has_audio".into(), json!(has_audio));
-        meta.extra_doc_fields.insert("seed".into(), json!(seed));
-        meta.extra_doc_fields.insert("prompt".into(), json!(prompt));
-
-        Ok(ModelOutput::Video(artifact))
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn execute_retake(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -2529,10 +2359,7 @@ impl Ltx25Plugin {
 
         let src_audio = decode_ltx25_audio_input(video_path, 0.0, None).ok();
         let (engine, out_sr) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Ltx25Session>())
-                .ok_or_else(|| ModelError::Execution("expected Ltx25Session on RunCtx".into()))?;
+            let sess = ctx.session_as_mut::<Ltx25Session>()?;
             (
                 Arc::clone(&sess.engine),
                 sess.vocoder.config().output_sampling_rate,
@@ -2788,7 +2615,7 @@ impl Ltx25Plugin {
         };
         ctx.progress(1, 1);
 
-        self.finalize_video_output(
+        strassen_model::output::emit_mp4(
             ctx,
             mp4_bytes,
             out_w,
@@ -2800,6 +2627,7 @@ impl Ltx25Plugin {
             req.seed,
             req.prompt.clone(),
             peak_vram_bytes,
+            strassen_model::output::FrameCountField::NumFrames,
         )
     }
 
@@ -3039,7 +2867,7 @@ impl Ltx25Plugin {
         )?;
         ctx.progress(1, 1);
 
-        self.finalize_video_output(
+        strassen_model::output::emit_mp4(
             ctx,
             mp4_bytes,
             dec_w,
@@ -3051,6 +2879,7 @@ impl Ltx25Plugin {
             req.seed,
             req.prompt.clone(),
             peak_vram_bytes,
+            strassen_model::output::FrameCountField::NumFrames,
         )
     }
 
@@ -3062,12 +2891,9 @@ impl Ltx25Plugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-        let (work_dir, cleanup) = resolve_work_dir(ctx)?;
-        let _cleanup_guard = TempDirCleanup(cleanup);
+        ctx.ensure_session::<Ltx25Session>(self)?;
+        let scratch = strassen_model::WorkDirGuard::new(ctx.work_dir())?;
+        let work_dir = scratch.path();
 
         // Enforce DFR detailing IC-LoRA upfront before allocating text or video tensors.
         let (detailing_lora_extra, detailing_ic_meta) = if let Some(extra) = ctx
@@ -3135,10 +2961,7 @@ impl Ltx25Plugin {
             sess_ic_lora_meta,
             sess_non_ic_loras,
         ) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Ltx25Session>())
-                .ok_or_else(|| ModelError::Execution("expected Ltx25Session on RunCtx".into()))?;
+            let sess = ctx.session_as_mut::<Ltx25Session>()?;
             (
                 Arc::clone(&sess.engine),
                 sess.instance_id,
@@ -3358,7 +3181,7 @@ impl Ltx25Plugin {
                 &text_tensor,
                 &text_mask,
                 attn_policy,
-                &work_dir,
+                work_dir,
                 multi_rank_driver.as_ref(),
             );
         }
@@ -3371,7 +3194,7 @@ impl Ltx25Plugin {
                 &text_tensor,
                 &text_mask,
                 attn_policy,
-                &work_dir,
+                work_dir,
                 multi_rank_driver.as_ref(),
             );
         }
@@ -3683,7 +3506,7 @@ impl Ltx25Plugin {
 
         ctx.set_stage("muxing");
         let mp4_bytes = mux_ltx25_mp4(
-            &work_dir,
+            work_dir,
             decoded_w,
             decoded_h,
             (fps_num, fps_den),
@@ -3693,7 +3516,7 @@ impl Ltx25Plugin {
         )?;
         ctx.progress(1, 1);
 
-        self.finalize_video_output(
+        strassen_model::output::emit_mp4(
             ctx,
             mp4_bytes,
             decoded_w,
@@ -3705,6 +3528,7 @@ impl Ltx25Plugin {
             req.seed,
             req.prompt,
             peak_vram_bytes,
+            strassen_model::output::FrameCountField::NumFrames,
         )
     }
 }
@@ -3764,11 +3588,7 @@ impl ModelPlugin for Ltx25Plugin {
             )));
         }
         let (normalized, explicit_dfr, explicit_duration) = normalize_wire_payload(payload)?;
-        if let Some(obj) = normalized.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(ep), k)?;
-            }
-        }
+        strassen_model::check_retired_fields(self.spec(), ep, &normalized)?;
         let req = if ep == "retake" {
             let inputs = Ltx25RetakeInputs::from_wire_value(normalized)?;
             consume_retake_inputs(inputs)?
@@ -3844,13 +3664,7 @@ impl ModelPlugin for Ltx25Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedLtx25Request>()
-            .map_err(|_| {
-                ModelError::InvalidInput("LTX-2.5 received mismatched prepared request type".into())
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
