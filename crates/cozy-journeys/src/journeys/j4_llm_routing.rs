@@ -108,7 +108,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
 
     // 3. `cozy/auto` node rendered with `--rewriter qwen4` vs `--no-enhance` using the SAME seed.
     let auto_yaml = format!(
-        "auto_shot:\n  kind: image\n  cozy/auto:\n    instructions: \"{RAW_PROMPT}\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n"
+        "auto_shot:\n  kind: image\n  cozy/auto:\n    prompt: \"{RAW_PROMPT}\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n"
     );
     runner.run_ok_stdin(
         "apply cozy/auto node",
@@ -208,7 +208,7 @@ pub async fn run(config: &HarnessConfig, runner: &CozyRunner) -> Result<Value, J
             "get",
             "auto_shot",
             "--prompt-context",
-            "instructions",
+            "prompt",
             "--prompt-source",
             "original",
             "--json",
@@ -274,19 +274,13 @@ fn extract_prompt_field(val: &Value) -> Option<String> {
 
 fn extract_submitted_prompt(run_full: &Value, take_meta: &Value) -> Option<String> {
     if let Some(input) = run_full.pointer("/request/input").and_then(Value::as_object) {
-        for key in ["instructions", "prompt", "positive_prompt", "summary"] {
+        for key in ["prompt", "positive_prompt"] {
             if let Some(v) = input.get(key).and_then(extract_prompt_field) {
                 return Some(v);
             }
         }
     }
-    for ptr in [
-        "/enhanced_prompt",
-        "/prompt",
-        "/instructions",
-        "/input/instructions",
-        "/input/prompt",
-    ] {
+    for ptr in ["/enhanced_prompt", "/prompt", "/input/prompt"] {
         if let Some(v) = take_meta.pointer(ptr).and_then(extract_prompt_field) {
             return Some(v);
         }

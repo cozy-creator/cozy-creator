@@ -116,11 +116,9 @@ impl fmt::Display for ModelModality {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptStyle {
-    /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"` or `"instructions"`).
+    /// Standard top-level string/prompt field named by `ModelSpec::prompt_field` (`"prompt"`).
     #[default]
     Field,
-    /// MiniMax-H3 structured timeline (`beats: [{ duration, description }]` + optional `soundscape`).
-    Beats,
     /// Model accepts no text prompt field (e.g. `relayvsr/upscale`).
     None,
 }
@@ -417,7 +415,7 @@ pub struct EvalItem {
     /// Whether this video item expects synchronized audio output (AV benchmark items).
     #[serde(default, skip_serializing_if = "is_false")]
     pub expect_audio: bool,
-    /// Optional separate soundscape/audio prompt cue (used by AV models with a `soundscape` field).
+    /// Optional separate soundscape/audio prompt cue (folded into single-field `prompt` as `overall_soundscape:` for MiniMax-H3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_prompt: Option<String>,
     /// Optional per-item deterministic seed override.
@@ -515,7 +513,7 @@ pub struct ModelSpec {
     /// How the text prompt is encoded into the request payload.
     #[serde(default)]
     pub prompt_style: PromptStyle,
-    /// Input JSON field name carrying the prompt (`"prompt"` or `"instructions"`).
+    /// Input JSON field name carrying the prompt (`"prompt"`, or empty for promptless models).
     #[serde(default = "default_prompt_field")]
     pub prompt_field: String,
     /// How reference media (`image` / `video`) is encoded into the request payload.
@@ -1133,16 +1131,14 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
     fibo2.notes = "Fibo 2.0 Dev 50-step CFG 5".to_owned();
 
     let mut ph3 = ModelSpec::standard("p-h3-image", "p-h3-image/generate");
-    ph3.prompt_field = "instructions".to_owned();
     ph3.megapixels_min = Some(1.0);
     ph3.megapixels_max = Some(16.0);
-    ph3.notes = "P-H3-Image 8-step; uses `instructions` field".to_owned();
+    ph3.notes = "P-H3-Image 8-step; uses `prompt` field".to_owned();
 
     let mut minimax = ModelSpec::standard("minimax-h3-image", "minimax-h3-image/generate");
-    minimax.prompt_field = "instructions".to_owned();
     minimax.megapixels_min = Some(4.0);
     minimax.megapixels_max = Some(20.0);
-    minimax.notes = "MiniMax-H3-Image 6-step; uses `instructions`, megapixels in [4, 20]".to_owned();
+    minimax.notes = "MiniMax-H3-Image 6-step; uses `prompt`, megapixels in [4, 20]".to_owned();
 
     let mut moss = ModelSpec::standard("moss-image", "moss-image/generate");
     moss.notes = "MOSS-Image; auto-loads chinoll/moss-image-edit LoRA when <ref1> is referenced"
@@ -1220,16 +1216,15 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
 
     // Primary Video / AV / World / VSR models (primary = true, modality = Video)
     let mut minimax_h3 = ModelSpec::video("minimax-h3", "minimax-h3/generate");
-    minimax_h3.prompt_style = PromptStyle::Beats;
-    minimax_h3.prompt_field = "beats".to_owned();
     minimax_h3.reference_style = ReferenceStyle::FirstFrame;
     minimax_h3.supports_audio = true;
+    minimax_h3.supports_duration_s = true;
     minimax_h3.default_duration_s = Some(5);
     minimax_h3
         .extra_inputs
         .insert("turbo".to_owned(), serde_json::json!(true));
     minimax_h3.notes =
-        "MiniMax-H3 native AV video generator; uses `beats` timeline + optional `soundscape` & `first_frame`"
+        "MiniMax-H3 native AV video generator; uses single-field `prompt` + `duration_s` & optional `first_frame`"
             .to_owned();
 
     let mut ltx25 = ModelSpec::video("ltx-2.5", "ltx-2.5/generate");
@@ -1261,7 +1256,6 @@ pub fn default_model_catalog() -> Vec<ModelSpec> {
             .to_owned();
 
     let mut orbit = ModelSpec::video("orbit", "orbit/orbit");
-    orbit.prompt_field = "instructions".to_owned();
     orbit.reference_style = ReferenceStyle::InlineReferences;
     orbit.requires_reference = true;
     orbit.supports_aspect_ratio = false;

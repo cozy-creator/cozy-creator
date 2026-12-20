@@ -454,7 +454,7 @@ fn default_catalog_and_benchmark_suite_match_cozy_specs() {
         .iter()
         .find(|m| m.name == "minimax-h3-image")
         .expect("minimax-h3-image in catalog");
-    assert_eq!(minimax.prompt_field, "instructions");
+    assert_eq!(minimax.prompt_field, "prompt");
     assert_eq!(minimax.megapixels_min, Some(4.0));
 
     for qwen_name in ["qwen-image-2", "qwen-image-2-turbo"] {
@@ -539,11 +539,11 @@ fn runner_enforces_isolated_project_builds_payloads_and_dry_runs() {
         .unwrap();
     let catalog = default_model_catalog();
 
-    // MiniMax uses `instructions` and clamps megapixels to >= 4; ReferenceIdentity keeps plain `<ref1>`
+    // MiniMax uses `prompt` and clamps megapixels to >= 4; ReferenceIdentity keeps plain `<ref1>`
     let minimax = catalog.iter().find(|m| m.name == "minimax-h3-image").unwrap();
     let payload = build_request_payload(minimax, ref_item, dir.path(), 42, Some(1.0)).unwrap();
-    assert!(payload.get("instructions").is_some());
-    assert!(payload.get("prompt").is_none());
+    assert!(payload.get("prompt").is_some());
+    assert!(payload.get("instructions").is_none());
     assert_eq!(payload["megapixels"], json!(4.0));
     assert_eq!(payload["references"][0]["name"], json!("ref1"));
     assert!(payload["references"][0].get("role").is_none());
@@ -2462,10 +2462,17 @@ fn catalog_matches_api_builtin_schemas_for_all_image_and_video_models() {
     assert!(p_hy3.get("megapixels").is_none());
 
     let minimax_h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
-    assert_eq!(minimax_h3.prompt_style, PromptStyle::Beats);
+    assert_eq!(minimax_h3.prompt_style, PromptStyle::Field);
+    assert_eq!(minimax_h3.prompt_field, "prompt");
+    assert!(minimax_h3.supports_duration_s);
     let p_h3 = build_request_payload(minimax_h3, t2v_item, tmp.path(), 42, None).unwrap();
-    assert!(p_h3["beats"].is_array());
-    assert!(p_h3["soundscape"].is_string());
+    let h3_prompt = p_h3["prompt"].as_str().expect("minimax-h3 prompt string");
+    assert!(h3_prompt.contains(&t2v_item.prompt));
+    assert!(h3_prompt.contains("overall_soundscape: Crisp liquid pouring and fizzy bubbles."));
+    assert_eq!(p_h3["duration_s"], json!(5));
+    for retired in ["beats", "summary", "soundscape", "music", "instructions"] {
+        assert!(p_h3.get(retired).is_none(), "minimax-h3 must not emit retired `{retired}`: {p_h3}");
+    }
 
     let relayvsr = catalog.iter().find(|m| m.name == "relayvsr").unwrap();
     assert_eq!(relayvsr.prompt_style, PromptStyle::None);
@@ -2893,12 +2900,13 @@ fn orbit_payload_always_binds_ref1_and_references() {
     assert!(!i2v_no_tag.prompt.contains("<ref1>"));
     let p1 = build_request_payload(orbit, i2v_no_tag, dir.path(), 42, None).unwrap();
     assert!(
-        p1["instructions"]
+        p1["prompt"]
             .as_str()
             .unwrap()
             .starts_with("<ref1> "),
-        "orbit payload must bind `<ref1>` in instructions, got: {p1}"
+        "orbit payload must bind `<ref1>` in prompt, got: {p1}"
     );
+    assert!(p1.get("instructions").is_none());
     assert_eq!(p1["references"][0]["name"], json!("ref1"));
 
     // Item whose prompt already contains `<ref1>` must not duplicate it
@@ -2908,8 +2916,9 @@ fn orbit_payload_always_binds_ref1_and_references() {
         .find(|i| i.id == "test_video_i2v_tag")
         .unwrap();
     let p2 = build_request_payload(orbit, i2v_with_tag, dir.path(), 42, None).unwrap();
-    assert!(p2["instructions"].as_str().unwrap().contains("<ref1>"));
-    assert!(!p2["instructions"].as_str().unwrap().starts_with("<ref1> "));
+    assert!(p2["prompt"].as_str().unwrap().contains("<ref1>"));
+    assert!(!p2["prompt"].as_str().unwrap().starts_with("<ref1> "));
+    assert!(p2.get("instructions").is_none());
     assert_eq!(p2["references"][0]["name"], json!("ref1"));
 }
 

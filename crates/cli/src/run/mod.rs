@@ -574,7 +574,7 @@ async fn request(ctx: &Context, args: &RunArgs, target: String, code: Option<Loc
 /// - A reference item whose `file`/`image` names an attached `--file NAME=PATH` key is rewritten
 ///   to that attached file's `sha256:<hex>` digest.
 /// - A dotted `--file field.path=PATH` (including numeric array indices such as
-///   `instructions.references.0.file`) merges its digest into the matching inline JSON object
+///   `prompt.references.0.file`) merges its digest into the matching inline JSON object
 ///   instead of being wiped out by `key:=<json>`.
 fn apply_inline_file_bindings(
     terms: &mut [String],
@@ -1061,9 +1061,9 @@ mod tests {
         let digest = format!("sha256:{}", "a".repeat(64));
         let resolve = |p: &str| (p == "inputs/a1.webp").then(|| digest.clone());
 
-        // 1. `--file a1=inputs/a1.webp` rewrites `"file":"a1"` inside inline `instructions:=...`.
+        // 1. `--file a1=inputs/a1.webp` rewrites `"file":"a1"` inside inline `prompt:=...`.
         let mut terms = vec![
-            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.to_owned(),
+            r#"prompt:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"a1","role":"edit"}]}"#.to_owned(),
         ];
         let mut input = None;
         let mut files = vec![FileTerm::parse("a1=inputs/a1.webp")];
@@ -1074,11 +1074,11 @@ mod tests {
         assert_eq!(parsed["references"][0]["role"], "edit");
         assert!(files.is_empty(), "consumed named file should not produce duplicate FileTerm");
 
-        // 2. `--file instructions.references.0.file=inputs/a1.webp` merges into inline JSON without wiping sibling fields.
+        // 2. `--file prompt.references.0.file=inputs/a1.webp` merges into inline JSON without wiping sibling fields.
         let mut terms = vec![
-            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","role":"edit"}]}"#.to_owned(),
+            r#"prompt:={"text":"edit <a1>","references":[{"key":"a1","type":"image","role":"edit"}]}"#.to_owned(),
         ];
-        let mut files = vec![FileTerm::parse("instructions.references.0.file=inputs/a1.webp")];
+        let mut files = vec![FileTerm::parse("prompt.references.0.file=inputs/a1.webp")];
         apply_inline_file_bindings(&mut terms, &mut input, &mut files, resolve).unwrap();
         let (_, json_str) = split_structured_term(&terms[0]).unwrap();
         let parsed: Value = serde_json::from_str(json_str).unwrap();
@@ -1090,7 +1090,7 @@ mod tests {
 
         // 3. Unrelated `--file` (missing local file) stays unconsumed so Calcifer refuses cleanly.
         let mut terms = vec![
-            r#"instructions:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"wrong","role":"edit"}]}"#.to_owned(),
+            r#"prompt:={"text":"edit <a1>","references":[{"key":"a1","type":"image","file":"wrong","role":"edit"}]}"#.to_owned(),
         ];
         let mut files = vec![FileTerm::parse("a1=inputs/missing.webp")];
         apply_inline_file_bindings(&mut terms, &mut input, &mut files, resolve).unwrap();

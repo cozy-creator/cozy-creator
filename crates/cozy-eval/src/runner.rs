@@ -291,22 +291,16 @@ pub fn build_request_payload(
     match spec.prompt_style {
         PromptStyle::Field => {
             if !spec.prompt_field.is_empty() {
-                payload.insert(spec.prompt_field.clone(), Value::String(item.prompt.clone()));
-            }
-        }
-        PromptStyle::Beats => {
-            let beat_dur = effective_duration.clamp(1, 15);
-            payload.insert(
-                "beats".to_owned(),
-                json!([{
-                    "duration": beat_dur,
-                    "description": item.prompt,
-                }]),
-            );
-            if let Some(ref soundscape) = item.audio_prompt
-                && !soundscape.trim().is_empty()
-            {
-                payload.insert("soundscape".to_owned(), Value::String(soundscape.clone()));
+                let mut prompt_text = item.prompt.clone();
+                if spec.target.starts_with("minimax-h3/")
+                    && let Some(ref soundscape) = item.audio_prompt
+                    && !soundscape.trim().is_empty()
+                    && !prompt_text.to_ascii_lowercase().contains("overall_soundscape:")
+                {
+                    prompt_text.push_str("\noverall_soundscape: ");
+                    prompt_text.push_str(soundscape.trim());
+                }
+                payload.insert(spec.prompt_field.clone(), Value::String(prompt_text));
             }
         }
         PromptStyle::None => {}
@@ -315,7 +309,12 @@ pub fn build_request_payload(
     payload.insert("seed".to_owned(), json!(seed));
 
     if spec.supports_duration_s {
-        payload.insert("duration_s".to_owned(), json!(effective_duration));
+        let dur = if spec.target.starts_with("minimax-h3/") {
+            effective_duration.clamp(5, 15)
+        } else {
+            effective_duration
+        };
+        payload.insert("duration_s".to_owned(), json!(dur));
     }
 
     if spec.supports_aspect_ratio
@@ -390,7 +389,7 @@ pub fn build_request_payload(
             if let Some(ref_rel) = item.reference_path() {
                 let abs_str = resolve_media_path(ref_rel, datasets_dir);
                 payload.insert("first_frame".to_owned(), Value::String(abs_str.clone()));
-                if spec.prompt_style == PromptStyle::Beats && item.prompt.contains("<ref1>") {
+                if spec.target.starts_with("minimax-h3/") && item.prompt.contains("<ref1>") {
                     payload.insert(
                         "references".to_owned(),
                         json!([{ "name": "ref1", "image": abs_str }]),

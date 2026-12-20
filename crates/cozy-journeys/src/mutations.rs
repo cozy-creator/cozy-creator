@@ -574,7 +574,7 @@ pub fn eval_m04() -> MutationCaseResult {
             let baseline_run = json!({
                 "request": {
                     "input": {
-                        "instructions": {
+                        "prompt": {
                             "text": "Apply style from <style.1> onto subject <base.1>",
                             "references": [
                                 { "key": "base.1", "type": "image", "role": "edit", "file": format!("sha256:{sha_subject}") },
@@ -596,7 +596,7 @@ pub fn eval_m04() -> MutationCaseResult {
             let swapped_run = json!({
                 "request": {
                     "input": {
-                        "instructions": {
+                        "prompt": {
                             "text": "Apply style from <style.1> onto subject <base.1>",
                             "references": [
                                 { "key": "base.1", "type": "image", "role": "edit", "file": format!("sha256:{sha_style}") },
@@ -640,7 +640,7 @@ pub fn eval_m05() -> MutationCaseResult {
             let baseline_obs = InputContractObservation {
                 tool: "flux.3-klein/image".into(),
                 advertised_inputs: vec![
-                    "instructions".into(),
+                    "prompt".into(),
                     "aspect_ratio".into(),
                     "megapixels".into(),
                     "turbo".into(),

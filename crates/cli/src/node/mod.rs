@@ -30,8 +30,8 @@ mod yaml;
 const GET: &str = "Examples
   cozy get                     one line per node
   cozy get shot_1 shot_2       each node's every field, as a file apply takes
-  cozy get shot_1 --prompt-context summary   inspect the saved rewrite input without running a model
-  cozy get shot_1 --prompt-context beats.0.description --full --json   exact messages for a beat
+  cozy get shot_1 --prompt-context prompt   inspect the saved rewrite input without running a model
+  cozy get shot_1 --prompt-context prompt --full --json   exact messages for the prompt
   cozy get shot_1 --takes      every take, not only the approved, the newest and what's going
   cozy get shot_1.12           take 12 of it
   cozy get shot_1.12 --full --json   include its saved fields and output digests
@@ -47,7 +47,7 @@ const EXPLAIN: &str = "Examples
   cozy explain                          what a file holds, and the tools a node can be
   cozy explain video                    a video node, and the tools that make one
   cozy explain minimax-h3/generate      a tool's block: each field, model slot and loras
-  cozy explain minimax-h3/generate.beats
+  cozy explain minimax-h3/generate.prompt
   cozy explain --schema > cozy.json     JSON Schema 2020-12 for any validator or editor";
 
 /// List nodes, or print named nodes whole as a file.
@@ -1428,7 +1428,7 @@ fn conflicts(applied: &Applied, file: &Path) {
     }
 }
 
-/// `conflict: shot_2.beats.0.duration: yours 6, the page's 8 since its rev 3e1f0a9c`.
+/// `conflict: shot_2.duration_s: yours 6, the page's 8 since its rev 3e1f0a9c`.
 fn conflict_line(conflict: &node::Conflict) -> String {
     format!("conflict: {}: yours {}, {}'s {} since its rev {}", conflict.path, inline(&conflict.yours), conflict.by, inline(&conflict.theirs), conflict.rev)
 }
@@ -1709,16 +1709,16 @@ mod tests {
             args: Get,
         }
 
-        let plain = GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary"]).unwrap();
+        let plain = GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "prompt"]).unwrap();
         assert_eq!(plain.args.names, vec!["shot_1"]);
-        assert_eq!(plain.args.prompt_context.as_deref(), Some("summary"));
+        assert_eq!(plain.args.prompt_context.as_deref(), Some("prompt"));
         assert_eq!(plain.args.prompt_source, None);
 
         let orig = GetCmd::try_parse_from([
             "get",
             "shot_1",
             "--prompt-context",
-            "instructions",
+            "prompt",
             "--prompt-source",
             "original",
         ])
@@ -1726,13 +1726,13 @@ mod tests {
         assert_eq!(orig.args.prompt_source.as_deref(), Some("original"));
 
         // --prompt-context requires NAME and conflicts with --takes and --all.
-        assert!(GetCmd::try_parse_from(["get", "--prompt-context", "summary"]).is_err());
+        assert!(GetCmd::try_parse_from(["get", "--prompt-context", "prompt"]).is_err());
         assert!(
-            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--takes"])
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "prompt", "--takes"])
                 .is_err()
         );
         assert!(
-            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "summary", "--all"])
+            GetCmd::try_parse_from(["get", "shot_1", "--prompt-context", "prompt", "--all"])
                 .is_err()
         );
         // --prompt-source requires --prompt-context and accepts only original or enhanced.
@@ -1742,7 +1742,7 @@ mod tests {
                 "get",
                 "shot_1",
                 "--prompt-context",
-                "summary",
+                "prompt",
                 "--prompt-source",
                 "active",
             ])
@@ -1777,13 +1777,13 @@ mod tests {
             "supports_negative": true,
             "request": {
                 "tool": "sdxl/image",
-                "field": "instructions",
+                "field": "prompt",
                 "prompt": "A fox in snow",
                 "mode": "auto",
                 "supports_negative": true
             },
             "messages": {
-                "system": "System instructions",
+                "system": "System prompt",
                 "user": "A fox in snow"
             }
         });
@@ -1795,7 +1795,7 @@ mod tests {
             let (reader, mut writer) = io::pipe().unwrap();
             drop(reader);
             assert_eq!(
-                write_prompt_context(&ctx, &payload, "still", "instructions", None, &mut writer)
+                write_prompt_context(&ctx, &payload, "still", "prompt", None, &mut writer)
                     .unwrap(),
                 ExitCode::SUCCESS
             );
@@ -1807,7 +1807,7 @@ mod tests {
                     &ctx,
                     &payload,
                     "still",
-                    "instructions",
+                    "prompt",
                     Some("original"),
                     &mut buffered
                 )
@@ -1821,7 +1821,7 @@ mod tests {
                     &ctx,
                     &payload,
                     "still",
-                    "instructions",
+                    "prompt",
                     None,
                     &mut full_device
                 )
@@ -1836,7 +1836,7 @@ mod tests {
                     &ctx,
                     &payload,
                     "still",
-                    "instructions",
+                    "prompt",
                     Some("original"),
                     &mut bytes
                 )

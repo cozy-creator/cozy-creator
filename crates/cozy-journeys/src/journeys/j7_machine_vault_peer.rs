@@ -683,7 +683,7 @@ pub async fn run_j7b(config: &HarnessConfig, runner: &CozyRunner) -> Result<Valu
 
     // Immediate post-swap real GPU render smoke check.
     let smoke_yaml = format!(
-        "post_swap:\n  kind: image\n  {}:\n    instructions: \"A brushed titanium pocket watch resting on dark slate, clean macro studio lighting\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n    seed: 707\n",
+        "post_swap:\n  kind: image\n  {}:\n    prompt: \"A brushed titanium pocket watch resting on dark slate, clean macro studio lighting\"\n    aspect_ratio: \"1:1\"\n    megapixels: 1\n    turbo: true\n    seed: 707\n",
         config.image_tool
     );
     runner.run_ok_stdin(

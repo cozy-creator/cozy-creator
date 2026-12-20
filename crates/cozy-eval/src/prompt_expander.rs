@@ -861,96 +861,6 @@ pub fn parse_split_rewrite_output(
     (pos, neg_opt)
 }
 
-/// Split a rewritten MiniMax-H3 prompt into `(visual_description, soundscape, music)` so the
-/// `beats`, `soundscape`, and `music` fields of `minimax-h3/generate` are populated cleanly.
-pub fn parse_minimax_h3_rewritten_prompt(rewritten: &str) -> (String, Option<String>, Option<String>) {
-    let mut visual_lines = Vec::new();
-    let mut soundscape_lines = Vec::new();
-    let mut music_lines = Vec::new();
-
-    #[derive(Clone, Copy)]
-    enum Section {
-        Visual,
-        Soundscape,
-        Music,
-    }
-    let mut section = Section::Visual;
-
-    for line in rewritten.lines() {
-        let trimmed = line.trim();
-        let lower = trimmed
-            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '`' | '#' | ' ') || c.is_ascii_digit() || c == '.')
-            .to_ascii_lowercase();
-
-        if let Some(rest) = strip_section_header(trimmed, &lower, "overall_soundscape:") {
-            section = Section::Soundscape;
-            if !rest.is_empty() {
-                soundscape_lines.push(rest);
-            }
-            continue;
-        }
-        if let Some(rest) = strip_section_header(trimmed, &lower, "non_diegetic_music:") {
-            section = Section::Music;
-            if !rest.is_empty() {
-                music_lines.push(rest);
-            }
-            continue;
-        }
-
-        match section {
-            Section::Visual => visual_lines.push(line),
-            Section::Soundscape => {
-                if !trimmed.is_empty() {
-                    soundscape_lines.push(trimmed.to_owned());
-                }
-            }
-            Section::Music => {
-                if !trimmed.is_empty() {
-                    music_lines.push(trimmed.to_owned());
-                }
-            }
-        }
-    }
-
-    let visual = visual_lines.join("\n").trim().to_owned();
-    let soundscape = {
-        let joined = soundscape_lines.join(" ").trim().to_owned();
-        if joined.is_empty() || joined.eq_ignore_ascii_case("n/a") {
-            None
-        } else {
-            Some(joined)
-        }
-    };
-    let music = {
-        let joined = music_lines.join(" ").trim().to_owned();
-        if joined.is_empty() || joined.eq_ignore_ascii_case("n/a") {
-            None
-        } else {
-            Some(joined)
-        }
-    };
-    let final_visual = if visual.is_empty() {
-        rewritten.trim().to_owned()
-    } else {
-        visual
-    };
-    (final_visual, soundscape, music)
-}
-
-fn strip_section_header(raw: &str, lower_trimmed: &str, header: &str) -> Option<String> {
-    if !lower_trimmed.starts_with(header) {
-        return None;
-    }
-    let idx = raw.to_ascii_lowercase().find(header)?;
-    let rest = raw[idx + header.len()..]
-        .trim()
-        .trim_start_matches('`')
-        .trim_start_matches('—')
-        .trim_start_matches('-')
-        .trim();
-    Some(rest.to_owned())
-}
-
 // ============================================================================
 // 3. Automated Prompt Contract Checks
 // ============================================================================
@@ -1062,15 +972,23 @@ pub fn check_prompt_contracts(
             (Some("dialect-noobai".to_owned()), Some(ok))
         }
         "minimax-h3" if has_refs => {
-            let ok = lower.contains("subject_definitions:")
-                && lower.contains("summary:")
-                && lower.contains("retention_analysis:")
-                && lower.contains("detailed_description:")
-                && lower.contains("overall_soundscape:");
+            let has_section = |name: &str| {
+                lower.contains(&format!("{name}:")) || lower.contains(&format!("[{name}]"))
+            };
+            let ok = has_section("subject_definitions")
+                && has_section("summary")
+                && has_section("retention_analysis")
+                && (has_section("detailed_description")
+                    || has_section("integrated_multimodal_description"))
+                && has_section("overall_soundscape");
             (Some("minimax-h3-ref2va".to_owned()), Some(ok))
         }
         "minimax-h3" => {
-            let ok = lower.contains("[shot 1]") && lower.contains("overall_soundscape:");
+            let ok = (lower.contains("[shot 1]")
+                || lower.contains("[summary]")
+                || lower.contains("summary:"))
+                && (lower.contains("overall_soundscape:")
+                    || lower.contains("[overall_soundscape]"));
             (Some("minimax-h3-t2va".to_owned()), Some(ok))
         }
         _ => (None, None),
@@ -1811,18 +1729,12 @@ pub fn build_calcifer_rewrite_request_body(req: &RewriteCallRequest) -> Value {
     })
 }
 
-/// Return the primary box prompt field name for `spec` (`"summary"` for Beats, otherwise
-/// `spec.prompt_field` or `"prompt"`).
+/// Return the primary box prompt field name for `spec` (`spec.prompt_field` or `"prompt"`).
 pub fn resolve_prompt_field_for_box(spec: &ModelSpec) -> &str {
-    match spec.prompt_style {
-        PromptStyle::Beats => "summary",
-        PromptStyle::Field | PromptStyle::None => {
-            if spec.prompt_field.trim().is_empty() {
-                "prompt"
-            } else {
-                spec.prompt_field.trim()
-            }
-        }
+    if spec.prompt_field.trim().is_empty() {
+        "prompt"
+    } else {
+        spec.prompt_field.trim()
     }
 }
 
@@ -1882,7 +1794,7 @@ pub fn normalize_raw_prompt_for_model(spec: &ModelSpec, item: &PromptExpanderIte
             crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, false, false)
         }
         ReferenceStyle::FirstFrame => {
-            if spec.prompt_style == PromptStyle::Beats {
+            if spec.target.starts_with("minimax-h3/") {
                 crate::runner::bind_reference_tags(&item.draft_prompt, ref_count, false, false)
             } else {
                 item.draft_prompt.clone()
@@ -1923,7 +1835,7 @@ fn parse_lora_field_value(raw: &str) -> (Option<String>, Value) {
 /// Construct `NewAsset::fields` for an Arm 3 Calcifer project box (`pe_arm3`) so Calcifer's real
 /// `binder.rs` resolves the Original draft prompt + `enhanced[model_key]` (with `<ref1>` /
 /// `<edit:ref1>` bound to project asset `ref1`), `negative_prompt`, disabled official PE flag,
-/// model overrides, `pictures` / `first_frame` slots, and MiniMax-H3 structured `beats` fields.
+/// model overrides, `pictures` / `first_frame` slots, and single-field `prompt` + `duration_s`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_calcifer_arm3_box_fields(
     spec: &ModelSpec,
@@ -1974,30 +1886,6 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
                 Value::String(raw_prompt_for_box.to_owned()),
             );
         }
-        PromptStyle::Beats => {
-            fields.insert(
-                "summary".to_owned(),
-                Value::String(raw_prompt_for_box.to_owned()),
-            );
-            let (_visual, soundscape, music) = parse_minimax_h3_rewritten_prompt(rewritten_prompt);
-            let beat_dur = effective_duration.clamp(1, 15);
-            // Keep `beats[0].description` empty because `enhanced[model_key].prompt` overrides
-            // `summary` (the primary prompt field in `binder.rs`) with the full rewritten script,
-            // preventing `minimax_h3_app.rs` from duplicating `[Shot 1]` or 6-section headers.
-            fields.insert(
-                "beats".to_owned(),
-                json!([{
-                    "duration": beat_dur,
-                    "description": "",
-                }]),
-            );
-            if let Some(sc) = soundscape {
-                fields.insert("soundscape".to_owned(), Value::String(sc));
-            }
-            if let Some(m) = music {
-                fields.insert("music".to_owned(), Value::String(m));
-            }
-        }
         PromptStyle::None => {}
     }
 
@@ -2025,7 +1913,12 @@ pub fn build_calcifer_arm3_box_fields_with_ref_names(
 
     fields.insert("seed".to_owned(), json!(seed));
     if spec.supports_duration_s {
-        fields.insert("duration_s".to_owned(), json!(effective_duration));
+        let dur = if spec.target.starts_with("minimax-h3/") {
+            effective_duration.clamp(5, 15)
+        } else {
+            effective_duration
+        };
+        fields.insert("duration_s".to_owned(), json!(dur));
     }
     if spec.supports_aspect_ratio
         && let Some(ar) = item.aspect_ratio.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -2463,16 +2356,17 @@ pub fn verify_calcifer_bound_call(
                     spec.target
                 ));
             }
-            if spec.prompt_style == PromptStyle::Beats
-                && !has_bound_prompt_ref(
-                    call_val.get("summary"),
+            if spec.target.starts_with("minimax-h3/") {
+                let prompt_field = resolve_prompt_field_for_box(spec);
+                if !has_bound_prompt_ref(
+                    call_val.get(prompt_field),
                     item.track == EvalTrack::ImageEdit,
-                )
-            {
-                return Err(format!(
-                    "expected `summary.references` bound to `sha256:...` for `{}`",
-                    spec.target
-                ));
+                ) {
+                    return Err(format!(
+                        "expected `{prompt_field}.references` bound to `sha256:...` for `{}`",
+                        spec.target
+                    ));
+                }
             }
         }
         ReferenceStyle::InlineReferences => {
@@ -4985,14 +4879,14 @@ pub struct PromptExpanderScorers<'a> {
 }
 
 /// Build the target-model request JSON payload for a specific `(model, item, arm)` with
-/// MiniMax-H3 soundscape/music routing and optional `negative_prompt` injection for tools that
-/// support it. Prompt-enhancer selection (`--no-enhance`, `--rewriter native`, `--rewriter qwen4`)
-/// is passed via Calcifer CLI/API flags rather than retired model-side payload fields.
+/// optional `negative_prompt` injection for tools that support it. Prompt-enhancer selection
+/// (`--no-enhance`, `--rewriter native`, `--rewriter qwen4`) is passed via Calcifer CLI/API flags
+/// rather than retired model-side payload fields.
 #[allow(clippy::too_many_arguments)]
 pub fn build_arm_request_payload_with_negative(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
-    arm: PromptExpanderArm,
+    _arm: PromptExpanderArm,
     active_prompt: &str,
     negative_prompt: Option<&str>,
     datasets_dir: &Path,
@@ -5002,16 +4896,6 @@ pub fn build_arm_request_payload_with_negative(
     let mut eval_item = item.to_eval_item(Some(active_prompt));
     eval_item.seed = Some(seed);
 
-    let mut music_override: Option<String> = None;
-    if spec.prompt_style == PromptStyle::Beats && arm == PromptExpanderArm::UniversalQwen4 {
-        let (visual, soundscape, music) = parse_minimax_h3_rewritten_prompt(active_prompt);
-        eval_item.prompt = visual;
-        if let Some(sc) = soundscape {
-            eval_item.audio_prompt = Some(sc);
-        }
-        music_override = music;
-    }
-
     let mut payload = build_request_payload(
         spec,
         &eval_item,
@@ -5020,22 +4904,17 @@ pub fn build_arm_request_payload_with_negative(
         megapixels_override,
     )?;
 
-    if let Some(obj) = payload.as_object_mut() {
-        if let Some(neg) = negative_prompt.map(str::trim).filter(|s| !s.is_empty())
-            && supports_negative_for_tool(&spec.target)
-        {
-            obj.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
-        }
-        if let Some(music) = music_override {
-            obj.insert("music".to_owned(), Value::String(music));
-        }
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(neg) = negative_prompt.map(str::trim).filter(|s| !s.is_empty())
+        && supports_negative_for_tool(&spec.target)
+    {
+        obj.insert("negative_prompt".to_owned(), Value::String(neg.to_owned()));
     }
 
     Ok(payload)
 }
 
-/// Build the target-model request JSON payload for a specific `(model, item, arm)` with exact PE
-/// flag enforcement (`prompt_upsampling` / `magic_prompt`) and MiniMax-H3 soundscape/music routing.
+/// Build the target-model request JSON payload for a specific `(model, item, arm)`.
 pub fn build_arm_request_payload(
     spec: &ModelSpec,
     item: &PromptExpanderItem,
@@ -8122,21 +8001,6 @@ mod tests {
     }
 
     #[test]
-    fn minimax_h3_rewritten_prompt_splits_soundscape_and_music() {
-        let text = "[Shot 1] Wide tracking shot of a steam train crossing a stone viaduct.\n\
-                    overall_soundscape: Rhythmic steam chugging, echoing metallic clatter, distant whistle.\n\
-                    non_diegetic_music: Subtle swelling cello ostinato.";
-        let (visual, sc, music) = parse_minimax_h3_rewritten_prompt(text);
-        assert!(visual.contains("[Shot 1]"));
-        assert!(!visual.contains("overall_soundscape"));
-        assert_eq!(
-            sc.as_deref(),
-            Some("Rhythmic steam chugging, echoing metallic clatter, distant whistle.")
-        );
-        assert_eq!(music.as_deref(), Some("Subtle swelling cello ostinato."));
-    }
-
-    #[test]
     fn extract_cozy_run_result_prompt_and_calcifer_sse_parse_cleanly() {
         let ndjson = "{\"type\":\"run.log\",\"text\":\"expanding...\"}\n\
                       {\"type\":\"run.completed\",\"run\":{\"status\":\"completed\",\"result\":{\"prompt\":\"A richly expanded cinematic scene.\"}}}\n";
@@ -8292,7 +8156,7 @@ mod tests {
             json!([{ "name": "ref1", "image": "<ref1>" }])
         );
 
-        // 6. `minimax-h3` splits visual / soundscape / music + sets `first_frame: "<ref1>"`
+        // 6. `minimax-h3` uses single-field `prompt` + `duration_s` + `first_frame: "<ref1>"`
         let h3 = catalog.iter().find(|m| m.name == "minimax-h3").unwrap();
         let ref_video_item = corpus
             .items
@@ -8310,15 +8174,17 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(h3_fields["summary"], json!(ref_video_item.draft_prompt));
+        assert_eq!(h3_fields["prompt"], json!(ref_video_item.draft_prompt));
         assert_eq!(
             h3_fields["enhanced"]["minimax-h3/generate"]["prompt"],
             json!("[Shot 1] <ref1> walks along cliff.\noverall_soundscape: Ocean waves\nnon_diegetic_music: Strings")
         );
-        assert_eq!(h3_fields["beats"][0]["description"], json!(""));
-        assert_eq!(h3_fields["beats"][0]["duration"], json!(5));
-        assert_eq!(h3_fields["soundscape"], json!("Ocean waves"));
-        assert_eq!(h3_fields["music"], json!("Strings"));
+        assert_eq!(h3_fields["duration_s"], json!(5));
+        assert!(h3_fields.get("summary").is_none());
+        assert!(h3_fields.get("beats").is_none());
+        assert!(h3_fields.get("soundscape").is_none());
+        assert!(h3_fields.get("music").is_none());
+        assert!(h3_fields.get("instructions").is_none());
         assert_eq!(h3_fields["first_frame"], json!("<ref1>"));
 
         // 7. Lockfile discovery & URL percent-encoding / bearer-token resolution
