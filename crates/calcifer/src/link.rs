@@ -251,6 +251,11 @@ impl Link {
         Ok(self.machine.evict().await?)
     }
 
+    /// Deterministically replays the active boot of `Engine::NodeScheduler`'s WAL (`GET /v1/scheduler/replay`).
+    pub(crate) async fn scheduler_replay(&self, from_seq: Option<u64>) -> Result<v1::SchedulerReplayReport, LinkError> {
+        Ok(self.machine.scheduler_replay(from_seq).await?)
+    }
+
     pub(crate) async fn remove_model(&self, asked: &v1::RemoveModel) -> Result<v1::RemovedModel, LinkError> {
         Ok(self.machine.remove_model(asked).await?)
     }

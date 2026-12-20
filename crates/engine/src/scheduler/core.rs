@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 
 use api::estimate::{GpuPlanState, Job as PlanJob, PlanQueueJob, PlanTopology, Scaling, min_tokens_for_width, plan_queue, sanitize_ulysses_degrees};
 use executor_api::{AttemptId, JobId, PhysicalGpuId, ResidencyTier, StagePhase};
+use serde::{Deserialize, Serialize};
 
 use super::preempt::PreemptRound;
 use super::types::{CommKey, CommState, Command, Event, GpuDeviceInfo, GpuState, GpuStatusOverlay, JobPriority, JobSpec, PairwiseTopology, Tick};
@@ -19,7 +20,7 @@ const DEFAULT_YIELD_ETA_MS: u64 = 1_500;
 const SHARED_INTERACTIVE_MIN_GPU_BYTES: u64 = 44 << 30;
 const SHARED_INTERACTIVE_MIN_AVAIL_BYTES: u64 = 24 << 30;
 
-#[derive(Clone, Debug, Default, Hash)]
+#[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub(super) struct GpuRecord {
     pub(super) ordinal: u32, pub(super) total_vram: u64, pub(super) state: GpuState, pub(super) incarnation: u64, pub(super) registered: bool,
     pub(super) step_yield: bool, pub(super) nccl_version: i32, pub(super) reported: bool, pub(super) nvml_free: u64, pub(super) reclaimable: u64,
@@ -31,13 +32,13 @@ impl GpuRecord {
     pub(super) fn avail_vram(&self) -> u64 { if self.reported { self.nvml_free.saturating_add(self.reclaimable) } else { self.total_vram } }
     pub(super) fn is_live(&self) -> bool { self.registered && !matches!(self.state, GpuState::Out { .. }) }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct NotYieldableGuard { pub(super) until: Option<Tick> }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DispatchMode { Exclusive, Borrowed { victim_job_id: JobId }, Tier1Coresident }
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub(super) struct QueuedEntry { pub(super) spec: JobSpec, pub(super) skips: usize }
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 pub(super) struct RunningJob {
     pub(super) attempt_id: AttemptId, pub(super) priority: JobPriority, pub(super) gang_gpus: Vec<PhysicalGpuId>,
     pub(super) comm: Option<(u64, u64)>, pub(super) per_rank_host_ram_bytes: u64,
@@ -50,16 +51,29 @@ impl RunningJob {
         match self.not_yieldable { None => false, Some(NotYieldableGuard { until: Some(t) }) => at < t, Some(NotYieldableGuard { until: None }) => true }
     }
 }
-#[derive(Clone, Debug, Hash)]
+#[derive(Clone, Debug, Hash, Serialize, Deserialize)]
 struct PendingCommInit { key: CommKey, job_id: JobId }
 
+mod btreemap_entries {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+    pub(super) fn serialize<K: Serialize, V: Serialize, S: Serializer>(map: &BTreeMap<K, V>, s: S) -> Result<S::Ok, S::Error> {
+        let entries: Vec<(&K, &V)> = map.iter().collect();
+        entries.serialize(s)
+    }
+    pub(super) fn deserialize<'de, K: Ord + Deserialize<'de>, V: Deserialize<'de>, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<K, V>, D::Error> {
+        Ok(Vec::<(K, V)>::deserialize(d)?.into_iter().collect())
+    }
+}
+
 /// Pure deterministic `Engine::NodeScheduler` state machine (`cl-1443`, `cl-1444`, `cl-1445`).
-#[derive(Clone, Debug, Default, Hash)]
+#[derive(Clone, Debug, Default, Hash, Serialize, Deserialize)]
 pub struct Core {
     pub topology: PairwiseTopology, pub host_budget_limit_bytes: u64,
     pub(super) gpus: BTreeMap<PhysicalGpuId, GpuRecord>, pub(super) queued: BTreeMap<JobId, QueuedEntry>, pub(super) running: BTreeMap<JobId, RunningJob>,
-    pub(super) comms: BTreeMap<CommKey, CommState>, pub(super) active_comm_init: Option<CommKey>, pending_comm_inits: VecDeque<PendingCommInit>,
-    aborting_ranks: BTreeMap<CommKey, (u64, u64, BTreeSet<PhysicalGpuId>)>,
+    #[serde(with = "btreemap_entries")] pub(super) comms: BTreeMap<CommKey, CommState>,
+    pub(super) active_comm_init: Option<CommKey>, pending_comm_inits: VecDeque<PendingCommInit>,
+    #[serde(with = "btreemap_entries")] aborting_ranks: BTreeMap<CommKey, (u64, u64, BTreeSet<PhysicalGpuId>)>,
     host_ram_by_job: BTreeMap<JobId, u64>, shared_slabs: BTreeMap<String, (u64, BTreeSet<JobId>)>,
     gpu_attached_slabs: BTreeMap<PhysicalGpuId, BTreeMap<String, usize>>,
     next_comm_id: u64, next_comm_generation: u64, next_attempt_id: u64,

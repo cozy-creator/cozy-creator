@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use executor_api::{AttemptId, GangControlStamp, JobId, PhysicalGpuId, StagePhase};
+use serde::{Deserialize, Serialize};
 
 use super::core::{BACKGROUND_STARVE_AGE_MS, Core, DispatchMode, MAX_INTERACTIVE_CONSECUTIVE, NotYieldableGuard};
 use super::types::{CommKey, CommState, Command, GpuState, JobPriority, JobSpec, Tick};
@@ -12,13 +13,13 @@ use super::types::{CommKey, CommState, Command, GpuState, JobPriority, JobSpec, 
 pub const TIER1_HEADROOM_BYTES: u64 = 2 << 30;
 
 /// Deterministic lease granting interactive width-1 execution on a yielded `lending_gpu`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SuspendLease {
     pub victim_job_id: JobId, pub lending_gpu: PhysicalGpuId, pub pause_epoch: u64,
     pub active_borrower: Option<JobId>, pub borrowed_count: usize, pub granted_at: Tick,
 }
 /// Phase of an active 8-step cross-process preemption round (`cl-1445`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PreemptPhase {
     SuspendingRanks { stopped: BTreeMap<PhysicalGpuId, u64> },
     AwaitingLenderYield { step_idx: u64 },
@@ -27,7 +28,7 @@ pub enum PreemptPhase {
     ResumingRanks { step_idx: u64, resumed: BTreeSet<PhysicalGpuId> },
 }
 /// Full deterministic state of one active preemption round, included in `Core::state_hash()`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PreemptRound {
     pub victim_job_id: JobId, pub attempt_id: AttemptId, pub group_generation: u64, pub pause_epoch: u64,
     pub gang_gpus: Vec<PhysicalGpuId>, pub lending_gpu: PhysicalGpuId,

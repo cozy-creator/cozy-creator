@@ -96,6 +96,15 @@ enum Verb {
         #[arg(long)]
         resume: bool,
     },
+    /// Deterministically replay a machine's scheduler WAL and verify state hashes.
+    Replay {
+        /// Machine name or rental ID (defaults to `local`).
+        #[arg(default_value = "local")]
+        name: String,
+        /// Optional starting WAL sequence number.
+        #[arg(long, value_name = "SEQ")]
+        from_seq: Option<u64>,
+    },
     /// Open a root SSH session on a rental, or run a command.
     Ssh {
         /// Rental name or ID.
@@ -175,6 +184,7 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         Verb::End { name, force } => end::end(ctx, &name, force).await,
         Verb::Keepalive { name } => end::keepalive(ctx, &name).await,
         Verb::Evict { name, resume } => end::evict(ctx, &name, resume).await,
+        Verb::Replay { name, from_seq } => end::replay(ctx, &name, from_seq).await,
         Verb::Ssh { name, command } => ssh(ctx, &name, &command).await,
         Verb::Update {
             name,
@@ -670,5 +680,15 @@ mod tests {
             resume.args.verb,
             Verb::Evict { ref name, resume: true } if name == "tonton"
         ));
+    }
+
+    #[test]
+    fn machine_replay_parses_default_and_from_seq_flags() {
+        let local = MachineCli::try_parse_from(["machine", "replay"]).unwrap();
+        assert!(matches!(local.args.verb, Verb::Replay { ref name, from_seq: None } if name == "local"));
+        let seq = MachineCli::try_parse_from(["machine", "replay", "--from-seq", "42"]).unwrap();
+        assert!(matches!(seq.args.verb, Verb::Replay { ref name, from_seq: Some(42) } if name == "local"));
+        let remote = MachineCli::try_parse_from(["machine", "replay", "pod-1", "--from-seq", "7"]).unwrap();
+        assert!(matches!(remote.args.verb, Verb::Replay { ref name, from_seq: Some(7) } if name == "pod-1"));
     }
 }

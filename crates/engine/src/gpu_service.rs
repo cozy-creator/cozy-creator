@@ -1692,11 +1692,14 @@ impl Pool {
         let spawner = Arc::new(PoolWorkerSpawner {
             ctx: Arc::clone(&spawner_ctx),
         });
-        let scheduler = NodeScheduler::boot(
+        let wal_path = (!config.zero_trace).then(|| root.join(crate::scheduler::SCHEDULER_WAL_FILE));
+        let scheduler = NodeScheduler::boot_with_wal(
             gpu_infos,
             scheduler_topology,
             Arc::clone(&host_budget),
             spawner,
+            wal_path,
+            config.zero_trace,
         )?;
 
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
@@ -1978,6 +1981,10 @@ impl Pool {
     /// Single node-wide host-RAM budget ledger shared across GPU lanes.
     pub(crate) fn host_budget(&self) -> &Arc<crate::scheduler::HostRamBudget> {
         &self.host_budget
+    }
+    /// Deterministically replay the active boot of `Engine::NodeScheduler`'s WAL (`cl-1443`).
+    pub(crate) fn scheduler_replay(&self, from_seq: Option<u64>) -> io::Result<crate::scheduler::ReplayReport> {
+        self.scheduler.replay(from_seq)
     }
     /// Probed pairwise GPU interconnect topology (probed once at startup via NVML).
     pub(crate) fn interconnect(&self) -> api::machine::InterconnectClass {

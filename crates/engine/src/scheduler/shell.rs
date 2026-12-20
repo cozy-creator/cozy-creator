@@ -24,6 +24,7 @@ use executor_api::{
 use platform::ipc::LocalStream;
 
 use super::core::Core;
+use super::event_log::{ReplayReport, SchedulerEventLog};
 use super::host_budget::{HostRamBudget, SharedHostWeightPool, SharedSlabLease};
 use super::preempt::PreemptPhase;
 use super::types::{
@@ -460,12 +461,9 @@ enum InboxMsg {
     RetireIdleWorkers {
         reply: mpsc::Sender<()>,
     },
-    KillAllNonblocking {
-        reply: mpsc::Sender<usize>,
-    },
-    Shutdown {
-        reply: mpsc::Sender<()>,
-    },
+    KillAllNonblocking { reply: mpsc::Sender<usize> },
+    Replay { from_seq: Option<u64>, reply: mpsc::Sender<io::Result<ReplayReport>> },
+    Shutdown { reply: mpsc::Sender<()> },
 }
 
 /// Verify Option B worker `Hello` identity strictly fail-closed (`cl-1444`).
@@ -509,14 +507,17 @@ pub(crate) struct NodeScheduler {
 }
 
 impl NodeScheduler {
-    /// Boot the single-threaded `NodeScheduler` reactor over `gpus`, `topology`, `host_budget`,
-    /// and `spawner`, applying `Event::BootTopology` immediately so `Core` and `overlays` are live.
-    pub(crate) fn boot(
-        gpus: Vec<GpuDeviceInfo>,
-        topology: PairwiseTopology,
-        host_budget: Arc<HostRamBudget>,
-        spawner: Arc<dyn WorkerSpawner>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn boot(gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget: Arc<HostRamBudget>, spawner: Arc<dyn WorkerSpawner>) -> io::Result<Arc<Self>> {
+        Self::boot_with_wal(gpus, topology, host_budget, spawner, None, true)
+    }
+
+    /// Boot `NodeScheduler` with an exclusive atomic WAL (SQLite when `!zero_trace`, RAM-only ring when `zero_trace`).
+    pub(crate) fn boot_with_wal(
+        gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget: Arc<HostRamBudget>,
+        spawner: Arc<dyn WorkerSpawner>, wal_path: Option<PathBuf>, zero_trace: bool,
     ) -> io::Result<Arc<Self>> {
+        let wal = SchedulerEventLog::open(wal_path.as_deref(), zero_trace)?;
         let limit = host_budget.total_budget_bytes();
         let shared_pool = SharedHostWeightPool::with_host_ram_budget(limit, Arc::clone(&host_budget));
         let (tx, rx) = mpsc::channel();
@@ -530,6 +531,8 @@ impl NodeScheduler {
         let mut reactor = Reactor {
             boot_at: Instant::now(),
             core: Core::new(),
+            wal,
+            wal_error: None,
             gpu_info: gpus.iter().map(|g| (g.gpu.clone(), g.clone())).collect(),
             multi_gpu: gpus.len() > 1,
             spawner,
@@ -548,11 +551,10 @@ impl NodeScheduler {
             spawn_threads: Vec::new(),
             job_threads: Vec::new(),
         };
-        reactor.apply_event(CoreEvent::BootTopology {
-            gpus,
-            topology,
-            host_budget_limit_bytes: limit,
-        });
+        let tick = reactor.now_tick();
+        let boot_cmds = reactor.wal.apply_and_record(&mut reactor.core, tick, CoreEvent::BootTopology { gpus, topology, host_budget_limit_bytes: limit })?;
+        reactor.execute_commands(boot_cmds);
+        reactor.publish_snapshots();
 
         let handle = std::thread::Builder::new()
             .name("node-scheduler".into())
@@ -722,6 +724,12 @@ impl NodeScheduler {
         rx.recv().unwrap_or(0)
     }
 
+    pub(crate) fn replay(&self, from_seq: Option<u64>) -> io::Result<ReplayReport> {
+        let (reply, rx) = mpsc::channel();
+        self.inbox.send(InboxMsg::Replay { from_seq, reply }).map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "node scheduler stopped"))?;
+        rx.recv().map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "node scheduler stopped"))?
+    }
+
     pub(crate) fn is_joined(&self) -> bool {
         self.reactor_thread
             .lock()
@@ -756,6 +764,8 @@ impl Drop for NodeScheduler {
 struct Reactor {
     boot_at: Instant,
     core: Core,
+    wal: SchedulerEventLog,
+    wal_error: Option<String>,
     gpu_info: BTreeMap<PhysicalGpuId, GpuDeviceInfo>,
     multi_gpu: bool,
     spawner: Arc<dyn WorkerSpawner>,
@@ -1052,6 +1062,12 @@ impl Reactor {
                     }
                     let _ = reply.send(killed);
                 }
+                InboxMsg::Replay { from_seq, reply } => {
+                    let _ = reply.send(match &self.wal_error {
+                        Some(err) => Err(io::Error::other(format!("scheduler WAL failed closed: {err}"))),
+                        None => self.wal.replay(from_seq),
+                    });
+                }
                 InboxMsg::Shutdown { reply } => {
                     self.shutdown_all();
                     let _ = reply.send(());
@@ -1195,8 +1211,29 @@ impl Reactor {
                 .map(|r| (stamp.job_id, "gang_resumed", r.lending_gpu.clone(), *step_idx, r.pause_epoch, 0u64)),
             _ => None,
         };
+        let submit_job_id = match &ev { CoreEvent::SubmitJob(spec) => Some(spec.id), _ => None };
         let sync_yield_job = match &ev { CoreEvent::AckNotYieldable { stamp, .. } | CoreEvent::GangResumed { stamp, .. } => Some(stamp.job_id), _ => None };
-        let cmds = self.core.apply(self.now_tick(), ev);
+        let tick = self.now_tick();
+        let cmds = match self.wal.apply_and_record(&mut self.core, tick, ev) {
+            Ok(cmds) => cmds,
+            Err(err) => {
+                let msg = err.to_string();
+                self.wal_error = Some(msg.clone());
+                tracing::error!(error = %msg, "scheduler WAL write failed; failing closed");
+                if let Some(job_id) = submit_job_id {
+                    self.yield_flags.remove(&job_id);
+                    if let Some(pending) = self.pending_jobs.remove(&job_id) {
+                        let e = io::Error::other(format!("scheduler WAL write failed: {msg}"));
+                        match pending.action {
+                            JobAction::GangInvoke { reply, .. } => { let _ = reply.send(Err(e)); }
+                            JobAction::ExclusiveLease { reply } => { let _ = reply.send(Err(e)); }
+                            JobAction::OnDispatch(cb) => cb(Err(format!("scheduler WAL write failed: {msg}"))),
+                        }
+                    }
+                }
+                return;
+            }
+        };
         if let Some(jid) = sync_yield_job {
             if let Some(a) = self.active_jobs.get(&jid) { a.yielded.store(self.core.is_job_suspended(jid), Ordering::Release); }
         }
@@ -3186,5 +3223,37 @@ mod tests {
         }).collect();
         assert!(ts[0] <= ts[1] && ts[1] <= ts[2] && ts[2] <= ts[3] && log[1].0.freed_vram_bytes == 24 * GIB);
         sched.stop();
+    }
+
+    #[test]
+    fn node_scheduler_wal_replay_matches_live_state_and_zero_trace_is_diskless() {
+        let dir = tempfile::tempdir().unwrap();
+        let wal = dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE);
+        let spawner = MockSpawner::new();
+        let gpus = vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 24 * GIB }];
+        let sched = NodeScheduler::boot_with_wal(gpus.clone(), PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone(), Some(wal.clone()), false).expect("boot");
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        let (tx, rx) = mpsc::channel();
+        sched.submit_job(
+            JobSpec { id: JobId(41), priority: JobPriority::Normal, model_key: "qwen4".into(), allowed_widths: vec![1], per_rank_vram_bytes: 8 * GIB, per_rank_host_ram_bytes: 2 * GIB, ..JobSpec::default() },
+            JobMeta { request_id: "wal-req-1".into(), ..Default::default() },
+            JobAction::ExclusiveLease { reply: tx },
+        );
+        let lease = rx.recv_timeout(Duration::from_secs(2)).expect("lease recv").expect("lease ok");
+        lease.finish(true, "");
+        assert!(wait_until(Duration::from_secs(2), || sched.gpu_occupancy().first().is_some_and(|o| !o.busy)));
+        let report = sched.replay(None).expect("replay");
+        assert_eq!(report.boot_id, 1);
+        assert!(report.hash_matches && report.events_replayed > 0, "report={report:?}");
+        assert!(wal.exists());
+        sched.stop();
+
+        let zt_dir = tempfile::tempdir().unwrap();
+        let zt_sched = NodeScheduler::boot_with_wal(gpus, PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner, Some(zt_dir.path().join(crate::scheduler::SCHEDULER_WAL_FILE)), true).expect("zt boot");
+        assert!(wait_until(Duration::from_secs(2), || zt_sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        let zt_rep = zt_sched.replay(None).expect("zt replay");
+        assert!(zt_rep.hash_matches && zt_rep.events_replayed > 0);
+        assert!(std::fs::read_dir(zt_dir.path()).unwrap().next().is_none(), "zero_trace must create zero files");
+        zt_sched.stop();
     }
 }

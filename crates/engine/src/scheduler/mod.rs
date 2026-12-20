@@ -3,12 +3,17 @@
 //! host-RAM budget ledger (`host_budget.rs`).
 
 pub mod core;
+pub mod event_log;
 pub mod host_budget;
 pub mod preempt;
 pub(crate) mod shell;
 pub mod types;
 
 pub use self::core::Core;
+pub use self::event_log::{
+    BootBoundary, CoreSnapshot, EventRecord, MAX_WAL_EVENTS, ReplayMismatch, ReplayReport,
+    SCHEDULER_WAL_FILE, SchedulerEventLog, replay_from,
+};
 pub use self::host_budget::{
     HostMemoryBudget, HostRamBudget, SharedHostPoolError, SharedHostWeightPool, SharedSlabLease,
     SharedWeightSlabEntry,

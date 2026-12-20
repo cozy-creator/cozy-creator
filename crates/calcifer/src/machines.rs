@@ -1312,6 +1312,12 @@ impl Machines {
         })
     }
 
+    /// Deterministically replays the active boot of `text`'s scheduler WAL (`GET /v1/scheduler/replay`).
+    pub(crate) async fn scheduler_replay(&self, text: &str, from_seq: Option<u64>) -> Result<v1::SchedulerReplayReport, Error> {
+        let (row, link) = self.linked(text)?;
+        link.scheduler_replay(from_seq).await.map_err(|e| refusal(&row.name, e))
+    }
+
     /// The newest `lines` whole lines (0: all) of a log the machine keeps, of those the ones from `since_ms` on.
     /// A machine that cannot answer (ended, lost, unreachable) answers its own lines Calcifer kept of its engine log.
     pub(crate) async fn logs(&self, text: &str, log: MachineLog, lines: u64, since_ms: Option<i64>) -> Result<Vec<u8>, Error> {
@@ -3213,6 +3219,15 @@ pub(crate) async fn evict(
             .await
             .map_err(Refusal)?,
     ))
+}
+
+#[derive(Deserialize)]
+pub(crate) struct ReplayQuery { from_seq: Option<u64> }
+
+pub(crate) async fn scheduler_replay(
+    State(api): State<Arc<Api>>, UrlPath(name): UrlPath<String>, Query(query): Query<ReplayQuery>,
+) -> Result<Json<v1::SchedulerReplayReport>, Refusal> {
+    Ok(Json(api.machines.scheduler_replay(&name, query.from_seq).await.map_err(Refusal)?))
 }
 
 #[derive(Deserialize)]
