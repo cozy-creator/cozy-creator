@@ -735,6 +735,7 @@ pub struct Tensor {
     dtype: DType,
     layout: Layout,
     epoch_tracker: Option<Arc<ScratchEpochTracker>>,
+    alias_group: Option<u64>,
 }
 
 impl fmt::Debug for Tensor {
@@ -746,6 +747,7 @@ impl fmt::Debug for Tensor {
             .field("strides", &self.strides)
             .field("dtype", &self.dtype)
             .field("layout", &self.layout)
+            .field("alias_group", &self.alias_group)
             .finish()
     }
 }
@@ -775,6 +777,7 @@ impl Tensor {
             dtype,
             layout: Layout::Contiguous,
             epoch_tracker: Some(tracker),
+            alias_group: None,
         })
     }
 
@@ -793,6 +796,7 @@ impl Tensor {
             dtype,
             layout: Layout::Contiguous,
             epoch_tracker: None,
+            alias_group: None,
         })
     }
 
@@ -817,6 +821,7 @@ impl Tensor {
             dtype,
             layout: Layout::Contiguous,
             epoch_tracker: None,
+            alias_group: None,
         })
     }
 
@@ -840,6 +845,7 @@ impl Tensor {
             dtype,
             layout: Layout::Contiguous,
             epoch_tracker: None,
+            alias_group: None,
         })
     }
 
@@ -959,6 +965,16 @@ impl Tensor {
     #[inline]
     pub fn storage(&self) -> &StorageRef {
         &self.storage
+    }
+
+    /// Virtual allocation alias group inherited across zero-copy views (`Engine::dry_run`).
+    #[inline]
+    pub fn alias_group(&self) -> Option<u64> { self.alias_group }
+    #[inline]
+    pub(crate) fn with_alias_group(mut self, alias_group: Option<u64>) -> Self { self.alias_group = alias_group; self }
+    #[inline]
+    pub(crate) fn scratch_epoch(&self) -> Option<u64> {
+        match &self.storage { StorageRef::Scratch { epoch, .. } => Some(*epoch), _ => None }
     }
 
     /// Live CUDA device virtual address of element 0 of this tensor (`0` on CPU/Metal/Weight/Host
@@ -1155,6 +1171,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Contiguous,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         })
     }
 
@@ -1201,6 +1218,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: self.layout,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         out.layout = if out.is_contiguous() {
             if self.layout == Layout::Strided {
@@ -1292,6 +1310,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Strided,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         let pair = (a0.min(a1), a0.max(a1));
         out.layout = match (self.layout, pair) {
@@ -1339,6 +1358,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Strided,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         out.layout = match (self.layout, order) {
             (Layout::Nchw, [0, 2, 3, 1]) => Layout::Nhwc,
@@ -1375,6 +1395,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Contiguous,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         if !out.is_contiguous() {
             out.layout = Layout::Strided;
@@ -1412,6 +1433,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Contiguous,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         if !out.is_contiguous() {
             out.layout = Layout::Strided;
@@ -1481,6 +1503,7 @@ impl Tensor {
             dtype: self.dtype,
             layout: Layout::Contiguous,
             epoch_tracker: self.epoch_tracker.clone(),
+            alias_group: self.alias_group,
         };
         if !out.is_contiguous() {
             out.layout = Layout::Strided;

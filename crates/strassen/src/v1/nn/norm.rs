@@ -525,6 +525,12 @@ impl RMSNorm {
             ));
         }
 
+        if ctx.engine().is_dry_run() {
+            let (fp8_out, row_scales) = (ctx.alloc(residual.dim_vec(), DType::Fp8E4m3)?, ctx.alloc([rows], DType::F32)?);
+            ctx.record_dry_run_op("rms_norm_fp8", &[residual, x], &[&fp8_out, &row_scales], None);
+            return Ok((fp8_out, row_scales));
+        }
+
         // Exact CPU reference path.
         let y = self.forward_residual_adaln(ctx, residual, x, gate, gate_mode, shift, scale)?;
         let y_vals = ctx.engine().read_tensor_f32_cpu(&y)?;
@@ -983,6 +989,8 @@ impl RMSNorm {
                 return Ok(());
             }
 
+            if s.record_dry_run_op("rms_norm", &[&x_c], &[out], None) { return Ok(()); }
+
             let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
             let w_vals = match &self.weight {
                 Some(w) => Some(s.engine().read_weight_f32_cpu(w)?),
@@ -1309,6 +1317,7 @@ impl RMSNorm2d {
 
         ctx.scoped_out([batch, channels, h, w], x.dtype(), |s, out| {
             let x_c = contiguous(s, x)?;
+            if s.record_dry_run_op("rms_norm_2d", &[&x_c], &[out], None) { return Ok(()); }
             let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
             let w_vals = match &self.weight {
                 Some(wt) => Some(s.engine().read_weight_f32_cpu(wt)?),
@@ -1789,6 +1798,8 @@ impl LayerNorm {
                 )?;
                 return Ok(());
             }
+
+            if s.record_dry_run_op("layer_norm", &[&x_c], &[out], None) { return Ok(()); }
 
             let x_vals = s.engine().read_tensor_f32_cpu(&x_c)?;
             let w_vals = match &self.weight {
@@ -2446,6 +2457,7 @@ impl GroupNorm {
 
             let x_c = contiguous(ctx, x)?;
             let out = ctx.alloc_like(&x_c)?.with_layout(Layout::Nhwc);
+            if ctx.record_dry_run_op("group_norm", &[&x_c], &[&out], None) { return Ok(out); }
             let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
             let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
             let b_vals = ctx.engine().read_weight_f32_cpu(&self.bias)?;
@@ -2582,6 +2594,8 @@ impl GroupNorm {
             )?;
             return Ok(out);
         }
+
+        if ctx.record_dry_run_op("group_norm", &[&x_c], &[&out], None) { return Ok(out); }
 
         let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
         let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
@@ -2737,6 +2751,8 @@ impl LayerScale {
             )));
         }
 
+        if ctx.record_dry_run_op("layer_scale", &[x, y], &[x], None) { return Ok(()); }
+
         let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
         let y_vals = ctx.engine().read_tensor_f32_cpu(y)?;
         let s_vals = ctx.engine().read_weight_f32_cpu(&self.scale)?;
@@ -2784,6 +2800,12 @@ impl AdalnTable {
             for p in 0..self.num_params {
                 out.push(row.narrow(0, p, 1)?.squeeze(0)?);
             }
+            return Ok(out);
+        }
+
+        if ctx.engine().is_dry_run() {
+            let mut out = Vec::with_capacity(self.num_params);
+            for _ in 0..self.num_params { let t = ctx.alloc([self.dim], self.table.dtype)?; ctx.record_dry_run_op("adaln_lookup", &[], &[&t], None); out.push(t); }
             return Ok(out);
         }
 
@@ -2879,6 +2901,12 @@ impl AdalnTable {
                 broadcast_temb,
                 cuda.compute_stream(),
             )?;
+            return Ok(out);
+        }
+
+        if ctx.engine().is_dry_run() {
+            let ins: &[&Tensor] = match temb { Some(t) => &[t], None => &[] };
+            ctx.record_dry_run_op("adaln_add_to_temb", ins, &[&out], None);
             return Ok(out);
         }
 

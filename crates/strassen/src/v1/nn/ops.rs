@@ -85,6 +85,7 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("silu", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let res: Vec<f32> = vals.into_iter().map(|v| v / (1.0 + (-v).exp())).collect();
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
@@ -156,6 +157,7 @@ pub fn gelu_tanh(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("gelu_tanh", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let res: Vec<f32> = vals.into_iter().map(gelu_tanh_scalar).collect();
     ctx.engine().write_tensor_f32_cpu(&out, &res)?;
@@ -323,6 +325,7 @@ pub fn swiglu_into(ctx: &StepCtx, x: &Tensor, gate_first: bool, out: &mut Tensor
         );
     }
 
+    if ctx.record_dry_run_op("swiglu", &[x], &[out], None) { return Ok(()); }
     let vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let mut res = Vec::with_capacity(rows * inner);
     for r in 0..rows {
@@ -427,6 +430,7 @@ pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor>
         }
     }
 
+    if ctx.record_dry_run_op("swiglu_split", &[&gate_c, &up_c], &[&out], None) { return Ok(out); }
     let g_vals = ctx.engine().read_tensor_f32_cpu(&gate_c)?;
     let u_vals = ctx.engine().read_tensor_f32_cpu(&up_c)?;
     let res: Vec<f32> = g_vals
@@ -648,6 +652,7 @@ pub fn sigmoid_mul(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
         }
     }
 
+    if ctx.record_dry_run_op("sigmoid_mul", &[&x_c, &g_c], &[&out], None) { return Ok(out); }
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let g_vals = ctx.engine().read_tensor_f32_cpu(&g_c)?;
     let res: Vec<f32> = x_vals
@@ -803,6 +808,7 @@ pub fn affine_modulate(
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("affine_modulate", &[&x_c, shift, scale], &[&out], None) { return Ok(out); }
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let sh_vals = ctx.engine().read_tensor_f32_cpu(shift)?;
     let sc_vals = ctx.engine().read_tensor_f32_cpu(scale)?;
@@ -879,6 +885,7 @@ pub fn geglu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("geglu", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let mut res = Vec::with_capacity(rows * inner);
     for r in 0..rows {
@@ -1261,6 +1268,7 @@ pub fn causal_pad3d(
             idx as usize
         }
     };
+    if ctx.record_dry_run_op("causal_pad3d", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let mut res = vec![0.0f32; n * c * t_out * h_out * w_out];
     for bi in 0..n {
@@ -1516,6 +1524,11 @@ pub fn gate_residual_in_place_with_mode(
         return Ok(());
     }
 
+    if ctx.engine().is_dry_run() {
+        let ins: &[&Tensor] = match gate { Some(g) => &[x, y, g], None => &[x, y] };
+        ctx.record_dry_run_op("gate_residual_in_place", ins, &[x], None);
+        return Ok(());
+    }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let y_vals = ctx.engine().read_tensor_f32_cpu(y)?;
     let g_vals = match gate {
@@ -1655,6 +1668,7 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
         }
     }
 
+    if ctx.record_dry_run_op("add_in_place", &[x, y], &[x], None) { return Ok(()); }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let y_vals = ctx.engine().read_tensor_f32_cpu(y)?;
     for (xv, yv) in x_vals.iter_mut().zip(y_vals.iter()) {
@@ -1725,6 +1739,7 @@ pub fn scale_in_place(ctx: &StepCtx, x: &mut Tensor, scale: f32) -> Result<()> {
         }
     }
 
+    if ctx.record_dry_run_op("scale_in_place", &[x], &[x], None) { return Ok(()); }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     for v in &mut x_vals {
         *v *= scale;
@@ -1789,6 +1804,7 @@ pub fn clamp_in_place(ctx: &StepCtx, x: &mut Tensor, min: f32, max: f32) -> Resu
         }
     }
 
+    if ctx.record_dry_run_op("clamp_in_place", &[x], &[x], None) { return Ok(()); }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     for v in &mut x_vals {
         *v = v.clamp(min, max);
@@ -1888,6 +1904,7 @@ pub fn upsample_nearest_2d_hw(
             return Ok(out);
         }
 
+        if ctx.record_dry_run_op("upsample_nearest_2d", &[&x_c], &[&out], None) { return Ok(out); }
         let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
         let mut res = vec![0.0f32; n * h_out * w_out * c];
         for bi in 0..n {
@@ -1978,6 +1995,7 @@ pub fn upsample_nearest_2d_hw(
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("upsample_nearest_2d", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let mut res = vec![0.0f32; n * c * h_out * w_out];
     for bi in 0..n {
@@ -2105,6 +2123,7 @@ pub fn euler_step_in_place(ctx: &StepCtx, x: &mut Tensor, pred: &Tensor, dt: f32
         }
     }
 
+    if ctx.record_dry_run_op("euler_step_in_place", &[x, pred], &[x], None) { return Ok(()); }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let p_vals = ctx.engine().read_tensor_f32_cpu(pred)?;
     for (xv, pv) in x_vals.iter_mut().zip(p_vals.iter()) {
@@ -2252,6 +2271,7 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("cat", tensors, &[&out], None) { return Ok(out); }
     let outer: usize = out_shape.as_slice()[..axis].iter().copied().product();
     let inner: usize = out_shape.as_slice()[axis + 1..].iter().copied().product();
     let mut res = vec![0.0f32; out.numel()];
@@ -2352,6 +2372,7 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     }
 
     let out = ctx.alloc(x.dim_vec(), x.dtype())?;
+    if ctx.record_dry_run_op("contiguous", &[x], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(x)?;
     ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
     Ok(out)
@@ -2412,6 +2433,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
                 return Ok(out);
             }
 
+            if ctx.record_dry_run_op("to_layout", &[&x_c], &[&out], None) { return Ok(out); }
             let permuted = x_c.permute(&[0, 2, 3, 1])?;
             let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
             ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
@@ -2465,6 +2487,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
                 return Ok(out);
             }
 
+            if ctx.record_dry_run_op("to_layout", &[&x_c], &[&out], None) { return Ok(out); }
             let permuted = x_c.permute(&[0, 3, 1, 2])?;
             let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
             ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
@@ -2504,6 +2527,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             let out = ctx
                 .alloc([n, t, h, w, c], x_c.dtype())?
                 .with_layout(Layout::Nhwc);
+            if ctx.record_dry_run_op("to_layout", &[&x_c], &[&out], None) { return Ok(out); }
             let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
             ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
             Ok(out)
@@ -2542,6 +2566,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             let out = ctx
                 .alloc([n, c, t, h, w], x_c.dtype())?
                 .with_layout(Layout::Nchw);
+            if ctx.record_dry_run_op("to_layout", &[&x_c], &[&out], None) { return Ok(out); }
             let vals = ctx.engine().read_tensor_f32_cpu(&permuted)?;
             ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
             Ok(out)
@@ -2690,6 +2715,7 @@ pub fn to_dtype(ctx: &StepCtx, x: &Tensor, dtype: DType) -> Result<Tensor> {
     }
 
     let out = ctx.alloc(x.dim_vec(), dtype)?.with_layout(x.layout());
+    if ctx.record_dry_run_op("to_dtype", &[x], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(x)?;
     ctx.engine().write_tensor_f32_cpu(&out, &vals)?;
     Ok(out)
@@ -2866,6 +2892,7 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
         return cuda.dtod_async(dst_va, src_va, src_c.byte_len());
     }
 
+    if ctx.record_dry_run_op("copy_into", &[src], &[dst], None) { return Ok(()); }
     if dst.is_contiguous()
         && let Some(host_bytes) = extract_host_contiguous_bytes(src)?
         && matches!(dst.storage(), StorageRef::Persistent(_) | StorageRef::Scratch { .. })
@@ -3065,6 +3092,7 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
         );
     }
 
+    if ctx.record_dry_run_op("broadcast_channel_add_in_place", &[x, bias], &[x], None) { return Ok(()); }
     let mut x_vals = ctx.engine().read_tensor_f32_cpu(x)?;
     let b_vals = ctx.engine().read_tensor_f32_cpu(bias)?;
     let hw = h * w;
@@ -3150,6 +3178,7 @@ pub fn cfg_blend(ctx: &StepCtx, uncond: &Tensor, cond: &Tensor, guidance: f32) -
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("cfg_blend", &[&u_c, &c_c], &[&out], None) { return Ok(out); }
     let u_vals = ctx.engine().read_tensor_f32_cpu(&u_c)?;
     let c_vals = ctx.engine().read_tensor_f32_cpu(&c_c)?;
     let res: Vec<f32> = u_vals
@@ -3894,6 +3923,7 @@ pub fn row_softmax_in_place(ctx: &StepCtx, x: &mut Tensor) -> Result<()> {
             .row_softmax_bf16(x_va, rows as i64, cols_i32, cuda.compute_stream());
     }
 
+    if ctx.record_dry_run_op("row_softmax_in_place", &[x], &[x], None) { return Ok(()); }
     let mut vals = ctx.engine().read_tensor_f32_cpu(x)?;
     for r in 0..rows {
         let row = &mut vals[r * cols..(r + 1) * cols];
@@ -4288,6 +4318,7 @@ pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("unary", &[&x_c], &[&out], None) { return Ok(out); }
     let vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let res: Vec<f32> = match op {
         UnaryOp::Relu => vals.into_iter().map(|v| v.max(0.0)).collect(),
@@ -4354,6 +4385,7 @@ pub fn mul(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("mul", &[&a_c, &b_c], &[&out], None) { return Ok(out); }
     let av = ctx.engine().read_tensor_f32_cpu(&a_c)?;
     let bv = ctx.engine().read_tensor_f32_cpu(&b_c)?;
     let res: Vec<f32> = av.iter().zip(bv.iter()).map(|(&x, &y)| x * y).collect();
@@ -5682,6 +5714,7 @@ pub fn bmm_nt_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
         return Ok(out);
     }
 
+    if ctx.record_dry_run_op("bmm_nt_f32", &[&a_c, &b_c], &[&out], None) { return Ok(out); }
     let av = ctx.engine().read_tensor_f32_cpu(&a_c)?;
     let bv = ctx.engine().read_tensor_f32_cpu(&b_c)?;
     let mut res = vec![0.0f32; batches * m * n];

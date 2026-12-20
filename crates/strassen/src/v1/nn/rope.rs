@@ -992,6 +992,12 @@ impl RopeTable {
             return Ok(());
         }
 
+        if ctx.engine().is_dry_run() {
+            let outs: &[&Tensor] = match k { Some(kt) => &[q, kt], None => &[q] };
+            ctx.record_dry_run_op("rope", outs, outs, None);
+            return Ok(());
+        }
+
         let cos_vals = ctx.engine().read_tensor_f32_cpu(&self.cos)?;
         let sin_vals = ctx.engine().read_tensor_f32_cpu(&self.sin)?;
         let half = self.rotary_dim / 2;
@@ -1293,6 +1299,12 @@ impl RopeTable {
                     head_dim,
                 )?;
             }
+            return Ok(());
+        }
+
+        if ctx.engine().is_dry_run() {
+            let outs: &[&Tensor] = match k { Some(kt) => &[q, kt], None => &[q] };
+            ctx.record_dry_run_op("rope", outs, outs, None);
             return Ok(());
         }
 

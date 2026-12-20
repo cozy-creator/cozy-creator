@@ -1009,6 +1009,7 @@ impl Linear {
             return Ok(());
         }
 
+        if ctx.record_dry_run_op("linear_quant", &[q_act, act_scales], &[out], None) { return Ok(()); }
         let _ = (k, m);
         Err(Error::Unsupported(format!(
             "Linear {:?} forward_prequantized_fp8_into requires CUDA",
@@ -1585,6 +1586,12 @@ impl Linear {
         if ctx.engine().is_metal() {
             let _ = w4a8;
             return self.forward_metal_into(ctx, x, prologue, out);
+        }
+
+        if ctx.engine().is_dry_run() {
+            let op = if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) { "linear_quant" } else { "linear" };
+            ctx.record_dry_run_op(op, &[x], &[out], None);
+            return Ok(());
         }
 
         let _ = w4a8;

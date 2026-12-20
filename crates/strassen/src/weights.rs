@@ -1623,7 +1623,7 @@ fn pack_region(
 
 /// Derive the required zeroed 512-element row tail (`GGML_MATRIX_ROW_PADDING`) for a GGML
 /// `blocks` part whose shape is `[lead..., ne0 / block_size, struct_bytes]`.
-fn ggml_part_row_tail_bytes(logical_shape: &[u64], part_shape: &[u64]) -> Option<u64> {
+pub(crate) fn ggml_part_row_tail_bytes(logical_shape: &[u64], part_shape: &[u64]) -> Option<u64> {
     let &ne0 = logical_shape.last()?;
     if ne0 == 0 || part_shape.len() < 2 {
         return None;
