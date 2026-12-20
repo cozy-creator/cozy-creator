@@ -59,7 +59,7 @@ use strassen_model::{
     ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, DenoiseConfig,
     DenoiseLoop, DenoiseStepOutput, ModelError, ModelPlugin, ModelSession,
     PrepareMeta, PreparedInvocation, Result, RunCtx, SlotPool, TapSample, TextEncodeRequest,
-    TextEncodeRgbImage, WeightSlots,
+    TextEncodeRgbImage, VmmDenoiseSession, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -1849,12 +1849,23 @@ impl Krea2Session {
             let dim = self.transformer.config.dim;
             let (lora_set, img_in_override) =
                 load_krea2_adapters(&self.engine, dim, &adapter_slots)?;
-            self.loras = lora_set;
+            // Validate the control projection before publishing the new adapter set.
             self.transformer.set_img_in_override(img_in_override)?;
+            self.loras = lora_set;
             self.invalidate_graphs();
             self.active_adapters = requested_keys;
         }
         Ok(())
+    }
+}
+
+impl VmmDenoiseSession for Krea2Session {
+    fn suspend_vmm_plans(&mut self) {
+        self.transformer.suspend_vmm_plans();
+    }
+
+    fn resume_vmm_plans(&mut self, loras: &Arc<LoraSet>, allow: bool) -> strassen::Result<()> {
+        self.transformer.resume_vmm_plans(loras, allow)
     }
 }
 
@@ -1940,20 +1951,10 @@ impl Krea2Plugin {
         // Fail loudly before any LLM or GPU work if required control/reference images are missing.
         req.validate_control_inputs()?;
 
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-
         // Hot-swap built-in control adapters + caller PEFT LoRAs on `Krea2Session`.
         let (cfg, dit_dominant_lane, vae, stride, session_loras) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a Krea2Session".into())
-                })?;
+            let sess = ctx.ensure_session::<Krea2Session>(self)?;
             sess.sync_adapters(&weights, &req)?;
             let vae = sess.vae.as_ref().map(Arc::clone).ok_or_else(|| {
                 ModelError::Weights(
@@ -2046,10 +2047,7 @@ impl Krea2Plugin {
             .with_cancel(Arc::clone(&cancel_tok));
 
         let encoded_cond = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .expect("Krea2Session attached");
+            let sess = ctx.session_as_mut::<Krea2Session>()?;
             encode_krea2_conditioning(
                 &vae_ctx,
                 &sess.transformer,
@@ -2226,10 +2224,7 @@ impl Krea2Plugin {
 
         // 6. Borrow persistent `SlotPool` from warm session.
         let mut warm_slots = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                .expect("Krea2Session attached");
+            let sess = ctx.session_as_mut::<Krea2Session>()?;
             std::mem::take(&mut sess.slots)
         };
 
@@ -2374,28 +2369,8 @@ impl Krea2Plugin {
                 denoiser.run(
                     ctx,
                     &schedule,
-                    |c| {
-                        let eng = Arc::clone(c.engine());
-                        eng.sync_compute()?;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                        {
-                            sess.transformer.suspend_vmm_plans();
-                        }
-                        Ok(eng.reclaim_own_vmm_weights() as u64)
-                    },
-                    |c| {
-                        let allow_plan_activate = !use_graphs || last_step_completed.get() >= 1;
-                        if let Some(sess) = c
-                            .session_mut()
-                            .and_then(|s| s.as_any_mut().downcast_mut::<Krea2Session>())
-                        {
-                            sess.transformer
-                                .resume_vmm_plans(&loras_for_resume, allow_plan_activate)?;
-                        }
-                        Ok(())
-                    },
+                    Krea2Session::suspend,
+                    |c| Krea2Session::resume(c, &loras_for_resume, !use_graphs || last_step_completed.get() >= 1),
                     |c, slots, step| {
                         let capture_v0 = step.step_index == 0 && c.tap_enabled();
                         let mut latents = slots
@@ -2667,18 +2642,18 @@ impl ModelPlugin for Krea2Plugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(active_dit),
+            let dit_loader = strassen_model::open_component_loader(
+                &engine,
+                active_dit,
                 "transformer",
                 quant_policy,
             )?
             .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let transformer = Krea2Transformer2DModel::load(&dit_cfg, &dit_loader)?;
 
-            let vae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_source),
+            let vae_loader = strassen_model::open_component_loader(
+                &engine,
+                vae_source,
                 "vae",
                 QuantPolicy::force_bf16(),
             )?;

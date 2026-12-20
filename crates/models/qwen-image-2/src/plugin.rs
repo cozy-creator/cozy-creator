@@ -31,8 +31,6 @@ use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
-#[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::media::SourceImage;
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
@@ -467,50 +465,11 @@ fn load_qwen_image_2_adapter_stack(
     Ok(adapters)
 }
 
-/// Bounded LRU cache of pre-parsed `(Qwen2AdapterStack, Arc<LoraSet>)` bundles kept on a warm
-/// [`QwenImage2Session`] so toggling `turbo=true <-> turbo=false` swaps in O(1) (`< 1 ms`).
-struct Qwen2AdapterStackCache {
-    capacity: usize,
-    entries: Vec<(Vec<ActiveQwen2AdapterKey>, Qwen2AdapterStack, Arc<LoraSet>)>,
-}
+struct Qwen2AdapterStackCache(
+    strassen_model::AdapterStackCache<Vec<ActiveQwen2AdapterKey>, (Qwen2AdapterStack, Arc<LoraSet>)>,
+);
 
 impl Qwen2AdapterStackCache {
-    const DEFAULT_CAPACITY: usize = 4;
-
-    fn new(capacity: usize) -> Self {
-        Self {
-            capacity: capacity.max(1),
-            entries: Vec::new(),
-        }
-    }
-
-    fn take(
-        &mut self,
-        key: &[ActiveQwen2AdapterKey],
-    ) -> Option<(Qwen2AdapterStack, Arc<LoraSet>)> {
-        let pos = self.entries.iter().position(|(k, _, _)| k.as_slice() == key)?;
-        let (_, stack, lora_set) = self.entries.remove(pos);
-        Some((stack, lora_set))
-    }
-
-    fn stash(
-        &mut self,
-        key: Vec<ActiveQwen2AdapterKey>,
-        stack: Qwen2AdapterStack,
-        lora_set: Arc<LoraSet>,
-    ) {
-        if key.is_empty() && stack.is_empty() {
-            return;
-        }
-        if let Some(pos) = self.entries.iter().position(|(k, _, _)| k == &key) {
-            self.entries.remove(pos);
-        }
-        if self.entries.len() >= self.capacity {
-            self.entries.remove(0);
-        }
-        self.entries.push((key, stack, lora_set));
-    }
-
     fn swap_on_pipeline<F>(
         &mut self,
         pipeline: &mut QwenImage2Pipeline,
@@ -524,20 +483,25 @@ impl Qwen2AdapterStackCache {
         if active_key.as_slice() == requested_key {
             return Ok(true);
         }
-        let (prev_stack, prev_loras) = pipeline.take_adapter_state();
-        let prev_key = std::mem::take(active_key);
-        self.stash(prev_key, prev_stack, prev_loras);
-
-        if let Some((cached_stack, cached_loras)) = self.take(requested_key) {
-            pipeline.set_adapter_state(cached_stack, cached_loras);
-            *active_key = requested_key.to_vec();
-            return Ok(true);
+        // Resolve the next stack before changing the currently usable pipeline.
+        let requested = requested_key.to_vec();
+        let cached = self.0.take(&requested);
+        let hit = cached.is_some();
+        let (stack, loras) = match cached {
+            Some(pair) => pair,
+            None => {
+                let stack = load_fn()?;
+                let loras = stack.compose_lora_set();
+                (stack, loras)
+            }
+        };
+        let previous = pipeline.take_adapter_state();
+        let old_key = std::mem::replace(active_key, requested);
+        if !old_key.is_empty() || !previous.0.is_empty() {
+            self.0.stash(old_key, previous);
         }
-        let stack = load_fn()?;
-        let lora_set = stack.compose_lora_set();
-        pipeline.set_adapter_state(stack, lora_set);
-        *active_key = requested_key.to_vec();
-        Ok(false)
+        pipeline.set_adapter_state(stack, loras);
+        Ok(hit)
     }
 }
 
@@ -1190,6 +1154,7 @@ fn is_qwen2_oom(err: &QwenImage2Error) -> bool {
 
 fn map_qwen2_vae_err(stage: &str, err: QwenImage2Error) -> ModelError {
     match err {
+        QwenImage2Error::Executor(Error::Cancelled) => ModelError::Cancelled,
         QwenImage2Error::Executor(Error::OutOfMemory(msg)) => {
             ModelError::Strassen(Error::OutOfMemory(format!("Qwen-Image 2.1 VAE {stage}: {msg}")))
         }
@@ -1209,45 +1174,11 @@ fn run_qwen2_vae_with_oom_retry<T>(
     needed_bytes: u64,
     mut op: impl FnMut(&mut QwenImage2Session, Option<&RowStripConfig>) -> std::result::Result<T, QwenImage2Error>,
 ) -> Result<T> {
-    if query_engine_free_vram(engine).is_some_and(|free| free < needed_bytes) {
-        ctx.relieve_vram_for_decode(engine, needed_bytes, false);
-    }
-    let initial_strips = query_engine_free_vram(engine)
-        .is_some_and(|free| free < needed_bytes)
-        .then(RowStripConfig::default);
-    let first = {
-        let sess = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-            .expect("QwenImage2Session attached");
-        op(sess, initial_strips.as_ref())
-    };
-    match first {
-        Ok(val) => Ok(val),
-        Err(err) if is_qwen2_oom(&err) => {
-            tracing::warn!(
-                stage,
-                error = %err,
-                was_striped = initial_strips.is_some(),
-                "qwen-image-2 VAE hit OOM; aggressively relieving VRAM and retrying with halo row-strips"
-            );
-            ctx.relieve_vram_for_decode(engine, needed_bytes, true);
-            let _ = engine.release_cudnn_scratch();
-            let fallback = RowStripConfig::default();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                .expect("QwenImage2Session attached");
-            op(sess, Some(&fallback)).map_err(|e| map_qwen2_vae_err(stage, e))
-        }
-        Err(err) => Err(map_qwen2_vae_err(stage, err)),
-    }
-}
-
-fn query_engine_free_vram(engine: &Engine) -> Option<u64> {
-    engine
-        .mem_info()
-        .map(|(used, total)| total.saturating_sub(used))
+    strassen_model::run_vae_with_oom_retry(ctx, engine, needed_bytes, |ctx, use_strips| {
+        let strips = use_strips.then(RowStripConfig::default);
+        op(ctx.session_as_mut::<QwenImage2Session>()?, strips.as_ref())
+            .map_err(|e| map_qwen2_vae_err(stage, e))
+    })
 }
 
 /// Live [`RunCallbacks`] bridging Qwen-Image 2.1's per-step progress and cooperative cancel.
@@ -1297,7 +1228,7 @@ impl QwenImage2Session {
             primary_checkpoint,
             primary_sha256: primary_sha256.into(),
             active_adapters: Vec::new(),
-            adapter_cache: Qwen2AdapterStackCache::new(Qwen2AdapterStackCache::DEFAULT_CAPACITY),
+            adapter_cache: Qwen2AdapterStackCache(strassen_model::AdapterStackCache::new(4)),
             engine,
         }
     }
@@ -1406,20 +1337,10 @@ impl QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
-
         // Hot-swap Fun Acc PDD, Restore LoRA, composed views, and caller LoRAs in O(1).
         let (cfg, dit_dominant_lane, vae_scale, has_pdd, pdd_sigmas) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<QwenImage2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a QwenImage2Session".into())
-                })?;
+            let sess = ctx.ensure_session::<QwenImage2Session>(self)?;
             sess.sync_adapters(&weights, req.turbo)?;
             let pdd_plan = sess.pipeline.adapters().pdd_plan();
             (
@@ -1877,9 +1798,9 @@ impl ModelPlugin for QwenImage2Plugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(active_dit),
+            let dit_loader = strassen_model::open_component_loader(
+                &engine,
+                active_dit,
                 "transformer",
                 quant_policy,
             )?
@@ -1891,9 +1812,9 @@ impl ModelPlugin for QwenImage2Plugin {
                 .map_err(|e| ModelError::Weights(e.to_string()))?;
             let vae_cfg = QwenImage21VaeConfig::from_component(vae_comp)
                 .unwrap_or_else(|_| QwenImage21VaeConfig::qwen_image_21());
-            let vae_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(vae_source),
+            let vae_loader = strassen_model::open_component_loader(
+                &engine,
+                vae_source,
                 "vae",
                 QuantPolicy::force_bf16(),
             )?;
@@ -2197,5 +2118,113 @@ mod plugin_tests {
 
         let oom = map_qwen2_vae_err("decode", QwenImage2Error::Executor(Error::OutOfMemory("oom".into())));
         assert!(matches!(oom, ModelError::Strassen(Error::OutOfMemory(_))));
+    }
+
+
+    // Construct the session and adapters without running a model step.
+    fn adapter_fixture() -> QwenImage2Session {
+        let engine = Engine::cpu(strassen::SmArch::Sm89);
+        let cfg = crate::QwenImage2Config {
+            variant: crate::QwenImage2Variant::Custom,
+            patch_size: 1,
+            in_channels: 8,
+            out_channels: 8,
+            num_layers: 1,
+            num_attention_heads: 2,
+            attention_head_dim: 16,
+            context_in_dim: 32,
+            timestep_embed_dim: 16,
+            mlp_ratio: 2,
+            axes_dims_rope: [4, 6, 6],
+            eps: 1e-6,
+            causal_condition: true,
+        };
+        let pipeline = QwenImage2Pipeline::synthetic(
+            Arc::clone(&engine),
+            cfg,
+            strassen::QuantLane::Bf16,
+            42,
+            false,
+        )
+        .unwrap();
+        QwenImage2Session::from_pipeline(engine, pipeline, None, "fixture")
+    }
+
+    #[test]
+    fn adapter_replacement_failure_keeps_active_state_and_cached_restore() {
+        use strassen::adapter::{LoraAdapter, LoraFormat};
+        let mut session = adapter_fixture();
+        let key = |sha: &str| {
+            vec![ActiveQwen2AdapterKey {
+                slot_name: "user".into(),
+                sha256: sha.into(),
+                kind: "standard_lora",
+            }]
+        };
+        let stack = |name: &str| {
+            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers(
+                name,
+                LoraFormat::DiffusersLora,
+                -0.5,
+                Vec::new(),
+            ))
+        };
+        let active = &mut session.active_adapters;
+        let pipeline = &mut session.pipeline;
+        let cache = &mut session.adapter_cache;
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || Ok(stack("a")))
+                .unwrap()
+        );
+        let failure = cache.swap_on_pipeline(pipeline, active, &key("b"), || {
+            Err(ModelError::Weights("unreadable replacement".into()))
+        });
+        assert!(matches!(failure, Err(ModelError::Weights(_))));
+        assert_eq!(*active, key("a"));
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert!(
+            !cache
+                .swap_on_pipeline(pipeline, active, &key("b"), || Ok(stack("b")))
+                .unwrap()
+        );
+        assert!(
+            cache
+                .swap_on_pipeline(pipeline, active, &key("a"), || panic!(
+                    "lost cached adapter"
+                ))
+                .unwrap()
+        );
+        assert_eq!(pipeline.adapters().caller_loras[0].name, "a");
+        assert_eq!(pipeline.adapters().caller_loras[0].strength, -0.5);
+    }
+
+    #[test]
+    fn vae_retry_preserves_cancellation_and_only_retries_oom() {
+        let session = adapter_fixture();
+        let engine = Arc::clone(&session.engine);
+        let mut harness = strassen_model::LocalRunHarness::new()
+            .with_engine(Arc::clone(&engine))
+            .with_session(Box::new(session));
+        let mut ctx = harness.ctx().unwrap();
+        let mut attempts = Vec::new();
+        let result = run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "decode", 0, |_, strips| {
+            attempts.push(strips.is_some());
+            if attempts.len() == 1 {
+                Err(Error::OutOfMemory("fixture".into()).into())
+            } else {
+                Ok(42)
+            }
+        });
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(attempts, [false, true]);
+        let mut calls = 0;
+        let result: Result<()> =
+            run_qwen2_vae_with_oom_retry(&mut ctx, &engine, "encode", 0, |_, _| {
+                calls += 1;
+                Err(Error::Cancelled.into())
+            });
+        assert_eq!(calls, 1);
+        assert!(matches!(result, Err(ModelError::Cancelled)));
     }
 }
