@@ -2178,6 +2178,63 @@ impl H3GraphRegime {
     }
 }
 
+/// Baseline non-activation VRAM reserve subtracted before checking unstriped headroom:
+/// accounts for co-resident idle `cozy-llama` CUDA context (~560 MiB), `next_scratch_capacity_bytes`
+/// `+12.5%` VMM scratch slab growth cushion (~300 MiB on 5s 38k tokens), and `varena` safety slack
+/// (~192 MiB) so 5s `1344×768` under `--gpu-memory-limit 6GiB` engages host-staged striping instead
+/// of mapping an unstriped `~2.65 GiB` scratch slab.
+const H3_STRIPING_RUNTIME_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Additional headroom reserved when runtime LoRAs (such as PDD-8 Turbo) are active so CoW
+/// quantized LoRA baking (`base_pin + baked_pin + 64 MiB` bake scratch) fits cleanly alongside
+/// activations and never falls back to unbounded `lora_cache` accumulation.
+const H3_STRIPING_LORA_BAKE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Compute the effective planning VRAM budget passed to
+/// [`MinimaxH3Model::recommended_activation_striping`], accounting for non-activation runtime
+/// overhead and active LoRA CoW baking peak. Returns `None` when `raw_budget_bytes == 0`
+/// (uncapped/unknown budget).
+#[inline]
+pub(crate) fn effective_striping_budget_bytes(
+    raw_budget_bytes: u64,
+    has_active_loras: bool,
+) -> Option<u64> {
+    if raw_budget_bytes == 0 {
+        return None;
+    }
+    let reserve = H3_STRIPING_RUNTIME_RESERVE_BYTES.saturating_add(if has_active_loras {
+        H3_STRIPING_LORA_BAKE_RESERVE_BYTES
+    } else {
+        0
+    });
+    Some(raw_budget_bytes.saturating_sub(reserve))
+}
+
+/// Compute effective free VRAM headroom respecting an explicit `--gpu-memory-limit` cap
+/// (`budget_cap_bytes > 0`) on larger GPUs (e.g. a 32 GiB RTX 5090 capped to 6 GiB) so dual-regime
+/// `StepGraph` and warm LRU retention policies never mistake uncapped physical VRAM for usable
+/// headroom.
+#[inline]
+pub(crate) fn effective_free_vram_bytes(
+    used_bytes: u64,
+    total_bytes: u64,
+    budget_cap_bytes: u64,
+    vmm_weight_vram_bytes: u64,
+    use_vmm_streaming: bool,
+) -> u64 {
+    let eff_total = if budget_cap_bytes > 0 {
+        total_bytes.min(budget_cap_bytes)
+    } else {
+        total_bytes
+    };
+    let raw_free = eff_total.saturating_sub(used_bytes);
+    if use_vmm_streaming {
+        raw_free.saturating_add(vmm_weight_vram_bytes)
+    } else {
+        raw_free
+    }
+}
+
 /// Whether the device has enough free VRAM headroom to retain distinct `dense` and `sparse`
 /// `StepGraph` slots simultaneously (always `true` on CPU for offline tests; requires
 /// `>= DUAL_REGIME_GRAPH_MIN_FREE_BYTES` live free VRAM on CUDA).
@@ -2663,8 +2720,24 @@ impl MinimaxH3Pipeline {
             return None;
         }
         self.activation_striping.or_else(|| {
+            let has_active_loras = self.loras.as_ref().is_some_and(|l| !l.is_empty());
+            let eff_budget =
+                effective_striping_budget_bytes(self.engine.vram_budget_bytes(), has_active_loras)?;
             MinimaxH3Model::new(self.weights.config.clone())
-                .recommended_activation_striping(Some(self.engine.vram_budget_bytes()), total_tokens)
+                .recommended_activation_striping(Some(eff_budget), total_tokens)
+        })
+    }
+
+    #[inline]
+    fn effective_free_vram_bytes(&self) -> Option<u64> {
+        self.engine.mem_info().map(|(used, total)| {
+            effective_free_vram_bytes(
+                used,
+                total,
+                self.engine.vram_budget_bytes(),
+                self.engine.vmm_weight_vram_bytes(),
+                self.engine.use_vmm_streaming(),
+            )
         })
     }
 
@@ -3046,14 +3119,7 @@ impl MinimaxH3Pipeline {
 
             // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime StepGraph + StepCtx::chunked!
             let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
-            let free_vram = self.engine.mem_info().map(|(used, total)| {
-                let raw_free = total.saturating_sub(used);
-                if self.engine.use_vmm_streaming() {
-                    raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
-                } else {
-                    raw_free
-                }
-            });
+            let free_vram = self.effective_free_vram_bytes();
             let allow_dual = should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
             step_graphs.prepare_for_regime(regime, allow_dual, || {
                 if self.engine.is_cuda() {
@@ -3470,14 +3536,7 @@ impl MinimaxH3Pipeline {
             self.ref2va_graph_cache_misses += 1;
             // Under tight VRAM on CUDA (< DUAL_REGIME_GRAPH_MIN_FREE_BYTES), evict inactive LRU
             // entries before allocating fresh persistent buffers; otherwise evict LRU at capacity.
-            let free_vram = self.engine.mem_info().map(|(used, total)| {
-                let raw_free = total.saturating_sub(used);
-                if self.engine.use_vmm_streaming() {
-                    raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
-                } else {
-                    raw_free
-                }
-            });
+            let free_vram = self.effective_free_vram_bytes();
             let retain_cap = if should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram) {
                 H3_WARM_GRAPH_LRU_CAPACITY.saturating_sub(1)
             } else {
@@ -3961,14 +4020,7 @@ impl MinimaxH3Pipeline {
 
                 // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime cached StepGraph + StepCtx::chunked!
                 let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
-                let free_vram = self.engine.mem_info().map(|(used, total)| {
-                    let raw_free = total.saturating_sub(used);
-                    if self.engine.use_vmm_streaming() {
-                        raw_free.saturating_add(self.engine.vmm_weight_vram_bytes())
-                    } else {
-                        raw_free
-                    }
-                });
+                let free_vram = self.effective_free_vram_bytes();
                 let allow_dual =
                     should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
                 warm.graphs.prepare_for_regime(regime, allow_dual, || {
@@ -6326,5 +6378,94 @@ mod tests {
         let max_diff = ctx.to_host_f32(&x_3x).unwrap().iter().zip(ctx.to_host_f32(&x_1x).unwrap().iter()).map(|(a, b)| (a - b).abs()).fold(0.0_f32, f32::max);
         assert!(max_diff <= 1e-4, "1x rechunked staging diverged from 3x Q/K/V: {max_diff}");
         assert_eq!((b3.used_bytes(), b1.used_bytes(), b0.used_bytes()), (0, 0, 0));
+    }
+
+    #[test]
+    fn five_second_768p_6gib_engages_striping_and_clamps_capped_gpu_free_vram() {
+        let gib: u64 = 1 << 30;
+        let mib: u64 = 1 << 20;
+        let model = MinimaxH3Model::fl2va();
+
+        // Exact 5s 1344x768 default generate geometry: 120 -> 124 aligned frames, 37 latent
+        // frames, 37,296 video + 414 audio + 128 text = 37,838 tokens.
+        let geom_5s = H3SequenceGeometry::build(1344, 768, 120, 128, Vec::new()).unwrap();
+        assert_eq!(geom_5s.num_frames, 124);
+        assert_eq!(geom_5s.total_tokens, 37_838);
+
+        // 15s 1344x768 geometry: 361 -> 362 aligned frames, 109,190 tokens.
+        let geom_15s = H3SequenceGeometry::build(1344, 768, 361, 128, Vec::new()).unwrap();
+        assert_eq!(geom_15s.total_tokens, 109_190);
+
+        // Under a 6 GiB cap, effective_striping_budget_bytes accounts for runtime + cozy-llama +
+        // scratch growth cushion (+ CoW LoRA baking reserve when Turbo LoRA is active), so 5s
+        // 1344x768 engages tight host-staged activation striping instead of mapping an unstriped
+        // ~2.65 GiB scratch slab.
+        for has_lora in [false, true] {
+            let eff_6g = effective_striping_budget_bytes(6 * gib, has_lora)
+                .expect("6 GiB cap must yield an effective striping budget");
+            let stripe_5s = model
+                .recommended_activation_striping(Some(eff_6g), geom_5s.total_tokens)
+                .expect("5s 1344x768 under 6 GiB cap must engage activation striping");
+            assert!(stripe_5s.host_stage_attn_out);
+            let bd_5s =
+                model.estimate_activation_breakdown_striped(1, geom_5s.total_tokens, stripe_5s);
+            assert!(
+                bd_5s.peak_live_bytes <= crate::H3_TIGHT_6G_ACTIVATION_CAP_BYTES,
+                "5s 1344x768 striped peak ({} MiB) must stay <= 1792 MiB (has_lora={has_lora})",
+                bd_5s.peak_live_bytes / mib
+            );
+
+            // 15s 1344x768 under 6 GiB cap also stays <= 1792 MiB.
+            let stripe_15s = model
+                .recommended_activation_striping(Some(eff_6g), geom_15s.total_tokens)
+                .expect("15s 1344x768 under 6 GiB cap must engage activation striping");
+            assert!(stripe_15s.host_stage_attn_out);
+            let bd_15s =
+                model.estimate_activation_breakdown_striped(1, geom_15s.total_tokens, stripe_15s);
+            assert!(
+                bd_15s.peak_live_bytes <= crate::H3_TIGHT_6G_ACTIVATION_CAP_BYTES,
+                "15s 1344x768 striped peak ({} MiB) must stay <= 1792 MiB (has_lora={has_lora})",
+                bd_15s.peak_live_bytes / mib
+            );
+
+            // 8 GiB 5s and 24/32 GiB 5s+15s remain untouched on the unstriped CUDA Graph path.
+            let eff_8g = effective_striping_budget_bytes(8 * gib, has_lora).unwrap();
+            assert!(
+                model
+                    .recommended_activation_striping(Some(eff_8g), geom_5s.total_tokens)
+                    .is_none(),
+                "8 GiB 5s 1344x768 must stay unstriped (has_lora={has_lora})"
+            );
+            for high_gib in [24u64, 32u64] {
+                let eff_high = effective_striping_budget_bytes(high_gib * gib, has_lora).unwrap();
+                assert!(
+                    model
+                        .recommended_activation_striping(Some(eff_high), geom_5s.total_tokens)
+                        .is_none()
+                );
+                assert!(
+                    model
+                        .recommended_activation_striping(Some(eff_high), geom_15s.total_tokens)
+                        .is_none()
+                );
+            }
+        }
+
+        // Uncapped/unknown budget (0) returns None and never underflows into striping.
+        assert_eq!(effective_striping_budget_bytes(0, false), None);
+        assert_eq!(effective_striping_budget_bytes(0, true), None);
+
+        // Verify `effective_free_vram_bytes` clamps a 32 GiB RTX 5090 capped to 6 GiB so
+        // `should_retain_dual_regime_graphs` sees tight headroom instead of 26.5 GiB free.
+        let capped_free =
+            effective_free_vram_bytes(5 * gib + 512 * mib, 32 * gib, 6 * gib, 0, true);
+        assert_eq!(capped_free, 512 * mib);
+        assert!(!should_retain_dual_regime_graphs(true, Some(capped_free)));
+
+        // Uncapped 32 GiB GPU with 5.5 GiB used still reports 26.5 GiB free and allows dual slots.
+        let uncapped_free =
+            effective_free_vram_bytes(5 * gib + 512 * mib, 32 * gib, 0, 0, true);
+        assert_eq!(uncapped_free, 26 * gib + 512 * mib);
+        assert!(should_retain_dual_regime_graphs(true, Some(uncapped_free)));
     }
 }
