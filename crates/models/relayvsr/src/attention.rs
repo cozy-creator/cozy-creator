@@ -269,6 +269,15 @@ pub fn window_attention(
 
     let mut y_groups = shifted_axis_groups(height, eff_wh);
     let mut x_groups = shifted_axis_groups(width, eff_ww);
+    if ctx.engine().is_dry_run() && y_groups.len().saturating_mul(x_groups.len()) > 4 {
+        return attn.forward(
+            ctx,
+            q,
+            k,
+            v,
+            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+        );
+    }
     if ctx.engine().is_cuda() && y_groups.len().saturating_mul(x_groups.len()) > CUDA_EXACT_TILE_LIMIT {
         y_groups = coalesce_shifted_axis_groups(height, eff_wh);
         x_groups = coalesce_shifted_axis_groups(width, eff_ww);
@@ -607,6 +616,15 @@ pub fn local_attention(
     let run_ww: Vec<usize> = runs.iter().map(|r| r.ww).collect();
     let mut y_groups = truncated_axis_groups(height, &run_wh);
     let mut x_groups = truncated_axis_groups(width, &run_ww);
+    if ctx.engine().is_dry_run() && y_groups.len().saturating_mul(x_groups.len()) > 4 {
+        return attn.forward(
+            ctx,
+            q,
+            k,
+            v,
+            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
+        );
+    }
     if ctx.engine().is_cuda() && y_groups.len().saturating_mul(x_groups.len()) > CUDA_EXACT_TILE_LIMIT {
         y_groups = coalesce_truncated_axis_groups(height, &run_wh);
         x_groups = coalesce_truncated_axis_groups(width, &run_ww);

@@ -34,11 +34,11 @@ use strassen::ctx::StepCtx;
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
 use strassen::model::RunCallbacks;
-use strassen::plan::{DryRunTape, DynamicBound, TapeOp};
+use strassen::plan::{DryRunTape, DynamicBound};
 use strassen::tensor::{DType, Tensor};
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
-use strassen::{DenoiseGeometry, StepYieldGate};
+use strassen::{DenoiseGeometry, QuantLane, SmArch, StepYieldGate, WeightLoader};
 use strassen_media::mux::{
     Mp4Reader, try_decode_wav_stereo_f32,
 };
@@ -67,10 +67,8 @@ use crate::conditioning::{
 };
 use crate::connectors::{
     LTX25_CONNECTORS_DEFAULT_LEARNABLE_REGISTERS, LTX25_CONNECTORS_TEXT_PROJ_IN_FACTOR,
-    Ltx25TextConnectors,
+    Ltx25ConnectorsConfig, Ltx25TextConnectors,
 };
-#[cfg(feature = "cuda")]
-use crate::connectors::Ltx25ConnectorsConfig;
 use crate::edits::{
     AudioSpliceSide, FrameEditCompositor, LTX25_AUDIO_CROSSFADE_SECS, LTX25_SHOT_CUT_SNAP_RADIUS,
     detect_shot_changes, nearest_shot_cut, plan_pickup, plan_retake, probe_mp4,
@@ -78,20 +76,16 @@ use crate::edits::{
 };
 use crate::mel::{Ltx25MelConfig, waveform_to_log_mel_tensor};
 use crate::runner::{
-    ConditionedDenoiseOutput, Ltx25MultiRankDriver, Ltx25Pipeline, MaskedDenoiseOutput,
+    ConditionedDenoiseOutput, Ltx25MultiRankDriver, Ltx25Pipeline, Ltx25Weights,
+    MaskedDenoiseOutput,
 };
-#[cfg(feature = "cuda")]
-use crate::runner::Ltx25Weights;
-use crate::upsampler::LTX2LatentUpsamplerModel;
-#[cfg(feature = "cuda")]
-use crate::upsampler::Ltx25LatentUpsamplerConfig;
+use crate::upsampler::{LTX2LatentUpsamplerModel, Ltx25LatentUpsamplerConfig};
 use crate::video_vae::AutoencoderKLLTX2Video;
 #[cfg(feature = "cuda")]
 use crate::video_vae::Ltx25VideoVaeConfig;
 use crate::vocoder::{LTX25_VOCODER_OUTPUT_SAMPLE_RATE, LTX2VocoderWithBWE};
 #[cfg(feature = "cuda")]
 use crate::vocoder::Ltx25VocoderWithBweConfig;
-#[cfg(feature = "cuda")]
 use crate::Ltx25Config;
 use crate::{LTX25_FPS, LTX25_VAE_SPATIAL_STRIDE, Ltx25Error, Ltx25LatentGrid};
 
@@ -859,22 +853,24 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build a Stage-1 [`DryRunTape`] (`cr-415`) capturing LTX-2.5's exact two-stage (Stage 1 ->
-/// Latent 2× Upsampler -> Stage 2) + optional 4K DFR spatial epilogue + 3D Video VAE tiled decode
-/// + Audio VAE / BigVGAN BWE 48 kHz vocoder dynamic geometry with zero hand-rolled VRAM formulas.
 #[allow(clippy::too_many_arguments)]
-pub fn build_ltx25_dry_run_tape(
+fn run_ltx25_dry_run_step(
+    ctx: &mut StepCtx,
+    dit_cfg: &Ltx25Config,
+    conn_cfg: &Ltx25ConnectorsConfig,
+    up_cfg: &Ltx25LatentUpsamplerConfig,
+    dit_loader: &WeightLoader,
+    conn_loader: &WeightLoader,
+    up_loader: &WeightLoader,
     width: u32,
     height: u32,
     num_frames: u32,
     fps: f64,
-    decode_audio: bool,
     dfr: bool,
     spatial_upscalings: u32,
-    world_size: usize,
+    text_tokens: usize,
     dtype: DType,
-) -> Result<DryRunTape> {
-    let ranks = world_size.max(1);
+) -> Result<()> {
     let elem_bytes = dtype.byte_size() as u64;
     let spatial_div = if dfr { 1u32 << spatial_upscalings } else { 2 };
     let s1_w = (width / spatial_div).max(LTX25_VAE_SPATIAL_STRIDE);
@@ -894,154 +890,135 @@ pub fn build_ltx25_dry_run_tape(
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
     let s2_grid = Ltx25LatentGrid::from_pixels(num_frames, s2_h, s2_w, fps)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+    let s_txt = text_tokens.max(1);
 
-    let a_tokens = if decode_audio {
-        s1_grid.audio_tokens()
-    } else {
-        0
-    };
-    let s1_v_shape = vec![
-        1,
-        128,
-        s1_grid.latent_frames,
-        s1_grid.latent_height,
-        s1_grid.latent_width,
-    ];
-    let s2_v_shape = vec![
-        1,
-        128,
-        s2_grid.latent_frames,
-        s2_grid.latent_height,
-        s2_grid.latent_width,
-    ];
-    let a_shape = vec![1, 8, a_tokens.max(1), 16];
+    // 1. Gemma-4 text connectors projection (scoped so connector scratch rewinds before DiT).
+    let mut connectors = Ltx25TextConnectors::load(conn_cfg.clone(), conn_loader)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let conn_mask = vec![true; s_txt];
+    ctx.scope_mut(|sc| {
+        let raw_text = sc.alloc([1, s_txt, conn_cfg.text_encoder_dim()], dtype)?;
+        let _ = connectors
+            .forward(sc, &raw_text, &conn_mask)
+            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+        Ok(())
+    })?;
 
-    let mut tape = DryRunTape::new("ltx25_two_stage_av");
+    // 2. Stage 1 dual-stream AV DiT step.
+    let mut dit = Ltx25Weights::load(dit_cfg, dit_loader)?;
+    dit.forward_single_step(ctx, &s1_grid, s_txt, dtype)?;
 
-    // Op 0: Gemma-4 49-layer text connectors projection -> video/audio text streams.
-    let op_conn = tape.record_op(TapeOp::new(
-        "text_connectors_project",
-        vec![vec![1, LTX25_GEMMA_MAX_TOKENS, 3840 * 49]],
-        vec![
-            vec![1, LTX25_GEMMA_MAX_TOKENS, 4096],
-            vec![1, LTX25_GEMMA_MAX_TOKENS, 2048],
-        ],
-        dtype,
-    ));
-
-    // Op 1: Stage 1 dual-stream AV DiT denoising step.
-    let op_s1 = tape.record_op(
-        TapeOp::new(
-            "stage1_dit_av_step",
-            vec![s1_v_shape.clone(), a_shape.clone()],
-            vec![s1_v_shape.clone(), a_shape.clone()],
-            dtype,
-        )
-        .with_vendor_plan(format!(
-            "sdpa_ltx_s1_v{}_a{}_r{}",
-            s1_grid.video_tokens(),
-            a_tokens,
-            ranks
-        )),
-    );
-
-    // Op 2: 2x Spatial Latent Upsampler (Stage 1 -> Stage 2 dynamic geometry transition).
+    // 3. 2x Spatial Latent Upsampler + Stage 1 -> Stage 2 RegimeTransition declaration.
     let s2_token_bytes = (s2_grid.video_tokens() as u64)
-        .saturating_mul(4096)
+        .saturating_mul(dit_cfg.video_dim())
         .saturating_mul(elem_bytes);
-    let op_up = tape.record_op(
-        TapeOp::new(
-            "latent_upsampler_2x",
-            vec![s1_v_shape],
-            vec![s2_v_shape.clone()],
+    ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+        regime_name: if dfr {
+            format!("dfr_stage2_upscale_x{spatial_upscalings}")
+        } else {
+            "two_stage_2x_refine".to_owned()
+        },
+        transition_step: 1,
+        worst_case_batch: 1,
+        extra_bytes: s2_token_bytes,
+    });
+    let upsampler = LTX2LatentUpsamplerModel::load(up_cfg.clone(), up_loader)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+    ctx.scope(|sc| {
+        let s1_lat_5d = sc.alloc(
+            [
+                1,
+                up_cfg.in_channels,
+                s1_grid.latent_frames,
+                s1_grid.latent_height,
+                s1_grid.latent_width,
+            ],
             dtype,
-        )
-        .with_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: if dfr {
-                format!("dfr_stage2_upscale_x{spatial_upscalings}")
-            } else {
-                "two_stage_2x_refine".to_owned()
-            },
-            transition_step: 1,
-            worst_case_batch: 1,
-            extra_bytes: s2_token_bytes,
-        })
-        .with_release_after(op_s1 + 2),
-    );
+        )?;
+        let _ = upsampler
+            .forward(sc, &s1_lat_5d)
+            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
+        Ok(())
+    })?;
 
-    // Op 3: Stage 2 high-res refine DiT (+ optional 4K DFR spatially-tiled epilogue bound).
-    let mut s2_op = TapeOp::new(
-        "stage2_dit_av_refine",
-        vec![s2_v_shape.clone(), a_shape.clone()],
-        vec![s2_v_shape.clone(), a_shape.clone()],
-        dtype,
-    )
-    .with_vendor_plan(format!(
-        "sdpa_ltx_s2_v{}_a{}_r{}",
-        s2_grid.video_tokens(),
-        a_tokens,
-        ranks
-    ))
-    .with_release_after(op_up + 2);
+    // 4. Stage 2 high-res refine AV DiT step (+ optional 4K DFR spatial epilogue TilePlanBound).
+    dit.forward_single_step(ctx, &s2_grid, s_txt, dtype)?;
     if dfr && spatial_upscalings == 2 {
         let ep_grid = Ltx25LatentGrid::from_pixels(num_frames, height, width, fps)
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         let ep_tile_bytes = ((ep_grid.video_tokens() / 4).max(1) as u64)
-            .saturating_mul(4096)
+            .saturating_mul(dit_cfg.video_dim())
             .saturating_mul(elem_bytes);
-        s2_op = s2_op.with_dynamic_bound(DynamicBound::TilePlanBound {
+        ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
             max_tiles: 4,
             tile_activation_bytes: ep_tile_bytes,
             spatial_overlap_bytes: ep_tile_bytes / 4,
         });
     }
-    let op_s2 = tape.record_op(s2_op);
 
-    // Op 4: 3D Video VAE tiled spatial/temporal decode.
+    // 5. 3D Video VAE spatial/temporal tiled decode bound.
     let vae_tile_bytes =
         ((s2_grid.latent_frames.min(4) * s2_grid.latent_height * s2_grid.latent_width * 128) as u64)
             .saturating_mul(elem_bytes);
-    let op_vvae = tape.record_op(
-        TapeOp::new(
-            "ltx2_3d_video_vae_decode",
-            vec![s2_v_shape],
-            vec![vec![1, 3, num_frames as usize, height as usize, width as usize]],
-            dtype,
-        )
-        .with_dynamic_bound(DynamicBound::TilePlanBound {
-            max_tiles: s2_grid.latent_frames.div_ceil(4).max(1),
-            tile_activation_bytes: vae_tile_bytes,
-            spatial_overlap_bytes: vae_tile_bytes / 4,
-        })
-        .with_release_after(op_s2 + 1),
-    );
+    ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
+        max_tiles: s2_grid.latent_frames.div_ceil(4).max(1),
+        tile_activation_bytes: vae_tile_bytes,
+        spatial_overlap_bytes: vae_tile_bytes / 4,
+    });
+    Ok(())
+}
 
-    // Op 5: Audio VAE + BigVGAN BWE 48 kHz vocoder decode.
-    if decode_audio {
-        let out_samples =
-            ((f64::from(num_frames) / fps.max(1.0)) * f64::from(LTX25_VOCODER_OUTPUT_SAMPLE_RATE))
-                .round() as usize;
-        tape.record_op(
-            TapeOp::new(
-                "audio_vae_bigvgan_bwe_48k",
-                vec![a_shape],
-                vec![vec![1, 2, out_samples.max(1)]],
-                DType::F32,
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running LTX-2.5's text connectors, Stage 1
+/// AV DiT, 2× spatial latent upsampler, and Stage 2 refine AV DiT under `Engine::dry_run`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_ltx25_dry_run_tape(
+    width: u32,
+    height: u32,
+    num_frames: u32,
+    fps: f64,
+    _decode_audio: bool,
+    dfr: bool,
+    spatial_upscalings: u32,
+    world_size: usize,
+    dtype: DType,
+) -> Result<DryRunTape> {
+    let dit_cfg = Ltx25Config::ltx25_22b();
+    let conn_cfg = Ltx25ConnectorsConfig::ltx25();
+    let up_cfg = Ltx25LatentUpsamplerConfig::ltx25();
+    strassen_model::record_dry_run_tape(
+        "ltx25_two_stage_av",
+        SmArch::Sm89,
+        world_size.max(1),
+        0,
+        |ctx| {
+            let dit_loader =
+                WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
+                    .with_vram_budget(u64::MAX, 0);
+            let conn_loader =
+                WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 1)
+                    .with_vram_budget(u64::MAX, 0);
+            let up_loader =
+                WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 2)
+                    .with_vram_budget(u64::MAX, 0);
+            run_ltx25_dry_run_step(
+                ctx,
+                &dit_cfg,
+                &conn_cfg,
+                &up_cfg,
+                &dit_loader,
+                &conn_loader,
+                &up_loader,
+                width,
+                height,
+                num_frames,
+                fps,
+                dfr,
+                spatial_upscalings,
+                LTX25_GEMMA_MAX_TOKENS,
+                dtype,
             )
-            .with_release_after(op_vvae + 1),
-        );
-    }
-
-    let lat_bytes = ((s2_grid.video_tokens() * 128 + a_tokens * 128) as u64) * 4;
-    tape.record_transfer("gemma_text_h2d", 64 * 1024 * 1024, op_conn, op_s1);
-    tape.set_persistent_bytes(lat_bytes);
-    if ranks > 1 {
-        let per_rank = ((s2_grid.video_tokens() / ranks.max(1)) as u64)
-            .saturating_mul(4096)
-            .saturating_mul(elem_bytes);
-        tape.set_collective_bytes_per_rank(vec![per_rank; ranks]);
-    }
-    Ok(tape)
+        },
+    )
 }
 
 /// Build a structural [`GraphKey`] (`cr-416`) that automatically invalidates across stage
@@ -3438,6 +3415,96 @@ impl ModelPlugin for Ltx25Plugin {
         &LTX_2_5_SPEC
     }
 
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> Result<()> {
+        let dit_cfg = weights
+            .resource::<Ltx25Config>("transformer_config")
+            .map(|c| (*c).clone())
+            .or_else(|| {
+                weights
+                    .checkpoint("transformer")
+                    .or_else(|| weights.checkpoint("model"))
+                    .and_then(|ck| ck.component("transformer").ok())
+                    .and_then(|c| Ltx25Config::from_component(c).ok())
+            })
+            .unwrap_or_else(Ltx25Config::ltx25_22b);
+        let conn_cfg = weights
+            .resource::<Ltx25ConnectorsConfig>("connectors_config")
+            .map(|c| (*c).clone())
+            .or_else(|| {
+                weights
+                    .checkpoint("connectors")
+                    .or_else(|| weights.checkpoint("transformer"))
+                    .or_else(|| weights.checkpoint("model"))
+                    .and_then(|ck| ck.component("connectors").ok())
+                    .and_then(|c| Ltx25ConnectorsConfig::from_component(c).ok())
+            })
+            .unwrap_or_else(Ltx25ConnectorsConfig::ltx25);
+        let up_cfg = weights
+            .resource::<Ltx25LatentUpsamplerConfig>("upsampler_config")
+            .map(|c| (*c).clone())
+            .or_else(|| {
+                weights
+                    .checkpoint("latent_upsampler")
+                    .or_else(|| weights.checkpoint("transformer"))
+                    .or_else(|| weights.checkpoint("model"))
+                    .and_then(|ck| ck.component("latent_upsampler").ok())
+                    .and_then(|c| Ltx25LatentUpsamplerConfig::from_component(c).ok())
+            })
+            .unwrap_or_else(Ltx25LatentUpsamplerConfig::ltx25);
+
+        let dit_loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["transformer", "model"],
+            "transformer",
+        )?;
+        let conn_loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["connectors", "transformer", "model"],
+            "connectors",
+        )?;
+        let up_loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["latent_upsampler", "transformer", "model"],
+            "latent_upsampler",
+        )?;
+
+        let w = geom.width.max(LTX25_VAE_SPATIAL_STRIDE * 2);
+        let h = geom.height.max(LTX25_VAE_SPATIAL_STRIDE * 2);
+        let frames = geom.frames.max(9);
+        let dfr = w >= 2560 || h >= 1440;
+        let spatial_upscalings = if dfr { 2 } else { 1 };
+        let text_tokens = if geom.text_tokens > 0 {
+            geom.text_tokens as usize
+        } else {
+            LTX25_GEMMA_MAX_TOKENS
+        };
+        run_ltx25_dry_run_step(
+            ctx,
+            &dit_cfg,
+            &conn_cfg,
+            &up_cfg,
+            &dit_loader,
+            &conn_loader,
+            &up_loader,
+            w,
+            h,
+            frames,
+            LTX25_FPS,
+            dfr,
+            spatial_upscalings,
+            text_tokens,
+            DType::Bf16,
+        )
+    }
+
     fn wire_fields_for_entrypoint(
         &self,
         entrypoint: &str,
@@ -3752,7 +3819,7 @@ mod tests {
         let tape = build_ltx25_dry_run_tape(
             3840,
             2176,
-            121,
+            49,
             24.0,
             true,
             true,
@@ -3761,20 +3828,51 @@ mod tests {
             DType::Bf16,
         )
         .expect("4K DFR tape builds");
-        assert_eq!(tape.ops.len(), 6);
-        assert!(matches!(
-            tape.ops[2].dynamic_bound,
+        assert!(tape.ops.len() > 100, "real LTX-2.5 two-stage AV Engine::dry_run must record connector + DiT + upsampler ops");
+        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
+        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv3d:"))));
+        assert!(tape.ops.iter().any(|o| matches!(
+            o.dynamic_bound,
             Some(DynamicBound::RegimeTransition { .. })
-        ));
-        assert!(matches!(
-            tape.ops[3].dynamic_bound,
+        )));
+        assert!(tape.ops.iter().any(|o| matches!(
+            o.dynamic_bound,
             Some(DynamicBound::TilePlanBound { max_tiles: 4, .. })
-        ));
-        assert!(matches!(
-            tape.ops[4].dynamic_bound,
-            Some(DynamicBound::TilePlanBound { .. })
-        ));
+        )));
         assert_eq!(tape.collective_bytes_per_rank.len(), 2);
+
+        let small_tape = build_ltx25_dry_run_tape(
+            512, 512, 9, 24.0, true, false, 1, 1, DType::Bf16,
+        )
+        .unwrap();
+        let large_tape = build_ltx25_dry_run_tape(
+            1920, 1088, 121, 24.0, true, false, 1, 1, DType::Bf16,
+        )
+        .unwrap();
+        let small_plan = DevicePrepPlan::prepare(&small_tape, &OfflineUnknownResolver, 1);
+        let large_plan = DevicePrepPlan::prepare(&large_tape, &OfflineUnknownResolver, 1);
+        assert!(small_plan.activation_peak_bytes > 0);
+        assert!(
+            large_plan.activation_peak_bytes > small_plan.activation_peak_bytes,
+            "LTX-2.5 dry-run activation peak must scale monotonically ({} vs {})",
+            large_plan.activation_peak_bytes,
+            small_plan.activation_peak_bytes
+        );
+
+        let plugin_tape = Ltx25Plugin::new()
+            .build_dry_run_tape(
+                SmArch::Sm89,
+                1,
+                0,
+                &DenoiseGeometry::video(512, 512, 9)
+                    .with_text_tokens(LTX25_GEMMA_MAX_TOKENS as u32),
+                &WeightSlots::new(),
+            )
+            .expect("Ltx25Plugin::build_dry_run_tape");
+        assert_eq!(
+            plugin_tape.op_sequence_fingerprint(),
+            small_tape.op_sequence_fingerprint()
+        );
 
         let offline = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 2).offline_quote();
         assert!(offline.has_unknowns());
@@ -3799,6 +3897,62 @@ mod tests {
             },
         ];
         assert!(plan.check_admission(&caps).is_ok());
+
+        // Real anti-cheat StepVerifier proof on tiny LTX-2.5 AV DiT: CPU forward passes; extra op/alloc fails!
+        let tiny_dit = Ltx25Config {
+            num_layers: 2,
+            num_attention_heads: 4,
+            attention_head_dim: 8,
+            cross_attention_dim: 32,
+            audio_num_attention_heads: 4,
+            audio_attention_head_dim: 8,
+            audio_cross_attention_dim: 32,
+            in_channels: 16,
+            out_channels: 16,
+            audio_in_channels: 8,
+            audio_out_channels: 8,
+            timestep_embed_dim: 16,
+            ..Ltx25Config::ltx25_22b()
+        };
+        let grid = Ltx25LatentGrid::from_pixels(9, 64, 64, 24.0).unwrap();
+        let dit_tape = strassen_model::record_dry_run_tape("ltx25-tiny", SmArch::Sm89, 1, 0, |dry_ctx| {
+            let wl = WeightLoader::synthetic_on(Arc::clone(dry_ctx.engine()), QuantLane::Bf16, 0)
+                .with_vram_budget(u64::MAX, 0);
+            let mut w = Ltx25Weights::load(&tiny_dit, &wl)?;
+            w.forward_single_step(dry_ctx, &grid, 4, DType::Bf16)?;
+            Ok(())
+        })
+        .unwrap();
+        let dit_plan = DevicePrepPlan::prepare(&dit_tape, &MapWorkspaceResolver::new(), 1);
+        assert!(dit_plan.activation_peak_bytes > 0);
+
+        let cpu_eng = Engine::cpu(SmArch::Sm89);
+        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
+        let cpu_wl = WeightLoader::synthetic_on(Arc::clone(&cpu_eng), QuantLane::Bf16, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let mut cpu_dit = Ltx25Weights::load(&tiny_dit, &cpu_wl).unwrap();
+
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&dit_tape, &dit_plan));
+        cpu_dit.forward_single_step(&mut cpu_ctx, &grid, 4, DType::Bf16).unwrap();
+        let report = cpu_ctx
+            .finish_step_verification()
+            .expect("real LTX-2.5 CPU step must pass StepVerifier");
+        assert_eq!(report.observed_op_fingerprint, report.expected_op_fingerprint);
+        assert!(report.observed_op_count > 20);
+        assert!(report.observed_bytes <= report.planned_bytes);
+
+        // Negative anti-cheat test: extra undeclared op MUST fail StepVerifier!
+        cpu_ctx.attach_step_verifier(strassen::plan::StepVerifier::new(&dit_tape, &dit_plan));
+        cpu_dit.forward_single_step(&mut cpu_ctx, &grid, 4, DType::Bf16).unwrap();
+        let extra = cpu_ctx.alloc_persistent([1, 4], DType::Bf16).unwrap();
+        let _ = strassen::nn::silu(&cpu_ctx, &extra).unwrap();
+        assert!(
+            cpu_ctx
+                .finish_step_verification()
+                .expect_err("extra undeclared op must fail LTX-2.5 StepVerifier")
+                .op_mismatch
+                .is_some()
+        );
     }
 
     #[test]

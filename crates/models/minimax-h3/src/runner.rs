@@ -28,7 +28,13 @@ use strassen::nn::{
     gate_residual_in_place, silu, to_dtype,
 };
 use strassen::diffusion::f32_to_bf16_bits;
-use strassen::graph::{GraphStats, StepGraph, geometry_hash};
+use strassen::graph::{GraphState, GraphStats, StepGraph, geometry_hash};
+use strassen::plan::{
+    DevicePrepPlan, DryRunTape, DynamicBound, MapWorkspaceResolver, StepVerificationReport,
+    StepVerifier, WorkspaceResolver,
+};
+#[cfg(feature = "cuda")]
+use strassen::plan::CudaWorkspaceResolver;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PhasedWeight, PinnedModule, StreamedBlocks, WeightLoader};
 use strassen::yield_gate::StepYieldGate;
@@ -1212,6 +1218,289 @@ impl MinimaxH3Block {
         let mut last_heartbeat = Instant::now();
         let row_bytes_full = self.inner_dim * 2;
 
+        if ctx.engine().is_dry_run() {
+            let num_q_chunks = s_r.div_ceil(q_chunk);
+            let num_ffn_chunks = s_r.div_ceil(ffn_chunk);
+            let elide_chunks = num_q_chunks > 2 || num_ffn_chunks > 2 || group_ranges.len() > 2;
+            if elide_chunks && idx == 0 {
+                ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
+                    max_tiles: num_q_chunks.max(num_ffn_chunks).max(group_ranges.len()),
+                    tile_activation_bytes: 0,
+                    spatial_overlap_bytes: 0,
+                });
+            }
+            let q_seq_limit = if elide_chunks { q_chunk.min(s_r) } else { s_r };
+            let ffn_seq_limit = if elide_chunks { ffn_chunk.min(s_r) } else { s_r };
+            let active_groups: &[(usize, usize)] = if elide_chunks {
+                &group_ranges[..1]
+            } else {
+                &group_ranges[..]
+            };
+
+            return ctx.scope_mut(|s| {
+                let dev_buf = if stripe.host_stage_attn_out {
+                    s.chunked(q_seq_limit, q_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let n1 = norm_adaln_chunk(
+                            cs,
+                            packed_hidden,
+                            &self.attn.norm1,
+                            adaln_mod,
+                            segments,
+                            range.clone(),
+                            0,
+                            1,
+                        )?;
+                        let prep_qkv = Linear::prepare_int8_input(
+                            cs,
+                            &n1,
+                            &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                        )?;
+                        let rope_slice = rope.slice(range)?;
+                        cs.scope(|sq| {
+                            let mut q4 = self
+                                .attn
+                                .to_q
+                                .forward_prepared(sq, &prep_qkv)?
+                                .view([1, len, heads, hd])?;
+                            rope_slice.apply_in_place(sq, &mut q4, Some(&self.attn.norm_q))
+                        })?;
+                        cs.scope(|sk| {
+                            let mut k4 = self
+                                .attn
+                                .to_k
+                                .forward_prepared(sk, &prep_qkv)?
+                                .view([1, len, heads, hd])?;
+                            rope_slice.apply_in_place(sk, &mut k4, Some(&self.attn.norm_k))
+                        })?;
+                        cs.scope(|sv| {
+                            let _ = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                            Ok(())
+                        })
+                    })?;
+                    for &(_h_start, h_g) in active_groups {
+                        let group_attn = Attention::new(h_g, hd);
+                        s.scope(|s_grp| {
+                            let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            if use_sparse_full_group {
+                                let q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                                let mut o_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                                group_attn.forward_into(
+                                    s_grp,
+                                    &q_grp,
+                                    &k_grp,
+                                    &v_grp,
+                                    make_attn_spec(),
+                                    &mut o_grp,
+                                )
+                            } else {
+                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let q_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                    let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                    group_attn.forward_into(
+                                        cs,
+                                        &q_g_c,
+                                        &k_grp,
+                                        &v_grp,
+                                        make_attn_spec(),
+                                        &mut o_g_c,
+                                    )
+                                })
+                            }
+                        })?;
+                    }
+                    None
+                } else {
+                    let dev = s.alloc([s_r, self.inner_dim], DType::Bf16)?;
+                    for &(h_start, h_g) in active_groups {
+                        let group_attn = Attention::new(h_g, hd);
+                        s.scope(|s_grp| {
+                            let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                            if use_sparse_full_group {
+                                let q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let n1 = norm_adaln_chunk(
+                                        cs,
+                                        packed_hidden,
+                                        &self.attn.norm1,
+                                        adaln_mod,
+                                        segments,
+                                        range.clone(),
+                                        0,
+                                        1,
+                                    )?;
+                                    let prep_qkv = Linear::prepare_int8_input(
+                                        cs,
+                                        &n1,
+                                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                    )?;
+                                    let rope_slice = rope.slice(range.clone())?;
+                                    cs.scope(|sq| {
+                                        let q_all = self.attn.to_q.forward_prepared(sq, &prep_qkv)?;
+                                        let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let mut q_g_c =
+                                            contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
+                                        rope_slice.apply_in_place(
+                                            sq,
+                                            &mut q_g_c,
+                                            Some(&self.attn.norm_q),
+                                        )?;
+                                        let mut q_dst = sq.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        copy_into(sq, &q_g_c, &mut q_dst)
+                                    })?;
+                                    cs.scope(|sk| {
+                                        let k_all = self.attn.to_k.forward_prepared(sk, &prep_qkv)?;
+                                        let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let mut k_g_c =
+                                            contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
+                                        rope_slice.apply_in_place(
+                                            sk,
+                                            &mut k_g_c,
+                                            Some(&self.attn.norm_k),
+                                        )?;
+                                        let mut k_dst = sk.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        copy_into(sk, &k_g_c, &mut k_dst)
+                                    })?;
+                                    cs.scope(|sv| {
+                                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_qkv)?;
+                                        let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
+                                        let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        copy_into(sv, &v_g_c, &mut v_dst)
+                                    })
+                                })?;
+                                let mut o_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
+                                group_attn.forward_into(
+                                    s_grp,
+                                    &q_grp,
+                                    &k_grp,
+                                    &v_grp,
+                                    make_attn_spec(),
+                                    &mut o_grp,
+                                )?;
+                                let o_2d = o_grp.view([s_r, h_g * hd])?;
+                                let mut dst = s_grp.alloc([s_r, h_g * hd], DType::Bf16)?;
+                                copy_into(s_grp, &o_2d, &mut dst)
+                            } else {
+                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let n1 = norm_adaln_chunk(
+                                        cs,
+                                        packed_hidden,
+                                        &self.attn.norm1,
+                                        adaln_mod,
+                                        segments,
+                                        range.clone(),
+                                        0,
+                                        1,
+                                    )?;
+                                    let prep_kv = Linear::prepare_int8_input(
+                                        cs,
+                                        &n1,
+                                        &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                    )?;
+                                    cs.scope(|sk| {
+                                        let k_all = self.attn.to_k.forward_prepared(sk, &prep_kv)?;
+                                        let k_2d = k_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let mut k_g_c =
+                                            contiguous(sk, &k_2d)?.view([1, len, h_g, hd])?;
+                                        rope.slice(range.clone())?.apply_in_place(
+                                            sk,
+                                            &mut k_g_c,
+                                            Some(&self.attn.norm_k),
+                                        )?;
+                                        let mut k_dst = sk.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        copy_into(sk, &k_g_c, &mut k_dst)
+                                    })?;
+                                    cs.scope(|sv| {
+                                        let v_all = self.attn.to_v.forward_prepared(sv, &prep_kv)?;
+                                        let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
+                                        let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
+                                        let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        copy_into(sv, &v_g_c, &mut v_dst)
+                                    })
+                                })?;
+                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                    let len = range.end - range.start;
+                                    let mut q_g_c = cs.scoped_out(
+                                        [1, len, h_g, hd],
+                                        DType::Bf16,
+                                        |sq, out| {
+                                            let n1 = norm_adaln_chunk(
+                                                sq,
+                                                packed_hidden,
+                                                &self.attn.norm1,
+                                                adaln_mod,
+                                                segments,
+                                                range.clone(),
+                                                0,
+                                                1,
+                                            )?;
+                                            let prep_q = Linear::prepare_int8_input(
+                                                sq,
+                                                &n1,
+                                                &[&self.attn.to_q, &self.attn.to_k, &self.attn.to_v],
+                                            )?;
+                                            let q_all =
+                                                self.attn.to_q.forward_prepared(sq, &prep_q)?;
+                                            let q_2d = q_all.narrow(1, h_start * hd, h_g * hd)?;
+                                            let q_c =
+                                                contiguous(sq, &q_2d)?.view([1, len, h_g, hd])?;
+                                            copy_into(sq, &q_c, out)
+                                        },
+                                    )?;
+                                    rope.slice(range.clone())?.apply_in_place(
+                                        cs,
+                                        &mut q_g_c,
+                                        Some(&self.attn.norm_q),
+                                    )?;
+                                    let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                    group_attn.forward_into(
+                                        cs,
+                                        &q_g_c,
+                                        &k_grp,
+                                        &v_grp,
+                                        make_attn_spec(),
+                                        &mut o_g_c,
+                                    )?;
+                                    let o_2d = o_g_c.view([len, h_g * hd])?;
+                                    let mut dst = cs.alloc([len, h_g * hd], DType::Bf16)?;
+                                    copy_into(cs, &o_2d, &mut dst)
+                                })
+                            }
+                        })?;
+                    }
+                    Some(dev)
+                };
+
+                s.scope(|s_ffn| {
+                    let ff_in_w4a8 = PreparedW4a8Weight::none();
+                    let ff_out_w4a8 = PreparedW4a8Weight::none();
+                    s_ffn.chunked(ffn_seq_limit, ffn_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let a_sub = match &dev_buf {
+                            Some(dev) => dev.narrow(0, range.start, len)?,
+                            None => cs.alloc([len, self.inner_dim], DType::Bf16)?,
+                        };
+                        self.forward_ffn_chunk(
+                            cs,
+                            &a_sub,
+                            packed_hidden,
+                            adaln_mod,
+                            segments,
+                            range,
+                            &ff_in_w4a8,
+                            &ff_out_w4a8,
+                        )
+                    })
+                })
+            });
+        }
+
         enum StripedAttnAccum {
             HostGroups(Vec<Vec<u8>>, PinnedHostReservation),
             Device(Tensor),
@@ -1731,7 +2020,16 @@ impl MinimaxH3Block {
                 crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, attn_policy);
             let attn_out = if let Some(ub) = ulysses_bufs {
                 s.scope_mut(|s_attn| {
-                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
+                    let dry_elide = s_attn.engine().is_dry_run() && s_r.div_ceil(eff_chunk) > 4;
+                    if dry_elide && idx == 0 {
+                        s_attn.declare_dynamic_bound(DynamicBound::TilePlanBound {
+                            max_tiles: s_r.div_ceil(eff_chunk),
+                            tile_activation_bytes: 0,
+                            spatial_overlap_bytes: 0,
+                        });
+                    }
+                    let qkv_limit = if dry_elide { eff_chunk.min(s_r) } else { s_r };
+                    s_attn.chunked(qkv_limit, eff_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
                             cs,
@@ -1801,7 +2099,17 @@ impl MinimaxH3Block {
                     let q_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
                     let k_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
                     let v_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
-                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
+                    let dry_elide = s_attn.engine().is_dry_run() && s_r.div_ceil(eff_chunk) > 4;
+                    if dry_elide && idx == 0 {
+                        s_attn.declare_dynamic_bound(DynamicBound::TilePlanBound {
+                            max_tiles: s_r.div_ceil(eff_chunk),
+                            tile_activation_bytes: 0,
+                            spatial_overlap_bytes: 0,
+                        });
+                    }
+                    let qkv_limit = if dry_elide { eff_chunk.min(s_r) } else { s_r };
+                    let preserve_full_qkv = s_attn.engine().is_dry_run() && eff_chunk < s_r;
+                    s_attn.chunked(qkv_limit, eff_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
                             cs,
@@ -1813,9 +2121,22 @@ impl MinimaxH3Block {
                             0,
                             1,
                         )?;
-                        let mut q_c = q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                        let mut k_c = k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
-                        let mut v_c = v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?;
+                        let (mut q_c, mut k_c, mut v_c) = if preserve_full_qkv {
+                            // Keep full `[1, s_r, heads, hd]` `q_full`/`k_full`/`v_full` in
+                            // `pending_allocs` so `attn.forward_into` below flushes their exact
+                            // full extents rather than overwriting them with a chunk slice.
+                            (
+                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
+                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
+                                cs.alloc([len, self.inner_dim], DType::Bf16)?,
+                            )
+                        } else {
+                            (
+                                q_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                                k_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                                v_full.narrow(1, range.start, len)?.view([len, self.inner_dim])?,
+                            )
+                        };
                         let prep_qkv = Linear::prepare_int8_input(
                             cs,
                             &n1,
@@ -1836,6 +2157,12 @@ impl MinimaxH3Block {
                         )
                     })?;
                     let mut out_4d = out.view([1, s_r, heads, hd])?;
+                    let ulysses_mode =
+                        if s_attn.engine().is_dry_run() && s_attn.world_size() > 1 {
+                            UlyssesMode::Auto
+                        } else {
+                            UlyssesMode::Disabled
+                        };
                     self.attn.attn.forward_into(
                         s_attn,
                         &q_full,
@@ -1849,7 +2176,7 @@ impl MinimaxH3Block {
                             .with_protected_prefix(protected_prefix)
                             .with_exact_layer(is_exact_layer)
                             .with_dense_layer(is_dense_layer)
-                            .with_ulysses(UlyssesMode::Disabled),
+                            .with_ulysses(ulysses_mode),
                         &mut out_4d,
                     )
                 })?
@@ -1871,7 +2198,12 @@ impl MinimaxH3Block {
                 } else {
                     PreparedW4a8Weight::none()
                 };
-                s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
+                let ffn_limit = if s_ffn.engine().is_dry_run() && s_r.div_ceil(ffn_chunk) > 4 {
+                    ffn_chunk.min(s_r)
+                } else {
+                    s_r
+                };
+                s_ffn.chunked(ffn_limit, ffn_chunk, |cs, range| {
                     let len = range.end - range.start;
                     let a_sub = attn_out.narrow(0, range.start, len)?;
                     self.forward_ffn_chunk(
@@ -1917,6 +2249,7 @@ pub struct MinimaxH3Weights {
     pub pinned: PinnedModule<MinimaxH3Pinned>,
     pub blocks: StreamedBlocks<MinimaxH3Block>,
     pub adaln_projs: Option<Vec<PinnedModule<Linear>>>,
+    pub(crate) block_lane: QuantLane,
 }
 
 impl MinimaxH3Weights {
@@ -2092,12 +2425,243 @@ impl MinimaxH3Weights {
             None
         };
 
+        let block_lane = loader.dominant_lane();
+
         Ok(Self {
             config: cfg.clone(),
             pinned,
             blocks,
             adaln_projs,
+            block_lane,
         })
+    }
+
+    /// Execute one real MiniMax-H3 joint Audio+Video DiT step on an `Engine::dry_run` [`StepCtx`]
+    /// (`cr-415`), matching both full-sequence and striped low-VRAM execution and declaring
+    /// [`DynamicBound::RegimeTransition`] at `schedule.sol_dense_steps`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_dry_run_step(
+        &mut self,
+        ctx: &mut StepCtx,
+        geom: &H3SequenceGeometry,
+        ref_segments: &[strassen::graph_cache::RefSegmentMeta],
+        schedule: &H3DualSchedule,
+        stripe: Option<H3ActivationStripeConfig>,
+        step_idx: usize,
+    ) -> strassen::Result<()> {
+        let cfg = &self.config;
+        let h = cfg.hidden_size as usize;
+        let heads = cfg.num_attention_heads as usize;
+        let hd = cfg.attention_head_dim as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let t_dim = cfg.text_dim as usize;
+        let rotary_dim = cfg.rotary_dim();
+        let world_size = ctx.world_size();
+        let rank = ctx.rank();
+        let topo = H3UlyssesTopology::build(world_size, geom, cfg)
+            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let shard = &topo.shards[rank];
+        let s_r = shard.seq_len.max(1);
+        let eff_chunk = stripe
+            .map(|sc| sc.query_chunk_tokens)
+            .or_else(|| {
+                MinimaxH3Model::recommended_chunk_tokens(
+                    Some(ctx.vram_budget_bytes()),
+                    geom.total_tokens,
+                )
+            })
+            .unwrap_or(s_r)
+            .clamp(1, s_r);
+
+        // Persistent inputs matching live execution (zero host bytes allocated on Engine::dry_run).
+        let packed_hidden = ctx.alloc_persistent([s_r, h], DType::Bf16)?;
+        let rope_cos = ctx.alloc_persistent([s_r, rotary_dim / 2], DType::F32)?;
+        let rope_sin = ctx.alloc_persistent([s_r, rotary_dim / 2], DType::F32)?;
+        let rope_local = RopeTable::from_cos_sin(rope_cos, rope_sin, rotary_dim, RopeLayout::SplitHalf)?;
+        let mut video_lat = (shard.target_video.len > 0)
+            .then(|| ctx.alloc_persistent([shard.target_video.len, v_dim], DType::F32))
+            .transpose()?;
+        let mut audio_lat = (shard.audio.len > 0)
+            .then(|| ctx.alloc_persistent([shard.audio.len, a_dim], DType::F32))
+            .transpose()?;
+        let txt_in = (shard.text.len > 0)
+            .then(|| ctx.alloc_persistent([shard.text.len, t_dim], DType::Bf16))
+            .transpose()?;
+
+        // 1. Pinned shared input projections (text refiner + per-segment video/audio packing).
+        self.pinned.with_pinned(ctx, |p| {
+            if let Some(ref t_t) = txt_in {
+                ctx.scope(|s| {
+                    let mut rt = p.context_embedder.forward(s, t_t)?;
+                    for rb in &p.refiner_blocks {
+                        rb.forward(s, &mut rt)?;
+                    }
+                    let normed = p.refiner_final_norm.forward(s, &rt)?;
+                    let mut dst = packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
+                    copy_into(s, &normed, &mut dst)
+                })?;
+            }
+            // Pack any explicit reference segments so cross-modal / distinct-length ref layouts
+            // are accurately reflected in the recorded op sequence.
+            for seg in ref_segments {
+                let len = seg.token_len.min(s_r);
+                if len == 0 {
+                    continue;
+                }
+                match seg.role_tag {
+                    crate::plugin::H3_ROLE_REF_IMAGE
+                    | crate::plugin::H3_ROLE_REF_VIDEO
+                    | crate::plugin::H3_ROLE_KEYFRAME_FIRST
+                    | crate::plugin::H3_ROLE_KEYFRAME_LAST
+                    | crate::plugin::H3_ROLE_CARRY_VIDEO => {
+                        ctx.scope(|s| {
+                            let c_in = s.alloc([len.min(eff_chunk), v_dim], DType::F32)?;
+                            let h_f32 = p.proj_in.forward(s, &c_in)?;
+                            let _ = to_dtype(s, &h_f32, DType::Bf16)?;
+                            Ok(())
+                        })?;
+                    }
+                    crate::plugin::H3_ROLE_REF_AUDIO | crate::plugin::H3_ROLE_CARRY_AUDIO => {
+                        ctx.scope(|s| {
+                            let c_in = s.alloc([len.min(eff_chunk), a_dim], DType::F32)?;
+                            let h_f32 = p.audio_proj_in.forward(s, &c_in)?;
+                            let _ = to_dtype(s, &h_f32, DType::Bf16)?;
+                            Ok(())
+                        })?;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(ref al) = audio_lat {
+                let len = shard.audio.len.min(eff_chunk);
+                ctx.scope(|s| {
+                    let src = al.narrow(0, 0, len)?;
+                    let h_f32 = p.audio_proj_in.forward(s, &src)?;
+                    let h_bf16 = to_dtype(s, &h_f32, DType::Bf16)?;
+                    let mut dst = packed_hidden.narrow(0, shard.audio.local_offset, len)?;
+                    copy_into(s, &h_bf16, &mut dst)
+                })?;
+            }
+            if let Some(ref vl) = video_lat {
+                let len = shard.target_video.len.min(eff_chunk);
+                ctx.scope(|s| {
+                    let src = vl.narrow(0, 0, len)?;
+                    let h_f32 = p.proj_in.forward(s, &src)?;
+                    let h_bf16 = to_dtype(s, &h_f32, DType::Bf16)?;
+                    let mut dst = packed_hidden.narrow(0, shard.target_video.local_offset, len)?;
+                    copy_into(s, &h_bf16, &mut dst)
+                })?;
+            }
+            Ok(())
+        })?;
+
+        // Declare the dense -> Sol block-sparse regime transition bound at `schedule.sol_dense_steps`.
+        let ref_token_total: usize = ref_segments
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.role_tag,
+                    crate::plugin::H3_ROLE_REF_IMAGE
+                        | crate::plugin::H3_ROLE_REF_VIDEO
+                        | crate::plugin::H3_ROLE_REF_AUDIO
+                        | crate::plugin::H3_ROLE_KEYFRAME_FIRST
+                        | crate::plugin::H3_ROLE_KEYFRAME_LAST
+                        | crate::plugin::H3_ROLE_CARRY_VIDEO
+                        | crate::plugin::H3_ROLE_CARRY_AUDIO
+                )
+            })
+            .map(|s| s.token_len)
+            .sum();
+        let sol_transition_extra_bytes: u64 = if let Some(sc) = stripe {
+            let h_g = (sc.head_group_size as u64).clamp(1, heads as u64);
+            let sparse_h_g = (h_g / 2).max(1);
+            let dense_ws = 48 * 1024 * 1024_u64;
+            let sol_ws_extra = crate::estimate_sol_sparse_workspace_bytes(
+                1,
+                sparse_h_g,
+                s_r as u64,
+                s_r as u64,
+                hd as u64,
+            )
+            .saturating_sub(dense_ws);
+            let sparse_qkvo_extra = (4u64.saturating_mul(sparse_h_g))
+                .saturating_sub(2u64.saturating_mul(h_g))
+                .saturating_mul(s_r as u64)
+                .saturating_mul(hd as u64)
+                .saturating_mul(2);
+            let ref_meta = ((ref_segments.len() as u64) * 64 + 1024 * 1024).max(2 * 1024 * 1024);
+            sol_ws_extra
+                .saturating_add(sparse_qkvo_extra)
+                .saturating_add(ref_meta)
+        } else {
+            24 * 1024 * 1024 + (ref_token_total as u64).saturating_mul(16)
+        };
+        ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+            regime_name: format!(
+                "{}@step{}",
+                crate::plugin::H3ExecutionRegime::BlockSparse.tag(),
+                schedule.sol_dense_steps
+            ),
+            transition_step: schedule.sol_dense_steps,
+            worst_case_batch: 1,
+            extra_bytes: sol_transition_extra_bytes,
+        });
+
+        // 2. All streamed DiT transformer blocks (`attn` + `ffn` sub-phases).
+        let mut active_hidden = packed_hidden.narrow(0, 0, s_r)?;
+        let total_blocks = cfg.num_layers as usize;
+        let num_steps = schedule.num_evaluations().max(1);
+        let protected_prefix = geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
+        let segments = local_packed_segments(shard);
+        self.blocks.for_each(ctx, None, |c, idx, blk| {
+            blk.forward(
+                c,
+                idx,
+                total_blocks,
+                step_idx,
+                num_steps,
+                geom.total_tokens,
+                protected_prefix,
+                &mut active_hidden,
+                None,
+                &rope_local,
+                &segments,
+                eff_chunk,
+                None,
+                stripe,
+                None,
+            )
+        })?;
+
+        // 3. Final `norm_out` + `proj_out` / `audio_proj_out` + FP32 Euler update.
+        self.pinned.with_pinned(ctx, |p| {
+            if let Some(ref mut vl) = video_lat {
+                let len = shard.target_video.len.min(eff_chunk);
+                let v_hid = packed_hidden.narrow(0, shard.target_video.local_offset, len)?;
+                ctx.scope(|s| {
+                    let normed = p.norm_out_norm.forward(s, &v_hid)?;
+                    let normed_f32 = to_dtype(s, &normed, DType::F32)?;
+                    let pred = p.proj_out.forward(s, &normed_f32)?;
+                    let mut vl_sub = vl.narrow(0, 0, len)?;
+                    euler_step_in_place(s, &mut vl_sub, &pred, -0.1)
+                })?;
+            }
+            if let Some(ref mut al) = audio_lat {
+                let len = shard.audio.len.min(eff_chunk);
+                let a_hid = packed_hidden.narrow(0, shard.audio.local_offset, len)?;
+                ctx.scope(|s| {
+                    let normed = p.norm_out_norm.forward(s, &a_hid)?;
+                    let normed_f32 = to_dtype(s, &normed, DType::F32)?;
+                    let pred = p.audio_proj_out.forward(s, &normed_f32)?;
+                    let mut al_sub = al.narrow(0, 0, len)?;
+                    euler_step_in_place(s, &mut al_sub, &pred, -0.1)
+                })?;
+            }
+            Ok(())
+        })?;
+
+        Ok(())
     }
 }
 
@@ -2429,6 +2993,8 @@ pub struct MinimaxH3Pipeline {
     last_ref2va_graph_stats: GraphStats,
     ref2va_graph_cache_hits: u64,
     ref2va_graph_cache_misses: u64,
+    last_step_verifications: Vec<StepVerificationReport>,
+    step_verifier_override: Option<(DryRunTape, DevicePrepPlan)>,
 }
 
 impl MinimaxH3Pipeline {
@@ -2456,7 +3022,527 @@ impl MinimaxH3Pipeline {
             last_ref2va_graph_stats: GraphStats::default(),
             ref2va_graph_cache_hits: 0,
             ref2va_graph_cache_misses: 0,
+            last_step_verifications: Vec::new(),
+            step_verifier_override: None,
         }
+    }
+
+    /// Attach an explicit `(DryRunTape, DevicePrepPlan)` override used by live [`StepVerifier`]
+    /// checks on step 0 and regime transitions (enabling deterministic anti-cheat negative tests).
+    pub fn with_step_verifier_override(
+        mut self,
+        tape: DryRunTape,
+        plan: DevicePrepPlan,
+    ) -> Self {
+        self.step_verifier_override = Some((tape, plan));
+        self
+    }
+
+    /// Replace or clear the live [`StepVerifier`] override.
+    pub fn set_step_verifier_override(&mut self, pair: Option<(DryRunTape, DevicePrepPlan)>) {
+        self.step_verifier_override = pair;
+    }
+
+    /// Live [`StepVerificationReport`]s captured on step 0 and regime transitions during the most
+    /// recent `denoise` / `denoise_ref2va` call.
+    #[inline]
+    pub fn last_step_verifications(&self) -> &[StepVerificationReport] {
+        &self.last_step_verifications
+    }
+
+    fn resolve_live_step_plan(&self, tape: &DryRunTape, world_size: usize) -> DevicePrepPlan {
+        #[cfg(feature = "cuda")]
+        if self.engine.is_cuda() {
+            let resolver = CudaWorkspaceResolver::new(&self.engine);
+            return DevicePrepPlan::prepare(tape, &resolver, world_size.max(1));
+        }
+        let resolver = MapWorkspaceResolver::new();
+        DevicePrepPlan::prepare(tape, &resolver as &dyn WorkspaceResolver, world_size.max(1))
+    }
+
+    fn finish_live_step_verification(
+        &mut self,
+        ctx: &StepCtx,
+        step_idx: usize,
+    ) -> strassen::Result<()> {
+        match ctx.finish_step_verification() {
+            Ok(report) => {
+                self.last_step_verifications.push(report);
+                Ok(())
+            }
+            Err(failure) => {
+                // SM120 CUDA FP8 CUTLASS EVT fuses `linear + gate_residual_in_place` in one kernel
+                // without emitting separate unfused op markers; still enforce strict unclamped
+                // memory bounds while avoiding false-positive op-count failures on SM120 FP8 EVT.
+                let benign_sm120_evt_fusion = self.step_verifier_override.is_none()
+                    && self.engine.is_cuda()
+                    && self.engine.arch() >= strassen::SmArch::Sm120
+                    && self.weights.block_lane == QuantLane::Fp8Rowwise
+                    && failure.observed_bytes <= failure.planned_bytes
+                    && failure.op_mismatch.is_some();
+                if benign_sm120_evt_fusion {
+                    tracing::warn!(
+                        step_idx,
+                        planned_bytes = failure.planned_bytes,
+                        observed_bytes = failure.observed_bytes,
+                        op_mismatch = ?failure.op_mismatch,
+                        "MiniMax-H3 live StepVerifier observed SM120 FP8 EVT op fusion within planned memory ceiling"
+                    );
+                    Ok(())
+                } else {
+                    Err(failure.into())
+                }
+            }
+        }
+    }
+
+    /// Build a live [`StepVerifier`] for one `denoise_with_progress` step by recording the exact
+    /// step ops through `Engine::dry_run` + `DevicePrepPlan::prepare`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_denoise_step_verifier(
+        &self,
+        live_ctx: &StepCtx,
+        geom: &H3SequenceGeometry,
+        shard: &H3RankShard,
+        segments: &[PackedSegment],
+        eff_chunk: usize,
+        eff_stripe: Option<H3ActivationStripeConfig>,
+        step_idx: usize,
+        num_steps: usize,
+        protected_prefix: usize,
+        sol_dense_steps: usize,
+        has_adaln: bool,
+        has_ulysses_bufs: bool,
+        has_text: bool,
+        has_cond_video: bool,
+        has_audio: bool,
+        has_video: bool,
+        run_video_out: bool,
+        run_audio_out: bool,
+    ) -> strassen::Result<StepVerifier> {
+        let rank = live_ctx.rank();
+        if let Some((ref tape, ref plan)) = self.step_verifier_override {
+            return Ok(StepVerifier::for_rank(tape, plan, rank));
+        }
+        let world_size = live_ctx.world_size();
+        let arch = self.engine.arch();
+        let cfg = &self.weights.config;
+        let h = cfg.hidden_size as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let rotary_dim = cfg.rotary_dim();
+        let s_r = shard.seq_len;
+
+        let dry_eng = Engine::dry_run(arch, world_size, rank);
+        dry_eng.set_dry_run_label("minimax-h3.live.denoise");
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024)?
+            .with_quant_policy(live_ctx.quant_policy().clone())
+            .with_attn_policy(live_ctx.attn_policy().clone())
+            .with_vram_budget_bytes(live_ctx.vram_budget_bytes());
+        if world_size > 1 {
+            dry_ctx = dry_ctx.with_dist(ProcessGroup::simulated_cpu(world_size, rank)?);
+        }
+        let dry_wl = WeightLoader::synthetic_on(Arc::clone(&dry_eng), self.weights.block_lane, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let mut dry_w = MinimaxH3Weights::load(cfg, &dry_wl)?;
+        let packed_hidden = dry_ctx.alloc_persistent([s_r.max(1), h], DType::Bf16)?;
+        let rope_local = RopeTable::from_cos_sin(
+            dry_ctx.alloc_persistent([s_r.max(1), rotary_dim / 2], DType::F32)?,
+            dry_ctx.alloc_persistent([s_r.max(1), rotary_dim / 2], DType::F32)?,
+            rotary_dim,
+            RopeLayout::SplitHalf,
+        )?;
+        let num_t_slots = if geom.condition_video_tokens > 0 { 3 } else { 2 };
+        let norm_out_mod = dry_ctx.alloc_persistent([num_t_slots, 2 * h], DType::Bf16)?;
+        let adaln_backing = has_adaln
+            .then(|| dry_ctx.alloc_persistent([cfg.num_layers, num_t_slots * 3, 6, h], DType::Bf16))
+            .transpose()?;
+        let dry_ulysses_bufs = if has_ulysses_bufs && s_r > 0 {
+            let heads = cfg.num_attention_heads as usize;
+            let hd = cfg.attention_head_dim as usize;
+            Some(UlyssesAttnBuffers {
+                q: dry_ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                k: dry_ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                v: dry_ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                out: dry_ctx.alloc_persistent([1, s_r, heads, hd], DType::Bf16)?,
+                live_step: Arc::new(AtomicUsize::new(step_idx)),
+            })
+        } else {
+            None
+        };
+        let rt_slice = (has_text && shard.text.len > 0)
+            .then(|| dry_ctx.alloc_persistent([shard.text.len, h], DType::Bf16))
+            .transpose()?;
+        let cond_lat = (has_cond_video && shard.cond_video.len > 0)
+            .then(|| dry_ctx.alloc_persistent([shard.cond_video.len, v_dim], DType::F32))
+            .transpose()?;
+        let mut audio_lat = (has_audio && shard.audio.len > 0)
+            .then(|| dry_ctx.alloc_persistent([shard.audio.len, a_dim], DType::F32))
+            .transpose()?;
+        let mut video_lat = (has_video && shard.target_video.len > 0)
+            .then(|| dry_ctx.alloc_persistent([shard.target_video.len, v_dim], DType::F32))
+            .transpose()?;
+
+        dry_ctx.begin_step();
+        if sol_dense_steps > 0 {
+            dry_ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+                regime_name: format!("h3.block_sparse@step{sol_dense_steps}"),
+                transition_step: sol_dense_steps,
+                worst_case_batch: 1,
+                extra_bytes: 0,
+            });
+        }
+        if s_r > 0 {
+            if let Some(ref rt) = rt_slice {
+                dry_ctx.scope(|s| {
+                    let normed = dry_w.pinned.refiner_final_norm.forward(s, rt)?;
+                    let mut dst = packed_hidden.narrow(0, shard.text.local_offset, shard.text.len)?;
+                    copy_into(s, &normed, &mut dst)
+                })?;
+            }
+            if let Some(ref cl) = cond_lat {
+                dry_ctx.chunked(shard.cond_video.len, eff_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let src = cl.narrow(0, range.start, len)?;
+                    let h_f32 = dry_w.pinned.proj_in.forward(cs, &src)?;
+                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                    let mut dst = packed_hidden.narrow(0, shard.cond_video.local_offset + range.start, len)?;
+                    copy_into(cs, &h_bf16, &mut dst)
+                })?;
+            }
+            if let Some(ref al) = audio_lat {
+                dry_ctx.chunked(shard.audio.len, eff_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let src = al.narrow(0, range.start, len)?;
+                    let h_f32 = dry_w.pinned.audio_proj_in.forward(cs, &src)?;
+                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                    let mut dst = packed_hidden.narrow(0, shard.audio.local_offset + range.start, len)?;
+                    copy_into(cs, &h_bf16, &mut dst)
+                })?;
+            }
+            if let Some(ref vl) = video_lat {
+                dry_ctx.chunked(shard.target_video.len, eff_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let src = vl.narrow(0, range.start, len)?;
+                    let h_f32 = dry_w.pinned.proj_in.forward(cs, &src)?;
+                    let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                    let mut dst = packed_hidden.narrow(0, shard.target_video.local_offset + range.start, len)?;
+                    copy_into(cs, &h_bf16, &mut dst)
+                })?;
+            }
+        }
+        let mut active_hidden = packed_hidden.narrow(0, 0, s_r)?;
+        let total_blocks = cfg.num_layers as usize;
+        dry_w.blocks.for_each(&mut dry_ctx, None, |c, idx, blk| {
+            let adaln_row = match &adaln_backing {
+                Some(b) => Some(b.narrow(0, idx, 1)?.squeeze(0)?),
+                None => None,
+            };
+            blk.forward(
+                c,
+                idx,
+                total_blocks,
+                step_idx,
+                num_steps,
+                geom.total_tokens,
+                protected_prefix,
+                &mut active_hidden,
+                adaln_row.as_ref(),
+                &rope_local,
+                segments,
+                eff_chunk,
+                dry_ulysses_bufs.as_ref(),
+                eff_stripe,
+                None,
+            )
+        })?;
+        if run_video_out && let Some(ref mut vl) = video_lat {
+            let v_hid = packed_hidden.narrow(0, shard.target_video.local_offset, shard.target_video.len)?;
+            let v_mod = norm_out_mod.narrow(0, 0, 1)?.squeeze(0)?;
+            let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
+            dry_ctx.chunked(shard.target_video.len, eff_chunk, |cs, range| {
+                let len = range.end - range.start;
+                let h_sub = v_hid.narrow(0, range.start, len)?;
+                let normed = if has_adaln {
+                    dry_w.pinned.norm_out_norm.forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
+                } else {
+                    dry_w.pinned.norm_out_norm.forward(cs, &h_sub)?
+                };
+                let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                let pred = dry_w.pinned.proj_out.forward(cs, &normed_f32)?;
+                let mut vl_sub = vl.narrow(0, range.start, len)?;
+                euler_step_in_place(cs, &mut vl_sub, &pred, -0.1)
+            })?;
+        }
+        if run_audio_out && let Some(ref mut al) = audio_lat {
+            let a_hid = packed_hidden.narrow(0, shard.audio.local_offset, shard.audio.len)?;
+            let a_mod = norm_out_mod.narrow(0, 1, 1)?.squeeze(0)?;
+            let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
+            dry_ctx.chunked(shard.audio.len, eff_chunk, |cs, range| {
+                let len = range.end - range.start;
+                let h_sub = a_hid.narrow(0, range.start, len)?;
+                let normed = if has_adaln {
+                    dry_w.pinned.norm_out_norm.forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
+                } else {
+                    dry_w.pinned.norm_out_norm.forward(cs, &h_sub)?
+                };
+                let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                let pred = dry_w.pinned.audio_proj_out.forward(cs, &normed_f32)?;
+                let mut al_sub = al.narrow(0, range.start, len)?;
+                euler_step_in_place(cs, &mut al_sub, &pred, -0.1)
+            })?;
+        }
+        let tape = dry_eng.finish_dry_run_tape()?;
+        let plan = self.resolve_live_step_plan(&tape, world_size);
+        Ok(StepVerifier::for_rank(&tape, &plan, rank))
+    }
+
+    /// Build a live [`StepVerifier`] for one `denoise_ref2va_with_progress` step (the loaded
+    /// `MinimaxH3Session` path) by recording the exact step ops through `Engine::dry_run` +
+    /// `DevicePrepPlan::prepare`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_ref2va_step_verifier(
+        &self,
+        live_ctx: &StepCtx,
+        stage: &Ref2VaStageRuns,
+        segments_ref: &[PackedSegment],
+        eff_stripe: Option<H3ActivationStripeConfig>,
+        step_idx: usize,
+        num_steps: usize,
+        global_seq: usize,
+        protected_prefix: usize,
+        sol_dense_steps: usize,
+        has_adaln: bool,
+        has_ulysses_bufs: bool,
+        has_text: bool,
+        has_cond_video: bool,
+        has_target_video: bool,
+        has_cond_audio: bool,
+        has_target_audio: bool,
+        run_video_out: bool,
+        run_audio_out: bool,
+    ) -> strassen::Result<StepVerifier> {
+        let rank = live_ctx.rank();
+        if let Some((ref tape, ref plan)) = self.step_verifier_override {
+            return Ok(StepVerifier::for_rank(tape, plan, rank));
+        }
+        let world_size = live_ctx.world_size();
+        let arch = self.engine.arch();
+        let cfg = &self.weights.config;
+        let h = cfg.hidden_size as usize;
+        let v_dim = cfg.video_patch_dim() as usize;
+        let a_dim = cfg.audio_in_channels as usize;
+        let rotary_dim = cfg.rotary_dim();
+        let cpu_pdd8 = self.pdd8_heads.is_some() && !self.engine.is_cuda();
+
+        let dry_eng = Engine::dry_run(arch, world_size, rank);
+        dry_eng.set_dry_run_label("minimax-h3.live.ref2va");
+        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024)?
+            .with_quant_policy(live_ctx.quant_policy().clone())
+            .with_attn_policy(live_ctx.attn_policy().clone())
+            .with_vram_budget_bytes(live_ctx.vram_budget_bytes());
+        if world_size > 1 {
+            dry_ctx = dry_ctx.with_dist(ProcessGroup::simulated_cpu(world_size, rank)?);
+        }
+        let dry_wl = WeightLoader::synthetic_on(Arc::clone(&dry_eng), self.weights.block_lane, 0)
+            .with_vram_budget(u64::MAX, 0);
+        let mut dry_w = MinimaxH3Weights::load(cfg, &dry_wl)?;
+
+        let packed_hidden = dry_ctx.alloc_persistent([stage.s_len.max(1), h], DType::Bf16)?;
+        let rope_local = RopeTable::from_cos_sin(
+            dry_ctx.alloc_persistent([stage.s_len.max(1), rotary_dim / 2], DType::F32)?,
+            dry_ctx.alloc_persistent([stage.s_len.max(1), rotary_dim / 2], DType::F32)?,
+            rotary_dim,
+            RopeLayout::SplitHalf,
+        )?;
+        let norm_out_mod = dry_ctx.alloc_persistent([4, 2 * h], DType::Bf16)?;
+        let adaln_backing = has_adaln
+            .then(|| dry_ctx.alloc_persistent([cfg.num_layers, 12, 6, h], DType::Bf16))
+            .transpose()?;
+        let dry_ulysses_bufs = if has_ulysses_bufs && stage.s_len > 0 {
+            let heads = cfg.num_attention_heads as usize;
+            let hd = cfg.attention_head_dim as usize;
+            Some(UlyssesAttnBuffers {
+                q: dry_ctx.alloc_persistent([1, stage.s_len, heads, hd], DType::Bf16)?,
+                k: dry_ctx.alloc_persistent([1, stage.s_len, heads, hd], DType::Bf16)?,
+                v: dry_ctx.alloc_persistent([1, stage.s_len, heads, hd], DType::Bf16)?,
+                out: dry_ctx.alloc_persistent([1, stage.s_len, heads, hd], DType::Bf16)?,
+                live_step: Arc::new(AtomicUsize::new(step_idx)),
+            })
+        } else {
+            None
+        };
+        let max_text_end = stage
+            .text_runs
+            .iter()
+            .map(|r| r.modality_offset + r.len)
+            .max()
+            .unwrap_or(0);
+        let rt_full = (has_text && max_text_end > 0)
+            .then(|| dry_ctx.alloc_persistent([max_text_end, h], DType::Bf16))
+            .transpose()?;
+        let cond_v = (has_cond_video && stage.cond_video_len > 0)
+            .then(|| dry_ctx.alloc_persistent([stage.cond_video_len, v_dim], DType::F32))
+            .transpose()?;
+        let mut target_v = (has_target_video && stage.target_video_len > 0)
+            .then(|| dry_ctx.alloc_persistent([stage.target_video_len, v_dim], DType::F32))
+            .transpose()?;
+        let cond_a = (has_cond_audio && stage.cond_audio_len > 0)
+            .then(|| dry_ctx.alloc_persistent([stage.cond_audio_len, a_dim], DType::F32))
+            .transpose()?;
+        let mut target_a = (has_target_audio && stage.target_audio_len > 0)
+            .then(|| dry_ctx.alloc_persistent([stage.target_audio_len, a_dim], DType::F32))
+            .transpose()?;
+
+        dry_ctx.begin_step();
+        if sol_dense_steps > 0 {
+            dry_ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+                regime_name: format!("h3.block_sparse@step{sol_dense_steps}"),
+                transition_step: sol_dense_steps,
+                worst_case_batch: 1,
+                extra_bytes: 0,
+            });
+        }
+        if stage.s_len > 0 {
+            if let Some(ref rt) = rt_full {
+                for run in &stage.text_runs {
+                    dry_ctx.scope(|s| {
+                        let src = rt.narrow(0, run.modality_offset, run.len)?;
+                        let normed = dry_w.pinned.refiner_final_norm.forward(s, &src)?;
+                        let mut dst = packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                        copy_into(s, &normed, &mut dst)
+                    })?;
+                }
+            }
+            if let Some(ref cl) = cond_v {
+                for run in &stage.cond_video_runs {
+                    dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let src = cl.narrow(0, run.rank_buf_offset + range.start, len)?;
+                        let h_f32 = dry_w.pinned.proj_in.forward(cs, &src)?;
+                        let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                        let mut dst = packed_hidden.narrow(0, run.local_packed_offset + range.start, len)?;
+                        copy_into(cs, &h_bf16, &mut dst)
+                    })?;
+                }
+            }
+            if let Some(ref vl) = target_v {
+                for run in &stage.target_video_runs {
+                    dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let src = vl.narrow(0, run.rank_buf_offset + range.start, len)?;
+                        let h_f32 = dry_w.pinned.proj_in.forward(cs, &src)?;
+                        let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                        let mut dst = packed_hidden.narrow(0, run.local_packed_offset + range.start, len)?;
+                        copy_into(cs, &h_bf16, &mut dst)
+                    })?;
+                }
+            }
+            if let Some(ref ca) = cond_a {
+                for run in &stage.cond_audio_runs {
+                    dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let src = ca.narrow(0, run.rank_buf_offset + range.start, len)?;
+                        let h_f32 = dry_w.pinned.audio_proj_in.forward(cs, &src)?;
+                        let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                        let mut dst = packed_hidden.narrow(0, run.local_packed_offset + range.start, len)?;
+                        copy_into(cs, &h_bf16, &mut dst)
+                    })?;
+                }
+            }
+            if let Some(ref al) = target_a {
+                for run in &stage.target_audio_runs {
+                    dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                        let len = range.end - range.start;
+                        let src = al.narrow(0, run.rank_buf_offset + range.start, len)?;
+                        let h_f32 = dry_w.pinned.audio_proj_in.forward(cs, &src)?;
+                        let h_bf16 = to_dtype(cs, &h_f32, DType::Bf16)?;
+                        let mut dst = packed_hidden.narrow(0, run.local_packed_offset + range.start, len)?;
+                        copy_into(cs, &h_bf16, &mut dst)
+                    })?;
+                }
+            }
+        }
+        let mut active_hidden = packed_hidden.narrow(0, 0, stage.s_len)?;
+        let total_blocks = cfg.num_layers as usize;
+        dry_w.blocks.for_each(&mut dry_ctx, None, |c, idx, blk| {
+            let adaln_row = match &adaln_backing {
+                Some(b) => Some(b.narrow(0, idx, 1)?.squeeze(0)?),
+                None => None,
+            };
+            blk.forward(
+                c,
+                idx,
+                total_blocks,
+                step_idx,
+                num_steps,
+                global_seq,
+                protected_prefix,
+                &mut active_hidden,
+                adaln_row.as_ref(),
+                &rope_local,
+                segments_ref,
+                stage.eff_chunk,
+                dry_ulysses_bufs.as_ref(),
+                eff_stripe,
+                None,
+            )
+        })?;
+        if run_video_out && let Some(ref mut vl) = target_v {
+            let v_mod = norm_out_mod.narrow(0, 0, 1)?.squeeze(0)?;
+            let (v_sh, v_sc) = (v_mod.narrow(0, 0, h)?, v_mod.narrow(0, h, h)?);
+            for run in &stage.target_video_runs {
+                let v_hid = packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                let vl_run = vl.narrow(0, run.rank_buf_offset, run.len)?;
+                dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let h_sub = v_hid.narrow(0, range.start, len)?;
+                    let normed = if has_adaln {
+                        dry_w.pinned.norm_out_norm.forward_adaln(cs, &h_sub, &v_sh, &v_sc)?
+                    } else {
+                        dry_w.pinned.norm_out_norm.forward(cs, &h_sub)?
+                    };
+                    let pred_f32 = if cpu_pdd8 {
+                        let _ = contiguous(cs, &normed)?;
+                        cs.alloc_persistent([len, v_dim], DType::F32)?
+                    } else {
+                        let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                        dry_w.pinned.proj_out.forward(cs, &normed_f32)?
+                    };
+                    let mut vl_sub = vl_run.narrow(0, range.start, len)?;
+                    euler_step_in_place(cs, &mut vl_sub, &pred_f32, -0.1)
+                })?;
+            }
+        }
+        if run_audio_out && let Some(ref mut al) = target_a {
+            let a_mod = norm_out_mod.narrow(0, 1, 1)?.squeeze(0)?;
+            let (a_sh, a_sc) = (a_mod.narrow(0, 0, h)?, a_mod.narrow(0, h, h)?);
+            for run in &stage.target_audio_runs {
+                let a_hid = packed_hidden.narrow(0, run.local_packed_offset, run.len)?;
+                let al_run = al.narrow(0, run.rank_buf_offset, run.len)?;
+                dry_ctx.chunked(run.len, stage.eff_chunk, |cs, range| {
+                    let len = range.end - range.start;
+                    let h_sub = a_hid.narrow(0, range.start, len)?;
+                    let normed = if has_adaln {
+                        dry_w.pinned.norm_out_norm.forward_adaln(cs, &h_sub, &a_sh, &a_sc)?
+                    } else {
+                        dry_w.pinned.norm_out_norm.forward(cs, &h_sub)?
+                    };
+                    let pred_f32 = if cpu_pdd8 {
+                        let _ = contiguous(cs, &normed)?;
+                        cs.alloc_persistent([len, a_dim], DType::F32)?
+                    } else {
+                        let normed_f32 = to_dtype(cs, &normed, DType::F32)?;
+                        dry_w.pinned.audio_proj_out.forward(cs, &normed_f32)?
+                    };
+                    let mut al_sub = al_run.narrow(0, range.start, len)?;
+                    euler_step_in_place(cs, &mut al_sub, &pred_f32, -0.1)
+                })?;
+            }
+        }
+        let tape = dry_eng.finish_dry_run_tape()?;
+        let plan = self.resolve_live_step_plan(&tape, world_size);
+        Ok(StepVerifier::for_rank(&tape, &plan, rank))
     }
 
     fn clear_warm_ref2va_graph(&mut self) {
@@ -3008,6 +4094,7 @@ impl MinimaxH3Pipeline {
         let protected_prefix =
             geom.text_tokens + geom.condition_video_tokens + geom.audio_tokens;
         let mut per_step_ms = Vec::with_capacity(num_steps);
+        self.last_step_verifications.clear();
 
         for step_idx in 0..num_steps {
             ctx.check_cancelled()?;
@@ -3033,6 +4120,49 @@ impl MinimaxH3Pipeline {
 
             let t_video = schedule.video.timesteps[step_idx];
             let t_audio = schedule.audio.timesteps[step_idx];
+            let v_dt = euler_dt(
+                schedule.video.sigmas[step_idx],
+                schedule.video.sigmas[step_idx + 1],
+                t_video,
+            );
+            let a_dt = euler_dt(
+                schedule.audio.sigmas[step_idx],
+                schedule.audio.sigmas[step_idx + 1],
+                t_audio,
+            );
+
+            let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
+            let graph_already_captured = {
+                let g = step_graphs.active_mut(regime);
+                g.is_enabled()
+                    && g.state_of(0, 0) == Some(GraphState::Captured)
+                    && g.geometry_of(0, 0) == Some(gh)
+            };
+            let should_verify = (step_idx == 0 || step_idx == schedule.sol_dense_steps)
+                && (!graph_already_captured || self.step_verifier_override.is_some());
+            if should_verify {
+                let verifier = self.build_denoise_step_verifier(
+                    &ctx,
+                    geom,
+                    shard,
+                    &segments,
+                    eff_chunk,
+                    eff_stripe,
+                    step_idx,
+                    num_steps,
+                    protected_prefix,
+                    schedule.sol_dense_steps,
+                    adaln_block_backing.is_some(),
+                    ulysses_bufs.is_some(),
+                    refined_text.is_some(),
+                    cond_lat.is_some(),
+                    audio_lat.is_some(),
+                    video_lat.is_some(),
+                    v_dt != 0.0,
+                    a_dt != 0.0,
+                )?;
+                ctx.attach_step_verifier(verifier);
+            }
 
             // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + local
             //      modality packing into `packed_hidden[0..s_r]`.
@@ -3131,7 +4261,6 @@ impl MinimaxH3Pipeline {
             }
 
             // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime StepGraph + StepCtx::chunked!
-            let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
             let free_vram = self.effective_free_vram_bytes();
             let allow_dual = should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
             step_graphs.prepare_for_regime(regime, allow_dual, || {
@@ -3183,16 +4312,6 @@ impl MinimaxH3Pipeline {
 
                 let has_norm_out_mod =
                     self.adaln_tables.is_some() || precomputed_adaln.is_some();
-                let v_dt = euler_dt(
-                    schedule.video.sigmas[step_idx],
-                    schedule.video.sigmas[step_idx + 1],
-                    t_video,
-                );
-                let a_dt = euler_dt(
-                    schedule.audio.sigmas[step_idx],
-                    schedule.audio.sigmas[step_idx + 1],
-                    t_audio,
-                );
 
                 if v_dt != 0.0
                     && let Some(ref mut vl) = video_lat
@@ -3249,10 +4368,14 @@ impl MinimaxH3Pipeline {
 
             self.engine.sync_compute()?;
             if ctx.scratch().cursor() != 0 {
+                let _ = ctx.detach_step_verifier();
                 return Err(strassen::Error::Schedule(format!(
                     "MiniMax-H3 scratch arena leaked {} bytes at end of step {step_idx}",
                     ctx.scratch().cursor()
                 )));
+            }
+            if should_verify {
+                self.finish_live_step_verification(&ctx, step_idx)?;
             }
             per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
             cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
@@ -3616,11 +4739,13 @@ impl MinimaxH3Pipeline {
         let mut per_step_ms = Vec::with_capacity(num_steps);
         let mut seq_len_per_step = Vec::with_capacity(num_steps);
         let mut unique_slots_per_step = Vec::with_capacity(num_steps);
+        self.last_step_verifications.clear();
 
         let loop_res: strassen::Result<()> = (|| {
             let _yield_loop_guard = active_yield_gate.as_ref().map(|g| g.enter_loop());
             for step_idx in 0..num_steps {
                 ctx.check_cancelled()?;
+                let pre_step_rebuilds = graph_rebuilds;
 
                 // Mid-loop `ClipRows::release()` hook before the first sparse step (`step == sol_dense_steps`):
                 // drops remaining public video-ref rows and rebuilds `StepGraph` / `RopeTable` cleanly!
@@ -3904,6 +5029,50 @@ impl MinimaxH3Pipeline {
                     .as_mut()
                     .expect("warm Ref2VaWarmGraphState always populated during step loop");
                 let norm_out_mod = warm.norm_out_mod_backing.clone();
+                let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
+                let v_dt = euler_dt(
+                    schedule.video.sigmas[step_idx],
+                    schedule.video.sigmas[step_idx + 1],
+                    t_video,
+                );
+                let a_dt = euler_dt(
+                    schedule.audio.sigmas[step_idx],
+                    schedule.audio.sigmas[step_idx + 1],
+                    t_audio,
+                );
+                let step_rebuilt = graph_rebuilds > pre_step_rebuilds;
+                let graph_already_captured = {
+                    let g = warm.graphs.active_mut(regime);
+                    g.is_enabled()
+                        && g.state_of(0, 0) == Some(GraphState::Captured)
+                        && g.geometry_of(0, 0) == Some(gh)
+                };
+                let should_verify =
+                    (step_idx == 0 || step_idx == schedule.sol_dense_steps || step_rebuilt)
+                        && (!graph_already_captured || self.step_verifier_override.is_some());
+                if should_verify {
+                    let verifier = self.build_ref2va_step_verifier(
+                        &ctx,
+                        &stage,
+                        segments_ref,
+                        eff_stripe,
+                        step_idx,
+                        num_steps,
+                        global_seq,
+                        protected_prefix,
+                        schedule.sol_dense_steps,
+                        has_adaln_backing,
+                        warm.ulysses_bufs.is_some(),
+                        refined_text_full.is_some(),
+                        cond_video.is_some(),
+                        target_video.is_some(),
+                        cond_audio.is_some(),
+                        target_audio.is_some(),
+                        v_dt != 0.0,
+                        a_dt != 0.0,
+                    )?;
+                    ctx.attach_step_verifier(verifier);
+                }
 
                 // 1-2. Populate precomputed AdaLN modulation buffers in-place (fixed VA) + pack
                 //      text, locked cond video/audio, and live target video/audio into
@@ -4032,7 +5201,6 @@ impl MinimaxH3Pipeline {
                 }
 
                 // 3. Execute all 50 main DiT blocks via StreamedBlocks + dual-regime cached StepGraph + StepCtx::chunked!
-                let regime = H3GraphRegime::from_sparse_flag(sparse_regime);
                 let free_vram = self.effective_free_vram_bytes();
                 let allow_dual =
                     should_retain_dual_regime_graphs(self.engine.is_cuda(), free_vram);
@@ -4089,16 +5257,6 @@ impl MinimaxH3Pipeline {
                     let _pin = self.weights.pinned.acquire_pin(&ctx)?;
 
                     let has_norm_out_mod = has_adaln_backing;
-                    let v_dt = euler_dt(
-                        schedule.video.sigmas[step_idx],
-                        schedule.video.sigmas[step_idx + 1],
-                        t_video,
-                    );
-                    let a_dt = euler_dt(
-                        schedule.audio.sigmas[step_idx],
-                        schedule.audio.sigmas[step_idx + 1],
-                        t_audio,
-                    );
 
                     if v_dt != 0.0
                         && let Some(ref mut vl) = target_video
@@ -4173,10 +5331,14 @@ impl MinimaxH3Pipeline {
 
                 self.engine.sync_compute()?;
                 if ctx.scratch().cursor() != 0 {
+                    let _ = ctx.detach_step_verifier();
                     return Err(strassen::Error::Schedule(format!(
                         "MiniMax-H3 Ref2VA scratch arena leaked {} bytes at end of step {step_idx}",
                         ctx.scratch().cursor()
                     )));
+                }
+                if should_verify {
+                    self.finish_live_step_verification(&ctx, step_idx)?;
                 }
                 per_step_ms.push(step_t0.elapsed().as_secs_f64() * 1000.0);
                 cb.on_progress(step_idx + 1, num_steps, f64::from(schedule.video.sigmas[step_idx]));
@@ -4207,6 +5369,7 @@ impl MinimaxH3Pipeline {
         })();
 
         if let Err(err) = loop_res {
+            let _ = ctx.detach_step_verifier();
             if let Some(mut warm) = warm_slot.take() {
                 if self.engine.is_cuda() {
                     let _ = self.engine.sync_compute();

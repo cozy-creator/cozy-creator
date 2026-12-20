@@ -574,6 +574,15 @@ fn build_connector_rope(
     heads: usize,
     head_dim: usize,
 ) -> Result<RopeTable> {
+    let layout = match cfg.rope_type {
+        Ltx25RopeType::Split => RopeLayout::SplitHalf,
+        Ltx25RopeType::Interleaved => RopeLayout::Interleaved,
+    };
+    if ctx.engine().is_dry_run() {
+        let cos = ctx.alloc_persistent([seq_len, heads, head_dim / 2], DType::F32)?;
+        let sin = ctx.alloc_persistent([seq_len, heads, head_dim / 2], DType::F32)?;
+        return Ok(RopeTable::from_cos_sin(cos, sin, head_dim, layout)?);
+    }
     let dim = heads * head_dim;
     let (cos_vals, sin_vals) = build_connector_1d_rope_tables(
         seq_len,
@@ -584,10 +593,6 @@ fn build_connector_rope(
     );
     let cos = ctx.from_host_f32(&cos_vals, [seq_len, heads, head_dim / 2])?;
     let sin = ctx.from_host_f32(&sin_vals, [seq_len, heads, head_dim / 2])?;
-    let layout = match cfg.rope_type {
-        Ltx25RopeType::Split => RopeLayout::SplitHalf,
-        Ltx25RopeType::Interleaved => RopeLayout::Interleaved,
-    };
     Ok(RopeTable::from_cos_sin(cos, sin, head_dim, layout)?)
 }
 

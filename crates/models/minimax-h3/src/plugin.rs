@@ -26,10 +26,13 @@ use cozy_plugin_spec::{
 };
 use serde_json::Value;
 use strassen::adapter::{AttentionPolicy, InferenceProfile};
+use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::toolkit::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta, TensorSig};
-use strassen::toolkit::plan::{DryRunTape, DynamicBound, MapWorkspaceResolver, TapeOp};
-use strassen::{DType, QuantLane};
+use strassen::toolkit::plan::{
+    DryRunTape, WorkspaceQuery, WorkspaceResolution, WorkspaceResolver,
+};
+use strassen::{DenoiseGeometry, QuantLane, SmArch, WeightLoader};
 use strassen_model::{
     CompanionSlotSpec, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
     Result as ModelResult, RunCtx, VARIANT_NAME_RESOURCE_KEY, WarmSessionKeySpec, WeightSlots,
@@ -371,19 +374,32 @@ pub fn build_h3_graph_key(params: &H3GraphKeyParams) -> GraphKey {
 // `DryRunTape` / `DevicePrepPlan` (`cr-415`)
 // ============================================================================
 
-/// Vendor workspace plan tag for striped low-VRAM SDPA.
-pub const H3_SDPA_STRIPED_PLAN_TAG: &str = "h3.sdpa.striped";
-/// Vendor workspace plan tag for full-sequence SDPA.
-pub const H3_SDPA_FULL_PLAN_TAG: &str = "h3.sdpa.full";
+/// Default [`WorkspaceResolver`] for MiniMax-H3 SDPA vendor workspaces (`48 MiB`) resolving real
+/// `Engine::dry_run` `sdpa:...` tags while failing closed on unknown vendor tags.
+#[derive(Debug, Clone, Copy)]
+pub struct H3DefaultWorkspaceResolver {
+    pub workspace_bytes: u64,
+}
 
-/// Build a Stage-1 [`DryRunTape`] (`cr-415`) for one MiniMax-H3 denoising step, declaring:
-/// - Exact ordered ops (`pack_hidden`, `ref_segments.pack`, striped or full `attn.kv_proj`,
-///   `attn.sdpa`, `ffn.swiglu`, `proj_out.euler`);
-/// - Exact [`DynamicBound::RegimeTransition`] at `schedule.sol_dense_steps` (step 4 for Turbo)
-///   accounting for the dense-to-block-sparse Sol transition AND ordered reference segment metadata;
-/// - In-flight double-buffered block prefetch transfer descriptor;
-/// - Persistent pinned state, graph overhead (`0` in striped low-VRAM mode), and per-rank Ulysses
-///   collective buffers.
+impl WorkspaceResolver for H3DefaultWorkspaceResolver {
+    fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
+        if query.vendor_plan_tag.starts_with("sdpa:") {
+            WorkspaceResolution::Resolved(self.workspace_bytes)
+        } else {
+            WorkspaceResolution::Unknown {
+                reason: format!(
+                    "H3DefaultWorkspaceResolver does not recognize vendor plan `{}` for op `{}`",
+                    query.vendor_plan_tag, query.op_name
+                ),
+            }
+        }
+    }
+}
+
+/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one MiniMax-H3 DiT denoising step
+/// (refiner/packing + all streamed transformer blocks + `DynamicBound::RegimeTransition` at
+/// `schedule.sol_dense_steps` + `norm_out`/`proj_out`/`audio_proj_out`/Euler) under
+/// `Engine::dry_run` + `WeightLoader`.
 pub fn build_h3_dry_run_tape(
     model: &MinimaxH3Model,
     geom: &H3SequenceGeometry,
@@ -394,225 +410,29 @@ pub fn build_h3_dry_run_tape(
     world_size: usize,
 ) -> DryRunTape {
     let ranks = world_size.max(1);
-    let cfg = &model.config;
-    let h = cfg.hidden_size as usize;
-    let heads = cfg.num_attention_heads as usize;
-    let hd = cfg.attention_head_dim as usize;
-    let ff = cfg.ffn_dim as usize;
-    let v_dim = cfg.video_patch_dim() as usize;
-    let a_dim = cfg.audio_in_channels as usize;
-
-    let s_total = geom.total_tokens.max(1);
-    let s_r = s_total.div_ceil(ranks);
-    let v_rows = geom.target_video_tokens.div_ceil(ranks);
-    let a_rows = geom.audio_tokens.div_ceil(ranks);
-
-    let mut tape = DryRunTape::new("minimax-h3.denoise.step");
-
-    // Op 0: Packed unified hidden sequence `[s_r, H]` BF16 — live through end of step.
-    let op_pack = tape.record_op(TapeOp::new(
-        "h3.pack_hidden",
-        vec![vec![v_rows, v_dim], vec![a_rows, a_dim]],
-        vec![vec![s_r, h]],
-        DType::Bf16,
-    ));
-
-    // Op 1: Ordered reference segment packing metadata (fingerprint changes when ref roles/lengths change!).
-    let ref_shapes: Vec<Vec<usize>> = ref_segments
-        .iter()
-        .map(|seg| vec![seg.role_tag as usize, seg.token_len, seg.start_offset])
-        .collect();
-    let op_refs = tape.record_op(
-        TapeOp::new(
-            "h3.ref_segments.pack",
-            ref_shapes,
-            vec![],
-            DType::Bf16,
-        )
-        .with_release_after(1),
-    );
-    let _ = op_refs;
-
-    // Op 2 + Op 3: Attention projection & SDPA (striped head-group K/V vs full-sequence Q/K/V/O).
-    // Include `DynamicBound::RegimeTransition` at `schedule.sol_dense_steps` (step 4 on Turbo)
-    // capturing Sol block-sparse transition metadata + ref-segment protected prefix overhead.
-    let ref_token_total: usize = ref_segments
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.role_tag,
-                H3_ROLE_REF_IMAGE
-                    | H3_ROLE_REF_VIDEO
-                    | H3_ROLE_REF_AUDIO
-                    | H3_ROLE_KEYFRAME_FIRST
-                    | H3_ROLE_KEYFRAME_LAST
-                    | H3_ROLE_CARRY_VIDEO
-                    | H3_ROLE_CARRY_AUDIO
-            )
-        })
-        .map(|s| s.token_len)
-        .sum();
-    // Sol sparse workspace + extra sparse head tensors + per-ref metadata at step 4 transition.
-    let sol_transition_extra_bytes: u64 = if let Some(sc) = stripe {
-        let h_g = (sc.head_group_size as u64).clamp(1, heads as u64);
-        let sparse_h_g = (h_g / 2).max(1);
-        let dense_ws = 48 * 1024 * 1024_u64;
-        let sol_ws_extra = crate::estimate_sol_sparse_workspace_bytes(
-            1,
-            sparse_h_g,
-            s_r as u64,
-            s_r as u64,
-            hd as u64,
-        )
-        .saturating_sub(dense_ws);
-        let sparse_qkvo_extra = (4u64.saturating_mul(sparse_h_g))
-            .saturating_sub(2u64.saturating_mul(h_g))
-            .saturating_mul(s_r as u64)
-            .saturating_mul(hd as u64)
-            .saturating_mul(2);
-        let ref_meta = ((ref_segments.len() as u64) * 64 + 1024 * 1024).max(2 * 1024 * 1024);
-        sol_ws_extra
-            .saturating_add(sparse_qkvo_extra)
-            .saturating_add(ref_meta)
-    } else {
-        // Full-sequence Sol sparse step-4 block-index / prefix metadata (~24 MiB + ref table).
-        24 * 1024 * 1024 + (ref_token_total as u64).saturating_mul(16)
-    };
-    let regime_bound = DynamicBound::RegimeTransition {
-        regime_name: format!(
-            "{}@step{}",
-            H3ExecutionRegime::BlockSparse.tag(),
-            schedule.sol_dense_steps
-        ),
-        transition_step: schedule.sol_dense_steps,
-        worst_case_batch: 1,
-        extra_bytes: sol_transition_extra_bytes,
-    };
-
-    let (op_sdpa, ffn_chunk) = if let Some(sc) = stripe {
-        let h_g = sc.head_group_size.clamp(1, heads);
-        let q_chunk = sc.query_chunk_tokens.clamp(1, s_r);
-        let f_chunk = sc.ffn_chunk_tokens.clamp(1, s_r).min(8192);
-        // Only one head group `k_grp`, `v_grp` (`2 * [1, s_r, h_g, hd]`) + chunk scratch live!
-        let _op_kv = tape.record_op(
-            TapeOp::new(
-                "h3.attn.kv_proj_striped",
-                vec![vec![s_r, h]],
-                vec![
-                    vec![1, s_r, h_g, hd],
-                    vec![1, s_r, h_g, hd],
-                    vec![q_chunk, h + 2 * (heads * hd)],
-                ],
-                DType::Bf16,
-            )
-            .with_release_after(3),
-        );
-        let mut sdpa_out_shapes = vec![vec![1, q_chunk, h_g, hd]];
-        if !sc.host_stage_attn_out {
-            sdpa_out_shapes.push(vec![s_r, heads * hd]);
-        }
-        let op_sdpa = tape.record_op(
-            TapeOp::new(
-                "h3.attn.sdpa_striped",
-                vec![vec![1, q_chunk, h_g, hd], vec![1, s_r, h_g, hd]],
-                sdpa_out_shapes,
-                DType::Bf16,
-            )
-            .with_dynamic_bound(regime_bound)
-            .with_vendor_plan(H3_SDPA_STRIPED_PLAN_TAG)
-            .with_release_after(3),
-        );
-        (op_sdpa, f_chunk)
-    } else {
-        let _op_qkv = tape.record_op(
-            TapeOp::new(
-                "h3.attn.qkv_full",
-                vec![vec![s_r, h]],
-                vec![
-                    vec![1, s_r, heads, hd],
-                    vec![1, s_r, heads, hd],
-                    vec![1, s_r, heads, hd],
-                ],
-                DType::Bf16,
-            )
-            .with_release_after(3),
-        );
-        let op_sdpa = tape.record_op(
-            TapeOp::new(
-                "h3.attn.sdpa_full",
-                vec![vec![1, s_r, heads, hd], vec![1, s_r, heads, hd]],
-                vec![vec![s_r, heads * hd]],
-                DType::Bf16,
-            )
-            .with_dynamic_bound(regime_bound)
-            .with_vendor_plan(H3_SDPA_FULL_PLAN_TAG)
-            .with_release_after(4),
-        );
-        (op_sdpa, s_r.min(8192))
-    };
-
-    // Op 4: Chunked `to_out` + SwiGLU FFN + gated residual (runs AFTER `kv_proj`/`sdpa` release!).
-    let op_ffn = tape.record_op(
-        TapeOp::new(
-            "h3.ffn.swiglu_chunked",
-            vec![vec![ffn_chunk, h]],
-            vec![vec![ffn_chunk, 3 * ff], vec![ffn_chunk, 2 * h]],
-            DType::Bf16,
-        )
-        .with_release_after(4),
-    );
-
-    // Op 5: Final `norm_out` + `proj_out` / `audio_proj_out` + FP32 Euler update.
-    let op_out = tape.record_op(
-        TapeOp::new(
-            "h3.proj_out.euler",
-            vec![vec![s_r, h]],
-            vec![vec![v_rows, v_dim], vec![a_rows, a_dim]],
-            DType::F32,
-        )
-        .with_release_after(5),
-    );
-
-    // Double-buffered weight block prefetch transfer overlapping attention + FFN.
-    let block0_bytes = model.block_plan(0, s_total, lane).weight_bytes;
-    tape.record_transfer("h3.block.stream_prefetch", block0_bytes, op_pack, op_ffn);
-
-    // Persistent pinned shared weights + active block residency.
-    let plan_ref = model.plan_vmm_streaming_striped(6 * (1u64 << 30), geom, lane, stripe);
-    let persistent_weight_bytes = plan_ref
-        .pinned_bytes
-        .saturating_add(block0_bytes.saturating_mul(2));
-    tape.set_persistent_bytes(persistent_weight_bytes);
-
-    // Striped low-VRAM runs eagerly (0 graph exec overhead); full path budgets dual-regime graphs.
-    let graph_cost = if stripe.is_some() {
-        0
-    } else {
-        128 * 1024 * 1024
-    };
-    tape.set_graph_cost_bytes(graph_cost);
-
-    // Multi-GPU Ulysses All-to-All staging buffers per rank.
-    if ranks > 1 {
-        let ulysses_bytes = (4u64)
-            .saturating_mul(s_r as u64)
-            .saturating_mul((heads * hd) as u64)
-            .saturating_mul(2);
-        tape.set_collective_bytes_per_rank(vec![ulysses_bytes; ranks]);
-    }
-
-    let _ = (op_sdpa, op_out);
-    tape
+    strassen_model::record_dry_run_tape(
+        "minimax-h3.denoise.step",
+        SmArch::Sm89,
+        ranks,
+        0,
+        |ctx| {
+            let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), lane, 0)
+                .with_vram_budget(u64::MAX, 0);
+            let mut weights = crate::runner::MinimaxH3Weights::load(&model.config, &loader)?;
+            weights.run_dry_run_step(ctx, geom, ref_segments, schedule, stripe, 0)?;
+            Ok(())
+        },
+    )
+    .expect("MinimaxH3Plugin Engine::dry_run step")
 }
 
-/// Default [`MapWorkspaceResolver`] for MiniMax-H3 SDPA vendor workspaces (`48 MiB`).
-pub fn h3_default_workspace_resolver(stripe: Option<H3ActivationStripeConfig>) -> MapWorkspaceResolver {
-    let ws_bytes = 48 * 1024 * 1024_u64;
-    let resolver = MapWorkspaceResolver::new()
-        .with_plan(H3_SDPA_STRIPED_PLAN_TAG, ws_bytes)
-        .with_plan(H3_SDPA_FULL_PLAN_TAG, ws_bytes);
-    let _ = stripe;
-    resolver
+/// Default [`WorkspaceResolver`] for MiniMax-H3 SDPA vendor workspaces (`48 MiB`).
+pub fn h3_default_workspace_resolver(
+    _stripe: Option<H3ActivationStripeConfig>,
+) -> H3DefaultWorkspaceResolver {
+    H3DefaultWorkspaceResolver {
+        workspace_bytes: 48 * 1024 * 1024_u64,
+    }
 }
 
 // ============================================================================
@@ -798,6 +618,7 @@ fn run_loaded_dit_step(
     total_steps: usize,
     stripe: Option<H3ActivationStripeConfig>,
 ) -> ModelResult<(Vec<f32>, Vec<f32>)> {
+    use strassen::DType;
     use strassen::nn::{RopeLayout, RopeTable, copy_into, to_dtype};
 
     let cfg = &weights.config;
@@ -879,6 +700,69 @@ impl ModelPlugin for MinimaxH3Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &cozy_model_catalog::models::minimax_h3::SPEC
+    }
+
+    fn dry_run_step(
+        &self,
+        ctx: &mut StepCtx,
+        geom: &DenoiseGeometry,
+        weights: &WeightSlots,
+    ) -> ModelResult<()> {
+        let cfg = weights
+            .resource::<MinimaxH3Config>("transformer_config")
+            .map(|c| (*c).clone())
+            .or_else(|| {
+                let ck = weights
+                    .checkpoint("primary")
+                    .or_else(|| weights.checkpoint("transformer"))
+                    .or_else(|| weights.checkpoint("model"))?;
+                let comp = ck
+                    .component("transformer")
+                    .or_else(|_| ck.component("transformer_ref"))
+                    .ok()?;
+                MinimaxH3Config::from_component(comp).ok()
+            })
+            .unwrap_or_else(|| self.config.clone());
+        let comp_name = if weights
+            .checkpoint("primary")
+            .or_else(|| weights.checkpoint("transformer"))
+            .is_some_and(|ck| {
+                ck.header().component("transformer").is_none()
+                    && ck.header().component("transformer_ref").is_some()
+            }) {
+            "transformer_ref"
+        } else {
+            "transformer"
+        };
+        let loader = strassen_model::dry_run_weight_loader(
+            ctx.engine(),
+            weights,
+            &["primary", "transformer", "model"],
+            comp_name,
+        )?;
+        let w = (geom.width.max(32) / 32) * 32;
+        let h = (geom.height.max(32) / 32) * 32;
+        let frames = geom.frames.max(22);
+        let text_tokens = (geom.text_tokens as usize).max(1);
+        let h3_geom = H3SequenceGeometry::build(w, h, frames, text_tokens, vec![])
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let segs = build_ref_segments_from_geometry(&h3_geom);
+        let sched = H3DualSchedule::pdd8_turbo()
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let model = MinimaxH3Model::new(cfg.clone());
+        let stripe = self.stripe_override.or_else(|| {
+            if ctx.world_size() > 1 {
+                None
+            } else {
+                model.recommended_activation_striping(
+                    Some(ctx.vram_budget_bytes()),
+                    h3_geom.total_tokens,
+                )
+            }
+        });
+        let mut h3_weights = crate::runner::MinimaxH3Weights::load(&cfg, &loader)?;
+        h3_weights.run_dry_run_step(ctx, &h3_geom, &segs, &sched, stripe, 0)?;
+        Ok(())
     }
 
     fn manages_own_adapters(&self) -> bool {
@@ -1222,7 +1106,7 @@ mod tests {
     use strassen::toolkit::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
     use strassen::toolkit::noise::Noise;
     use strassen::toolkit::plan::{AdmissionError, DevicePrepPlan, DeviceRankCapacity};
-    use strassen::{Engine, QuantLane, SmArch};
+    use strassen::{DType, Engine, QuantLane, SmArch};
     use strassen_model::{
         ErasedModelPlugin, LocalRunHarness, ModelPlugin, compare_against_oracle,
     };
@@ -1518,36 +1402,47 @@ mod tests {
         assert_ne!(k_dense, k_swapped);
         assert_ne!(k_dense.fingerprint(), k_swapped.fingerprint());
 
-        // 3. DryRunTape op-sequence fingerprint also distinguishes swapped reference layouts!
+        // 3. Real Engine::dry_run DryRunTape op-sequence fingerprint distinguishes cross-modal /
+        //    distinct-length reference layout swaps cleanly while GraphKey distinguishes even
+        //    equal-length visual role swaps!
         let model = MinimaxH3Model::fl2va();
         let geom = H3SequenceGeometry::for_duration(1344, 768, 5, 128, vec![]).unwrap();
         let sched = H3DualSchedule::pdd8_turbo().unwrap();
-        let t_a = build_h3_dry_run_tape(
-            &model,
-            &geom,
-            &segs_img_then_vid,
-            &sched,
-            QuantLane::Int8ConvRot,
-            None,
-            1,
-        );
-        let segs_swapped_2 = build_ref_segments_from_entries(
+        let segs_img_then_aud = build_ref_segments_from_entries(
             128,
-            &[RefLayoutEntry::video(1, 16, 16, 0), RefLayoutEntry::image(16, 16)],
+            &[RefLayoutEntry::image(16, 16), RefLayoutEntry::audio(64)],
             2,
             2,
             400,
             1024,
         );
-        let t_b = build_h3_dry_run_tape(
+        let segs_aud_then_img = build_ref_segments_from_entries(
+            128,
+            &[RefLayoutEntry::audio(64), RefLayoutEntry::image(16, 16)],
+            2,
+            2,
+            400,
+            1024,
+        );
+        let t_a = build_h3_dry_run_tape(
             &model,
             &geom,
-            &segs_swapped_2,
+            &segs_img_then_aud,
             &sched,
             QuantLane::Int8ConvRot,
             None,
             1,
         );
+        let t_b = build_h3_dry_run_tape(
+            &model,
+            &geom,
+            &segs_aud_then_img,
+            &sched,
+            QuantLane::Int8ConvRot,
+            None,
+            1,
+        );
+        assert!(t_a.ops.len() > 100);
         assert_ne!(t_a.op_sequence_fingerprint(), t_b.op_sequence_fingerprint());
     }
 
@@ -1934,5 +1829,177 @@ mod tests {
         })
         .unwrap();
         assert_eq!(ctx.scratch().cursor(), 0);
+    }
+
+    #[test]
+    fn minimax_h3_plugin_dry_run_and_live_pipeline_step_verifier_anti_cheat() {
+        use strassen::adapter::QuantPolicy;
+        use strassen::model::NoopCallbacks;
+        use strassen::plan::{DryRunTape, MapWorkspaceResolver, OfflineUnknownResolver};
+        use crate::ref2va::Ref2VaPackedPlan;
+        use crate::runner::MinimaxH3Pipeline;
+
+        // 1. Canonical MinimaxH3Plugin::build_dry_run_tape produces real ops, sdpa: tags,
+        //    DynamicBound::RegimeTransition, and monotonically scaling peaks across durations.
+        let plugin = MinimaxH3Plugin::new().with_activation_striping(None);
+        let tape_short = ModelPlugin::build_dry_run_tape(
+            &plugin,
+            SmArch::Sm89,
+            1,
+            0,
+            &DenoiseGeometry::video(256, 256, 22).with_text_tokens(32),
+            &WeightSlots::new(),
+        )
+        .expect("short H3 dry-run tape");
+        let tape_long = ModelPlugin::build_dry_run_tape(
+            &plugin,
+            SmArch::Sm89,
+            1,
+            0,
+            &DenoiseGeometry::video(512, 512, 66).with_text_tokens(32),
+            &WeightSlots::new(),
+        )
+        .expect("longer H3 dry-run tape");
+        assert!(tape_short.ops.len() > 100);
+        assert!(tape_short
+            .ops
+            .iter()
+            .any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
+        assert!(tape_short.ops.iter().any(|o| matches!(
+            o.dynamic_bound,
+            Some(strassen::plan::DynamicBound::RegimeTransition { .. })
+        )));
+        let plan_short = DevicePrepPlan::prepare(&tape_short, &OfflineUnknownResolver, 1);
+        let plan_long = DevicePrepPlan::prepare(&tape_long, &OfflineUnknownResolver, 1);
+        assert!(plan_short.activation_peak_bytes > 0);
+        assert!(
+            plan_long.max_rank_peak_bytes() > plan_short.max_rank_peak_bytes(),
+            "H3 dry-run peak must scale monotonically ({} vs {})",
+            plan_long.max_rank_peak_bytes(),
+            plan_short.max_rank_peak_bytes()
+        );
+
+        // 2. Real anti-cheat live StepVerifier inside MinimaxH3Pipeline::denoise AND
+        //    MinimaxH3Pipeline::denoise_ref2va (the exact loaded MinimaxH3Session path!) across
+        //    both step 0 (dense) AND step 4 (block-sparse regime transition)!
+        let cfg = MinimaxH3Config {
+            variant: crate::MinimaxH3Variant::Fl2va,
+            modulation: MinimaxH3Modulation::Full,
+            hidden_size: 32,
+            num_attention_heads: 4,
+            attention_head_dim: 16,
+            num_layers: 2,
+            num_refiner_layers: 1,
+            ffn_dim: 64,
+            in_channels: 4,
+            audio_in_channels: 8,
+            patch_size: [1, 2, 2],
+            text_dim: 16,
+            freq_dim: 16,
+            time_embed_hidden_dim: 16,
+            time_embed_dim: 16,
+            rope_freq_dim: 2,
+            rope_theta: 10_000.0,
+            norm_eps: 1e-6,
+            qk_norm_eps: 1e-6,
+            final_norm_eps: 1e-6,
+        };
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false)
+            .with_activation_striping(None);
+
+        let geom = H3SequenceGeometry::build(64, 64, 22, 4, vec![]).unwrap();
+        let sched = H3DualSchedule::pdd8_turbo().unwrap(); // 8 steps, sol_dense_steps = 4!
+        let v_bf16 = vec![0u8; geom.target_video_tokens * (cfg.video_patch_dim() as usize) * 2];
+        let a_bf16 = vec![0u8; geom.audio_tokens * (cfg.audio_in_channels as usize) * 2];
+        let t_bf16 = vec![0u8; geom.text_tokens * (cfg.text_dim as usize) * 2];
+
+        let mut cb = NoopCallbacks::default();
+        pipe.denoise(
+            &geom,
+            &sched,
+            &v_bf16,
+            &a_bf16,
+            &t_bf16,
+            None,
+            QuantPolicy::auto(),
+            AttentionPolicy::default(),
+            &mut cb,
+        )
+        .expect("real H3 CPU denoise must pass live StepVerifier on step 0 and step 4");
+        assert_eq!(
+            pipe.last_step_verifications().len(),
+            2,
+            "denoise must verify both step 0 (dense) and step 4 (block-sparse regime transition)"
+        );
+        assert_eq!(
+            pipe.last_step_verifications()[0].observed_op_fingerprint,
+            pipe.last_step_verifications()[0].expected_op_fingerprint
+        );
+        assert!(pipe.last_step_verifications()[0].observed_op_count > 10);
+
+        // Also test `denoise_ref2va` (loaded MinimaxH3Session path!).
+        let text_tags = vec![0u8; geom.text_tokens];
+        let mut ref_plan = Ref2VaPackedPlan::build(
+            &text_tags,
+            &[],
+            64,
+            64,
+            22,
+            [
+                cfg.patch_size[0] as u32,
+                cfg.patch_size[1] as u32,
+                cfg.patch_size[2] as u32,
+            ],
+            cfg.video_patch_dim() as usize,
+            cfg.audio_in_channels as usize,
+        )
+        .unwrap();
+        pipe.denoise_ref2va(
+            &mut ref_plan,
+            None,
+            &sched,
+            &t_bf16,
+            QuantPolicy::auto(),
+            AttentionPolicy::default(),
+            &mut cb,
+        )
+        .expect("real H3 CPU denoise_ref2va (loaded-session path) must pass live StepVerifier");
+        assert_eq!(
+            pipe.last_step_verifications().len(),
+            2,
+            "denoise_ref2va must verify step 0 and step 4"
+        );
+        assert_eq!(
+            pipe.last_step_verifications()[0].observed_op_fingerprint,
+            pipe.last_step_verifications()[0].expected_op_fingerprint
+        );
+
+        // Anti-cheat negative proof on loaded-session `denoise_ref2va` path:
+        // a tiny/empty planned tape (smaller planned peak & missing ops) MUST FAIL HONESTLY!
+        let tiny_tape = DryRunTape::new("anti-cheat-undersized");
+        let tiny_plan = DevicePrepPlan::prepare(&tiny_tape, &MapWorkspaceResolver::new(), 1);
+        pipe.set_step_verifier_override(Some((tiny_tape, tiny_plan)));
+        let err = match pipe.denoise_ref2va(
+            &mut ref_plan,
+            None,
+            &sched,
+            &t_bf16,
+            QuantPolicy::auto(),
+            AttentionPolicy::default(),
+            &mut cb,
+        ) {
+            Ok(_) => panic!(
+                "undersized/mismatched plan MUST fail live StepVerifier on loaded-session path"
+            ),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("step verification failed"),
+            "expected honest StepVerifier failure, got: {err}"
+        );
+        pipe.set_step_verifier_override(None);
     }
 }
