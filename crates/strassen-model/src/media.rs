@@ -1,0 +1,183 @@
+//! Staged image resolution and stable prompt/reference ordering.
+use cozy_plugin_spec::{MediaKind, PromptInput, SchemaError, StagedInputs, StagedMedia};
+use serde_json::{Value, json};
+use strassen_media::image::decode_image_file_rgb;
+
+use crate::{ModelError, Result};
+
+/// Some wire contracts defer raw paths to Invoke for the input_not_staged
+/// diagnostic. They must never become host filesystem reads.
+#[derive(Debug, Clone)]
+pub enum DeferredStagedMedia {
+    Staged(StagedMedia),
+    Unstageable { field: String, raw: String },
+}
+
+impl DeferredStagedMedia {
+    pub fn from_wire_value(field: &str, value: Value) -> Result<Self> {
+        match StagedMedia::from_wire_value(field, value) {
+            Ok(media) => Ok(Self::Staged(media)),
+            Err(SchemaError::InvalidStagedMediaRef {
+                field, value: raw, ..
+            }) if !raw.is_empty()
+                && raw.trim() == raw
+                && !raw.bytes().any(|b| b.is_ascii_control())
+                && !raw.to_ascii_lowercase().starts_with("data:") =>
+            {
+                Ok(Self::Unstageable { field, raw })
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub fn resolve(&mut self, fallback_field: &str, staged: &StagedInputs) -> Result<()> {
+        match self {
+            Self::Staged(media) => media.resolve(fallback_field, MediaKind::Image, staged)?,
+            Self::Unstageable { field, raw } => {
+                return Err(SchemaError::UnresolvedStagedMedia {
+                    field: field.clone(),
+                    id: raw.clone(),
+                    expected_kind: MediaKind::Image,
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
+    let resolved = media.resolved().ok_or_else(|| {
+        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
+    })?;
+    let path = resolved.path().ok_or_else(|| {
+        ModelError::InvalidInput(format!(
+            "staged image `{}` has no backing file path",
+            media.id()
+        ))
+    })?;
+    let bytes = std::fs::read(path)
+        .map_err(|e| ModelError::Execution(format!("read staged image {}: {e}", path.display())))?;
+    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&bytes));
+    drop(bytes);
+    let (w, h, rgb) = decode_image_file_rgb(path)?;
+    Ok((w, h, rgb, digest))
+}
+
+/// Parse direct references before the prompt references, preserving list order,
+/// names, boxes and descriptions. Promote the sole edit target when requested.
+/// Both reference collections accept a list or a map ordered by its keys.
+pub fn collect_prompt_and_direct_refs(
+    mut prompt: Value,
+    mut direct: Value,
+    max_refs: usize,
+    edit_first: bool,
+) -> Result<PromptInput> {
+    if let Some(Value::Object(map)) = prompt.get_mut("references") {
+        map.sort_keys();
+    }
+    if let Value::Object(map) = &mut direct {
+        map.sort_keys();
+    }
+    let mut prompt = PromptInput::from_wire_value("prompt", prompt)?;
+    let mut refs = PromptInput::from_wire_value("direct", json!({"references":direct}))?.references;
+    refs.append(&mut prompt.references);
+    if refs.len() > max_refs {
+        return Err(ModelError::InvalidInput(format!(
+            "expected at most {max_refs} image references, got {}",
+            refs.len()
+        )));
+    }
+    let mut edit = None;
+    for (i, r) in refs.iter().enumerate() {
+        match r
+            .role
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "ref" | "reference" => {}
+            "edit" if edit.is_none() => edit = Some(i),
+            "edit" => {
+                return Err(ModelError::InvalidInput(
+                    "only one image reference may have role edit".into(),
+                ));
+            }
+            other => {
+                return Err(ModelError::InvalidInput(format!(
+                    "unsupported reference role {other:?}"
+                )));
+            }
+        }
+    }
+    if edit_first && let Some(idx) = edit {
+        refs[..=idx].rotate_right(1);
+    }
+    prompt.references = refs;
+    Ok(prompt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_order_array_order_and_edit_promotion() {
+        let prompt = json!({"text":"scene", "references":{"z":"z","a":"a"}});
+        let direct = json!(["d", "c", {"file":"x","role":"edit"}]);
+        let parsed = collect_prompt_and_direct_refs(prompt.clone(), direct, 5, true).unwrap();
+        let ids = |p: PromptInput| {
+            p.references
+                .into_iter()
+                .map(|r| r.media.id().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(parsed), ["x", "d", "c", "a", "z"]);
+        let named = json!({"b":"b","a":"a"});
+        assert_eq!(
+            ids(collect_prompt_and_direct_refs(prompt.clone(), named, 4, false).unwrap()),
+            ["a", "b", "a", "z"]
+        );
+        assert!(collect_prompt_and_direct_refs(prompt, Value::Null, 1, false).is_err());
+        let edit = json!([{"file":"x","role":"edit"}]);
+        assert!(collect_prompt_and_direct_refs(json!({"references":edit}), edit, 2, true).is_err());
+    }
+
+    #[test]
+    fn staged_image_only_decodes_after_invoke() {
+        let mut bad = DeferredStagedMedia::from_wire_value("file", json!("/unknown/path")).unwrap();
+        assert!(matches!(
+            bad.resolve("file", &StagedInputs::new()),
+            Err(ModelError::Schema(
+                SchemaError::UnresolvedStagedMedia { .. }
+            ))
+        ));
+        assert!(
+            DeferredStagedMedia::from_wire_value("file", json!("data:image/png,abcd")).is_err()
+        );
+        let mut media = StagedMedia::new("crop").unwrap();
+        assert!(decode_staged_image_rgb(&media).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crop.png");
+        let png = strassen_media::image::encode_png_rgb(&[1, 2, 3], 1, 1).unwrap();
+        std::fs::write(&path, &png).unwrap();
+        let mut inputs = StagedInputs::new();
+        inputs.insert(cozy_plugin_spec::ResolvedStagedMedia::from_path(
+            "crop",
+            MediaKind::Image,
+            path,
+        ));
+        media.resolve("crop", MediaKind::Image, &inputs).unwrap();
+        assert_eq!(
+            decode_staged_image_rgb(&media).unwrap(),
+            (
+                1,
+                1,
+                vec![1, 2, 3],
+                format!("sha256:{}", tensorfs::sha256::hex_digest(&png))
+            )
+        );
+    }
+}
