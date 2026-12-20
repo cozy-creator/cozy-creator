@@ -18,7 +18,7 @@ use crate::{Error, Result};
 #[cfg(any(feature = "cuda", test))]
 use std::sync::Once;
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use crate::ops::{SdpaBackend, select_sdpa_backend};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType, SdpaParams, to_u32};
@@ -1202,20 +1202,24 @@ impl Attention {
                 };
 
                 let has_fp16acc = cuda.ops().has_flash_sdpa_bf16_fp16acc();
-                let use_fp16acc_dense =
-                    should_use_fp16_accum_sdpa(arch, d, resolved_backend, has_fp16acc);
+                let explicit_fp16acc =
+                    policy.explicit_backend && policy.backend == AttentionBackend::Fp16Accum;
+                let has_bias = spec.row_bias.is_some();
+                let use_fp16acc_dense = global_seq_q > 0
+                    && global_seq_kv > 0
+                    && should_use_fp16_accum_sdpa(arch, d, spec.causal, has_bias, resolved_backend, has_fp16acc);
                 if resolved_backend == AttentionBackend::Fp16Accum && d == 128 && !has_fp16acc {
                     static WARN_MISSING_FP16ACC_ULYSSES: Once = Once::new();
                     handle_missing_attn_sidecar_symbol(
                         resolved_backend,
                         "flash_attention_fp16acc",
                         arch,
-                        policy.explicit_backend,
+                        explicit_fp16acc,
                         &WARN_MISSING_FP16ACC_ULYSSES,
                     )?;
                 }
-                let use_fp16acc_pref =
-                    should_use_fp16_accum_sdpa(arch, d, policy.exact_backend, has_fp16acc);
+                let use_fp16acc_pref = global_seq_kv > 0
+                    && should_use_fp16_accum_sdpa(arch, d, spec.causal, has_bias, policy.exact_backend, has_fp16acc);
                 let cudnn_avail = cuda.ops().cudnn_sdpa_available();
                 let use_cudnn_dense =
                     use_cudnn_for_dense_sdpa(resolved_backend, arch, d, cudnn_avail);
@@ -2286,6 +2290,8 @@ impl Attention {
                                         let use_fp16acc_pref = should_use_fp16_accum_sdpa(
                                             arch,
                                             d,
+                                            spec.causal,
+                                            spec.row_bias.is_some(),
                                             policy.exact_backend,
                                             cuda.ops().has_flash_sdpa_bf16_fp16acc(),
                                         );
@@ -2369,18 +2375,23 @@ impl Attention {
                 if !dispatched_cat_b {
                     let arch = ctx.engine().arch();
                     let has_fp16acc = cuda.ops().has_flash_sdpa_bf16_fp16acc();
+                    let explicit_fp16acc =
+                        policy.explicit_backend && policy.backend == AttentionBackend::Fp16Accum;
                     if resolved_backend == AttentionBackend::Fp16Accum && d == 128 && !has_fp16acc {
                         static WARN_MISSING_FP16ACC: Once = Once::new();
                         handle_missing_attn_sidecar_symbol(
                             resolved_backend,
                             "flash_attention_fp16acc",
                             arch,
-                            policy.explicit_backend,
+                            explicit_fp16acc,
                             &WARN_MISSING_FP16ACC,
                         )?;
                     }
-                    let use_fp16acc =
-                        should_use_fp16_accum_sdpa(arch, d, resolved_backend, has_fp16acc);
+                    let use_fp16acc = cat_b_batch_stride_ok
+                        && b > 0
+                        && s_q > 0
+                        && s_k > 0
+                        && should_use_fp16_accum_sdpa(arch, d, spec.causal, spec.row_bias.is_some(), resolved_backend, has_fp16acc);
                     let use_cudnn = use_cudnn_for_dense_sdpa(
                         resolved_backend,
                         arch,
@@ -2897,10 +2908,11 @@ fn resolve_row_bias_dims(
 }
 
 /// Centralized dense BF16 SDPA backend selection (`Cudnn` vs `FlashAttention`), honoring explicit
-/// `--attention-kernel` pins (`Cudnn` / `FlashAttention` / `Fp16Accum`) and falling back to the per-`SmArch`
-/// capability table ([`select_sdpa_backend`]) for `AttentionBackend::Auto`.
-#[cfg(feature = "cuda")]
-fn use_cudnn_for_dense_sdpa(
+/// `--attention-kernel` pins (`Cudnn` / `FlashAttention`) and falling back to the per-`SmArch`
+/// capability table ([`select_sdpa_backend`]) for `AttentionBackend::Auto` and declined `Fp16Accum`
+/// calls (e.g. `head_dim != 128` or missing sidecar symbol).
+#[cfg(any(feature = "cuda", test))]
+pub(crate) fn use_cudnn_for_dense_sdpa(
     backend: AttentionBackend,
     arch: crate::kernels::SmArch,
     head_dim: usize,
@@ -2908,13 +2920,13 @@ fn use_cudnn_for_dense_sdpa(
 ) -> bool {
     match backend {
         AttentionBackend::Cudnn => has_cudnn_sdpa,
-        AttentionBackend::FlashAttention | AttentionBackend::Fp16Accum => false,
+        AttentionBackend::FlashAttention => false,
         _ => select_sdpa_backend(arch, head_dim, has_cudnn_sdpa) == SdpaBackend::Cudnn9Flash,
     }
 }
 
 /// Centralized consumer GeForce FP16-accum SDPA selection (`sm_86`/`sm_89`/`sm_120`/`sm_121`,
-/// `head_dim == 128`, `AttentionBackend::Fp16Accum`, sidecar symbol present).
+/// `head_dim == 128`, non-causal, unbiased, `AttentionBackend::Fp16Accum`, sidecar symbol present).
 ///
 /// Strictly NEVER selected on datacenter architectures (`sm_80`, `sm_90`, `sm_100`, `sm_103`)
 /// where BF16 FP32-accum already runs at 100% full Tensor Core rate.
@@ -2923,19 +2935,17 @@ fn use_cudnn_for_dense_sdpa(
 pub(crate) fn should_use_fp16_accum_sdpa(
     arch: crate::kernels::SmArch,
     head_dim: usize,
+    causal: bool,
+    has_row_bias: bool,
     backend: AttentionBackend,
     has_fp16acc_kernel: bool,
 ) -> bool {
     has_fp16acc_kernel
         && head_dim == 128
+        && !causal
+        && !has_row_bias
         && backend == AttentionBackend::Fp16Accum
-        && matches!(
-            arch,
-            crate::kernels::SmArch::Sm86
-                | crate::kernels::SmArch::Sm89
-                | crate::kernels::SmArch::Sm120
-                | crate::kernels::SmArch::Sm121
-        )
+        && AttentionBackend::supports_fp16_accum(arch)
 }
 
 /// Whether CUDA GQA (`h_kv != h_q`) should attempt native cuDNN 9 Composite Flash SDPA directly
@@ -2958,7 +2968,8 @@ pub(crate) fn should_try_native_cudnn_gqa(
         && h_q.is_multiple_of(h_kv)
         && head_dim <= 256
         && (!causal || seq_q <= seq_k)
-        && matches!(backend, AttentionBackend::Auto | AttentionBackend::Cudnn)
+        && (matches!(backend, AttentionBackend::Auto | AttentionBackend::Cudnn)
+            || (backend == AttentionBackend::Fp16Accum && (causal || head_dim != 128)))
 }
 
 /// Exact FP32 CPU reference implementation of Sol block-sparse attention (`B = 1`, non-causal,
@@ -3743,5 +3754,59 @@ mod gqa_tests {
             effective_policy_tokens(&AttnSpec::new().with_global_seq(109_190), 1024, 109_190),
             109_190
         );
+    }
+
+    #[test]
+    fn fp16_accum_sdpa_eligibility_prefix_exact_and_cudnn_fallback() {
+        use crate::kernels::SmArch;
+        use crate::v1::adapter::{AttentionPolicy, InferenceProfile, ModelWorkload};
+
+        // 1. Consumer GeForce (Sm86/Sm89/Sm120/Sm121) H3 Fast `exact_backend` & `prefix_exact`
+        //    select Fp16Accum for D=128 non-causal unbiased calls when the sidecar exports it.
+        for arch in [SmArch::Sm86, SmArch::Sm89, SmArch::Sm120, SmArch::Sm121] {
+            let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
+            assert_eq!(pol.exact_backend, AttentionBackend::Fp16Accum);
+            assert!(should_use_fp16_accum_sdpa(arch, 128, false, false, pol.exact_backend, true));
+            // Unsupported head_dim (64, 96, 256), causal, or row_bias decline Fp16Accum and fall back to cuDNN.
+            for d in [64usize, 96, 256] {
+                assert!(!should_use_fp16_accum_sdpa(arch, d, false, false, AttentionBackend::Fp16Accum, true));
+                assert!(use_cudnn_for_dense_sdpa(AttentionBackend::Fp16Accum, arch, d, true));
+                assert!(should_try_native_cudnn_gqa(48, 12, d, 4096, 4096, false, AttentionBackend::Fp16Accum, true));
+            }
+            assert!(!should_use_fp16_accum_sdpa(arch, 128, true, false, AttentionBackend::Fp16Accum, true));
+            assert!(!should_use_fp16_accum_sdpa(arch, 128, false, true, AttentionBackend::Fp16Accum, true));
+            assert!(should_try_native_cudnn_gqa(48, 12, 128, 128, 512, true, AttentionBackend::Fp16Accum, true));
+            assert!(!should_try_native_cudnn_gqa(48, 12, 128, 4096, 4096, false, AttentionBackend::Fp16Accum, true));
+            // Missing sidecar symbol declines Fp16Accum and falls back to cuDNN on Sm89/Sm120/Sm121.
+            assert!(!should_use_fp16_accum_sdpa(arch, 128, false, false, AttentionBackend::Fp16Accum, false));
+            assert_eq!(
+                use_cudnn_for_dense_sdpa(AttentionBackend::Fp16Accum, arch, 128, true),
+                arch.prefers_cudnn_sdpa()
+            );
+        }
+
+        // 2. Datacenter GPUs (Sm80/Sm90/Sm100/Sm103) and InferenceProfile::Exact never select Fp16Accum.
+        for arch in [SmArch::Sm80, SmArch::Sm90, SmArch::Sm100, SmArch::Sm103] {
+            let pol = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, arch);
+            assert_eq!(pol.exact_backend, AttentionBackend::Auto);
+            assert!(!should_use_fp16_accum_sdpa(arch, 128, false, false, AttentionBackend::Fp16Accum, true));
+        }
+        let exact_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Exact, SmArch::Sm120);
+        assert_eq!(exact_5090.exact_backend, AttentionBackend::Auto);
+        assert!(!should_use_fp16_accum_sdpa(SmArch::Sm120, 128, false, false, exact_5090.exact_backend, true));
+
+        // 3. Biased attention under consumer GeForce Fp16Accum policy executes cleanly (bias applied).
+        let pol_5090 = AttentionPolicy::from_table(ModelWorkload::H3Turbo, InferenceProfile::Fast, SmArch::Sm120);
+        let ctx = StepCtx::new(4 * 1024 * 1024).with_attn_policy(pol_5090);
+        ctx.begin_step();
+        let q = ctx.from_host_f32(&[1.0; 1 * 2 * 1 * 4], [1, 2, 1, 4]).unwrap();
+        let k = ctx.from_host_f32(&[1.0; 1 * 2 * 1 * 4], [1, 2, 1, 4]).unwrap();
+        let v = ctx.from_host_f32(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0], [1, 2, 1, 4]).unwrap();
+        let bias = ctx.from_host_f32(&[0.0, -1e9], [2]).unwrap();
+        let out = Attention::new(1, 4)
+            .forward(&ctx, &q, &k, &v, AttnSpec::new().with_exact_layer(true).with_row_bias(&bias))
+            .unwrap();
+        let vals = ctx.to_host_f32(&out).unwrap();
+        assert!((vals[0] - 1.0).abs() < 1e-4 && vals[1].abs() < 1e-4);
     }
 }
