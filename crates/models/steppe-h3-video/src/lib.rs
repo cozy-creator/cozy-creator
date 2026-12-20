@@ -22,7 +22,6 @@
 pub mod config;
 pub mod model;
 pub mod pipeline;
-pub mod plugin;
 #[cfg(test)]
 mod tests;
 
@@ -43,12 +42,6 @@ pub use model::{
 pub use pipeline::{
     SteppeH3VideoPipeline, SteppeMode, SteppeRunHooks, SteppeUpscaleOptions, SteppeUpscaleResult,
     TemporalTilingConfig, TemporalWindow, compute_sigma_schedule, plan_temporal_windows,
-};
-pub use plugin::{
-    STEPPE_H3_VIDEO_SPEC, STEPPE_LATENT_INPUT_RESOURCE_KEY, STEPPE_LATENT_OUTPUT_RESOURCE_KEY,
-    SteppeH3VideoPlugin, SteppeH3VideoSession, SteppeH3VideoUpscaleInputs,
-    SteppeH3VideoUpscaleInputsFields, SteppeLatentInput, SteppeLatentOutputSlot,
-    SteppeNoiseSource, build_steppe_dry_run_tape, build_steppe_graph_key,
 };
 
 /// Typed error surface for `steppe-h3-video`.

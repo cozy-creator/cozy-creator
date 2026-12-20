@@ -32,6 +32,30 @@ on:
         type: boolean
         required: false
         default: false
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "'release' (all 4 platforms; dry-run when tag is empty) or 'rc-dev' (Linux x86_64 strassen-rc-dev)"
+        type: choice
+        options:
+          - release
+          - rc-dev
+        default: release
+      sha:
+        description: "Exact commit SHA to checkout (defaults to workflow ref HEAD)"
+        type: string
+        required: false
+        default: ''
+      tag:
+        description: "Immutable strassen-v* release tag (release mode only; empty = dry-run)"
+        type: string
+        required: false
+        default: ''
+      force_rebuild:
+        description: "Rebuild cozy-llama even if unchanged (rc-dev mode)"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -44,6 +68,7 @@ jobs:
     permissions:
       contents: read
     outputs:
+      sha: ${{ steps.plan.outputs.sha }}
       needs_build: ${{ steps.plan.outputs.needs_build }}
       publishing: ${{ steps.plan.outputs.publishing }}
       tag: ${{ steps.plan.outputs.tag }}
@@ -60,7 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -69,6 +94,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sha="$(git rev-parse HEAD)"
           toml_get() {
             awk -v sec="[$2]" -v k="$3" '
               /^[[:space:]]*\[/ {
@@ -171,6 +197,7 @@ jobs:
           esac
 
           {
+            echo "sha=$sha"
             echo "needs_build=$needs_build"
             echo "publishing=$publishing"
             echo "tag=$tag"
@@ -205,7 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - name: Install build prerequisites and Rust toolchain
@@ -413,7 +440,7 @@ jobs:
         if: ${{ inputs.mode == 'rc-dev' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: strassen-rc-dev-llama-${{ inputs.sha }}
+          name: strassen-rc-dev-llama-${{ needs.plan.outputs.sha }}
           path: dist/llama/
           if-no-files-found: error
           retention-days: 3
@@ -461,7 +488,7 @@ jobs:
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
@@ -688,14 +715,14 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
-      SHA: ${{ inputs.sha }}
+      SHA: ${{ needs.plan.outputs.sha }}
       BRANCH: ${{ github.ref_name }}
       RELEASE_TAG: strassen-rc-dev
       TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: strassen-rc-dev-llama-${{ inputs.sha }}
+          name: strassen-rc-dev-llama-${{ needs.plan.outputs.sha }}
           path: built
 
       - id: prepare
@@ -825,7 +852,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.plan.outputs.tag }}
       PUBLISHING: ${{ needs.plan.outputs.publishing }}
-      SHA: ${{ inputs.sha }}
+      SHA: ${{ needs.plan.outputs.sha }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -881,7 +908,7 @@ jobs:
       - name: Upload checksum manifest artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: strassen-checksums-${{ inputs.sha }}
+          name: strassen-checksums-${{ needs.plan.outputs.sha }}
           path: |
             release-assets/STRASSEN-SHA256SUMS
             release-assets/STRASSEN-SHA256SUMS.sigstore.jsonl
