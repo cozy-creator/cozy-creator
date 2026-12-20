@@ -466,6 +466,26 @@ impl HyNomasKvCache {
         self.buffer_generation = next_kv_buffer_gen();
     }
 
+    /// Number of retained non-image text-head tokens in active history given `tokens_per_frame`.
+    #[inline]
+    pub fn retained_text_tokens(&self, tokens_per_frame: usize) -> usize {
+        self.active_token_len
+            .saturating_sub(self.active_frame_ids.len().saturating_mul(tokens_per_frame))
+    }
+
+    /// Switch active KV storage precision (e.g. automatic `Float` -> `Int8` fallback under tight
+    /// VRAM), releasing any resident GPU Float buffers while preserving the CPU archive for lazy
+    /// rebuild on the next [`Self::ensure_active_ready`] call.
+    pub fn set_storage(&mut self, storage: KvStorageDtype) {
+        if self.config.storage == storage {
+            return;
+        }
+        self.config.storage = storage;
+        self.active_layers.fill(ActiveLayerBuffer::Empty);
+        self.active_gpu_dirty = !self.archive.is_empty();
+        self.buffer_generation = next_kv_buffer_gen();
+    }
+
     /// Release resident GPU active KV tensors (e.g. on `Map(Level::Ram)` / `release_gpu_ephemera`)
     /// while preserving the CPU archive and `global_frame_counter` so the next turn lazily rebuilds
     /// GPU buffers transparently via [`Self::ensure_active_ready`].

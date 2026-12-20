@@ -56,10 +56,13 @@ pub use config::{
     HY_NOMAS_QWEN25_VL_MAX_LAYER, HY_NOMAS_ROPE_AXES_DIM, HY_NOMAS_ROPE_THETA,
     HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_SYSTEM_PROMPT_DROP_IDX,
     HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HY_NOMAS_TEXT_EMBED_DIM,
-    HY_NOMAS_TRANSLATION_SCALE, HyNomasConfig, HyNomasModel,
-    HyNomasPromptSpec, HyNomasVariant, build_hy_nomas_step_tape, hy_nomas_distilled_sigmas,
-    hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, hy_nomas_tensor_lane,
-    looks_like_hy_nomas_component, resolve_hy_nomas_canvas,
+    HY_NOMAS_TRANSLATION_SCALE, HyNomasConfig, HyNomasKvAdmission, HyNomasMemoryBreakdown,
+    HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest, HyNomasVariant,
+    build_hy_nomas_step_tape, build_hy_nomas_step_tape_for_kv, estimate_hy_nomas_memory_breakdown,
+    estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_decoder_working_bytes,
+    hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
+    hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes, hy_nomas_tensor_lane,
+    looks_like_hy_nomas_component, plan_hy_nomas_kv_admission, resolve_hy_nomas_canvas,
 };
 pub use dcae_v::{DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};
 pub use dit::{HyNomasDiT, HyNomasForwardInput};

@@ -1674,7 +1674,49 @@ impl H3ActivationStripeConfig {
     }
 }
 
-/// Exact per-sub-phase live device tensor byte accounting for [`H3ActivationStripeConfig`].
+/// Exact Sol block-sparse attention device workspace bytes matching
+/// `crates/strassen-kernels/csrc/custom/attention_common.cuh::compute_workspace_layout`
+/// (`sparse_mode = 1`, 256-byte aligned sub-buffers).
+pub fn estimate_sol_sparse_workspace_bytes(
+    batch: u64,
+    heads: u64,
+    seq_q: u64,
+    seq_k: u64,
+    head_dim: u64,
+) -> u64 {
+    if batch == 0 || heads == 0 || seq_q == 0 || seq_k == 0 || head_dim == 0 {
+        return 0;
+    }
+    let align = |n: u64| n.saturating_add(255) & !255u64;
+    let q_cta = seq_q.div_ceil(128);
+    let q_blk = seq_q.div_ceil(64);
+    let k_blk = seq_k.div_ceil(64);
+    let k_words = k_blk.div_ceil(32);
+    let v_chunks = seq_k.div_ceil(512);
+    let sq_pad = q_cta.saturating_mul(128);
+    let sk_pad = k_blk.saturating_mul(64);
+    let bh = batch.saturating_mul(heads);
+    let parts = [
+        bh.saturating_mul(head_dim).saturating_mul(8),                  // k_sum (i64)
+        bh.saturating_mul(sq_pad).saturating_mul(head_dim),             // q_i8
+        bh.saturating_mul(sk_pad).saturating_mul(head_dim),             // k_i8
+        bh.saturating_mul(q_cta.saturating_mul(8)).saturating_mul(4),   // q_scale
+        bh.saturating_mul(k_blk).saturating_mul(4),                     // k_scale
+        bh.saturating_mul(v_chunks).saturating_mul(head_dim).saturating_mul(4), // v_amax_partial
+        bh.saturating_mul(head_dim).saturating_mul(sk_pad),             // v_i8_t
+        bh.saturating_mul(head_dim).saturating_mul(4),                  // v_scale
+        bh.saturating_mul(q_blk).saturating_mul(head_dim).saturating_mul(2), // q_c
+        bh.saturating_mul(k_blk).saturating_mul(head_dim).saturating_mul(2), // k_c
+        bh.saturating_mul(k_blk).saturating_mul(head_dim).saturating_mul(2), // v_m
+        bh.saturating_mul(q_blk).saturating_mul(4),                     // thresh
+        bh.saturating_mul(q_cta).saturating_mul(4),                     // exact_counts
+        bh.saturating_mul(q_cta).saturating_mul(k_blk).saturating_mul(4), // exact_indices
+        bh.saturating_mul(q_cta).saturating_mul(k_words).saturating_mul(4), // exact_bitmask
+    ];
+    parts.into_iter().fold(0u64, |off, sz| align(off.saturating_add(sz)))
+}
+
+/// Exact per-sub-phase live device tensor and host-staging byte accounting for [`H3ActivationStripeConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct H3StripedActivationBreakdown {
     pub packed_hidden_bytes: u64,
@@ -1684,11 +1726,16 @@ pub struct H3StripedActivationBreakdown {
     pub ffn_phase_chunk_bytes: u64,
     pub device_attn_out_bytes: u64,
     pub workspace_bytes: u64,
+    pub sol_workspace_bytes: u64,
     pub kv_phase_peak_bytes: u64,
     pub sdpa_phase_peak_bytes: u64,
+    pub sparse_phase_peak_bytes: u64,
     pub ffn_phase_peak_bytes: u64,
     pub peak_live_bytes: u64,
+    /// Peak simultaneous host RAM for 3× Q/K/V host staging (`3 * B * S * inner * 2` B).
     pub host_staging_bytes: u64,
+    /// Host RAM for 1× output-only rechunked fallback (`1 * B * S * inner * 2` B).
+    pub host_output_only_staging_bytes: u64,
     pub num_head_groups: usize,
 }
 
@@ -1950,7 +1997,10 @@ impl MinimaxH3Model {
         let ffn_chunk = (stripe.ffn_chunk_tokens as u64).clamp(1, s.max(1)).min(8192);
         let h_g = (stripe.head_group_size as u64).clamp(1, heads);
         let group_dim = h_g * hd;
-        let workspace_bytes = 48 * 1024 * 1024_u64;
+        let sparse_h_g = (h_g / 2).max(1);
+        let dense_workspace_bytes = 48 * 1024 * 1024_u64;
+        let sol_workspace_bytes = estimate_sol_sparse_workspace_bytes(b, sparse_h_g, s, s, hd);
+        let workspace_bytes = sol_workspace_bytes.max(dense_workspace_bytes);
 
         let packed_hidden_bytes = b * s * h * 2;
         let device_attn_out_bytes = if stripe.host_stage_attn_out {
@@ -1958,41 +2008,44 @@ impl MinimaxH3Model {
         } else {
             b * s * inner * 2
         };
-        let host_staging_bytes = if stripe.host_stage_attn_out {
+        let host_output_only_staging_bytes = if stripe.host_stage_attn_out {
             b * s * inner * 2
         } else {
             0
         };
-        // Sub-phase 1a: `k_grp` + `v_grp` (`2 * S * h_g * hd`) plus chunked `n1` (`H`) and
-        // sequentially scoped K/V projections (`k_all`/`k_g_c` rewound before `v_all`/`v_g_c`,
-        // so at most `inner + group_dim` is live simultaneously).
+        // Full-sequence host staging holds Q, K, and V simultaneously before group 0 releases K/V.
+        let host_staging_bytes = host_output_only_staging_bytes.saturating_mul(3);
         let kv_group_bytes = b * 2 * s * group_dim * 2;
         let kv_proj_chunk_bytes = b * q_chunk * (h + inner + group_dim) * 2;
         let kv_phase_peak_bytes = packed_hidden_bytes
             .saturating_add(device_attn_out_bytes)
             .saturating_add(kv_group_bytes)
             .saturating_add(kv_proj_chunk_bytes)
-            .saturating_add(workspace_bytes);
+            .saturating_add(dense_workspace_bytes);
 
-        // Sub-phase 1b: `k_grp` + `v_grp` plus `q_g_c` (`group_dim`) and scoped `n1` (`H`),
-        // `q_all` (`inner`), contiguous staging (`group_dim`) rewound before SDPA allocates `o_g_c`.
         let q_sdpa_chunk_bytes = b * q_chunk * (h + inner + 2 * group_dim) * 2;
         let sdpa_phase_peak_bytes = packed_hidden_bytes
             .saturating_add(device_attn_out_bytes)
             .saturating_add(kv_group_bytes)
             .saturating_add(q_sdpa_chunk_bytes)
+            .saturating_add(dense_workspace_bytes);
+
+        // Sol sparse phase (step >= 4): simultaneous full-seq q/k/v/o (`4 * S * sparse_h_g * hd`)
+        // plus exact Sol sparse workspace (note when `h_g == 1`, `sparse_h_g == 1` holds 4 tensors).
+        let sparse_phase_peak_bytes = packed_hidden_bytes
+            .saturating_add(device_attn_out_bytes)
+            .saturating_add(b * 4 * s * (sparse_h_g * hd) * 2)
             .saturating_add(workspace_bytes);
 
-        // Sub-phase 2 (after `k_grp`/`v_grp` are freed!): chunked `a_sub` (`inner`), `o_sub` (`H`),
-        // `n2` + `ff_out` (`2 * H`), and SwiGLU (`3 * FF`), updating `packed_hidden` in-place.
         let ffn_phase_chunk_bytes = b * ffn_chunk * (inner + 3 * h + 3 * ff) * 2;
         let ffn_phase_peak_bytes = packed_hidden_bytes
             .saturating_add(device_attn_out_bytes)
             .saturating_add(ffn_phase_chunk_bytes)
-            .saturating_add(workspace_bytes);
+            .saturating_add(dense_workspace_bytes);
 
         let peak_live_bytes = kv_phase_peak_bytes
             .max(sdpa_phase_peak_bytes)
+            .max(sparse_phase_peak_bytes)
             .max(ffn_phase_peak_bytes);
 
         H3StripedActivationBreakdown {
@@ -2003,11 +2056,14 @@ impl MinimaxH3Model {
             ffn_phase_chunk_bytes,
             device_attn_out_bytes,
             workspace_bytes,
+            sol_workspace_bytes,
             kv_phase_peak_bytes,
             sdpa_phase_peak_bytes,
+            sparse_phase_peak_bytes,
             ffn_phase_peak_bytes,
             peak_live_bytes,
             host_staging_bytes,
+            host_output_only_staging_bytes,
             num_head_groups: stripe.num_head_groups(heads as usize),
         }
     }

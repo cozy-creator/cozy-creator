@@ -74,8 +74,9 @@ use crate::video_vae::encoder::{H3VaeEncoder, H3VaeEncoderConfig};
 const H3_IMAGE_QWEN3_VL_LAYER_OUT: i32 = 49;
 const H3_IMAGE_QWEN3_VL_MAX_LAYER: usize = 50;
 
-/// Supported Ulysses multi-GPU degrees for `minimax-h3-image`.
-pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] = &[1, 2, 4, 8];
+/// Supported Ulysses multi-GPU degrees for `minimax-h3-image` (single source of truth: catalog).
+pub const MINIMAX_H3_IMAGE_PARALLEL_DEGREES: &[usize] =
+    cozy_model_catalog::models::minimax_h3_image::SPEC.parallel_degrees;
 
 /// Canonical `cr-420` parity tap names emitted by [`MinimaxH3ImagePlugin`].
 pub const TAP_H3_IMAGE_TEXT_HIDDEN: &str = "text.hidden";
@@ -1265,10 +1266,6 @@ impl ModelPlugin for MinimaxH3ImagePlugin {
         &MINIMAX_H3_IMAGE_SPEC
     }
 
-    fn parallel_degrees(&self) -> &'static [usize] {
-        MINIMAX_H3_IMAGE_PARALLEL_DEGREES
-    }
-
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
             "" | "generate" | "image" => Some(MinimaxH3ImageInputs::FIELDS),
@@ -1977,7 +1974,11 @@ mod tests {
         assert_ne!(k0, k1);
         assert_eq!(
             ModelPlugin::parallel_degrees(&MinimaxH3ImagePlugin::new()),
-            &[1, 2, 4, 8]
+            cozy_model_catalog::models::minimax_h3_image::SPEC.parallel_degrees
+        );
+        assert_eq!(
+            ModelPlugin::parallel_degrees(&MinimaxH3ImagePlugin::new()),
+            &[1]
         );
     }
 

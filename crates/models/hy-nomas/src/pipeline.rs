@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use strassen::QuantLane;
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -26,7 +27,8 @@ use crate::camera::{
 use crate::config::{
     DecoderKind, HY_NOMAS_DEFAULT_FRAMES, HY_NOMAS_DEFAULT_HEIGHT, HY_NOMAS_DEFAULT_STEPS,
     HY_NOMAS_DEFAULT_WIDTH, HY_NOMAS_FLOW_SHIFT, HY_NOMAS_FPS, HY_NOMAS_MAX_FRAMES,
-    HY_NOMAS_MAX_SIDE, hy_nomas_distilled_sigmas,
+    HY_NOMAS_MAX_SIDE, HyNomasTurnMemoryRequest, estimate_hy_nomas_resident_weight_floor_bytes,
+    hy_nomas_distilled_sigmas, plan_hy_nomas_kv_admission,
 };
 use crate::dcae_v::{DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};
 use crate::dit::{HyNomasDiT, HyNomasForwardInput};
@@ -571,6 +573,27 @@ impl HyNomasPipeline {
         let turn_index = session.committed_turns();
         let global_frame_start = session.global_frame_counter();
 
+        let (denoise_floor, decode_floor) = estimate_hy_nomas_resident_weight_floor_bytes(
+            &self.dit.config, self.decoder.kind(), QuantLane::Int8ConvRot, self.engine.is_cuda(),
+        );
+        let kv_admission = plan_hy_nomas_kv_admission(
+            &self.dit.config,
+            &HyNomasTurnMemoryRequest {
+                batch: 1, frames: params.num_frames, height: params.height, width: params.width,
+                text_tokens: cond.seq_len.min(u32::MAX as usize) as u32,
+                committed_history_frames: global_frame_start,
+                retained_text_tokens: session.kv_cache.retained_text_tokens(h_lat * w_lat),
+                commit_text_head_tokens: cond.text_head_len,
+                kv_storage: session.kv_cache.config().storage,
+                decoder: self.decoder.kind(), active_dtype: self.compute_dtype,
+                update_kv_cache: params.update_kv_cache,
+            },
+            self.engine.vram_budget_bytes(), denoise_floor, decode_floor,
+        )?;
+        if kv_admission.downgraded_to_int8 {
+            session.kv_cache.set_storage(KvStorageDtype::Int8);
+        }
+
         let mut ctx = self.make_ctx()?;
         // Stage cross-step conditioning tensors in persistent storage so `ctx.begin_step()` can
         // safely reset the bump arena to byte 0 before every denoising step (required by StepGraph!).
@@ -704,7 +727,13 @@ impl HyNomasPipeline {
         }
 
         // 4. Decode clean latents via default `PixelUMM` or optional `DC-AE-V`.
+        //    When persistent GPU Float KV + decoder working set exceeds VRAM budget, release the
+        //    GPU KV tensors cleanly to the lossless CPU archive before decoding (lazily rebuilt on
+        //    the next turn by `HyNomasKvCache::ensure_active_ready`).
         drop(_plan_guard);
+        if kv_admission.release_gpu_kv_before_decode {
+            session.kv_cache.release_gpu_active();
+        }
         ctx.begin_step();
         ctx.scope(|s| {
             let clean_cast = nn::to_dtype(s, &latents_dev, self.compute_dtype)?;

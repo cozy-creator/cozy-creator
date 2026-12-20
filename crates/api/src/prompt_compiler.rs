@@ -275,7 +275,14 @@ pub fn unwrap_native_output_with_aspect(
             }
         }
         NativeOutputUnwrapConfig::JsonField { keys } => {
-            if let Some(map) = parse_json_envelope(raw) {
+            let parsed_map = parse_json_envelope(raw).or_else(|| {
+                let no_think = strip_think_blocks(raw);
+                balanced_json_spans(no_think.trim())
+                    .into_iter()
+                    .rev()
+                    .find_map(parse_json_object_lenient)
+            });
+            if let Some(map) = parsed_map {
                 let aspect_ratio = extract_aspect_ratio_from_map(&map);
                 for key in keys {
                     if let Some(val) = map
@@ -1922,8 +1929,10 @@ mod tests {
 
         let ideo_cfg = resolve_native_rewriter_config("ideogram-4-6", None, "image").unwrap();
         assert_eq!(ideo_cfg.top_k, Some(20));
+        // Ideogram 4.6 runs single-call T2I (0.28 parity; no extra stage-1 brief call).
+        assert!(ideo_cfg.t2i_brief_system.is_none());
         let stage = NativeBriefStage {
-            system: ideo_cfg.t2i_brief_system.clone().expect("ideogram brief stage"),
+            system: "brief system".to_owned(),
             user_format: ideo_cfg.user_t2i.clone(),
             aspect_ratio: None,
         };

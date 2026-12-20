@@ -38,9 +38,9 @@ use crate::warm_cache::WarmRunnerCache;
 
 /// Wired multi-GPU Ulysses `(family, entrypoints)` pairs.
 ///
-/// Supported parallelism degrees for each wired family are never duplicated here; they are
-/// derived from the registered [`strassen_model::ModelPlugin::parallel_degrees`] (which defaults
-/// to [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees`) via [`PluginRegistry`].
+/// Supported parallelism degrees for each wired family are derived strictly from the single
+/// authoritative catalog [`cozy_model_catalog::ALL_SPECS`] `spec.parallel_degrees` (which
+/// [`strassen_model::ModelPlugin::parallel_degrees`] inherits verbatim without diverging).
 const ULYSSES_WIRED_FAMILIES: &[(&str, &[&str])] = &[
     (
         "minimax-h3",
@@ -68,15 +68,15 @@ fn supported_degrees_for_wired_family(family: &str, nccl_revoke_ready: bool) -> 
     if !nccl_revoke_ready {
         return vec![1];
     }
-    let raw_degrees: &'static [usize] = builtin_plugin_registry()
-        .resolve(family)
-        .map(|plugin| plugin.parallel_degrees())
+    let norm = normalize_parallel_family(family);
+    let raw_degrees: &'static [usize] = cozy_model_catalog::ALL_SPECS
+        .iter()
+        .find(|spec| normalize_parallel_family(spec.family) == norm)
+        .map(|spec| spec.parallel_degrees)
         .or_else(|| {
-            let norm = normalize_parallel_family(family);
-            cozy_model_catalog::ALL_SPECS
-                .iter()
-                .find(|spec| normalize_parallel_family(spec.family) == norm)
-                .map(|spec| spec.parallel_degrees)
+            builtin_plugin_registry()
+                .resolve(family)
+                .map(|plugin| plugin.parallel_degrees())
         })
         .unwrap_or(&[1]);
     let mut degrees: Vec<u32> = raw_degrees
@@ -1871,6 +1871,23 @@ mod tests {
         }
 
         let registry = PluginRegistry::default_builtin();
+        let spec_deg = |s: &cozy_plugin_spec::ModelSpec| {
+            s.parallel_degrees
+                .iter()
+                .map(|&d| d as u32)
+                .collect::<Vec<_>>()
+        };
+        // Every registered plugin MUST inherit the catalog's `parallel_degrees` without diverging.
+        for &spec in cozy_model_catalog::ALL_SPECS {
+            if let Some(plugin) = registry.resolve(spec.family) {
+                assert_eq!(
+                    plugin.parallel_degrees(),
+                    spec.parallel_degrees,
+                    "plugin for {} diverged from catalog parallel_degrees",
+                    spec.family
+                );
+            }
+        }
         for cap in &caps_ready {
             let plugin = registry.resolve(&cap.family).expect("advertised family in PluginRegistry");
             let plugin_deg: Vec<u32> = plugin.parallel_degrees().iter().map(|&d| d as u32).collect();
@@ -1881,19 +1898,23 @@ mod tests {
                 .copied()
                 .find(|s| normalize_parallel_family(s.family) == normalize_parallel_family(&cap.family))
                 .expect("advertised family in ALL_SPECS");
-            for &deg in spec.parallel_degrees {
-                assert!(cap.supported_degrees.contains(&(deg as u32)), "{} missing catalog degree {deg}", cap.family);
-            }
+            assert_eq!(
+                cap.supported_degrees,
+                spec_deg(spec),
+                "{} advertised degrees must equal catalog exactly",
+                cap.family
+            );
         }
 
         let deg_of = |fam: &str| caps_ready.iter().find(|c| c.family == fam).unwrap().supported_degrees.clone();
-        let spec_deg = |s: &cozy_plugin_spec::ModelSpec| s.parallel_degrees.iter().map(|&d| d as u32).collect::<Vec<_>>();
         assert_eq!(deg_of("ltx25"), spec_deg(&cozy_model_catalog::models::ltx_2_5::SPEC));
         assert_eq!(deg_of("ltx25"), vec![1, 2]);
         assert_eq!(deg_of("kandinsky-6"), spec_deg(&cozy_model_catalog::models::kandinsky_6::SPEC));
         assert_eq!(deg_of("kandinsky-6"), vec![1, 2]);
-        assert_eq!(deg_of("minimax-h3"), vec![1, 2, 4, 7, 8]);
-        assert_eq!(deg_of("minimax-h3-image"), vec![1, 2, 4, 8]);
+        assert_eq!(deg_of("minimax-h3"), spec_deg(&cozy_model_catalog::models::minimax_h3::SPEC));
+        assert_eq!(deg_of("minimax-h3"), vec![1, 2, 4]);
+        assert_eq!(deg_of("minimax-h3-image"), spec_deg(&cozy_model_catalog::models::minimax_h3_image::SPEC));
+        assert_eq!(deg_of("minimax-h3-image"), vec![1]);
 
         // Models without Ulysses runtime wiring (`hunyuan-image-3`) stay single-GPU in ALL_SPECS and unadvertised.
         assert_eq!(cozy_model_catalog::models::hunyuan_image_3::SPEC.parallel_degrees, &[1]);

@@ -455,10 +455,28 @@ pub fn build_h3_dry_run_tape(
         })
         .map(|s| s.token_len)
         .sum();
-    // Sol sparse block table + per-ref metadata bytes at the dense->sparse transition (step 4).
-    let sol_transition_extra_bytes: u64 = if stripe.is_some() {
-        // Striped low-VRAM path runs dense query-chunked SDPA; reserve small ref-table metadata only.
-        ((ref_segments.len() as u64) * 64 + 1024 * 1024).max(2 * 1024 * 1024)
+    // Sol sparse workspace + extra sparse head tensors + per-ref metadata at step 4 transition.
+    let sol_transition_extra_bytes: u64 = if let Some(sc) = stripe {
+        let h_g = (sc.head_group_size as u64).clamp(1, heads as u64);
+        let sparse_h_g = (h_g / 2).max(1);
+        let dense_ws = 48 * 1024 * 1024_u64;
+        let sol_ws_extra = crate::estimate_sol_sparse_workspace_bytes(
+            1,
+            sparse_h_g,
+            s_r as u64,
+            s_r as u64,
+            hd as u64,
+        )
+        .saturating_sub(dense_ws);
+        let sparse_qkvo_extra = (4u64.saturating_mul(sparse_h_g))
+            .saturating_sub(2u64.saturating_mul(h_g))
+            .saturating_mul(s_r as u64)
+            .saturating_mul(hd as u64)
+            .saturating_mul(2);
+        let ref_meta = ((ref_segments.len() as u64) * 64 + 1024 * 1024).max(2 * 1024 * 1024);
+        sol_ws_extra
+            .saturating_add(sparse_qkvo_extra)
+            .saturating_add(ref_meta)
     } else {
         // Full-sequence Sol sparse step-4 block-index / prefix metadata (~24 MiB + ref table).
         24 * 1024 * 1024 + (ref_token_total as u64).saturating_mul(16)
@@ -714,7 +732,7 @@ pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = ModelSpec {
     application: "",
     entrypoints: MINIMAX_H3_ENTRYPOINTS,
     slots: MINIMAX_H3_SLOTS,
-    parallel_degrees: &[1, 2, 4, 8],
+    parallel_degrees: cozy_model_catalog::models::minimax_h3::SPEC.parallel_degrees,
     canvas: None,
     prompting: PromptingSpec {
         dialect: "six_section",
@@ -870,10 +888,6 @@ impl ModelPlugin for MinimaxH3Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &cozy_model_catalog::models::minimax_h3::SPEC
-    }
-
-    fn parallel_degrees(&self) -> &'static [usize] {
-        &[1, 2, 4, 7, 8]
     }
 
     fn manages_own_adapters(&self) -> bool {
@@ -1330,22 +1344,41 @@ mod tests {
         let stripe_1080p = model
             .recommended_activation_striping(Some(cap_6g), geom_15s_1080p.total_tokens)
             .expect("6 GiB cap on 15s 1080p must engage striping");
-        let peak_1080p = model.estimate_activation_bytes_striped(
+        let bd_1080p = model.estimate_activation_breakdown_striped(
             1,
             geom_15s_1080p.total_tokens,
             stripe_1080p,
         );
+        let dense_peak_1080p = bd_1080p
+            .kv_phase_peak_bytes
+            .max(bd_1080p.sdpa_phase_peak_bytes)
+            .max(bd_1080p.ffn_phase_peak_bytes);
         println!(
-            "15s 1080p unwindowed (219,614 tok): old_chunked={} B ({:.3} GiB), striped={} B ({:.3} GiB, cfg={stripe_1080p:?})",
+            "15s 1080p unwindowed (219,614 tok): old_chunked={} B ({:.3} GiB), dense_striped={} B ({:.3} GiB), sparse_striped={} B ({:.3} GiB, cfg={stripe_1080p:?})",
             unstriped_1080p,
             (unstriped_1080p as f64) / (gib as f64),
-            peak_1080p,
-            (peak_1080p as f64) / (gib as f64),
+            dense_peak_1080p,
+            (dense_peak_1080p as f64) / (gib as f64),
+            bd_1080p.sparse_phase_peak_bytes,
+            (bd_1080p.sparse_phase_peak_bytes as f64) / (gib as f64),
+        );
+        // Dense phases stay <= 2.5 GiB; honest Sol sparse peak at h_g=1 holds 4 full-seq head
+        // tensors + ~106.5 MiB Sol workspace on top of 2.20 GiB packed_hidden (~2.51 GiB),
+        // which is why 1080p uses the Regenerate-2K window under tight 6 GiB caps.
+        assert!(
+            dense_peak_1080p <= cap_2_5g,
+            "striped 15s 1080p dense peak ({dense_peak_1080p} B = {:.3} GiB) must stay <= 2.5 GiB",
+            (dense_peak_1080p as f64) / (gib as f64)
         );
         assert!(
-            peak_1080p <= cap_2_5g,
-            "striped 15s 1080p peak ({peak_1080p} B = {:.3} GiB) must stay strictly <= 2.5 GiB",
-            (peak_1080p as f64) / (gib as f64)
+            bd_1080p.peak_live_bytes <= 2688 * (1 << 20),
+            "striped 15s 1080p sparse peak ({} B = {:.3} GiB) must stay bounded under 2.625 GiB",
+            bd_1080p.peak_live_bytes,
+            (bd_1080p.peak_live_bytes as f64) / (gib as f64)
+        );
+        assert_eq!(
+            bd_1080p.host_staging_bytes,
+            3 * (geom_15s_1080p.total_tokens as u64) * 56 * 128 * 2
         );
 
         // 3. High-VRAM 24 GiB / 80 GiB cards keep `None` (100% untouched full-speed fused path!).
