@@ -1093,10 +1093,10 @@ pub struct VerifyOutcome {
 // Grammar matchers are opaque. Only clones of the same frozen matcher can be
 // considered identical. A shared cursor length alone does not imply equivalence.
 #[derive(Debug, Clone)]
-struct FrozenGrammar(std::rc::Rc<GrammarState>);
+struct FrozenGrammar(std::sync::Arc<GrammarState>);
 impl PartialEq for FrozenGrammar {
     fn eq(&self, other: &Self) -> bool {
-        std::rc::Rc::ptr_eq(&self.0, &other.0)
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -1764,7 +1764,7 @@ impl DecodeStateMachine {
             committed_tokens: self.output_stream.clone(),
             grammar_committed_len: self.grammar.as_ref().map(GrammarState::committed_len),
             session_model: None,
-            grammar: self.grammar.clone().map(|g| FrozenGrammar(std::rc::Rc::new(g))),
+            grammar: self.grammar.clone().map(|g| FrozenGrammar(std::sync::Arc::new(g))),
             device,
         })
     }

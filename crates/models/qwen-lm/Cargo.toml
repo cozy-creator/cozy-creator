@@ -20,14 +20,17 @@ default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
 cuda = ["strassen/cuda", "strassen-model/cuda"]
 # Apple Silicon Metal / MPS GGML kernel execution (`PR-L8c`).
-metal = ["strassen/metal"]
+metal = ["strassen/metal", "strassen-model/metal"]
 
 [dependencies]
+cozy-model-catalog.workspace = true
+cozy-plugin-spec.workspace = true
 cozytensors.workspace = true
 llguidance = { version = "=1.11.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 strassen = { path = "../../strassen" }
+strassen-media = { workspace = true, features = ["ffmpeg"] }
 strassen-model.workspace = true
 tensorfs = { workspace = true, default-features = false }
 thiserror.workspace = true
