@@ -469,6 +469,18 @@ paths:
         '200':
           description: Idle GPU executors evicted.
           content: {application/json: {schema: {type: object}}}
+  /v1/scheduler/replay:
+    get:
+      summary: >-
+        Owner-only; deterministically replays the active boot of `Engine::NodeScheduler`'s WAL and verifies
+        every recorded `Core::state_hash()` (`cl-1443`).
+      operationId: schedulerReplay
+      parameters:
+        - {name: from_seq, in: query, description: Optional starting WAL sequence number, schema: {type: integer}}
+      responses:
+        '200':
+          description: Deterministic replay verification report.
+          content: {application/json: {schema: {type: object}}}
   /v1/runs/{id}/cancel:
     post:
       summary: >-

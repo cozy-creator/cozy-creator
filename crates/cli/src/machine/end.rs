@@ -258,6 +258,28 @@ pub(crate) async fn evict(ctx: &Context, name: &str, resume: bool) -> Result<Exi
     Ok(ExitCode::SUCCESS)
 }
 
+/// Deterministically replays a machine's scheduler WAL (`GET /v1/machines/{name}/scheduler/replay`)
+/// and exits non-zero if any recorded `Core::state_hash()` diverges.
+pub(crate) async fn replay(ctx: &Context, name: &str, from_seq: Option<u64>) -> Result<ExitCode, Error> {
+    let (path, calcifer) = (format!("{}/scheduler/replay", route(name)?), ctx.calcifer().await?);
+    let report: api::machine::SchedulerReplayReport = match from_seq {
+        Some(seq) => calcifer.get_query(&path, &[("from_seq", seq)]).await?,
+        None => calcifer.get(&path).await?,
+    };
+    if ctx.json {
+        output::json(&report);
+    } else {
+        let mut rec = output::Record::new()
+            .field("boot_id", report.boot_id.to_string())
+            .field("events_replayed", report.events_replayed.to_string())
+            .field("final_state_hash", format!("{:#018x}", report.final_state_hash))
+            .field("hash_matches", report.hash_matches.to_string());
+        if !report.mismatches.is_empty() { rec = rec.field("mismatches", report.mismatches.len().to_string()); }
+        rec.print(ctx);
+    }
+    Ok(if report.hash_matches { ExitCode::SUCCESS } else { ExitCode::FAILURE })
+}
+
 /// Updates a machine's Engine (`cozy` binary) and/or Strassen runtime in one run
 /// (`POST /v1/machines/{name}/update`).
 #[allow(clippy::too_many_arguments)]

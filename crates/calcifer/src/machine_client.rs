@@ -731,6 +731,14 @@ impl Machine {
         json(self.send_control(|| self.request(Method::POST, path::EVICT, &[])).await?).await
     }
 
+    /// Deterministically replays the active boot of this machine's scheduler WAL (`GET /v1/scheduler/replay`).
+    pub(crate) async fn scheduler_replay(&self, from_seq: Option<u64>) -> Result<api::machine::SchedulerReplayReport, Error> {
+        json(self.send_control(|| {
+            let req = self.request(Method::GET, path::SCHEDULER_REPLAY, &[]);
+            match from_seq { Some(seq) => req.query(&[("from_seq", seq)]), None => req }
+        }).await?).await
+    }
+
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
         json(self.send_control(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }

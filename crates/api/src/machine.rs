@@ -191,6 +191,8 @@ pub mod path {
     /// `POST`: halts speculative load-ahead and terminates idle GPU executors/daemons without
     /// restarting the machine or disturbing active foreground runs (`ev-025`).
     pub const EVICT: &str = "/v1/evict";
+    /// `GET`: owner-only deterministic replay report over `Engine::NodeScheduler`'s WAL (`cl-1443`).
+    pub const SCHEDULER_REPLAY: &str = "/v1/scheduler/replay";
     /// `POST` by this computer's controller: a project whose folder is gone (cl-1031). Every record of it here goes, as a lock's
     /// does: 204 once nothing of it is here, 409 while a folder it ran in still holds it or its runs are active.
     pub const PROJECT_GONE: &str = "/v1/project-gone/{project_id}";
@@ -288,6 +290,26 @@ pub struct Evicted {
     pub evicted_executors: u32,
     pub evicted_daemons: u32,
     pub active_runs: u32,
+}
+
+/// One deterministic state-hash divergence detected during `Engine::NodeScheduler` WAL replay (`cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayMismatch {
+    pub seq: u64,
+    pub expected_state_hash: u64,
+    pub actual_state_hash: u64,
+    pub detail: String,
+}
+
+/// Result of `GET /v1/scheduler/replay`: deterministic replay verification over the active boot (`cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchedulerReplayReport {
+    pub boot_id: u64,
+    pub events_replayed: u64,
+    pub final_state_hash: u64,
+    pub expected_state_hash: u64,
+    pub hash_matches: bool,
+    pub mismatches: Vec<ReplayMismatch>,
 }
 
 /// Remove all locally cached releases and lanes of one model repository.

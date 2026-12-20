@@ -113,6 +113,7 @@ fn routes() -> Router<Machine> {
         .route(path::STATUS, get(status))
         .route(path::KEEPALIVE, post(keepalive))
         .route(path::EVICT, post(evict))
+        .route(path::SCHEDULER_REPLAY, get(scheduler_replay))
         .route(path::RUNS, post(update).layer(DefaultBodyLimit::max(16 << 20)).get(list))
         .route(path::RUNS_BATCH, post(submit).layer(DefaultBodyLimit::max(64 << 20)))
         .route(path::EVENTS, get(events))
@@ -203,6 +204,8 @@ async fn private_request(State(m): State<Machine>, Path((project, rest)): Path<(
         || rest.starts_with("pair/")
         || rest == "keepalive"
         || rest == "evict"
+        || rest == "scheduler/replay"
+        || rest.starts_with("scheduler/")
         || rest == "workflows"
         || rest.starts_with("workflows/")
         || (rest == "runs" && request.method() != axum::http::Method::GET)
@@ -647,6 +650,22 @@ async fn evict(State(m): State<Machine>, headers: HeaderMap) -> Answer {
         })
         .await?;
     Ok(json(StatusCode::OK, &evicted))
+}
+
+#[derive(Deserialize)]
+struct SchedulerReplayQuery { from_seq: Option<u64> }
+
+/// `GET /v1/scheduler/replay`: owner-only deterministic replay of `Engine::NodeScheduler`'s WAL (`cl-1443`).
+async fn scheduler_replay(State(m): State<Machine>, headers: HeaderMap, query: Result<Query<SchedulerReplayQuery>, QueryRejection>) -> Answer {
+    let caller = m.caller(&headers)?;
+    caller.machine()?;
+    m.require_owner(&caller, "scheduler_replay_owner_only", "only this machine's owner may replay its scheduler WAL")?;
+    let Query(query) = query.map_err(|e| Error::validation("invalid_query", format!("invalid scheduler replay query: {e}")))?;
+    let report = m.call(move |runs| match runs.service.pool() {
+        Some(pool) => pool.scheduler_replay(query.from_seq).map_err(|e| Error::internal("scheduler_replay_failed", e.to_string())),
+        None => Err(Error::unavailable("scheduler_unavailable", "this machine has no active GPU node scheduler")),
+    }).await?;
+    Ok(json(StatusCode::OK, &report))
 }
 
 /// `POST /v1/pair/offer`: owner-only endpoint that mints a short-lived single-use pairing token.
@@ -4628,5 +4647,32 @@ mod tests {
             );
             assert!(observed.load(std::sync::atomic::Ordering::Acquire));
         });
+    }
+
+    #[tokio::test]
+    async fn scheduler_replay_is_owner_only_and_returns_valid_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = api::machine::capability::MlDsa65Keypair::from_seed(&[0x51u8; 32]).unwrap();
+        let peer = api::machine::capability::MlDsa65Keypair::from_seed(&[0x52u8; 32]).unwrap();
+        let peer_vk = peer.verifying_key();
+        let keys = crate::api::auth::Keys::read(
+            vec![owner.verifying_key()],
+            move || Ok(crate::api::auth::HomeKeys { keys: vec![peer_vk.clone()], tiers: Default::default() }),
+            || [(0, None), (0, None)],
+        ).unwrap();
+        let (mut app, runs) = test_router(dir.path(), "worker-replay-1", keys, api::config::EncryptObjects::Off);
+        let store = crate::storage::open(&dir.path().join("store")).unwrap();
+        let cfg: crate::gpu_service::GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "" })).unwrap();
+        runs.service.configure_pool(crate::gpu_service::Pool::new(&dir.path().join("gpu"), cfg, store).unwrap()).unwrap();
+
+        let unauth = send(&mut app, Request::builder().method("GET").uri("/v1/scheduler/replay").body(Body::empty()).unwrap()).await;
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let peer_resp = send(&mut app, Request::builder().method("GET").uri("/v1/scheduler/replay").header(header::AUTHORIZATION, machine_cap(&peer, "worker-replay-1")).body(Body::empty()).unwrap()).await;
+        assert_eq!(peer_resp.status(), StatusCode::FORBIDDEN);
+        let ok_resp = send(&mut app, Request::builder().method("GET").uri("/v1/scheduler/replay").header(header::AUTHORIZATION, machine_cap(&owner, "worker-replay-1")).body(Body::empty()).unwrap()).await;
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let report: v1::SchedulerReplayReport = serde_json::from_slice(&axum::body::to_bytes(ok_resp.into_body(), 1 << 20).await.unwrap()).unwrap();
+        assert_eq!((report.boot_id, report.hash_matches), (1, true));
+        assert!(report.events_replayed >= 1);
     }
 }

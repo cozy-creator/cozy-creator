@@ -112,6 +112,7 @@ const ANNOTATIONS: &[(&str, Annotation)] = &[
     ("machine end", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("machine keepalive", meta(Mutability::MutatesCloud, Cost::MayIncurCloudSpend, false, false)),
     ("machine evict", meta(Mutability::MutatesCloud, Cost::None, false, false)),
+    ("machine replay", meta(Mutability::ReadOnly, Cost::None, false, false)),
     ("machine ssh", meta(Mutability::MutatesCloud, Cost::None, false, true)),
     ("machine update", meta(Mutability::MutatesCloud, Cost::None, false, false)),
     ("machine use", meta(Mutability::MutatesProject, Cost::None, true, false)),
