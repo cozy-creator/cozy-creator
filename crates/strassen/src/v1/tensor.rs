@@ -9,6 +9,7 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Index, Range};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::ser::SerializeSeq;
@@ -587,12 +588,24 @@ pub(crate) enum PersistentBacking {
 }
 
 /// Safe opaque handle to a persistent allocation (no raw pointers exposed).
-#[derive(Clone)]
 pub struct PersistentHandle {
     id: u64,
     byte_len: usize,
     label: Option<String>,
     backing: PersistentBacking,
+    write_version: AtomicU64,
+}
+
+impl Clone for PersistentHandle {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            byte_len: self.byte_len,
+            label: self.label.clone(),
+            backing: self.backing.clone(),
+            write_version: AtomicU64::new(self.write_version.load(Ordering::Acquire)),
+        }
+    }
 }
 
 impl fmt::Debug for PersistentHandle {
@@ -629,6 +642,7 @@ impl PersistentHandle {
             byte_len,
             label,
             backing: PersistentBacking::Empty,
+            write_version: AtomicU64::new(0),
         }
     }
 
@@ -643,8 +657,14 @@ impl PersistentHandle {
             byte_len,
             label,
             backing,
+            write_version: AtomicU64::new(0),
         }
     }
+
+    #[inline]
+    pub fn write_version(&self) -> u64 { self.write_version.load(Ordering::Acquire) }
+    #[inline]
+    pub fn bump_write_version(&self) -> u64 { self.write_version.fetch_add(1, Ordering::AcqRel) + 1 }
 
     pub(crate) fn cpu_buf(&self) -> Option<&Arc<Mutex<Vec<u8>>>> {
         match &self.backing {
@@ -908,7 +928,6 @@ impl Tensor {
     /// Total spanned byte footprint relative to `view_byte_offset()` covering the highest
     /// addressable element of this tensor (equals `byte_len()` for contiguous tensors, and
     /// `((sum_i (shape[i] - 1) * strides[i]) + 1) * elem_bytes` for non-empty strided views).
-    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(crate) fn storage_span_bytes(&self) -> Result<usize> {
         if self.numel() == 0 {
             return Ok(0);
@@ -975,6 +994,54 @@ impl Tensor {
     #[inline]
     pub(crate) fn scratch_epoch(&self) -> Option<u64> {
         match &self.storage { StorageRef::Scratch { epoch, .. } => Some(*epoch), _ => None }
+    }
+
+    #[inline]
+    pub fn effective_byte_offset(&self) -> usize {
+        match &self.storage {
+            StorageRef::Scratch { byte_offset, .. } => byte_offset + self.byte_offset,
+            StorageRef::Weight(s) => s.byte_offset + self.byte_offset,
+            StorageRef::Persistent(_) | StorageRef::Host(_) => self.byte_offset,
+        }
+    }
+
+    pub fn storage_id(&self) -> u64 {
+        let mix = |mut h: u64, b: &[u8]| { for &x in b { h = (h ^ u64::from(x)).wrapping_mul(0x0000_0100_0000_01b3); } h };
+        let h = 0xcbf2_9ce4_8422_2325u64;
+        match &self.storage {
+            StorageRef::Persistent(p) => mix(mix(h, &[1]), &p.id().to_le_bytes()),
+            StorageRef::Scratch { arena_id, epoch, .. } => mix(mix(mix(h, &[2]), &arena_id.to_le_bytes()), &epoch.to_le_bytes()),
+            StorageRef::Weight(s) => mix(mix(mix(mix(h, &[3]), s.group.as_bytes()), &[0xff]), s.key.as_bytes()),
+            StorageRef::Host(b) => mix(mix(h, &[4]), &(Arc::as_ptr(b) as usize as u64).to_le_bytes()),
+        }
+    }
+
+    #[inline]
+    fn scratch_byte_range(&self, base: usize) -> (usize, usize) {
+        let s = base + self.byte_offset;
+        (s, s.saturating_add(self.storage_span_bytes().unwrap_or(self.byte_len()).max(1)))
+    }
+
+    pub fn write_version(&self) -> u64 {
+        match &self.storage {
+            StorageRef::Persistent(p) => p.write_version(),
+            StorageRef::Scratch { byte_offset, .. } => {
+                let (s, e) = self.scratch_byte_range(*byte_offset);
+                self.epoch_tracker.as_ref().map_or(0, |t| t.write_version_for_range(s, e))
+            }
+            StorageRef::Weight(_) | StorageRef::Host(_) => 0,
+        }
+    }
+
+    pub fn bump_write_version(&self) -> u64 {
+        match &self.storage {
+            StorageRef::Persistent(p) => p.bump_write_version(),
+            StorageRef::Scratch { byte_offset, .. } => {
+                let (s, e) = self.scratch_byte_range(*byte_offset);
+                self.epoch_tracker.as_ref().map_or(0, |t| t.bump_write_version_range(s, e))
+            }
+            StorageRef::Weight(_) | StorageRef::Host(_) => 0,
+        }
     }
 
     /// Live CUDA device virtual address of element 0 of this tensor (`0` on CPU/Metal/Weight/Host
