@@ -861,13 +861,86 @@ mod tests {
 
     #[tokio::test]
     async fn foreground_deadline_load_does_not_block_on_slow_volume_write_back() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
         let f = fixture();
         let mirror_dir = f._dir.path().join("mirror");
         std::fs::create_dir_all(&mirror_dir).unwrap();
+
+        // Since tfs-309 / TV-8, directory/file origins carry no Hub publicity declaration and
+        // never write back to shared volumes; serve the fixture over a loopback HTTP origin
+        // emitting `Cache-Control: public` so real volume write-backs are exercised.
+        let weights_obj = ObjectRef::of(&f.weights);
+        let tokenizer_obj = ObjectRef::of(&f.tokenizer);
+        let blobs = Arc::new(std::collections::HashMap::from([
+            (weights_obj.sha256.clone(), f.weights.clone()),
+            (tokenizer_obj.sha256.clone(), f.tokenizer.clone()),
+        ]));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_base = format!("http://{}", listener.local_addr().unwrap());
+        let _local_origin = crate::fetch::policy::declare_local_for_test(&origin_base);
+
+        let srv_blobs = Arc::clone(&blobs);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let blobs = Arc::clone(&srv_blobs);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => n,
+                        _ => return,
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or("")
+                        .split('?')
+                        .next()
+                        .unwrap_or("");
+                    let sha = path.rsplit('/').next().unwrap_or("");
+                    let Some(data) = blobs.get(sha) else {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    };
+                    let range = req.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.trim().eq_ignore_ascii_case("range").then(|| v.trim())
+                    });
+                    if let Some(spec) = range.and_then(|r| r.strip_prefix("bytes=")) {
+                        let (a, b) = spec.split_once('-').unwrap();
+                        let start: usize = a.parse().unwrap();
+                        let end: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                        let slice = &data[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nCache-Control: public, max-age=300\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nCache-Control: public, max-age=300\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            data.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(data).await;
+                    }
+                });
+            }
+        });
+
         let client = Client::new(Config {
             cache_dir: f._dir.path().join("wb-cache"),
-            endpoint: f.client.config.endpoint.clone(),
-            mirror: Some(mirror_dir),
+            endpoint: origin_base,
+            mirror: Some(mirror_dir.clone()),
             token: None,
             ca_der: None,
         })
@@ -933,6 +1006,15 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), release_wb.closed())
             .await
             .expect("detached background write-back settlement must finish cleanly");
+        assert!(
+            mirror_dir.join(weights_obj.key()).exists(),
+            "public prefetched weights must land on mirror volume after write-back gate releases"
+        );
+        assert!(
+            mirror_dir.join(tokenizer_obj.key()).exists(),
+            "public foreground asset must land on mirror volume after write-back gate releases"
+        );
+        server.abort();
     }
 
     #[tokio::test]

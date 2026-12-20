@@ -1063,6 +1063,27 @@ fn validate_sidecar_dir_for_spawn(
     Ok(())
 }
 
+/// Append `--worker-incarnation <n>` (`n >= 1`) to a Strassen worker's argv (`scheduler-nccl.md`
+/// Finding #4). Rejects `Some(0)` fail-closed so Engine never spawns a worker with an invalid
+/// incarnation.
+fn append_worker_incarnation_arg(
+    args: &mut Vec<std::ffi::OsString>,
+    worker_incarnation: Option<u64>,
+) -> io::Result<()> {
+    match worker_incarnation {
+        None => Ok(()),
+        Some(0) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker_incarnation must be >= 1, got 0",
+        )),
+        Some(n) => {
+            args.push("--worker-incarnation".into());
+            args.push(n.to_string().into());
+            Ok(())
+        }
+    }
+}
+
 impl DeviceExecutor {
 
     pub(crate) fn spawn_owned(
@@ -1070,10 +1091,25 @@ impl DeviceExecutor {
         launcher: &crate::child_launcher::ChildLauncher,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Self> {
-        Self::spawn_internal(config, Some(launcher), on_birth)
+        Self::spawn_internal(config, None, Some(launcher), on_birth)
     }
+
+    /// Spawn an owned executor with an Engine-assigned monotonic `--worker-incarnation <n>`
+    /// (`n >= 1`) passed on argv to Strassen workers (`cozy-runtime` / `cozy __cozy_runtime` /
+    /// `cozy __cozy_wasm_gpu_worker`) for Option B stale-message fencing across respawns
+    /// (`scheduler-nccl.md` Finding #4).
+    pub(crate) fn spawn_owned_with_incarnation(
+        config: ExecutorConfig,
+        worker_incarnation: Option<u64>,
+        launcher: &crate::child_launcher::ChildLauncher,
+        on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        Self::spawn_internal(config, worker_incarnation, Some(launcher), on_birth)
+    }
+
     fn spawn_internal(
         config: ExecutorConfig,
+        worker_incarnation: Option<u64>,
         launcher: Option<&crate::child_launcher::ChildLauncher>,
         on_birth: impl FnOnce(&Birth, &Cancellation) -> io::Result<()>,
     ) -> io::Result<Self> {
@@ -1148,6 +1184,7 @@ impl DeviceExecutor {
                     args.push("--local-origins".into());
                     args.push(origins.join(",").into());
                 }
+                append_worker_incarnation_arg(&mut args, worker_incarnation)?;
             }
         }
         // Bind single-node intra-process NCCL bootstrap/proxy sockets strictly to loopback so
@@ -3186,5 +3223,37 @@ mod tests {
         validate_sidecar_dir_for_spawn(None, true, false, false).unwrap();
         // Explicit dev override passes.
         validate_sidecar_dir_for_spawn(None, true, true, true).unwrap();
+    }
+
+    #[test]
+    fn append_worker_incarnation_arg_formats_positive_and_rejects_zero() {
+        let mut args = vec![std::ffi::OsString::from("__cozy_runtime")];
+        append_worker_incarnation_arg(&mut args, None).expect("None is a no-op");
+        assert_eq!(args, vec![std::ffi::OsString::from("__cozy_runtime")]);
+
+        append_worker_incarnation_arg(&mut args, Some(1)).expect("incarnation 1");
+        assert_eq!(
+            args,
+            vec![
+                std::ffi::OsString::from("__cozy_runtime"),
+                std::ffi::OsString::from("--worker-incarnation"),
+                std::ffi::OsString::from("1"),
+            ]
+        );
+
+        let mut args2 = Vec::new();
+        append_worker_incarnation_arg(&mut args2, Some(42)).expect("incarnation 42");
+        assert_eq!(
+            args2,
+            vec![
+                std::ffi::OsString::from("--worker-incarnation"),
+                std::ffi::OsString::from("42"),
+            ]
+        );
+
+        let err = append_worker_incarnation_arg(&mut Vec::new(), Some(0))
+            .expect_err("incarnation 0 must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("worker_incarnation"));
     }
 }

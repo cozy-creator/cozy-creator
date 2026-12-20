@@ -81,6 +81,11 @@ jobs:
           found=$(git grep -cE 'PR_SET_PDEATHSIG|set_parent_process_death_signal' -- 'crates/*.rs' || true)
           [ "$found" = 'crates/platform/src/process/linux.rs:2' ] \
             || { echo "::error::a parent-death signal armed outside platform::process::die_with_parent:"; echo "$found"; exit 1; }
+      - name: Verify xs-254 env/timer registrations
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/check-timers-and-env.py --check
+          python3 -m unittest scripts/ci/test_check_timers_and_env.py
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 24
@@ -100,6 +105,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/rc/') }}
       - name: Verify web/app API types match crates/api
         run: scripts/web-types.sh
+      - name: Verify typed SDK codegen stubs
+        run: bash scripts/codegen.sh --check
       - name: Check Rust workspace (default features)
         run: cargo check --workspace --locked
       - name: Check Rust workspace (CUDA feature gates — no nvcc required)
@@ -123,11 +130,8 @@ jobs:
           set -euo pipefail
           cargo test --locked --lib --tests \
             -p varena -p strassen-kernels -p cozytensors -p cozy-plugin-spec -p executor-api \
-            -p api -p platform -p engine -p cozy-model-catalog -p cozy-journeys \
+            -p api -p platform -p engine -p tensorfs -p cozy-model-catalog -p cozy-journeys \
             -p cli -p tensorfs-tools -p cozy-inputs-derive -p cozy-codegen -p cozy-sdk -p cozy-wasm-host
-          # tensorfs: skip 1 pre-existing failing write-back settlement test tracked separately.
-          cargo test --locked --lib --tests -p tensorfs -- \
-            --skip foreground_deadline_load_does_not_block_on_slow_volume_write_back
       - name: Run cozy-runtime (--lib) & model crate unit/integration tests
         run: |
           set -euo pipefail
@@ -136,10 +140,7 @@ jobs:
             -p flux-3-klein -p flux-2 -p hunyuan-image-3 -p hy-nomas -p anima \
             -p hidream-o1 -p ideogram-4-6 -p fibo-2 -p krea-2 -p qwen-image-2 \
             -p moss-image -p birefnet -p upscale-dat2 -p relayvsr -p face-swap \
-            -p ltx-2-5 -p kandinsky-6 -p steppe-h3-video -p minimax-h3
-          # sdxl: skip 1 test requiring an external unbundled OpenAI CLIP vocab fixture on disk.
-          cargo test --locked --lib --tests -p sdxl -- \
-            --skip clip_bpe_tokenizer_matches_transformers_golden_ids_for_punct_digits_contractions_and_tags
+            -p ltx-2-5 -p kandinsky-6 -p steppe-h3-video -p minimax-h3 -p sdxl
 
   check-macos:
     name: Cross-OS Rust workspace check (macOS arm64)
