@@ -1,14 +1,14 @@
 //! Built-in model specification for `_/sdxl`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.")]
+#[cozy(entrypoint = "generate", summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -35,10 +35,10 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.")]
+#[cozy(entrypoint = "image", summary = "SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(staged_media(image), alias = "init_image")]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
@@ -223,7 +223,7 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
             ("tokens", &["model"]),
         ],
         loras: Some(&[]),
-        needs: Some("request.reference_strength > 0 && request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("request.reference_strength > 0 && request.prompt.references.exists(r, r.type == \"image\")"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
@@ -240,7 +240,7 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
             ("tokens", &["model"]),
         ],
         loras: Some(&[]),
-        needs: Some("request.reference_strength > 0 && request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("request.reference_strength > 0 && request.prompt.references.exists(r, r.type == \"image\")"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
@@ -632,6 +632,10 @@ const RECIPES: &[RecipeSpec] = &[
     },
 ];
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/sdxl`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/sdxl",
@@ -656,5 +660,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     },
     prompting_profiles: PROMPTING_PROFILES,
     recipes: RECIPES,
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

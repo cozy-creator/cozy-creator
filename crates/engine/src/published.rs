@@ -4425,7 +4425,7 @@ mod tests {
         };
 
         let orbit_req = json!({
-            "instructions": {
+            "prompt": {
                 "text": "Spin slowly around <hero>",
                 "references": [{ "id": "hero", "type": "image" }]
             }

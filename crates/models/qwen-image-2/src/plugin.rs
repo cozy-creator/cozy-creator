@@ -961,7 +961,7 @@ fn consume_image_inputs(
     explicit_mp_present: bool,
 ) -> Result<NormalizedQwenImage2Request> {
     let ImageInputFields {
-        instructions,
+        prompt,
         turbo,
         aspect_ratio,
         megapixels,
@@ -972,7 +972,7 @@ fn consume_image_inputs(
     normalize_qwen2(
         "image",
         CommonQwen2Fields {
-            prompt: instructions,
+            prompt,
             aspect_ratio,
             megapixels: explicit_mp_present.then_some(megapixels),
             width: None,
@@ -2021,8 +2021,8 @@ mod plugin_tests {
         };
         let (dit_ck, vae_ck) = (mk("transformer", "Dit"), mk("vae", "Vae"));
         let meta = PrepareMeta::default();
-        let p_base = plugin.prepare("image", json!({"instructions": "fox", "turbo": false}), &meta).unwrap();
-        let p_turbo = plugin.prepare("image", json!({"instructions": "fox", "turbo": true}), &meta).unwrap();
+        let p_base = plugin.prepare("image", json!({"prompt": "fox", "turbo": false}), &meta).unwrap();
+        let p_turbo = plugin.prepare("image", json!({"prompt": "fox", "turbo": true}), &meta).unwrap();
 
         let mut w_base = WeightSlots::new();
         w_base.insert_checkpoint("transformer", Arc::clone(&dit_ck), Some("transformer".into()));

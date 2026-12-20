@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².")]
+#[cozy(entrypoint = "generate", summary = "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -31,9 +31,9 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate_turbo", summary = "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².")]
+#[cozy(entrypoint = "generate_turbo", summary = "The fast model, Krea 2 Turbo (or a fine-tune of it): 8 steps without guidance at its fixed shift, 2048².", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), default, alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -52,10 +52,10 @@ pub struct GenerateTurboInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "image", summary = "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.")]
+#[cozy(entrypoint = "image", summary = "Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct ImageInput {
-    #[cozy(staged_media(image), default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\",\"normalize_dots\":true,\"when\":\"size(references) == 1\"},{\"as\":\"image {n}\"}],\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(default = true)]
     pub turbo: bool,
     #[cozy(extra_json = "{\"ratios\":{\"max\":16,\"min\":0.0625}}")]
@@ -403,7 +403,7 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
             ("applied", &["transformer"]),
         ],
         loras: Some(&[]),
-        needs: Some("request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("request.prompt.references.exists(r, r.type == \"image\")"),
         min_bits: Some(16),
         encoded_leaves: Some("refuse"),
         ..SlotSpec::EMPTY
@@ -608,6 +608,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 

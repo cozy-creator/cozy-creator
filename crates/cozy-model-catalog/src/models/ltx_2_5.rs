@@ -6,9 +6,9 @@ use serde_json::Value;
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.")]
+#[cozy(entrypoint = "generate", summary = "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(default = "", alias = "instructions")]
+    #[cozy(default = "")]
     pub prompt: String,
     #[cozy(staged_media(image), alias = "image", alias = "init_image")]
     pub first_frame: Option<StagedMedia>,
@@ -34,7 +34,7 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "retake", summary = "A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead.")]
+#[cozy(entrypoint = "retake", summary = "A range of a take made again from text, the frames and sound on both sides held as context: upstream's retake (`TemporalRegionMask`) on LTX Desktop's window and sampler, at most 20 s a canvas, a longer range in pieces left to right. Only the range's span is read for the model. The take's own frames and sound come back outside the range, blending into the made ones over 16 frames and 40 ms; at a shot change the range ends there instead.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct RetakeInput {
     #[cozy(staged_media(video))]
     pub video: StagedMedia,
@@ -42,7 +42,7 @@ pub struct RetakeInput {
     pub start_s: f64,
     #[cozy(range(0.0..=3600.0), extra_json = "{\"unit\":\"s\"}")]
     pub end_s: f64,
-    #[cozy(default = "", alias = "instructions", extra_json = "{\"placeholder\":\"What happens instead, and what is heard\"}")]
+    #[cozy(default = "", extra_json = "{\"placeholder\":\"What happens instead, and what is heard\"}")]
     pub prompt: String,
     #[cozy(choices("both", "sound", "video"), default = "both", extra_json = "{\"label\":\"Redo\",\"options\":{\"both\":{\"description\":\"Both are made again in the range\",\"words\":\"Picture and sound\"},\"sound\":{\"description\":\"The take's picture stays as it is\",\"words\":\"Sound only\"},\"video\":{\"description\":\"The take's sound stays as it is\",\"words\":\"Picture only\"}}}")]
     pub redo: String,
@@ -377,6 +377,10 @@ If the user wrote in another language, produce the English caption of the same c
 AESTHETIC QUALITY (in addition to the above, without breaking the objective caption style or contradicting the reference image): render the described scene with strong visual production value — cinematic, film-grade color and contrast, beautiful natural lighting, crisp fine detail and texture, pleasing composition and depth. Weave these quality descriptors naturally into the same observable prose (e.g. "warm cinematic lighting", "richly saturated film-grade color", "crisp high-resolution detail") — describe how the exact requested scene, starting from this frame, LOOKS at its most visually striking, never adding new objects or actions and never contradicting the first frame. Keep everything else (first-frame grounding, framing triple, soundscape, chronological single paragraph, faithfulness) exactly as specified."#;
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec {
+        name: "instructions",
+        reason: "The `instructions` field is retired; use `prompt` instead.",
+    },
     RetiredFieldSpec {
         name: "steps",
         reason: "LTX-2.5 uses fixed distilled schedules and does not accept `steps` or `num_inference_steps`.",

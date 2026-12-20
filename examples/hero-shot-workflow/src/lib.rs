@@ -105,7 +105,7 @@ pub async fn run_hero_shot(
         let seed = 1001 + idx as i64;
         seeds.push(seed);
         let req = Flux3KleinImageRequest {
-            instructions: Some(prompt.clone().into()),
+            prompt: Some(prompt.clone().into()),
             aspect_ratio: Some(params.aspect_ratio.clone()),
             megapixels: Some(2),
             seed: Some(seed),

@@ -183,7 +183,7 @@ pub(crate) fn convert_edit_frame(raw: Option<CatalogEditFrame>) -> ModelResult<O
 
 fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinimaxH3ImageRequest> {
     let cozy_model_catalog::models::minimax_h3_image::GenerateInputFields {
-        instructions,
+        prompt,
         aspect_ratio: aspect_ratio_opt,
         megapixels: megapixels_opt,
         seed: seed_opt,
@@ -218,7 +218,7 @@ fn normalize_inputs(inputs: MinimaxH3ImageInputs) -> ModelResult<NormalizedMinim
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
     let (prompt_text, references, has_edit_target) =
-        parse_prompt_references(instructions, H3_IMAGE_MAX_PICTURES, "minimax-h3-image")?;
+        parse_prompt_references(prompt, H3_IMAGE_MAX_PICTURES, "minimax-h3-image")?;
 
     let edit_frame = convert_edit_frame(edit_frame_opt)?;
     let seed = seed_opt.unwrap_or(42);
@@ -1400,9 +1400,9 @@ mod tests {
             .unwrap_err();
         assert!(rogue.to_string().contains("rogue_field"));
         for bad in [
-            json!({"instructions": "hi", "width": 1024, "height": 1024}),
-            json!({"instructions": "hi", "output_format": "png"}),
-            json!({"instructions": "hi", "num_images": 2}),
+            json!({"prompt": "hi", "width": 1024, "height": 1024}),
+            json!({"prompt": "hi", "output_format": "png"}),
+            json!({"prompt": "hi", "num_images": 2}),
         ] {
             assert!(prepare_h3_image("generate", bad).is_err());
         }
@@ -1506,7 +1506,7 @@ mod tests {
             .prepare(
                 "image",
                 json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "dress <Picture 1> in <Picture 2> on a rooftop",
                         "references": [
                             {"key": "model.1", "type": "image", "file": "in0"},
@@ -1538,7 +1538,7 @@ mod tests {
         let req_edit = prepare_h3_image(
             "image",
             json!({
-                "instructions": {
+                "prompt": {
                     "text": "dress <Picture 1> in <Picture 2> on a rooftop",
                     "references": [
                         {"key": "model.1", "type": "image", "file": "in0", "role": "edit"},

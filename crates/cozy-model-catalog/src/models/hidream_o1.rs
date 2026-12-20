@@ -1,14 +1,14 @@
 //! Built-in model specification for `_/hidream-o1`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing.")]
+#[cozy(entrypoint = "generate", summary = "HiDream-O1-Image: 50 UniPC steps with CFG 5.0 over the first 40. The model HiDream recommends for editing.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 10, default = "", alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default = "", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 10, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"default\":\"\",\"name\":\"name\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":null,\"name\":\"box\",\"type\":{\"union\":[\"null\",{\"list\":\"float\"}]},\"wire\":\"optional\"}]}}")]
     pub pictures: Vec<Value>,
@@ -27,9 +27,9 @@ pub struct GenerateInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate_turbo", summary = "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler.")]
+#[cozy(entrypoint = "generate_turbo", summary = "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateTurboInput {
-    #[cozy(staged_media(image), max_items = 10, default = "", alias = "instructions", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
+    #[cozy(staged_media(image), max_items = 10, default = "", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{name}\"}],\"max\":10,\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
     #[cozy(default, max_length = 10, type_json = "{\"list\":{\"fields\":[{\"asset_bound\":{\"prepare\":{\"max_pixels\":16777216,\"profile\":\"image-fit/1\"}},\"name\":\"image\",\"type\":{\"asset\":\"image\"}},{\"default\":\"\",\"name\":\"name\",\"type\":\"str\",\"wire\":\"optional\"},{\"default\":null,\"name\":\"box\",\"type\":{\"union\":[\"null\",{\"list\":\"float\"}]},\"wire\":\"optional\"}]}}")]
     pub pictures: Vec<Value>,
@@ -200,6 +200,10 @@ const RECIPES: &[RecipeSpec] = &[
     },
 ];
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/hidream-o1`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/hidream-o1",
@@ -224,5 +228,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     },
     prompting_profiles: PROMPTING_PROFILES,
     recipes: RECIPES,
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

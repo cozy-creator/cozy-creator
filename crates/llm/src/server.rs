@@ -7539,7 +7539,7 @@ mod tests {
             serde_json::from_slice(&fs::read(spool2.join(RESULT_DOCUMENT)).unwrap()).unwrap();
         assert_eq!(doc2["texts"], json!(["answer-3-imgs=1"]));
 
-        // 3. `write` with `instructions` + `references` + `thinking: true` -> `{"text": "..."}`
+        // 3. `write` with `prompt` + `references` + `thinking: true` -> `{"text": "..."}`
         //    with `"text"` index 0 and `<think>...</think>` suppressed in streamed deltas!
         write_frame(
             &mut client,
@@ -7549,7 +7549,7 @@ mod tests {
                 "construction": "c-qwen35",
                 "entrypoint": "write",
                 "payload": {
-                    "instructions": "Look at <ref1> and write a tagline.",
+                    "prompt": "Look at <ref1> and write a tagline.",
                     "references": [{"name": "ref1", "image": sha1}],
                     "thinking": true
                 }

@@ -1690,11 +1690,11 @@ impl ModelPlugin for MossImagePlugin {
             }
             "image" => {
                 let ImageInputFields {
-                    instructions, aspect_ratio, megapixels, negative_prompt, seed, control,
+                    prompt, aspect_ratio, megapixels, negative_prompt, seed, control,
                     regions,
                 } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
                 (GenerateInputFields {
-                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    prompt, aspect_ratio, megapixels: Some(megapixels as f64),
                     seed, steps: None, guidance: None, negative_prompt, regions, control,
                 }, RenderOptions::default())
             }

@@ -1,12 +1,12 @@
 //! Built-in model specification for `_/qwen3`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptInput, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput, TEXTS_RESULT_JSON, TEXT_RESULT_JSON};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.")]
+#[cozy(entrypoint = "ask", summary = "Answer each prompt about its text, images and videos, all prompts in one pass.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct AskInput {
     #[cozy(default = "", max_length = 1048576)]
     pub prompt: String,
@@ -50,10 +50,10 @@ pub struct AskInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "caption", summary = "A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's.")]
+#[cozy(entrypoint = "caption", summary = "A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct CaptionInput {
     #[cozy(staged_media(image, video), default)]
-    pub instructions: PromptInput,
+    pub prompt: PromptInput,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
@@ -75,10 +75,10 @@ pub struct CaptionInput {
 }
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "write", summary = "Words on a canvas: what the instructions ask, about the pictures and videos they mention.")]
+#[cozy(entrypoint = "write", summary = "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct WriteInput {
     #[cozy(staged_media(image, video), default)]
-    pub instructions: PromptInput,
+    pub prompt: PromptInput,
     #[cozy(default = false, advanced)]
     pub thinking: bool,
     #[cozy(choices("minimal", "low", "medium", "high", "xhigh"), advanced)]
@@ -246,6 +246,10 @@ const RECIPES: &[RecipeSpec] = &[
     },
 ];
 
+const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
+];
+
 /// Canonical specification for `_/qwen3`.
 pub const SPEC: ModelSpec = ModelSpec {
     id: "_/qwen3",
@@ -265,5 +269,5 @@ pub const SPEC: ModelSpec = ModelSpec {
     prompting: PromptingSpec::NONE,
     prompting_profiles: &[],
     recipes: RECIPES,
-    retired_fields: &[],
+    retired_fields: RETIRED_FIELDS,
 };

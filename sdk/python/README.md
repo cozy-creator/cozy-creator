@@ -32,7 +32,7 @@ prompt = client.memo(
 # `with` (or `async with`) releases un-persisted intermediate artifacts early on scope exit
 # (host always owns final cleanup on crashes, cancels, or traps).
 with client.models.flux_3_klein.image(
-    {"instructions": prompt, "aspect_ratio": "16:9", "megapixels": 2}
+    {"prompt": prompt, "aspect_ratio": "16:9", "megapixels": 2}
 ).artifact as draft:
     verdict = client.ask_json(
         "Does this portrait have clean framing and natural lighting?",

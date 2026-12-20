@@ -291,7 +291,7 @@ fn normalize_generate_inputs(
     inputs: PH3ImageGenerateInputs,
 ) -> ModelResult<NormalizedPH3ImageRequest> {
     let cozy_model_catalog::models::p_h3_image::GenerateInputFields {
-        instructions,
+        prompt,
         aspect_ratio,
         megapixels,
         seed,
@@ -300,7 +300,7 @@ fn normalize_generate_inputs(
 
     build_normalized_ph3(
         false,
-        instructions,
+        prompt,
         None,
         aspect_ratio,
         megapixels,
@@ -1547,7 +1547,7 @@ mod tests {
             .prepare(
                 "image",
                 json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "put <Picture 1> next to <Picture 2> while keeping <Picture 1> smiling",
                         "references": [
                             {"key": "hero.1", "type": "image", "file": "in0"},
@@ -1579,7 +1579,7 @@ mod tests {
         let req_edit = prepare_ph3(
             "image",
             json!({
-                "instructions": {
+                "prompt": {
                     "text": "put <Picture 1> next to <Picture 2> while keeping <Picture 1> smiling",
                     "references": [
                         {"key": "hero.1", "type": "image", "file": "in0", "role": "edit"},
@@ -1599,7 +1599,7 @@ mod tests {
         let req_explicit_ar = prepare_ph3(
             "generate",
             json!({
-                "instructions": {
+                "prompt": {
                     "text": "edit <Picture 1>",
                     "references": [{"key": "hero.1", "type": "image", "file": "in0", "role": "edit"}]
                 },
@@ -1615,8 +1615,8 @@ mod tests {
 
         // Non-catalog keys stripped by Engine fail loudly on both `generate` and `upscale`.
         for (ep, bad) in [
-            ("generate", json!({"instructions": "hi", "width": 1024, "height": 1024})),
-            ("generate", json!({"instructions": "hi", "output_format": "png"})),
+            ("generate", json!({"prompt": "hi", "width": 1024, "height": 1024})),
+            ("generate", json!({"prompt": "hi", "output_format": "png"})),
             ("upscale", json!({"image": {"file": "in0"}, "aspect_ratio": "1:1"})),
             ("upscale", json!({"image": {"file": "in0"}, "strength": 0.5})),
         ] {

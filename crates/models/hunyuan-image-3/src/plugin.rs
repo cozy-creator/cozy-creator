@@ -315,7 +315,7 @@ fn consume_image_inputs(
     meta: &PrepareMeta,
 ) -> Result<NormalizedHunyuanRequest> {
     let ImageInputFields {
-        instructions,
+        prompt,
         turbo,
         aspect_ratio,
         megapixels,
@@ -323,7 +323,7 @@ fn consume_image_inputs(
     } = inputs.into_fields();
     finalize_image_request(
         "image",
-        instructions,
+        prompt,
         Vec::new(),
         aspect_ratio,
         Some(megapixels as f64),
@@ -1194,7 +1194,7 @@ mod tests {
             .prepare(
                 "image",
                 json!({
-                    "instructions": {
+                    "prompt": {
                         "text": "Place image 2 into image 1",
                         "references": [
                             { "key": "alice", "type": "image", "file": "in_alice", "role": "reference" },

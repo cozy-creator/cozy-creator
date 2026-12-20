@@ -63,7 +63,7 @@ def generate_hero_shot(
 
     def make_candidate_task(seed: int) -> Callable[[], cozy.RunResult]:
         req: cozy.models.Flux3KleinImageRequest = {
-            "instructions": prompt,
+            "prompt": prompt,
             "aspect_ratio": "16:9",
             "megapixels": 2,
             "seed": seed,

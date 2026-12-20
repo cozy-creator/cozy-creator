@@ -68,7 +68,7 @@ export async function generateHeroShot(options: {
     Array.from({ length: candidateCount }, (_, idx) => () =>
       client.models.flux_3_klein.image(
         {
-          instructions: prompt,
+          prompt,
           aspect_ratio: "16:9",
           megapixels: 2,
           seed: 1001 + idx,

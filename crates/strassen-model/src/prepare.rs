@@ -16,12 +16,10 @@ pub fn check_retired_fields(spec: &ModelSpec, entrypoint: &str, payload: &Value)
 /// Canonicalize reference maps before typed parsing erases the distinction
 /// between ordered lists and unordered maps. Array order is author-provided.
 pub fn normalize_reference_maps(payload: &mut Value) {
-    for key in ["prompt", "instructions"] {
-        if let Some(refs) = payload.get_mut(key).and_then(|p| p.get_mut("references"))
-            && let Some(map) = refs.as_object_mut()
-        {
-            map.sort_keys();
-        }
+    if let Some(refs) = payload.get_mut("prompt").and_then(|p| p.get_mut("references"))
+        && let Some(map) = refs.as_object_mut()
+    {
+        map.sort_keys();
     }
     if let Some(Value::Object(map)) = payload.get_mut("references") {
         map.sort_keys();
@@ -160,7 +158,7 @@ pub fn normalize_text_fields(payload: &mut Value, label: &str) -> Result<()> {
     let obj = payload.as_object_mut().ok_or_else(|| {
         ModelError::InvalidInput(format!("{label} request payload must be a JSON object"))
     })?;
-    for field in ["prompt", "instructions", "negative_prompt"] {
+    for field in ["prompt", "negative_prompt"] {
         let Some(value) = obj.get_mut(field) else {
             continue;
         };
@@ -212,11 +210,11 @@ mod tests {
     }
     #[test]
     fn structured_text_preserves_explicit_settings() {
-        let mut request = json!({"instructions":{"text":"clouds"},"negative_prompt":null,"duration":0,"aspect_ratio":" "});
+        let mut request = json!({"prompt":{"text":"clouds"},"negative_prompt":null,"duration":0,"aspect_ratio":" "});
         normalize_text_fields(&mut request, "video").unwrap();
         assert_eq!(
             request,
-            json!({"instructions":"clouds","negative_prompt":"","duration":0,"aspect_ratio":null})
+            json!({"prompt":"clouds","negative_prompt":"","duration":0,"aspect_ratio":null})
         );
         assert!(normalize_text_fields(&mut json!({"prompt":{"text":false}}), "video").is_err());
     }

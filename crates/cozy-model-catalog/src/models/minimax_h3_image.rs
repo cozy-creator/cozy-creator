@@ -5,10 +5,10 @@ use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, M
 use crate::shared::{EditFrame, IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.")]
+#[cozy(entrypoint = "generate", summary = "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
 pub struct GenerateInput {
-    #[cozy(staged_media(image), max_items = 16, default, alias = "prompt", type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<Picture {n}>\"}],\"max\":16,\"promote_edit_to_front\":true}}")]
-    pub instructions: PromptInput,
+    #[cozy(staged_media(image), max_items = 16, default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"<Picture {n}>\"}],\"max\":16,\"promote_edit_to_front\":true}}")]
+    pub prompt: PromptInput,
     #[cozy(extra_json = "{\"ratios\":{\"max\":2.3333333333333335,\"min\":0.42857142857142855}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(range(4.0..=20.0), extra_json = "{\"step\":1,\"unit\":\"MP\"}", type_json = "{\"union\":[\"float\",\"null\"]}")]
@@ -46,7 +46,7 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
             ("encode", &["vae_encoder"]),
         ],
         loras: Some(&[]),
-        needs: Some("request.instructions.references.exists(r, r.type == \"image\")"),
+        needs: Some("request.prompt.references.exists(r, r.type == \"image\")"),
         encoded_leaves: Some("accept"),
         ..SlotSpec::EMPTY
     },
@@ -302,6 +302,7 @@ const RECIPES: &[RecipeSpec] = &[
 ];
 
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
+    RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
 ];
 

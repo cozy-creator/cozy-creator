@@ -255,12 +255,12 @@ pub fn orbit_milestones(frames: u32) -> Result<[OrbitMilestone; 4]> {
     Ok(out)
 }
 
-/// Extract extra user instructions beyond `<mention>` placeholders, matching `orbit/__init__.py::said`.
+/// Extract extra user prompt text beyond `<mention>` placeholders, matching `orbit/__init__.py::said`.
 ///
-/// Returns trimmed `instructions` if any alphanumeric character exists outside `<...>` mentions;
+/// Returns trimmed `prompt` if any alphanumeric character exists outside `<...>` mentions;
 /// otherwise returns an empty string.
-pub fn extract_orbit_extra_words(instructions: &str) -> String {
-    let trimmed = instructions.trim();
+pub fn extract_orbit_extra_words(prompt: &str) -> String {
+    let trimmed = prompt.trim();
     if trimmed.is_empty() {
         return String::new();
     }
@@ -313,7 +313,7 @@ pub fn build_orbit_caption(
     let subject = subject.trim();
     if subject.is_empty() {
         return Err(MinimaxH3Error::InvalidRequest(
-            "Orbit turns around a picture: mention it in the instructions, like <picture>.".into(),
+            "Orbit turns around a picture: mention it in the prompt, like <picture>.".into(),
         ));
     }
     let milestones = orbit_milestones(frames)?;
@@ -733,17 +733,17 @@ pub struct OrbitOrchestrationPlan {
 }
 
 /// Build the complete deterministic [`OrbitOrchestrationPlan`] from the subject mention name,
-/// raw user instructions, subject RGB8 pixels, and chosen [`OrbitLoopMode`].
+/// raw user prompt, subject RGB8 pixels, and chosen [`OrbitLoopMode`].
 pub fn plan_orbit_turn(
     subject_mention: &str,
-    instructions: &str,
+    prompt: &str,
     subject_rgb8: &[u8],
     width: usize,
     height: usize,
     loop_mode: OrbitLoopMode,
 ) -> Result<OrbitOrchestrationPlan> {
     let backdrop = classify_backdrop(subject_rgb8, width, height)?;
-    let extra_words = extract_orbit_extra_words(instructions);
+    let extra_words = extract_orbit_extra_words(prompt);
     let milestones = orbit_milestones(ORBIT_GENERATED_FRAMES)?;
     let caption = build_orbit_caption(subject_mention, &extra_words, ORBIT_GENERATED_FRAMES, backdrop)?;
     let orb360 = Orb360Spec::default();

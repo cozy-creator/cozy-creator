@@ -462,7 +462,7 @@ fn consume_generate_inputs(inputs: GenerateInput) -> Result<NormalizedIdeogram46
 
 fn consume_image_inputs(inputs: ImageInput) -> Result<NormalizedIdeogram46Request> {
     let ImageInputFields {
-        instructions,
+        prompt,
         aspect_ratio,
         megapixels,
         seed,
@@ -471,7 +471,7 @@ fn consume_image_inputs(inputs: ImageInput) -> Result<NormalizedIdeogram46Reques
     } = inputs.into_fields();
     finalize_normalized_request(
         "image",
-        instructions,
+        prompt,
         mask,
         edit_frame,
         aspect_ratio,

@@ -308,7 +308,7 @@ fn consume_image_inputs(
     negative_prompt_explicit: bool,
 ) -> Result<NormalizedAnimaRequest> {
     let ImageInputFields {
-        instructions,
+        prompt,
         image,
         strength,
         control,
@@ -324,7 +324,7 @@ fn consume_image_inputs(
         .map_err(|_| ModelError::InvalidInput(format!("invalid `megapixels` value {mp_str:?}")))?;
     finalize_normalized_request(
         "image",
-        instructions,
+        prompt,
         negative_prompt,
         negative_prompt_explicit,
         aspect_ratio,
@@ -988,32 +988,30 @@ impl ModelPlugin for AnimaPlugin {
             }
 
             // Normalize structured prompt object `{"text": ...}` (refusing mentioned references loudly!).
-            for p_key in ["prompt", "instructions"] {
-                if let Some(Value::Object(p_obj)) = obj.get(p_key) {
-                    if let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null()) {
-                        let non_empty = match refs_val {
-                            Value::Array(a) => !a.is_empty(),
-                            Value::Object(m) => !m.is_empty(),
-                            _ => true,
-                        };
-                        if non_empty {
-                            return Err(ModelError::InvalidInput(
-                                "Anima does not support mentioned reference pictures (use `image` for img2img or `control` with `kind: \"inpaint\"`)"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    let text = match p_obj.get("text") {
-                        None | Some(Value::Null) => String::new(),
-                        Some(Value::String(s)) => s.clone(),
-                        Some(_) => {
-                            return Err(ModelError::InvalidInput(format!(
-                                "`{p_key}.text` must be a string"
-                            )));
-                        }
+            if let Some(Value::Object(p_obj)) = obj.get("prompt") {
+                if let Some(refs_val) = p_obj.get("references").filter(|v| !v.is_null()) {
+                    let non_empty = match refs_val {
+                        Value::Array(a) => !a.is_empty(),
+                        Value::Object(m) => !m.is_empty(),
+                        _ => true,
                     };
-                    obj.insert(p_key.to_owned(), Value::String(text));
+                    if non_empty {
+                        return Err(ModelError::InvalidInput(
+                            "Anima does not support mentioned reference pictures (use `image` for img2img or `control` with `kind: \"inpaint\"`)"
+                                .into(),
+                        ));
+                    }
                 }
+                let text = match p_obj.get("text") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => {
+                        return Err(ModelError::InvalidInput(
+                            "`prompt.text` must be a string".into(),
+                        ));
+                    }
+                };
+                obj.insert("prompt".to_owned(), Value::String(text));
             }
 
             negative_prompt_explicit = obj
@@ -1257,7 +1255,7 @@ mod tests {
             .prepare(
                 "image",
                 json!({
-                    "instructions": {"text": "a cat"},
+                    "prompt": {"text": "a cat"},
                     "megapixels": "2.25",
                     "strength": 0.85
                 }),

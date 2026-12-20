@@ -1234,11 +1234,11 @@ impl ModelPlugin for Flux3KleinPlugin {
             }
             "image" => {
                 let ImageInputFields {
-                    instructions, turbo, aspect_ratio, megapixels, seed, boxes, regions,
+                    prompt, turbo, aspect_ratio, megapixels, seed, boxes, regions,
                     prompt_drafting,
                 } = ImageInput::from_wire_value(normalized_payload)?.into_fields();
                 (GenerateInputFields {
-                    prompt: instructions, aspect_ratio, megapixels: Some(megapixels as f64),
+                    prompt, aspect_ratio, megapixels: Some(megapixels as f64),
                     seed, steps: None, guidance: None, boxes, regions, prompt_drafting,
                     negative_prompt: None,
                 }, RenderOptions {

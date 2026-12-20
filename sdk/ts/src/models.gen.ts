@@ -877,7 +877,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3-image",
     function: "generate",
     title: "MiniMax-H3-Image",
-    summary: "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention.",
+    summary: "MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions.",
     runtime: "strassen",
     output: "image",
     internal: false,
@@ -987,7 +987,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "orbit",
     function: "orbit",
     title: "Orbit",
-    summary: "The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention.",
+    summary: "The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -998,7 +998,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "p-h3-image",
     function: "generate",
     title: "P-H3-Image",
-    summary: "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention.",
+    summary: "P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions.",
     runtime: "strassen",
     output: "image",
     internal: false,
@@ -1119,7 +1119,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3",
     function: "write",
     title: "Qwen3",
-    summary: "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1163,7 +1163,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3.5",
     function: "write",
     title: "Qwen3.5",
-    summary: "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1207,7 +1207,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen3.6",
     function: "write",
     title: "Qwen3.6",
-    summary: "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1251,7 +1251,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "qwen4",
     function: "write",
     title: "Qwen4",
-    summary: "Words on a canvas: what the instructions ask, about the pictures and videos they mention.",
+    summary: "Words on a canvas: what the prompt asks, about the pictures and videos it mentions.",
     runtime: "native_llm",
     output: "text",
     internal: false,
@@ -1356,7 +1356,7 @@ export interface AnimaGenerateRequest {
 
 /** Request payload for `anima/image`: Anima Base 1.0 on a canvas: `generate` from the box. A start picture or inpaint mask makes it an edit. */
 export interface AnimaImageRequest {
-  instructions?: string;
+  prompt?: string;
   image?: ModelMediaInput | null;
   strength?: number;
   control?: Array<{ image: ModelMediaInput; kind: "inpaint"; strength?: number }>;
@@ -1433,7 +1433,7 @@ export interface Fibo2GenerateTurboRequest {
 
 /** Request payload for `fibo-2/image`: Fibo 2.0 on a canvas: Edit Turbo, or Dev. */
 export interface Fibo2ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4;
@@ -1472,7 +1472,7 @@ export interface Flux2GenerateTurboRequest {
 
 /** Request payload for `flux-2/image`: FLUX.2 Klein on a canvas: defaults to FLUX.2 Klein 9B (switch to 4B in Models & LoRAs). */
 export interface Flux2ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4;
@@ -1524,7 +1524,7 @@ export interface Flux3KleinGenerateTurboRequest {
 
 /** Request payload for `flux.3-klein/image`: FLUX.3 Klein on a canvas, upsampled: the distilled model, or Base, which loads only when asked for. */
 export interface Flux3KleinImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4;
@@ -1604,7 +1604,7 @@ export interface HunyuanImage3GenerateTurboRequest {
 
 /** Request payload for `hunyuan-image-3/image`: HunyuanImage 3.0 on a canvas: Instruct-Distil (8 steps), or Instruct (50 steps). */
 export interface HunyuanImage3ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4 | 8 | 16;
@@ -1671,7 +1671,7 @@ export interface Ideogram46GenerateRequest {
 
 /** Request payload for `ideogram-4-6/image`: Ideogram 4.6 dev on a canvas: 12-step CFG-free text-to-image and multi-reference editing. */
 export interface Ideogram46ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4 | 8 | 16;
   seed?: number | null;
@@ -1750,7 +1750,7 @@ export interface Krea2GenerateTurboRequest {
 
 /** Request payload for `krea-2/image`: Krea 2 on a canvas: Turbo, or Raw, which loads only when asked for; an edit of the pictures it mentions. */
 export interface Krea2ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4;
@@ -1920,9 +1920,9 @@ export interface MinimaxH3UpscaleRequest {
   strength?: number;
 }
 
-/** Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the instructions mention. */
+/** Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions. */
 export interface MinimaxH3ImageGenerateRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   megapixels?: number | null;
   seed?: number | null;
@@ -1978,7 +1978,7 @@ export interface MossImageGenerateRequest {
 
 /** Request payload for `moss-image/image`: MOSS-Image on a canvas: `generate` from the box, steered by its first control map when it has one, else an edit of its pictures when it mentions any. */
 export interface MossImageImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   megapixels?: 1 | 2 | 4;
   negative_prompt?: string | null;
@@ -2028,16 +2028,16 @@ export interface MossImageUpscaleRequest {
   seed?: number | null;
 }
 
-/** Request payload for `orbit/orbit`: The first picture the instructions mention, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the instructions say and every other picture they mention. */
+/** Request payload for `orbit/orbit`: The first picture the prompt mentions, seen from all the way round: one clockwise camera turn around it, frozen in time, that loops. H3 renders it under ORB360 from its trained caption, which names the picture by its mention and the angle every third of the turn, its end meeting its start (`ENDS`), with what the prompt says and every other picture it mentions. */
 export interface OrbitOrbitRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   seed?: number | null;
 }
 
-/** Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the instructions mention. */
+/** Request payload for `p-h3-image/generate`: P-H3-Image, 8 steps without CFG at 4 MP: text to image, or an edit of the pictures the prompt mentions. */
 export interface PH3ImageGenerateRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   aspect_ratio?: string | null;
   megapixels?: number | null;
   seed?: number | null;
@@ -2082,7 +2082,7 @@ export interface QwenImage2GenerateTurboRequest {
 
 /** Request payload for `qwen-image-2/image`: Qwen Image 2.1 on a canvas: Turbo (the base model and its Fun Acc overlay), or the full 40 steps. */
 export interface QwenImage2ImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   turbo?: boolean;
   aspect_ratio?: string | null;
   megapixels?: number;
@@ -2133,7 +2133,7 @@ export interface Qwen3AskRequest {
 
 /** Request payload for `qwen3/caption`: A detailed, literal description of the pictures and videos the box mentions: this package's question, then the box's own words. Its box and sampling are Write's. */
 export interface Qwen3CaptionRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
@@ -2153,9 +2153,9 @@ export interface Qwen3QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention. */
+/** Request payload for `qwen3/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
 export interface Qwen3WriteRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   reasoning_effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | null;
   system?: string;
@@ -2219,9 +2219,9 @@ export interface Qwen35QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3.5/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention. */
+/** Request payload for `qwen3.5/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
 export interface Qwen35WriteRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   system?: string;
   max_tokens?: number;
@@ -2282,9 +2282,9 @@ export interface Qwen36QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen3.6/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention. */
+/** Request payload for `qwen3.6/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
 export interface Qwen36WriteRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   system?: string;
   max_tokens?: number;
@@ -2346,9 +2346,9 @@ export interface Qwen4QuantizeRequest {
   recipe?: string;
 }
 
-/** Request payload for `qwen4/write`: Words on a canvas: what the instructions ask, about the pictures and videos they mention. */
+/** Request payload for `qwen4/write`: Words on a canvas: what the prompt asks, about the pictures and videos it mentions. */
 export interface Qwen4WriteRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   thinking?: boolean;
   system?: string;
   max_tokens?: number;
@@ -2394,7 +2394,7 @@ export interface SdxlGenerateRequest {
 
 /** Request payload for `sdxl/image`: SDXL on a canvas: `generate` from the box. Mentioned pictures steer it, a start picture makes it an edit. */
 export interface SdxlImageRequest {
-  instructions?: ModelPromptInput;
+  prompt?: ModelPromptInput;
   image?: ModelMediaInput | null;
   strength?: number;
   control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "inpaint" | "lineart" | "pose" | "sketch"; strength?: number }>;
