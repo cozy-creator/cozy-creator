@@ -741,7 +741,17 @@ impl GraphSlotTable {
 
     /// Resolve or allocate a bounded-LRU slot lease for `key`, returning `(lease, evicted_slots)`
     /// whose `CUgraphExec` handles must be destroyed (`cuGraphExecDestroy`) before reuse.
-    pub(crate) fn resolve_with_evictions(&mut self, key: GraphSlotKey, caller_owner: &Weak<()>, protected_slots: &[usize]) -> Result<(GraphSlotLease, Vec<usize>)> {
+    ///
+    /// `hard_protected` slots (e.g. earlier segments of the currently-capturing block) are NEVER
+    /// evicted. `preferred_protected` slots (e.g. other live captured segments belonging to the
+    /// caller `StepGraph`) are spared whenever any unprotected slot exists in the table.
+    pub(crate) fn resolve_with_evictions(
+        &mut self,
+        key: GraphSlotKey,
+        caller_owner: &Weak<()>,
+        hard_protected: &[usize],
+        preferred_protected: &[usize],
+    ) -> Result<(GraphSlotLease, Vec<usize>)> {
         let (ns, block_id, phase_id, seg_idx, _) = key;
         if let Some(existing) = self.entries.get_mut(&key) {
             if existing.owner.upgrade().is_some() {
@@ -766,8 +776,18 @@ impl GraphSlotTable {
 
         let mut evicted = if self.free_slots.is_empty() { self.reclaim_dead_owners() } else { Vec::new() };
         let slot_idx = if let Some(slot) = self.free_slots.pop() { slot } else {
-            let lru_key = self.entries.iter().filter(|(_, e)| !protected_slots.contains(&e.slot_idx))
-                .min_by_key(|(_, e)| e.last_used_tick).map(|(k, _)| *k)
+            let lru_key = self
+                .entries
+                .iter()
+                .filter(|(_, e)| !hard_protected.contains(&e.slot_idx) && !preferred_protected.contains(&e.slot_idx))
+                .min_by_key(|(_, e)| e.last_used_tick)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .filter(|(_, e)| !hard_protected.contains(&e.slot_idx))
+                        .min_by_key(|(_, e)| e.last_used_tick)
+                })
+                .map(|(k, _)| *k)
                 .ok_or_else(|| Error::Schedule(format!("StepGraph exceeded Engine max_graph_slots ({}) with all slots pinned", self.capacity)))?;
             let victim = self.entries.remove(&lru_key).expect("lru victim");
             self.lru_evictions += 1;
@@ -785,15 +805,43 @@ impl GraphSlotTable {
     }
     #[inline] pub(crate) fn is_lease_live(&self, lease: GraphSlotLease) -> bool { self.slot_gens.get(lease.slot_idx).copied() == Some(lease.slot_gen) }
 
-    pub(crate) fn release_slots(&mut self, slots: &[usize]) -> usize {
-        let mut released = 0;
-        for &slot_idx in slots {
-            if slot_idx >= self.capacity { continue; }
-            if let Some(k) = self.entries.iter().find(|(_, e)| e.slot_idx == slot_idx).map(|(k, _)| *k) { self.entries.remove(&k); }
-            self.alloc_gen(slot_idx);
-            if !self.free_slots.contains(&slot_idx) { self.free_slots.push(slot_idx); released += 1; }
+    /// Detach ONLY slots whose `(slot_idx, slot_gen)` lease still matches the active generation,
+    /// bumping their generation immediately without returning them to `free_slots` yet so callers
+    /// can synchronize and destroy `CUgraphExec` handles before recycling (`cr-416` N8).
+    ///
+    /// Stale leases (whose slot was evicted and reassigned to another live `StepGraph`) are
+    /// ignored cleanly and NEVER disturb the new owner's entry or generation.
+    pub(crate) fn detach_matching_leases(&mut self, leases: &[GraphSlotLease]) -> Vec<usize> {
+        let mut detached = Vec::new();
+        for &lease in leases {
+            if lease.slot_idx >= self.capacity || !self.is_lease_live(lease) { continue; }
+            if let Some(k) = self
+                .entries
+                .iter()
+                .find(|(_, e)| e.slot_idx == lease.slot_idx && e.slot_gen == lease.slot_gen)
+                .map(|(k, _)| *k)
+            {
+                self.entries.remove(&k);
+            }
+            self.alloc_gen(lease.slot_idx);
+            detached.push(lease.slot_idx);
         }
-        released
+        detached
+    }
+
+    pub(crate) fn recycle_detached_slots(&mut self, slots: &[usize]) {
+        for &slot_idx in slots {
+            if slot_idx < self.capacity && !self.free_slots.contains(&slot_idx) {
+                self.free_slots.push(slot_idx);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_leases(&mut self, leases: &[GraphSlotLease]) -> Vec<usize> {
+        let detached = self.detach_matching_leases(leases);
+        self.recycle_detached_slots(&detached);
+        detached
     }
 
     pub(crate) fn trim_to(&mut self, target_active: usize) -> Vec<usize> {
@@ -1608,6 +1656,7 @@ impl fmt::Debug for MetalEngineInner {
 #[derive(Debug)]
 pub(crate) struct DryRunEngineInner {
     tape: DryRunTape,
+    in_step: bool,
     next_alias_group: u64,
     scratch_generation: u64,
     arena_slots: HashMap<u64, u64>,
@@ -1622,6 +1671,7 @@ impl DryRunEngineInner {
         tape.collective_bytes_per_rank = vec![0; world_size.max(1)];
         Self {
             tape,
+            in_step: false,
             next_alias_group: 1,
             scratch_generation: 0,
             arena_slots: HashMap::new(),
@@ -1722,6 +1772,9 @@ pub struct Engine {
     /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
     /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
     scratch_slab_epoch: AtomicU64,
+    /// Cumulative persistent tensor bytes allocated/uploaded strictly by THIS [`Engine`]
+    /// instance (engine-local; never polluted by unrelated engines sharing the same GPU).
+    engine_persistent_alloc_bytes: AtomicU64,
     /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
     /// by [`choose_lora_execution_mode`] instead of a hardcoded `20`.
     planned_denoise_steps: AtomicUsize,
@@ -1738,6 +1791,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
@@ -1958,6 +2012,7 @@ impl Engine {
                 vram_budget_bytes,
                 next_weight_group_token: AtomicU64::new(1),
                 scratch_slab_epoch: AtomicU64::new(0),
+                engine_persistent_alloc_bytes: AtomicU64::new(0),
                 planned_denoise_steps: AtomicUsize::new(0),
                 weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
@@ -2029,6 +2084,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
+            engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
@@ -2182,6 +2238,16 @@ impl Engine {
         });
     }
 
+    pub(crate) fn dry_run_begin_step(&self, arena_id: u64) {
+        self.with_dry_run(|g| {
+            if let Some(&arena) = g.arena_slots.get(&arena_id) {
+                g.tape.record_scratch_event(ScratchArenaEvent::ResetArena { arena });
+            }
+            g.in_step = true;
+            g.tape.step_persistent_delta_bytes = Some(0);
+        });
+    }
+
     pub(crate) fn dry_run_op_len(&self) -> Option<usize> {
         self.with_dry_run(|g| g.tape.ops.len())
     }
@@ -2213,12 +2279,11 @@ impl Engine {
         });
     }
 
-    /// Real mapped persistent bytes in `varena::PersistentPool` on CUDA (`0` on non-CUDA backends).
+    /// Cumulative persistent tensor bytes allocated/uploaded strictly by THIS [`Engine`]
+    /// instance (engine-local; never polluted by unrelated engines sharing the same GPU).
     #[inline]
-    pub(crate) fn observed_varena_persistent_bytes(&self) -> u64 {
-        #[cfg(feature = "cuda")]
-        if let EngineBackend::Cuda(c) = &self.backend { return c.varena_device.stats().persistent_mapped_bytes as u64; }
-        0
+    pub(crate) fn observed_engine_persistent_bytes(&self) -> u64 {
+        self.engine_persistent_alloc_bytes.load(Ordering::Acquire)
     }
 
     /// Query real `cudnn-frontend` workspace bytes for a parsed Stage 1 `vendor_plan_tag` (zero GPU alloc).
@@ -2984,13 +3049,27 @@ impl Engine {
         false
     }
 
-    /// Destroy specific instantiated `CUgraphExec` slots and recycle them back to [`GraphSlotTable`].
-    pub(crate) fn destroy_graph_slots(&self, #[allow(unused_variables)] slots: &[usize]) {
+    /// Destroy ONLY instantiated `CUgraphExec` slots whose `(slot_idx, slot_gen)` lease still
+    /// matches [`GraphSlotTable`] and recycle them cleanly (`cr-416` N8).
+    ///
+    /// Stale leases (e.g., slots already LRU-evicted and reassigned to another live `StepGraph`)
+    /// are skipped without synchronizing or destroying the new owner's graph.
+    pub(crate) fn destroy_graph_slots(&self, #[allow(unused_variables)] leases: &[GraphSlotLease]) {
         #[cfg(feature = "cuda")]
-        if !slots.is_empty() && let EngineBackend::Cuda(cuda) = &self.backend {
-            let _ = cuda.sync_compute_stream();
-            if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(slots); }
-            cuda.graph_slots.lock().unwrap_or_else(|e| e.into_inner()).release_slots(slots);
+        if !leases.is_empty() && let EngineBackend::Cuda(cuda) = &self.backend {
+            let to_destroy = cuda
+                .graph_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .detach_matching_leases(leases);
+            if !to_destroy.is_empty() {
+                let _ = cuda.sync_compute_stream();
+                if let Ok(mut rt) = cuda.runtime.lock() { rt.destroy_block_graph_slots(&to_destroy); }
+                cuda.graph_slots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .recycle_detached_slots(&to_destroy);
+            }
         }
     }
 
@@ -4322,12 +4401,20 @@ impl Engine {
         self: &Arc<Self>,
         byte_len: usize,
     ) -> Result<PersistentBacking> {
-        match &self.backend {
-            EngineBackend::Cpu(_) => Ok(PersistentBacking::Cpu(Arc::new(Mutex::new(vec![
+        let backing = match &self.backend {
+            EngineBackend::Cpu(_) => PersistentBacking::Cpu(Arc::new(Mutex::new(vec![
                 0u8;
                 byte_len
-            ])))),
-            EngineBackend::DryRun(inner) => { inner.lock().unwrap_or_else(|e| e.into_inner()).tape.persistent_bytes += byte_len as u64; Ok(PersistentBacking::Empty) }
+            ]))),
+            EngineBackend::DryRun(inner) => {
+                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.tape.persistent_bytes = g.tape.persistent_bytes.saturating_add(byte_len as u64);
+                if g.in_step {
+                    let delta = g.tape.step_persistent_delta_bytes.get_or_insert(0);
+                    *delta = delta.saturating_add(byte_len as u64);
+                }
+                return Ok(PersistentBacking::Empty);
+            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _protect = cuda.varena_owner.protect_reclaim();
@@ -4338,14 +4425,17 @@ impl Engine {
                     alloc_len,
                     cuda.compute_stream,
                 )?;
-                Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+                PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self))
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
                 let buf = metal.ctx.pool().alloc(byte_len).map_err(map_metal_err)?;
-                Ok(PersistentBacking::Metal(buf, Arc::clone(self)))
+                PersistentBacking::Metal(buf, Arc::clone(self))
             }
-        }
+        };
+        self.engine_persistent_alloc_bytes
+            .fetch_add(byte_len as u64, Ordering::AcqRel);
+        Ok(backing)
     }
 
     /// Upload contiguous host bytes into persistent backing storage (GPU `DeviceBuf` on CUDA,
@@ -4354,11 +4444,19 @@ impl Engine {
         self: &Arc<Self>,
         data: &[u8],
     ) -> Result<PersistentBacking> {
-        match &self.backend {
-            EngineBackend::Cpu(_) => Ok(PersistentBacking::Cpu(Arc::new(Mutex::new(
+        let backing = match &self.backend {
+            EngineBackend::Cpu(_) => PersistentBacking::Cpu(Arc::new(Mutex::new(
                 data.to_vec(),
-            )))),
-            EngineBackend::DryRun(inner) => { inner.lock().unwrap_or_else(|e| e.into_inner()).tape.persistent_bytes += data.len() as u64; Ok(PersistentBacking::Empty) }
+            ))),
+            EngineBackend::DryRun(inner) => {
+                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
+                g.tape.persistent_bytes = g.tape.persistent_bytes.saturating_add(data.len() as u64);
+                if g.in_step {
+                    let delta = g.tape.step_persistent_delta_bytes.get_or_insert(0);
+                    *delta = delta.saturating_add(data.len() as u64);
+                }
+                return Ok(PersistentBacking::Empty);
+            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _protect = cuda.varena_owner.protect_reclaim();
@@ -4372,7 +4470,7 @@ impl Engine {
                 if !data.is_empty() {
                     buf.upload_sync(data, cuda.compute_stream)?;
                 }
-                Ok(PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self)))
+                PersistentBacking::Cuda(Arc::new(buf), Arc::clone(self))
             }
             #[cfg(feature = "metal")]
             EngineBackend::Metal(metal) => {
@@ -4381,9 +4479,12 @@ impl Engine {
                     .pool()
                     .alloc_with_bytes(data)
                     .map_err(map_metal_err)?;
-                Ok(PersistentBacking::Metal(buf, Arc::clone(self)))
+                PersistentBacking::Metal(buf, Arc::clone(self))
             }
-        }
+        };
+        self.engine_persistent_alloc_bytes
+            .fetch_add(data.len() as u64, Ordering::AcqRel);
+        Ok(backing)
     }
 
     /// Upload contiguous host bytes into an existing persistent tensor in-place (preserving its
@@ -6688,11 +6789,12 @@ impl CudaEngineInner {
         &self,
         key: GraphSlotKey,
         caller_owner: &Weak<()>,
-        protected_slots: &[usize],
+        hard_protected: &[usize],
+        preferred_protected: &[usize],
     ) -> Result<GraphSlotLease> {
         let (lease, evicted) = {
             let mut slots = self.graph_slots.lock().unwrap_or_else(|e| e.into_inner());
-            slots.resolve_with_evictions(key, caller_owner, protected_slots)?
+            slots.resolve_with_evictions(key, caller_owner, hard_protected, preferred_protected)?
         };
         if !evicted.is_empty() {
             self.sync_compute_stream()?;

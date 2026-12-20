@@ -30,8 +30,8 @@ use strassen::nn::{
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::graph::{GraphState, GraphStats, StepGraph, geometry_hash};
 use strassen::plan::{
-    DevicePrepPlan, DryRunTape, DynamicBound, MapWorkspaceResolver, StepVerificationReport,
-    StepVerifier, WorkspaceResolver,
+    DevicePrepPlan, DryRunTape, DynamicBound, MapWorkspaceResolver, StepVerificationMode,
+    StepVerificationReport, StepVerifier, WorkspaceResolver,
 };
 #[cfg(feature = "cuda")]
 use strassen::plan::CudaWorkspaceResolver;
@@ -1217,27 +1217,9 @@ impl MinimaxH3Block {
         let row_bytes_full = self.inner_dim * 2;
 
         if ctx.engine().is_dry_run() {
-            let num_q_chunks = s_r.div_ceil(q_chunk);
-            let num_ffn_chunks = s_r.div_ceil(ffn_chunk);
-            let elide_chunks = num_q_chunks > 2 || num_ffn_chunks > 2 || group_ranges.len() > 2;
-            if elide_chunks && idx == 0 {
-                ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
-                    max_tiles: num_q_chunks.max(num_ffn_chunks).max(group_ranges.len()),
-                    tile_activation_bytes: 0,
-                    spatial_overlap_bytes: 0,
-                });
-            }
-            let q_seq_limit = if elide_chunks { q_chunk.min(s_r) } else { s_r };
-            let ffn_seq_limit = if elide_chunks { ffn_chunk.min(s_r) } else { s_r };
-            let active_groups: &[(usize, usize)] = if elide_chunks {
-                &group_ranges[..1]
-            } else {
-                &group_ranges[..]
-            };
-
             return ctx.scope_mut(|s| {
                 let dev_buf = if stripe.host_stage_attn_out {
-                    s.chunked(q_seq_limit, q_chunk, |cs, range| {
+                    s.chunked(s_r, q_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
                             cs,
@@ -1271,7 +1253,7 @@ impl MinimaxH3Block {
                             Ok(())
                         })
                     })?;
-                    for &(_h_start, h_g) in active_groups {
+                    for &(_h_start, h_g) in &group_ranges {
                         let group_attn = Attention::new(h_g, hd);
                         s.scope(|s_grp| {
                             let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
@@ -1288,7 +1270,7 @@ impl MinimaxH3Block {
                                     &mut o_grp,
                                 )
                             } else {
-                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                s_grp.chunked(s_r, q_chunk, |cs, range| {
                                     let len = range.end - range.start;
                                     let q_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
                                     let mut o_g_c = cs.alloc([1, len, h_g, hd], DType::Bf16)?;
@@ -1307,14 +1289,14 @@ impl MinimaxH3Block {
                     None
                 } else {
                     let dev = s.alloc([s_r, self.inner_dim], DType::Bf16)?;
-                    for &(h_start, h_g) in active_groups {
+                    for &(h_start, h_g) in &group_ranges {
                         let group_attn = Attention::new(h_g, hd);
                         s.scope(|s_grp| {
                             let k_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
                             let v_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
                             if use_sparse_full_group {
                                 let q_grp = s_grp.alloc([1, s_r, h_g, hd], DType::Bf16)?;
-                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                s_grp.chunked(s_r, q_chunk, |cs, range| {
                                     let len = range.end - range.start;
                                     let n1 = norm_adaln_chunk(
                                         cs,
@@ -1337,7 +1319,7 @@ impl MinimaxH3Block {
                                             &mut q_g_c,
                                             Some(&self.attn.norm_q),
                                         )?;
-                                        let mut q_dst = sq.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        let mut q_dst = q_grp.narrow(1, range.start, len)?;
                                         copy_into(sq, &q_g_c, &mut q_dst)
                                     })?;
                                     cs.scope(|sk| {
@@ -1350,14 +1332,14 @@ impl MinimaxH3Block {
                                             &mut k_g_c,
                                             Some(&self.attn.norm_k),
                                         )?;
-                                        let mut k_dst = sk.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        let mut k_dst = k_grp.narrow(1, range.start, len)?;
                                         copy_into(sk, &k_g_c, &mut k_dst)
                                     })?;
                                     cs.scope(|sv| {
                                         let v_all = self.attn.to_v.forward(sv, &n1)?;
                                         let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
-                                        let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        let mut v_dst = v_grp.narrow(1, range.start, len)?;
                                         copy_into(sv, &v_g_c, &mut v_dst)
                                     })
                                 })?;
@@ -1371,10 +1353,10 @@ impl MinimaxH3Block {
                                     &mut o_grp,
                                 )?;
                                 let o_2d = o_grp.view([s_r, h_g * hd])?;
-                                let mut dst = s_grp.alloc([s_r, h_g * hd], DType::Bf16)?;
+                                let mut dst = dev.narrow(1, h_start * hd, h_g * hd)?;
                                 copy_into(s_grp, &o_2d, &mut dst)
                             } else {
-                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                s_grp.chunked(s_r, q_chunk, |cs, range| {
                                     let len = range.end - range.start;
                                     let n1 = norm_adaln_chunk(
                                         cs,
@@ -1396,18 +1378,18 @@ impl MinimaxH3Block {
                                             &mut k_g_c,
                                             Some(&self.attn.norm_k),
                                         )?;
-                                        let mut k_dst = sk.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        let mut k_dst = k_grp.narrow(1, range.start, len)?;
                                         copy_into(sk, &k_g_c, &mut k_dst)
                                     })?;
                                     cs.scope(|sv| {
                                         let v_all = self.attn.to_v.forward(sv, &n1)?;
                                         let v_2d = v_all.narrow(1, h_start * hd, h_g * hd)?;
                                         let v_g_c = contiguous(sv, &v_2d)?.view([1, len, h_g, hd])?;
-                                        let mut v_dst = sv.alloc([1, len, h_g, hd], DType::Bf16)?;
+                                        let mut v_dst = v_grp.narrow(1, range.start, len)?;
                                         copy_into(sv, &v_g_c, &mut v_dst)
                                     })
                                 })?;
-                                s_grp.chunked(q_seq_limit, q_chunk, |cs, range| {
+                                s_grp.chunked(s_r, q_chunk, |cs, range| {
                                     let len = range.end - range.start;
                                     let mut q_g_c = cs.scoped_out(
                                         [1, len, h_g, hd],
@@ -1445,7 +1427,9 @@ impl MinimaxH3Block {
                                         &mut o_g_c,
                                     )?;
                                     let o_2d = o_g_c.view([len, h_g * hd])?;
-                                    let mut dst = cs.alloc([len, h_g * hd], DType::Bf16)?;
+                                    let mut dst = dev
+                                        .narrow(0, range.start, len)?
+                                        .narrow(1, h_start * hd, h_g * hd)?;
                                     copy_into(cs, &o_2d, &mut dst)
                                 })
                             }
@@ -1455,9 +1439,18 @@ impl MinimaxH3Block {
                 };
 
                 s.scope(|s_ffn| {
-                    let ff_in_w4a8 = PreparedW4a8Weight::none();
-                    let ff_out_w4a8 = PreparedW4a8Weight::none();
-                    s_ffn.chunked(ffn_seq_limit, ffn_chunk, |cs, range| {
+                    let reuse_w4a8 = s_r > ffn_chunk;
+                    let ff_in_w4a8 = if reuse_w4a8 {
+                        self.ffn.ff_in.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                    } else {
+                        PreparedW4a8Weight::none()
+                    };
+                    let ff_out_w4a8 = if reuse_w4a8 {
+                        self.ffn.ff_out.prepare_w4a8_weight(s_ffn, ffn_chunk)?
+                    } else {
+                        PreparedW4a8Weight::none()
+                    };
+                    s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let a_sub = match &dev_buf {
                             Some(dev) => dev.narrow(0, range.start, len)?,
@@ -1976,16 +1969,7 @@ impl MinimaxH3Block {
                 crate::h3_block_is_exact_layer(idx, self.attn.has_outlier_keys, attn_policy);
             let attn_out = if let Some(ub) = ulysses_bufs {
                 s.scope_mut(|s_attn| {
-                    let dry_elide = s_attn.engine().is_dry_run() && s_r.div_ceil(eff_chunk) > 4;
-                    if dry_elide && idx == 0 {
-                        s_attn.declare_dynamic_bound(DynamicBound::TilePlanBound {
-                            max_tiles: s_r.div_ceil(eff_chunk),
-                            tile_activation_bytes: 0,
-                            spatial_overlap_bytes: 0,
-                        });
-                    }
-                    let qkv_limit = if dry_elide { eff_chunk.min(s_r) } else { s_r };
-                    s_attn.chunked(qkv_limit, eff_chunk, |cs, range| {
+                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
                             cs,
@@ -2050,16 +2034,7 @@ impl MinimaxH3Block {
                     let q_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
                     let k_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
                     let v_full = s_attn.alloc([1, s_r, heads, hd], DType::Bf16)?;
-                    let dry_elide = s_attn.engine().is_dry_run() && s_r.div_ceil(eff_chunk) > 4;
-                    if dry_elide && idx == 0 {
-                        s_attn.declare_dynamic_bound(DynamicBound::TilePlanBound {
-                            max_tiles: s_r.div_ceil(eff_chunk),
-                            tile_activation_bytes: 0,
-                            spatial_overlap_bytes: 0,
-                        });
-                    }
-                    let qkv_limit = if dry_elide { eff_chunk.min(s_r) } else { s_r };
-                    s_attn.chunked(qkv_limit, eff_chunk, |cs, range| {
+                    s_attn.chunked(s_r, eff_chunk, |cs, range| {
                         let len = range.end - range.start;
                         let n1 = norm_adaln_chunk(
                             cs,
@@ -2132,12 +2107,7 @@ impl MinimaxH3Block {
                 } else {
                     PreparedW4a8Weight::none()
                 };
-                let ffn_limit = if s_ffn.engine().is_dry_run() && s_r.div_ceil(ffn_chunk) > 4 {
-                    ffn_chunk.min(s_r)
-                } else {
-                    s_r
-                };
-                s_ffn.chunked(ffn_limit, ffn_chunk, |cs, range| {
+                s_ffn.chunked(s_r, ffn_chunk, |cs, range| {
                     let len = range.end - range.start;
                     let a_sub = attn_out.narrow(0, range.start, len)?;
                     self.forward_ffn_chunk(
@@ -2929,6 +2899,7 @@ pub struct MinimaxH3Pipeline {
     ref2va_graph_cache_misses: u64,
     last_step_verifications: Vec<StepVerificationReport>,
     step_verifier_override: Option<(DryRunTape, DevicePrepPlan)>,
+    step_verification_mode: StepVerificationMode,
 }
 
 impl MinimaxH3Pipeline {
@@ -2958,6 +2929,34 @@ impl MinimaxH3Pipeline {
             ref2va_graph_cache_misses: 0,
             last_step_verifications: Vec::new(),
             step_verifier_override: None,
+            step_verification_mode: if cfg!(test) {
+                StepVerificationMode::Strict
+            } else {
+                StepVerificationMode::ObserveOnly
+            },
+        }
+    }
+
+    /// Configure live [`StepVerifier`] enforcement mode ([`StepVerificationMode::ObserveOnly`]
+    /// for production user renders, [`StepVerificationMode::Strict`] for qualification / tests).
+    pub fn with_step_verification_mode(mut self, mode: StepVerificationMode) -> Self {
+        self.step_verification_mode = mode;
+        self
+    }
+
+    /// Update live [`StepVerifier`] enforcement mode in-place.
+    pub fn set_step_verification_mode(&mut self, mode: StepVerificationMode) {
+        self.step_verification_mode = mode;
+    }
+
+    /// Effective [`StepVerificationMode`] combining pipeline policy and any explicit `Strict`
+    /// override propagated via `StepCtx`.
+    #[inline]
+    fn effective_step_verification_mode(&self, ctx: &StepCtx) -> StepVerificationMode {
+        if ctx.step_verification_mode() == StepVerificationMode::Strict {
+            StepVerificationMode::Strict
+        } else {
+            self.step_verification_mode
         }
     }
 
@@ -3001,32 +3000,21 @@ impl MinimaxH3Pipeline {
     ) -> strassen::Result<()> {
         match ctx.finish_step_verification() {
             Ok(report) => {
+                if let Some(ref mismatch) = report.mismatch {
+                    tracing::warn!(
+                        step_idx,
+                        mode = ?report.mode,
+                        limit_kind = ?mismatch.limit_kind,
+                        planned_bytes = mismatch.planned_bytes,
+                        observed_bytes = mismatch.observed_bytes,
+                        op_mismatch = ?mismatch.op_mismatch,
+                        "MiniMax-H3 live StepVerifier observed plan drift in ObserveOnly mode; continuing run"
+                    );
+                }
                 self.last_step_verifications.push(report);
                 Ok(())
             }
-            Err(failure) => {
-                // SM120 CUDA FP8 CUTLASS EVT fuses `linear + gate_residual_in_place` in one kernel
-                // without emitting separate unfused op markers; still enforce strict unclamped
-                // memory bounds while avoiding false-positive op-count failures on SM120 FP8 EVT.
-                let benign_sm120_evt_fusion = self.step_verifier_override.is_none()
-                    && self.engine.is_cuda()
-                    && self.engine.arch() >= strassen::SmArch::Sm120
-                    && self.weights.block_lane == QuantLane::Fp8Rowwise
-                    && failure.observed_bytes <= failure.planned_bytes
-                    && failure.op_mismatch.is_some();
-                if benign_sm120_evt_fusion {
-                    tracing::warn!(
-                        step_idx,
-                        planned_bytes = failure.planned_bytes,
-                        observed_bytes = failure.observed_bytes,
-                        op_mismatch = ?failure.op_mismatch,
-                        "MiniMax-H3 live StepVerifier observed SM120 FP8 EVT op fusion within planned memory ceiling"
-                    );
-                    Ok(())
-                } else {
-                    Err(failure.into())
-                }
-            }
+            Err(failure) => Err(failure.into()),
         }
     }
 
@@ -3055,8 +3043,11 @@ impl MinimaxH3Pipeline {
         run_audio_out: bool,
     ) -> strassen::Result<StepVerifier> {
         let rank = live_ctx.rank();
+        let mode = self.effective_step_verification_mode(live_ctx);
         if let Some((ref tape, ref plan)) = self.step_verifier_override {
-            return Ok(StepVerifier::for_rank(tape, plan, rank));
+            return Ok(StepVerifier::for_rank(tape, plan, rank)
+                .with_mode(mode)
+                .with_schedule_step(step_idx as u64));
         }
         let world_size = live_ctx.world_size();
         let arch = self.engine.arch();
@@ -3228,7 +3219,9 @@ impl MinimaxH3Pipeline {
         }
         let tape = dry_eng.finish_dry_run_tape()?;
         let plan = self.resolve_live_step_plan(&tape, world_size);
-        Ok(StepVerifier::for_rank(&tape, &plan, rank))
+        Ok(StepVerifier::for_rank(&tape, &plan, rank)
+            .with_mode(mode)
+            .with_schedule_step(step_idx as u64))
     }
 
     /// Build a live [`StepVerifier`] for one `denoise_ref2va_with_progress` step (the loaded
@@ -3257,8 +3250,11 @@ impl MinimaxH3Pipeline {
         run_audio_out: bool,
     ) -> strassen::Result<StepVerifier> {
         let rank = live_ctx.rank();
+        let mode = self.effective_step_verification_mode(live_ctx);
         if let Some((ref tape, ref plan)) = self.step_verifier_override {
-            return Ok(StepVerifier::for_rank(tape, plan, rank));
+            return Ok(StepVerifier::for_rank(tape, plan, rank)
+                .with_mode(mode)
+                .with_schedule_step(step_idx as u64));
         }
         let world_size = live_ctx.world_size();
         let arch = self.engine.arch();
@@ -3476,7 +3472,9 @@ impl MinimaxH3Pipeline {
         }
         let tape = dry_eng.finish_dry_run_tape()?;
         let plan = self.resolve_live_step_plan(&tape, world_size);
-        Ok(StepVerifier::for_rank(&tape, &plan, rank))
+        Ok(StepVerifier::for_rank(&tape, &plan, rank)
+            .with_mode(mode)
+            .with_schedule_step(step_idx as u64))
     }
 
     fn clear_warm_ref2va_graph(&mut self) {
@@ -4037,7 +4035,7 @@ impl MinimaxH3Pipeline {
         for step_idx in 0..num_steps {
             ctx.check_cancelled()?;
             let step_t0 = Instant::now();
-            ctx.begin_step();
+            ctx.begin_schedule_step(step_idx as u64);
             let (sparse_regime, dense_step) = h3_step_attention_regime(
                 ctx.attn_policy(),
                 step_idx,
@@ -4867,7 +4865,7 @@ impl MinimaxH3Pipeline {
                 }
 
                 let step_t0 = Instant::now();
-                ctx.begin_step();
+                ctx.begin_schedule_step(step_idx as u64);
 
                 let t_video = schedule.video.timesteps[step_idx];
                 let t_audio = schedule.audio.timesteps[step_idx];
@@ -7649,26 +7647,25 @@ mod tests {
         assert_eq!(out_6g, run_for_budget(32 * GIB));
     }
 
-    #[test]
-    fn fifteen_second_int8_dryrun_accounts_for_scoped_out_qact_and_int8_attn_workspace() {
+    fn run_15s_int8_dryrun_blocks(budget_gib: u64, arch: SmArch) -> (DryRunTape, u64, usize) {
         let cfg = MinimaxH3Config::fl2va();
         let geom = H3SequenceGeometry::for_duration(1344, 768, 15, 128, vec![]).unwrap();
         let topo = H3UlyssesTopology::build(1, &geom, &cfg).unwrap();
         let shard = &topo.shards[0];
         let segments = local_packed_segments(shard);
         let (s_r, h, rdim) = (shard.seq_len, cfg.hidden_size as usize, cfg.rotary_dim());
-        let dry_eng = Engine::dry_run(SmArch::Sm120, 1, 0);
+        let dry_eng = Engine::dry_run(arch, 1, 0);
         let attn_policy = AttentionPolicy::from_table_for_lane(
             strassen::adapter::ModelWorkload::H3Turbo,
             strassen::adapter::InferenceProfile::Fast,
-            SmArch::Sm120,
+            arch,
             QuantLane::Int8ConvRot,
         );
         let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024)
             .unwrap()
             .with_quant_policy(QuantPolicy::auto())
             .with_attn_policy(attn_policy)
-            .with_vram_budget_bytes(32u64 << 30);
+            .with_vram_budget_bytes(budget_gib << 30);
         let dry_wl = WeightLoader::synthetic_on(Arc::clone(&dry_eng), QuantLane::Int8ConvRot, 0)
             .with_vram_budget(u64::MAX, 0);
         let mut dry_w = MinimaxH3Weights::load(&cfg, &dry_wl).unwrap();
@@ -7678,16 +7675,42 @@ mod tests {
             dry_ctx.alloc_persistent([s_r, rdim / 2], DType::F32).unwrap(),
             rdim,
             RopeLayout::SplitHalf,
-        ).unwrap();
+        )
+        .unwrap();
         let adaln = dry_ctx.alloc_persistent([cfg.num_layers, 6, 6, h], DType::Bf16).unwrap();
         dry_ctx.begin_step();
-        dry_w.blocks.for_each(&mut dry_ctx, None, |c, idx, blk| {
-            let row = adaln.narrow(0, idx, 1)?.squeeze(0)?;
-            blk.forward(c, idx, cfg.num_layers, 0, 8, geom.total_tokens, geom.protected_prefix, &mut packed_hidden, Some(&row), &rope_local, &segments, s_r, None, None, None)
-        }).unwrap();
+        dry_w
+            .blocks
+            .for_each(&mut dry_ctx, None, |c, idx, blk| {
+                let row = adaln.narrow(0, idx, 1)?.squeeze(0)?;
+                blk.forward(
+                    c,
+                    idx,
+                    cfg.num_layers,
+                    0,
+                    8,
+                    geom.total_tokens,
+                    geom.protected_prefix,
+                    &mut packed_hidden,
+                    Some(&row),
+                    &rope_local,
+                    &segments,
+                    s_r,
+                    None,
+                    None,
+                    None,
+                )
+            })
+            .unwrap();
         let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         let scratch_hwm = dry_ctx.scratch().high_water_bytes() as u64;
+        (tape, scratch_hwm, s_r)
+    }
+
+    #[test]
+    fn fifteen_second_int8_dryrun_accounts_for_scoped_out_qact_and_int8_attn_workspace() {
+        let (tape, scratch_hwm, _) = run_15s_int8_dryrun_blocks(32, SmArch::Sm120);
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
         // Phase-1 QKV holds out + q/k/v + norm1 parts + n1 + INT8 q_act + act_scales (~9.197 GB).
         assert!(
             plan.activation_peak_bytes >= scratch_hwm,
@@ -7702,5 +7725,93 @@ mod tests {
         // 50 blocks x 39 verified ops/block (including 150 prepared to_q/to_k/to_v linear_quant ops).
         let linear_quant_ops = tape.ops.iter().filter(|o| o.op_name == "linear_quant").count();
         assert_eq!(linear_quant_ops, 50 * (3 + 4 * 3));
+    }
+
+    #[test]
+    fn twenty_four_gib_15s_dryrun_records_all_ffn_chunks_without_silent_elision() {
+        // On a 24 GiB card (`ffn_chunk = 16_384`), 15s 768p (`s_r = 109,089`) executes 7 FFN
+        // chunks (>4). Previously, `ffn_limit` silently elided DryRun to 1 FFN chunk without a
+        // bound, causing immediate Strict StepVerifier failures on 24 GiB / 1080p runs (N1).
+        let (tape, _, s_r) = run_15s_int8_dryrun_blocks(24, SmArch::Sm89);
+        let ffn_chunk = resolve_h3_ffn_chunk_cap(24u64 << 30);
+        assert_eq!(ffn_chunk, 16_384);
+        let expected_ffn_chunks = s_r.div_ceil(ffn_chunk);
+        assert!(expected_ffn_chunks > 4, "24 GiB 15s must exercise >4 FFN chunks");
+        let linear_quant_ops = tape.ops.iter().filter(|o| o.op_name == "linear_quant").count();
+        assert_eq!(
+            linear_quant_ops,
+            50 * (3 + expected_ffn_chunks * 3),
+            "24 GiB 15s dry-run must record all {expected_ffn_chunks} FFN chunks per block without elision"
+        );
+    }
+
+    #[test]
+    fn pipeline_step_verifier_observe_only_vs_strict_and_warm_request_step_index() {
+        use strassen::model::NoopCallbacks;
+        use strassen::plan::{StepVerificationMode, step_verifier_mismatch_count};
+
+        let mut cfg = mini_h3_config();
+        cfg.num_layers = 2;
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        let geom = H3SequenceGeometry::build(64, 64, 22, 4, Vec::new()).unwrap();
+        let sched = H3DualSchedule::pdd8_turbo().unwrap(); // 8 steps, sol_dense_steps = 4
+        let v_in = deterministic_bf16_vec(1, geom.target_video_tokens * cfg.video_patch_dim() as usize, 0.2);
+        let a_in = deterministic_bf16_vec(2, geom.audio_tokens * cfg.audio_in_channels as usize, 0.2);
+        let p_in = deterministic_bf16_vec(3, geom.text_tokens * cfg.text_dim as usize, 0.2);
+        let mut cb = NoopCallbacks::new();
+
+        // 1. Warm pipeline request #1 (8 steps) advances cached_ctx lifetime step counter >= 8 (> sol_dense_steps=4).
+        let mut pipe = MinimaxH3Pipeline::new(Arc::clone(&engine), weights, false)
+            .with_activation_striping(None);
+        pipe.denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
+            .expect("request #1 must pass Strict verification");
+        assert_eq!(pipe.last_step_verifications().len(), 2);
+        assert_eq!(pipe.last_step_verifications()[0].schedule_step_index, 0);
+        assert_eq!(pipe.last_step_verifications()[1].schedule_step_index, sched.sol_dense_steps as u64);
+        assert!(pipe.last_step_verifications().iter().all(StepVerificationReport::is_clean));
+
+        // 2. Request #2 on the SAME warm pipeline with an op-mismatched override tape carrying
+        //    RegimeTransition(transition_step=4) MUST STILL FAIL at schedule step 0 in Strict mode
+        //    (proving schedule step 0 is used instead of cached_ctx's lifetime step counter >= 8!).
+        let mut bad_tape = DryRunTape::new("warm-step-index-check");
+        bad_tape.record_op(
+            strassen::plan::TapeOp::new("dynamic_bound", vec![], vec![], DType::U8).with_dynamic_bound(
+                DynamicBound::RegimeTransition {
+                    regime_name: "sol@4".into(),
+                    transition_step: sched.sol_dense_steps,
+                    worst_case_batch: 1,
+                    extra_bytes: 0,
+                },
+            ),
+        );
+        bad_tape.record_op(strassen::plan::TapeOp::new(
+            "wrong_op_never_emitted",
+            vec![],
+            vec![vec![1, 1024, 1024]],
+            DType::Bf16,
+        ));
+        bad_tape.set_step_persistent_delta_bytes(0);
+        let bad_plan = DevicePrepPlan::prepare(&bad_tape, &MapWorkspaceResolver::new(), 1);
+
+        pipe.set_step_verifier_override(Some((bad_tape.clone(), bad_plan.clone())));
+        pipe.set_step_verification_mode(StepVerificationMode::Strict);
+        let err = pipe
+            .denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
+            .expect_err("warm request #2 schedule step 0 must hard-fail Strict op mismatch");
+        assert!(err.to_string().contains("step verification failed"), "unexpected err: {err}");
+
+        // 3. Same mismatch in ObserveOnly mode (production default): completes the render,
+        //    bumps mismatch counter, and records the mismatch in `last_step_verifications()`!
+        let before = step_verifier_mismatch_count();
+        pipe.set_step_verification_mode(StepVerificationMode::ObserveOnly);
+        pipe.denoise(&geom, &sched, &v_in, &a_in, &p_in, None, QuantPolicy::force_bf16(), AttentionPolicy::auto(), &mut cb)
+            .expect("ObserveOnly must log & record mismatch without aborting user render");
+        assert!(step_verifier_mismatch_count() > before);
+        assert!(pipe.last_step_verifications().iter().any(StepVerificationReport::has_mismatch));
+        assert_eq!(pipe.last_step_verifications()[0].mode, StepVerificationMode::ObserveOnly);
+        assert_eq!(pipe.last_step_verifications()[0].schedule_step_index, 0);
+        pipe.set_step_verifier_override(None);
     }
 }

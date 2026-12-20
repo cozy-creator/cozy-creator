@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
-use crate::toolkit::plan::{DynamicBound, StepVerificationReport, StepVerifier, VerificationFailure};
+use crate::toolkit::plan::{
+    DynamicBound, StepVerificationMode, StepVerificationReport, StepVerifier, VerificationFailure,
+};
 use crate::toolkit::quant_cache::QuantActCache;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
@@ -299,6 +301,22 @@ impl ScratchArena {
     /// Reset bump cursor to `0`, invalidate prior epochs, and clear `QuantActCache` without advancing `step_index`.
     pub fn reset_scratch(&self) -> u64 { self.reset_state(false) }
 
+    /// Conservatively advance the scratch write version and invalidate [`QuantActCache`] for ops
+    /// that mutate tensors in-place without passing output handles into `enter_verified_op`
+    /// (`cr-416` N9: e.g. `RMSNorm::forward_residual_adaln_fp8`, `rms_norm_2d`, `group_norm`).
+    pub(crate) fn invalidate_quant_act_write_version(&self) -> u64 {
+        let ver = {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.next_write_version += 1;
+            let ver = st.next_write_version;
+            st.base_write_version = ver;
+            st.write_spans.clear();
+            ver
+        };
+        self.inner.quant_act_cache.clear();
+        ver
+    }
+
     #[inline]
     pub(crate) fn quant_act_cache(&self) -> &QuantActCache { &self.inner.quant_act_cache }
     pub fn current_epoch(&self) -> u64 { self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).frames.last().map_or(0, |f| f.epoch) }
@@ -564,7 +582,7 @@ impl Drop for VerifiedOpGuard<'_> {
     fn drop(&mut self) {
         if let Some(ctx) = self.0 {
             ctx.verifier_op_depth.fetch_sub(1, Ordering::AcqRel);
-            ctx.with_verifier(|v| v.observe_varena_persistent(ctx.engine.observed_varena_persistent_bytes()));
+            ctx.with_verifier(|v| v.observe_engine_persistent(ctx.engine.observed_engine_persistent_bytes()));
         }
     }
 }
@@ -619,6 +637,8 @@ pub struct StepCtx {
     /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
     /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
     last_slab_epoch: AtomicU64,
+    step_verification_mode: StepVerificationMode,
+    active_schedule_step: AtomicU64,
     verifier_active: AtomicBool,
     verifier_op_depth: AtomicUsize,
     verifier: Mutex<Option<StepVerifier>>,
@@ -652,6 +672,8 @@ impl StepCtx {
             step_graph: Arc::new(Mutex::new(None)), graph_invalidation_pending: Arc::new(AtomicBool::new(false)),
             active_step_geom_hash: Arc::new(Mutex::new(None)), timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes, last_slab_epoch: AtomicU64::new(slab_epoch),
+            step_verification_mode: StepVerificationMode::default(),
+            active_schedule_step: AtomicU64::new(u64::MAX),
             verifier_active: AtomicBool::new(false), verifier_op_depth: AtomicUsize::new(0),
             verifier: Mutex::new(None),
             telemetry: Mutex::new(StepTelemetry { scratch_capacity_bytes: cap, ..StepTelemetry::default() }),
@@ -833,6 +855,25 @@ impl StepCtx {
         self
     }
 
+    /// Configure the [`StepVerificationMode`] propagated to live pipeline verifiers
+    /// ([`StepVerificationMode::ObserveOnly`] in production, [`StepVerificationMode::Strict`] in
+    /// qualification / `cozy-eval` / GPU journeys / tests).
+    pub fn with_step_verification_mode(mut self, mode: StepVerificationMode) -> Self {
+        self.step_verification_mode = mode;
+        self
+    }
+
+    /// Update the [`StepVerificationMode`] on this [`StepCtx`] in-place.
+    pub fn set_step_verification_mode(&mut self, mode: StepVerificationMode) {
+        self.step_verification_mode = mode;
+    }
+
+    /// Active [`StepVerificationMode`] configured on this [`StepCtx`].
+    #[inline]
+    pub fn step_verification_mode(&self) -> StepVerificationMode {
+        self.step_verification_mode
+    }
+
     /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording
     /// on this [`StepCtx`] (disabled by default for zero overhead).
     pub fn with_timeline(self, enabled: bool) -> Self {
@@ -907,9 +948,23 @@ impl StepCtx {
 
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
+        self.begin_step_inner(None)
+    }
+
+    /// Reset scratch bump cursor to `0` for explicit 0-based request schedule step `schedule_step`
+    /// (`0..N`), ensuring warm [`StepCtx`] reuse across consecutive requests keeps
+    /// [`DynamicBound::RegimeTransition`](crate::toolkit::plan::DynamicBound::RegimeTransition)
+    /// aligned to the request's schedule step rather than the lifetime `begin_step` counter (`cr-415` N2).
+    pub fn begin_schedule_step(&self, schedule_step: u64) -> u64 {
+        self.begin_step_inner(Some(schedule_step))
+    }
+
+    fn begin_step_inner(&self, explicit_schedule_step: Option<u64>) -> u64 {
         let _ = self.engine.bind_current_thread_context();
-        self.engine.dry_run_reset_arena(self.scratch.arena_id());
+        self.engine.dry_run_begin_step(self.scratch.arena_id());
         let step = self.scratch.begin_step();
+        self.active_schedule_step
+            .store(explicit_schedule_step.unwrap_or(u64::MAX), Ordering::Release);
         *self
             .active_step_geom_hash
             .lock()
@@ -922,7 +977,14 @@ impl StepCtx {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;
         }
-        self.with_verifier(|v| v.observe_step_index(step));
+        self.with_verifier(|v| {
+            v.on_begin_step(
+                step,
+                explicit_schedule_step,
+                self.scratch.high_water_bytes(),
+                self.engine.observed_engine_persistent_bytes(),
+            )
+        });
         self.record_timeline_event("begin_step", None);
         step
     }
@@ -1104,10 +1166,23 @@ impl StepCtx {
 
     /// Attach a live [`StepVerifier`] to this [`StepCtx`] (zero overhead when detached).
     pub fn attach_step_verifier(&self, mut verifier: StepVerifier) {
-        verifier.bind_baselines(self.step_index(), self.scratch.cursor(), self.scratch.high_water_bytes(), self.engine.observed_varena_persistent_bytes());
+        let sched = self.active_schedule_step.load(Ordering::Acquire);
+        let explicit_schedule_step = (sched != u64::MAX).then_some(sched);
+        verifier.bind_baselines(
+            self.step_index(),
+            explicit_schedule_step,
+            self.scratch.cursor(),
+            self.scratch.high_water_bytes(),
+            self.engine.observed_engine_persistent_bytes(),
+        );
         *self.verifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(verifier);
         self.verifier_op_depth.store(0, Ordering::Release);
         self.verifier_active.store(true, Ordering::Release);
+    }
+
+    /// Attach a live [`StepVerifier`] pinned explicitly to 0-based request schedule step `schedule_step`.
+    pub fn attach_step_verifier_for_step(&self, verifier: StepVerifier, schedule_step: u64) {
+        self.attach_step_verifier(verifier.with_schedule_step(schedule_step));
     }
     #[inline] pub fn has_step_verifier(&self) -> bool { self.verifier_active.load(Ordering::Acquire) }
     pub fn detach_step_verifier(&self) -> Option<StepVerifier> {
@@ -1115,12 +1190,15 @@ impl StepCtx {
         self.verifier_op_depth.store(0, Ordering::Release);
         self.verifier.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
-    /// Finalize & detach the active [`StepVerifier`] against real unclamped `ScratchArena` + `varena` peaks.
+    /// Finalize & detach the active [`StepVerifier`] against real unclamped `ScratchArena` + engine-local persistent peaks.
     pub fn finish_step_verification(&self) -> std::result::Result<StepVerificationReport, VerificationFailure> {
         let Some(mut v) = self.detach_step_verifier() else {
             return Err(VerificationFailure::detached("no StepVerifier attached to StepCtx"));
         };
-        v.finish_with_observed(self.scratch.high_water_bytes() as u64, self.engine.observed_varena_persistent_bytes())
+        v.finish_with_observed(
+            self.scratch.high_water_bytes() as u64,
+            self.engine.observed_engine_persistent_bytes(),
+        )
     }
     #[inline]
     fn with_verifier(&self, f: impl FnOnce(&mut StepVerifier)) {
@@ -1140,13 +1218,21 @@ impl StepCtx {
     }
     #[inline]
     pub(crate) fn enter_verified_op_bytes<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
+        // Ops entering by byte-size without output `&Tensor` slices (e.g. `rms_norm_fp8` which
+        // mutates `residual` in-place, `rms_norm_2d`, `group_norm`) conservatively bump scratch
+        // write versions and clear `QuantActCache` so neither scratch nor persistent mutated
+        // tensors can ever yield a stale cached quantized activation (`cr-416` N9). Pure
+        // out-of-place copy/cast helpers never mutate inputs and preserve sibling cache hits.
+        if !matches!(op_name, "contiguous" | "to_dtype" | "to_layout") {
+            self.scratch.invalidate_quant_act_write_version();
+        }
         if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
         self.enter_verified_op_cold(op_name, out_bytes, all_pers)
     }
     #[cold]
     fn enter_verified_op_cold<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
         if self.verifier_op_depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_varena_persistent_bytes()));
+            self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_engine_persistent_bytes()));
         }
         VerifiedOpGuard(Some(self))
     }
@@ -1166,11 +1252,11 @@ impl StepCtx {
         if !self.verifier_active.load(Ordering::Relaxed) || self.verifier_op_depth.load(Ordering::Acquire) != 0 { return; }
         let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
         let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
-        self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_varena_persistent_bytes()));
+        self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_engine_persistent_bytes()));
     }
     #[inline]
     fn observe_verifier_persistent(&self, bytes: u64) {
-        self.with_verifier(|v| v.observe_persistent_alloc(bytes, self.engine.observed_varena_persistent_bytes()));
+        self.with_verifier(|v| v.observe_persistent_alloc(bytes, self.engine.observed_engine_persistent_bytes()));
     }
 
     /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
@@ -1334,6 +1420,7 @@ impl StepCtx {
                         (st.slot_namespace, st.block_id, st.phase_id, st.next_seg_idx, st.structural_fp),
                         &st.owner,
                         &protected,
+                        &st.caller_live_slots,
                     ) {
                         Ok(l) => l,
                         Err(err) => { self.capturing.store(false, Ordering::Release); st.failed = true; return Err(err); }
@@ -2812,5 +2899,144 @@ mod tests {
         v_ctx.run_step("denoise", &[&vx], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &vx).map(|_| ()))).unwrap();
         assert!(v_ctx.finish_step_verification().is_ok());
         assert!(v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());
+    }
+
+    #[test]
+    fn step_verifier_warm_ctx_schedule_step_and_engine_local_persistent_delta() {
+        use crate::toolkit::plan::{
+            DevicePrepPlan, DynamicBound, MapWorkspaceResolver, StepVerificationMode,
+            VerificationLimitKind, step_verifier_mismatch_count,
+        };
+        use crate::v1::nn;
+
+        // 1. Record a DryRun tape with pre-step persistent state and a RegimeTransition at step 4.
+        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
+        let dry_x = dry_ctx.alloc_persistent([1, 64, 64], DType::Bf16).unwrap();
+        dry_ctx.begin_step();
+        dry_ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
+            regime_name: "sparse@4".into(),
+            transition_step: 4,
+            worst_case_batch: 1,
+            extra_bytes: 0,
+        });
+        dry_ctx.scope(|s| nn::silu(s, &dry_x).map(|_| ())).unwrap();
+        let tape = dry_eng.finish_dry_run_tape().unwrap();
+        assert_eq!(tape.step_persistent_delta_bytes, Some(0));
+        assert!(tape.persistent_bytes >= dry_x.byte_len() as u64);
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
+
+        // 2. Warm StepCtx reused across 2 consecutive requests (request #1 advances lifetime
+        //    begin_step counter past transition_step=4; request #2 schedule step 0 MUST STILL
+        //    enforce strict op-structure checking!).
+        let eng_a = Engine::cpu(SmArch::Sm89);
+        let ctx_a = StepCtx::with_engine(Arc::clone(&eng_a), 64 * 1024).unwrap();
+        let x_a = ctx_a.alloc_persistent([1, 64, 64], DType::Bf16).unwrap();
+        for s in 0..8u64 {
+            ctx_a.begin_schedule_step(s);
+        }
+        assert!(ctx_a.step_index() >= 8, "lifetime StepCtx counter must exceed transition_step=4");
+
+        // Request #2, schedule step 0: wrong op (`gelu_tanh` instead of `silu`) MUST FAIL in Strict!
+        ctx_a.begin_schedule_step(0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        ctx_a.scope(|s| nn::gelu_tanh(s, &x_a).map(|_| ())).unwrap();
+        let err = ctx_a.finish_step_verification().expect_err(
+            "warm StepCtx at request #2 schedule step 0 must not skip op-structure verification",
+        );
+        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("gelu_tanh")));
+
+        // Request #2, schedule step 0 in ObserveOnly: logs + increments counter + returns report!
+        let mismatches_before = step_verifier_mismatch_count();
+        ctx_a.begin_schedule_step(0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::observe_only(&tape, &plan), 0);
+        ctx_a.scope(|s| nn::gelu_tanh(s, &x_a).map(|_| ())).unwrap();
+        let obs_report = ctx_a
+            .finish_step_verification()
+            .expect("ObserveOnly must not abort user render on drift");
+        assert_eq!(obs_report.mode, StepVerificationMode::ObserveOnly);
+        assert_eq!(obs_report.schedule_step_index, 0);
+        assert!(obs_report.has_mismatch());
+        assert!(step_verifier_mismatch_count() > mismatches_before);
+
+        // 3. Engine-local persistent delta: an unrelated Engine B allocating 4 MiB persistent
+        //    memory concurrently MUST NOT trigger a failure on Engine A's verified step, whereas
+        //    an unplanned persistent allocation on Engine A itself MUST fail with PersistentBytes!
+        let eng_b = Engine::cpu(SmArch::Sm89);
+        let ctx_b = StepCtx::with_engine(Arc::clone(&eng_b), 64 * 1024).unwrap();
+        ctx_a.begin_schedule_step(0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        let _unrelated = ctx_b.alloc_persistent([1, 1024, 2048], DType::Bf16).unwrap();
+        ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
+        let clean = ctx_a
+            .finish_step_verification()
+            .expect("unrelated Engine persistent alloc must not fail Engine A");
+        assert!(clean.is_clean() && clean.observed_persistent_bytes == 0);
+
+        ctx_a.begin_schedule_step(0);
+        ctx_a.attach_step_verifier_for_step(StepVerifier::new(&tape, &plan), 0);
+        let _unplanned_same_eng = ctx_a.alloc_persistent([1, 256, 256], DType::Bf16).unwrap();
+        ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
+        let pers_err = ctx_a
+            .finish_step_verification()
+            .expect_err("unplanned in-step persistent alloc on same Engine must fail Strict");
+        assert_eq!(pers_err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
+        assert_eq!(pers_err.planned_persistent_bytes, 0);
+        assert_eq!(pers_err.observed_persistent_bytes, 256 * 256 * 2);
+    }
+
+    #[test]
+    fn enter_verified_op_bytes_bumps_write_version_and_invalidates_quant_act_cache() {
+        use crate::toolkit::quant_cache::{CachedQuantAct, QuantActKey, QuantScheme, ROTATION_CONVROT_256};
+
+        let ctx = StepCtx::new(512 * 1024);
+        ctx.begin_step();
+        let persist_res = ctx.alloc_persistent([8, 256], DType::Bf16).unwrap();
+        ctx.scope(|s| {
+            let scratch_t = s.alloc([8, 256], DType::Bf16)?;
+            let v_scratch_before = scratch_t.write_version();
+            let k_scratch = QuantActKey::from_tensor(&scratch_t, QuantScheme::Int8ConvRot, ROTATION_CONVROT_256, 0);
+            let k_persist = QuantActKey::from_tensor(&persist_res, QuantScheme::Fp8Rowwise, 0, 0);
+            let dummy = || -> Result<CachedQuantAct> {
+                Ok(CachedQuantAct::new(
+                    s.alloc([8, 256], DType::Fp8E4m3)?,
+                    s.alloc([8], DType::F32)?,
+                    Some(s.scratch().current_epoch()),
+                    None,
+                ))
+            };
+            s.quant_act_cache().insert(k_scratch, dummy()?);
+            s.quant_act_cache().insert(k_persist, dummy()?);
+            assert!(s.quant_act_cache().get(&k_scratch).is_some());
+            assert!(s.quant_act_cache().get(&k_persist).is_some());
+
+            // Pure out-of-place layout/cast helpers do NOT mutate inputs and preserve sibling cache.
+            {
+                let _g = s.enter_verified_op_bytes("contiguous", 4096, false);
+            }
+            assert_eq!(scratch_t.write_version(), v_scratch_before);
+            assert!(s.quant_act_cache().get(&k_scratch).is_some());
+            assert!(s.quant_act_cache().get(&k_persist).is_some());
+
+            // Ops like `rms_norm_fp8` (in-place residual mutation) MUST bump scratch write_version
+            // AND invalidate cached entries for both scratch and persistent tensors (N9)!
+            {
+                let _g = s.enter_verified_op_bytes("rms_norm_fp8", 4096, false);
+            }
+            assert!(
+                scratch_t.write_version() > v_scratch_before,
+                "enter_verified_op_bytes must bump scratch write_version"
+            );
+            assert!(
+                s.quant_act_cache().get(&k_scratch).is_none(),
+                "stale scratch QuantActCache entry must be invalidated"
+            );
+            assert!(
+                s.quant_act_cache().get(&k_persist).is_none(),
+                "stale persistent QuantActCache entry (e.g. mutated residual) must be invalidated"
+            );
+            Ok(())
+        })
+        .unwrap();
     }
 }

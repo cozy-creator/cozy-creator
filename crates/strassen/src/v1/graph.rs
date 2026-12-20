@@ -201,6 +201,8 @@ pub(crate) struct ActiveCaptureState {
     pub(crate) next_seg_idx: u16,
     pub(crate) current_slot: Option<usize>,
     pub(crate) slot_leases: Vec<GraphSlotLease>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(crate) caller_live_slots: Vec<usize>,
     pub(crate) segment_open: bool,
     pub(crate) failed: bool,
     pub(crate) segments: Vec<GraphSegment>,
@@ -329,6 +331,7 @@ impl CaptureGuard {
         block_id: usize,
         phase_id: u16,
         structural_fp: u64,
+        caller_live_slots: Vec<usize>,
         #[cfg(test)] fail_begin_for_test: Option<(String, bool)>,
         #[cfg(test)] fail_finish_for_test: Option<(String, bool)>,
         #[cfg(test)] fail_no_graph_seg_for_test: Option<(String, bool)>,
@@ -367,6 +370,7 @@ impl CaptureGuard {
                         (slot_namespace, block_id, phase_id, 0, structural_fp),
                         &owner,
                         &[],
+                        &caller_live_slots,
                     )
                     .map_err(CaptureSegmentError::Fatal)?;
                 let guard = cuda.begin_capture_segment(lease.slot_idx)?;
@@ -397,6 +401,7 @@ impl CaptureGuard {
                 next_seg_idx: 0,
                 current_slot,
                 slot_leases,
+                caller_live_slots,
                 segment_open: true,
                 failed: false,
                 segments: Vec::new(),
@@ -443,6 +448,9 @@ impl CaptureGuard {
             }
             #[cfg(feature = "cuda")]
             drop(st.varena_guard.take());
+            if !st.slot_leases.is_empty() {
+                self.engine.destroy_graph_slots(&st.slot_leases);
+            }
             if st.segments.is_empty() && cursor_after_err == cursor_start {
                 fallback = st.recoverable_capture_err.take();
             }
@@ -479,6 +487,9 @@ impl CaptureGuard {
                     cuda.abort_capture_segment(st.varena_guard.take());
                 }
             }
+            if !st.slot_leases.is_empty() {
+                self.engine.destroy_graph_slots(&st.slot_leases);
+            }
             self.finished = true;
             self.capturing.store(false, Ordering::Release);
             self.scratch.unfreeze();
@@ -495,6 +506,9 @@ impl CaptureGuard {
                 if let Ok(cuda) = self.engine.cuda_inner() {
                     cuda.abort_capture_segment(st.varena_guard.take());
                 }
+            }
+            if !st.slot_leases.is_empty() {
+                self.engine.destroy_graph_slots(&st.slot_leases);
             }
             self.finished = true;
             self.capturing.store(false, Ordering::Release);
@@ -557,9 +571,11 @@ impl CaptureGuard {
                         return Ok((st.segments, st.segment_cursors, st.slot_leases));
                     }
                     Err(CaptureSegmentError::RecoverableCapture(err)) if !had_prior_segments => {
+                        self.engine.destroy_graph_slots(&st.slot_leases);
                         return Err(CaptureSegmentError::RecoverableCapture(err));
                     }
                     Err(seg_err) => {
+                        self.engine.destroy_graph_slots(&st.slot_leases);
                         return Err(CaptureSegmentError::Fatal(seg_err.into_error()));
                     }
                 }
@@ -596,6 +612,9 @@ impl Drop for CaptureGuard {
                 }
                 #[cfg(feature = "cuda")]
                 drop(st.varena_guard.take());
+                if !st.slot_leases.is_empty() {
+                    self.engine.destroy_graph_slots(&st.slot_leases);
+                }
             }
             self.capturing.store(false, Ordering::Release);
             self.scratch.unfreeze();
@@ -659,7 +678,21 @@ impl StepGraph {
     #[cfg(test)]
     pub(crate) fn resolve_structural_slot_for_test(&self, table: &mut crate::v1::engine::GraphSlotTable, b: usize, p: u16, s: u16, fp: u64) -> Result<(GraphSlotLease, Vec<usize>)> {
         let owner = Arc::downgrade(&self.owner);
-        table.resolve_with_evictions((self.slot_namespace, b, p, s, fp), &owner, &[])
+        table.resolve_with_evictions((self.slot_namespace, b, p, s, fp), &owner, &[], &[])
+    }
+    #[cfg(test)]
+    pub(crate) fn resolve_structural_slot_protected_for_test(
+        &self,
+        table: &mut crate::v1::engine::GraphSlotTable,
+        b: usize,
+        p: u16,
+        s: u16,
+        fp: u64,
+        hard_protected: &[usize],
+        preferred_protected: &[usize],
+    ) -> Result<(GraphSlotLease, Vec<usize>)> {
+        let owner = Arc::downgrade(&self.owner);
+        table.resolve_with_evictions((self.slot_namespace, b, p, s, fp), &owner, hard_protected, preferred_protected)
     }
 
     #[inline] pub fn is_enabled(&self) -> bool { self.enabled }
@@ -714,16 +747,8 @@ impl StepGraph {
     }
 
     fn destroy_entry_graph_slots(engine: &Engine, entry: &GraphEntry) {
-        let slots: Vec<usize> = entry
-            .segments
-            .iter()
-            .filter_map(|seg| match seg {
-                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
-                _ => None,
-            })
-            .collect();
-        if !slots.is_empty() {
-            engine.destroy_graph_slots(&slots);
+        if !entry.slot_leases.is_empty() {
+            engine.destroy_graph_slots(&entry.slot_leases);
         }
     }
 
@@ -751,17 +776,13 @@ impl StepGraph {
     /// Destroy all captured CUDA graph slots on `engine` and invalidate every entry cleanly so
     /// GPU graph slots never leak across warm-session resets or LoRA hot-swaps.
     pub fn clear_and_destroy(&mut self, engine: &Engine) {
-        let slots: Vec<usize> = self
+        let leases: Vec<GraphSlotLease> = self
             .entries
             .values()
-            .flat_map(|entry| entry.segments.iter())
-            .filter_map(|seg| match seg {
-                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
-                _ => None,
-            })
+            .flat_map(|entry| entry.slot_leases.iter().copied())
             .collect();
-        if !slots.is_empty() {
-            engine.destroy_graph_slots(&slots);
+        if !leases.is_empty() {
+            engine.destroy_graph_slots(&leases);
         }
         self.invalidate_all();
     }
@@ -804,16 +825,12 @@ impl StepGraph {
              disabling CUDA graphs for this StepGraph and falling back to eager execution"
         );
         self.enabled = false;
-        let slots: Vec<usize> = self
+        let leases: Vec<GraphSlotLease> = self
             .entries
             .values()
-            .flat_map(|entry| entry.segments.iter())
-            .filter_map(|seg| match seg {
-                GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
-                _ => None,
-            })
+            .flat_map(|entry| entry.slot_leases.iter().copied())
             .collect();
-        ctx.engine().destroy_graph_slots(&slots);
+        ctx.engine().destroy_graph_slots(&leases);
         self.invalidate_all();
         self.stats.capture_fallbacks += 1;
         crate::v1::telemetry::inc_graph_capture_fallback();
@@ -912,6 +929,17 @@ impl StepGraph {
                 let fail_finish_for_test = self.fail_next_capture_finish_for_test.take();
                 #[cfg(test)]
                 let fail_no_graph_seg_for_test = self.fail_next_no_graph_seg_for_test.take();
+                let caller_live_slots: Vec<usize> = self
+                    .entries
+                    .iter()
+                    .filter(|(k, e)| {
+                        **k != slot
+                            && e.state == GraphState::Captured
+                            && e.geometry_hash == geometry_hash
+                            && e.ctx_sig == ctx_sig
+                    })
+                    .flat_map(|(_, e)| e.slot_leases.iter().map(|l| l.slot_idx))
+                    .collect();
                 let guard = match CaptureGuard::enter(
                     ctx,
                     self.slot_namespace,
@@ -919,6 +947,7 @@ impl StepGraph {
                     block_id,
                     phase_id,
                     structural_fp,
+                    caller_live_slots,
                     #[cfg(test)]
                     fail_begin_for_test,
                     #[cfg(test)]
@@ -981,16 +1010,10 @@ impl StepGraph {
                 if post_sig != ctx_sig {
                     // An eager break (e.g. `ctx.no_graph(...)`) reallocated scratch or mutated
                     // policies mid-capture, so earlier captured segments may have baked stale VAs.
-                    // Destroy their GPU graph slots, stay WarmedUp, and recapture on the next step.
-                    let stale_slots: Vec<usize> = segments
-                        .iter()
-                        .filter_map(|seg| match seg {
-                            GraphSegment::Graph(Some(slot_idx)) => Some(*slot_idx),
-                            _ => None,
-                        })
-                        .collect();
-                    if !stale_slots.is_empty() {
-                        ctx.engine().destroy_graph_slots(&stale_slots);
+                    // Destroy their GPU graph slots via generation-guarded leases, stay WarmedUp,
+                    // and recapture on the next step.
+                    if !slot_leases.is_empty() {
+                        ctx.engine().destroy_graph_slots(&slot_leases);
                     }
                     entry.ctx_sig = post_sig;
                     entry.state = GraphState::WarmedUp;
@@ -2651,11 +2674,41 @@ mod tests {
         let (l5, evicted_lru) = o5.resolve_structural_slot_for_test(&mut table, 0, 0, 0, 5).unwrap();
         assert_eq!((evicted_lru, l5.slot_idx, table.lru_evictions()), (vec![l3.slot_idx], l3.slot_idx, 1));
         assert!(!table.is_lease_live(l3) && table.is_lease_live(l4) && table.is_lease_live(l5));
-        // (c) Release, trim, and clear free physical slots cleanly.
-        assert_eq!(table.release_slots(&[l4.slot_idx]), 1);
+        // (b) Stale evicted lease `l3` (same raw slot_idx as live `l5`!) MUST NOT destroy or
+        //     release `l5`'s live slot (N8 generation guard).
+        assert_eq!(l3.slot_idx, l5.slot_idx);
+        assert!(table.release_leases(&[l3]).is_empty());
+        assert!(table.is_lease_live(l5), "stale lease must never evict or invalidate new owner l5");
+        assert_eq!((table.active_slots(), table.free_slots()), (2, 0));
+        // (c) Generation-matched release, trim, and clear free physical slots cleanly.
+        assert_eq!(table.release_leases(&[l4]), vec![l4.slot_idx]);
         assert_eq!((!table.is_lease_live(l4), table.trim_to(0), table.active_slots(), table.free_slots()), (true, vec![l5.slot_idx], 0, 2));
         table.clear();
         assert!(table.is_empty());
+
+        // (d) `preferred_protected` spares caller's other live segments by evicting another owner's
+        //     slot first, while still falling back to LRU when caller owns every slot.
+        let mut ptable = GraphSlotTable::new(2);
+        let (owner_a, owner_b) = (StepGraph::with_slot_namespace(true, 20), StepGraph::with_slot_namespace(true, 21));
+        let (a0, _) = owner_a.resolve_structural_slot_for_test(&mut ptable, 0, 0, 0, 10).unwrap();
+        let (b0, _) = owner_b.resolve_structural_slot_for_test(&mut ptable, 0, 0, 0, 20).unwrap();
+        // Touch b0 so b0 is MORE recent than a0; protecting a0 still evicts b0 instead of a0!
+        ptable.touch(b0.slot_idx);
+        let (a1, ev_b) = owner_a
+            .resolve_structural_slot_protected_for_test(&mut ptable, 1, 0, 0, 11, &[], &[a0.slot_idx])
+            .unwrap();
+        assert_eq!(ev_b, vec![b0.slot_idx]);
+        assert!(ptable.is_lease_live(a0) && ptable.is_lease_live(a1) && !ptable.is_lease_live(b0));
+        // When ALL slots belong to owner_a, preferred_protected degrades cleanly via LRU (no error).
+        let (a2, ev_a0) = owner_a
+            .resolve_structural_slot_protected_for_test(&mut ptable, 2, 0, 0, 12, &[], &[a0.slot_idx, a1.slot_idx])
+            .unwrap();
+        assert_eq!(ev_a0, vec![a0.slot_idx]);
+        assert!(!ptable.is_lease_live(a0) && ptable.is_lease_live(a1) && ptable.is_lease_live(a2));
+        // Hard-protected slots (in-flight capture segments) are never evicted.
+        assert!(owner_a
+            .resolve_structural_slot_protected_for_test(&mut ptable, 3, 0, 0, 13, &[a1.slot_idx, a2.slot_idx], &[])
+            .is_err());
     }
 
     #[test]
