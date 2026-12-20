@@ -87,6 +87,13 @@ pub fn embedding_lookup(
     }
     let _verify = ctx.enter_verified_op("embedding_lookup", &[&out]);
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        let sr: Vec<usize> = token_ids.iter().map(|&id| id as usize).collect();
+        let dr: Vec<usize> = (0..seq_len).collect();
+        crate::metal_ggml::copy_rows_coalesced(ctx, weight.as_tensor(), &out, hidden_dim, dtype, &sr, &dr)?;
+        return Ok(out);
+    }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -174,6 +181,13 @@ pub fn scatter_rows_in_place(
     }
     let _verify = ctx.enter_verified_op("scatter_rows_in_place", &[dst]);
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() {
+        if !dst.is_contiguous() { return Err(Error::Config("Metal nn::scatter_rows_in_place requires contiguous dst".into())); }
+        let src_c = contiguous(ctx, src)?;
+        let sr: Vec<usize> = (0..src_rows).collect();
+        return crate::metal_ggml::copy_rows_coalesced(ctx, &src_c, dst, d, dst.dtype(), &sr, indices);
+    }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         if !dst.is_contiguous() {
@@ -277,7 +291,7 @@ pub fn moe_route_topk(
             let h_c = contiguous(s, hidden_states)?;
             let h_2d = h_c.view([num_tokens, hidden_dim])?;
             let h_f32 = to_dtype(s, &h_2d, DType::F32)?;
-            let w_f32 = if s.engine().is_cuda() {
+            let w_f32 = if s.engine().is_cuda() || s.engine().is_metal() {
                 to_dtype(s, gate_weight.as_tensor(), DType::F32)?
             } else {
                 let w_vals = s.engine().read_weight_f32_cpu(gate_weight)?;

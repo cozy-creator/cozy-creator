@@ -69,6 +69,10 @@ pub(crate) enum MetalDType {
     F32,
 }
 
+/// Metal `MTLFunctionConstantValues` entry (`b13235` `FC_*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MetalFnConst { Bool(u32, bool), I16(u32, i16), I32(u32, i32) }
+
 /// Apple Silicon Metal GPU capability family (`#4652`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MetalGpuFamily {
@@ -548,8 +552,11 @@ mod objc_metal {
 
     /// `MTLGPUFamilyApple9` (M3/M4+ hardware BF16).
     const MTL_GPU_FAMILY_APPLE9: i64 = 1009;
-    /// `MTLCommandBufferStatusError = 5`.
+    /// `MTLCommandBufferStatusError = 5`; `MTLDataType{Int=29,Short=37,Bool=53}`.
     const MTL_CMD_BUF_STATUS_ERROR: usize = 5;
+    const MTL_DATA_TYPE_INT: usize = 29;
+    const MTL_DATA_TYPE_SHORT: usize = 37;
+    const MTL_DATA_TYPE_BOOL: usize = 53;
 
     pub(crate) type Id = *mut c_void;
     pub(crate) type Sel = *const c_void;
@@ -618,10 +625,12 @@ mod objc_metal {
         msg_mps_encode: unsafe extern "C" fn(Id, Sel, Id, Id, Id, Id),
         cls_ns_string: Id,
         cls_ns_url: Id,
+        cls_mtl_func_consts: Id,
         cls_mps_matrix_desc: Id,
         cls_mps_matrix: Id,
         cls_mps_matmul: Id,
         sel_alloc: Sel,
+        sel_new: Sel,
         sel_retain: Sel,
         sel_release: Sel,
         sel_supports_family: Sel,
@@ -641,6 +650,8 @@ mod objc_metal {
         sel_new_library_with_data: Sel,
         sel_new_library_with_source: Sel,
         sel_new_function_with_name: Sel,
+        sel_new_function_with_name_consts: Sel,
+        sel_set_constant_value: Sel,
         sel_new_compute_pipeline: Sel,
         sel_set_compute_pipeline: Sel,
         sel_set_buffer: Sel,
@@ -714,6 +725,7 @@ mod objc_metal {
 
                 let cls_ns_string = get_class(c"NSString".as_ptr());
                 let cls_ns_url = get_class(c"NSURL".as_ptr());
+                let cls_mtl_func_consts = get_class(c"MTLFunctionConstantValues".as_ptr());
                 let cls_mps_matrix_desc = get_class(c"MPSMatrixDescriptor".as_ptr());
                 let cls_mps_matrix = get_class(c"MPSMatrix".as_ptr());
                 let cls_mps_matmul = get_class(c"MPSMatrixMultiplication".as_ptr());
@@ -748,10 +760,12 @@ mod objc_metal {
                     msg_mps_encode: std::mem::transmute(send),
                     cls_ns_string,
                     cls_ns_url,
+                    cls_mtl_func_consts,
                     cls_mps_matrix_desc,
                     cls_mps_matrix,
                     cls_mps_matmul,
                     sel_alloc: sel_register(c"alloc".as_ptr()),
+                    sel_new: sel_register(c"new".as_ptr()),
                     sel_retain: sel_register(c"retain".as_ptr()),
                     sel_release: sel_register(c"release".as_ptr()),
                     sel_supports_family: sel_register(c"supportsFamily:".as_ptr()),
@@ -773,6 +787,8 @@ mod objc_metal {
                         c"newLibraryWithSource:options:error:".as_ptr(),
                     ),
                     sel_new_function_with_name: sel_register(c"newFunctionWithName:".as_ptr()),
+                    sel_new_function_with_name_consts: sel_register(c"newFunctionWithName:constantValues:error:".as_ptr()),
+                    sel_set_constant_value: sel_register(c"setConstantValue:type:atIndex:".as_ptr()),
                     sel_new_compute_pipeline: sel_register(
                         c"newComputePipelineStateWithFunction:error:".as_ptr(),
                     ),
@@ -1046,11 +1062,48 @@ mod objc_metal {
             Ok(lib)
         }
 
-        pub(crate) fn new_compute_pipeline(&self, device: Id, library: Id, fn_name: &str) -> Result<Id> {
+        pub(crate) fn has_function(&self, library: Id, fn_name: &str) -> bool {
             let _pool = AutoreleasePool::new(self);
-            let ns_name = self.ns_string(fn_name)?;
+            let Ok(ns_name) = self.ns_string(fn_name) else { return false };
             // SAFETY: `library` is a valid `id<MTLLibrary>`; `newFunctionWithName:` returns +1 retained.
             let func = unsafe { (self.msg_id_id)(library, self.sel_new_function_with_name, ns_name) };
+            if func.is_null() { false } else { self.release(func); true }
+        }
+
+        pub(crate) fn new_compute_pipeline(&self, device: Id, library: Id, fn_name: &str) -> Result<Id> {
+            self.new_compute_pipeline_with_constants(device, library, fn_name, &[])
+        }
+
+        pub(crate) fn new_compute_pipeline_with_constants(
+            &self, device: Id, library: Id, fn_name: &str, constants: &[super::MetalFnConst],
+        ) -> Result<Id> {
+            let _pool = AutoreleasePool::new(self);
+            let ns_name = self.ns_string(fn_name)?;
+            let func = if constants.is_empty() {
+                // SAFETY: `library` is a valid `id<MTLLibrary>`; `newFunctionWithName:` returns +1 retained.
+                unsafe { (self.msg_id_id)(library, self.sel_new_function_with_name, ns_name) }
+            } else {
+                if self.cls_mtl_func_consts.is_null() { return Err(Error::Unsupported("MTLFunctionConstantValues unavailable".into())); }
+                // SAFETY: `[MTLFunctionConstantValues new]` returns +1 retained; released unconditionally below.
+                let cv = unsafe { (self.msg_id)(self.cls_mtl_func_consts, self.sel_new) };
+                if cv.is_null() { return Err(Error::Kernel("MTLFunctionConstantValues new returned null".into())); }
+                for c in constants {
+                    // SAFETY: `cv` is valid; `setConstantValue:type:atIndex:` shares `(Id, Sel, *const c_void, usize, usize)` ABI with `msg_set_bytes`.
+                    unsafe {
+                        match *c {
+                            super::MetalFnConst::Bool(i, v) => { let b = u8::from(v); (self.msg_set_bytes)(cv, self.sel_set_constant_value, (&b as *const u8).cast(), MTL_DATA_TYPE_BOOL, i as usize); }
+                            super::MetalFnConst::I16(i, v) => (self.msg_set_bytes)(cv, self.sel_set_constant_value, (&v as *const i16).cast(), MTL_DATA_TYPE_SHORT, i as usize),
+                            super::MetalFnConst::I32(i, v) => (self.msg_set_bytes)(cv, self.sel_set_constant_value, (&v as *const i32).cast(), MTL_DATA_TYPE_INT, i as usize),
+                        }
+                    }
+                }
+                let mut err: Id = std::ptr::null_mut();
+                // SAFETY: `library`, `ns_name`, and `cv` are valid; `&mut err` receives any `NSError*`.
+                let f = unsafe { (self.msg_id_id_id_err)(library, self.sel_new_function_with_name_consts, ns_name, cv, &mut err) };
+                self.release(cv);
+                if f.is_null() { return Err(Error::Kernel(format!("Metal specialized function {fn_name:?} failed: {}", self.format_ns_error(err)))); }
+                f
+            };
             if func.is_null() {
                 return Err(Error::Kernel(format!(
                     "Metal kernel function {fn_name:?} not found in MTLLibrary"
@@ -1097,15 +1150,10 @@ mod objc_metal {
             Ok(())
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn encode_compute<P: Copy>(
-            &self,
-            cmd_buf: Id,
-            pso: Id,
-            buffers: &[MetalBufSlice<'_>],
-            params: &P,
-            grid: MTLSize,
-            threadgroup: MTLSize,
-            use_threadgroups: bool,
+            &self, cmd_buf: Id, pso: Id, buffers: &[MetalBufSlice<'_>], params: &P,
+            params_first: bool, grid: MTLSize, threadgroup: MTLSize, use_threadgroups: bool, tg_mem: usize,
         ) -> Result<()> {
             let _pool = AutoreleasePool::new(self);
             // SAFETY: `cmd_buf` is an uncommitted `id<MTLCommandBuffer>`, `pso` is a valid
@@ -1118,24 +1166,21 @@ mod objc_metal {
                     ));
                 }
                 (self.msg_void_id)(enc, self.sel_set_compute_pipeline, pso);
+                let (buf_base, param_slot) = if params_first { (1, 0) } else { (0, buffers.len()) };
                 for (idx, b) in buffers.iter().enumerate() {
                     let raw_buf = b.buf.raw_mtl_buffer();
                     if raw_buf.is_null() {
                         (self.msg_void)(enc, self.sel_end_encoding);
                         return Err(Error::Kernel(format!(
-                            "Metal compute buffer slot {idx} has null MTLBuffer handle"
+                            "Metal compute buffer slot {} has null MTLBuffer handle",
+                            buf_base + idx
                         )));
                     }
-                    (self.msg_set_buf)(enc, self.sel_set_buffer, raw_buf, b.offset, idx);
+                    (self.msg_set_buf)(enc, self.sel_set_buffer, raw_buf, b.offset, buf_base + idx);
                 }
                 let param_ptr = (params as *const P).cast::<c_void>();
-                (self.msg_set_bytes)(
-                    enc,
-                    self.sel_set_bytes,
-                    param_ptr,
-                    std::mem::size_of::<P>(),
-                    buffers.len(),
-                );
+                (self.msg_set_bytes)(enc, self.sel_set_bytes, param_ptr, std::mem::size_of::<P>(), param_slot);
+                if tg_mem > 0 { (self.msg_set_tg_mem)(enc, self.sel_set_threadgroup_memory_length, tg_mem, 0); }
                 if use_threadgroups {
                     (self.msg_dispatch)(enc, self.sel_dispatch_threadgroups, grid, threadgroup);
                 } else {
@@ -1328,6 +1373,7 @@ pub struct MetalContext {
     pool: MetalBufferPool,
     supports_apple9: bool,
     has_apple9_bf16_kernels: bool,
+    has_ggml_kernels: bool,
     dummy_buf: Arc<MetalBufferHandle>,
     #[cfg(target_os = "macos")]
     rt: &'static objc_metal::MetalObjc,
@@ -1359,6 +1405,7 @@ impl std::fmt::Debug for MetalContext {
             .field("device", &self.pool.device_name())
             .field("supports_apple9", &self.supports_apple9)
             .field("has_apple9_bf16_kernels", &self.has_apple9_bf16_kernels)
+            .field("has_ggml_kernels", &self.has_ggml_kernels)
             .field("used_bytes", &self.pool.used_bytes())
             .field("budget_bytes", &self.pool.budget_bytes())
             .finish()
@@ -1470,12 +1517,15 @@ impl MetalContext {
                 false
             };
 
+            let has_ggml_kernels = rt.has_function(library_guard.as_raw(), "kernel_mul_mv_q4_K_f32")
+                && rt.has_function(library_guard.as_raw(), "strassen_ggml_rms_norm_q8_1");
             let dummy_buf = pool.alloc(256).map_err(map_metal_err)?;
 
             Ok(Self {
                 pool,
                 supports_apple9,
                 has_apple9_bf16_kernels,
+                has_ggml_kernels,
                 dummy_buf,
                 rt,
                 device,
@@ -1522,6 +1572,16 @@ impl MetalContext {
         MetalArchSpec::for_device(self.supports_apple9, self.has_apple9_bf16_kernels)
     }
 
+    /// Whether the loaded `MTLLibrary` exports the universal GGML Metal LLM kernel bundle.
+    #[inline]
+    pub fn has_ggml_kernels(&self) -> bool { self.has_ggml_kernels }
+
+    #[inline]
+    pub(crate) fn max_threadgroup_memory_length(&self) -> usize {
+        #[cfg(target_os = "macos")] { self.rt.max_threadgroup_memory_length(self.device) }
+        #[cfg(not(target_os = "macos"))] { 32 * 1024 }
+    }
+
     /// Small zeroed placeholder buffer for optional shader bindings (`weight`/`bias`/`gate` = None).
     #[inline]
     pub(crate) fn dummy_slice(&self) -> MetalBufSlice<'_> {
@@ -1555,23 +1615,30 @@ impl MetalContext {
     }
 
     #[cfg(target_os = "macos")]
-    fn pipeline_for(&self, kernel_name: &str) -> Result<*mut c_void> {
-        {
-            let cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(pso) = cache.get(kernel_name) {
-                return Ok(pso.0);
+    fn pipeline_for_with_constants(&self, kernel_name: &str, constants: &[MetalFnConst]) -> Result<*mut c_void> {
+        use std::fmt::Write;
+        let mut key = kernel_name.to_owned();
+        for c in constants {
+            match *c {
+                MetalFnConst::Bool(i, v) => { let _ = write!(key, "|{i}:b={}", u8::from(v)); }
+                MetalFnConst::I16(i, v) => { let _ = write!(key, "|{i}:s={v}"); }
+                MetalFnConst::I32(i, v) => { let _ = write!(key, "|{i}:i={v}"); }
             }
         }
-        let pso = self
-            .rt
-            .new_compute_pipeline(self.device, self.library.0, kernel_name)?;
+        if let Some(pso) = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).get(&key) { return Ok(pso.0); }
+        let pso = self.rt.new_compute_pipeline_with_constants(self.device, self.library.0, kernel_name, constants)?;
         let mut cache = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = cache.get(kernel_name) {
-            self.rt.release(pso);
-            return Ok(existing.0);
-        }
-        cache.insert(kernel_name.to_owned(), objc_metal::RawHandle(pso));
+        if let Some(existing) = cache.get(&key) { self.rt.release(pso); return Ok(existing.0); }
+        cache.insert(key, objc_metal::RawHandle(pso));
         Ok(pso)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pipeline_for(&self, kernel_name: &str) -> Result<*mut c_void> { self.pipeline_for_with_constants(kernel_name, &[]) }
+
+    pub(crate) fn pipeline_max_threads(&self, kernel_name: &str, constants: &[MetalFnConst]) -> Result<usize> {
+        #[cfg(target_os = "macos")] { Ok(self.rt.max_threads_per_threadgroup(self.pipeline_for_with_constants(kernel_name, constants)?)) }
+        #[cfg(not(target_os = "macos"))] { let _ = (kernel_name, constants); Err(Error::Unsupported("Metal compute dispatch requires macOS (Apple Silicon)".into())) }
     }
 
     #[cfg(target_os = "macos")]
@@ -1641,70 +1708,45 @@ impl MetalContext {
         Ok(())
     }
 
-    #[cfg(target_os = "macos")]
-    fn dispatch_kernel<P: Copy>(
-        &self,
-        kernel_name: &str,
-        buffers: &[MetalBufSlice<'_>],
-        params: &P,
-        grid: MTLSize,
-        threadgroup: MTLSize,
-        use_threadgroups: bool,
+    /// Safe compute encoder supporting `MTLFunctionConstantValues`, `setBytes` (slot 0 or trailing),
+    /// and optional 16-byte-aligned threadgroup shared memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_compute_with_constants<P: Copy>(
+        &self, kernel_name: &str, constants: &[MetalFnConst], buffers: &[MetalBufSlice<'_>], params: &P,
+        params_first: bool, grid: MTLSize, threadgroup: MTLSize, use_threadgroups: bool, tg_mem_bytes: usize,
     ) -> Result<()> {
-        let pso = self.pipeline_for(kernel_name)?;
-        let tg_threads = threadgroup
-            .width
-            .saturating_mul(threadgroup.height)
-            .saturating_mul(threadgroup.depth);
-        let max_tg = self.rt.max_threads_per_threadgroup(pso);
-        if tg_threads == 0 || tg_threads > max_tg {
-            return Err(Error::Kernel(format!(
-                "Metal kernel {kernel_name:?} threadgroup size {tg_threads} exceeds \
-                 pipeline maxTotalThreadsPerThreadgroup ({max_tg})"
-            )));
+        #[cfg(target_os = "macos")]
+        {
+            if buffers.len() + 1 > MAX_METAL_COMPUTE_ARGS { return Err(Error::Config(format!("Metal kernel {kernel_name:?} arg count {} > {MAX_METAL_COMPUTE_ARGS}", buffers.len() + 1))); }
+            let tg_mem = if tg_mem_bytes > 0 { tg_mem_bytes.div_ceil(16) * 16 } else { 0 };
+            let max_tg_mem = self.rt.max_threadgroup_memory_length(self.device);
+            if tg_mem > 0 && max_tg_mem > 0 && tg_mem > max_tg_mem { return Err(Error::Config(format!("Metal kernel {kernel_name:?} tg_mem {tg_mem} B > {max_tg_mem} B"))); }
+            let pso = self.pipeline_for_with_constants(kernel_name, constants)?;
+            let tg_threads = threadgroup.width.saturating_mul(threadgroup.height).saturating_mul(threadgroup.depth);
+            let max_tg = self.rt.max_threads_per_threadgroup(pso);
+            if tg_threads == 0 || tg_threads > max_tg { return Err(Error::Kernel(format!("Metal kernel {kernel_name:?} threadgroup {tg_threads} > max {max_tg}"))); }
+            let should_flush = {
+                let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.handle.is_none() { guard.handle = Some(objc_metal::RawHandle(self.rt.command_buffer_retained(self.queue.0)?)); guard.encoded_ops = 0; }
+                let cb_id = guard.handle.as_ref().expect("just created").0;
+                self.rt.encode_compute(cb_id, pso, buffers, params, params_first, grid, threadgroup, use_threadgroups, tg_mem)?;
+                guard.encoded_ops += 1;
+                guard.encoded_ops >= MAX_BATCHED_OPS
+            };
+            if should_flush { self.sync()?; }
+            Ok(())
         }
-        let should_flush = {
-            let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.handle.is_none() {
-                let cb = self.rt.command_buffer_retained(self.queue.0)?;
-                guard.handle = Some(objc_metal::RawHandle(cb));
-                guard.encoded_ops = 0;
-            }
-            let cb_id = guard.handle.as_ref().expect("just created").0;
-            self.rt.encode_compute(
-                cb_id,
-                pso,
-                buffers,
-                params,
-                grid,
-                threadgroup,
-                use_threadgroups,
-            )?;
-            guard.encoded_ops += 1;
-            guard.encoded_ops >= MAX_BATCHED_OPS
-        };
-        if should_flush {
-            self.sync()?;
-        }
-        Ok(())
+        #[cfg(not(target_os = "macos"))]
+        { let _ = (kernel_name, constants, buffers, params, params_first, grid, threadgroup, use_threadgroups, tg_mem_bytes); Err(Error::Unsupported("Metal compute dispatch requires macOS (Apple Silicon)".into())) }
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn dispatch_kernel<P: Copy>(
-        &self,
-        _kernel_name: &str,
-        _buffers: &[MetalBufSlice<'_>],
-        _params: &P,
-        _grid: MTLSize,
-        _threadgroup: MTLSize,
-        _use_threadgroups: bool,
+        &self, kernel_name: &str, buffers: &[MetalBufSlice<'_>], params: &P, grid: MTLSize, threadgroup: MTLSize, use_threadgroups: bool,
     ) -> Result<()> {
-        Err(Error::Unsupported(
-            "Metal compute dispatch requires macOS (Apple Silicon)".into(),
-        ))
+        self.encode_compute_with_constants(kernel_name, &[], buffers, params, false, grid, threadgroup, use_threadgroups, 0)
     }
 
-    fn dispatch_1d<P: Copy>(
+    pub(crate) fn dispatch_1d<P: Copy>(
         &self,
         kernel_name: &str,
         buffers: &[MetalBufSlice<'_>],
