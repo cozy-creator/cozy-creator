@@ -927,7 +927,7 @@ mod tests {
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 240);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 249);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),

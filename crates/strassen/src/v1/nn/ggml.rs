@@ -3122,6 +3122,386 @@ pub fn ggml_qsa_sparse_mask(
     Ok(())
 }
 
+fn read_i32_vec_cpu(ctx: &StepCtx, t: &Tensor, n: usize) -> Result<Vec<i32>> {
+    let raw = ctx.engine().download_tensor_bytes(t)?;
+    Ok((0..n).map(|i| i32::from_le_bytes([raw[i * 4], raw[i * 4 + 1], raw[i * 4 + 2], raw[i * 4 + 3]])).collect())
+}
+
+fn write_i32_vec_cpu(ctx: &StepCtx, t: &mut Tensor, vals: &[i32]) -> Result<()> {
+    let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    ctx.engine().upload_into_tensor_bytes(t, &raw)
+}
+
+fn ggml_f32_bf16_type(dt: DType, name: &str) -> Result<GgmlType> {
+    match dt {
+        DType::F32 => Ok(GgmlType::F32),
+        DType::Bf16 => Ok(GgmlType::Bf16),
+        other => Err(Error::Unsupported(format!("{name} expects F32/BF16, got {other}"))),
+    }
+}
+
+fn ggml_norm_weight_type(dt: DType, name: &str) -> Result<GgmlType> {
+    match dt {
+        DType::F32 => Ok(GgmlType::F32),
+        DType::Fp16 => Ok(GgmlType::F16),
+        DType::Bf16 => Ok(GgmlType::Bf16),
+        other => Err(Error::Unsupported(format!("{name} expects F32/FP16/BF16, got {other}"))),
+    }
+}
+
+fn quantize_row_q8_1_cpu(row_y: &[f32], nblocks_padded: usize, out: &mut [u8]) {
+    for b in 0..nblocks_padded {
+        let mut blk_y = [0.0_f32; GGML_QK8_1];
+        let mut amax = 0.0_f32;
+        for (l, slot) in blk_y.iter_mut().enumerate() {
+            if let Some(&v) = row_y.get(b * GGML_QK8_1 + l) { *slot = v; amax = amax.max(v.abs()); }
+        }
+        let dq = amax / 127.0_f32;
+        let dst = &mut out[b * GGML_BLOCK_Q8_1_BYTES..(b + 1) * GGML_BLOCK_Q8_1_BYTES];
+        let mut q_sum = 0i32;
+        for (l, &v) in blk_y.iter().enumerate() {
+            let q = if dq > 0.0 { (v / dq).round().clamp(-127.0, 127.0) as i32 } else { 0 };
+            q_sum += q;
+            dst[4 + l] = (q as i8) as u8;
+        }
+        dst[0..2].copy_from_slice(&f32_to_f16_bits_cpu(dq).to_le_bytes());
+        dst[2..4].copy_from_slice(&f32_to_f16_bits_cpu(dq * q_sum as f32).to_le_bytes());
+    }
+}
+
+/// Per-stream grouped RMSNorm over `[n_tokens, hc, d]` with optional norm and padded `block_q8_1` outputs.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_grouped_rms_norm_q8_1_into(
+    ctx: &StepCtx, x: &Tensor, weight: Option<&Tensor>, eps: f32, add_one: bool,
+    dst_q8_1_opt: Option<&mut Tensor>, dst_norm_opt: Option<&mut Tensor>,
+) -> Result<()> {
+    require_contiguous(x, "x")?;
+    let x_type = ggml_f32_bf16_type(x.dtype(), "nn::ggml_grouped_rms_norm_q8_1_into x")?;
+    if x.ndim() != 3 || (dst_q8_1_opt.is_none() && dst_norm_opt.is_none()) {
+        return Err(Error::Config("nn::ggml_grouped_rms_norm_q8_1_into expects 3D x and >=1 output".into()));
+    }
+    let (n_tokens, hc, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+    let ncols = hc * d;
+    if n_tokens == 0 || ncols == 0 { return Err(Error::Config("empty grouped RMSNorm input".into())); }
+    let w_type = if let Some(w) = weight {
+        require_contiguous(w, "weight")?;
+        if w.numel() != ncols { return Err(Error::Config("weight numel != hc*d".into())); }
+        ggml_norm_weight_type(w.dtype(), "nn::ggml_grouped_rms_norm_q8_1_into weight")?
+    } else { GgmlType::F32 };
+    let nblocks_padded = GgmlType::padded_k(ncols) / GGML_QK8_1;
+    if let Some(ref q8) = dst_q8_1_opt {
+        require_contiguous(q8, "dst_q8_1_opt")?;
+        if q8.dtype() != DType::U8 || q8.numel() < n_tokens * nblocks_padded * GGML_BLOCK_Q8_1_BYTES {
+            return Err(Error::Config("dst_q8_1_opt buffer too small or non-U8".into()));
+        }
+    }
+    let dn_type = if let Some(ref nd) = dst_norm_opt {
+        require_contiguous(nd, "dst_norm_opt")?;
+        if nd.numel() < n_tokens * ncols { return Err(Error::Config("dst_norm_opt too small".into())); }
+        ggml_f32_bf16_type(nd.dtype(), "nn::ggml_grouped_rms_norm_q8_1_into dst_norm_opt")?
+    } else { GgmlType::F32 };
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_grouped_rms_norm_q8_1(
+            cuda.resolve_va(x)?, x_type.as_raw(), weight.map(|w| cuda.resolve_va(w)).transpose()?, w_type.as_raw(),
+            eps, add_one, to_i32(n_tokens, "n_tokens")?, to_i32(hc, "hc")?, to_i32(d, "d")?,
+            to_i32(nblocks_padded, "nblocks_padded")?, dst_q8_1_opt.as_ref().map(|t| cuda.resolve_va(t)).transpose()?,
+            dst_norm_opt.as_ref().map(|t| cuda.resolve_va(t)).transpose()?, dn_type.as_raw(), cuda.compute_stream(),
+        );
+    }
+    let _ = (x_type, w_type, dn_type);
+    let xv = ctx.engine().read_tensor_f32_cpu(x)?;
+    let wv = weight.map(|w| ctx.engine().read_tensor_f32_cpu(w)).transpose()?;
+    let row_bytes = nblocks_padded * GGML_BLOCK_Q8_1_BYTES;
+    let mut q8_b = dst_q8_1_opt.as_ref().map(|q| vec![0u8; q.byte_len()]);
+    let mut norm_v = dst_norm_opt.as_ref().map(|n| vec![0.0_f32; n.numel()]);
+    let mut row_y = vec![0.0_f32; ncols];
+    for t in 0..n_tokens {
+        let off = t * ncols;
+        for s in 0..hc {
+            let so = off + s * d;
+            let sum_sq = xv[so..so + d].iter().fold(0.0_f32, |a, &v| v.mul_add(v, a));
+            let inv = 1.0_f32 / (sum_sq / d as f32 + eps).sqrt();
+            for c in 0..d {
+                let col = s * d + c;
+                let w = wv.as_deref().map_or(1.0_f32, |w| if add_one { w[col] + 1.0 } else { w[col] });
+                let y = xv[off + col] * inv * w;
+                row_y[col] = y;
+                if let Some(ref mut nb) = norm_v { nb[off + col] = y; }
+            }
+        }
+        if let Some(ref mut qb) = q8_b { quantize_row_q8_1_cpu(&row_y, nblocks_padded, &mut qb[t * row_bytes..(t + 1) * row_bytes]); }
+    }
+    if let (Some(q8), Some(qb)) = (dst_q8_1_opt, q8_b) { ctx.engine().upload_into_tensor_bytes(q8, &qb)?; }
+    if let (Some(nd), Some(nb)) = (dst_norm_opt, norm_v) { ctx.engine().write_tensor_f32_cpu(nd, &nb)?; }
+    Ok(())
+}
+
+/// Vendored `dsv4-hc` gated hyper-connection pre-mix allocating `[n_tokens, n_embd]`.
+pub fn ggml_hc_pre_gated(ctx: &StepCtx, x: &Tensor, gate: &Tensor, scale: f32) -> Result<Tensor> {
+    require_contiguous(x, "x")?;
+    if x.ndim() != 3 { return Err(Error::Config("nn::ggml_hc_pre_gated expects 3D x".into())); }
+    let mut dst = ctx.alloc([x.dim(0)?, x.dim(2)?], x.dtype())?;
+    ggml_hc_pre_gated_into(ctx, x, gate, scale, &mut dst)?;
+    Ok(dst)
+}
+
+/// Vendored `dsv4-hc` gated HC pre-mix: `dst[t,c] = scale * sum_s x[t,s,c] * sigmoid(gate[t,s,c])`.
+pub fn ggml_hc_pre_gated_into(ctx: &StepCtx, x: &Tensor, gate: &Tensor, scale: f32, dst: &mut Tensor) -> Result<()> {
+    for (t, n) in [(x, "x"), (gate, "gate"), (dst, "dst")] { require_contiguous(t, n)?; }
+    let dt = ggml_f32_bf16_type(x.dtype(), "nn::ggml_hc_pre_gated_into")?;
+    if x.ndim() != 3 || gate.dtype() != x.dtype() || dst.dtype() != x.dtype() {
+        return Err(Error::Config("nn::ggml_hc_pre_gated_into expects 3D x and matching dtypes".into()));
+    }
+    let (nt, hc, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
+    if nt == 0 || hc == 0 || d == 0 || gate.numel() != x.numel() || dst.numel() != nt * d {
+        return Err(Error::Config("nn::ggml_hc_pre_gated_into shape mismatch".into()));
+    }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_hc_pre_gated(
+            cuda.resolve_va(x)?, cuda.resolve_va(gate)?, cuda.resolve_va(dst)?, dt.as_raw(),
+            to_i32(d, "n_embd")?, to_i32(hc, "hc")?, to_i32(nt, "n_tokens")?, scale, cuda.compute_stream(),
+        );
+    }
+    let _ = dt;
+    let (xv, gv) = (ctx.engine().read_tensor_f32_cpu(x)?, ctx.engine().read_tensor_f32_cpu(gate)?);
+    let mut out = vec![0.0_f32; nt * d];
+    for t in 0..nt {
+        for c in 0..d {
+            out[t * d + c] = scale * (0..hc).map(|s| {
+                let i = (t * hc + s) * d + c;
+                xv[i] / (1.0_f32 + (-gv[i]).exp())
+            }).sum::<f32>();
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(dst, &out)
+}
+
+/// Vendored `dsv4-hc` gated HC post-add (`residual_opt = None` updates `dst` in-place).
+pub fn ggml_hc_post_add_into(
+    ctx: &StepCtx, block_out: &Tensor, residual_opt: Option<&Tensor>, raw_inject: &Tensor,
+    gate_scale_out: f32, dst: &mut Tensor,
+) -> Result<()> {
+    for (t, n) in [(block_out, "block_out"), (raw_inject, "raw_inject"), (dst, "dst")] { require_contiguous(t, n)?; }
+    let dt = ggml_f32_bf16_type(dst.dtype(), "nn::ggml_hc_post_add_into")?;
+    if dst.ndim() != 3 || block_out.dtype() != dst.dtype() || raw_inject.dtype() != dst.dtype() {
+        return Err(Error::Config("nn::ggml_hc_post_add_into expects 3D dst and matching dtypes".into()));
+    }
+    let (nt, hc, d) = (dst.dim(0)?, dst.dim(1)?, dst.dim(2)?);
+    if nt == 0 || hc == 0 || d == 0 || block_out.numel() != nt * d || raw_inject.numel() != nt * hc {
+        return Err(Error::Config("nn::ggml_hc_post_add_into shape mismatch".into()));
+    }
+    if let Some(r) = residual_opt {
+        require_contiguous(r, "residual")?;
+        if r.dtype() != dst.dtype() || r.shape() != dst.shape() { return Err(Error::Config("residual mismatch".into())); }
+    }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        let dst_va = cuda.resolve_va(dst)?;
+        let res_va = match residual_opt { Some(r) => cuda.resolve_va(r)?, None => dst_va };
+        return cuda.ops().ggml_hc_post_add(
+            cuda.resolve_va(block_out)?, res_va, cuda.resolve_va(raw_inject)?, dst_va, dt.as_raw(),
+            to_i32(d, "n_embd")?, to_i32(hc, "hc")?, to_i32(nt, "n_tokens")?, gate_scale_out, cuda.compute_stream(),
+        );
+    }
+    let _ = dt;
+    let bv = ctx.engine().read_tensor_f32_cpu(block_out)?;
+    let rv = ctx.engine().read_tensor_f32_cpu(residual_opt.unwrap_or(dst))?;
+    let iv = ctx.engine().read_tensor_f32_cpu(raw_inject)?;
+    let mut out = vec![0.0_f32; nt * hc * d];
+    for t in 0..nt {
+        for s in 0..hc {
+            let p = gate_scale_out / (1.0_f32 + (-iv[t * hc + s]).exp());
+            for c in 0..d { let i = (t * hc + s) * d + c; out[i] = rv[i] + bv[t * d + c] * p; }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(dst, &out)
+}
+
+/// Graph-capturable QSA raw key scatter + completed-pool mean & RMSNorm into RoPE scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn ggml_qsa_scatter_and_pool_norm(
+    ctx: &StepCtx, k_raw: &Tensor, d_pos: &Tensor, k_norm_w: Option<&Tensor>, eps: f32, add_one: bool,
+    key_cache: &mut Tensor, new_pool_scratch: &mut Tensor, new_pool_ids_out: &mut Tensor,
+    new_pool_pos4_out: &mut Tensor, kpool: usize,
+) -> Result<()> {
+    for (t, n) in [(k_raw, "k_raw"), (d_pos, "d_pos"), (key_cache, "key_cache"), (new_pool_scratch, "new_pool_scratch"),
+        (new_pool_ids_out, "new_pool_ids_out"), (new_pool_pos4_out, "new_pool_pos4_out")] { require_contiguous(t, n)?; }
+    if k_raw.dtype() != DType::F32 || key_cache.dtype() != DType::F32 || new_pool_scratch.dtype() != DType::F32
+        || d_pos.dtype() != DType::I32 || new_pool_ids_out.dtype() != DType::I32 || new_pool_pos4_out.dtype() != DType::I32
+        || k_raw.ndim() != 2 || key_cache.ndim() != 2 || kpool == 0
+    { return Err(Error::Config("nn::ggml_qsa_scatter_and_pool_norm invalid dtypes/dims".into())); }
+    let (m, d, kv_cap) = (k_raw.dim(0)?, k_raw.dim(1)?, key_cache.dim(0)?);
+    if m == 0 || d == 0 || kv_cap == 0 || key_cache.dim(1)? != d || d_pos.numel() < m
+        || new_pool_scratch.numel() < m * d || new_pool_ids_out.numel() < m || new_pool_pos4_out.numel() < 4 * m
+    { return Err(Error::Config("nn::ggml_qsa_scatter_and_pool_norm buffer mismatch".into())); }
+    let kw_type = if let Some(w) = k_norm_w {
+        require_contiguous(w, "k_norm_w")?;
+        if w.numel() != d { return Err(Error::Config("k_norm_w numel != idx_dim".into())); }
+        ggml_norm_weight_type(w.dtype(), "nn::ggml_qsa_scatter_and_pool_norm k_norm_w")?
+    } else { GgmlType::F32 };
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_qsa_scatter_and_pool_norm(
+            cuda.resolve_va(k_raw)?, cuda.resolve_va(d_pos)?, k_norm_w.map(|w| cuda.resolve_va(w)).transpose()?,
+            kw_type.as_raw(), eps, add_one, cuda.resolve_va(key_cache)?, cuda.resolve_va(new_pool_scratch)?,
+            cuda.resolve_va(new_pool_ids_out)?, cuda.resolve_va(new_pool_pos4_out)?,
+            to_i32(m, "m")?, to_i32(d, "idx_dim")?, to_i32(kpool, "kpool")?, to_i32(kv_cap, "kv_capacity")?, cuda.compute_stream(),
+        );
+    }
+    let _ = kw_type;
+    let (kr, positions) = (ctx.engine().read_tensor_f32_cpu(k_raw)?, read_i32_vec_cpu(ctx, d_pos, m)?);
+    let kw = k_norm_w.map(|w| ctx.engine().read_tensor_f32_cpu(w)).transpose()?;
+    let mut kc = ctx.engine().read_tensor_f32_cpu(key_cache)?;
+    for (t, &pos) in positions.iter().enumerate() {
+        if pos >= 0 && (pos as usize) < kv_cap {
+            kc[pos as usize * d..(pos as usize + 1) * d].copy_from_slice(&kr[t * d..(t + 1) * d]);
+        }
+    }
+    let (mut scratch, mut ids, mut pos4) = (vec![0.0_f32; new_pool_scratch.numel()], vec![-1i32; new_pool_ids_out.numel()], vec![0i32; new_pool_pos4_out.numel()]);
+    let inv_kp = 1.0_f32 / kpool as f32;
+    for (t, &pos) in positions.iter().enumerate() {
+        if pos >= 0 && (pos as usize) < kv_cap && (pos as usize + 1).is_multiple_of(kpool) {
+            let (p, start) = (pos as usize / kpool, (pos as usize / kpool) * kpool);
+            ids[t] = p as i32;
+            for a in 0..4 { pos4[a * m + t] = start as i32; }
+            let mut sum_sq = 0.0_f32;
+            for c in 0..d {
+                let mv = (0..kpool).map(|j| kc[(start + j) * d + c]).sum::<f32>() * inv_kp;
+                scratch[t * d + c] = mv;
+                sum_sq = mv.mul_add(mv, sum_sq);
+            }
+            let inv_rms = 1.0_f32 / (sum_sq / d as f32 + eps).sqrt();
+            for c in 0..d {
+                let w = kw.as_deref().map_or(1.0_f32, |w| if add_one { w[c] + 1.0 } else { w[c] });
+                scratch[t * d + c] *= inv_rms * w;
+            }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(key_cache, &kc)?;
+    ctx.engine().write_tensor_f32_cpu(new_pool_scratch, &scratch)?;
+    write_i32_vec_cpu(ctx, new_pool_ids_out, &ids)?;
+    write_i32_vec_cpu(ctx, new_pool_pos4_out, &pos4)
+}
+
+/// Scatter rotated new pooled QSA keys into `pooled_keys`.
+pub fn ggml_qsa_scatter_pooled(
+    ctx: &StepCtx, new_pool_scratch: &Tensor, new_pool_ids: &Tensor, pooled_keys: &mut Tensor,
+) -> Result<()> {
+    for (t, n) in [(new_pool_scratch, "new_pool_scratch"), (new_pool_ids, "new_pool_ids"), (pooled_keys, "pooled_keys")] { require_contiguous(t, n)?; }
+    if new_pool_scratch.dtype() != DType::F32 || new_pool_ids.dtype() != DType::I32 || pooled_keys.dtype() != DType::F32 || pooled_keys.ndim() != 2 {
+        return Err(Error::Config("nn::ggml_qsa_scatter_pooled invalid dtypes/dims".into()));
+    }
+    let (max_pools, d) = (pooled_keys.dim(0)?, pooled_keys.dim(1)?);
+    let m = if d > 0 && new_pool_scratch.numel().is_multiple_of(d) { new_pool_scratch.numel() / d } else { 0 };
+    if max_pools == 0 || m == 0 || new_pool_ids.numel() < m { return Err(Error::Config("nn::ggml_qsa_scatter_pooled shape mismatch".into())); }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_qsa_scatter_pooled(
+            cuda.resolve_va(new_pool_scratch)?, cuda.resolve_va(new_pool_ids)?, cuda.resolve_va(pooled_keys)?,
+            to_i32(m, "m")?, to_i32(d, "idx_dim")?, to_i32(max_pools, "max_pools")?, cuda.compute_stream(),
+        );
+    }
+    let (src, ids) = (ctx.engine().read_tensor_f32_cpu(new_pool_scratch)?, read_i32_vec_cpu(ctx, new_pool_ids, m)?);
+    let mut dst = ctx.engine().read_tensor_f32_cpu(pooled_keys)?;
+    for (t, &p) in ids.iter().enumerate() {
+        if p >= 0 && (p as usize) < max_pools { dst[p as usize * d..(p as usize + 1) * d].copy_from_slice(&src[t * d..(t + 1) * d]); }
+    }
+    ctx.engine().write_tensor_f32_cpu(pooled_keys, &dst)
+}
+
+/// Vendored `lightning-indexer` (with exact IEEE fallback) + causal pool mask (`p >= (pos+1)/kpool` -> `-inf`).
+pub fn ggml_lightning_indexer(
+    ctx: &StepCtx, q: &Tensor, k_pooled: &Tensor, d_pos: &Tensor, scores_out: &mut Tensor, kpool: usize,
+) -> Result<()> {
+    for (t, n) in [(q, "q"), (k_pooled, "k_pooled"), (d_pos, "d_pos"), (scores_out, "scores_out")] { require_contiguous(t, n)?; }
+    if q.dtype() != DType::F32 || k_pooled.dtype() != DType::F32 || d_pos.dtype() != DType::I32
+        || scores_out.dtype() != DType::F32 || q.ndim() != 3 || k_pooled.ndim() != 2 || kpool == 0
+    { return Err(Error::Config("nn::ggml_lightning_indexer invalid dtypes/dims".into())); }
+    let ((nt, nh, d), np) = ((q.dim(0)?, q.dim(1)?, q.dim(2)?), k_pooled.dim(0)?);
+    if nt == 0 || nh == 0 || d == 0 || np == 0 || k_pooled.dim(1)? != d || d_pos.numel() < nt || scores_out.numel() < nt * np {
+        return Err(Error::Config("nn::ggml_lightning_indexer shape mismatch".into()));
+    }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_lightning_indexer(
+            cuda.resolve_va(q)?, cuda.resolve_va(k_pooled)?, cuda.resolve_va(d_pos)?, cuda.resolve_va(scores_out)?,
+            to_i32(nt, "n_tokens")?, to_i32(nh, "n_idx_heads")?, to_i32(d, "idx_dim")?,
+            to_i32(np, "n_pools")?, to_i32(kpool, "kpool")?, cuda.compute_stream(),
+        );
+    }
+    let (qv, kv, positions) = (ctx.engine().read_tensor_f32_cpu(q)?, ctx.engine().read_tensor_f32_cpu(k_pooled)?, read_i32_vec_cpu(ctx, d_pos, nt)?);
+    let inv_sd = 1.0_f32 / (d as f32).sqrt();
+    let mut out = vec![f32::NEG_INFINITY; scores_out.numel()];
+    for (t, &pos) in positions.iter().enumerate() {
+        let vis = if pos >= 0 { (pos as usize + 1) / kpool } else { 0 };
+        for p in 0..np.min(vis) {
+            let kp = &kv[p * d..(p + 1) * d];
+            let mut acc = 0.0_f32;
+            for h in 0..nh {
+                let qh = &qv[(t * nh + h) * d..(t * nh + h + 1) * d];
+                let dot = qh.iter().zip(kp).fold(0.0_f32, |s, (&a, &b)| a.mul_add(b, s));
+                if dot > 0.0 { acc = dot.mul_add(inv_sd, acc); }
+            }
+            out[t * np + p] = acc;
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(scores_out, &out)
+}
+
+/// Build QSA attention mask (`Fp16`/`Bf16`/`F32`) from top-k pool IDs + exact upstream tail `n_tail = (pos + 1) % kpool`.
+pub fn ggml_qsa_build_mask_from_topk(
+    ctx: &StepCtx, top_k_ids: &Tensor, scores: &Tensor, d_pos: &Tensor,
+    mask_out: &mut Tensor, n_top_pool: usize, kpool: usize,
+) -> Result<()> {
+    for (t, n) in [(top_k_ids, "top_k_ids"), (scores, "scores"), (d_pos, "d_pos"), (mask_out, "mask_out")] { require_contiguous(t, n)?; }
+    let mask_type = ggml_norm_weight_type(mask_out.dtype(), "nn::ggml_qsa_build_mask_from_topk mask_out")?;
+    if top_k_ids.dtype() != DType::I32 || scores.dtype() != DType::F32 || d_pos.dtype() != DType::I32
+        || scores.ndim() != 2 || mask_out.ndim() < 2 || n_top_pool == 0 || kpool == 0
+    { return Err(Error::Config("nn::ggml_qsa_build_mask_from_topk invalid dtypes/dims".into())); }
+    let (m, np, kv_len) = (scores.dim(0)?, scores.dim(1)?, mask_out.dim(-1)?);
+    let tk_stride = if top_k_ids.ndim() >= 2 && top_k_ids.dim(0)? == m { top_k_ids.dim(1)? }
+        else if m == 1 && top_k_ids.ndim() == 1 { top_k_ids.dim(0)? }
+        else { return Err(Error::Config("top_k_ids shape mismatch".into())); };
+    if m == 0 || np == 0 || kv_len == 0 || tk_stride == 0 || d_pos.numel() < m || mask_out.numel() < m * kv_len {
+        return Err(Error::Config("nn::ggml_qsa_build_mask_from_topk buffer mismatch".into()));
+    }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ggml_qsa_build_mask_from_topk(
+            cuda.resolve_va(top_k_ids)?, cuda.resolve_va(scores)?, cuda.resolve_va(d_pos)?, cuda.resolve_va(mask_out)?,
+            mask_type.as_raw(), to_i32(m, "m")?, to_i32(np, "n_pools")?, to_i32(n_top_pool, "n_top_pool")?,
+            to_i32(tk_stride, "top_k_stride")?, to_i32(kpool, "kpool")?, to_i32(kv_len, "kv_len")?, cuda.compute_stream(),
+        );
+    }
+    let _ = mask_type;
+    let (ids, sc, positions) = (read_i32_vec_cpu(ctx, top_k_ids, m * tk_stride)?, ctx.engine().read_tensor_f32_cpu(scores)?, read_i32_vec_cpu(ctx, d_pos, m)?);
+    let n_take = n_top_pool.min(np).min(tk_stride);
+    let mut out = vec![f32::NEG_INFINITY; mask_out.numel()];
+    for (t, &pos) in positions.iter().enumerate() {
+        if pos < 0 { continue; }
+        let row = &mut out[t * kv_len..(t + 1) * kv_len];
+        for r in 0..n_take {
+            let p = ids[t * tk_stride + r];
+            if p >= 0 && (p as usize) < np && sc[t * np + p as usize] > f32::NEG_INFINITY {
+                for j in 0..kpool { if let Some(slot) = row.get_mut(p as usize * kpool + j) { *slot = 0.0; } }
+            }
+        }
+        for k in 0..((pos as usize + 1) % kpool) {
+            if let Some(slot) = row.get_mut(pos as usize - k) { *slot = 0.0; }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(mask_out, &out)
+}
+
 fn encode_kv_row_cpu(kv_type: GgmlType, src: &[f32], dst: &mut [u8]) {
     match kv_type {
         GgmlType::F16 => {
@@ -3379,5 +3759,92 @@ mod tests {
         let bad_ids = ctx.alloc([t, 1], DType::I32).unwrap();
         assert!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &bad_ids, e, n, k, t, top_k, 1, None).is_err());
         assert!(ggml_moe_mmq(&ctx, &w, GgmlType::Q4K, &x_bcast, &ids_topk, e, n, k, t, top_k, top_k, None).is_err());
+    }
+
+    #[test]
+    fn qwen4_hc_grouped_rms_norm_q8_1_pre_and_post_parity() {
+        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
+        let (nt, hc, d) = (2, 3, 4);
+        let x_d: Vec<f32> = (0..nt * hc * d).map(|i| (i as f32 - 11.0) * 0.25).collect();
+        let w_d: Vec<f32> = (0..hc * d).map(|i| 0.1 * i as f32).collect();
+        let (x, w) = (ctx.alloc([nt, hc, d], DType::F32).unwrap(), ctx.alloc([hc, d], DType::F32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&x, &x_d).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&w, &w_d).unwrap();
+        let (mut q8, mut norm) = (ctx.alloc([nt * GgmlType::q8_1_row_bytes(hc * d)], DType::U8).unwrap(), ctx.alloc([nt, hc, d], DType::F32).unwrap());
+        ggml_grouped_rms_norm_q8_1_into(&ctx, &x, Some(&w), 1e-6, true, Some(&mut q8), Some(&mut norm)).unwrap();
+        let gn = ctx.engine().read_tensor_f32_cpu(&norm).unwrap();
+        for t in 0..nt {
+            for s in 0..hc {
+                let b = (t * hc + s) * d;
+                let rms = (x_d[b..b + d].iter().map(|v| v * v).sum::<f32>() / d as f32 + 1e-6).sqrt();
+                for c in 0..d { assert!((gn[b + c] - x_d[b + c] / rms * (w_d[s * d + c] + 1.0)).abs() < 1e-5); }
+            }
+        }
+        let q8_raw = ctx.engine().download_tensor_bytes(&q8).unwrap();
+        assert!(q8_raw[GGML_BLOCK_Q8_1_BYTES..GgmlType::q8_1_row_bytes(hc * d)].iter().all(|&b| b == 0));
+
+        let g_d: Vec<f32> = (0..nt * hc * d).map(|i| (i as f32 - 8.0) * 0.3).collect();
+        let gate = ctx.alloc([nt, hc, d], DType::F32).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&gate, &g_d).unwrap();
+        let mixed = ggml_hc_pre_gated(&ctx, &norm, &gate, 1.0 / hc as f32).unwrap();
+        let gm = ctx.engine().read_tensor_f32_cpu(&mixed).unwrap();
+        for t in 0..nt {
+            for c in 0..d {
+                let want = (0..hc).map(|s| { let i = (t * hc + s) * d + c; gn[i] / (1.0 + (-g_d[i]).exp()) }).sum::<f32>() / hc as f32;
+                assert!((gm[t * d + c] - want).abs() < 1e-5);
+            }
+        }
+        let inj_d = [0.0_f32, 0.5, -0.5, 1.0, -1.0, 0.25];
+        let inj = ctx.alloc([nt, hc], DType::F32).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&inj, &inj_d).unwrap();
+        let (mut oop, mut inp) = (ctx.alloc([nt, hc, d], DType::F32).unwrap(), ctx.alloc([nt, hc, d], DType::F32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&inp, &x_d).unwrap();
+        ggml_hc_post_add_into(&ctx, &mixed, Some(&x), &inj, 2.0, &mut oop).unwrap();
+        ggml_hc_post_add_into(&ctx, &mixed, None, &inj, 2.0, &mut inp).unwrap();
+        let vo = ctx.engine().read_tensor_f32_cpu(&oop).unwrap();
+        assert_eq!(vo, ctx.engine().read_tensor_f32_cpu(&inp).unwrap());
+        for t in 0..nt { for s in 0..hc {
+            let p = 2.0 / (1.0 + (-inj_d[t * hc + s]).exp());
+            for c in 0..d { let i = (t * hc + s) * d + c; assert!((vo[i] - (x_d[i] + gm[t * d + c] * p)).abs() < 1e-5); }
+        }}
+    }
+
+    #[test]
+    fn qwen4_qsa_pool_norm_scatter_lightning_indexer_and_mask_tail_parity() {
+        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 4 << 20).unwrap();
+        let (m, d, kpool, kv_cap, np) = (8, 4, 4, 16, 4);
+        let (k_raw, mut d_pos, kw) = (ctx.alloc([m, d], DType::F32).unwrap(), ctx.alloc([m], DType::I32).unwrap(), ctx.alloc([d], DType::F32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&k_raw, &(0..m * d).map(|i| (i as f32 + 1.0) * 0.25).collect::<Vec<_>>()).unwrap();
+        write_i32_vec_cpu(&ctx, &mut d_pos, &(0..m as i32).collect::<Vec<_>>()).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&kw, &[1.0, 2.0, 1.5, 0.5]).unwrap();
+        let (mut kc, mut scratch, mut ids, mut pos4) = (ctx.alloc([kv_cap, d], DType::F32).unwrap(), ctx.alloc([m, d], DType::F32).unwrap(), ctx.alloc([m], DType::I32).unwrap(), ctx.alloc([4, m], DType::I32).unwrap());
+        ggml_qsa_scatter_and_pool_norm(&ctx, &k_raw, &d_pos, Some(&kw), 1e-6, false, &mut kc, &mut scratch, &mut ids, &mut pos4, kpool).unwrap();
+        assert_eq!(read_i32_vec_cpu(&ctx, &ids, m).unwrap(), vec![-1, -1, -1, 0, -1, -1, -1, 1]);
+        let gp4 = read_i32_vec_cpu(&ctx, &pos4, 4 * m).unwrap();
+        for a in 0..4 { assert_eq!((gp4[a * m + 3], gp4[a * m + 7]), (0, 4)); }
+        let mut pooled = ctx.alloc([np, d], DType::F32).unwrap();
+        ggml_qsa_scatter_pooled(&ctx, &scratch, &ids, &mut pooled).unwrap();
+
+        let (q, mut qp, mut scores) = (ctx.alloc([3, 2, d], DType::F32).unwrap(), ctx.alloc([3], DType::I32).unwrap(), ctx.alloc([3, np], DType::F32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&q, &vec![1.0_f32; 3 * 2 * d]).unwrap();
+        write_i32_vec_cpu(&ctx, &mut qp, &[2, 3, 7]).unwrap();
+        ggml_lightning_indexer(&ctx, &q, &pooled, &qp, &mut scores, kpool).unwrap();
+        let sc = ctx.engine().read_tensor_f32_cpu(&scores).unwrap();
+        assert!(sc[0..np].iter().all(|v| v.is_infinite() && v.is_sign_negative()));
+        assert!(sc[np].is_finite() && sc[np + 1].is_infinite());
+        assert!(sc[2 * np].is_finite() && sc[2 * np + 1].is_finite() && sc[2 * np + 2].is_infinite());
+
+        let (m_sc, mut tk_full, mut tk_narrow, mut mp) = (ctx.alloc([2, np], DType::F32).unwrap(), ctx.alloc([2, np], DType::I32).unwrap(), ctx.alloc([2, 1], DType::I32).unwrap(), ctx.alloc([2], DType::I32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&m_sc, &[5.0, 1.0, f32::NEG_INFINITY, f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY]).unwrap();
+        write_i32_vec_cpu(&ctx, &mut tk_full, &[0, 1, 2, 3, 0, 1, 2, 3]).unwrap();
+        write_i32_vec_cpu(&ctx, &mut tk_narrow, &[0, 0]).unwrap();
+        write_i32_vec_cpu(&ctx, &mut mp, &[7, 5]).unwrap(); // pos=7 -> (7+1)%4==0 => n_tail==0; pos=5 -> n_tail==2
+        for (tk, dt) in [(&tk_full, DType::Fp16), (&tk_full, DType::Bf16), (&tk_narrow, DType::F32)] {
+            let mut mask = ctx.alloc([2, 12], dt).unwrap();
+            ggml_qsa_build_mask_from_topk(&ctx, tk, &m_sc, &mp, &mut mask, 1, kpool).unwrap();
+            let mv = ctx.engine().read_tensor_f32_cpu(&mask).unwrap();
+            for (k, &v) in mv[..12].iter().enumerate() { assert_eq!(v == 0.0, k < 4, "dt={dt} tok0 k={k}"); }
+            for (k, &v) in mv[12..24].iter().enumerate() { assert_eq!(v == 0.0, k < 6, "dt={dt} tok1 k={k}"); }
+        }
     }
 }
