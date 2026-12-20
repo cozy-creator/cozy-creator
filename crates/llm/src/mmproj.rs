@@ -5,6 +5,7 @@
 //! the output atomically under `<root>/mmproj-cache/<header_sha256_hex>_<component>.gguf`.
 //!
 //! Supported vision encoders:
+//! - **Gemma 4 vision** (gemma4v) with RGB patch projection and clipped linears.
 //! - **Qwen3-VL / Qwen3.5 (`qwen3vl_merger`)**: `Qwen3VLForConditionalGeneration`,
 //!   `Qwen3VLMoeForConditionalGeneration`, `Qwen3_5ForConditionalGeneration`,
 //!   `Qwen3_5MoeForConditionalGeneration`, and `OpenJevModel` (including 5D temporal-patch
@@ -322,6 +323,8 @@ pub enum VisionProjectorKind {
     Qwen3VlMerger,
     /// Mistral3 / Pixtral (`clip.projector_type = "pixtral"`).
     Pixtral,
+    /// Gemma 4 vision tower (separate from its audio encoder).
+    Gemma4V,
 }
 
 impl VisionProjectorKind {
@@ -329,6 +332,7 @@ impl VisionProjectorKind {
         match self {
             Self::Qwen3VlMerger => "qwen3vl_merger",
             Self::Pixtral => "pixtral",
+            Self::Gemma4V => "gemma4v",
         }
     }
 }
@@ -361,6 +365,8 @@ impl MmprojTargetDtype {
 pub enum TensorTransform {
     /// Copy/convert all elements directly.
     Direct,
+    /// Gemma4V patch projection from flattened HWC rows to OIHW convolution weights.
+    PatchRgbToPlanar,
     /// Slice temporal index `t` (`0` or `1`) along axis 2 of a 5D `[out, in, 2, kh, kw]`
     /// `patch_embed.proj.weight` tensor into 4D `[out, in, kh, kw]`.
     TemporalSplit { temporal_index: usize },
@@ -426,6 +432,19 @@ pub fn detect_vision_projector(component: &Component) -> Option<VisionProjectorK
         .and_then(Json::as_object)?;
 
     let arch_hint = architecture_hint(component, vision_cfg);
+
+    if matches!(
+        arch_hint.as_deref(),
+        Some("Gemma4ForConditionalGeneration" | "gemma4" | "gemma4_vision")
+    ) && has_any_tensor(component, &[
+        "model.vision_tower.patch_embedder.input_proj.weight",
+        "vision_tower.patch_embedder.input_proj.weight",
+    ]) && has_any_tensor(component, &[
+        "model.embed_vision.embedding_projection.weight",
+        "embed_vision.embedding_projection.weight",
+    ]) {
+        return Some(VisionProjectorKind::Gemma4V);
+    }
 
     let has_qwen_patch = has_any_tensor(
         component,
@@ -1455,6 +1474,7 @@ pub fn build_mmproj_plan(ck: &Checkpoint, component_name: Option<&str>) -> Resul
     match projector_kind {
         VisionProjectorKind::Qwen3VlMerger => build_qwen3vl_plan(component, preproc.as_ref()),
         VisionProjectorKind::Pixtral => build_pixtral_plan(component, preproc.as_ref()),
+        VisionProjectorKind::Gemma4V => build_gemma4v_plan(component, preproc.as_ref()),
     }
 }
 
@@ -1938,6 +1958,179 @@ fn build_qwen3vl_plan(
         kv,
         tensors: specs,
         total_data_bytes: data_offset,
+    })
+}
+
+/// Vision only, following llama.cpp b13235 conversion/gemma.py::Gemma4VisionAudioModel.
+/// The E2B checkpoint also contains an independent audio tower. Do not advertise
+/// audio to libmtmd or include those parameters in the image projector.
+fn build_gemma4v_plan(
+    component: &Component,
+    preproc: Option<&serde_json::Map<String, Json>>,
+) -> Result<MmprojPlan> {
+    let vision = component.config.get("vision_config")
+        .and_then(Json::as_object)
+        .ok_or_else(|| MmprojError::Metadata("Gemma4V missing vision_config".into()))?;
+    let hidden = req_u32(vision, &["hidden_size"])?;
+    let ff = req_u32(vision, &["intermediate_size"])?;
+    let blocks = req_u32(vision, &["num_hidden_layers"])?;
+    let heads = req_u32(vision, &["num_attention_heads"])?;
+    let patch = req_u32(vision, &["patch_size"])?;
+    let positions = req_u32(vision, &["position_embedding_size"])?;
+    let projected = component.config.get("text_config")
+        .and_then(Json::as_object)
+        .and_then(|cfg| opt_u32(cfg, &["hidden_size"]))
+        .or_else(|| infer_text_hidden_from_gguf_kv(component))
+        .ok_or_else(|| MmprojError::Metadata("Gemma4V missing text_config.hidden_size".into()))?;
+
+    // b13235 mtmd-model.cpp fixes the vision encoder's rope theta, head
+    // layout and activation. A unified Gemma4UV has a different patch layout.
+    if !hidden.is_multiple_of(heads)
+        || opt_u32(vision, &["head_dim"]).is_some_and(|d| d != hidden / heads)
+        || opt_u32(vision, &["num_key_value_heads"]).is_some_and(|n| n != heads)
+        || vision.get("hidden_activation").and_then(Json::as_str)
+            .is_some_and(|s| s != "gelu_pytorch_tanh")
+        || vision.get("rope_parameters").and_then(|r| r.get("rope_theta"))
+            .and_then(Json::as_f64).is_some_and(|theta| theta != 100.0)
+    {
+        return Err(MmprojError::Unsupported("unsupported Gemma4V attention or activation".into()));
+    }
+
+    let projection = VisionProjectorKind::Gemma4V;
+    let rgb = |key, fallback| GgufValue::Array {
+        elem_type: GgufScalarType::Float32,
+        values: extract_vec3_f32(preproc, key).unwrap_or(fallback)
+            .into_iter().map(GgufValue::Float32).collect(),
+    };
+    let kv = vec![
+        ("general.architecture".into(), GgufValue::String("clip".into())),
+        ("general.type".into(), GgufValue::String("mmproj".into())),
+        ("general.name".into(), GgufValue::String(resolve_model_name(component))),
+        ("general.file_type".into(), GgufValue::Uint32(LLAMA_FTYPE_MOSTLY_F16)),
+        ("clip.has_vision_encoder".into(), GgufValue::Bool(true)),
+        ("clip.vision.projector_type".into(), GgufValue::String(projection.gguf_projector_type().into())),
+        ("clip.use_gelu".into(), GgufValue::Bool(true)),
+        ("clip.vision.embedding_length".into(), GgufValue::Uint32(hidden)),
+        ("clip.vision.feed_forward_length".into(), GgufValue::Uint32(ff)),
+        ("clip.vision.block_count".into(), GgufValue::Uint32(blocks)),
+        ("clip.vision.attention.head_count".into(), GgufValue::Uint32(heads)),
+        ("clip.vision.projection_dim".into(), GgufValue::Uint32(projected)),
+        ("clip.vision.attention.layer_norm_epsilon".into(), GgufValue::Float32(
+            opt_f32(vision, &["layer_norm_eps", "rms_norm_eps"]).unwrap_or(1e-6),
+        )),
+        ("clip.vision.projector.scale_factor".into(), GgufValue::Uint32(
+            opt_u32(vision, &["pooling_kernel_size"]).unwrap_or(3),
+        )),
+        ("clip.vision.patch_size".into(), GgufValue::Uint32(patch)),
+        // Required placeholder used by the reference converter for variable-resolution inputs.
+        ("clip.vision.image_size".into(), GgufValue::Uint32(224)),
+        // gemma4v.cpp applies 2*x - 1 after decoding an RGB image into [0,1].
+        ("clip.vision.image_mean".into(), rgb("image_mean", [0.0; 3])),
+        ("clip.vision.image_std".into(), rgb("image_std", [1.0; 3])),
+    ];
+
+    let lookup: BTreeMap<&str, &Tensor> =
+        component.tensors.iter().map(|t| (t.key.as_str(), t)).collect();
+    let composed = component.assets.contains_key(crate::lora::COMPOSED_ADAPTER_GRAPH_ASSET);
+    let mut source = BTreeMap::new();
+    for t in &component.tensors {
+        if is_auxiliary_scale_key(&t.key)
+            || (composed && crate::lora::is_composed_adapter_factor_key(&t.key))
+        {
+            continue;
+        }
+        let alias = composed.then(|| crate::lora::strip_base_layer_alias_key(&t.key)).flatten();
+        let name = alias.as_deref().unwrap_or(&t.key);
+        let name = name.strip_prefix("model.").unwrap_or(name);
+        if name.starts_with("vision_tower.") || name.starts_with("embed_vision.") {
+            let name = name.replace(".linear.weight", ".weight");
+            if source.insert(name.clone(), t).is_some() {
+                return Err(MmprojError::Metadata(format!("duplicate Gemma4V tensor {name}")));
+            }
+        }
+    }
+    let clipped = vision.get("use_clipped_linears").and_then(Json::as_bool) == Some(true)
+        || source.keys().any(|key| key.ends_with(".input_max"));
+    let standardize = vision.get("standardize").and_then(Json::as_bool) == Some(true)
+        || source.contains_key("vision_tower.std_scale") || source.contains_key("vision_tower.std_bias");
+    let mut specs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut offset = 0;
+    let mut emit = |key: &str, name: &str, shape: &[u64], transform: TensorTransform| -> Result<()> {
+        let tensor = source.remove(key)
+            .ok_or_else(|| MmprojError::Metadata(format!("missing Gemma4V tensor {key}")))?;
+        // HF clamp parameters are rank-zero. GGUF requires one-element vectors.
+        if tensor.shape != shape && !(shape == [1] && tensor.shape.is_empty()) {
+            return Err(MmprojError::Metadata(format!(
+                "Gemma4V {key} has shape {:?}, expected {shape:?}", tensor.shape
+            )));
+        }
+        let ne: Vec<u64> = match transform {
+            TensorTransform::PatchRgbToPlanar => vec![patch.into(), patch.into(), 3, hidden.into()],
+            _ => shape.iter().rev().copied().collect(),
+        };
+        let dtype = target_dtype_for_mmproj_tensor(name, ne.len());
+        push_tensor_spec(
+            &mut specs, &mut seen, &mut offset, name.into(), tensor.key.clone(),
+            find_companion_scale_key(tensor, &lookup), ne, dtype, transform,
+        )
+    };
+    let h = u64::from(hidden);
+    let f = u64::from(ff);
+    let d = u64::from(hidden / heads);
+    let pixels = u64::from(patch).pow(2).checked_mul(3)
+        .ok_or_else(|| MmprojError::Metadata("Gemma4V patch dimensions overflow".into()))?;
+    use TensorTransform::Direct;
+    emit("vision_tower.patch_embedder.input_proj.weight", "v.patch_embd.weight",
+        &[h, pixels], TensorTransform::PatchRgbToPlanar)?;
+    emit("vision_tower.patch_embedder.position_embedding_table", "v.position_embd.weight",
+        &[2, positions.into(), h], Direct)?;
+    emit("embed_vision.embedding_projection.weight", "mm.input_projection.weight",
+        &[projected.into(), h], Direct)?;
+    if standardize {
+        emit("vision_tower.std_bias", "v.std_bias", &[h], Direct)?;
+        emit("vision_tower.std_scale", "v.std_scale", &[h], Direct)?;
+    }
+    for layer in 0..blocks {
+        let prefix = format!("vision_tower.encoder.layers.{layer}");
+        let target = format!("v.blk.{layer}");
+        for (hf, gguf, dim) in [
+            ("input_layernorm", "ln1", h),
+            ("pre_feedforward_layernorm", "ln2", h),
+            ("post_attention_layernorm", "attn_post_norm", h),
+            ("post_feedforward_layernorm", "ffn_post_norm", h),
+            ("self_attn.q_norm", "attn_q_norm", d),
+            ("self_attn.k_norm", "attn_k_norm", d),
+        ] {
+            emit(&format!("{prefix}.{hf}.weight"), &format!("{target}.{gguf}.weight"), &[dim], Direct)?;
+        }
+        // Gemma4 uses NEOX rotary order directly, with no Pixtral Q/K permutation.
+        for (hf, gguf, shape) in [
+            ("self_attn.q_proj", "attn_q", [h, h]),
+            ("self_attn.k_proj", "attn_k", [h, h]),
+            ("self_attn.v_proj", "attn_v", [h, h]),
+            ("self_attn.o_proj", "attn_out", [h, h]),
+            ("mlp.gate_proj", "ffn_gate", [f, h]),
+            ("mlp.up_proj", "ffn_up", [f, h]),
+            ("mlp.down_proj", "ffn_down", [h, f]),
+        ] {
+            emit(&format!("{prefix}.{hf}.weight"), &format!("{target}.{gguf}.weight"), &shape, Direct)?;
+            if clipped {
+                for bound in ["input_min", "input_max", "output_min", "output_max"] {
+                    emit(&format!("{prefix}.{hf}.{bound}"), &format!("{target}.{gguf}.{bound}"), &[1], Direct)?;
+                }
+            }
+        }
+    }
+    if let Some(key) = source.keys().next() {
+        return Err(MmprojError::Unsupported(format!("unmapped Gemma4V tensor {key}")));
+    }
+    Ok(MmprojPlan {
+        component_name: component.name.clone(),
+        projector_kind: projection,
+        kv,
+        tensors: specs,
+        total_data_bytes: offset,
     })
 }
 
@@ -2971,7 +3164,7 @@ fn encode_tensor_into(
             }
             return Ok(());
         }
-        TensorTransform::Direct | TensorTransform::PermuteQk { .. } => {}
+        TensorTransform::Direct | TensorTransform::PermuteQk { .. } | TensorTransform::PatchRgbToPlanar => {}
     }
 
     // Fast path for direct F32/F16 plain tensors requiring no conversion, permutation, or LoRA baking.
@@ -3013,6 +3206,23 @@ fn encode_tensor_into(
                     spec.source_key, spec.gguf_name
                 ))
             })?;
+    }
+    if matches!(spec.transform, TensorTransform::PatchRgbToPlanar) {
+        // Apply the permutation after scaling and LoRA, which use the source row layout.
+        let width = usize::try_from(tensor.shape[1])
+            .map_err(|_| MmprojError::Metadata("Gemma4V patch row overflow".into()))?;
+        if width == 0 || !width.is_multiple_of(3) || !floats.len().is_multiple_of(width) {
+            return Err(MmprojError::Metadata("invalid Gemma4V patch rows".into()));
+        }
+        let mut row = vec![0.0; width];
+        for patch in floats.chunks_exact_mut(width) {
+            for (i, rgb) in patch.chunks_exact(3).enumerate() {
+                for channel in 0..3 {
+                    row[channel * (width / 3) + i] = rgb[channel];
+                }
+            }
+            patch.copy_from_slice(&row);
+        }
     }
     write_f32_slice_as_target(&floats, spec.target_dtype, out);
 
@@ -4026,6 +4236,136 @@ mod tests {
                 values: vec![GgufValue::Bool(false), GgufValue::Bool(false)],
             })
         );
+    }
+
+    // Same source names and tensor ranks as google/gemma-4-E2B-it, reduced to
+    // one layer for a real TensorFS-to-GGUF round trip without a model download.
+    fn gemma4v_fixture() -> (ChunkBuilder, Config) {
+        let mut cb = ChunkBuilder::new();
+        let mut config = Config::new();
+        config.insert("architectures".into(), serde_json::json!(["Gemma4ForConditionalGeneration"]));
+        config.insert("text_config".into(), serde_json::json!({ "hidden_size": 6 }));
+        config.insert("vision_config".into(), serde_json::json!({
+            "model_type": "gemma4_vision",
+            "hidden_size": 4,
+            "intermediate_size": 8,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 1,
+            "head_dim": 4,
+            "patch_size": 2,
+            "position_embedding_size": 8,
+            "use_clipped_linears": true,
+            "pooling_kernel_size": 3,
+        }));
+        let patch: Vec<f32> = (0..48).map(|n| n as f32).collect();
+        cb.push_bf16("model.vision_tower.patch_embedder.input_proj.weight", vec![4, 12], &patch);
+        cb.push_bf16("model.vision_tower.patch_embedder.position_embedding_table", vec![2, 8, 4], &[1.0; 64]);
+        cb.push_bf16("model.embed_vision.embedding_projection.weight", vec![6, 4], &[2.0; 24]);
+        cb.push_bf16("model.embed_audio.embedding_projection.weight", vec![6, 4], &[3.0; 24]);
+        cb.push_bf16("model.audio_tower.audio_projection.weight", vec![4, 4], &[4.0; 16]);
+        cb.push_bf16("model.language_model.embed_tokens.weight", vec![2, 6], &[5.0; 12]);
+        let prefix = "model.vision_tower.encoder.layers.0";
+        for name in [
+            "input_layernorm", "pre_feedforward_layernorm", "post_attention_layernorm",
+            "post_feedforward_layernorm", "self_attn.q_norm", "self_attn.k_norm",
+        ] {
+            cb.push_bf16(&format!("{prefix}.{name}.weight"), vec![4], &[1.0; 4]);
+        }
+        for name in [
+            "self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj",
+            "mlp.up_proj", "mlp.gate_proj", "mlp.down_proj",
+        ] {
+            let shape = match name {
+                "mlp.down_proj" => vec![4, 8],
+                "mlp.up_proj" | "mlp.gate_proj" => vec![8, 4],
+                _ => vec![4, 4],
+            };
+            let values: Vec<f32> = (0..shape[0] * shape[1]).map(|v| v as f32).collect();
+            cb.push_bf16(&format!("{prefix}.{name}.linear.weight"), shape, &values);
+            for (bound, val) in [
+                ("input_min", -2.0), ("input_max", 3.0), ("output_min", -4.0), ("output_max", 5.0),
+            ] {
+                cb.push_bf16(&format!("{prefix}.{name}.{bound}"), vec![], &[val]);
+            }
+        }
+        (cb, config)
+    }
+
+    #[test]
+    fn gemma4v_synthesizes_planar_rgb_patches_position_tables_and_clamp_scalars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path()).unwrap();
+        let (cb, config) = gemma4v_fixture();
+        let component = Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "5", "Gemma4ForConditionalGeneration"),
+            config,
+            tensors: cb.tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(
+            vec![store.put_bytes(&cb.buf).unwrap()], None, vec![component], BTreeMap::new(),
+        ).unwrap();
+        let key = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&key).unwrap();
+        assert!(checkpoint_has_vision_encoder(&ck, Some("model")));
+        let root = tempfile::tempdir().unwrap();
+        let result = ensure_cached_mmproj(&ck, Some("model"), root.path()).unwrap();
+        assert_eq!(result.projector_kind, VisionProjectorKind::Gemma4V);
+        assert!(!result.cache_hit);
+        let gguf = parse_gguf_v3(&fs::read(&result.path).unwrap());
+        assert_eq!(gguf.kv["clip.vision.projector_type"], GgufValue::String("gemma4v".into()));
+        assert_eq!(gguf.kv["clip.vision.projection_dim"], GgufValue::Uint32(6));
+        assert_eq!(gguf.kv["clip.vision.image_size"], GgufValue::Uint32(224));
+        assert_eq!(gguf.kv["clip.vision.projector.scale_factor"], GgufValue::Uint32(3));
+        assert_eq!(gguf.kv["clip.vision.attention.layer_norm_epsilon"], GgufValue::Float32(1e-6));
+        assert!(!gguf.kv.contains_key("clip.has_audio_encoder"));
+        assert_eq!(gguf.tensors.len(), 44);
+        assert_eq!(gguf.tensors["mm.input_projection.weight"].ne, [4, 6]);
+        assert_eq!(gguf.tensors["v.blk.0.ffn_down.weight"].ne, [8, 4]);
+        let pos = &gguf.tensors["v.position_embd.weight"];
+        assert_eq!(pos.ne, [4, 8, 2]);
+        assert_eq!(pos.ggml_type, GGML_TYPE_F32);
+        let clamp = &gguf.tensors["v.blk.0.attn_out.output_min"];
+        assert_eq!(clamp.ggml_type, GGML_TYPE_F32);
+        assert_eq!(clamp.ne, [1]);
+        assert_eq!(clamp.bytes, (-4.0_f32).to_le_bytes());
+        let patch = &gguf.tensors["v.patch_embd.weight"];
+        assert_eq!(patch.ne, [2, 2, 3, 4]);
+        assert_eq!(patch.ggml_type, GGML_TYPE_F16);
+        let unpack = |t: &ParsedTensor| t.bytes.as_chunks::<2>().0.iter()
+            .map(|v| f16_to_f32(u16::from_le_bytes(*v))).collect::<Vec<_>>();
+        let pixels = unpack(patch);
+        for (index, row) in pixels.chunks_exact(12).enumerate() {
+            let reference = [0, 3, 6, 9, 1, 4, 7, 10, 2, 5, 8, 11]
+                .map(|i| (12 * index + i) as f32);
+            assert_eq!(row, reference);
+        }
+        let q = unpack(&gguf.tensors["v.blk.0.attn_q.weight"]);
+        assert_eq!(q, (0..16).map(|i| i as f32).collect::<Vec<_>>());
+        assert!(ensure_cached_mmproj(&ck, Some("model"), root.path()).unwrap().cache_hit);
+    }
+
+    #[test]
+    fn gemma4v_rejects_incomplete_or_inconsistent_towers_and_excludes_unified() {
+        let (cb, config) = gemma4v_fixture();
+        let mut component = Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "5", "Gemma4ForConditionalGeneration"),
+            config,
+            tensors: cb.tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        assert!(build_gemma4v_plan(&component, None).is_ok());
+        component.tensors[0].shape = vec![4, 13];
+        assert!(build_gemma4v_plan(&component, None).unwrap_err().to_string().contains("shape"));
+        component.tensors[0].shape = vec![4, 12];
+        component.tensors.retain(|t| !t.key.ends_with("q_proj.output_max"));
+        assert!(build_gemma4v_plan(&component, None).unwrap_err().to_string().contains("q_proj.output_max"));
+        component.config.insert("architectures".into(), serde_json::json!(["Gemma4UnifiedForConditionalGeneration"]));
+        assert_eq!(detect_vision_projector(&component), None);
     }
 
     #[test]
