@@ -325,9 +325,6 @@ const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "snapback", reason: "The `snapback` option is retired on Ideogram 4.6; use `<edit:name>` in your prompt to edit an image in place with automatic detail preservation." },
 ];
 
-/// Exact verbatim `text_to_image_brief` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
-const IDEOGRAM46_MAGIC_PROMPT_T2I_BRIEF_SYSTEM: &str = "You receive short prompts and expand them into structured image-generation briefs. Output raw JSON only — no fences, no preamble:\n\n{\n  \"aspect_ratio\": \"<W:H>\",\n  \"prompt\": \"<YAML-style structured brief, multi-line string>\"\n}\n\n`aspect_ratio` uses colon notation (`1:1`, `16:9`, `9:16`, `4:5`, `3:2`, etc.); never `\"auto\"`. The `prompt` value is one YAML-style string with these sections in order, joined by `\\n`:\n\n```\nmedium: <photograph | illustration | 3D render | graphic design>\nscene: <one sentence — setting, atmosphere, mood>\nelements:\n  - <subject 1 with key modifiers>\n  - <subject 2 ...>\ntext:\n  - text: '<exact characters>'\n    position: '<placement>'\ndescription: <prose visual treatment — composition, palette, lighting, materials>\n```\n\n`scene`, `elements`, `position` and `description` are always English; only `text:` entry strings follow the brief's language and script. Use `text: []` only when the scene genuinely has none.";
-
 /// Exact verbatim `text_to_image_caption` system prompt from Ideogram 4.6 `magic_prompt_lora/system_prompts.json`.
 const IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM: &str = concat!(
     "You are a v4 JSON composer for image generation. Given a brief and an aspect ratio, emit a single bare minified JSON object with these top-level fields in this order:\n",
@@ -388,7 +385,8 @@ pub const SPEC: ModelSpec = ModelSpec {
             t2i_slots: &["text_encoder"],
             i2i_slots: &["text_encoder"],
             lora_slot: Some("magic_prompt_lora"),
-            t2i_brief_system: Some(IDEOGRAM46_MAGIC_PROMPT_T2I_BRIEF_SYSTEM),
+            // Single-call 0.28 parity: invoke `text_to_image_caption` directly without a separate
+            // stage-1 brief call (avoids doubling T2I latency and stage-1 malformed-JSON failures).
             system_t2i: NativeSystemPrompt::Static(IDEOGRAM46_MAGIC_PROMPT_T2I_CAPTION_SYSTEM),
             system_i2i: NativeSystemPrompt::Static(IDEOGRAM46_MAGIC_PROMPT_I2I_SYSTEM),
             user_t2i: NativeUserFormat::Template {

@@ -25,9 +25,11 @@ use crate::config::{
     HY_NOMAS_EXPECTED_DIT_TENSORS, HY_NOMAS_EXPECTED_PIXELUMM_TENSORS, HY_NOMAS_FLOW_SHIFT,
     HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION,
     HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HyNomasActionSpan,
-    HyNomasConfig, HyNomasModel, HyNomasPromptSpec, build_hy_nomas_step_tape,
-    hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
-    looks_like_hy_nomas_component,
+    HyNomasConfig, HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest,
+    build_hy_nomas_step_tape, estimate_hy_nomas_memory_breakdown,
+    estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_distilled_sigmas,
+    hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, hy_nomas_persistent_kv_gpu_bytes,
+    hy_nomas_persistent_kv_host_bytes, looks_like_hy_nomas_component, plan_hy_nomas_kv_admission,
 };
 use crate::dcae_v::{DcaeV, DcaeVConfig, DcaeVTileConfig};
 use crate::dit::{HyNomasDiT, HyNomasForwardInput};
@@ -1255,11 +1257,16 @@ fn hy_nomas_default_video_activation_estimate_fits_16gib_vmm_budget() {
         other => panic!("expected DynamicBound::KvGrowthBound, got {other:?}"),
     }
 
-    // 2. Default 1280x704x120 stays near ~1.4-2.5 GiB (not ~17.5+ GiB) and fits 16 GiB VmmBudget.
+    // 2. Default 1280x704x120 separates 1-layer scratch (~1.35 GiB, NOT 17.5 GiB) from the
+    //    honest persistent 54-layer BF16 Float KV cache (18*22*40*16*128*4*54 = 7,007,109,120 B =
+    //    6.526 GiB), totaling ~7.88 GiB and fitting 16 GiB VmmBudget with honest stream headroom.
+    let expected_54_layer_bf16_kv: u64 = 18 * 22 * 40 * 16 * 128 * 4 * 54;
+    assert_eq!(expected_54_layer_bf16_kv, 7_007_109_120);
     let act_bytes = model.estimate_activation_bytes(&geom);
     assert!(
-        act_bytes >= gib && act_bytes <= 2560 * 1024 * 1024,
-        "default 1280x704x120 estimate ({act_bytes} B = {:.3} GiB) must stay near ~1.4-2.5 GiB",
+        act_bytes >= expected_54_layer_bf16_kv + gib
+            && act_bytes <= expected_54_layer_bf16_kv + 2560 * 1024 * 1024,
+        "default 1280x704x120 estimate ({act_bytes} B = {:.3} GiB) must equal ~1.35 GiB 1-layer scratch + 6.526 GiB 54-layer persistent Float KV",
         act_bytes as f64 / gib as f64
     );
     let weights = CheckpointResolver::synthetic_bf16(&model).unwrap();
@@ -1267,4 +1274,61 @@ fn hy_nomas_default_video_activation_estimate_fits_16gib_vmm_budget() {
     let budget = VmmBudget::new(cap_16gib, weights.pinned.aligned_bytes, act_bytes)
         .expect("default 1280x704x120 Hy-Nomas must fit 16 GiB VmmBudget");
     assert!(budget.stream_window_bytes >= max_block_bytes);
+}
+
+#[test]
+fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overlap_bf16_vs_int8() {
+    let gib = 1024u64 * 1024 * 1024;
+    let model = HyNomasModel::canonical();
+    let cfg = &model.config;
+
+    // Exact 54-layer BF16 Float KV: 18*22*40*16*128*4*54 = 7,007,109,120 B (~6.526 GiB).
+    let expected_float_kv: u64 = 18 * 22 * 40 * 16 * 128 * 4 * 54;
+    let expected_int8_host_kv: u64 = 2 * (18 * 22 * 40) * 16 * (128 + 4) * 54;
+    assert_eq!((expected_float_kv, expected_int8_host_kv), (7_007_109_120, 3_613_040_640));
+    assert_eq!(hy_nomas_persistent_kv_gpu_bytes(cfg, 1, 18, 704, 1280, 0, KvStorageDtype::Float, DType::Bf16), expected_float_kv);
+    assert_eq!(hy_nomas_persistent_kv_gpu_bytes(cfg, 1, 18, 704, 1280, 0, KvStorageDtype::Int8, DType::Bf16), 0);
+    assert_eq!(hy_nomas_persistent_kv_host_bytes(cfg, 1, 18, 704, 1280, 0, KvStorageDtype::Int8), expected_int8_host_kv);
+
+    // 1. Turn 0 (BF16 Float): 0 pre-denoise KV, full 6.526 GiB post-commit KV overlapping decode.
+    let turn0_float = HyNomasTurnMemoryRequest {
+        batch: 1, frames: HY_NOMAS_DEFAULT_FRAMES, height: HY_NOMAS_DEFAULT_HEIGHT, width: HY_NOMAS_DEFAULT_WIDTH,
+        text_tokens: 256, committed_history_frames: 0, retained_text_tokens: 0, commit_text_head_tokens: 0,
+        kv_storage: KvStorageDtype::Float, decoder: DecoderKind::PixelUmm, active_dtype: DType::Bf16, update_kv_cache: true,
+    };
+    let bd0 = estimate_hy_nomas_memory_breakdown(cfg, &turn0_float);
+    assert_eq!((bd0.persistent_kv_gpu_bytes, bd0.single_layer_kv_staging_bytes), (0, 0));
+    assert_eq!(bd0.post_commit_persistent_kv_gpu_bytes, expected_float_kv);
+    assert!(bd0.single_layer_scratch_bytes >= gib && bd0.single_layer_scratch_bytes <= 2 * gib);
+    assert_eq!(bd0.decode_overlap_peak_gpu_bytes, expected_float_kv + bd0.decoder_working_bytes);
+    assert_eq!(bd0.decode_offloaded_peak_gpu_bytes, bd0.decoder_working_bytes);
+
+    // 2. Subsequent turn (30 latent frames -> 18 retained): BF16 Float vs INT8 KV.
+    let turn1_float = HyNomasTurnMemoryRequest { committed_history_frames: 30, ..turn0_float };
+    let bd1_f = estimate_hy_nomas_memory_breakdown(cfg, &turn1_float);
+    assert_eq!(bd1_f.persistent_kv_gpu_bytes, expected_float_kv);
+    assert_eq!(bd1_f.denoise_peak_gpu_bytes, bd1_f.single_layer_scratch_bytes + expected_float_kv);
+    assert!(bd1_f.single_layer_scratch_bytes <= 2 * gib);
+
+    let bd1_i8 = estimate_hy_nomas_memory_breakdown(cfg, &HyNomasTurnMemoryRequest { kv_storage: KvStorageDtype::Int8, ..turn1_float });
+    let expected_1layer_hist: u64 = 18 * 22 * 40 * 16 * 128 * 4;
+    assert_eq!((bd1_i8.persistent_kv_gpu_bytes, bd1_i8.post_commit_persistent_kv_gpu_bytes), (0, 0));
+    assert_eq!((bd1_i8.persistent_kv_host_bytes, bd1_i8.single_layer_kv_staging_bytes), (expected_int8_host_kv, expected_1layer_hist));
+    assert!(bd1_i8.denoise_peak_gpu_bytes < 2 * gib && bd1_i8.decode_overlap_peak_gpu_bytes == bd1_i8.decoder_working_bytes);
+
+    // 3. Admission: 24 GiB keeps Float; 10 GiB offloads GPU KV before decode; 8 GiB -> INT8; 2 GiB -> OOM.
+    let (df, decf) = estimate_hy_nomas_resident_weight_floor_bytes(cfg, DecoderKind::PixelUmm, QuantLane::Int8ConvRot, true);
+    let a24 = plan_hy_nomas_kv_admission(cfg, &turn1_float, 24 * gib, df, decf).unwrap();
+    assert_eq!((a24.effective_storage, a24.downgraded_to_int8, a24.release_gpu_kv_before_decode), (KvStorageDtype::Float, false, false));
+    let a10 = plan_hy_nomas_kv_admission(cfg, &turn1_float, 10 * gib, df, decf).unwrap();
+    assert_eq!((a10.effective_storage, a10.downgraded_to_int8, a10.release_gpu_kv_before_decode), (KvStorageDtype::Float, false, true));
+    let a8 = plan_hy_nomas_kv_admission(cfg, &turn1_float, 8 * gib, df, decf).unwrap();
+    assert_eq!((a8.effective_storage, a8.downgraded_to_int8, a8.release_gpu_kv_before_decode), (KvStorageDtype::Int8, true, false));
+    assert!(plan_hy_nomas_kv_admission(cfg, &turn1_float, 2 * gib, df, decf).unwrap_err().is_oom());
+
+    let mut kv = HyNomasKvCache::new(KvCacheConfig::canonical(2, 2, 8), 1).unwrap();
+    let gen0 = kv.buffer_generation();
+    kv.set_storage(KvStorageDtype::Int8);
+    assert_eq!(kv.config().storage, KvStorageDtype::Int8);
+    assert!(kv.buffer_generation() > gen0);
 }

@@ -259,22 +259,22 @@ mod tests {
         let mm = models::minimax_h3_image::SPEC.prompting.native_rewriter.expect("minimax native_rewriter");
         assert_eq!((mm.top_k, mm.temperature, mm.top_p, mm.thinking), (Some(20), 1.0, Some(0.95), Some(true)));
         assert_eq!(mm.stop, &["<|im_end|>", "<|endoftext|>"]);
-        let NativeSystemPrompt::Static(mm_t2i) = mm.system_t2i else { panic!("minimax must not inherit Default system_t2i"); };
-        let NativeSystemPrompt::Static(mm_i2i) = mm.system_i2i else { panic!("minimax must not inherit Default system_i2i"); };
-        assert!(mm_t2i.contains("Reasoning effort is set to xhigh") && mm_t2i.contains("expanded_caption and aspect_ratio") && mm_t2i.contains("Content rules:"));
-        assert!(mm_i2i.contains("Reasoning effort is set to xhigh") && mm_i2i.contains("target_aspect_ratio") && mm_i2i.contains("<Picture 1>"));
-        assert!(matches!(mm.user_t2i, NativeUserFormat::Template { .. }));
-        assert!(matches!(mm.user_i2i, NativeUserFormat::ReferenceAspectRatiosPrefix { .. }));
+        // Empty static system delegates verbatim author prompts (`prompt/t2i/*`, `prompt/edit/*`)
+        // to the `minimaxai/minimax-h3-image-pe` checkpoint in `cozy-llama` (zero paraphrases).
+        assert_eq!(mm.system_t2i, NativeSystemPrompt::Static(""));
+        assert_eq!(mm.system_i2i, NativeSystemPrompt::Static(""));
+        assert_eq!(mm.user_t2i, NativeUserFormat::PlainDraft);
+        assert!(matches!(mm.user_i2i, NativeUserFormat::OptionalAspectPrefix { .. }));
 
         let ideo = models::ideogram_4_6::SPEC.prompting.native_rewriter.expect("ideogram native_rewriter");
         assert_eq!((ideo.top_k, ideo.temperature, ideo.top_p), (Some(20), 0.7, Some(0.8)));
         assert_eq!(ideo.stop, &["<|im_end|>", "<|endoftext|>"]);
-        let brief = ideo.t2i_brief_system.expect("ideogram-4-6 must declare stage-1 brief system prompt");
-        assert!(brief.contains("structured image-generation briefs") && brief.contains("medium: <photograph | illustration | 3D render | graphic design>"));
+        // Single-call 0.28 parity: no extra stage-1 brief LLM call.
+        assert!(ideo.t2i_brief_system.is_none());
         assert!(matches!(ideo.system_t2i, NativeSystemPrompt::Static(s) if s.contains("compositional_deconstruction")));
         let doc = models::ideogram_4_6::SPEC.to_package_manifest_json();
         let nr = &doc["prompting"]["image"]["default"]["native_rewriter"];
         assert_eq!(nr["top_k"], json!(20));
-        assert!(nr["t2i_brief_system"].as_str().is_some_and(|s| s.contains("aspect_ratio")));
+        assert!(nr.get("t2i_brief_system").is_none());
     }
 }
