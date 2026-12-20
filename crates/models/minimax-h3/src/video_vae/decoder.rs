@@ -9,9 +9,10 @@
 //!
 //! Strictly `#![forbid(unsafe_code)]`, using only `strassen::v1::*` primitives.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, InferenceProfile, QuantPolicy, QuantPreference};
 use strassen::ctx::StepCtx;
@@ -29,9 +30,9 @@ use tensorfs::format::Component;
 
 use crate::video_vae::tiling::{
     CLIP_LENGTH, DEFAULT_LATENT_CHANNELS, H3_VIDEO_LATENTS_MEAN, H3_VIDEO_LATENTS_STD,
-    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, SPATIAL_RATIO, TEMPORAL_RATIO, TILE_SIZE,
-    TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_tensors, denormalize_ncthw_to_rgb8_frames,
-    stitch_tiles, upload_tensor_matching_dtype,
+    H3SpatialDecodePlan, LatentStats, MIN_OVERLAP, PIXEL_MEAN, PIXEL_STD, SPATIAL_RATIO,
+    TEMPORAL_RATIO, TILE_SIZE, TOKEN_DROP, TemporalDecodePlan, TileGridPlan, blend_tensors,
+    denormalize_ncthw_to_rgb8_frames, stitch_tiles, upload_tensor_matching_dtype,
 };
 use crate::{MinimaxH3Error, Result};
 
@@ -874,6 +875,24 @@ pub fn select_h3_video_decode_tiling(
     }
 }
 
+/// Per-window timing accumulator populated during [`H3ViTDecoder`] streaming decode (`ev-025`).
+#[derive(Debug, Default, Clone, Copy)]
+struct H3TileDecodeTimings {
+    t_load_ms: f64,
+    t_blocks_ms: f64,
+    t_graph_ms: f64,
+    t_unpatch_ms: f64,
+    t_stitch_ms: f64,
+    graph_mode: &'static str,
+}
+
+/// D2H + mux push timing filled by the streaming RGB8 chunk consumer.
+#[derive(Debug, Default, Clone, Copy)]
+struct H3ChunkIoTimings {
+    t_d2h_ms: f64,
+    t_mux_push_ms: f64,
+}
+
 /// Fixed-VA persistent buffers and captured [`StepGraph`] cached across equal-geometry temporal
 /// windows inside [`H3ViTDecoder`].
 #[derive(Debug)]
@@ -896,6 +915,10 @@ struct H3VaeDecoderGraphState {
     /// temporal windows (eliminates per-window host zero-alloc, H2D upload, 28-way `cat`, and
     /// 206 MiB `full_hidden` temporary allocation).
     suffix_tiled: Tensor,
+    /// Single fixed-VA persistent temporal overlap buffer reused across streaming windows via
+    /// `copy_into` (eliminating per-window `persist_tensor` `cuMemAlloc`/`cuMemFree` spikes).
+    overlap_buf: Option<Tensor>,
+    overlap_alloc_count: usize,
     rope: RopeTable,
     graph: StepGraph,
 }
@@ -981,6 +1004,8 @@ pub struct H3ViTDecoder {
     pub blocks: StreamedBlocks<H3ViTDecoderBlock>,
     graph_state: Option<H3VaeDecoderGraphState>,
     preserve_slab_capacity: bool,
+    window_tile_timings: H3TileDecodeTimings,
+    last_overlap_alloc_count: usize,
 }
 
 impl H3ViTDecoder {
@@ -1001,7 +1026,35 @@ impl H3ViTDecoder {
     /// Release any cached `StepGraph` and fixed-VA `hidden_buf`/`rope` state cleanly (syncing CUDA
     /// compute first if active).
     pub fn clear_graph_state(&mut self) {
-        drop(self.graph_state.take());
+        if let Some(st) = self.graph_state.take() {
+            self.last_overlap_alloc_count = st.overlap_alloc_count;
+            drop(st);
+        }
+    }
+
+    fn overlap_buf_ref(&self) -> Option<&Tensor> {
+        self.graph_state.as_ref().and_then(|st| st.overlap_buf.as_ref())
+    }
+
+    fn take_overlap_buf(&mut self) -> Option<Tensor> {
+        self.graph_state.as_mut().and_then(|st| st.overlap_buf.take())
+    }
+
+    fn store_overlap_buf(&mut self, ctx: &StepCtx, src: &Tensor) -> Result<()> {
+        let src_c = src.contiguous(ctx)?;
+        let st = self.graph_state.as_mut().ok_or_else(|| {
+            MinimaxH3Error::Runtime("H3ViTDecoder missing graph_state while storing overlap".into())
+        })?;
+        if let Some(ref mut buf) = st.overlap_buf
+            && buf.shape() == src_c.shape()
+            && buf.dtype() == src_c.dtype()
+            && buf.is_contiguous()
+        {
+            return Ok(copy_into(ctx, &src_c, buf)?);
+        }
+        st.overlap_buf = Some(persist_tensor(ctx, &src_c)?);
+        st.overlap_alloc_count = st.overlap_alloc_count.saturating_add(1);
+        Ok(())
     }
 
     /// Snapshot of cached `StepGraph` statistics, if graph state is currently active.
@@ -1071,6 +1124,8 @@ impl H3ViTDecoder {
             blocks,
             graph_state: None,
             preserve_slab_capacity: false,
+            window_tile_timings: H3TileDecodeTimings::default(),
+            last_overlap_alloc_count: 0,
         })
     }
 
@@ -1278,6 +1333,7 @@ impl H3ViTDecoder {
             &cur_attn_policy,
         );
 
+        let t_load_start = Instant::now();
         let existing_matches = self.graph_state.as_ref().is_some_and(|st| {
             st.arena_id == arena_id
                 && st.cursor_start == cursor_before
@@ -1296,6 +1352,12 @@ impl H3ViTDecoder {
         let mut state = if existing_matches {
             self.graph_state.take().expect("checked is_some above")
         } else {
+            // Carry any live temporal `overlap_buf` across geometry resets so short tail windows
+            // can still crossfade with the preceding window without reallocating.
+            let (prev_overlap, prev_alloc_count) = match self.graph_state.as_mut() {
+                Some(st) => (st.overlap_buf.take(), st.overlap_alloc_count),
+                None => (None, 0),
+            };
             self.clear_graph_state();
             let hidden_buf = ctx.alloc_persistent([tiles, seq_len, dim], act_dtype)?;
             let suffix_tiled = self.pinned.with_pinned(ctx, |p| {
@@ -1345,6 +1407,8 @@ impl H3ViTDecoder {
                 geometry_hash: geom_hash,
                 hidden_buf,
                 suffix_tiled,
+                overlap_buf: prev_overlap,
+                overlap_alloc_count: prev_alloc_count,
                 rope,
                 graph: StepGraph::with_slot_namespace(
                     graph_enabled,
@@ -1377,11 +1441,14 @@ impl H3ViTDecoder {
                 copy_into(s, &state.suffix_tiled, &mut suffix_dst)
             })
         })?;
+        let t_load_ms = t_load_start.elapsed().as_secs_f64() * 1000.0;
 
         // 2 & 3. Execute all transformer blocks with `StepGraph` capture/replay across constant-shape
         //        temporal windows (Window 0 warmup -> Window 1 capture -> Windows 2+ replay).
         let prev_quant_policy = ctx.replace_quant_policy(block_quant_policy);
         let _plan_guard = ctx.engine().denoise_plan_guard();
+        let stats_before = state.graph.stats();
+        let t_blocks_start = Instant::now();
         let hidden_ref = &mut state.hidden_buf;
         let rope_ref = &state.rope;
         let blocks_res = self.blocks.for_each_with_geometry(
@@ -1403,13 +1470,28 @@ impl H3ViTDecoder {
                 Ok(())
             },
         );
+        let blocks_wall_ms = t_blocks_start.elapsed().as_secs_f64() * 1000.0;
+        let stats_after = state.graph.stats();
         drop(_plan_guard);
         ctx.replace_quant_policy(prev_quant_policy);
         blocks_res?;
 
+        let (graph_mode, t_blocks_ms, t_graph_ms) = if stats_after.captures > stats_before.captures {
+            ("capture", 0.0, blocks_wall_ms)
+        } else if stats_after.replays > stats_before.replays {
+            ("replay", 0.0, blocks_wall_ms)
+        } else if stats_after.capture_fallbacks > stats_before.capture_fallbacks {
+            ("fallback", blocks_wall_ms, 0.0)
+        } else if stats_after.warmups > stats_before.warmups {
+            ("warmup", blocks_wall_ms, 0.0)
+        } else {
+            ("eager", blocks_wall_ms, 0.0)
+        };
+
         // 4. Drop trailing `num_suffix` tokens BEFORE `norm_out` -> `proj_out` -> `unpatchify`
         //    (strictly row-independent ops, bit-identical) inside `scoped_out` so ~1 GiB of
         //    intermediate `normed`/`projected`/`stage1` scratch is reclaimed before `stitch_tiles`.
+        let t_unpatch_start = Instant::now();
         let out_c = self.config.out_channels;
         let pt = self.config.patch_size_t;
         let ps = self.config.patch_size_s;
@@ -1445,6 +1527,12 @@ impl H3ViTDecoder {
             };
             copy_into(s, &unpatched_cast, out_dst)
         })?;
+        let t_unpatch_ms = t_unpatch_start.elapsed().as_secs_f64() * 1000.0;
+        self.window_tile_timings.t_load_ms += t_load_ms;
+        self.window_tile_timings.t_blocks_ms += t_blocks_ms;
+        self.window_tile_timings.t_graph_ms += t_graph_ms;
+        self.window_tile_timings.t_unpatch_ms += t_unpatch_ms;
+        self.window_tile_timings.graph_mode = graph_mode;
         self.graph_state = Some(state);
         Ok(out)
     }
@@ -1519,12 +1607,15 @@ impl H3ViTDecoder {
             out
         };
 
+        let t_stitch_start = Instant::now();
         let num_cols = grid.num_cols();
         let mut rows = Vec::with_capacity(grid.num_rows());
         for r in 0..grid.num_rows() {
             rows.push(decoded_tiles[r * num_cols..(r + 1) * num_cols].to_vec());
         }
-        stitch_tiles(ctx, &rows, &grid.y.overlaps, &grid.x.overlaps)
+        let stitched = stitch_tiles(ctx, &rows, &grid.y.overlaps, &grid.x.overlaps)?;
+        self.window_tile_timings.t_stitch_ms += t_stitch_start.elapsed().as_secs_f64() * 1000.0;
+        Ok(stitched)
     }
 
     /// Decode one clip (`[B, C, T, H, W]` for 3D modes, `[B, C, H, W]` for `Image2d`) with
@@ -1555,9 +1646,11 @@ impl H3ViTDecoder {
         ctx: &mut StepCtx,
         z: &Tensor,
         spatial_plan: H3SpatialDecodePlan,
-        on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
+        mut on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
     ) -> Result<usize> {
-        self.decode_video_streaming_with_plan_inner(ctx, z, spatial_plan, true, on_chunk)
+        self.decode_video_streaming_with_plan_inner(ctx, z, spatial_plan, true, false, |c, ch, _| {
+            on_chunk(c, ch)
+        })
     }
 
     fn decode_video_streaming_with_plan_inner(
@@ -1566,7 +1659,8 @@ impl H3ViTDecoder {
         z: &Tensor,
         spatial_plan: H3SpatialDecodePlan,
         persist_ready_chunks: bool,
-        mut on_chunk: impl FnMut(&StepCtx, Tensor) -> Result<()>,
+        log_window_timings: bool,
+        mut on_chunk: impl FnMut(&StepCtx, Tensor, Option<&mut H3ChunkIoTimings>) -> Result<()>,
     ) -> Result<usize> {
         if self.config.mode != H3DecoderMode::Video3d {
             return Err(MinimaxH3Error::Config(format!(
@@ -1601,24 +1695,32 @@ impl H3ViTDecoder {
             z.clone()
         };
 
-        let mut held: VecDeque<Tensor> = VecDeque::new();
-        let mut held_frames = 0usize;
         let mut emitted_frames = 0usize;
-        let mut overlap: Option<Tensor> = None;
+        let mut has_overlap = false;
         let num_sub = usize::from(plan.token_drop > 0) + 1;
+        let total_windows = plan.windows.len();
 
-        for win in &plan.windows {
+        for (win_idx, win) in plan.windows.iter().enumerate() {
+            let t_win_start = Instant::now();
+            guard.decoder.window_tile_timings = H3TileDecodeTimings::default();
+            let mut io_timings = H3ChunkIoTimings::default();
+            let mut t_temporal_ms = 0.0_f64;
+            let mut emitted_this_win = 0usize;
             let mut ready_chunks: Vec<Tensor> = Vec::new();
             {
                 let _win_scope = ctx.scratch().enter_scope();
+                let t_slice_start = Instant::now();
                 let z_win = z_padded
                     .narrow(2, win.latent_start, win.latent_len())?
                     .contiguous(ctx)?;
+                guard.decoder.window_tile_timings.t_load_ms +=
+                    t_slice_start.elapsed().as_secs_f64() * 1000.0;
                 let clip = guard
                     .decoder
                     .decode_clip_with_plan_inner(ctx, &z_win, spatial_plan)?;
                 let clip_t = clip.dim(2)?;
                 for j in 0..num_sub {
+                    let t_sub_start = Instant::now();
                     let frame_start = j * plan.chunk_num_frames;
                     let frame_end = (frame_start + plan.chunk_num_frames).min(clip_t);
                     let raw_len = frame_end.saturating_sub(frame_start);
@@ -1633,74 +1735,103 @@ impl H3ViTDecoder {
                         )?
                         .contiguous(ctx)?;
                     if j == 0 {
-                        let piece = match overlap.take() {
-                            Some(prev) => {
-                                blend_tensors(ctx, &prev, &trimmed, plan.frame_overlap, -3)?
-                            }
-                            None => trimmed,
-                        };
-                        // Fast streaming path: when the caller consumes each chunk immediately
-                        // (e.g. `decode_video_streaming_rgb8`) and `pad_frames == 0`, hand `piece`
-                        // straight to `on_chunk` without allocating+copying+freeing a 105 MiB
-                        // persistent `cuMemAlloc` buffer on every temporal window!
-                        if !persist_ready_chunks && plan.pad_frames == 0 && held.is_empty() {
-                            let piece_t = piece.dim(2)?;
-                            emitted_frames += piece_t;
-                            on_chunk(ctx, piece)?;
-                        } else {
-                            let piece_p = persist_tensor(ctx, &piece)?;
-                            held_frames += piece_p.dim(2)?;
-                            held.push_back(piece_p);
-                            while let Some(front) = held.front() {
-                                let front_t = front.dim(2)?;
-                                if held_frames - front_t >= plan.pad_frames {
-                                    let ready = held.pop_front().unwrap();
-                                    held_frames -= front_t;
-                                    emitted_frames += front_t;
-                                    ready_chunks.push(ready);
-                                } else {
-                                    break;
+                        let piece = if has_overlap {
+                            has_overlap = false;
+                            match guard.decoder.overlap_buf_ref() {
+                                Some(prev) => {
+                                    blend_tensors(ctx, prev, &trimmed, plan.frame_overlap, -3)?
                                 }
+                                None => trimmed,
                             }
+                        } else {
+                            trimmed
+                        };
+                        let remaining = plan.output_frames.saturating_sub(emitted_frames);
+                        if remaining > 0 {
+                            let piece_t = piece.dim(2)?;
+                            let take = piece_t.min(remaining);
+                            let ready_piece = if take == piece_t {
+                                piece
+                            } else {
+                                piece.narrow(2, 0, take)?.contiguous(ctx)?
+                            };
+                            emitted_frames += take;
+                            emitted_this_win += take;
+                            // Fast streaming path: trim directly against `plan.output_frames`
+                            // so `decode_video_streaming_rgb8` NEVER allocates per-window 102 MiB
+                            // persistent `cuMemAlloc` buffers even when `plan.pad_frames > 0`.
+                            if !persist_ready_chunks {
+                                t_temporal_ms += t_sub_start.elapsed().as_secs_f64() * 1000.0;
+                                on_chunk(ctx, ready_piece, Some(&mut io_timings))?;
+                            } else {
+                                ready_chunks.push(persist_tensor(ctx, &ready_piece)?);
+                                t_temporal_ms += t_sub_start.elapsed().as_secs_f64() * 1000.0;
+                            }
+                        } else {
+                            t_temporal_ms += t_sub_start.elapsed().as_secs_f64() * 1000.0;
                         }
                     } else {
-                        overlap = Some(persist_tensor(ctx, &trimmed)?);
+                        // Reuse a single fixed-VA `overlap_buf` inside `H3VaeDecoderGraphState`
+                        // across temporal windows via `copy_into` (zero per-window `cuMemAlloc`).
+                        guard.decoder.store_overlap_buf(ctx, &trimmed)?;
+                        has_overlap = true;
+                        t_temporal_ms += t_sub_start.elapsed().as_secs_f64() * 1000.0;
                     }
                 }
             }
             for ready in ready_chunks {
-                on_chunk(ctx, ready)?;
+                on_chunk(ctx, ready, Some(&mut io_timings))?;
+            }
+            if log_window_timings {
+                let tt = guard.decoder.window_tile_timings;
+                let t_stitch_d2h_ms =
+                    tt.t_unpatch_ms + tt.t_stitch_ms + t_temporal_ms + io_timings.t_d2h_ms;
+                let t_total_ms = t_win_start.elapsed().as_secs_f64() * 1000.0;
+                tracing::info!(
+                    win = win_idx,
+                    total_windows,
+                    graph_mode = tt.graph_mode,
+                    frames = emitted_this_win,
+                    t_load_ms = format_args!("{:.2}", tt.t_load_ms),
+                    t_blocks_ms = format_args!("{:.2}", tt.t_blocks_ms),
+                    t_graph_ms = format_args!("{:.2}", tt.t_graph_ms),
+                    t_stitch_d2h_ms = format_args!("{:.2}", t_stitch_d2h_ms),
+                    t_d2h_ms = format_args!("{:.2}", io_timings.t_d2h_ms),
+                    t_mux_push_ms = format_args!("{:.2}", io_timings.t_mux_push_ms),
+                    t_total_ms = format_args!("{:.2}", t_total_ms),
+                    "H3ViTDecoder streaming window timing"
+                );
             }
         }
 
-        if let Some(final_ov) = overlap.take() {
-            held_frames += final_ov.dim(2)?;
-            held.push_back(final_ov);
-            while let Some(front) = held.front() {
-                let front_t = front.dim(2)?;
-                if held_frames - front_t >= plan.pad_frames {
-                    let ready = held.pop_front().unwrap();
-                    held_frames -= front_t;
-                    emitted_frames += front_t;
-                    on_chunk(ctx, ready)?;
+        if has_overlap && let Some(final_ov) = guard.decoder.take_overlap_buf() {
+            let remaining = plan.output_frames.saturating_sub(emitted_frames);
+            if remaining > 0 {
+                let final_t = final_ov.dim(2)?;
+                let take = final_t.min(remaining);
+                let mut final_io = H3ChunkIoTimings::default();
+                if take == final_t {
+                    emitted_frames += take;
+                    on_chunk(ctx, final_ov, Some(&mut final_io))?;
+                } else if !persist_ready_chunks {
+                    let _tail_scope = ctx.scratch().enter_scope();
+                    let trimmed = final_ov.narrow(2, 0, take)?.contiguous(ctx)?;
+                    emitted_frames += take;
+                    on_chunk(ctx, trimmed, Some(&mut final_io))?;
                 } else {
-                    break;
+                    let trimmed = persist_tensor(ctx, &final_ov.narrow(2, 0, take)?)?;
+                    emitted_frames += take;
+                    on_chunk(ctx, trimmed, Some(&mut final_io))?;
+                }
+                if log_window_timings {
+                    tracing::info!(
+                        frames = take,
+                        t_d2h_ms = format_args!("{:.2}", final_io.t_d2h_ms),
+                        t_mux_push_ms = format_args!("{:.2}", final_io.t_mux_push_ms),
+                        "H3ViTDecoder streaming final overlap tail timing"
+                    );
                 }
             }
-        }
-
-        if !held.is_empty() && held_frames > plan.pad_frames {
-            let keep = held_frames - plan.pad_frames;
-            let rest = if held.len() == 1 {
-                held.pop_front().unwrap()
-            } else {
-                let pieces: Vec<Tensor> = held.drain(..).collect();
-                let refs: Vec<&Tensor> = pieces.iter().collect();
-                cat(ctx, &refs, 2)?
-            };
-            let trimmed = rest.narrow(2, 0, keep)?.contiguous(ctx)?;
-            emitted_frames += keep;
-            on_chunk(ctx, trimmed)?;
         }
 
         Ok(emitted_frames)
@@ -1794,23 +1925,48 @@ impl H3ViTDecoder {
         }
         let prev_preserve = self.preserve_slab_capacity;
         self.preserve_slab_capacity = preserve_slab_capacity;
+        let t_stream_start = Instant::now();
         let res = (|| {
+            let t_denorm_start = Instant::now();
             let stats = self.config.latent_stats()?;
             let z_denorm = stats.denormalize_tensor(ctx, z_normalized)?;
             let z_cast = to_dtype(ctx, &z_denorm, self.weight_dtype())?;
-            self.decode_video_streaming_with_plan_inner(ctx, &z_cast, spatial_plan, false, |c, chunk| {
-                let t = chunk.dim(2)?;
-                let h = chunk.dim(3)?;
-                let w = chunk.dim(4)?;
-                let vals = c.to_host_f32(&chunk.contiguous(c)?)?;
-                let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, t, h, w)?;
-                on_frames(Rgb8FrameChunk {
-                    num_frames: t,
-                    height: h,
-                    width: w,
-                    data: rgb8,
-                })
-            })
+            let t_denorm_ms = t_denorm_start.elapsed().as_secs_f64() * 1000.0;
+            let emitted = self.decode_video_streaming_with_plan_inner(
+                ctx,
+                &z_cast,
+                spatial_plan,
+                false,
+                true,
+                |c, chunk, io_timings| {
+                    let t = chunk.dim(2)?;
+                    let h = chunk.dim(3)?;
+                    let w = chunk.dim(4)?;
+                    let t_d2h_start = Instant::now();
+                    let rgb8 = download_ncthw_chunk_to_rgb8(c, &chunk, t, h, w)?;
+                    let d2h_ms = t_d2h_start.elapsed().as_secs_f64() * 1000.0;
+                    let t_mux_start = Instant::now();
+                    on_frames(Rgb8FrameChunk {
+                        num_frames: t,
+                        height: h,
+                        width: w,
+                        data: rgb8,
+                    })?;
+                    let mux_ms = t_mux_start.elapsed().as_secs_f64() * 1000.0;
+                    if let Some(io) = io_timings {
+                        io.t_d2h_ms += d2h_ms;
+                        io.t_mux_push_ms += mux_ms;
+                    }
+                    Ok(())
+                },
+            )?;
+            tracing::info!(
+                total_frames = emitted,
+                t_denorm_ms = format_args!("{:.2}", t_denorm_ms),
+                total_ms = format_args!("{:.2}", t_stream_start.elapsed().as_secs_f64() * 1000.0),
+                "H3ViTDecoder streaming RGB8 decode complete"
+            );
+            Ok(emitted)
         })();
         self.preserve_slab_capacity = prev_preserve;
         res
@@ -1858,14 +2014,97 @@ impl H3ViTDecoder {
         let z_cast = to_dtype(ctx, &z_denorm, guard.decoder.weight_dtype())?;
         let decoded = guard.decoder.decode_clip(ctx, &z_cast, use_tiling)?;
         let (h, w) = (decoded.dim(-2)?, decoded.dim(-1)?);
-        let vals = ctx.to_host_f32(&decoded.contiguous(ctx)?)?;
-        let rgb8 = denormalize_ncthw_to_rgb8_frames(&vals, 1, h, w)?;
+        let rgb8 = download_ncthw_chunk_to_rgb8(ctx, &decoded, 1, h, w)?;
         Ok(Rgb8FrameChunk {
             num_frames: 1,
             height: h,
             width: w,
             data: rgb8,
         })
+    }
+}
+
+/// Precomputed 3 × 65,536 ImageNet BF16 -> RGB8 lookup table (`192 KiB`, L2-resident), bit-identical
+/// to `((bf16_to_f32(bits) * PIXEL_STD[c] + PIXEL_MEAN[c]).clamp(0, 1) * 255).round().clamp(0, 255) as u8`.
+fn bf16_imagenet_to_rgb8_lut() -> &'static [u8] {
+    static LUT: OnceLock<Vec<u8>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = vec![0u8; 3 * 65_536];
+        for c in 0..3 {
+            let std_c = PIXEL_STD[c];
+            let mean_c = PIXEL_MEAN[c];
+            let row = &mut table[c * 65_536..(c + 1) * 65_536];
+            for (bits, slot) in row.iter_mut().enumerate() {
+                let v = f32::from_bits((bits as u32) << 16);
+                let norm = (v * std_c + mean_c).clamp(0.0, 1.0);
+                *slot = (norm * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        table
+    })
+}
+
+fn denormalize_bf16_ncthw_bytes_to_rgb8_frames(
+    raw_bf16: &[u8],
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>> {
+    let thw = frames
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(width))
+        .ok_or_else(|| MinimaxH3Error::Geometry("pixel frame dimensions overflow".into()))?;
+    let expected_elems = thw
+        .checked_mul(3)
+        .ok_or_else(|| MinimaxH3Error::Geometry("pixel buffer size overflow".into()))?;
+    let expected_bytes = expected_elems
+        .checked_mul(2)
+        .ok_or_else(|| MinimaxH3Error::Geometry("BF16 pixel buffer byte size overflow".into()))?;
+    if raw_bf16.len() != expected_bytes {
+        return Err(MinimaxH3Error::Geometry(format!(
+            "BF16 NCTHW pixel buffer len {} != expected {expected_bytes}",
+            raw_bf16.len()
+        )));
+    }
+    let mut out = vec![0u8; expected_elems];
+    if expected_elems == 0 {
+        return Ok(out);
+    }
+    let lut = bf16_imagenet_to_rgb8_lut();
+    let (r_lut, g_lut, b_lut) = (&lut[0..65_536], &lut[65_536..131_072], &lut[131_072..196_608]);
+    let (plane_bytes, hw) = (thw * 2, height * width);
+    let (r_p, g_p, b_p) = (&raw_bf16[0..plane_bytes], &raw_bf16[plane_bytes..2 * plane_bytes], &raw_bf16[2 * plane_bytes..]);
+    out.par_chunks_mut(hw * 3).enumerate().for_each(|(t, frame_out)| {
+        let t_off = t * hw * 2;
+        let (rf, gf, bf) = (&r_p[t_off..t_off + hw * 2], &g_p[t_off..t_off + hw * 2], &b_p[t_off..t_off + hw * 2]);
+        for p in 0..hw {
+            let (boff, dst) = (p * 2, p * 3);
+            frame_out[dst] = r_lut[u16::from_le_bytes([rf[boff], rf[boff + 1]]) as usize];
+            frame_out[dst + 1] = g_lut[u16::from_le_bytes([gf[boff], gf[boff + 1]]) as usize];
+            frame_out[dst + 2] = b_lut[u16::from_le_bytes([bf[boff], bf[boff + 1]]) as usize];
+        }
+    });
+    Ok(out)
+}
+
+/// Download a contiguous `[1, 3, T, H, W]` (or `[1, 3, H, W]`) decoded chunk to interleaved `RGB8`.
+/// On `DType::Bf16` (all live CUDA runs), streams compact 2 B/elem `to_host_bytes` directly
+/// through the Rayon 3×65536 LUT — halving host working-set bandwidth and eliminating the
+/// single-threaded `201 MiB` `Vec<f32>` decode while staying bit-identical across all 65,536 patterns.
+fn download_ncthw_chunk_to_rgb8(
+    ctx: &StepCtx,
+    chunk: &Tensor,
+    frames: usize,
+    height: usize,
+    width: usize,
+) -> Result<Vec<u8>> {
+    let chunk_c = chunk.contiguous(ctx)?;
+    if chunk_c.dtype() == DType::Bf16 {
+        let raw = ctx.to_host_bytes(&chunk_c)?;
+        denormalize_bf16_ncthw_bytes_to_rgb8_frames(&raw, frames, height, width)
+    } else {
+        let vals = ctx.to_host_f32(&chunk_c)?;
+        denormalize_ncthw_to_rgb8_frames(&vals, frames, height, width)
     }
 }
 
@@ -2094,5 +2333,58 @@ mod tests {
             false,
         );
         assert_eq!(batch_free, 28);
+    }
+
+    #[test]
+    fn bf16_ncthw_lut_matches_f32_denormalize_bit_for_bit_across_all_65536_patterns() {
+        let (frames, height, width) = (256usize, 16usize, 16usize);
+        let thw = frames * height * width;
+        let (mut raw_bf16, mut ref_f32) = (Vec::with_capacity(3 * thw * 2), Vec::with_capacity(3 * thw));
+        for c in 0..3usize {
+            for p in 0..thw {
+                let bits = ((p + c * 17) & 0xFFFF) as u16;
+                raw_bf16.extend_from_slice(&bits.to_le_bytes());
+                ref_f32.push(f32::from_bits(u32::from(bits) << 16));
+            }
+        }
+        assert_eq!(
+            denormalize_bf16_ncthw_bytes_to_rgb8_frames(&raw_bf16, frames, height, width).unwrap(),
+            denormalize_ncthw_to_rgb8_frames(&ref_f32, frames, height, width).unwrap()
+        );
+    }
+
+    #[test]
+    fn streaming_rgb8_reuses_single_overlap_buf_and_matches_decode_video_with_pad_frames() {
+        let cfg = H3ViTDecoderConfig {
+            mode: H3DecoderMode::Video3d, latent_channels: 4, out_channels: 3, num_layers: 1,
+            num_attention_heads: 2, attention_head_dim: 16, ffn_mult: 2, num_register_tokens: 2,
+            rope_theta: 100.0, rope_dim_ratio: 0.75, norm_eps: 1e-5, patch_size_t: 2,
+            patch_size_s: 2, clip_length: 5, token_drop: 1, tile_size: 16, min_overlap: 4,
+            tile_batch_size: 2, latents_mean: vec![0.0; 4], latents_std: vec![1.0; 4],
+        };
+        let engine = Engine::cpu(SmArch::Sm89);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
+        let mut dec = H3ViTDecoder::load(cfg.clone(), &loader).unwrap();
+        let mut ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
+
+        for t_lat in [7usize, 8, 9] {
+            let plan = TemporalDecodePlan::with_params(t_lat, cfg.clip_length, cfg.patch_size_t, cfg.token_drop).unwrap();
+            assert!(plan.windows.len() >= 2);
+            let vals: Vec<f32> = (0..(4 * t_lat * 4)).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+            let z = ctx.from_host_f32_as_bf16(&vals, [1, 4, t_lat, 2, 2]).unwrap();
+            let (mut streamed, mut total_frames) = (Vec::new(), 0usize);
+            let emitted = dec.decode_video_streaming_rgb8_with_plan_options(
+                &mut ctx, &z, H3SpatialDecodePlan::Untiled, false, |chunk| {
+                    total_frames += chunk.num_frames;
+                    streamed.extend_from_slice(&chunk.data);
+                    Ok(())
+                },
+            ).unwrap();
+            assert_eq!((emitted, total_frames, dec.last_overlap_alloc_count), (plan.output_frames, plan.output_frames, 1));
+            let full = dec.decode_video(&mut ctx, &z, false).unwrap();
+            let full_vals = ctx.to_host_f32(&full.contiguous(&ctx).unwrap()).unwrap();
+            let ref_rgb8 = denormalize_ncthw_to_rgb8_frames(&full_vals, full.dim(2).unwrap(), full.dim(3).unwrap(), full.dim(4).unwrap()).unwrap();
+            assert_eq!(streamed, ref_rgb8, "t_lat={t_lat} pad_frames={}", plan.pad_frames);
+        }
     }
 }

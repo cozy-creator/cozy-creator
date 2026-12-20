@@ -1856,9 +1856,9 @@ impl MinimaxH3Block {
             };
 
             // Phase 2 (`to_out` + fused attn residual + norm2 AdaLN + SwiGLU FFN + residual):
-            // Cap chunking at `8192` tokens (matching `MinimaxH3Model::estimate_activation_bytes_chunked`)
-            // so `ff_in` (`[chunk, 2*ffn_dim]`) never spikes 4-8 GiB of transient VRAM on long sequences!
-            let ffn_chunk = eff_chunk.min(8192);
+            // Dynamically scale the FFN chunk cap from the worker's VRAM budget (`ev-025`):
+            // <=12 GiB -> 8192 (6 GiB safe), 13..27 GiB -> 16384 (24 GB safe), >=28 GiB -> 32768.
+            let ffn_chunk = eff_chunk.min(resolve_h3_ffn_chunk_cap(s.vram_budget_bytes()));
             s.scope(|s_ffn| {
                 let reuse_w4a8 = s_r > ffn_chunk;
                 let ff_in_w4a8 = if reuse_w4a8 {
@@ -1887,6 +1887,19 @@ impl MinimaxH3Block {
                 })
             })
         })
+    }
+}
+
+/// Dynamic Phase-2 FFN token chunk cap scaled by worker VRAM budget (`ev-025`).
+#[inline]
+pub(crate) fn resolve_h3_ffn_chunk_cap(vram_budget_bytes: u64) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if vram_budget_bytes >= 28 * GIB {
+        32_768
+    } else if vram_budget_bytes > 12 * GIB {
+        16_384
+    } else {
+        8_192
     }
 }
 
@@ -6490,5 +6503,48 @@ mod tests {
             effective_free_vram_bytes(5 * gib + 512 * mib, 32 * gib, 0, 0, true);
         assert_eq!(uncapped_free, 26 * gib + 512 * mib);
         assert!(should_retain_dual_regime_graphs(true, Some(uncapped_free)));
+    }
+
+    #[test]
+    fn dynamic_ffn_chunk_cap_scales_safely_by_vram_budget_with_exact_parity() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        for b in [0, 6 * GIB, 8 * GIB, 12 * GIB] {
+            assert_eq!(resolve_h3_ffn_chunk_cap(b), 8_192, "budget={b}");
+        }
+        for b in [13 * GIB, 16 * GIB, 20 * GIB, 24 * GIB, 27 * GIB] {
+            assert_eq!(resolve_h3_ffn_chunk_cap(b), 16_384, "budget={b}");
+        }
+        for b in [28 * GIB, 31 * GIB, 32 * GIB, 80 * GIB] {
+            assert_eq!(resolve_h3_ffn_chunk_cap(b), 32_768, "budget={b}");
+        }
+
+        // Row-independent FFN chunking produces bit-identical output across 6/24/32 GiB budgets.
+        let mut cfg = mini_h3_config();
+        cfg.num_layers = 1;
+        let engine = Engine::cpu(SmArch::Sm120);
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 91);
+        let weights = MinimaxH3Weights::load(&cfg, &loader).unwrap();
+        let blk = weights.blocks.get(0).unwrap();
+        let (s_r, h, rdim) = (12usize, cfg.hidden_size as usize, cfg.rotary_dim());
+        let init_bf16 = f32_slice_to_bf16_bytes(
+            &(0..s_r * h).map(|i| ((i % 11) as f32 - 5.0) * 0.04).collect::<Vec<_>>(),
+        );
+        let segs = [PackedSegment { start: 0, len: s_r, t_slot: 0, tag: H3_VIDEO_TAG }];
+        let run_for_budget = |budget: u64| -> Vec<u8> {
+            let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024)
+                .unwrap()
+                .with_vram_budget_bytes(budget);
+            let cos_t = ctx.from_host_f32(&vec![1.0_f32; s_r * (rdim / 2)], [s_r, rdim / 2]).unwrap();
+            let sin_t = ctx.from_host_f32(&vec![0.0_f32; s_r * (rdim / 2)], [s_r, rdim / 2]).unwrap();
+            let rope = RopeTable::from_cos_sin(cos_t, sin_t, rdim, RopeLayout::SplitHalf).unwrap();
+            let mut x = ctx.alloc_persistent([s_r, h], DType::Bf16).unwrap();
+            ctx.upload_bf16_into(&mut x, &init_bf16).unwrap();
+            blk.forward(&mut ctx, 0, 1, 0, 1, s_r, 0, &mut x, None, &rope, &segs, s_r, None, None, None)
+                .unwrap();
+            ctx.to_host_bytes(&x).unwrap()
+        };
+        let out_6g = run_for_budget(6 * GIB);
+        assert_eq!(out_6g, run_for_budget(24 * GIB));
+        assert_eq!(out_6g, run_for_budget(32 * GIB));
     }
 }
