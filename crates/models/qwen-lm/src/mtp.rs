@@ -25,7 +25,7 @@ use strassen::tensor::{DType, Tensor};
 use strassen::{Error, Result};
 
 use crate::cuda_decode::{
-    DecodeGraphStats, GgmlWeightBank, MtpSinglePassStep, QwenDecodeSession,
+    DecodeGraphStats, GgmlWeightBank, MtpSinglePassStep, Prediction, QwenDecodeSession,
 };
 use crate::kv_cache::KvDType;
 use crate::model::{QwenLmModel, linear_forward_match_weight_dtype, rms_norm_match_weight_dtype};
@@ -884,6 +884,45 @@ impl MtpSpeculativeDecoder {
         eos_token_id: Option<u32>,
         draft_override: Option<&[u32]>,
     ) -> Result<(MtpSinglePassStep, Vec<f32>)> {
+        let (step, result) = self.step_prediction(ctx, session, model, bank,
+            Prediction::Scores(prev_logits), params, eos_token_id, draft_override)?;
+        let Prediction::Scores(scores) = result else {
+            return Err(Error::Runtime("MTP did not return scores".into()));
+        };
+        Ok((step, scores))
+    }
+
+    /// Unconstrained CUDA greedy decode from an already sampled anchor. The
+    /// returned ID belongs to the first position after the committed prefix.
+    pub fn step_greedy(
+        &mut self,
+        ctx: &mut StepCtx,
+        session: &mut QwenDecodeSession,
+        model: &QwenLmModel,
+        bank: &GgmlWeightBank,
+        anchor: u32,
+        eos_token_id: Option<u32>,
+    ) -> Result<(MtpSinglePassStep, u32)> {
+        let (step, result) = self.step_prediction(ctx, session, model, Some(bank),
+            Prediction::Greedy(anchor), SamplingParams::greedy(), eos_token_id, None)?;
+        let Prediction::Greedy(id) = result else {
+            return Err(Error::Runtime("MTP did not return a device winner".into()));
+        };
+        Ok((step, id))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_prediction(
+        &mut self,
+        ctx: &mut StepCtx,
+        session: &mut QwenDecodeSession,
+        model: &QwenLmModel,
+        bank: Option<&GgmlWeightBank>,
+        input: Prediction<&[f32]>,
+        params: SamplingParams,
+        eos_token_id: Option<u32>,
+        draft_override: Option<&[u32]>,
+    ) -> Result<(MtpSinglePassStep, Prediction<Vec<f32>>)> {
         let enabled = self.is_enabled();
         let active_k = self.active_steps;
         let mut proposer = if enabled && self.weights.is_some()
@@ -893,11 +932,11 @@ impl MtpSpeculativeDecoder {
         } else {
             None
         };
-        let (step, next_logits) = session.step_mtp_single_pass_verify(
+        let (step, next_logits) = session.verify_prediction(
             ctx,
             model,
             bank,
-            prev_logits,
+            input,
             params,
             eos_token_id,
             |s, pending_h, tok0, max_k| {
