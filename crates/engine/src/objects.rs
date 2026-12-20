@@ -270,7 +270,8 @@ impl WholeStreamUpload {
         crate::private_io::within(private, || self.finish_in(objects))
     }
 
-    fn finish_in(mut self, objects: &Objects) -> Result<Ranges, Refused> {
+    fn finish_in(self, objects: &Objects) -> Result<Ranges, Refused> { self.finish_in_with_hooks(objects, || {}, || {}) }
+    fn finish_in_with_hooks(mut self, objects: &Objects, after_put: impl FnOnce(), after_keep: impl FnOnce()) -> Result<Ranges, Refused> {
         if self.written != self.object.length {
             return Err(refused(
                 "object_truncated",
@@ -288,6 +289,7 @@ impl WholeStreamUpload {
             .take()
             .ok_or_else(|| refused("object_storage_failed", "upload already finished"))?;
         let _custody = objects.guard();
+        let mut _pin = None;
         match sink {
             WholeStreamSink::WorkerSealed(pending) => {
                 pending.finish(Some(&object)).map_err(|err| match err.kind() {
@@ -335,10 +337,13 @@ impl WholeStreamUpload {
                     ));
                 }
                 let src = File::open(&tmp_path)?;
-                let put = storage::put(&store, src, Some(&object));
+                let put = store.put_pinned(src, Some(&object)).map_err(storage::io_error);
                 let _ = fs::remove_file(&tmp_path);
-                put?;
+                let (_, pin) = put?;
+                _pin = Some(pin);
+                after_put();
                 storage::keep(&store, &object)?;
+                after_keep();
             }
         }
         objects
@@ -511,6 +516,10 @@ impl Objects {
     /// Renews `objects`, each here, and holds them, so nothing evicts them before their run is
     /// journaled; called with `guard` held.
     pub(crate) fn retain(&self, objects: &[ObjectRef]) -> io::Result<()> {
+        self.retain_with_hook(objects, || {})
+    }
+
+    fn retain_with_hook(&self, objects: &[ObjectRef], after_keep: impl FnOnce()) -> io::Result<()> {
         if crate::private_io::current().is_none() && self.engine.is_encrypted_fallback() {
             let scope = self.engine.active_scope()?;
             for object in objects {
@@ -524,15 +533,18 @@ impl Objects {
             return self.root_current(objects);
         }
         let store = self.store()?;
+        let mut _pins = Vec::with_capacity(objects.len());
         for object in objects {
-            if !store.reuse(object).map_err(storage::io_error)? {
+            let Some(pin) = store.pin_if_present(object).map_err(storage::io_error)? else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("object {} is absent", object.id()),
                 ));
-            }
+            };
             storage::keep(&store, object)?;
+            _pins.push(pin);
         }
+        after_keep();
         self.root_current(objects)
     }
 
@@ -1037,32 +1049,35 @@ impl Objects {
 
     /// A file this machine produced for the signer (a child run's result) as its object, so a
     /// later run of that signer may be handed it.
-    pub(crate) fn adopt(
-        &self,
-        actor: &str,
-        parent: &str,
-        file: &Path,
-        object: &ObjectRef,
+    pub(crate) fn adopt(&self, actor: &str, parent: &str, file: &Path, object: &ObjectRef) -> io::Result<()> {
+        self.adopt_with_hooks(actor, parent, file, object, || {}, || {})
+    }
+
+    fn adopt_with_hooks(
+        &self, actor: &str, parent: &str, file: &Path, object: &ObjectRef,
+        after_put: impl FnOnce(), after_keep: impl FnOnce(),
     ) -> io::Result<()> {
         let _custody = self.guard();
         let scope = self.engine.private_storage(parent)?;
         let key = crate::private_io::within(scope.clone(), || resource_actor(actor));
-        if scope.is_none() && self.engine.is_encrypted_fallback() {
-            self.engine
-                .put_run_object(Some(parent), File::open(file)?, Some(object))?;
+        let _pin = if scope.is_none() && self.engine.is_encrypted_fallback() {
+            self.engine.put_run_object(Some(parent), File::open(file)?, Some(object))?;
+            None
         } else {
             let store = self.engine.store_for(parent)?;
-            if !store.reuse(object).map_err(storage::io_error)? {
-                storage::put(&store, File::open(file)?, Some(object))?;
-            }
+            let (_, pin) = store.put_file_pinned(file, Some(object)).map_err(storage::io_error)?;
+            after_put();
             storage::keep(&store, object)?;
-        }
+            after_keep();
+            Some(pin)
+        };
         crate::private_io::within(scope, || {
             self.engine
                 .with_journal(|j| j.adopt_object(&key, parent, object))
         })?;
         self.engine
-            .root_objects_for(parent, std::slice::from_ref(object))
+            .root_objects_for(parent, std::slice::from_ref(object))?;
+        Ok(())
     }
 
     /// The stored object this signer wrote, its roots renewed so a run naming it soon finds it;
@@ -1366,7 +1381,8 @@ impl Objects {
         crate::private_io::within(upload.private.clone(), || self.settle_in(upload))
     }
 
-    fn settle_in(&self, upload: &Upload) -> Result<(Ranges, bool), Refused> {
+    fn settle_in(&self, upload: &Upload) -> Result<(Ranges, bool), Refused> { self.settle_in_with_hooks(upload, || {}, || {}) }
+    fn settle_in_with_hooks(&self, upload: &Upload, after_commit: impl FnOnce(), after_keep: impl FnOnce()) -> Result<(Ranges, bool), Refused> {
         let digest = format!("sha256:{}", upload.object.sha256);
         let _settling = upload.settling.lock().unwrap();
         if upload.ended.load(Ordering::Acquire) {
@@ -1396,10 +1412,13 @@ impl Objects {
             .unwrap()
             .take()
             .expect("an upload has its backing until it ends");
-        match backing {
+        let _pin = match backing {
             UploadBacking::Plain(partial) => {
-                partial.commit().map_err(store_refused)?;
+                let pin = partial.commit_pinned().map_err(store_refused)?;
+                after_commit();
                 storage::keep(&upload.storage, &upload.object)?;
+                after_keep();
+                Some(pin)
             }
             UploadBacking::Encrypted(partial) => {
                 partial.settle().map_err(|err| match err.kind() {
@@ -1408,8 +1427,9 @@ impl Objects {
                     }
                     _ => Refused::from(err),
                 })?;
+                None
             }
-        }
+        };
         self.engine
             .with_journal(|j| j.bind_object(&upload.actor, &upload.object))?;
         self.root_current(std::slice::from_ref(&upload.object))?;
@@ -1474,5 +1494,159 @@ impl From<Refused> for api::error::Error {
             return err;
         }
         refusal(refused.code, refused.message)
+    }
+}
+
+#[cfg(test)]
+mod pin_regression_tests {
+    use super::*;
+    use std::collections::BTreeSet;
+    use std::sync::atomic::AtomicUsize;
+    use tensorfs::store::StoreWriter;
+
+    fn test_objects() -> (tempfile::TempDir, StoreWriter, Arc<storage::Store>, Arc<Engine>, Objects) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = StoreWriter::open_exclusive(dir.path().join("store")).unwrap();
+        writer.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let store = Arc::new(writer.store().clone());
+        let engine = Engine::open(&dir.path().join("engine"), Arc::clone(&store)).unwrap();
+        let objects = Objects::new(Arc::clone(&engine));
+        (dir, writer, store, engine, objects)
+    }
+
+    #[test]
+    fn upload_settle_survives_gc_between_commit_keep_and_rooting_then_reclaims() {
+        let (_dir, _writer, store, engine, objects) = test_objects();
+        let actor = "actor-upload";
+        let payload = vec![0x5Au8; 32 << 10];
+        let obj = ObjectRef::of(&payload);
+        let digest = format!("sha256:{}", obj.sha256);
+
+        let upload = objects.upload(actor, &digest, obj.length).unwrap().expect("new upload");
+        let mut writer = upload.writer().unwrap();
+        upload.write_at(&mut writer, 0, &payload).unwrap();
+        drop(writer);
+        objects.settle_in_with_hooks(
+            &upload,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).expect("upload settle must survive aggressive GC");
+
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(objects.read(actor, &digest).unwrap().as_deref(), Some(payload.as_slice()));
+        engine.reroot_objects(&[]).unwrap();
+        assert!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().bytes >= obj.length);
+        assert!(!store.holds(&obj));
+    }
+
+    #[test]
+    fn client_sealed_whole_stream_upload_survives_gc_between_put_keep_and_rooting() {
+        let (_dir, _writer, store, engine, objects) = test_objects();
+        let actor = "actor-sealed";
+        let mut payload = Vec::with_capacity((MIN_SEALED_BYTES as usize) + 1024);
+        payload.extend_from_slice(BLOB_MAGIC);
+        payload.resize((MIN_SEALED_BYTES as usize) + 1024, 0xCC);
+        let obj = ObjectRef::of(&payload);
+        let digest = format!("sha256:{}", obj.sha256);
+
+        let mut stream = objects.begin_whole_stream(actor, &digest, obj.length, true).unwrap().unwrap();
+        stream.write(&payload).unwrap();
+        stream.finish_in_with_hooks(
+            &objects,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).expect("client-sealed upload must survive aggressive GC before rooting");
+
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(objects.read(actor, &digest).unwrap().as_deref(), Some(payload.as_slice()));
+        engine.reroot_objects(&[]).unwrap();
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(!store.holds(&obj));
+    }
+
+    #[test]
+    fn adopt_and_retain_survive_gc_between_put_keep_and_rooting() {
+        let (dir, _writer, store, engine, objects) = test_objects();
+        let actor = "actor-adopt";
+        let req_id = "req-adopt-gc";
+        let req_digest = format!("sha256:{}", sha256::hex(&sha256::digest(req_id.as_bytes())));
+        let exec = engine.accept_runs(actor, vec![crate::journal::Accepting {
+            id: req_id, digest: &req_digest,
+            invocation: crate::journal::Invocation { package: "test/pkg".into(), entrypoint: "generate".into(), ..Default::default() },
+            objects: &[], spec: b"{}",
+        }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+
+        let payload = vec![0x99u8; 32 << 10];
+        let obj = ObjectRef::of(&payload);
+        let file = dir.path().join("adopted.bin");
+        fs::write(&file, &payload).unwrap();
+
+        objects.adopt_with_hooks(
+            actor, &exec.id, &file, &obj,
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+            || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },
+        ).expect("adopt must survive GC between put, keep, and rooting");
+
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(store.read(&obj).unwrap(), payload);
+
+        // Unroot `obj` (still on disk via `uses/`), then call `Objects::retain` with GC right
+        // between `pin_if_present`/`storage::keep` and `root_current`.
+        engine.reroot_objects(&[]).unwrap();
+        {
+            let _custody = objects.guard();
+            objects.retain_with_hook(std::slice::from_ref(&obj), || {
+                let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+            }).expect("retain must survive GC before root_current");
+        }
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(store.read(&obj).unwrap(), payload);
+
+        engine.reroot_objects(&[]).unwrap();
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert!(!store.holds(&obj));
+    }
+
+    #[test]
+    fn concurrent_uploads_survive_aggressive_gc_storm_then_reclaim() {
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+        let (_dir, _writer, store, engine, objects) = test_objects();
+        let actor = "actor-upload-storm";
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_runs = Arc::new(AtomicUsize::new(0));
+        let mut uploaded = Vec::new();
+
+        std::thread::scope(|s| {
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            let (st, stop_bg, gc_runs_bg) = (Arc::clone(&store), Arc::clone(&stop), Arc::clone(&gc_runs));
+            s.spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let _ = st.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+                    gc_runs_bg.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+            });
+
+            for i in 0..12u32 {
+                let payload = format!("upload-payload-{i}-{}", "u".repeat(4096)).into_bytes();
+                let obj = ObjectRef::of(&payload);
+                let digest = format!("sha256:{}", obj.sha256);
+                objects.carried(actor, &digest, &payload)
+                    .expect("carried upload must never lose bytes under concurrent GC");
+                uploaded.push((obj, digest, payload));
+            }
+        });
+
+        assert!(gc_runs.load(Ordering::Relaxed) > 0);
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        for (_, digest, payload) in &uploaded {
+            assert_eq!(objects.read(actor, digest).unwrap().as_deref(), Some(payload.as_slice()));
+        }
+        engine.reroot_objects(&[]).unwrap();
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        for (obj, _, _) in &uploaded { assert!(!store.holds(obj)); }
     }
 }

@@ -23,6 +23,8 @@ mod folder;
 pub use folder::{copy_checked, files as folder_files};
 mod gc;
 pub use gc::{Collected, Evicted, RemovedModel, RetiredObjects};
+mod pin;
+pub use pin::StorePin;
 mod records;
 pub mod retention;
 pub mod writer;
@@ -390,6 +392,24 @@ impl Store {
         self.leases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).leased_digests()
     }
 
+    pub(super) fn pin_scope_key(&self) -> usize {
+        Arc::as_ptr(&self.leases) as usize
+    }
+
+    /// Atomically checks `reuse(object)` and pins it under `gc_read` (zero GC window).
+    pub fn pin_if_present(&self, object: &ObjectRef) -> Result<Option<StorePin>> {
+        let _gc = self.gc_read();
+        Ok(self.reuse(object)?.then(|| StorePin::new_locked(self, [object.sha256.clone()])))
+    }
+
+    /// Acquires an RAII [`StorePin`] for `digest` (`<hex>` or `sha256:<hex>`) under `gc_read`.
+    pub fn pin_digest(&self, digest: &str) -> Result<StorePin> {
+        let sha = normalize_digest(digest);
+        self.blob(sha)?;
+        let _gc = self.gc_read();
+        Ok(StorePin::new_locked(self, [sha.to_owned()]))
+    }
+
     /// Open an existing store root strictly read-only via [`cozytensors::store::ReadOnlyStore`]
     /// (`tfs-315`): zero writes, zero lockfiles (`holds/gc.lock`), works on `chmod 0555` dirs.
     pub fn open_read_only(root: impl Into<PathBuf>) -> Result<ReadOnlyStore> {
@@ -687,14 +707,7 @@ impl Store {
         }
     }
 
-    /// Admits everything `src` yields. With `expect`, an object already here is reused without
-    /// reading `src`.
-    pub fn put(&self, mut src: impl Read, expect: Option<&ObjectRef>) -> Result<ObjectRef> {
-        if let Some(expect) = expect {
-            if self.reuse(expect)? {
-                return Ok(expect.clone());
-            }
-        }
+    fn admit_stream(&self, mut src: impl Read, expect: Option<&ObjectRef>) -> Result<Admission> {
         let mut admission = self.admit(expect)?;
         let mut buffer = vec![0; 1 << 20];
         loop {
@@ -708,11 +721,38 @@ impl Store {
                 return Err(admission.refusal(error));
             }
         }
-        admission.finish()
+        Ok(admission)
     }
 
-    pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> {
-        self.put(bytes, None)
+    /// Admits everything `src` yields. With `expect`, an object already here is reused without
+    /// reading `src`.
+    pub fn put(&self, src: impl Read, expect: Option<&ObjectRef>) -> Result<ObjectRef> {
+        if let Some(expect) = expect {
+            if self.reuse(expect)? {
+                return Ok(expect.clone());
+            }
+        }
+        self.admit_stream(src, expect)?.finish()
+    }
+
+    /// Admits `src` and atomically pins the blob under `gc_read` (zero GC window before rooting).
+    /// With `expect`, an existing object is verified and pinned without reading `src`.
+    pub fn put_pinned(&self, src: impl Read, expect: Option<&ObjectRef>) -> Result<(ObjectRef, StorePin)> {
+        if let Some(expect) = expect {
+            if let Some(pin) = self.pin_if_present(expect)? { return Ok((expect.clone(), pin)); }
+        }
+        self.admit_stream(src, expect)?.finish_pinned()
+    }
+
+    pub fn put_bytes(&self, bytes: &[u8]) -> Result<ObjectRef> { self.put(bytes, None) }
+    pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> { self.put_pinned(bytes, None) }
+
+    /// Admits `path` and atomically pins it under `gc_read` (skips opening `path` if `expect` exists).
+    pub fn put_file_pinned(&self, path: &Path, expect: Option<&ObjectRef>) -> Result<(ObjectRef, StorePin)> {
+        if let Some(expect) = expect {
+            if let Some(pin) = self.pin_if_present(expect)? { return Ok((expect.clone(), pin)); }
+        }
+        self.put_pinned(File::open(path).map_err(fail("open", path))?, expect)
     }
 
     /// Whether `object` is here whole, without touching it: a look (a listing), not a use.
@@ -820,14 +860,13 @@ impl Store {
                 .root
                 .join("tmp")
                 .join(format!("{kind}-{}-{n}", std::process::id()));
+            // Track before creating so concurrent `sweep_tmp` / `sweep_orphan_tmp` never unlink it.
+            self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.insert(path.clone());
             // Readable: a partial's commit hashes what it wrote from this file.
             match OpenOptions::new().read(true).write(true).create_new(true).open(&path) {
-                Ok(file) => {
-                    self.active.lock().unwrap_or_else(PoisonError::into_inner).temps.insert(path.clone());
-                    return Ok((path, file));
-                }
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(fail("create", &path)(error)),
+                Ok(file) => return Ok((path, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => { self.untrack_temp(&path); continue; }
+                Err(error) => { self.untrack_temp(&path); return Err(fail("create", &path)(error)); }
             }
         }
     }
@@ -932,8 +971,7 @@ impl Admission {
         Ok(())
     }
 
-    /// Hashes, checks, flushes and names the bytes written. Whatever the end, they stay nowhere else.
-    pub fn finish(mut self) -> Result<ObjectRef> {
+    fn prepare_install(&mut self) -> Result<(ObjectRef, PathBuf)> {
         let got = ObjectRef {
             length: self.length,
             sha256: hex(&std::mem::take(&mut self.hash).finish()),
@@ -961,8 +999,22 @@ impl Admission {
         }
         drop(file);
         let blob = self.store.blob(&got.sha256)?;
+        Ok((got, blob))
+    }
+
+    /// Hashes, checks, flushes and names the bytes written. Whatever the end, they stay nowhere else.
+    pub fn finish(mut self) -> Result<ObjectRef> {
+        let (got, blob) = self.prepare_install()?;
         self.store.install(&self.temp, &blob, &got)?;
         Ok(got)
+    }
+
+    /// Like [`Self::finish`], atomically acquiring a [`StorePin`] under `gc_read` on install.
+    pub fn finish_pinned(mut self) -> Result<(ObjectRef, StorePin)> {
+        let (got, blob) = self.prepare_install()?;
+        let _gc = self.store.gc_read();
+        self.store.install(&self.temp, &blob, &got)?;
+        Ok((got.clone(), StorePin::new_locked(&self.store, [got.sha256])))
     }
 
     fn refusal(&self, error: io::Error) -> Error {
@@ -1107,8 +1159,7 @@ impl Partial {
         Ok(Stretch { file, journal: self.journal.clone(), held: self.held.clone(), path: self.temp.clone(), paced: durable::Paced::default(), pending: None })
     }
 
-    /// Hashes what was written and installs it: only the object's digest lets it in.
-    pub fn commit(mut self) -> crate::err::Result<()> {
+    fn prepare_commit(&mut self) -> crate::err::Result<(ObjectRef, PathBuf)> {
         let mut file = self.file.take().expect("a partial has its file until it commits");
         let hashed = (|| -> io::Result<ObjectRef> {
             file.seek(SeekFrom::Start(0))?;
@@ -1168,11 +1219,28 @@ impl Partial {
         drop(file);
         self.journal.take();
         let _ = fs::remove_file(journal_path(&self.temp));
+        Ok((got, blob))
+    }
+
+    /// Hashes what was written and installs it: only the object's digest lets it in.
+    pub fn commit(mut self) -> crate::err::Result<()> {
+        let (got, blob) = self.prepare_commit()?;
         let installed = self.store.install(&self.temp, &blob, &got);
         if installed.is_err() {
             let _ = fs::remove_file(&self.temp);
         }
         installed.map_err(Error::refusal)
+    }
+
+    /// Like [`Self::commit`], atomically acquiring a [`StorePin`] under `gc_read` on install.
+    pub fn commit_pinned(mut self) -> crate::err::Result<StorePin> {
+        let (got, blob) = self.prepare_commit()?;
+        let _gc = self.store.gc_read();
+        if let Err(error) = self.store.install(&self.temp, &blob, &got) {
+            let _ = fs::remove_file(&self.temp);
+            return Err(error.refusal());
+        }
+        Ok(StorePin::new_locked(&self.store, [got.sha256]))
     }
 }
 
