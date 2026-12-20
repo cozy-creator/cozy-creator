@@ -1249,7 +1249,7 @@ impl FaceIdentityPlugin {
                 let tag = ("source_ref_index".into(), json!(crop.source_ref_index));
                 (&crop.crop.image, BTreeMap::from([tag]))
             });
-            let output = strassen_model::output::emit_rgb8_collection(ctx, images, ImageFormat::Webp)?;
+            let output = ctx.emit_rgb8_collection(images, ImageFormat::Webp)?;
             if ctx.tap_enabled() {
                 ctx.tap_f32("faces.extracted", None, vec![1], &[count as f32]);
             }
