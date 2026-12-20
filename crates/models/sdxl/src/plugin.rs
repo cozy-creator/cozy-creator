@@ -44,7 +44,6 @@ use strassen::plan::{
     DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver, TapeOp,
 };
 use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::WeightLoader;
 use strassen::DenoiseGeometry;
 use strassen_components::media::encode_image_rgba;
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
@@ -560,15 +559,15 @@ fn try_load_sdxl_prompt_encoder(
     )
     .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-    let w1 = make_live_weight_loader(
-        Arc::clone(&engine),
-        ck1,
+    let w1 = strassen_model::open_component_loader(
+        &engine,
+        &ck1,
         "text_encoder",
         QuantPolicy::force_bf16(),
     )?;
-    let w2 = make_live_weight_loader(
-        Arc::clone(&engine),
-        ck2,
+    let w2 = strassen_model::open_component_loader(
+        &engine,
+        &ck2,
         "text_encoder_2",
         QuantPolicy::force_bf16(),
     )?;
@@ -1068,27 +1067,6 @@ pub fn build_sdxl_dry_run_tape(
         .saturating_mul(2);
     tape.set_persistent_bytes(persistent_latents);
     tape
-}
-
-fn make_live_weight_loader(
-    engine: Arc<Engine>,
-    checkpoint: Arc<Checkpoint>,
-    component: &str,
-    policy: QuantPolicy,
-) -> Result<WeightLoader> {
-    #[cfg(any(feature = "cuda", feature = "metal"))]
-    {
-        Ok(WeightLoader::from_checkpoint_live(
-            engine, checkpoint, component, policy,
-        )?)
-    }
-    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-    {
-        let _ = (engine, checkpoint, component, policy);
-        Err(ModelError::Execution(
-            "SDXL live GPU checkpoint loading requires `cuda` or `metal` feature".into(),
-        ))
-    }
 }
 
 fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
@@ -1640,9 +1618,9 @@ fn load_sdxl_ip_adapter_encoder(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let vision_cfg = ClipVisionConfig::from_component(vision_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let vision_loader = make_live_weight_loader(
-        Arc::clone(engine),
-        Arc::clone(&ip_cks.vision_ck),
+    let vision_loader = strassen_model::open_component_loader(
+        engine,
+        &ip_cks.vision_ck,
         &ip_cks.vision_comp,
         QuantPolicy::force_bf16(),
     )?;
@@ -1654,9 +1632,9 @@ fn load_sdxl_ip_adapter_encoder(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let res_cfg = PerceiverResamplerConfig::from_component(res_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let base_res_loader = make_live_weight_loader(
-        Arc::clone(engine),
-        Arc::clone(&ip_cks.resampler_ck),
+    let base_res_loader = strassen_model::open_component_loader(
+        engine,
+        &ip_cks.resampler_ck,
         &ip_cks.resampler_comp,
         QuantPolicy::force_bf16(),
     )?;
@@ -1680,9 +1658,9 @@ fn load_sdxl_ip_adapter_attn(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     reject_unsupported_ip_adapter_component(attn_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let base_attn_loader = make_live_weight_loader(
-        Arc::clone(engine),
-        Arc::clone(&ip_cks.attn_ck),
+    let base_attn_loader = strassen_model::open_component_loader(
+        engine,
+        &ip_cks.attn_ck,
         &ip_cks.attn_comp,
         QuantPolicy::force_bf16(),
     )?;
@@ -2723,9 +2701,9 @@ impl SdxlPlugin {
                                 .map_err(|e| ModelError::Weights(e.to_string()))?;
                             let cn_cfg = ControlNetUnionConfig::from_component(comp)
                                 .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                            let cn_loader = make_live_weight_loader(
-                                Arc::clone(&warm.engine),
-                                Arc::clone(&cn_ck),
+                            let cn_loader = strassen_model::open_component_loader(
+                                &warm.engine,
+                                &cn_ck,
                                 &cn_comp,
                                 QuantPolicy::force_bf16(),
                             )?;
@@ -2746,9 +2724,9 @@ impl SdxlPlugin {
                 // Phase 2: Optional img2img / ControlNet Inpaint / Outpaint VAE encode.
                 let mut encode_clean_rgb = |rgb: &[u8], w: u32, h: u32| -> Result<Vec<f32>> {
                     if warm.vae_encoder.is_none() {
-                        let vae_enc_loader = make_live_weight_loader(
-                            Arc::clone(&warm.engine),
-                            Arc::clone(&vae_source),
+                        let vae_enc_loader = strassen_model::open_component_loader(
+                            &warm.engine,
+                            &vae_source,
                             "vae",
                             QuantPolicy::force_bf16(),
                         )?;
@@ -3126,9 +3104,9 @@ impl SdxlPlugin {
                         .map_err(|e| ModelError::Weights(e.to_string()))?,
                 )
                 .unwrap_or_else(|_| VaeConfig::sdxl());
-                let vae_loader = make_live_weight_loader(
-                    Arc::clone(&engine),
-                    Arc::clone(&vae_source),
+                let vae_loader = strassen_model::open_component_loader(
+                    &engine,
+                    &vae_source,
                     "vae",
                     QuantPolicy::force_bf16(),
                 )?;
@@ -3203,9 +3181,9 @@ impl SdxlPlugin {
             );
             let act_reserve =
                 DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1).max_rank_peak_bytes();
-            let unet_loader = make_live_weight_loader(
-                Arc::clone(&engine),
-                Arc::clone(&primary_checkpoint),
+            let unet_loader = strassen_model::open_component_loader(
+                &engine,
+                &primary_checkpoint,
                 "unet",
                 sdxl_unet_default_quant_policy(),
             )?
@@ -3222,9 +3200,9 @@ impl SdxlPlugin {
                         .map_err(|e| ModelError::Weights(e.to_string()))?;
                     let cn_cfg = ControlNetUnionConfig::from_component(comp)
                         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                    let cn_loader = make_live_weight_loader(
-                        Arc::clone(&engine),
-                        cn_ck,
+                    let cn_loader = strassen_model::open_component_loader(
+                        &engine,
+                        &cn_ck,
                         &cn_comp,
                         QuantPolicy::force_bf16(),
                     )?;
@@ -3329,9 +3307,9 @@ impl SdxlPlugin {
                     .map_err(|e| ModelError::Weights(e.to_string()))?,
             )
             .unwrap_or_else(|_| VaeConfig::sdxl());
-            let vae_loader = make_live_weight_loader(
-                Arc::clone(&engine),
-                vae_source,
+            let vae_loader = strassen_model::open_component_loader(
+                &engine,
+                &vae_source,
                 "vae",
                 QuantPolicy::force_bf16(),
             )?;
@@ -3520,17 +3498,17 @@ impl ModelPlugin for SdxlPlugin {
             .resource::<QuantPolicy>("quant_policy")
             .map(|p| (*p).clone())
             .unwrap_or_else(sdxl_unet_default_quant_policy);
-        let unet_loader = make_live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(&primary_checkpoint),
+        let unet_loader = strassen_model::open_component_loader(
+            &engine,
+            &primary_checkpoint,
             "unet",
             quant_policy,
         )?
         .with_vram_budget(engine.vram_budget_bytes(), act_reserve);
         let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
-        let vae_dec_loader = make_live_weight_loader(
-            Arc::clone(&engine),
-            Arc::clone(&vae_source),
+        let vae_dec_loader = strassen_model::open_component_loader(
+            &engine,
+            &vae_source,
             "vae",
             QuantPolicy::force_bf16(),
         )?;

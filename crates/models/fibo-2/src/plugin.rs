@@ -32,8 +32,6 @@ use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
 use strassen::noise::Noise;
 use strassen::scheduler::f32_to_bf16_bits;
-#[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::media::{ImageOutputFormat, SourceImage, encode_image_rgba};
@@ -1087,19 +1085,10 @@ impl Fibo2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedFibo2Request,
     ) -> Result<ModelOutput> {
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
 
         let (cap_feat_dim, patch_c, dit_dominant_lane) = {
             let weights = ctx.weights().clone();
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a Fibo2Session".into())
-                })?;
+            let sess = ctx.ensure_session::<Fibo2Session>(self)?;
             sess.ensure_vae(&weights)?;
             let cfg = &sess.pipeline.transformer().config;
             (
@@ -1130,10 +1119,7 @@ impl Fibo2Plugin {
         }
         let ctx_loras = Arc::clone(ctx.loras());
         {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
-                .expect("Fibo2Session attached");
+            let sess = ctx.session_as_mut::<Fibo2Session>()?;
             sess.pipeline.set_attn_policy(attn_policy);
             if !Arc::ptr_eq(&sess.loras, &ctx_loras)
                 && !(sess.loras.is_empty() && ctx_loras.is_empty())
@@ -1337,10 +1323,7 @@ impl Fibo2Plugin {
             Vec::new()
         } else {
             ctx.set_stage("encoding reference images");
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<Fibo2Session>())
-                .expect("Fibo2Session attached");
+            let sess = ctx.session_as_mut::<Fibo2Session>()?;
             sess.pipeline.encode_reference_crops(&vae_crops)?
         };
         if ctx.is_cancelled() {
@@ -1583,9 +1566,9 @@ impl ModelPlugin for Fibo2Plugin {
                 .resource::<QuantPolicy>("quant_policy")
                 .map(|q| (*q).clone())
                 .unwrap_or_else(QuantPolicy::auto);
-            let dit_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                Arc::clone(active_dit),
+            let dit_loader = strassen_model::open_component_loader(
+                &engine,
+                active_dit,
                 "transformer",
                 quant_policy,
             )?
