@@ -297,20 +297,54 @@ pub fn own_retention(text: &str) -> BTreeMap<String, String> {
 
 /// Returns `true` when the first non-empty line of `text` begins with a recognized canonical
 /// MiniMax-H3 section header (`subject_definitions:`, `summary:`, `retention_analysis:`,
-/// `detailed_description:`, `overall_soundscape:`, or `non_diegetic_music:`), using the exact
-/// same indent and header normalization rules as [`parse_sections`].
+/// `detailed_description:`, `integrated_multimodal_description:`, `overall_soundscape:`, or
+/// `non_diegetic_music:`, in either colon or `[section]` bracket syntax), using the exact same
+/// indent and header normalization rules as [`parse_sections`].
 pub fn starts_with_section_header(text: &str) -> bool {
     let Some(raw_line) = text.split('\n').find(|l| !l.trim().is_empty()) else {
         return false;
     };
     let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-    let indent = line
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    line[indent..].find(':').is_some_and(|colon_rel| {
-        normalize_section_header(&line[indent..indent + colon_rel]).is_some()
-    })
+    parse_section_line(line).is_some()
+}
+
+/// Normalize MiniMax-H3 bracket section headers (`[summary]`, `[subject_definitions]`,
+/// `[retention_analysis]`, `[detailed_description]`, `[integrated_multimodal_description]`,
+/// `[overall_soundscape]`, `[non_diegetic_music]`) and `integrated_multimodal_description:`
+/// into canonical Ref2VA `<section>:` headers without dropping user text or touching shot/task
+/// markers like `[Shot 1]`, `[reference generation]`, `[video editing]`, or `<d>[English]`.
+pub fn normalize_prompt_headers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, next) = match rest.find('\n') {
+            Some(nl) => (&rest[..nl], &rest[nl + 1..]),
+            None => (rest, ""),
+        };
+        let had_nl = rest.len() > line.len();
+        let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
+        if let Some(parsed) = parse_section_line(line_no_cr)
+            && (parsed.is_bracket || parsed.is_integrated_multimodal)
+        {
+            out.push_str(parsed.canonical);
+            out.push(':');
+            let inline = line_no_cr[parsed.body_start..].trim_start_matches([' ', '\t']);
+            if !inline.is_empty() {
+                out.push('\n');
+                out.push_str(inline);
+            }
+            if had_nl {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(line);
+            if had_nl {
+                out.push('\n');
+            }
+        }
+        rest = next;
+    }
+    out
 }
 
 /// Appends `addition` to the end of an explicit canonical section (e.g. `"detailed_description"`)
@@ -369,30 +403,46 @@ pub fn encoder_prompt(is_fl2va: bool, prompt: &str) -> String {
     }
 }
 
-/// Format a T2VA / FL2VA segment prompt (no Ref2VA visual references): strips Ref2VA-only
-/// `summary:` / `detailed_description:` headings and appends `audio:` and `non_diegetic_music:`
-/// lines when absent (defaulting empty fields to `N/A`; matches `h3.py::_fl2va_text`).
+/// Format a T2VA / FL2VA segment prompt (no Ref2VA visual references): normalizes `[summary]` /
+/// `[overall_soundscape]` / `[non_diegetic_music]` / `integrated_multimodal_description:` syntax,
+/// strips Ref2VA-only `summary:` / `detailed_description:` headings without dropping user text,
+/// and appends `audio:` and `non_diegetic_music:` lines when absent (defaulting empty fields to
+/// `N/A`; matches `h3.py::_fl2va_text`).
 pub fn fl2va_text(text: &str, soundscape: &str, music: &str) -> String {
     let cleaned = strip_ref2va_headings(text);
-    let cleaned = cleaned.trim();
-    let mut parts: Vec<String> = Vec::new();
-    if !cleaned.is_empty() {
-        parts.push(cleaned.trim_end().to_owned());
-    }
-    if !has_soundscape_header(cleaned) {
+    let mut body = cleaned.trim().to_owned();
+    if !has_soundscape_header(&body) {
         let s = soundscape.trim();
-        parts.push(format!("audio: {}", if s.is_empty() { "N/A" } else { s }));
+        let audio_line = format!("audio: {}", if s.is_empty() { "N/A" } else { s });
+        if body.is_empty() {
+            body = audio_line;
+        } else if let Some(music_span) = parse_sections(&body).get("non_diegetic_music").copied() {
+            let prefix = body[..music_span.header_start].trim_end();
+            let suffix = &body[music_span.header_start..];
+            if prefix.is_empty() {
+                body = format!("{audio_line}\n\n{suffix}");
+            } else {
+                body = format!("{prefix}\n\n{audio_line}\n\n{suffix}");
+            }
+        } else {
+            body = format!("{}\n\n{audio_line}", body.trim_end());
+        }
     }
-    if !cleaned.to_ascii_lowercase().contains("non_diegetic_music")
-        && !parse_sections(cleaned).contains_key("non_diegetic_music")
+    if !body.to_ascii_lowercase().contains("non_diegetic_music")
+        && !parse_sections(&body).contains_key("non_diegetic_music")
     {
         let m = music.trim();
-        parts.push(format!(
+        let music_line = format!(
             "non_diegetic_music: {}",
             if m.is_empty() { "N/A" } else { m }
-        ));
+        );
+        if body.is_empty() {
+            body = music_line;
+        } else {
+            body = format!("{}\n\n{music_line}", body.trim_end());
+        }
     }
-    parts.join("\n\n")
+    body
 }
 
 /// Resolve references and synthesize the canonical 6-section Ref2VA prompt (or clean FL2VA / T2VA
@@ -497,9 +547,11 @@ pub fn segment_call(
         };
     }
 
-    // Ref2VA path: seed `non_diegetic_music` before editing sections (matches `story.py:199`).
+    // Ref2VA path: normalize bracket / `integrated_multimodal_description:` headers to canonical
+    // 6-section syntax, then seed `non_diegetic_music` before editing sections (`story.py:199`).
+    let normalized_text = normalize_prompt_headers(text);
     let mut work = fill_sections(
-        text,
+        &normalized_text,
         &[(
             "non_diegetic_music",
             if music.is_empty() { "N/A" } else { music },
@@ -919,10 +971,12 @@ pub fn segment_call(
     } else {
         format!("[{tag}]")
     };
-    let soundscape_add = if soundscape_renumbered.is_empty() {
-        "N/A"
-    } else {
+    let soundscape_add = if !soundscape_renumbered.is_empty() {
         soundscape_renumbered.as_str()
+    } else if has_soundscape_header(&work) {
+        ""
+    } else {
+        "N/A"
     };
 
     let prompt = fill_sections(
@@ -1183,7 +1237,15 @@ fn within_limits(
     (kept, left)
 }
 
-fn normalize_section_header(raw: &str) -> Option<&'static str> {
+#[derive(Debug, Clone, Copy)]
+struct ParsedSectionLine {
+    canonical: &'static str,
+    body_start: usize,
+    is_bracket: bool,
+    is_integrated_multimodal: bool,
+}
+
+fn canonicalize_header_token(raw: &str) -> Option<(&'static str, bool)> {
     let trimmed = raw.trim_matches([' ', '\t']);
     if trimmed.is_empty()
         || trimmed.starts_with(['_', '-'])
@@ -1204,7 +1266,72 @@ fn normalize_section_header(raw: &str) -> Option<&'static str> {
             prev_sep = false;
         }
     }
-    STORY_SECTIONS.iter().copied().find(|&s| s == norm)
+    if norm == "integrated_multimodal_description" {
+        return Some(("detailed_description", true));
+    }
+    STORY_SECTIONS
+        .iter()
+        .copied()
+        .find(|&s| s == norm)
+        .map(|s| (s, false))
+}
+
+fn normalize_section_header(raw: &str) -> Option<&'static str> {
+    canonicalize_header_token(raw)
+        .filter(|&(_, is_imd)| !is_imd)
+        .map(|(canon, _)| canon)
+}
+
+fn parse_section_line(line: &str) -> Option<ParsedSectionLine> {
+    let indent = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let rest = &line[indent..];
+    if let Some(after_open) = rest.strip_prefix('[')
+        && let Some(close_rel) = after_open.find(']')
+    {
+        let inner = &after_open[..close_rel];
+        if let Some((canonical, is_integrated_multimodal)) = canonicalize_header_token(inner) {
+            let after_close = &after_open[close_rel + 1..];
+            if after_close.is_empty() {
+                return Some(ParsedSectionLine {
+                    canonical,
+                    body_start: indent + 1 + close_rel + 1,
+                    is_bracket: true,
+                    is_integrated_multimodal,
+                });
+            }
+            if after_close.starts_with(':') {
+                return Some(ParsedSectionLine {
+                    canonical,
+                    body_start: indent + 1 + close_rel + 2,
+                    is_bracket: true,
+                    is_integrated_multimodal,
+                });
+            }
+            if after_close.starts_with([' ', '\t']) {
+                return Some(ParsedSectionLine {
+                    canonical,
+                    body_start: indent + 1 + close_rel + 1,
+                    is_bracket: true,
+                    is_integrated_multimodal,
+                });
+            }
+        }
+    }
+    if let Some(colon_rel) = rest.find(':') {
+        let candidate = &rest[..colon_rel];
+        if let Some((canonical, is_integrated_multimodal)) = canonicalize_header_token(candidate) {
+            return Some(ParsedSectionLine {
+                canonical,
+                body_start: indent + colon_rel + 1,
+                is_bracket: false,
+                is_integrated_multimodal,
+            });
+        }
+    }
+    None
 }
 
 fn parse_sections(text: &str) -> BTreeMap<&'static str, SectionSpan> {
@@ -1212,16 +1339,8 @@ fn parse_sections(text: &str) -> BTreeMap<&'static str, SectionSpan> {
     let mut line_start = 0usize;
     for raw_line in text.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let indent = line
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        if let Some(colon_rel) = line[indent..].find(':') {
-            let candidate = &line[indent..indent + colon_rel];
-            if let Some(canonical) = normalize_section_header(candidate) {
-                let body_start = line_start + indent + colon_rel + 1;
-                headers.push((canonical, line_start, body_start));
-            }
+        if let Some(parsed) = parse_section_line(line) {
+            headers.push((parsed.canonical, line_start, line_start + parsed.body_start));
         }
         line_start += raw_line.len() + 1;
     }
@@ -1518,28 +1637,48 @@ fn strip_ref2va_headings(text: &str) -> String {
         };
         let had_nl = rest.len() > line.len();
         let line_no_cr = line.strip_suffix('\r').unwrap_or(line);
-        let indent = line_no_cr
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        let stripped_heading = line_no_cr[indent..].find(':').and_then(|colon_rel| {
-            let candidate = &line_no_cr[indent..indent + colon_rel];
-            let norm = normalize_section_header(candidate)?;
-            if matches!(norm, "summary" | "detailed_description") {
-                Some(&line_no_cr[indent + colon_rel + 1..])
+        if let Some(parsed) = parse_section_line(line_no_cr) {
+            let after_ws = line_no_cr[parsed.body_start..].trim_start_matches([' ', '\t']);
+            if parsed.is_integrated_multimodal {
+                if parsed.is_bracket {
+                    out.push_str("integrated_multimodal_description:");
+                    if !after_ws.is_empty() {
+                        out.push(' ');
+                        out.push_str(after_ws);
+                    }
+                    if had_nl {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str(line);
+                    if had_nl {
+                        out.push('\n');
+                    }
+                }
+            } else if matches!(parsed.canonical, "summary" | "detailed_description") {
+                if !after_ws.is_empty() {
+                    out.push_str(after_ws);
+                    if had_nl {
+                        out.push('\n');
+                    }
+                }
+                // If nothing followed the heading on this line, drop the heading + its newline.
+            } else if parsed.is_bracket {
+                out.push_str(parsed.canonical);
+                out.push(':');
+                if !after_ws.is_empty() {
+                    out.push(' ');
+                    out.push_str(after_ws);
+                }
+                if had_nl {
+                    out.push('\n');
+                }
             } else {
-                None
-            }
-        });
-        if let Some(after_colon) = stripped_heading {
-            let after_ws = after_colon.trim_start_matches([' ', '\t']);
-            if !after_ws.is_empty() {
-                out.push_str(after_ws);
+                out.push_str(line);
                 if had_nl {
                     out.push('\n');
                 }
             }
-            // If nothing followed the heading on this line, drop the heading + its newline.
         } else {
             out.push_str(line);
             if had_nl {
@@ -1553,7 +1692,11 @@ fn strip_ref2va_headings(text: &str) -> String {
 
 fn has_soundscape_header(text: &str) -> bool {
     for raw_line in text.lines() {
-        let trimmed = raw_line.trim_start_matches([' ', '\t']);
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if parse_section_line(line).is_some_and(|p| p.canonical == "overall_soundscape") {
+            return true;
+        }
+        let trimmed = line.trim_start_matches([' ', '\t']);
         if let Some(colon) = trimmed.find(':') {
             let head = trimmed[..colon].trim_end_matches([' ', '\t']);
             if head.eq_ignore_ascii_case("audio")
@@ -1986,5 +2129,93 @@ detailed_description:
             "must preserve <Dock> as <Picture 1>:\n{}",
             call.prompt
         );
+    }
+
+    #[test]
+    fn single_field_bracket_summary_and_integrated_multimodal_description_normalization() {
+        // 1. Bracket headers (`[summary]`, `[detailed_description]`, etc.) and
+        //    `integrated_multimodal_description:` are recognized; shot/task tags are not.
+        assert!(starts_with_section_header("[summary]\nA red fox runs."));
+        assert!(starts_with_section_header("[summary] A red fox runs."));
+        assert!(starts_with_section_header("integrated_multimodal_description: [Shot 1] Hi"));
+        assert!(starts_with_section_header("[integrated_multimodal_description]\n[Shot 1] Hi"));
+        assert!(!starts_with_section_header("[Shot 1] A red fox runs."));
+        assert!(!starts_with_section_header("[reference generation] A red fox runs."));
+        assert!(!starts_with_section_header("[video editing] Replace the sky."));
+
+        // 2. T2VA / FL2VA with `[summary]` bracket header strips Ref2VA heading, keeps all user
+        //    text, and suppresses hallucinated music with `non_diegetic_music: N/A`.
+        let t2va_bracket = fl2va_text("[summary]\nA quiet mountain lake at dusk.", "", "");
+        assert_eq!(
+            t2va_bracket,
+            "A quiet mountain lake at dusk.\n\naudio: N/A\n\nnon_diegetic_music: N/A"
+        );
+        let t2va_inline = fl2va_text("[summary] A quiet mountain lake at dusk.", "", "");
+        assert_eq!(
+            t2va_inline,
+            "A quiet mountain lake at dusk.\n\naudio: N/A\n\nnon_diegetic_music: N/A"
+        );
+
+        // 3. T2VA / FL2VA preserves `integrated_multimodal_description:`, `[overall_soundscape]`,
+        //    and `[non_diegetic_music]` without emitting duplicate `audio: N/A` or music `N/A`.
+        let t2va_imd = fl2va_text(
+            "integrated_multimodal_description: [Shot 1] A steady tracking shot.\n\naudio: Birdsong.",
+            "",
+            "",
+        );
+        assert_eq!(
+            t2va_imd,
+            "integrated_multimodal_description: [Shot 1] A steady tracking shot.\n\naudio: Birdsong.\n\nnon_diegetic_music: N/A"
+        );
+        let t2va_bracket_full = fl2va_text(
+            "[summary]\nBaker opens shop.\n\n[detailed_description]\n[Shot 1] Medium shot.\n\n[overall_soundscape]\nShutters scrape open.\n\n[non_diegetic_music]\nSoft acoustic guitar.",
+            "",
+            "",
+        );
+        assert!(t2va_bracket_full.contains("Baker opens shop."));
+        assert!(t2va_bracket_full.contains("[Shot 1] Medium shot."));
+        assert!(t2va_bracket_full.contains("overall_soundscape:\nShutters scrape open."));
+        assert!(t2va_bracket_full.contains("non_diegetic_music:\nSoft acoustic guitar."));
+        assert!(!t2va_bracket_full.contains("audio: N/A"));
+        assert!(!t2va_bracket_full.contains("non_diegetic_music: N/A"));
+
+        // 4. T2VA / FL2VA with music only inserts `audio: N/A` before `non_diegetic_music:`.
+        let t2va_music_only = fl2va_text(
+            "[Shot 1] Slow push-in on wet cobblestones.\n\nnon_diegetic_music: Solo cello.",
+            "",
+            "",
+        );
+        assert_eq!(
+            t2va_music_only,
+            "[Shot 1] Slow push-in on wet cobblestones.\n\naudio: N/A\n\nnon_diegetic_music: Solo cello."
+        );
+
+        // 5. Ref2VA with `[summary]` + `[integrated_multimodal_description]` synthesizes the
+        //    official 6-section template cleanly without losing user prose.
+        let refs = vec![StoryReference::new("Hero", StoryReferenceKind::Character)];
+        let ref_call = segment_call(
+            "[summary]\n<Hero> crosses a foggy bridge at dawn.\n\n[integrated_multimodal_description]\n[Shot 1] <Hero> strides forward as fog curls around the railing.\n\n[overall_soundscape]\nFootsteps on wet planks.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(ref_call.warnings.is_empty(), "warnings: {:?}", ref_call.warnings);
+        let p = &ref_call.prompt;
+        assert!(p.contains("subject_definitions:\n<Hero> is the character shown in <Picture 1>."));
+        assert!(p.contains("summary:\n[reference generation] <Hero> crosses a foggy bridge at dawn."));
+        assert!(p.contains(&format!("retention_analysis:\n<Hero>: {KEEP_LOOK_RETENTION}")));
+        assert!(p.contains("detailed_description:\n[Shot 1] <Hero> strides forward as fog curls around the railing."));
+        assert!(p.contains("overall_soundscape:\nFootsteps on wet planks."));
+        assert!(p.contains("non_diegetic_music:\nN/A"));
+
+        // 6. Ref2VA `--no-enhance` raw prompt wraps cleanly without dropping user text.
+        let raw_call = segment_call(
+            "<Hero> waves from the pier.",
+            &refs,
+            &SegmentCallOptions::default(),
+        );
+        assert!(raw_call.prompt.contains("summary:\n[reference generation]"));
+        assert!(raw_call.prompt.contains("detailed_description:\n<Hero> waves from the pier."));
+        assert!(raw_call.prompt.contains("overall_soundscape:\nN/A"));
+        assert!(raw_call.prompt.contains("non_diegetic_music:\nN/A"));
     }
 }

@@ -1031,7 +1031,7 @@ pub(crate) fn orbit_prepared_to_minimax_h3_invocation(
     let h3_orbit = minimax_h3::OrbitRequest {
         subject: minimax_h3::MediaSource::Staged(subject_path),
         subject_mention: req.subject_mention,
-        instructions: req.prompt,
+        prompt: req.prompt,
         loop_mode: req.loop_mode,
         width: req.width,
         height: req.height,

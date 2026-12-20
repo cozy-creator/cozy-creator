@@ -789,7 +789,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "edit",
     title: "MiniMax H3",
-    summary: "A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture.",
+    summary: "A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -811,7 +811,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "minimax-h3",
     function: "generate",
     title: "MiniMax H3",
-    summary: "One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+    summary: "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
     runtime: "strassen",
     output: "video",
     internal: false,
@@ -1803,12 +1803,12 @@ export interface Ltx25RetakeRequest {
   seed?: number | null;
 }
 
-/** Request payload for `minimax-h3/edit`: A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture. */
+/** Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture. */
 export interface MinimaxH3EditRequest {
   plate: ModelMediaInput;
   edit?: "character_swap" | "head_swap" | "motion_transfer" | "style_transfer" | "vfx_edit";
-  summary?: ModelPromptInput;
-  beats: Array<{ duration?: number; description?: ModelPromptInput }>;
+  prompt?: ModelPromptInput;
+  duration_s?: number | null;
   turbo?: boolean;
   quality?: "draft" | "standard" | "full";
   seed?: number | null;
@@ -1830,12 +1830,10 @@ export interface MinimaxH3Fl2vaSegmentRequest {
   latents?: boolean;
 }
 
-/** Request payload for `minimax-h3/generate`: One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
+/** Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from. */
 export interface MinimaxH3GenerateRequest {
-  summary?: ModelPromptInput;
-  beats: Array<{ duration?: number; description?: ModelPromptInput }>;
-  soundscape?: ModelPromptInput;
-  music?: ModelPromptInput;
+  prompt?: ModelPromptInput;
+  duration_s?: number;
   aspect_ratio?: string | null;
   first_frame?: ModelMediaInput | null;
   last_frame?: ModelMediaInput | null;
@@ -2638,7 +2636,7 @@ export interface CozyModels {
   readonly minimax_h3: {
     readonly edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
-    readonly generate: <TJson = JsonValue>(input: MinimaxH3GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
+    readonly generate: <TJson = JsonValue>(input?: MinimaxH3GenerateRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly quantize: <TJson = JsonValue>(input: MinimaxH3QuantizeRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly ref2va_segment: <TJson = JsonValue>(input: MinimaxH3Ref2vaSegmentRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
     readonly regenerate_shot: <TJson = JsonValue>(input: MinimaxH3RegenerateShotRequest, options?: ModelCallOptions) => Promise<RunResult<TJson>>;
@@ -2791,7 +2789,7 @@ export function createModels(client: CozyClient): CozyModels {
     minimax_h3: {
       edit: <TJson = JsonValue>(input: MinimaxH3EditRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/edit", { ...options, input: toRawInput(input) }),
       fl2va_segment: <TJson = JsonValue>(input: MinimaxH3Fl2vaSegmentRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/fl2va_segment", { ...options, input: toRawInput(input) }),
-      generate: <TJson = JsonValue>(input: MinimaxH3GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/generate", { ...options, input: toRawInput(input) }),
+      generate: <TJson = JsonValue>(input?: MinimaxH3GenerateRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/generate", { ...options, input: toRawInput(input) }),
       quantize: <TJson = JsonValue>(input: MinimaxH3QuantizeRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/quantize", { ...options, input: toRawInput(input) }),
       ref2va_segment: <TJson = JsonValue>(input: MinimaxH3Ref2vaSegmentRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/ref2va_segment", { ...options, input: toRawInput(input) }),
       regenerate_shot: <TJson = JsonValue>(input: MinimaxH3RegenerateShotRequest, options?: ModelCallOptions) => client.run<TJson>("minimax-h3/regenerate_shot", { ...options, input: toRawInput(input) }),

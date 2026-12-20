@@ -831,7 +831,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "edit",
         "title": "MiniMax H3",
-        "summary": "A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture.",
+        "summary": "A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -853,7 +853,7 @@ MODEL_SPECS: Final[dict[ModelTarget, ModelSpecMeta]] = {
         "package": "minimax-h3",
         "function": "generate",
         "title": "MiniMax H3",
-        "summary": "One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
+        "summary": "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from.",
         "runtime": "strassen",
         "output": "video",
         "internal": False,
@@ -2032,18 +2032,13 @@ class Ltx25RetakeRequest(TypedDict, total=False):
     seed: int | None
 
 
-class MinimaxH3EditBeatsItem(TypedDict, total=False):
-    duration: int
-    description: PromptInput
-
-
 class MinimaxH3EditRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/edit`: A plate edited by its summary and beats, on Ref2VA under the chosen edit's LoRA slot. With no picture in a beat, the plate's own first frame is the picture."""
+    """Request payload for `minimax-h3/edit`: A plate edited from `prompt` on Ref2VA under the chosen edit's LoRA slot. With no picture mentioned in `prompt`, the plate's own first frame is the picture."""
 
     plate: MediaInput
     edit: Literal["character_swap", "head_swap", "motion_transfer", "style_transfer", "vfx_edit"]
-    summary: PromptInput
-    beats: Sequence[MinimaxH3EditBeatsItem]
+    prompt: PromptInput
+    duration_s: float | None
     turbo: bool
     quality: Literal["draft", "standard", "full"]
     seed: int | None
@@ -2066,11 +2061,6 @@ class MinimaxH3Fl2vaSegmentRequest(TypedDict, total=False):
     latents: bool
 
 
-class MinimaxH3GenerateBeatsItem(TypedDict, total=False):
-    duration: int
-    description: PromptInput
-
-
 class MinimaxH3GeneratePickupTake(TypedDict, total=False):
     latents: None | MediaInput
     own: bool
@@ -2083,12 +2073,10 @@ class MinimaxH3GeneratePickup(TypedDict, total=False):
 
 
 class MinimaxH3GenerateRequest(TypedDict, total=False):
-    """Request payload for `minimax-h3/generate`: One continuous shot of any length, with sound (README.md): a summary, then what happens, beat by beat, each text with the references it mentions; an optional first and last frame; and Pick up from here, which goes on from a take at a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
+    """Request payload for `minimax-h3/generate`: One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last frame, and Pick up from here, which continues a take from a frame. Returns the video and its latents, which a pickup of it resumes and an upscale starts from."""
 
-    summary: PromptInput
-    beats: Sequence[MinimaxH3GenerateBeatsItem]
-    soundscape: PromptInput
-    music: PromptInput
+    prompt: PromptInput
+    duration_s: float
     aspect_ratio: str | None
     first_frame: MediaInput | None
     last_frame: MediaInput | None
@@ -4547,7 +4535,7 @@ class MinimaxH3Models:
 
     def generate(
         self,
-        request: MinimaxH3GenerateRequest,
+        request: MinimaxH3GenerateRequest | None = None,
         *,
         project: str | None = None,
         on: str | Sequence[str] | None = None,
@@ -6406,10 +6394,8 @@ __all__: list[str] = [
     "MOSS_IMAGE_TEXT_TO_IMAGE",
     "MOSS_IMAGE_UPSCALE",
     "MediaInput",
-    "MinimaxH3EditBeatsItem",
     "MinimaxH3EditRequest",
     "MinimaxH3Fl2vaSegmentRequest",
-    "MinimaxH3GenerateBeatsItem",
     "MinimaxH3GeneratePickup",
     "MinimaxH3GeneratePickupTake",
     "MinimaxH3GenerateRequest",

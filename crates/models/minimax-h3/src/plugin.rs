@@ -624,35 +624,29 @@ pub fn h3_default_workspace_resolver(stripe: Option<H3ActivationStripeConfig>) -
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
     entrypoint = "generate",
-    summary = "One continuous shot of any length, with sound: a summary, beats, optional soundscape/music references, optional first/last keyframes, pickup continuation, and PDD-8 Turbo / full flow-matching controls."
+    summary = "One continuous shot up to 15 seconds, with sound: a single prompt with optional audio, image, and video references, duration, optional first and last keyframes, pickup continuation, and PDD-8 Turbo / full flow-matching controls.",
+    retired(
+        "instructions" => "The `instructions` field is retired; use `prompt` instead.",
+        "summary" => "The `summary` field is retired; use `prompt` instead.",
+        "beats" => "The `beats` field is retired; use `prompt` and `duration_s` instead.",
+        "soundscape" => "The `soundscape` field is retired; describe audio in `prompt` instead.",
+        "music" => "The `music` field is retired; describe music in `prompt` instead."
+    )
 )]
 pub struct MinimaxH3Inputs {
     #[cozy(
-        alias = "prompt",
         staged_media(audio, image, video),
         default,
         type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}"
     )]
-    pub summary: PromptInput,
+    pub prompt: PromptInput,
     #[cozy(
-        min_length = 1,
-        type_json = "{\"list\":{\"fields\":[{\"constraints\":{\"ge\":1,\"le\":15},\"default\":15,\"extra\":{\"total\":true,\"unit\":\"s\"},\"name\":\"duration\",\"type\":\"int\",\"wire\":\"optional\"},{\"default\":{\"references\":[],\"text\":\"\"},\"name\":\"description\",\"type\":{\"prompt\":[\"audio\",\"image\",\"video\"]},\"wire\":\"optional\"}]}}"
+        default = 5.0,
+        range(5.0..=15.0),
+        alias = "duration",
+        extra_json = "{\"step\":1,\"unit\":\"s\"}"
     )]
-    pub beats: Vec<Value>,
-    #[cozy(
-        staged_media(audio, image, video),
-        default,
-        extra_json = "{\"placeholder\":\"N/A\"}",
-        type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}"
-    )]
-    pub soundscape: PromptInput,
-    #[cozy(
-        staged_media(audio, image, video),
-        default,
-        extra_json = "{\"placeholder\":\"N/A\"}",
-        type_json = "{\"prompt\":{\"kinds\":[\"audio\",\"image\",\"video\"],\"labels\":[{\"as\":\"<{name}>\"}],\"promote_edit_to_front\":true}}"
-    )]
-    pub music: PromptInput,
+    pub duration_s: f64,
     #[cozy(extra_json = "{\"ratios\":{\"max\":4,\"min\":0.25}}")]
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(staged_media(image))]
@@ -739,7 +733,7 @@ pub const MINIMAX_H3_PLUGIN_SPEC: ModelSpec = ModelSpec {
     },
     prompting_profiles: &[],
     recipes: &[],
-    retired_fields: &[],
+    retired_fields: cozy_model_catalog::models::minimax_h3::SPEC.retired_fields,
 };
 
 // ============================================================================
@@ -1608,12 +1602,8 @@ mod tests {
             path: None,
         });
         let payload = json!({
-            "summary": "A glowing lantern drifts across a misty harbor at twilight",
-            "beats": [
-                { "duration": 5, "description": "Wide establishing shot of calm harbor waves" }
-            ],
-            "soundscape": "gentle water lapping against wooden pier",
-            "music": "soft cello sustain",
+            "prompt": "[summary]\nA glowing lantern drifts across a misty harbor at twilight.\n\n[detailed_description]\n[Shot 1] Wide establishing shot of calm harbor waves.\n\n[overall_soundscape]\nGentle water lapping against wooden pier.\n\n[non_diegetic_music]\nSoft cello sustain.",
+            "duration_s": 5.0,
             "aspect_ratio": "16:9",
             "first_frame": "img_first_01",
             "turbo": true,
@@ -1625,21 +1615,22 @@ mod tests {
             .expect("valid MinimaxH3Inputs wire JSON must parse");
         parsed.resolve_staged(&staged).unwrap();
         parsed.validate().unwrap();
+        assert_eq!(parsed.duration_s, 5.0);
         assert_eq!(parsed.seed, Some(1337));
         assert!(parsed.first_frame.as_ref().unwrap().is_resolved());
 
-        // Unknown and retired guidance-distilled fields (`guidance_scale`, `negative_prompt`)
-        // MUST fail loudly on both `MinimaxH3Inputs` and live `parse_minimax_h3_wire_request`!
+        // Unknown and retired guidance-distilled / legacy multi-beat fields MUST fail loudly
+        // on both `MinimaxH3Inputs` and live `parse_minimax_h3_wire_request`!
         assert!(
             MinimaxH3Inputs::from_wire_value(json!({
-                "beats": [{ "duration": 5 }],
+                "prompt": "misty harbor",
                 "unknown_legacy_flag": true
             }))
             .is_err()
         );
         for retired in [
-            json!({ "beats": [{ "duration": 5 }], "guidance_scale": 3.5 }),
-            json!({ "beats": [{ "duration": 5 }], "negative_prompt": "blurry" }),
+            json!({ "prompt": "misty harbor", "guidance_scale": 3.5 }),
+            json!({ "prompt": "misty harbor", "negative_prompt": "blurry" }),
         ] {
             assert!(MinimaxH3Inputs::from_wire_value(retired.clone()).is_err());
             let err = parse_minimax_h3_wire_request("generate", &retired, &staged, "")
@@ -1649,9 +1640,35 @@ mod tests {
                 "expected explicit guidance-distilled refusal, got: {err}"
             );
         }
+        for retired_key in ["instructions", "summary", "beats", "soundscape", "music"] {
+            let bad = json!({ retired_key: "legacy" });
+            let schema_err = MinimaxH3Inputs::from_wire_value(bad.clone()).unwrap_err();
+            assert!(
+                matches!(schema_err, cozy_plugin_spec::SchemaError::RetiredField { ref field, .. } if field == retired_key),
+                "MinimaxH3Inputs must refuse retired `{retired_key}`, got: {schema_err:?}"
+            );
+            let wire_err = parse_minimax_h3_wire_request("generate", &bad, &staged, "")
+                .expect_err("live H3 wire parser must reject retired multi-beat/instructions keys");
+            assert!(
+                wire_err.contains("retired"),
+                "expected retired error for `{retired_key}`, got: {wire_err}"
+            );
+        }
         let wire_fields = wire_fields_for_h3_entrypoint("generate").unwrap();
-        assert!(wire_fields.iter().all(|f| f.name != "guidance_scale"));
-        assert!(wire_fields.iter().all(|f| f.name != "negative_prompt"));
+        for forbidden in [
+            "guidance_scale",
+            "negative_prompt",
+            "instructions",
+            "summary",
+            "beats",
+            "soundscape",
+            "music",
+        ] {
+            assert!(
+                wire_fields.iter().all(|f| f.name != forbidden),
+                "wire fields must not expose retired `{forbidden}`"
+            );
+        }
 
         // 2. `MinimaxH3Plugin::run` MUST refuse cleanly instead of returning fake synthetic video!
         let plugin = MinimaxH3Plugin::new();
@@ -1718,8 +1735,8 @@ mod tests {
             909,
         ));
         let payload = json!({
-            "summary": "warm sunlit waves",
-            "beats": [{ "duration": 5, "description": "gentle ocean swell" }],
+            "prompt": "warm sunlit waves with gentle ocean swell",
+            "duration_s": 5.0,
             "aspect_ratio": "1:1",
             "turbo": true,
             "quality": "draft",

@@ -1496,37 +1496,43 @@ mod tests {
             Ok(false)
         );
 
-        // MiniMax-H3 shot needs rules
-        let wide = "size(request.summary.references) > 0 || size(request.soundscape.references) > 0 || size(request.music.references) > 0";
-        let resumed = "request.pickup != null";
-        let ref2va = format!("{wide} || ({resumed}) || size(request.beats) > 1 || request.beats.exists(b, size(b.description.references) > 0)");
-        let fl2va = format!("!({wide}) && !({resumed}) && request.beats.exists(b, size(b.description.references) == 0)");
-        let single_text_beat = json!({
-            "summary": {"text": "s", "references": []},
-            "soundscape": {"text": "", "references": []},
-            "music": {"text": "", "references": []},
+        // MiniMax-H3 shot needs rules (single-field `prompt` + `pickup`)
+        let ref2va = "size(request.prompt.references) > 0 || request.pickup != null";
+        let fl2va = "size(request.prompt.references) == 0 && request.pickup == null";
+        let plain_shot = json!({
+            "prompt": {"text": "a walk along the pier", "references": []},
             "pickup": null,
-            "beats": [{"description": {"text": "a walk", "references": []}}],
         });
-        assert_eq!(holds(&ref2va, &single_text_beat), Ok(false));
-        assert_eq!(holds(&fl2va, &single_text_beat), Ok(true));
-        let two_beats = json!({
-            "summary": {"text": "s", "references": []},
-            "soundscape": {"text": "", "references": []},
-            "music": {"text": "", "references": []},
+        assert_eq!(holds(ref2va, &plain_shot), Ok(false));
+        assert_eq!(holds(fl2va, &plain_shot), Ok(true));
+        let with_ref = json!({
+            "prompt": {"text": "<hero> walks", "references": [{"type": "image"}]},
             "pickup": null,
-            "beats": [
-                {"description": {"text": "a", "references": []}},
-                {"description": {"text": "b", "references": []}},
-            ],
         });
-        assert_eq!(holds(&ref2va, &two_beats), Ok(true));
+        assert_eq!(holds(ref2va, &with_ref), Ok(true));
+        assert_eq!(holds(fl2va, &with_ref), Ok(false));
+        let with_pickup = json!({
+            "prompt": {"text": "continue the walk", "references": []},
+            "pickup": {"take": "sha256:abc", "out_frame": 124},
+        });
+        assert_eq!(holds(ref2va, &with_pickup), Ok(true));
+        assert_eq!(holds(fl2va, &with_pickup), Ok(false));
     }
 
     #[test]
     fn real_h3_and_qwen_image_2_estimates() {
-        // Real MiniMax-H3 shot estimate formulas from packages rc/0.28.0
-        let shot_seconds = "sum(request.beats.map(b, double(b.duration)))";
+        // Real MiniMax-H3 shot estimate formula (`duration_s`) + generic list-sum comprehension coverage.
+        let h3_builtin = api::builtins::find("minimax-h3").expect("minimax-h3 builtin").interface_value();
+        let h3_gen = api::interface::entrypoint(&h3_builtin, "generate").expect("minimax-h3/generate");
+        let h3_cost = Cost::of(h3_gen, &json!({"duration_s": 10.0, "turbo": true}));
+        assert!(h3_cost.faults.is_empty(), "h3 estimate faults: {:?}", h3_cost.faults);
+        assert!(h3_cost.size_unanswered.is_empty());
+        assert_eq!(h3_cost.size.values.get("seconds"), Some(&10.0));
+        assert_eq!(h3_cost.size.values.get("segments"), Some(&1.0));
+        assert_eq!(h3_cost.size.values.get("steps"), Some(&8.0));
+
+        // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).
+        let shot_seconds = "sum(request.clips.map(c, double(c.duration)))";
         let row_seconds = "measured(machine).request.seconds";
         let asked_shape = "(0.06 + 0.94 * (max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) + 0.585 * (double(int((size.seconds + 14.999) / 15.0)) - 1.0)) * size.steps / 8.0)";
         let row_shape = format!("(0.06 + 0.94 * (max(0.17, pow(min({row_seconds}, 15.0) / 15.0, 1.6)) + 0.585 * (double(int(({row_seconds} + 14.999) / 15.0)) - 1.0)))");
@@ -1534,14 +1540,14 @@ mod tests {
             "name": "generate",
             "request": {
                 "fields": [
-                    {"name": "beats", "type": {"list": {"fields": [{"name": "duration", "type": "float"}]}}, "default": []},
+                    {"name": "clips", "type": {"list": {"fields": [{"name": "duration", "type": "float"}]}}, "default": []},
                     {"name": "turbo", "type": "bool", "default": true},
                     {"name": "steps", "type": {"union": ["int", "null"]}, "default": null}
                 ]
             },
             "estimate": {
                 "size": {
-                    "beats": "double(size(request.beats))",
+                    "clips": "double(size(request.clips))",
                     "seconds": shot_seconds,
                     "segments": format!("double(int(({shot_seconds} + 14.999) / 15.0))"),
                     "steps": "request.turbo ? 8.0 : (request.steps != null ? double(request.steps) : 40.0)",
@@ -1552,10 +1558,10 @@ mod tests {
         let doc = json!({"entrypoints": [h3_entry]});
         assert_eq!(estimate_faults(&doc), Vec::<String>::new());
 
-        let cost = Cost::of(&doc["entrypoints"][0], &json!({"beats": [{"duration": 15}, {"duration": 15}], "turbo": true}));
+        let cost = Cost::of(&doc["entrypoints"][0], &json!({"clips": [{"duration": 15}, {"duration": 15}], "turbo": true}));
         assert!(cost.faults.is_empty());
         assert!(cost.size_unanswered.is_empty());
-        assert_eq!(cost.size.values.get("beats"), Some(&2.0));
+        assert_eq!(cost.size.values.get("clips"), Some(&2.0));
         assert_eq!(cost.size.values.get("seconds"), Some(&30.0));
         assert_eq!(cost.size.values.get("segments"), Some(&2.0));
         assert_eq!(cost.size.values.get("steps"), Some(&8.0));

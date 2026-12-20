@@ -328,6 +328,67 @@ mod tests {
         .unwrap_err();
         assert!(matches!(qwen_write_err, SchemaError::RetiredField { ref field, .. } if field == "instructions"));
 
+        // Owner decision (2026-12-20): MiniMax-H3 collapses multi-beat (`summary`/`beats`/`soundscape`/`music`)
+        // into a single `prompt` + `duration_s` (with `duration` alias); all 5 retired keys fail loudly.
+        let h3_gen = models::minimax_h3::GenerateInput::from_wire_value(json!({
+            "prompt": "[summary]\nA red fox runs across fresh snow."
+        }))
+        .expect("minimax-h3/generate accepts single `prompt` with default duration_s");
+        assert_eq!(h3_gen.prompt.text, "[summary]\nA red fox runs across fresh snow.");
+        assert_eq!(h3_gen.duration_s, 5.0);
+
+        let h3_gen_alias = models::minimax_h3::GenerateInput::from_wire_value(json!({
+            "prompt": "A red fox runs across fresh snow.",
+            "duration": 12
+        }))
+        .expect("minimax-h3/generate accepts `duration` alias for `duration_s`");
+        assert_eq!(h3_gen_alias.duration_s, 12.0);
+
+        let h3_edit_default = models::minimax_h3::EditInput::from_wire_value(json!({
+            "plate": "sha256:plate0",
+            "prompt": "Turn daylight into moody twilight rain."
+        }))
+        .expect("minimax-h3/edit accepts single `prompt` and omits duration_s by default");
+        assert_eq!(h3_edit_default.prompt.text, "Turn daylight into moody twilight rain.");
+        assert_eq!(h3_edit_default.duration_s, None);
+
+        let h3_edit_alias = models::minimax_h3::EditInput::from_wire_value(json!({
+            "plate": "sha256:plate0",
+            "prompt": "Turn daylight into moody twilight rain.",
+            "duration": 9.0
+        }))
+        .expect("minimax-h3/edit accepts `duration` alias for `duration_s`");
+        assert_eq!(h3_edit_alias.duration_s, Some(9.0));
+
+        for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
+            let gen_err = models::minimax_h3::GenerateInput::from_wire_value(json!({
+                retired: "legacy"
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(gen_err, SchemaError::RetiredField { ref field, .. } if field == retired),
+                "minimax-h3/generate must fail loudly with RetiredField for `{retired}`, got {gen_err:?}"
+            );
+
+            let edit_err = models::minimax_h3::EditInput::from_wire_value(json!({
+                "plate": "sha256:plate0",
+                retired: "legacy"
+            }))
+            .unwrap_err();
+            assert!(
+                matches!(edit_err, SchemaError::RetiredField { ref field, .. } if field == retired),
+                "minimax-h3/edit must fail loudly with RetiredField for `{retired}`, got {edit_err:?}"
+            );
+
+            let spec_err = models::minimax_h3::SPEC
+                .check_retired_field(None, retired)
+                .unwrap_err();
+            assert!(
+                matches!(spec_err, SchemaError::RetiredField { ref field, .. } if field == retired),
+                "minimax-h3 SPEC must fail loudly with RetiredField for `{retired}`, got {spec_err:?}"
+            );
+        }
+
         let prompt_models = [
             &models::anima::SPEC,
             &models::fibo_2::SPEC,
@@ -340,6 +401,7 @@ mod tests {
             &models::kandinsky_6::SPEC,
             &models::krea_2::SPEC,
             &models::ltx_2_5::SPEC,
+            &models::minimax_h3::SPEC,
             &models::minimax_h3_image::SPEC,
             &models::moss_image::SPEC,
             &models::orbit::SPEC,

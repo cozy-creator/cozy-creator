@@ -33,7 +33,7 @@ use crate::plugin_video_req::{
 };
 use crate::ref2va::RefKind;
 use crate::regenerate::{Regenerate2kPlan, RegeneratePreset, RegenerateResolution};
-use crate::{MinimaxH3Variant, frames_for_duration};
+use crate::{H3_MAX_DURATION_S, H3_MAX_FRAMES, MinimaxH3Variant, frames_for_duration};
 
 fn make_staged(entries: &[(&str, MediaKind, &str)]) -> StagedInputs {
     let mut s = StagedInputs::new();
@@ -520,14 +520,13 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
         assert!(err.contains("retired"), "expected retired error for {retired}: {err}");
     }
 
-    // Beats + aspect ratio not transposed + explicit steps disables turbo.
+    // Single-field `prompt` + `duration_s` + aspect ratio not transposed + explicit steps disables turbo.
     let req_9_16 = MinimaxH3Request::from_payload(
         &json!({
-            "summary": {"text": "Neon rain in Tokyo"},
-            "beats": [
-                {"duration": 4, "description": {"text": "Wide shot of wet crosswalk"}},
-                {"duration": 3, "description": {"text": "Close-up of ripples in a puddle"}}
-            ],
+            "prompt": {
+                "text": "[summary]\nNeon rain in Tokyo.\n\n[detailed_description]\n[Shot 1] Wide shot of wet crosswalk.\nAt 00:04.000, close-up of ripples in a puddle."
+            },
+            "duration_s": 7,
             "aspect_ratio": "9:16"
         }),
         "generate",
@@ -536,9 +535,9 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
     .unwrap();
     assert_eq!((req_9_16.width, req_9_16.height), (768, 1344));
     assert_eq!(req_9_16.duration_s, 7);
-    assert!(req_9_16.prompt.contains("summary:\nNeon rain in Tokyo"));
-    assert!(req_9_16.prompt.contains("[Shot 1] Wide shot of wet crosswalk"));
-    assert!(req_9_16.prompt.contains("At 00:04.000, Close-up of ripples in a puddle"));
+    assert!(req_9_16.effective_prompt.contains("Neon rain in Tokyo."));
+    assert!(req_9_16.effective_prompt.contains("[Shot 1] Wide shot of wet crosswalk."));
+    assert!(req_9_16.effective_prompt.contains("non_diegetic_music: N/A"));
 
     let explicit_steps = MinimaxH3Request::from_payload(
         &json!({ "prompt": "misty cedar ridge", "turbo": true, "steps": 50 }),
@@ -549,18 +548,18 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
     assert!(!explicit_steps.turbo);
     assert_eq!(explicit_steps.steps, 50);
 
-    // Video edit role classifies as anchor video plate and excludes from Qwen refs.
+    // Video edit role inside `prompt.references` classifies as anchor video plate and excludes from Qwen refs.
     let staged_edit = make_staged(&[
-        ("summary.references.0.file", MediaKind::Video, "/spool/plate.mp4"),
-        ("summary.references.1.file", MediaKind::Image, "/spool/hero.png"),
+        ("prompt.references.0.file", MediaKind::Video, "/spool/plate.mp4"),
+        ("prompt.references.1.file", MediaKind::Image, "/spool/hero.png"),
     ]);
     let edit_role_req = MinimaxH3Request::from_payload(
         &json!({
-            "summary": {
+            "prompt": {
                 "text": "Turn <clip> into twilight with <hero>",
                 "references": [
-                    { "key": "clip", "type": "video", "file": "summary.references.0.file", "role": "edit" },
-                    { "key": "hero", "type": "image", "file": "summary.references.1.file", "role": "reference" }
+                    { "key": "clip", "type": "video", "file": "prompt.references.0.file", "role": "edit" },
+                    { "key": "hero", "type": "image", "file": "prompt.references.1.file", "role": "reference" }
                 ]
             },
             "duration": 5.0
@@ -575,6 +574,7 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
     );
     assert_eq!(edit_role_req.references.len(), 1);
     assert_eq!(edit_role_req.references[0].kind, RefKind::Image);
+    assert_eq!(edit_role_req.duration_s, 5);
 
     // Pickup with cached latents + decoder attention pin.
     let staged_pickup = make_staged(&[
@@ -583,7 +583,7 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
     ]);
     let pickup_req = MinimaxH3Request::from_payload(
         &json!({
-            "summary": "The runner leaps across the rooftop",
+            "prompt": "The runner leaps across the rooftop",
             "pickup": {
                 "take": {
                     "file": "pickup.take.file",
@@ -609,6 +609,104 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
             .backend,
         AttentionBackend::Int8Mma
     );
+
+    // All 5 retired fields (`instructions`, `summary`, `beats`, `soundscape`, `music`) fail loudly.
+    for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
+        let gen_err = MinimaxH3Request::from_payload(&json!({ retired: "legacy" }), "generate", &inputs)
+            .expect_err("retired field must fail loudly on generate");
+        assert!(
+            gen_err.contains("retired"),
+            "expected retired error on generate for `{retired}`, got: {gen_err}"
+        );
+        let edit_err = MinimaxH3Request::from_payload(
+            &json!({ "plate": "plate.mp4", retired: "legacy" }),
+            "edit",
+            &inputs,
+        )
+        .expect_err("retired field must fail loudly on edit");
+        assert!(
+            edit_err.contains("retired"),
+            "expected retired error on edit for `{retired}`, got: {edit_err}"
+        );
+    }
+    let up_err = MinimaxH3UpscaleRequest::from_payload(
+        &json!({ "video": "vid0", "instructions": "legacy" }),
+        &inputs,
+    )
+    .expect_err("upscale must refuse retired instructions");
+    assert!(up_err.contains("retired"), "got: {up_err}");
+}
+
+#[test]
+fn minimax_h3_plate_edit_omitting_duration_defaults_to_max_frames_without_5s_truncation() {
+    let inputs = StagedInputs::new();
+
+    // 1. `minimax-h3/edit` without `duration_s` defaults to 15 s (`H3_MAX_FRAMES = 362`) so >5 s
+    //    plates are trimmed to their actual decoded length rather than silently truncated to 5 s.
+    let edit_default = MinimaxH3Request::from_payload(
+        &json!({
+            "plate": "plate_12s.mp4",
+            "edit": "vfx_edit",
+            "prompt": "[summary]\nAdd falling twilight snow across the street."
+        }),
+        "edit",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(edit_default.duration_s, H3_MAX_DURATION_S);
+    assert_eq!(edit_default.num_frames, H3_MAX_FRAMES);
+    assert!(edit_default.effective_prompt.contains("vfx_edit:"));
+    assert!(
+        edit_default
+            .effective_prompt
+            .contains("[video editing] Add falling twilight snow across the street.")
+    );
+
+    // 2. Explicit `duration_s` on `minimax-h3/edit` overrides the 15 s plate ceiling cleanly.
+    let edit_capped = MinimaxH3Request::from_payload(
+        &json!({
+            "plate": "plate_12s.mp4",
+            "edit": "style_transfer",
+            "prompt": "Painterly oil-on-canvas look.",
+            "duration_s": 8
+        }),
+        "edit",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(edit_capped.duration_s, 8);
+    assert_eq!(edit_capped.num_frames, frames_for_duration(8).unwrap());
+
+    // 3. `role: "edit"` anchor video inside `prompt.references` omitting `duration_s` also
+    //    preserves full plate duration up to `H3_MAX_FRAMES`.
+    let staged_anchor = make_staged(&[
+        ("prompt.references.0.file", MediaKind::Video, "/spool/plate_10s.mp4"),
+    ]);
+    let anchor_default = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": {
+                "text": "Turn <clip> into golden-hour fog",
+                "references": [
+                    { "key": "clip", "type": "video", "file": "prompt.references.0.file", "role": "edit" }
+                ]
+            }
+        }),
+        "generate",
+        &staged_anchor,
+    )
+    .unwrap();
+    assert_eq!(anchor_default.duration_s, H3_MAX_DURATION_S);
+    assert_eq!(anchor_default.num_frames, H3_MAX_FRAMES);
+
+    // 4. Plain `minimax-h3/generate` without a plate still defaults to 5 s (124 frames).
+    let plain_gen = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "A quiet alpine lake at sunrise." }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert_eq!(plain_gen.duration_s, 5);
+    assert_eq!(plain_gen.num_frames, frames_for_duration(5).unwrap());
 }
 
 #[test]
@@ -707,7 +805,7 @@ fn minimax_h3_plugin_warm_session_key_and_validate_before_load_invariants() {
     let orbit_req = plugin
         .prepare_wire(
             "orbit",
-            json!({"image": {"asset": "img0"}, "instructions": "smooth 360 orbit"}),
+            json!({"image": {"asset": "img0"}, "prompt": "smooth 360 orbit"}),
             &meta,
         )
         .unwrap();
@@ -767,12 +865,20 @@ fn minimax_h3_plugin_warm_session_key_and_validate_before_load_invariants() {
 
     // Sanity check `h3_trunk_need_set` returns None when no side-file AdaLN index is present.
     assert!(h3_trunk_need_set(&fl2va_only, "transformer").unwrap().is_none());
-    let _ = OrbitRequest::from_payload(
-        &json!({"image": {"asset": "img0"}, "instructions": "orbit"}),
+    let parsed_orbit = OrbitRequest::from_payload(
+        &json!({"image": {"asset": "img0"}, "prompt": "orbit"}),
         "orbit",
         &StagedInputs::new(),
     )
     .unwrap();
+    assert_eq!(parsed_orbit.prompt, "orbit");
+    let orbit_retired_err = OrbitRequest::from_payload(
+        &json!({"image": {"asset": "img0"}, "instructions": "orbit"}),
+        "orbit",
+        &StagedInputs::new(),
+    )
+    .expect_err("OrbitRequest must refuse retired `instructions`");
+    assert!(orbit_retired_err.contains("retired"), "got: {orbit_retired_err}");
 }
 
 #[test]
