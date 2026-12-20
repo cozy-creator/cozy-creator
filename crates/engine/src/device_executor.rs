@@ -1701,6 +1701,7 @@ impl DeviceExecutor {
                     Event::ResidencyReport
                     | Event::NcclUniqueIdMinted
                     | Event::NcclCommReady
+                    | Event::NcclInitFailed
                     | Event::NcclCommAborted
                     | Event::GangStepStopped
                     | Event::AckYielded
@@ -2286,6 +2287,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
         Some("residency_report") => Some(Event::ResidencyReport),
         Some("nccl_unique_id_minted") => Some(Event::NcclUniqueIdMinted),
         Some("nccl_comm_ready") => Some(Event::NcclCommReady),
+        Some("nccl_init_failed") => Some(Event::NcclInitFailed),
         Some("nccl_comm_aborted") => Some(Event::NcclCommAborted),
         Some("gang_step_stopped") => Some(Event::GangStepStopped),
         Some("ack_yielded") => Some(Event::AckYielded),
@@ -2318,6 +2320,7 @@ fn decode_frame(bytes: &[u8]) -> io::Result<Frame> {
                 | Event::ResidencyReport
                 | Event::NcclUniqueIdMinted
                 | Event::NcclCommReady
+                | Event::NcclInitFailed
                 | Event::NcclCommAborted
                 | Event::GangStepStopped
                 | Event::AckYielded

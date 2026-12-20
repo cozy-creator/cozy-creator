@@ -1,0 +1,134 @@
+//! Pure deterministic value types for `Engine::NodeScheduler` (`cl-1443`, `cl-1444`).
+//! ZERO I/O, ZERO `Instant`, ZERO `HashMap` (`BTreeMap`/`BTreeSet`/`VecDeque` only).
+
+use std::collections::BTreeSet;
+use api::machine::{InterconnectClass, RequestPriority};
+use executor_api::{AttemptId, GangControlStamp, GpuResidency, JobId, PhysicalGpuId, ScopeId, StagePhase};
+use serde::{Deserialize, Serialize};
+
+/// Monotonic millisecond tick supplied by the shell or WAL replay harness.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Tick(pub u64);
+impl Tick { pub fn elapsed_since(self, earlier: Tick) -> u64 { self.0.saturating_sub(earlier.0) } }
+
+/// Static hardware identity of one physical GPU discovered at boot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GpuDeviceInfo { pub gpu: PhysicalGpuId, pub ordinal: u32, pub total_vram_bytes: u64 }
+
+/// Exact pairwise GPU interconnect topology (NOT a flat whole-node class).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PairwiseTopology { #[default] SingleGpu, PcieOnly, NvSwitchFull, NvLinkIslands { islands: Vec<Vec<PhysicalGpuId>> } }
+impl PairwiseTopology {
+    pub fn to_interconnect_class(&self) -> InterconnectClass {
+        match self {
+            Self::SingleGpu | Self::PcieOnly => InterconnectClass::PcieFast,
+            Self::NvSwitchFull => InterconnectClass::NvSwitchFull,
+            Self::NvLinkIslands { islands } => InterconnectClass::NvLinkIslands { island_size: islands.iter().map(|i| i.len() as u32).max().unwrap_or(1) },
+        }
+    }
+}
+/// Authoritative per-GPU lifecycle state unifying lost, faulted, and foreign GPUs in `Out`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GpuState {
+    Healthy { idle_since: Tick },
+    Busy { job_id: JobId, gang_gpus: Vec<PhysicalGpuId>, phase: StagePhase },
+    DrainingForGang { target_job: JobId },
+    Out { reason: String },
+}
+impl Default for GpuState { fn default() -> Self { Self::Out { reason: "spawning".into() } } }
+/// Per-GPU live residency & preemption overlay exported for Calcifer quoting and status frames.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GpuStatusOverlay {
+    pub gpu: PhysicalGpuId, pub tier1_capable: bool, pub tier2_yield_eta_ms: Option<u64>,
+    pub nvml_free_bytes: u64, pub varena_reclaimable_bytes: u64, pub varena_pinned_bytes: u64,
+    pub nccl_comm_bytes: u64, pub warm_models: Vec<String>,
+}
+/// Canonical sorted GPU UUID tuple identifying a lazy per-gang NCCL communicator (`cl-1444`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CommKey(pub Vec<PhysicalGpuId>);
+impl CommKey {
+    pub fn new(mut gpus: Vec<PhysicalGpuId>) -> Self { gpus.sort(); gpus.dedup(); Self(gpus) }
+    pub fn contains(&self, gpu: &PhysicalGpuId) -> bool { self.0.binary_search(gpu).is_ok() }
+    pub fn rank0(&self) -> Option<&PhysicalGpuId> { self.0.first() }
+    pub fn len(&self) -> usize { self.0.len() }
+    pub fn is_empty(&self) -> bool { self.0.is_empty() }
+}
+/// Lifecycle state of one cached per-gang NCCL communicator (`cl-1444`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CommState {
+    Minting { comm_id: u64, comm_generation: u64, waiting_jobs: Vec<JobId> },
+    Initializing { comm_id: u64, comm_generation: u64, ready_ranks: BTreeSet<PhysicalGpuId>, waiting_jobs: Vec<JobId> },
+    Ready { comm_id: u64, comm_generation: u64, comm_vram_bytes: u64 },
+    Aborting { comm_id: u64, comm_generation: u64 },
+}
+impl CommState {
+    pub fn ids(&self) -> (u64, u64) {
+        match *self { Self::Minting { comm_id, comm_generation, .. } | Self::Initializing { comm_id, comm_generation, .. } | Self::Ready { comm_id, comm_generation, .. } | Self::Aborting { comm_id, comm_generation } => (comm_id, comm_generation) }
+    }
+}
+/// Priority class ordered lowest -> highest (`Background < Normal < Interactive < Child`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobPriority { Background, #[default] Normal, Interactive, Child }
+impl JobPriority {
+    pub fn to_request_priority(self) -> RequestPriority {
+        match self { Self::Child | Self::Interactive => RequestPriority::Interactive, Self::Normal => RequestPriority::Background, Self::Background => RequestPriority::Speculative }
+    }
+    pub fn is_non_interactive(self) -> bool { matches!(self, Self::Normal | Self::Background) }
+}
+
+/// Complete deterministic scheduling specification for one submitted job (`cl-1443`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct JobSpec {
+    pub id: JobId, pub scope_id: ScopeId, pub caller_id: Option<JobId>,
+    pub priority: JobPriority, pub enqueued_at: Tick, pub model_key: String,
+    pub allowed_widths: Vec<u32>, pub estimated_one_gpu_ms: Option<u64>,
+    pub workload_tokens: usize, pub cold_load_ms: u64,
+    pub per_rank_vram_bytes: u64, pub per_rank_host_ram_bytes: u64,
+    pub shared_slab_key: Option<String>, pub shared_slab_bytes: u64,
+    pub preferred_gpus: Vec<PhysicalGpuId>, pub is_gang_capable: bool,
+}
+
+/// Pure input events processed by [`super::Core::apply`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Event {
+    BootTopology { gpus: Vec<GpuDeviceInfo>, topology: PairwiseTopology, host_budget_limit_bytes: u64 },
+    WorkerRegistered { gpu: PhysicalGpuId, worker_incarnation: u64, step_yield: bool, nccl_version: i32 },
+    WorkerExited { gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
+    GpuFault { gpu: PhysicalGpuId, reason: String },
+    GpuRecovered { gpu: PhysicalGpuId },
+    ResidencyReport { gpu: PhysicalGpuId, worker_incarnation: u64, residency: GpuResidency },
+    SubmitJob(JobSpec),
+    PlanFailed { job_id: JobId, reason: String },
+    CancelJob { job_id: JobId, reason: String },
+    JobProgress { job_id: JobId, gpu: PhysicalGpuId, phase: StagePhase, step_ms: Option<u64>, remaining_ms: Option<u64> },
+    JobFinished { job_id: JobId, ok: bool, detail: String },
+    NcclUniqueIdMinted { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, unique_id_b64: String, worker_incarnation: u64 },
+    NcclCommReady { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64, comm_vram_bytes: u64 },
+    NcclInitFailed { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64, detail: String },
+    NcclCommAborted { comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, gpu: PhysicalGpuId, worker_incarnation: u64 },
+    // D2.5 cross-process 8-step gang preemption extension points (`cl-1445`).
+    GangStepStopped { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64 },
+    AckYielded { stamp: GangControlStamp, gpu: PhysicalGpuId, freed_vram_bytes: u64, post_reclaim_free_bytes: u64 },
+    AckNotYieldable { stamp: GangControlStamp, gpu: PhysicalGpuId, eta_ms: Option<u64>, reason: String },
+    LenderRestored { stamp: GangControlStamp, gpu: PhysicalGpuId, ok: bool, registration_valid: bool },
+    GangResumed { stamp: GangControlStamp, gpu: PhysicalGpuId, step_idx: u64 },
+}
+
+/// Pure side-effect commands emitted by [`super::Core::apply`] to the imperative shell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Command {
+    SpawnWorker { gpu: PhysicalGpuId, next_incarnation: u64 },
+    MintNcclUniqueId { gpu: PhysicalGpuId, worker_incarnation: u64, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId> },
+    InitNcclComm { gpu: PhysicalGpuId, worker_incarnation: u64, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, rank: u32, world_size: u32, ordered_physical_ranks: Vec<u32>, unique_id_b64: String },
+    AbortNcclComm { gpu: PhysicalGpuId, worker_incarnation: u64, comm_id: u64, comm_generation: u64, gang_gpus: Vec<PhysicalGpuId>, reason: String },
+    AttachSharedSlab { gpu: PhysicalGpuId, worker_incarnation: u64, slab_id: String, byte_len: u64 },
+    DetachSharedSlab { gpu: PhysicalGpuId, worker_incarnation: u64, slab_id: String },
+    DispatchGangRank { job_id: JobId, attempt_id: AttemptId, scope_id: ScopeId, gpu: PhysicalGpuId, worker_incarnation: u64, rank: u32, world_size: u32, gang_gpus: Vec<PhysicalGpuId>, comm_id: Option<u64>, comm_generation: Option<u64>, host_ram_credit_bytes: u64, vram_budget_bytes: u64 },
+    CancelWorkerJob { job_id: JobId, gpu: PhysicalGpuId, worker_incarnation: u64, reason: String },
+    FailJob { job_id: JobId, reason: String },
+    CompleteJob { job_id: JobId },
+}
