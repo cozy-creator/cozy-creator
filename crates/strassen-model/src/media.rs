@@ -142,9 +142,79 @@ pub fn order_edit_reference(prompt: &mut PromptInput, edit_first: bool) -> Resul
     Ok(edit)
 }
 
+/// Borrow a packed RGB8 clip or separate frames without constructing another packed copy.
+pub enum RgbFrames<'a> {
+    Packed(&'a [u8], usize),
+    Separate(&'a [Vec<u8>]),
+}
+
+/// Convert to [1,3,T,H,W] with the original per-channel normalization.
+/// Frame snapping repeats the last frame or trims the tail.
+pub fn rgb8_video_tensor(
+    ctx: &strassen::StepCtx,
+    input: RgbFrames<'_>,
+    frames: usize,
+    width: u32,
+    height: u32,
+) -> Result<strassen::Tensor> {
+    let bad = || ModelError::InvalidInput("invalid RGB8 clip size or frame count".into());
+    let (w, h) = (width as usize, height as usize);
+    let plane = w.checked_mul(h).filter(|&p| p > 0).ok_or_else(bad)?;
+    let stride = plane.checked_mul(3).ok_or_else(bad)?;
+    let thw = frames
+        .checked_mul(plane)
+        .filter(|&n| n > 0)
+        .ok_or_else(bad)?;
+    let count = match &input {
+        RgbFrames::Packed(rgb, n) if *n > 0 && n.checked_mul(stride) == Some(rgb.len()) => *n,
+        RgbFrames::Separate(list) if !list.is_empty() && list.iter().all(|v| v.len() == stride) => {
+            list.len()
+        }
+        _ => return Err(bad()),
+    };
+    let elements = thw.checked_mul(3).ok_or_else(bad)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(elements).map_err(|_| bad())?;
+    out.resize(elements, 0.0f32);
+    for i in 0..frames {
+        let index = i.min(count - 1);
+        let frame = match &input {
+            RgbFrames::Packed(rgb, _) => &rgb[index * stride..(index + 1) * stride],
+            RgbFrames::Separate(list) => list[index].as_slice(),
+        };
+        for (j, pixel) in frame.as_chunks::<3>().0.iter().enumerate() {
+            let at = i * plane + j;
+            for channel in 0..3 {
+                out[channel * thw + at] = f32::from(pixel[channel]) / 127.5 - 1.0;
+            }
+        }
+    }
+    let shape = [1, 3, frames, h, w];
+    if ctx.engine().is_cuda() {
+        Ok(ctx.from_host_f32_as_bf16(&out, shape)?)
+    } else {
+        Ok(ctx.from_host_f32(&out, shape)?)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn video_planes_preserve_order_and_repeat_only_the_last_frame() {
+        let ctx = strassen::StepCtx::new(4096);
+        let rgb = [255, 0, 0, 0, 255, 0];
+        let packed = rgb8_video_tensor(&ctx, RgbFrames::Packed(&rgb, 2), 3, 1, 1).unwrap();
+        let separate = [vec![255, 0, 0], vec![0, 255, 0]];
+        let split = rgb8_video_tensor(&ctx, RgbFrames::Separate(&separate), 3, 1, 1).unwrap();
+        let actual = ctx.to_host_f32(&packed).unwrap();
+        assert_eq!(packed.shape(), &[1, 3, 3, 1, 1]);
+        assert_eq!(actual, [1., -1., -1., -1., 1., 1., -1., -1., -1.]);
+        assert_eq!(actual, ctx.to_host_f32(&split).unwrap());
+        assert!(rgb8_video_tensor(&ctx, RgbFrames::Packed(&rgb, 3), 2, 1, 1).is_err());
+        assert!(rgb8_video_tensor(&ctx, RgbFrames::Separate(&[]), 1, 1, 1).is_err());
+    }
 
     #[test]
     fn map_order_array_order_and_edit_promotion() {
