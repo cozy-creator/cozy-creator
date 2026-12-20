@@ -1608,6 +1608,42 @@ pub struct DecodeGraphCache {
     cache: GraphCache<DecodeGraphSlotMeta>,
     owner: GraphOwner<DecodeGraphSlotMeta>,
     step_graph: StepGraph,
+    // Released after the captured graph objects, so a slot cannot be reclaimed early.
+    namespace: Option<std::sync::Arc<()>>,
+}
+
+#[derive(Default)]
+struct DecodeNamespaces(Vec<std::sync::Weak<()>>);
+
+impl DecodeNamespaces {
+    fn acquire(&mut self) -> Result<(u16, std::sync::Arc<()>)> {
+        // Recycle the lowest vacant namespace. Engine graph slots are bounded
+        // and persist across owners, so an ever-increasing counter leaks slots.
+        let index = self.0.iter().position(|owner| owner.strong_count() == 0)
+            .unwrap_or(self.0.len());
+        let ns = u16::try_from(0x8000 + index)
+            .map_err(|_| Error::Schedule("too many live Qwen graph sessions".into()))?;
+        let owner = std::sync::Arc::new(());
+        if index == self.0.len() {
+            self.0.push(std::sync::Arc::downgrade(&owner));
+        } else {
+            self.0[index] = std::sync::Arc::downgrade(&owner);
+        }
+        Ok((ns, owner))
+    }
+}
+
+#[test]
+fn live_qwen_graph_owners_do_not_collide_or_leak_slots() {
+    let mut pool = DecodeNamespaces::default();
+    let (first, lease) = pool.acquire().unwrap();
+    let (second, _other) = pool.acquire().unwrap();
+    assert_ne!(first, second);
+    drop(lease);
+    for _ in 0..4096 {
+        assert_eq!(pool.acquire().unwrap().0, first);
+    }
+    assert_eq!(pool.0.len(), 2);
 }
 
 impl std::fmt::Debug for DecodeGraphCache {
@@ -1630,6 +1666,7 @@ impl DecodeGraphCache {
             cache,
             owner,
             step_graph,
+            namespace: None,
         }
     }
 
@@ -1644,6 +1681,13 @@ impl DecodeGraphCache {
         key: &DecodeGraphKey,
         mut record: impl FnMut(&mut StepCtx) -> Result<()>,
     ) -> Result<DecodeGraphRunOutcome> {
+        if self.step_graph.is_enabled() && self.namespace.is_none() {
+            static POOL: std::sync::Mutex<DecodeNamespaces> =
+                std::sync::Mutex::new(DecodeNamespaces(Vec::new()));
+            let (ns, lease) = POOL.lock().unwrap_or_else(|e| e.into_inner()).acquire()?;
+            self.step_graph = StepGraph::with_slot_namespace(true, ns);
+            self.namespace = Some(lease);
+        }
         let structural_key = key.to_graph_key()?;
         let fp = structural_key.fingerprint();
         let phase_id = u16::from(key.has_mtp);
