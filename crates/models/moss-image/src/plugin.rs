@@ -27,7 +27,7 @@ use cozy_model_catalog::models::moss_image::{
     SPEC as MOSS_IMAGE_SPEC, TextToImageInput, UpscaleInput,
 };
 use cozy_plugin_spec::{
-    AspectRatio, ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
+    ImageArtifact, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec,
     OutputArtifact, PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
@@ -49,11 +49,16 @@ use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
     SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeTileConfig,
 };
-use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
+use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
+use strassen_model::media::parse_role_is_edit;
+use strassen_model::prepare::parse_aspect_or_square;
+use strassen_model::vram::{resolve_image_vae, trim_for_vae};
 use strassen_media::edit_frame::resolve_inherited_canvas_aspect;
 use strassen_media::fit::SizeRule;
 use strassen_media::resize::{RoundingMode, downsample_rgb8_max_pixels, resize_cover_crop_rgb8};
 use strassen_model::prepare::take_wire_field;
+use strassen_model::media::probe_staged_image_dims;
+use strassen_model::prepare::{bounded_steps, denoise_strength, image_guidance};
 use strassen_model::{
     decode_staged_image_rgb, NormalizedModelPlugin, VmmDenoiseSession, emit_rgba8_image,
     BoundReferenceRecord, DenoiseConfig, DenoiseLoop, DenoiseStepOutput, ModelError,
@@ -312,19 +317,6 @@ impl NormalizedMossRequest {
     }
 }
 
-fn parse_role_is_edit(role: Option<&str>) -> std::result::Result<bool, String> {
-    match role {
-        None => Ok(false),
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "" | "reference" | "ref" => Ok(false),
-            "edit" => Ok(true),
-            other => Err(format!(
-                "unsupported reference `role` {other:?} (expected `reference` or `edit`)"
-            )),
-        },
-    }
-}
-
 fn parse_direct_references_and_controls(
     raw: Vec<Value>,
 ) -> Result<(Vec<PreparedReference>, Vec<PreparedControl>)> {
@@ -500,19 +492,6 @@ fn parse_regions(raw: Option<Vec<Value>>) -> Result<Vec<LayoutRegion>> {
     Ok(out)
 }
 
-fn parse_aspect_pair_u32(aspect_ratio: Option<&AspectRatio>) -> (u32, u32) {
-    let Some(ar) = aspect_ratio else {
-        return (1, 1);
-    };
-    let Ok((aw, ah)) = parse_aspect_pair(ar.as_str()) else {
-        return (1, 1);
-    };
-    let scale = 1000.0;
-    let w = (aw * scale).round().max(1.0) as u32;
-    let h = (ah * scale).round().max(1.0) as u32;
-    (w, h)
-}
-
 #[derive(Default)]
 struct RenderOptions {
     width_opt: Option<u32>,
@@ -565,17 +544,7 @@ fn normalize_moss_request(
     } else {
         1.0
     };
-    let denoise = match denoise_opt {
-        Some(d) => {
-            if !d.is_finite() || d <= 0.0 || d > 1.0 {
-                return Err(ModelError::InvalidInput(format!(
-                    "`denoise` ({d}) must be finite and in (0.0, 1.0]"
-                )));
-            }
-            d
-        }
-        None => default_denoise,
-    };
+    let denoise = denoise_strength(denoise_opt)?.unwrap_or(default_denoise);
 
     let is_edit = !references.is_empty() && !is_control;
 
@@ -586,17 +555,7 @@ fn normalize_moss_request(
     } else {
         MOSS_DEFAULT_STEPS
     };
-    let steps = match steps_opt {
-        Some(s) => {
-            if s < 1 || s > MOSS_MAX_STEPS as i64 {
-                return Err(ModelError::InvalidInput(format!(
-                    "`steps` ({s}) must be in 1..={MOSS_MAX_STEPS}"
-                )));
-            }
-            s as usize
-        }
-        None => default_steps,
-    };
+    let steps = bounded_steps(steps_opt, default_steps, MOSS_MAX_STEPS as i64)?;
 
     let default_guidance = if is_control {
         MOSS_CONTROL_DEFAULT_GUIDANCE
@@ -605,17 +564,7 @@ fn normalize_moss_request(
     } else {
         MOSS_DEFAULT_GUIDANCE
     };
-    let guidance_scale = match guidance_opt {
-        Some(g) => {
-            if !g.is_finite() || !(0.0..=50.0).contains(&g) {
-                return Err(ModelError::InvalidInput(format!(
-                    "`guidance` ({g}) must be finite and in 0.0..=50.0"
-                )));
-            }
-            g as f32
-        }
-        None => default_guidance,
-    };
+    let guidance_scale = image_guidance(guidance_opt, default_guidance)?;
 
     let target_mp = megapixels.unwrap_or(MOSS_EDIT_DEFAULT_MEGAPIXELS);
     if !target_mp.is_finite() || target_mp <= 0.0 || target_mp > 16.0 {
@@ -623,7 +572,7 @@ fn normalize_moss_request(
             "`megapixels` ({target_mp}) must be finite and in (0.0, 16.0]"
         )));
     }
-    let (rw, rh) = parse_aspect_pair_u32(aspect_ratio.as_ref());
+    let (rw, rh) = parse_aspect_or_square(aspect_ratio.as_ref());
     let (ar_w, ar_h) = resolve_moss_edit_dimensions(rw, rh, Some(target_mp))
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
@@ -682,19 +631,6 @@ fn normalize_moss_request(
         output_format: ImageFormat::Webp,
         adjustments,
     })
-}
-
-fn probe_staged_image_dims(media: &StagedMedia) -> Option<(u32, u32)> {
-    let res = media.resolved()?;
-    res.width
-        .zip(res.height)
-        .filter(|&(w, h)| w > 0 && h > 0)
-        .or_else(|| {
-            res.path()
-                .and_then(strassen_media::image::probe_file)
-                .filter(|h| h.width > 0 && h.height > 0)
-                .map(|h| (h.width, h.height))
-        })
 }
 
 fn estimate_moss_reference_tokens(eff_w: u32, eff_h: u32, req: &NormalizedMossRequest) -> u32 {
@@ -950,53 +886,6 @@ impl MossImagePlugin {
         f32_to_bf16_bytes(&vals)
     }
 
-    fn resolve_vae_handle(
-        session_vae: &mut Option<Arc<SharedFlux2VaeHandle>>,
-        weights: &WeightSlots,
-        dit_engine: &Arc<Engine>,
-    ) -> Result<Arc<SharedFlux2VaeHandle>> {
-        if let Some(shared) =
-            weights.resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
-        {
-            *session_vae = Some(Arc::clone(&shared));
-            return Ok(shared);
-        }
-        if let Some(existing) = session_vae.as_ref() {
-            return Ok(Arc::clone(existing));
-        }
-        let vae_ck = weights
-            .checkpoint("vae")
-            .or_else(|| weights.checkpoint("model"))
-            .or_else(|| weights.checkpoint("transformer"))
-            .ok_or_else(|| {
-                ModelError::Weights(
-                    "MOSS-Image requires either a shared MossVae resource or a bound `vae`/`model` checkpoint".into(),
-                )
-            })?;
-        let vae_engine = Arc::clone(dit_engine);
-        let vae = MossVae::from_checkpoint(Arc::clone(&vae_engine), Arc::clone(vae_ck))
-            .map_err(|e| ModelError::Weights(format!("failed to load MossVae: {e}")))?;
-        let handle = Arc::new(SharedFlux2VaeHandle {
-            engine: vae_engine,
-            vae: Arc::new(vae),
-        });
-        *session_vae = Some(Arc::clone(&handle));
-        Ok(handle)
-    }
-
-    fn trim_dit_for_vae_if_tight(dit_engine: &Arc<Engine>) {
-        dit_engine.release_ephemeral_buffers();
-        let tight_budget = dit_engine.vram_budget_bytes() > 0
-            && dit_engine.vram_budget_bytes() < MOSS_CORESIDENT_VAE_MIN_VRAM;
-        let low_free = dit_engine
-            .mem_info()
-            .is_some_and(|(used, total)| total.saturating_sub(used) < MOSS_VAE_MIN_FREE_VRAM);
-        if tight_budget || low_free {
-            let _ = dit_engine.release_cudnn_scratch();
-            let _ = dit_engine.reclaim_own_vmm_weights();
-        }
-    }
-
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -1210,24 +1099,22 @@ impl MossImagePlugin {
         // 5. Resolve shared/bound MossVae and encode any reference/control/start-frame images.
         let needs_vae_for_inputs =
             !decoded_refs.is_empty() || !prepared_controls.is_empty() || decoded_init.is_some();
-        let vae_handle = if needs_vae_for_inputs
-            || ctx
-                .weights()
-                .resource::<SharedFlux2VaeHandle>(SHARED_FLUX2_VAE_RESOURCE_KEY)
-                .is_some()
-            || ctx.weights().has_slot("vae")
-            || ctx.weights().has_slot("model")
-        {
-            let weights_clone = ctx.weights().clone();
-            let sess = ctx.session_as_mut::<MossImageSession>()?;
-            Some(Self::resolve_vae_handle(
-                &mut sess.shared_vae,
-                &weights_clone,
-                &dit_engine,
-            )?)
-        } else {
-            None
-        };
+        let weights = ctx.weights();
+        let vae_handle = resolve_image_vae(
+            weights,
+            &mut ctx.session_as_mut::<MossImageSession>()?.shared_vae,
+            SHARED_FLUX2_VAE_RESOURCE_KEY,
+            needs_vae_for_inputs,
+            "MOSS-Image requires either a shared MossVae resource or a bound `vae`/`model` checkpoint",
+            |ck| {
+                let vae = MossVae::from_checkpoint(Arc::clone(&dit_engine), ck)
+                    .map_err(|e| ModelError::Weights(format!("failed to load MossVae: {e}")))?;
+                Ok(SharedFlux2VaeHandle {
+                    engine: Arc::clone(&dit_engine),
+                    vae: Arc::new(vae),
+                })
+            },
+        )?;
 
         let patch_px = vae_handle
             .as_ref()
@@ -1249,7 +1136,7 @@ impl MossImagePlugin {
                     "MOSS-Image edit/control/upscale/i2i requires a bound `vae` / `SharedFlux2VaeHandle`".into(),
                 )
             })?;
-            Self::trim_dit_for_vae_if_tight(&dit_engine);
+            trim_for_vae(&dit_engine, MOSS_CORESIDENT_VAE_MIN_VRAM, MOSS_VAE_MIN_FREE_VRAM);
             let enc_ctx = StepCtx::with_engine(Arc::clone(&vae.engine), 64 * 1024 * 1024)?;
 
             // Control maps first (at full output canvas, no 512 px cap).
@@ -1616,7 +1503,7 @@ impl MossImagePlugin {
         batch_result?;
 
         // 8. Decode every denoised latent through `MossVae`, encode PNG/WebP, and emit!
-        Self::trim_dit_for_vae_if_tight(&dit_engine);
+        trim_for_vae(&dit_engine, MOSS_CORESIDENT_VAE_MIN_VRAM, MOSS_VAE_MIN_FREE_VRAM);
         let tile_cfg = VaeTileConfig::full();
 
         let mut artifacts: Vec<ImageArtifact> = Vec::with_capacity(denoised_latents.len());
