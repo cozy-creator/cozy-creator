@@ -579,6 +579,21 @@ impl Ideogram46Pipeline {
         self
     }
 
+    /// Release idle scratch leases and auto-pinned weight regions held by cached `step_ctx` and
+    /// `vae_ctx` while preserving fixed-VA reservations and warm `StepGraph`s so sibling models on
+    /// the same GPU can reclaim weights without hitting `Exhausted`.
+    pub fn release_idle_run_leases(&mut self) -> Result<()> {
+        if let Some(ref mut ctx) = self.step_ctx {
+            ctx.release_idle_run_leases()?;
+        }
+        if let Ok(mut guard) = self.vae_ctx.lock()
+            && let Some(ref mut ctx) = *guard
+        {
+            ctx.release_idle_run_leases()?;
+        }
+        Ok(())
+    }
+
     pub fn clear_graph_cache(&mut self) {
         if (!self.warm_states.is_empty() || self.step_ctx.is_some()) && self.engine.is_cuda() {
             let _ = self.engine.sync_compute();
@@ -674,6 +689,7 @@ impl Ideogram46Pipeline {
         }
 
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
+        let _lease_guard = vae_engine.idle_run_lease_guard();
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let vae_scratch = if vae_engine.is_cuda() {
@@ -805,6 +821,8 @@ impl Ideogram46Pipeline {
             lora_count,
             lora_fingerprint: lora_fp,
         };
+
+        let _lease_guard = self.engine.idle_run_lease_guard();
 
         // Ensure the shared reusable StepCtx exists (preserving its scratch slab across LRU warm states).
         if self.step_ctx.is_none() {
@@ -1088,6 +1106,7 @@ impl Ideogram46Pipeline {
         let flux2_bf16 =
             ideogram46_tokens_to_flux2_bf16(latents_f32, grid_h, grid_w, &self.vae_bn_stats)?;
         let vae_engine = self.vae_engine.as_ref().unwrap_or(&self.engine);
+        let _lease_guard = vae_engine.idle_run_lease_guard();
         let mut guard = self.vae_ctx.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
             let vae_scratch = if vae_engine.is_cuda() {

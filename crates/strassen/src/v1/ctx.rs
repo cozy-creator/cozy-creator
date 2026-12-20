@@ -2170,4 +2170,32 @@ mod tests {
         let events = ctx.telemetry().timeline;
         assert!(events.iter().any(|e| e.kind == "release_idle_run_leases"));
     }
+
+    #[test]
+    fn engine_release_all_idle_run_leases_invalidates_epoch_for_all_session_step_ctxs() {
+        let engine = Engine::cpu(strassen_kernels::SmArch::Sm89);
+        let host_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+        let model_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024).unwrap();
+
+        host_ctx.begin_step();
+        model_ctx.begin_step();
+        let _a = host_ctx.alloc([8, 8], DType::F32).unwrap();
+        let _b = model_ctx.alloc([8, 8], DType::F32).unwrap();
+        let epoch_before = engine.scratch_slab_epoch();
+        assert_eq!(host_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_before);
+        assert_eq!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_before);
+
+        // End of invocation on Engine releases leases for BOTH host_ctx and model-owned model_ctx.
+        engine.release_all_idle_run_leases().unwrap();
+        let epoch_after = engine.scratch_slab_epoch();
+        assert!(epoch_after > epoch_before);
+        assert!(!engine.has_active_scratch_leases());
+
+        // Both contexts observe the stale epoch and rematerialize cleanly on next begin_step/alloc.
+        assert_ne!(host_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+        assert_ne!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+        model_ctx.begin_step();
+        let _c = model_ctx.alloc([8, 8], DType::F32).unwrap();
+        assert_eq!(model_ctx.last_slab_epoch.load(Ordering::Acquire), epoch_after);
+    }
 }

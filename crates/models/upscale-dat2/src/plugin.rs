@@ -174,6 +174,7 @@ impl ModelSession for UpscaleDat2Session {
     }
 
     fn release_scratch(&mut self) {
+        let _ = self.step_ctx.release_idle_run_leases();
         self.engine.release_ephemeral_buffers();
     }
 
@@ -371,7 +372,10 @@ impl UpscaleDat2Plugin {
                 })?;
 
             // Wire the live invocation cancellation flag onto the warm session's `StepCtx`
-            // so cooperative cancellation triggers inside `Dat2Model::forward` / tile loops.
+            // so cooperative cancellation triggers inside `Dat2Model::forward` / tile loops, and
+            // release all idle run leases + auto-pinned weights when this run exits so sibling
+            // models on the same GPU never hit `Exhausted`.
+            let _lease_guard = session_ref.engine.idle_run_lease_guard();
             session_ref.step_ctx.set_cancel(Arc::clone(&cancel_flag));
             session_ref.step_ctx.begin_step();
             session_ref.model.verify_rpe_biases(&session_ref.step_ctx)?;
