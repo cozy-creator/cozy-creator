@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::hidream_o1::{
-    GenerateInput, GenerateInputFields, GenerateTurboInput, GenerateTurboInputFields,
+    GenerateInput, GenerateInputFields, GenerateTurboInputFields,
     SPEC as HIDREAM_O1_SPEC,
 };
 use cozy_plugin_spec::{
@@ -32,11 +32,10 @@ use strassen::graph_cache::GraphKey;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::media::{ImageOutputFormat, encode_image_rgb};
 use strassen_media::image::RgbImage;
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, WeightSlots,
+    NormalizedModelPlugin, Result, RunCtx, WeightSlots, decode_staged_image_rgb, emit_rgb8_image,
 };
 #[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
@@ -56,25 +55,10 @@ use crate::pipeline::{
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-// ============================================================================
-// Temporary Compatibility Wrapper (`generate_turbo`)
-// ============================================================================
-
-/// Wire input contract for `hidream-o1/generate_turbo` (flattens catalog [`GenerateTurboInput`]).
-///
-/// Retains `steps` solely for the legacy `crates/cozy-runtime/src/server.rs:12746` smoke test;
-/// Engine strips `steps` on `generate_turbo` per catalog.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate_turbo",
-    summary = "HiDream-O1-Image-Dev: 28 distilled steps, no CFG. A one-picture edit samples flow-match Euler."
-)]
-pub struct HiDreamGenerateTurboInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateTurboInput,
-    #[cozy(alias = "num_inference_steps")]
-    pub steps: Option<i64>,
-}
+pub use cozy_model_catalog::models::hidream_o1::{
+    GenerateTurboInput as HiDreamGenerateTurboInputs,
+    GenerateTurboInputFields as HiDreamGenerateTurboInputsFields,
+};
 
 // ============================================================================
 // Normalized Internal Request & Placed Reference Parsing
@@ -420,17 +404,17 @@ fn consume_generate_inputs(
 
 fn consume_generate_turbo_inputs(
     inputs: HiDreamGenerateTurboInputs,
+    steps: Option<i64>,
     used_instructions_key: bool,
     meta: &PrepareMeta,
 ) -> Result<NormalizedHiDreamRequest> {
-    let HiDreamGenerateTurboInputsFields { catalog, steps } = inputs.into_fields();
     let GenerateTurboInputFields {
         prompt,
         pictures,
         aspect_ratio,
         megapixels,
         seed,
-    } = catalog.into_fields();
+    } = inputs.into_fields();
     finalize_normalized_request(
         "generate_turbo",
         prompt,
@@ -495,20 +479,12 @@ fn build_prepared_invocation(
             req.pictures.len() as u32,
         ));
 
-    let entrypoint = req.entrypoint.clone();
     let turbo = req.turbo;
-    PreparedInvocation {
-        entrypoint,
-        request: Box::new(req),
-        features,
-        geometry: Some(geometry),
-        adjustments: Vec::new(),
-        text_pre_encode: None,
-        turbo,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
-    }
+    let mut prepared = PreparedInvocation::new(req.entrypoint.clone(), req);
+    prepared.features = features;
+    prepared.geometry = Some(geometry);
+    prepared.turbo = turbo;
+    prepared
 }
 
 /// Build the structural [`GraphKey`] (`cr-416`) identifying a HiDream-O1 denoise branch geometry.
@@ -735,36 +711,11 @@ impl HiDreamO1Plugin {
             if let Some((shape, vals)) = taps.latent_final {
                 ctx.tap_f32("latent.final", None, shape, &vals);
             }
-            let img_f32: Vec<f32> = out
-                .image
-                .data
-                .iter()
-                .map(|&b| f32::from(b) / 255.0)
-                .collect();
-            ctx.tap_f32(
-                "image",
-                None,
-                vec![out.height as usize, out.width as usize, 3],
-                &img_f32,
-            );
-            ctx.tap_recorder_mut()
-                .set_decoded_rgb(out.image.data.clone());
         }
 
-        let encoded = encode_image_rgb(
-            &out.image.data,
-            out.width,
-            out.height,
-            ImageOutputFormat::Webp,
-        )
-        .map_err(|e| ModelError::Execution(format!("image encode failed: {e}")))?;
-        let artifact = ctx.emit_image(
-            encoded,
-            ImageFormat::Webp,
-            out.width,
-            out.height,
-            Some(req.seed),
-            Some(req.prompt_text.clone()),
+        let artifact = emit_rgb8_image(
+            ctx, &out.image.data, out.width, out.height, ImageFormat::Webp,
+            Some(req.seed), Some(req.prompt_text.clone()),
         )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -899,16 +850,18 @@ impl ModelPlugin for HiDreamO1Plugin {
                 )));
             }
         };
-        if let Some(obj) = normalized.as_object() {
-            for k in obj.keys() {
-                self.spec().check_retired_field(Some(canonical_ep), k)?;
-            }
-        }
+        let mut normalized = self.normalize_request(canonical_ep, normalized)?;
 
         let req = match canonical_ep {
             "generate_turbo" => {
+                // Keep direct invocation step overrides outside the public Turbo schema.
+                let steps = normalized.as_object_mut()
+                    .and_then(|o| o.remove("steps").or_else(|| o.remove("num_inference_steps")))
+                    .filter(|v| !v.is_null())
+                    .map(|v| v.as_i64().ok_or_else(|| ModelError::InvalidInput("steps must be an integer".into())))
+                    .transpose()?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
-                consume_generate_turbo_inputs(parsed, used_instructions_key, meta)?
+                consume_generate_turbo_inputs(parsed, steps, used_instructions_key, meta)?
             }
             _ => {
                 let parsed = GenerateInput::from_wire_value(normalized)?;
@@ -923,14 +876,7 @@ impl ModelPlugin for HiDreamO1Plugin {
         prepared: &mut PreparedInvocation,
         staged: &StagedInputs,
     ) -> Result<()> {
-        let req = prepared
-            .request
-            .downcast_mut::<NormalizedHiDreamRequest>()
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "HiDream-O1 received mismatched prepared request type".into(),
-                )
-            })?;
+        let req = prepared.request_mut::<NormalizedHiDreamRequest>()?;
         for (i, pic) in req.pictures.iter_mut().enumerate() {
             if staged.get(pic.media.id()).is_none()
                 && let Some(alt) = pic.alt_staged_ids.iter().find(|k| staged.get(k).is_some())
@@ -948,36 +894,15 @@ impl ModelPlugin for HiDreamO1Plugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedHiDreamRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput(
-                    "HiDream-O1 received mismatched prepared request type".into(),
-                )
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
         let meta = PrepareMeta::default();
-        let mut req = consume_generate_inputs(inputs, false, &meta)?;
-        for (i, pic) in req.pictures.iter_mut().enumerate() {
-            if ctx.staged_inputs().get(pic.media.id()).is_none()
-                && let Some(alt) = pic
-                    .alt_staged_ids
-                    .iter()
-                    .find(|k| ctx.staged_inputs().get(k).is_some())
-            {
-                pic.media = StagedMedia::new(alt.clone())?;
-            }
-            pic.media.resolve(
-                &format!("pictures[{i}]"),
-                MediaKind::Image,
-                ctx.staged_inputs(),
-            )?;
-        }
-        self.execute_normalized(ctx, req)
+        let req = consume_generate_inputs(inputs, false, &meta)?;
+        let mut prepared = PreparedInvocation::new(GenerateInput::ENTRYPOINT, req);
+        self.resolve_staged_prepared(&mut prepared, ctx.staged_inputs())?;
+        self.run_prepared(ctx, prepared)
     }
 }
 
@@ -1038,32 +963,26 @@ fn load_checkpoint_tokenizer(
     )))
 }
 
-fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>, String)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
-    let file_bytes = std::fs::read(path).map_err(|e| {
-        ModelError::Execution(format!("read staged image {}: {e}", path.display()))
-    })?;
-    let digest = format!("sha256:{}", tensorfs::sha256::hex_digest(&file_bytes));
-    let (w, h, rgb) = strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
-        ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
-    })?;
-    Ok((w, h, rgb, digest))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::build_hidream_o1_step_tape;
     use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
+
+    #[test]
+    fn catalog_wire_turbo_aliases_and_seed_are_stable() {
+        let plugin = HiDreamO1Plugin::new();
+        let meta = PrepareMeta::default();
+        for key in ["steps", "num_inference_steps"] {
+            let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", (key):8}), &meta).unwrap();
+            assert_eq!(prepared.features["steps"], 8);
+            assert_eq!(prepared.features["seed"], 42);
+        }
+        for bad in [json!({"steps":0}), json!({"steps":2,"num_inference_steps":4}), json!({"steps":"8"})] {
+            assert!(plugin.prepare("generate_turbo", bad, &meta).is_err());
+        }
+    }
 
     #[test]
     fn model_spec_and_inputs_field_parity() {
