@@ -9428,7 +9428,6 @@ pub struct MtpSinglePassStep {
     pub hit_eos: bool,
 }
 
-/// Complete result of [`QwenDecodeSession::generate`].
 #[derive(Debug, Clone)]
 pub struct DecodeGenerateOutput {
     pub generated_tokens: Vec<u32>,
@@ -9438,6 +9437,11 @@ pub struct DecodeGenerateOutput {
     pub stopped_on_eos: bool,
     pub stopped_on_overrun: bool,
     pub graph_stats: DecodeGraphStats,
+    pub first_internal_token_ms: Option<f64>,
+    pub final_token_ms: f64,
+    pub graph_replays: u64,
+    pub graph_replays_by_width: BTreeMap<usize, u64>,
+    pub host_readback_bytes: u64,
 }
 
 // CUDA owns all KV and recurrent rows. Only copy the actual carry activations
@@ -9507,6 +9511,8 @@ pub struct QwenDecodeSession {
     /// Optional runtime PEFT LoRA adapter set applied during prefill & whole-token decode.
     lora: Option<Arc<LlmLoraSet>>,
     lora_generation: u64,
+    /// Monotonic counter of device-to-host readback bytes observed on this session.
+    host_readback_bytes: u64,
 }
 
 impl QwenDecodeSession {
@@ -9565,8 +9571,13 @@ impl QwenDecodeSession {
             decode_rope_pos_delta: 0,
             lora: None,
             lora_generation: 0,
+            host_readback_bytes: 0,
         })
     }
+
+    /// Cumulative device-to-host readback bytes observed on this session (prefill + decode).
+    #[inline] pub fn host_readback_bytes(&self) -> u64 { self.host_readback_bytes }
+    #[inline] fn add_readback(&mut self, bytes: usize) { self.host_readback_bytes = self.host_readback_bytes.saturating_add(bytes as u64); }
 
     /// Next autoregressive RoPE position ID (`max_mrope_pos + 1 + generated` after 3D M-RoPE
     /// multimodal prefill, or `pos_c` for 1D text / Gemma-4V).
@@ -9807,7 +9818,9 @@ impl QwenDecodeSession {
                     }
                     self.decode_rope_pos_delta = next_rope_pos as i64 - self.session.decode.pos_c as i64;
                     self.kv_cache.update_seq_len(ctx, self.session.decode.pos_c)?;
-                    return ctx.to_host_f32(&b1.d_logits);
+                    let logits = ctx.to_host_f32(&b1.d_logits)?;
+                    self.add_readback(logits.len() * 4 + usize::from(self.session.decode.step_mode.draft_len() > 0) * model.config.mtp_carry_dim() * 4);
+                    return Ok(logits);
                 }
                 let ple_win = self.session.decode.ple_window.clone();
                 let (last_logits, last_hidden) = prefill_into_device_kv_cuda(
@@ -9829,6 +9842,7 @@ impl QwenDecodeSession {
                     vision,
                     lora_ref,
                 )?;
+                self.add_readback((last_logits.len() + last_hidden.len()) * 4);
                 let last_idx = prompt_tokens.len() - 1;
                 for (i, &tok) in prompt_tokens.iter().enumerate() {
                     let pending_h = if i == last_idx {
@@ -9896,7 +9910,9 @@ impl QwenDecodeSession {
             self.kv_cache
                 .update_seq_len(ctx, self.session.decode.pos_c)?;
             self.last_committed_token = prompt_tokens.last().copied();
-            Ok(fwd.logits.into_iter().last().expect("non-empty prompt logits"))
+            let last_logits = fwd.logits.into_iter().last().expect("non-empty prompt logits");
+            self.add_readback(last_logits.len() * 4);
+            Ok(last_logits)
         })();
         self.session.decode.grammar = saved_grammar;
         fwd_res
@@ -10357,22 +10373,23 @@ impl QwenDecodeSession {
             // The greedy path transfers M IDs instead of M full vocabularies.
             let vocab = model.config.vocab_size;
             let carry_dim = model.config.mtp_carry_dim();
+            let mut rb = 0usize;
             let (winners, flat_logits) = if winners_only {
                 let bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
-                let ids = checked_winners(&bytes, m, vocab)?;
-                (Some(ids), Vec::new())
+                rb += bytes.len();
+                (Some(checked_winners(&bytes, m, vocab)?), Vec::new())
             } else {
-                (None, ctx.to_host_f32(&bufs.d_logits)?)
+                let scores = ctx.to_host_f32(&bufs.d_logits)?;
+                rb += scores.len() * 4;
+                (None, scores)
             };
             let flat_hidden = if self.session.decode.step_mode.draft_len() > 0 {
-                if let Some(ref res_hc) = bufs.d_res_hc {
-                    ctx.to_host_f32(&res_hc.view([m, carry_dim])?)?
-                } else {
-                    ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
-                }
-            } else {
-                Vec::new()
-            };
+                let h = if let Some(ref res_hc) = bufs.d_res_hc { ctx.to_host_f32(&res_hc.view([m, carry_dim])?)? }
+                else { ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })? };
+                rb += h.len() * 4;
+                h
+            } else { Vec::new() };
+            self.add_readback(rb);
             return Ok((
                 outcome,
                 GraphBatch {
@@ -10408,6 +10425,7 @@ impl QwenDecodeSession {
                 )
             })?,
         };
+        self.add_readback(fwd.logits.iter().map(Vec::len).sum::<usize>() * 4);
         Ok((outcome, GraphBatch {
             winners: None,
             logits: fwd.logits,
@@ -10421,11 +10439,11 @@ impl QwenDecodeSession {
     /// requires undrafted `M = 1` decode, `temperature <= 0.0`, no active grammar constraint, and
     /// zero presence/frequency repetition penalties.
     pub fn can_use_device_greedy_argmax(&self, params: SamplingParams) -> bool {
-        self.session.decode.step_mode.draft_len() == 0
-            && self.session.decode.grammar.is_none()
-            && params.temperature <= 0.0
-            && params.presence_penalty == 0.0
-            && params.frequency_penalty == 0.0
+        self.session.decode.step_mode.draft_len() == 0 && self.session.decode.grammar.is_none() && params.is_unconstrained_greedy()
+    }
+    /// True when unconstrained CUDA greedy MTP can use compact device-argmax winner IDs (`step_greedy`).
+    pub fn can_use_compact_greedy_mtp(&self, params: SamplingParams) -> bool {
+        self.session.decode.step_mode.draft_len() > 0 && self.session.decode.grammar.is_none() && params.is_unconstrained_greedy()
     }
 
     /// Execute one undrafted greedy decode step (`M = 1`) feeding `token` at `pos_c` and returning
@@ -10493,6 +10511,7 @@ impl QwenDecodeSession {
             // Copy ONLY the 4-byte winning token ID from device (`d_argmax_id`) instead of
             // `vocab_size * 4` bytes of FP32 logits!
             let id_bytes = ctx.to_host_bytes(&bufs.d_argmax_id)?;
+            self.add_readback(id_bytes.len());
             if id_bytes.len() < 4 {
                 return Err(Error::Runtime(format!(
                     "d_argmax_id download returned {} bytes, expected 4",
@@ -10657,70 +10676,129 @@ impl QwenDecodeSession {
         self.generate_streaming(ctx, model, weights, prompt_tokens, None, None, None, req, |_| Ok(true))
     }
 
-    /// End-to-end prefill + streaming decode invoking `on_token(tok)` (`Ok(false)` stops). Enforces
-    /// `SingleStepOverlap`/`HostSyncMtp` (never `DeviceCommitMtp`) when `grammar.is_some()`.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_streaming<F: FnMut(u32) -> Result<bool>>(
         &mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
         prompt_tokens: &[u32], vision: Option<&VisionPrefillInjection>, mut streamed: Option<&mut StreamedExpertRuntime>,
         mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest, on_token: F,
     ) -> Result<DecodeGenerateOutput> {
-        let cur_logits = self.prefill_prompt_with_regime_and_vision(ctx, model, weights, prompt_tokens, weights.and_then(GgmlWeightBank::host_ple), streamed.as_deref_mut(), vision)?;
-        self.decode_streaming_from_logits(ctx, model, weights, cur_logits, streamed, mtp, req, on_token)
+        let (t0, rb0) = (std::time::Instant::now(), self.host_readback_bytes);
+        if let Some(d) = mtp.as_deref().filter(|d| d.is_enabled()) && nextn::supported(&model.config) {
+            self.warm_nextn_with_draft(model, weights, d.draft_bank())?;
+        }
+        let logits = self.prefill_prompt_with_regime_and_vision(ctx, model, weights, prompt_tokens, weights.and_then(GgmlWeightBank::host_ple), streamed.as_deref_mut(), vision)?;
+        self.decode_streaming_inner(ctx, model, weights, logits, streamed, mtp, req, t0, rb0, on_token)
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn decode_streaming_from_logits<F: FnMut(u32) -> Result<bool>>(
         &mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
+        cur_logits: Vec<f32>, streamed: Option<&mut StreamedExpertRuntime>,
+        mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest, on_token: F,
+    ) -> Result<DecodeGenerateOutput> {
+        let (t0, rb0) = (std::time::Instant::now(), self.host_readback_bytes);
+        self.decode_streaming_inner(ctx, model, weights, cur_logits, streamed, mtp, req, t0, rb0, on_token)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_streaming_inner<F: FnMut(u32) -> Result<bool>>(
+        &mut self, ctx: &mut StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
         mut cur_logits: Vec<f32>, mut streamed: Option<&mut StreamedExpertRuntime>,
-        mut mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest, mut on_token: F,
+        mut mtp: Option<&mut crate::mtp::MtpSpeculativeDecoder>, req: &DecodeGenerateRequest,
+        t0: std::time::Instant, rb0: u64, mut on_token: F,
     ) -> Result<DecodeGenerateOutput> {
         if self.session.decode.grammar.is_some() && matches!(self.session.decode.step_mode, DecodeStepMode::DeviceCommitMtp { .. }) {
             return Err(Error::Config(StateMachineError::GrammarRequiresHostSync { mode: self.session.decode.step_mode }.to_string()));
         }
-        let (prompt_end, mut generated, mut total_steps, mut acc, mut rej, mut eos, mut overrun) = (self.session.decode.pos_c, Vec::new(), 0usize, 0usize, 0usize, false, false);
-        if streamed.is_none() && mtp.as_deref().is_none_or(|d| !d.is_enabled()) && self.can_use_device_greedy_argmax(req.sampling) && req.draft_override.is_none() {
-            let mut next_tok = sample_canonical(&cur_logits, None, &self.session.decode.penalty_histogram, &[], req.sampling, self.session.decode.pos_c);
-            while generated.len() < req.max_new_tokens {
-                let (st, argmax_next) = self.step_greedy_token(ctx, model, weights, next_tok, req.eos_token_id)?;
-                total_steps += 1; let tok = st.committed_tokens[0]; next_tok = argmax_next; generated.push(tok);
-                let hit_eos = req.eos_token_id == Some(tok) || st.hit_eos; if hit_eos { eos = true; }
-                let keep = on_token(tok)?;
-                if hit_eos || !keep || req.stop_sequence.as_ref().is_some_and(|s| !s.is_empty() && generated.ends_with(s)) { break; }
-            }
-        } else {
-            let mut step_idx = 0usize;
-            'generating: while generated.len() < req.max_new_tokens {
-                let ov = req.draft_override.as_ref().and_then(|l| l.get(step_idx)).map(Vec::as_slice);
-                let (committed, step_eos) = if let Some(rt) = streamed.as_deref_mut() {
-                    let mask = self.session.decode.grammar.as_mut().map(GrammarState::next_mask).transpose().map_err(|e| Error::Runtime(format!("grammar mask failed: {e}")))?;
-                    let tok = sample_canonical(&cur_logits, mask.as_ref(), &self.session.decode.penalty_histogram, &[], req.sampling, self.session.decode.pos_c);
-                    let (st, next) = self.step_streamed_token(ctx, model, weights, rt, tok, req.eos_token_id)?;
-                    cur_logits = next; (vec![st.committed_token], st.hit_eos)
-                } else if let Some(dec) = mtp.as_deref_mut().filter(|d| d.is_enabled()) {
-                    let (st, next) = dec.step_from_logits(ctx, self, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
-                    acc += st.drafts_accepted; rej += st.drafts_rejected; cur_logits = next; (st.committed_tokens, st.hit_eos)
-                } else {
-                    let (st, next) = self.step_from_logits(ctx, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
-                    acc += st.accepted_drafts; rej += st.rejected_drafts; cur_logits = next; (st.committed_tokens, st.hit_eos)
-                };
-                total_steps += 1; step_idx += 1;
-                for (i, &tok) in committed.iter().enumerate() {
-                    if generated.len() >= req.max_new_tokens { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; break 'generating; }
-                    generated.push(tok);
-                    let hit_eos = req.eos_token_id == Some(tok); if hit_eos { eos = true; }
-                    let keep = on_token(tok)?;
-                    if hit_eos { break 'generating; }
-                    if !keep || req.stop_sequence.as_ref().is_some_and(|s| !s.is_empty() && generated.ends_with(s)) {
-                        if i + 1 < committed.len() { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; }
-                        break 'generating;
+        let (replays0, prompt_end) = (self.graph_cache.stats().step.replays, self.session.decode.pos_c);
+        let (mut generated, mut total_steps, mut acc, mut rej, mut eos, mut overrun) = (Vec::new(), 0usize, 0usize, 0usize, false, false);
+        let mut graph_replays_by_width = BTreeMap::new();
+        let mut first_internal_token_ms = None;
+        let sample_next = |s: &mut QwenDecodeSession, l: &[f32]| -> Result<u32> {
+            let st = &mut s.session.decode;
+            let mask = st.grammar.as_mut().map(GrammarState::next_mask).transpose().map_err(|e| Error::Runtime(format!("grammar mask failed: {e}")))?;
+            Ok(sample_canonical(l, mask.as_ref(), &st.penalty_histogram, &[], req.sampling, st.pos_c))
+        };
+        let is_eos = |s: &QwenDecodeSession, t: u32| req.eos_token_id == Some(t) || s.session.decode.grammar.as_ref().is_some_and(|g| g.is_eos_token(t));
+        let stop_hit = |g: &[u32]| req.stop_sequence.as_ref().is_some_and(|s| !s.is_empty() && g.ends_with(s));
+
+        if req.max_new_tokens > 0 {
+            let mut anchor = sample_next(self, &cur_logits)?;
+            first_internal_token_ms = Some(t0.elapsed().as_secs_f64() * 1000.0);
+            generated.push(anchor);
+            let tok0_eos = is_eos(self, anchor); if tok0_eos { eos = true; }
+            let keep0 = on_token(anchor)?;
+            if keep0 && !stop_hit(&generated) {
+                if tok0_eos {
+                    if self.session.decode.grammar.is_some() { let _ = self.step_from_logits(ctx, model, weights, &cur_logits, req.sampling, req.eos_token_id, None)?; total_steps += 1; }
+                } else if generated.len() < req.max_new_tokens {
+                    let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
+                    let compact_mtp = streamed.is_none() && mtp.as_deref().is_some_and(crate::mtp::MtpSpeculativeDecoder::is_enabled)
+                        && req.draft_override.is_none() && self.can_use_compact_greedy_mtp(req.sampling) && pure_cuda && weights.is_some();
+                    let greedy_m1 = streamed.is_none() && mtp.as_deref().is_none_or(|d| !d.is_enabled())
+                        && self.can_use_device_greedy_argmax(req.sampling) && req.draft_override.is_none();
+                    let mut step_idx = 0usize;
+                    'generating: while generated.len() < req.max_new_tokens {
+                        let ov = req.draft_override.as_ref().and_then(|l| l.get(step_idx)).map(Vec::as_slice);
+                        let (committed, step_eos, width, outcome, next_id) = if let Some(rt) = streamed.as_deref_mut() {
+                            let (st, next) = self.step_streamed_token(ctx, model, weights, rt, anchor, req.eos_token_id)?;
+                            cur_logits = next; (vec![st.committed_token], st.hit_eos, 1, GraphRunOutcome::Warmup, None)
+                        } else if compact_mtp && let (Some(dec), Some(bank)) = (mtp.as_deref_mut(), weights) {
+                            let (st, id) = dec.step_greedy(ctx, self, model, bank, anchor, req.eos_token_id)?;
+                            acc += st.drafts_accepted; rej += st.drafts_rejected;
+                            (st.committed_tokens, st.hit_eos, st.drafts_proposed + 1, st.graph_outcome.step_outcome, Some(id))
+                        } else if let Some(dec) = mtp.as_deref_mut().filter(|d| d.is_enabled()) {
+                            let (st, next) = dec.step_from_logits(ctx, self, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
+                            acc += st.drafts_accepted; rej += st.drafts_rejected; cur_logits = next;
+                            (st.committed_tokens, st.hit_eos, st.drafts_proposed + 1, st.graph_outcome.step_outcome, None)
+                        } else if greedy_m1 {
+                            let (st, id) = self.step_greedy_token(ctx, model, weights, anchor, req.eos_token_id)?;
+                            (st.committed_tokens, st.hit_eos, 1, st.graph_outcome.step_outcome, Some(id))
+                        } else {
+                            let (st, next) = self.step_from_logits(ctx, model, weights, &cur_logits, req.sampling, req.eos_token_id, ov)?;
+                            acc += st.accepted_drafts; rej += st.rejected_drafts; cur_logits = next;
+                            (st.committed_tokens, st.hit_eos, 1, st.graph_outcome.step_outcome, None)
+                        };
+                        if committed.first() != Some(&anchor) { return Err(Error::Runtime("streaming decode anchor diverged from committed token".into())); }
+                        total_steps += 1; step_idx += 1;
+                        let e = graph_replays_by_width.entry(width).or_insert(0);
+                        if pure_cuda && outcome == GraphRunOutcome::Replayed { *e += 1; }
+                        for (rel, &tok) in committed[1..].iter().enumerate() {
+                            if generated.len() >= req.max_new_tokens { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; break 'generating; }
+                            generated.push(tok);
+                            let hit_eos = is_eos(self, tok); if hit_eos { eos = true; }
+                            let keep = on_token(tok)?;
+                            if hit_eos { break 'generating; }
+                            if !keep || stop_hit(&generated) {
+                                if rel + 2 < committed.len() { self.session.decode.mark_overrun(prompt_end + generated.len()); overrun = true; }
+                                break 'generating;
+                            }
+                        }
+                        if eos || overrun || step_eos { if step_eos { eos = true; } break 'generating; }
+                        if generated.len() >= req.max_new_tokens { break 'generating; }
+                        let next_anchor = match next_id { Some(id) => id, None => sample_next(self, &cur_logits)? };
+                        generated.push(next_anchor);
+                        let hit_eos = is_eos(self, next_anchor); if hit_eos { eos = true; }
+                        let keep = on_token(next_anchor)?;
+                        if !keep || stop_hit(&generated) { break 'generating; }
+                        if hit_eos {
+                            if self.session.decode.grammar.is_some() { let _ = self.step_from_logits(ctx, model, weights, &cur_logits, req.sampling, req.eos_token_id, None)?; total_steps += 1; }
+                            break 'generating;
+                        }
+                        anchor = next_anchor;
                     }
                 }
-                if eos || overrun || step_eos { if step_eos { eos = true; } break; }
             }
         }
         if !self.session.decode.is_overrun() { self.session.decode.flush_recurrent().map_err(|e| Error::Runtime(format!("final flush_recurrent failed: {e}")))?; }
-        Ok(DecodeGenerateOutput { generated_tokens: generated, total_steps, total_accepted_drafts: acc, total_rejected_drafts: rej, stopped_on_eos: eos, stopped_on_overrun: overrun, graph_stats: self.graph_cache.stats() })
+        let stats = self.graph_cache.stats();
+        Ok(DecodeGenerateOutput {
+            generated_tokens: generated, total_steps, total_accepted_drafts: acc, total_rejected_drafts: rej,
+            stopped_on_eos: eos, stopped_on_overrun: overrun, graph_replays: stats.step.replays.saturating_sub(replays0),
+            graph_replays_by_width, graph_stats: stats, first_internal_token_ms,
+            final_token_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            host_readback_bytes: self.host_readback_bytes.saturating_sub(rb0),
+        })
     }
 
     /// Execute one explicit split-at-routing decode step under [`MemoryRegime::StreamedExperts`].
@@ -10788,6 +10866,7 @@ impl QwenDecodeSession {
                 lora_ref,
             )?;
             let next_logits = ctx.to_host_f32(&bufs.d_logits)?;
+            self.add_readback(next_logits.len() * 4);
             self.session
                 .decode
                 .step_undrafted_device_token(token, None)
@@ -10822,6 +10901,7 @@ impl QwenDecodeSession {
         })?;
         let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
         let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
+        self.add_readback(next_logits.len() * 4);
         let n_slots = self.kv_cache.plan().slots.len();
         for slot_idx in 0..n_slots {
             let owner_layer = self.kv_cache.plan().slots[slot_idx].owner_layer;
@@ -10909,7 +10989,7 @@ impl QwenDecodeSession {
         let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
 
         let compact = matches!(input, Prediction::Greedy(_));
-        if compact && (!pure_cuda || params != SamplingParams::greedy()
+        if compact && (!pure_cuda || !params.is_unconstrained_greedy()
             || self.session.decode.grammar.is_some()) {
             return Err(Error::Config("compact MTP requires unconstrained CUDA greedy sampling".into()));
         }
@@ -12520,10 +12600,45 @@ mod pr_l3b_qwen4_faithful_tests {
         let (mut seen, req) = (Vec::new(), DecodeGenerateRequest { max_new_tokens: 6, sampling: SamplingParams { temperature: 0.7, top_p: 0.9, top_k: 8, presence_penalty: 1.0, frequency_penalty: 0.0, seed: 42 }, ..Default::default() });
         let out = sess.generate_streaming(&mut ctx, &model, None, &[1, 2], None, None, None, &req, |t| { seen.push(t); Ok(seen.len() < 2) }).unwrap();
         assert_eq!((out.generated_tokens.len(), out.generated_tokens), (2, seen));
+        assert!(out.first_internal_token_ms.is_some_and(|t| t >= 0.0 && t <= out.final_token_ms));
+        assert!(out.host_readback_bytes > 0);
         let mut dev = QwenDecodeSession::new(&ctx, &model, "dev", 92, DecodeStepMode::DeviceCommitMtp { draft_len: 1 }, KvDType::F16, 32, None, false).unwrap();
         let g = GrammarState::json_probe(None, cfg.vocab_size, 2).unwrap();
         assert!(dev.set_grammar(Some(g.clone())).is_err());
         dev.session.decode.grammar = Some(g);
         assert!(dev.generate_streaming(&mut ctx, &model, None, &[1], None, None, None, &req, |_| Ok(true)).is_err());
+    }
+
+    #[test]
+    fn q1_streaming_emits_prefill_token_once_across_all_draft_accept_counts_and_stops() {
+        use crate::{moe_stream::MemoryRegime, mtp::MtpSpeculativeDecoder};
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(crate::QwenArch::Qwen3);
+        let model = QwenLmModel::load(cfg.clone(), &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 13)).unwrap();
+        let prompt = [1u32, 2, 3];
+        let mut ref_sess = QwenDecodeSession::new(&ctx, &model, "q1-ref", 93, DecodeStepMode::SingleStepOverlap, KvDType::F16, 64, None, false).unwrap();
+        let mut ref_seen = Vec::new();
+        let ref_out = ref_sess.generate_streaming(&mut ctx, &model, None, &prompt, None, None, None, &DecodeGenerateRequest { max_new_tokens: 6, ..Default::default() }, |t| { ref_seen.push(t); Ok(true) }).unwrap();
+        assert_eq!((ref_out.generated_tokens, ref_seen.len(), ref_out.total_steps), (ref_seen.clone(), 6, 5));
+
+        for (cancel0, stop_seq, eos_tok) in [(true, None, None), (false, Some(vec![ref_seen[0]]), None), (false, None, Some(ref_seen[0]))] {
+            let mut s = QwenDecodeSession::new(&ctx, &model, "q1-stop0", 94, DecodeStepMode::HostSyncMtp { draft_len: 3 }, KvDType::F16, 64, None, false).unwrap();
+            let mut dec = MtpSpeculativeDecoder::with_synthetic_carry_fallback(3, MemoryRegime::Resident).unwrap();
+            let mut seen = Vec::new();
+            let out = s.generate_streaming(&mut ctx, &model, None, &prompt, None, None, Some(&mut dec), &DecodeGenerateRequest { max_new_tokens: 6, eos_token_id: eos_tok, stop_sequence: stop_seq, ..Default::default() }, |t| { seen.push(t); Ok(!cancel0) }).unwrap();
+            assert_eq!((seen, out.generated_tokens, out.total_steps), (vec![ref_seen[0]], vec![ref_seen[0]], 0));
+        }
+        let k = 3usize;
+        for accept in 0..=k {
+            let d1: Vec<u32> = (0..k).map(|j| if j < accept { ref_seen[1 + j] } else { (ref_seen[1 + j] + 1) % cfg.vocab_size as u32 }).collect();
+            let mut s = QwenDecodeSession::new(&ctx, &model, format!("q1-a{accept}"), 95, DecodeStepMode::HostSyncMtp { draft_len: k }, KvDType::F16, 64, None, false).unwrap();
+            let mut dec = MtpSpeculativeDecoder::with_synthetic_carry_fallback(k, MemoryRegime::Resident).unwrap();
+            assert!(s.can_use_compact_greedy_mtp(SamplingParams { seed: 99, ..SamplingParams::greedy() }) && !s.can_use_compact_greedy_mtp(SamplingParams { temperature: 0.7, ..SamplingParams::greedy() }) && !s.can_use_compact_greedy_mtp(SamplingParams { presence_penalty: 0.5, ..SamplingParams::greedy() }));
+            let mut seen = Vec::new();
+            let out = s.generate_streaming(&mut ctx, &model, None, &prompt, None, None, Some(&mut dec), &DecodeGenerateRequest { max_new_tokens: 6, draft_override: Some(vec![d1]), ..Default::default() }, |t| { seen.push(t); Ok(true) }).unwrap();
+            assert_eq!((seen, out.generated_tokens), (ref_seen.clone(), ref_seen.clone()), "accept={accept}");
+            assert!(out.first_internal_token_ms.is_some_and(|t| t <= out.final_token_ms) && out.host_readback_bytes > 0);
+        }
     }
 }

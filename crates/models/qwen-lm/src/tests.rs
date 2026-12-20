@@ -4438,6 +4438,7 @@ fn d3_key() -> crate::QualificationKey {
     crate::QualificationKey {
         model_revision: "Qwen3-8B@rev1".into(),
         weight_encoding: "q8_0".into(),
+        draft_identity: None,
         gpu_arch: "Sm120".into(),
         os: crate::TargetPlatform::LinuxCuda,
         memory_regime: crate::MemoryRegime::Resident,
@@ -4530,6 +4531,7 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
     for different in [
         QualificationKey { model_revision: "Qwen3-8B@rev2".into(), ..key.clone() },
         QualificationKey { weight_encoding: "q4_k_m".into(), ..key.clone() },
+        QualificationKey { draft_identity: Some(format!("sha256:{}", "1".repeat(64))), ..key.clone() },
         QualificationKey { gpu_arch: "Sm90".into(), ..key.clone() },
         QualificationKey { os: TargetPlatform::WindowsCuda, ..key.clone() },
         QualificationKey { memory_regime: crate::MemoryRegime::HostPle, ..key.clone() },
@@ -4539,6 +4541,23 @@ fn d3_native_llm_selector_policy_and_proof_promotion_gates() {
         let d = selector.select(&different);
         assert_eq!(d.backend, LlmBackendChoice::CozyLlamaFallback);
         assert!(!d.meets_d3_gate);
+    }
+
+    // Q2: changing ONLY external draft_identity invalidates prior D3 evidence!
+    let draft_a = QualificationKey { draft_identity: Some(format!("sha256:{}", "a".repeat(64))), ..key.clone() };
+    let mut proof_a = proof.clone();
+    proof_a.baseline.key = draft_a.clone();
+    assert_eq!(selector.record_qualification_proof(&draft_a, proof_a.clone()).unwrap(), LlmBackendChoice::NativeStrassen);
+    assert!(selector.select(&draft_a).meets_d3_gate);
+    let draft_b = QualificationKey { draft_identity: Some(format!("sha256:{}", "b".repeat(64))), ..draft_a.clone() };
+    assert!(!selector.select(&draft_b).meets_d3_gate);
+    assert_eq!(selector.select(&draft_b).backend, LlmBackendChoice::CozyLlamaFallback);
+    assert!(selector.record_qualification_proof(&draft_b, proof_a).is_err());
+    // Empty or synthetic draft_identity must be rejected!
+    for bad_draft in ["", "   ", "synthetic:draft"] {
+        let mut bad_p = proof.clone();
+        bad_p.baseline.key.draft_identity = Some(bad_draft.into());
+        assert!(!bad_p.meets_d3_cutover_gate(), "draft_identity={bad_draft:?} must not qualify");
     }
 }
 

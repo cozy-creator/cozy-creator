@@ -852,6 +852,15 @@ impl SamplingParams {
             seed: 0,
         }
     }
+
+    /// True iff sampling reduces to pure unconstrained greedy argmax (`temperature <= 0` and
+    /// zero repetition penalties, regardless of `seed` / `top_k` / `top_p`).
+    #[inline]
+    pub const fn is_unconstrained_greedy(self) -> bool {
+        self.temperature <= 0.0
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
+    }
 }
 
 impl Default for SamplingParams {

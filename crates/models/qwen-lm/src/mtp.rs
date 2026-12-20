@@ -719,10 +719,16 @@ impl MtpSpeculativeDecoder {
                 stats: MtpStats::default(),
             });
         }
-        let weights = match target_bank {
-            Some(b) => MtpWeights::try_load_from_banks(model, b, draft_bank.as_deref())?,
-            None => None,
+        let weights = match (target_bank, draft_bank.as_deref()) {
+            (Some(b), db) => MtpWeights::try_load_from_banks(model, b, db)?,
+            (None, Some(db)) => MtpWeights::try_load_from_banks(model, db, Some(db))?,
+            (None, None) => None,
         };
+        if draft_bank.is_some() && weights.is_none() {
+            return Err(Error::Weights(
+                "explicit external draft checkpoint contains no usable MTP/NextN weights".into(),
+            ));
+        }
         let (active_steps, disabled_reason) = if weights.is_some() {
             (requested_steps, None)
         } else {
@@ -1036,7 +1042,7 @@ impl MtpSpeculativeDecoder {
             session.warm_nextn_with_draft(model, bank, self.draft_bank.as_deref())?;
         }
         let mut cur_logits = session.prefill_prompt(ctx, model, bank, prompt_tokens)?;
-        let mut anchor = if self.is_enabled() && req.sampling == SamplingParams::greedy()
+        let mut anchor = if self.is_enabled() && req.sampling.is_unconstrained_greedy()
             && req.draft_override.is_none() && session.session.decode.grammar.is_none()
             && ctx.engine().is_cuda() && strassen::nn::has_ggml_ops(ctx) && bank.is_some()
         {
