@@ -486,6 +486,8 @@ fn require_contiguous(t: &Tensor, name: &str) -> Result<()> {
 /// Return `true` iff `ctx` is running on CUDA and the loaded sidecar exports the vendored
 /// `ggml-cuda` LLM kernel bundle.
 pub fn has_ggml_ops(ctx: &StepCtx) -> bool {
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() && let Ok(m) = ctx.engine().metal_inner() { return m.ctx().has_ggml_kernels(); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()
         && let Ok(cuda) = ctx.engine().cuda_inner()
@@ -548,6 +550,8 @@ pub fn ggml_quantize_q8_1_into(ctx: &StepCtx, x: &Tensor, vy_out: &mut Tensor) -
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::quantize_q8_1(ctx, x, vy_out, nrows, k); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -669,6 +673,8 @@ pub fn ggml_rms_norm_q8_1_into(
         }
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::rms_norm_q8_1(ctx, x, None, weight, eps, add_one_offset, dst_q8_1, dst_norm_opt, nrows, ncols); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -864,6 +870,8 @@ pub fn ggml_add_rms_norm_q8_1_into(
         }
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::rms_norm_q8_1(ctx, hidden_inout, Some(residual), weight, eps, add_one_offset, dst_q8_1, dst_norm_opt, nrows, ncols); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1006,6 +1014,8 @@ pub fn ggml_quantize_mmq_q8_1(
     let out_bytes = GgmlType::mmq_q8_1_bytes(k, nrows, src1_pad_bytes);
     let out = ctx.alloc([out_bytes], DType::U8)?;
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { let mut out = out; crate::metal_ggml::quantize_q8_1(ctx, x, &mut out, nrows, k)?; return Ok(out); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1169,6 +1179,8 @@ fn launch_mmvq(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::mmvq(ctx, weight, weight_type, x_q8_1, dst, nrows_x, ncols_x, ncols_dst, fusion); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1351,6 +1363,8 @@ pub fn ggml_moe_mmvq_into(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::moe_mmvq(ctx, expert_weights, weight_type, x_q8_1, expert_ids, dst, n_experts, nrows_x, ncols_x, n_tokens, top_k, nchannels_y, fusion); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1436,6 +1450,8 @@ pub fn ggml_mmq_workspace_bytes(
             "nn::ggml_mmq_workspace_bytes unsupported weight_type {weight_type:?}"
         )));
     }
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return Ok(GgmlMmqPlan { fixup_bytes: 0, j_best: 64, src1_pad_bytes: 0 }); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1497,6 +1513,8 @@ pub fn ggml_mmq(
     }
 
     ctx.scoped_out([m, nrows_x], DType::F32, |s, out| {
+        #[cfg(feature = "metal")]
+        if s.engine().is_metal() { return crate::metal_ggml::mmq(s, weight, weight_type, x, out, nrows_x, ncols_x, m, gate); }
         let plan = ggml_mmq_workspace_bytes(s, weight_type, ncols_x, nrows_x, m, gate.is_some())?;
         let vy = ggml_quantize_mmq_q8_1(s, x, weight_type, plan.src1_pad_bytes)?;
         let fixup_buf = if plan.fixup_bytes > 0 {
@@ -1721,6 +1739,8 @@ pub fn ggml_moe_mmq(
     }
 
     ctx.scoped_out([n_tokens, top_k, nrows_x], DType::F32, |s, out| {
+        #[cfg(feature = "metal")]
+        if s.engine().is_metal() { return crate::metal_ggml::moe_mmq(s, expert_weights, weight_type, x, expert_ids, out, n_experts, nrows_x, ncols_x, n_tokens, top_k, nchannels_y, ids_stride, gate); }
         #[cfg(feature = "cuda")]
         if s.engine().is_cuda() {
             let cuda = s.engine().cuda_inner()?;
@@ -1951,6 +1971,8 @@ pub fn ggml_set_kv_max(
         }
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::set_kv_max(ctx, d_seq_len, kv_max_out, mask_f16_out, n_seqs, ntiles_x, n_q, kv_capacity); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -1983,6 +2005,8 @@ pub fn ggml_fattn_vec_workspace_bytes(
     cfg: &GgmlFattnVecConfig,
 ) -> Result<(usize, i32)> {
     validate_fattn_vec_config(cfg)?;
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::fattn_vec_workspace_plan(ctx, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2141,6 +2165,8 @@ pub fn ggml_fattn_vec_graph(
         ));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::fattn_vec(ctx, q, k, v, mask_f16, sinks, workspace, out, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2244,6 +2270,8 @@ pub fn ggml_gdn_step(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::gdn_step(ctx, q, k, v, g, beta, state_in, dst, state_out, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2318,6 +2346,8 @@ pub fn ggml_ssm_conv(
         ));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::ssm_conv(ctx, conv_x, conv_w, bias, dst, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2399,6 +2429,8 @@ pub fn ggml_ssm_conv_state(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::ssm_conv_state(ctx, state, cols, x, conv_w, store, silu_dst, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2471,6 +2503,8 @@ pub fn ggml_rope_mrope(
         Error::Unsupported(format!("nn::ggml_rope_mrope unsupported dst dtype {}", dst.dtype()))
     })?;
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::rope(ctx, src, pos, freq_factors, Some(dst), params); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2556,6 +2590,8 @@ pub fn ggml_rope_mrope_in_place(
         ))
     })?;
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::rope(ctx, x, pos, freq_factors, None, params); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2645,6 +2681,8 @@ pub fn ggml_topk_moe(
         ));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::topk_moe(ctx, logits, bias, weights_out, ids_out, cfg); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2709,6 +2747,8 @@ pub fn ggml_argsort_f32(
     let ncols = x.dim(-1)?;
     let nrows = x.numel() / ncols.max(1);
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::argsort_f32(ctx, x, dst, nrows, ncols, descending); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2762,6 +2802,8 @@ pub fn ggml_get_rows(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::get_rows(ctx, table, table_type, ids, dst, ne00); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -2871,6 +2913,8 @@ pub fn ggml_kv_scatter(
         )));
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::kv_scatter(ctx, k_src, v_src, d_pos, k_cache, v_cache, kv_type, n_seqs, n_q, n_head_kv, head_dim, kv_capacity, is_ring); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;
@@ -3007,6 +3051,8 @@ pub fn ggml_qsa_sparse_mask(
         }
     }
 
+    #[cfg(feature = "metal")]
+    if ctx.engine().is_metal() { return crate::metal_ggml::qsa_sparse_mask(ctx, iq, ik, d_pos, key_cache, pooled_keys, mask_f16_out, m, indexer_dim, pool_size, top_k_blocks, kv_capacity); }
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
         let cuda = ctx.engine().cuda_inner()?;

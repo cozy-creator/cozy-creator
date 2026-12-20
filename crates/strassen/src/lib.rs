@@ -22,6 +22,8 @@
 #![deny(unreachable_pub)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(feature = "metal")]
+pub(crate) mod metal_ggml;
 mod tokenizer_regex;
 mod v1;
 
