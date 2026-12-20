@@ -69,6 +69,8 @@ use crate::state_machine::{
 };
 use crate::tokenizer::map_gguf_tensor_name_with_options;
 
+pub(crate) mod nextn;
+
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
@@ -225,6 +227,7 @@ pub fn canonicalize_qwen_tensor_key(name: &str, post_block_norms: bool) -> Strin
 #[derive(Debug, Default, Clone)]
 pub struct GgmlWeightBank {
     weights: BTreeMap<String, LoadedWeight>,
+    projected_nextn: bool,
     host_ple: Option<HostPleTable>,
 }
 
@@ -233,6 +236,7 @@ impl GgmlWeightBank {
     pub fn new() -> Self {
         Self {
             weights: BTreeMap::new(),
+            projected_nextn: false,
             host_ple: None,
         }
     }
@@ -2551,8 +2555,17 @@ fn prefill_into_device_kv_cuda(
         let seq_len = token_ids.len();
         let d = model.config.hidden_size;
         let last_row = contiguous(s, &last_h.narrow(1, seq_len - 1, 1)?)?.view([1, d])?;
-        let last_h_f32 = s.to_host_f32(&to_dtype(s, &last_row, DType::F32)?)?;
         let normed = rms_norm_match_weight_dtype(s, &model.final_norm, &last_row)?;
+        let last_h_f32 = s.to_host_f32(&to_dtype(s, &normed, DType::F32)?)?;
+        if kv_cache.plan().layers.len() > model.config.num_hidden_layers {
+            if start_pos != 0 {
+                return Err(Error::Config("NextN append requires target carry".into()));
+            }
+            let head = nextn::NextnBlock::load(model, bank)?;
+            let h = to_dtype(s, &last_h, DType::F32)?.view([seq_len,d])?;
+            let normalized = rms_norm_f32(s,&model.final_norm,&h)?;
+            head.ingest(s, kv_cache, 0, token_ids, &vec![0.;d], &normalized)?;
+        }
         let logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
         } else if s.engine().is_cuda()
@@ -3985,7 +3998,7 @@ pub fn record_cuda_whole_token_decode_graph(
 }
 
 fn record_cuda_whole_token_decode_graph_inner(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     model: &QwenLmModel,
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
@@ -4011,6 +4024,10 @@ fn record_cuda_whole_token_decode_graph_inner(
     ctx.scope(|s| {
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.embed_kv_max_us), || {
             kv_cache.refresh_kv_max_from_seq_len(s, &bufs.d_seq_len, m)?;
+            // The NextN embedding is the learned projection of two normalized inputs.
+            if bank.projected_nextn {
+                return Ok(());
+            }
             if use_cuda_ggml {
                 if let Some((emb_u8, emb_type, _)) =
                     bank.get_ggml_matrix("model.embed_tokens.weight", model.config.vocab_size, d)?
@@ -4212,7 +4229,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                 layer_attn_needs_fp32_norm(model, bank, layer_idx + 1, use_cuda_ggml)?,
             )
         } else {
-            (&model.final_norm, !lm_is_ggml)
+            (&model.final_norm, !lm_is_ggml || model.config.mtp.is_some())
         };
         let fused_post_ffn = if use_cuda_ggml && layer.post_ffn_out_norm.is_none() {
             Some(FusedNextNorm {
@@ -4419,7 +4436,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     &bufs.d_hidden,
                     &mut bufs.d_act_q8_1,
                     &mut bufs.d_norm,
-                    !lm_is_ggml,
+                    !lm_is_ggml || model.config.mtp.is_some(),
                     use_cuda_ggml,
                 )
             })?;
@@ -4472,7 +4489,7 @@ fn record_cuda_whole_token_decode_graph_inner(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_full_attn_graph_layer(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     model: &QwenLmModel,
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
@@ -4868,7 +4885,7 @@ fn decode_full_attn_graph_layer(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_gdn_graph_layer(
-    ctx: &mut StepCtx,
+    ctx: &StepCtx,
     bank: &GgmlWeightBank,
     layer_prefix: &str,
     gdn: &GatedDeltaNetLayer,
@@ -6749,6 +6766,7 @@ pub struct QwenDecodeSession {
     pub graph_cache: DecodeGraphCache,
     buffers_by_m: BTreeMap<usize, DecodeGraphBuffers>,
     last_committed_token: Option<u32>,
+    nextn: Option<std::sync::Arc<nextn::NextnBlock>>,
 }
 
 impl QwenDecodeSession {
@@ -6766,7 +6784,8 @@ impl QwenDecodeSession {
         cuda_graphs_enabled: bool,
     ) -> Result<Self> {
         let max_batch_m = (step_mode.draft_len() + 1).clamp(1, GGML_MMVQ_MAX_BATCH_SIZE);
-        let kv_plan = KvCachePlan::from_config(&model.config, kv_dtype, max_seq_len, max_batch_m, 1)?;
+        let layout = nextn::cache_layout(&model.config, ctx.engine().is_cuda() && step_mode.draft_len() > 0)?;
+        let kv_plan = KvCachePlan::from_config(&layout, kv_dtype, max_seq_len, max_batch_m, 1)?;
         let kv_cache = DeviceKvCache::allocate(ctx, kv_plan)?;
         let state_cfg = decode_state_config_from_model(&model.config, step_mode, kv_cache.kv_capacity());
         let sm = DecodeStateMachine::new(state_cfg, grammar)
@@ -6798,6 +6817,7 @@ impl QwenDecodeSession {
             graph_cache,
             buffers_by_m,
             last_committed_token: None,
+            nextn: None,
         })
     }
 
@@ -6892,6 +6912,9 @@ impl QwenDecodeSession {
             if Self::can_run_pure_cuda_graph_decode(ctx, model, weights)
                 && let Some(bank) = weights
             {
+                if base_pos != 0 && self.kv_cache.plan().layers.len() > model.config.num_hidden_layers {
+                    return self.append_nextn(ctx, model, bank, prompt_tokens);
+                }
                 let b1 = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
                     Error::Config("QwenDecodeSession: missing m=1 buffers for CUDA prefill".into())
                 })?;
@@ -7277,6 +7300,7 @@ impl QwenDecodeSession {
             .verify_draft(accepted_drafts, bonus_token)
             .map_err(|e| Error::Runtime(format!("verify_draft failed: {e}")))?;
         let committed_tokens = if kv_already_scattered_on_device {
+            self.catch_up(ctx, model, weights, &verify.pending_commit_tokens, &device_hidden)?;
             self.session.decode.commit_device_verified(&device_hidden)
         } else {
             self.session.decode.commit_accepted()
@@ -7385,7 +7409,7 @@ impl QwenDecodeSession {
             let d = model.config.hidden_size;
             let flat_logits = ctx.to_host_f32(&bufs.d_logits)?;
             let flat_hidden = if self.session.decode.step_mode.draft_len() > 0 {
-                ctx.to_host_f32(&bufs.d_hidden)?
+                ctx.to_host_f32(if model.config.mtp.is_some() { &bufs.d_norm } else { &bufs.d_hidden })?
             } else {
                 Vec::new()
             };
@@ -7969,6 +7993,7 @@ impl QwenDecodeSession {
                 self.run_graph_forward_batch(ctx, model, weights, &[tok0], base_pos)?;
             let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
             if kv_on_dev {
+                self.catch_up(ctx, model, weights, &[tok0], &fwd.device_hidden)?;
                 self.session
                     .decode
                     .step_undrafted_device_token(tok0, fwd.device_hidden.into_iter().next())
@@ -8149,6 +8174,7 @@ impl QwenDecodeSession {
                 .map_err(|e| Error::Runtime(format!("MTP verify_draft(full) failed: {e}")))?;
         }
         let committed_tokens = if kv_on_dev {
+            self.catch_up(ctx, model, weights, &candidates[..commit_count], &verify_fwd.device_hidden)?;
             self.session.decode.commit_device_verified(&verify_fwd.device_hidden)
         } else {
             self.session.decode.commit_accepted()
