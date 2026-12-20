@@ -20,11 +20,12 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cozytensors::DirectReaderConfig;
 use cozytensors::format::{Component as CozyComponent, config_json};
+use serde_json::Value as Json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::tokenizer::{EncodeOptions, Tokenizer};
@@ -37,11 +38,16 @@ use strassen_model::{
 };
 use tensorfs::store::Checkpoint;
 
-use crate::config::{LayerAttentionKind, QwenArch, QwenLmConfig};
+use crate::config::{LayerAttentionKind, QwenArch, QwenLmConfig, VisionTowerConfig};
 use crate::cuda_decode::{
-    GgmlWeightBank, LoadedWeightFormat, parse_layer_scalar_index, prefill_selected_cuda,
+    GgmlWeightBank, LoadedWeightFormat, is_vision_or_mmproj_tensor_key, parse_layer_scalar_index,
+    prefill_selected_cuda_with_vision_and_lora,
 };
-use crate::model::QwenLmModel;
+use crate::lora::LlmLoraSet;
+use crate::model::{
+    QwenLmModel, inject_deepstack_in_place, inject_vision_embeds_in_place,
+    next_rope_pos_after_prefill,
+};
 use crate::model::gemma4_ple::is_gemma4_audio_tensor_key;
 use crate::prefill::{
     HiddenStatePacking, LayerCapture, PrefillExtractSpec, PrefillOnlyCtx, PrefillOutput, TePrefixKey,
@@ -49,10 +55,15 @@ use crate::prefill::{
 use crate::tokenizer::{
     GgufTensorMeta, GgufValue, QwenTokenizer, map_gguf_tensor_name_with_options, parse_gguf_header,
 };
+use crate::vision::gemma4v::{
+    ClipBounds, Gemma4VisionConfig, Gemma4VisionTower, build_gemma4v_prefill_injection,
+    map_gemma4v_tensor_key, patch_rgb_hwc_to_planar, preprocess_gemma4v_images,
+};
 use crate::vision::{
-    VisionPatchBatch, VisionPrefillInjection, VisionRgbImage, VisionTower,
-    build_vision_prefill_injection, format_qwen3vl_timestamp, preprocess_still_images,
-    preprocess_video_frames, sample_video_condition_frames, video_block_timestamps_from_frames,
+    QwenVisionTower, VisionPatchBatch, VisionPrefillInjection, VisionRgbImage, VisionTower,
+    build_vision_prefill_injection, decode_cozy_float_bytes, format_qwen3vl_timestamp,
+    map_qwen_vision_tensor_key, preprocess_still_images, preprocess_video_frames,
+    sample_video_condition_frames, strip_base_layer_alias, video_block_timestamps_from_frames,
 };
 
 /// Canonical Qwen-Image 2.1 Qwen3-VL system prompt prefix dropped via dynamic `drop_idx`.
@@ -370,6 +381,38 @@ impl Default for NativeTextEncoderConfig {
     }
 }
 
+/// Output of [`NativeTextEncoderService::encode_multimodal`]: hidden states + MiniMax-H3
+/// per-token modality tags (`0` = text, `1` = visual), merged grids, and post-prefill RoPE offset.
+#[derive(Debug, Clone)]
+pub struct MultimodalEncodeOutput {
+    pub output: TextEncodeOutput,
+    pub modality_tags: Vec<u8>,
+    pub merged_grids: Vec<(usize, usize, usize)>,
+    pub next_rope_pos: usize,
+}
+
+#[derive(Clone)]
+enum LoadedVisionTower {
+    Qwen(Arc<QwenVisionTower>),
+    Gemma4(Arc<Gemma4VisionTower>),
+}
+
+enum ActiveVision<'a> { BorrowedQwen(&'a QwenVisionTower), BorrowedGemma4(&'a Gemma4VisionTower), Loaded(LoadedVisionTower) }
+impl<'a> ActiveVision<'a> {
+    fn as_qwen(&self) -> Option<&QwenVisionTower> {
+        match self { Self::BorrowedQwen(v) => Some(v), Self::Loaded(LoadedVisionTower::Qwen(v)) => Some(v), _ => None }
+    }
+    fn as_gemma4(&self) -> Option<&Gemma4VisionTower> {
+        match self { Self::BorrowedGemma4(v) => Some(v), Self::Loaded(LoadedVisionTower::Gemma4(v)) => Some(v), _ => None }
+    }
+}
+
+#[derive(Clone)]
+enum LazyVisionSource {
+    Cozytensors { checkpoint: Checkpoint, component: Option<String> },
+    GgufDir { gguf_path: PathBuf },
+}
+
 /// Zero-overhead in-process [`TextEncoderService`] backed by read-only [`QwenLmModel`] weights
 /// and stateless [`PrefillOnlyCtx`] (`cr-401`, `cr-418`).
 ///
@@ -378,6 +421,9 @@ pub struct NativeTextEncoderService {
     engine: Arc<Engine>,
     model: Arc<QwenLmModel>,
     ggml_weights: Option<Arc<GgmlWeightBank>>,
+    lora: Option<Arc<LlmLoraSet>>,
+    vision_source: Option<LazyVisionSource>,
+    lazy_vision: Mutex<Option<LoadedVisionTower>>,
     tokenizer: Arc<dyn PromptTokenizer>,
     config: NativeTextEncoderConfig,
     prefill: PrefillOnlyCtx,
@@ -390,7 +436,8 @@ impl std::fmt::Debug for NativeTextEncoderService {
             .field("arch", &self.model.config.arch)
             .field("num_layers", &self.model.config.num_hidden_layers)
             .field("has_ggml_weights", &self.ggml_weights.is_some())
-            .field("has_vision", &self.model.vision.is_some())
+            .field("has_lora", &self.lora.as_ref().is_some_and(|l| !l.is_empty()))
+            .field("has_vision", &self.has_native_vision())
             .field("te_prefix_key", &self.config.te_prefix_key)
             .finish()
     }
@@ -408,6 +455,9 @@ impl NativeTextEncoderService {
             engine,
             model,
             ggml_weights: None,
+            lora: None,
+            vision_source: None,
+            lazy_vision: Mutex::new(None),
             tokenizer,
             config,
             prefill: PrefillOnlyCtx::new(),
@@ -420,6 +470,31 @@ impl NativeTextEncoderService {
     pub fn with_ggml_weights(mut self, weights: Arc<GgmlWeightBank>) -> Self {
         self.ggml_weights = Some(weights);
         self
+    }
+
+    /// Attach an optional runtime PEFT [`LlmLoraSet`] applied during text/multimodal prefill.
+    pub fn with_lora(mut self, lora: Arc<LlmLoraSet>) -> Self { self.set_lora(Some(lora)); self }
+    /// Replace or clear the attached runtime [`LlmLoraSet`].
+    pub fn set_lora(&mut self, lora: Option<Arc<LlmLoraSet>>) {
+        let active = lora.filter(|l| !l.is_empty());
+        self.config.te_prefix_key.adapter_id = active.as_ref().map(|l| format!("llm_lora:{}", l.len()));
+        self.lora = active;
+    }
+    #[inline] pub fn lora(&self) -> Option<&Arc<LlmLoraSet>> { self.lora.as_ref() }
+    /// Pre-attach an already loaded [`QwenVisionTower`] for multimodal encoding.
+    pub fn with_qwen_vision(self, vision: Arc<QwenVisionTower>) -> Self {
+        *self.lazy_vision.lock().unwrap_or_else(|e| e.into_inner()) = Some(LoadedVisionTower::Qwen(vision));
+        self
+    }
+    /// Pre-attach an already loaded [`Gemma4VisionTower`] for multimodal encoding.
+    pub fn with_gemma4_vision(self, vision: Arc<Gemma4VisionTower>) -> Self {
+        *self.lazy_vision.lock().unwrap_or_else(|e| e.into_inner()) = Some(LoadedVisionTower::Gemma4(vision));
+        self
+    }
+    /// True if a vision tower is currently resident in memory (eagerly attached or lazily loaded).
+    pub fn is_vision_loaded(&self) -> bool {
+        self.model.vision.is_some() || self.model.gemma4_vision.is_some()
+            || self.lazy_vision.lock().unwrap_or_else(|e| e.into_inner()).is_some()
     }
 
     /// Inspect a TensorFS `.cozytensors` [`Checkpoint`]'s target text-encoder architecture from
@@ -543,7 +618,13 @@ impl NativeTextEncoderService {
         config.te_prefix_key.max_layer = model.config.num_hidden_layers;
         config.te_prefix_key.quant_lane = bank.quant_summary();
 
-        Ok(Self::new(engine, Arc::new(model), tokenizer, config).with_ggml_weights(Arc::new(bank)))
+        let mut svc =
+            Self::new(engine, Arc::new(model), tokenizer, config).with_ggml_weights(Arc::new(bank));
+        svc.vision_source = Some(LazyVisionSource::Cozytensors {
+            checkpoint: ckpt.clone(),
+            component: component.map(str::to_owned),
+        });
+        Ok(svc)
     }
 
     /// Load a complete [`NativeTextEncoderService`] directly from a standalone `.gguf` file
@@ -611,10 +692,8 @@ impl NativeTextEncoderService {
         let ctx = StepCtx::with_engine(Arc::clone(&engine), config.scratch_capacity_bytes)?;
         let mut bank = GgmlWeightBank::new();
         for meta in &header.tensors {
-            if meta.name.starts_with("v.")
-                || meta.name.starts_with("mm.")
+            if is_vision_or_mmproj_tensor_key(&meta.name)
                 || meta.name.starts_with("mtp.")
-                || meta.name.starts_with("visual.")
                 || is_gemma4_audio_tensor_key(&meta.name)
             {
                 continue;
@@ -665,8 +744,8 @@ impl NativeTextEncoderService {
                 let gate_key = format!("{prefix}.mlp.experts.gate_proj.weight");
                 let up_key = format!("{prefix}.mlp.experts.up_proj.weight");
                 if gtype.is_mmvq_mmq_weight() {
-                    bank.register_ggml_raw(&ctx, gate_key, half_shape.clone(), gtype, &gate_raw)?;
-                    bank.register_ggml_raw(&ctx, up_key, half_shape, gtype, &up_raw)?;
+                    bank.register_ggml_raw_owned(&ctx, gate_key, half_shape.clone(), gtype, gate_raw)?;
+                    bank.register_ggml_raw_owned(&ctx, up_key, half_shape, gtype, up_raw)?;
                 } else {
                     let dt = ggml_plain_dtype(gtype, &meta.name)?;
                     for (k, bytes) in [(gate_key, gate_raw), (up_key, up_raw)] {
@@ -691,7 +770,7 @@ impl NativeTextEncoderService {
             }
 
             if gtype.is_mmvq_mmq_weight() && shape.len() >= 2 {
-                bank.register_ggml_raw(&ctx, canonical_key, shape, gtype, &raw)?;
+                bank.register_ggml_raw_owned(&ctx, canonical_key, shape, gtype, raw)?;
             } else {
                 let dt = ggml_plain_dtype(gtype, &meta.name)?;
                 if canonical_key.ends_with(".linear_attn.A_log")
@@ -741,7 +820,12 @@ impl NativeTextEncoderService {
         config.te_prefix_key.max_layer = model.config.num_hidden_layers;
         config.te_prefix_key.quant_lane = bank.quant_summary();
 
-        Ok(Self::new(engine, Arc::new(model), tokenizer, config).with_ggml_weights(Arc::new(bank)))
+        let mut svc =
+            Self::new(engine, Arc::new(model), tokenizer, config).with_ggml_weights(Arc::new(bank));
+        svc.vision_source = Some(LazyVisionSource::GgufDir {
+            gguf_path: gguf_path.to_path_buf(),
+        });
+        Ok(svc)
     }
 
     #[inline]
@@ -754,9 +838,12 @@ impl NativeTextEncoderService {
         self.model.config.arch
     }
 
-    #[inline]
     pub fn has_native_vision(&self) -> bool {
-        self.model.vision.is_some()
+        self.is_vision_loaded() || match &self.vision_source {
+            Some(LazyVisionSource::Cozytensors { checkpoint, .. }) => checkpoint_has_vision_metadata(checkpoint, self.model.config.arch),
+            Some(LazyVisionSource::GgufDir { gguf_path }) => find_sibling_mmproj_gguf(gguf_path).is_some(),
+            None => false,
+        }
     }
 
     /// True if an attached [`GgmlWeightBank`] holds quantized GGML/FP8/NVFP4 matrices (meaning
@@ -774,12 +861,45 @@ impl NativeTextEncoderService {
             })
     }
 
-    /// True when this service has native vision projector weights AND plain Strassen LM weights
-    /// capable of running multimodal image/video prefill injection natively.
+    /// True when this service can execute multimodal image/video prefill injection natively
+    /// (supports both Qwen-VL and Gemma-4V towers, lazily loaded on first multimodal call, and
+    /// quantized GGML LM weights on CUDA).
     pub fn can_execute_multimodal_natively(&self) -> bool {
-        self.model.vision.is_some()
-            && !self.has_quantized_ggml_weights()
-            && self.tokenizer.token_to_id("<|image_pad|>").is_some()
+        let has_img_tok = self.tokenizer.token_to_id("<|image_pad|>").is_some()
+            || self.tokenizer.token_to_id("<|image|>").is_some()
+            || self.tokenizer.token_to_id("<image_soft_token>").is_some();
+        let weights_ready = !self.has_quantized_ggml_weights() || self.engine.is_cuda();
+        self.has_native_vision() && has_img_tok && weights_ready
+    }
+
+    fn resolve_effective_lora<'a>(&'a self, override_lora: Option<&'a LlmLoraSet>) -> Option<&'a LlmLoraSet> {
+        override_lora.or(self.lora.as_deref()).or(self.model.lora.as_deref()).filter(|l| !l.is_empty())
+    }
+
+    fn ensure_vision_tower(&self, ctx: &StepCtx) -> Result<ActiveVision<'_>> {
+        if let Some(cached) = self.lazy_vision.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(ActiveVision::Loaded(cached));
+        }
+        if let Some(ref v) = self.model.vision { return Ok(ActiveVision::BorrowedQwen(v)); }
+        if let Some(ref v) = self.model.gemma4_vision { return Ok(ActiveVision::BorrowedGemma4(v)); }
+        let loaded = match &self.vision_source {
+            Some(LazyVisionSource::Cozytensors { checkpoint, component }) => {
+                load_vision_from_tensorfs_checkpoint(ctx, checkpoint, component.as_deref(), self.model.config.arch)?
+            }
+            Some(LazyVisionSource::GgufDir { gguf_path }) => {
+                let mmproj = find_sibling_mmproj_gguf(gguf_path).ok_or_else(|| {
+                    Error::Unsupported("NativeTextEncoderService GGUF has no sibling mmproj*.gguf".into())
+                })?;
+                if self.model.config.arch == QwenArch::Gemma4 {
+                    LoadedVisionTower::Gemma4(Arc::new(Gemma4VisionTower::load_from_mmproj_file(ctx, &mmproj)?))
+                } else {
+                    LoadedVisionTower::Qwen(Arc::new(QwenVisionTower::load_from_mmproj_file(ctx, &mmproj)?))
+                }
+            }
+            None => return Err(Error::Unsupported("NativeTextEncoderService checkpoint lacks native vision projector weights".into())),
+        };
+        *self.lazy_vision.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded.clone());
+        Ok(ActiveVision::Loaded(loaded))
     }
 
     #[inline]
@@ -969,7 +1089,7 @@ impl NativeTextEncoderService {
         let ctx =
             StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
 
-        let mut out = self.prefill_in(&ctx, token_ids, vision, spec)?;
+        let mut out = self.prefill_in(&ctx, token_ids, vision, spec, None)?;
         // The caller cannot retain this private StepCtx. Detach every public tensor
         // before its scratch arena is dropped, reusing the last state when unstacked.
         let persist = |t: &Tensor| -> Result<Tensor> {
@@ -999,6 +1119,7 @@ impl NativeTextEncoderService {
         token_ids: &[u32],
         vision: Option<&VisionPrefillInjection>,
         spec: &PrefillExtractSpec,
+        override_lora: Option<&LlmLoraSet>,
     ) -> Result<PrefillOutput> {
         if token_ids
             .iter()
@@ -1008,10 +1129,9 @@ impl NativeTextEncoderService {
                 "prompt token ID outside model vocabulary".into(),
             ));
         }
+        let eff_lora = self.resolve_effective_lora(override_lora);
         if let Some(ref bank) = self.ggml_weights {
-            let unsupported = if vision.is_some() {
-                Some("vision injection requires plain weights")
-            } else if !ctx.engine().is_cuda() || !has_ggml_ops(ctx) {
+            let unsupported = if !ctx.engine().is_cuda() || !has_ggml_ops(ctx) {
                 Some("missing CUDA GGML backend")
             } else if bank.keys().any(|k| {
                 bank.get(k).is_some_and(|w| {
@@ -1030,7 +1150,17 @@ impl NativeTextEncoderService {
                 cuda_ggml_prefill_unsupported_reason(&self.model.config, token_ids.len())
             };
             match unsupported {
-                None => return encode_cuda_ggml_prefill(ctx, &self.model, bank, token_ids, spec),
+                None => {
+                    return encode_cuda_ggml_prefill(
+                        ctx,
+                        &self.model,
+                        bank,
+                        token_ids,
+                        vision,
+                        eff_lora,
+                        spec,
+                    );
+                }
                 Some(reason) if self.has_quantized_ggml_weights() => {
                     return Err(Error::Unsupported(format!(
                         "native text prefill unsupported for {}: {reason}",
@@ -1039,6 +1169,9 @@ impl NativeTextEncoderService {
                 }
                 Some(_) => {}
             }
+        }
+        if let Some(lora) = eff_lora {
+            return encode_plain_prefill_with_lora(ctx, &self.model, token_ids, vision, Some(lora), spec);
         }
         self.prefill
             .encode_hidden_states(ctx, &self.model, token_ids, vision, spec)
@@ -1051,7 +1184,79 @@ impl NativeTextEncoderService {
         attention_mask: Option<Vec<u8>>,
         spec: &PrefillExtractSpec,
     ) -> Result<TextEncodeOutput> {
-        self.encode_tokens_with_options(token_ids, attention_mask, None, spec, None, false, None)
+        self.encode_tokens_with_options(
+            token_ids,
+            attention_mask,
+            None,
+            spec,
+            None,
+            false,
+            None,
+            None,
+        )
+    }
+
+    /// Encode text + optional RGB images into hidden states, MiniMax-H3 modality tags (`0` = text,
+    /// `1` = visual), merged grids, and post-prefill decode RoPE offset. Lazily loads vision weights
+    /// ONLY when `images` is non-empty (never eagerly on text-only prompts).
+    pub fn encode_multimodal(
+        &self, text: &str, images: &[VisionRgbImage], spec: &PrefillExtractSpec, lora: Option<Arc<LlmLoraSet>>,
+    ) -> Result<MultimodalEncodeOutput> {
+        if images.is_empty() {
+            let tok = self.tokenizer.tokenize_with_flags(text, 0, true, true)?;
+            let output = self.encode_tokens_with_options(
+                &tok.input_ids, Some(tok.attention_mask), None, spec, None, true, None, lora.as_deref(),
+            )?;
+            let modality_tags = vec![0u8; output.token_count];
+            return Ok(MultimodalEncodeOutput { output, modality_tags, merged_grids: Vec::new(), next_rope_pos: tok.input_ids.len() });
+        }
+        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
+        let tower = self.ensure_vision_tower(&ctx)?;
+        let (tok, injection, merged_grids) = if let Some(vt) = tower.as_qwen() {
+            self.build_qwen_multimodal_inputs(&ctx, vt, text, images, true)?
+        } else {
+            self.build_gemma4_multimodal_inputs(&ctx, tower.as_gemma4().expect("vision tower"), text, images, true)?
+        };
+        let next_rope_pos = next_rope_pos_after_prefill(tok.input_ids.len(), 0, Some(&injection))?;
+        let mut full_tags = vec![0u8; tok.input_ids.len()];
+        for &idx in &injection.image_pad_indices { if idx < full_tags.len() { full_tags[idx] = 1; } }
+        let output = self.encode_tokens_with_options(
+            &tok.input_ids, Some(tok.attention_mask), Some(&injection), spec, None, true, None, lora.as_deref(),
+        )?;
+        let mut modality_tags = full_tags.get(spec.drop_prefix_tokens..).unwrap_or(&[]).to_vec();
+        modality_tags.resize(output.token_count, 0);
+        Ok(MultimodalEncodeOutput { output, modality_tags, merged_grids, next_rope_pos })
+    }
+
+    fn build_qwen_multimodal_inputs(
+        &self, ctx: &StepCtx, vt: &QwenVisionTower, text: &str, images: &[VisionRgbImage], add_special: bool,
+    ) -> Result<(TokenizedPrompt, VisionPrefillInjection, Vec<(usize, usize, usize)>)> {
+        let image_pad_id = self.tokenizer.token_to_id("<|image_pad|>")
+            .ok_or_else(|| Error::Unsupported("tokenizer missing `<|image_pad|>` for Qwen-VL".into()))?;
+        let prep = preprocess_still_images(images, vt.config())?;
+        let counts: Vec<usize> = prep.merged_grids.iter().map(|&(t, h, w)| t * h * w).collect();
+        let expanded = expand_image_placeholders(text, &counts, "<|vision_start|>", "<|image_pad|>", "<|vision_end|>")?;
+        let tok = self.tokenizer.tokenize_with_flags(&expanded, 0, add_special, true)?;
+        let vis_out = vt.encode_vision(ctx, &prep.patch_batch)?;
+        let merged = vis_out.merged_grids.clone();
+        let inj = build_vision_prefill_injection(&tok.input_ids, Some(image_pad_id), self.tokenizer.token_to_id("<|video_pad|>"), vis_out)?;
+        Ok((tok, inj, merged))
+    }
+
+    fn build_gemma4_multimodal_inputs(
+        &self, ctx: &StepCtx, gt: &Gemma4VisionTower, text: &str, images: &[VisionRgbImage], add_special: bool,
+    ) -> Result<(TokenizedPrompt, VisionPrefillInjection, Vec<(usize, usize, usize)>)> {
+        let (img_tok_str, img_tok_id) = self.tokenizer.token_to_id("<|image|>").map(|id| ("<|image|>", id))
+            .or_else(|| self.tokenizer.token_to_id("<image_soft_token>").map(|id| ("<image_soft_token>", id)))
+            .ok_or_else(|| Error::Unsupported("tokenizer missing `<|image|>` / `<image_soft_token>` for Gemma-4V".into()))?;
+        let prep = preprocess_gemma4v_images(images, &gt.config, None)?;
+        let counts: Vec<usize> = prep.merged_grids.iter().map(|&(t, h, w)| t * h * w).collect();
+        let expanded = expand_image_placeholders(text, &counts, "", img_tok_str, "")?;
+        let tok = self.tokenizer.tokenize_with_flags(&expanded, 0, add_special, true)?;
+        let vis_out = gt.encode_patches(ctx, &prep.patch_batch)?;
+        let merged = vis_out.merged_grids.clone();
+        let inj = build_gemma4v_prefill_injection(&tok.input_ids, img_tok_id, vis_out)?;
+        Ok((tok, inj, merged))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1064,6 +1269,7 @@ impl NativeTextEncoderService {
         pad_multiple: Option<usize>,
         return_image_pad_mask: bool,
         max_tokens_cap: Option<usize>,
+        override_lora: Option<&LlmLoraSet>,
     ) -> Result<TextEncodeOutput> {
         let _guard = self.exec_lock.lock().unwrap_or_else(|e| e.into_inner());
         let ctx =
@@ -1096,7 +1302,7 @@ impl NativeTextEncoderService {
                 "prefix or token cap leaves no valid conditioning".into(),
             ));
         }
-        let prefill_out = self.prefill_in(&ctx, &token_ids[..real_len], vision, spec)?;
+        let prefill_out = self.prefill_in(&ctx, &token_ids[..real_len], vision, spec, override_lora)?;
         let mut shape = prefill_out.hidden_states.shape().to_vec();
         let mut hidden_states = ctx.to_host_f32(&prefill_out.hidden_states)?;
         let out_seq_len = padded_len - spec.drop_prefix_tokens;
@@ -1115,7 +1321,11 @@ impl NativeTextEncoderService {
             mask
         });
         let image_pad_mask = return_image_pad_mask.then(|| {
-            let pad_id = self.tokenizer.token_to_id("<|image_pad|>");
+            let pad_id = self
+                .tokenizer
+                .token_to_id("<|image_pad|>")
+                .or_else(|| self.tokenizer.token_to_id("<|image|>"))
+                .or_else(|| self.tokenizer.token_to_id("<image_soft_token>"));
             let mut mask = prefill_out
                 .image_pad_mask
                 .iter()
@@ -1187,18 +1397,26 @@ impl NativeTextEncoderService {
         req: &TextEncodeRequest,
         spec: &PrefillExtractSpec,
     ) -> Result<TextEncodeOutput> {
-        let Some(ref vision_tower) = self.model.vision else {
-            return Err(Error::Unsupported(
-                "NativeTextEncoderService checkpoint lacks native vision projector weights; falling back to cozy-llama"
-                    .into(),
-            ));
-        };
-        if self.has_quantized_ggml_weights() {
-            return Err(Error::Unsupported(
-                "NativeTextEncoderService multimodal prefill over quantized GGML LM weights requires cozy-llama"
-                    .into(),
-            ));
+        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
+        let tower = self.ensure_vision_tower(&ctx)?;
+        if let Some(gt) = tower.as_gemma4() {
+            if !req.references.is_empty() {
+                return Err(Error::Unsupported("Gemma-4V native TE supports inline images only".into()));
+            }
+            let rgb_imgs: Vec<VisionRgbImage> = req.images.iter()
+                .map(|img| VisionRgbImage::new(img.width, img.height, img.rgb.clone()))
+                .collect::<Result<_>>()?;
+            let formatted = self.format_prompt(&req.prompt, req.system_prompt.as_deref());
+            let (tok, inj, _) = self.build_gemma4_multimodal_inputs(&ctx, gt, &formatted, &rgb_imgs, req.add_special_tokens)?;
+            if req.max_tokens > 0 && tok.input_ids.len() > req.max_tokens {
+                return Err(Error::Unsupported("multimodal prompt exceeds native token budget".into()));
+            }
+            return self.encode_tokens_with_options(
+                &tok.input_ids, Some(tok.attention_mask), Some(&inj), spec, req.pad_multiple,
+                req.return_image_pad_mask, (req.max_tokens > 0).then_some(req.max_tokens), None,
+            );
         }
+        let vision_tower = tower.as_qwen().expect("Qwen vision tower");
         let Some(image_pad_id) = self.tokenizer.token_to_id("<|image_pad|>") else {
             return Err(Error::Unsupported(
                 "NativeTextEncoderService tokenizer missing `<|image_pad|>` token for multimodal injection"
@@ -1371,7 +1589,6 @@ impl NativeTextEncoderService {
         if req.max_tokens > 0 && tokenized.input_ids.len() > req.max_tokens {
             return Err(Error::Unsupported("multimodal prompt exceeds native token budget".into()));
         }
-        let ctx = StepCtx::with_engine(Arc::clone(&self.engine), self.config.scratch_capacity_bytes)?;
         let vis_out = vision_tower.encode_vision(
             &ctx,
             &VisionPatchBatch {
@@ -1397,6 +1614,7 @@ impl NativeTextEncoderService {
             req.pad_multiple,
             req.return_image_pad_mask,
             (req.max_tokens > 0).then_some(req.max_tokens),
+            None,
         )
     }
 }
@@ -1444,6 +1662,7 @@ impl TextEncoderService for NativeTextEncoderService {
                 req.pad_multiple,
                 req.return_image_pad_mask,
                 (req.max_tokens > 0).then_some(req.max_tokens),
+                None,
             )
             .map_err(ModelError::Strassen)?
         };
@@ -1469,29 +1688,172 @@ fn cuda_ggml_prefill_unsupported_reason(_cfg: &QwenLmConfig, _seq_len: usize) ->
     None
 }
 
-/// Package CUDA GGML prefill layer outputs identically to [`PrefillOnlyCtx::encode_hidden_states`].
 fn encode_cuda_ggml_prefill(
-    ctx: &StepCtx,
-    model: &QwenLmModel,
-    bank: &GgmlWeightBank,
-    token_ids: &[u32],
-    spec: &PrefillExtractSpec,
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32],
+    vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>, spec: &PrefillExtractSpec,
 ) -> Result<PrefillOutput> {
-    if token_ids.is_empty() {
-        return Err(Error::Config(
-            "encode_cuda_ggml_prefill requires at least 1 token".into(),
-        ));
-    }
     let seq_len = token_ids.len();
-    if spec.drop_prefix_tokens >= seq_len {
-        return Err(Error::Config(format!(
-            "encode_cuda_ggml_prefill drop_prefix_tokens={} >= seq_len={seq_len}",
-            spec.drop_prefix_tokens
-        )));
+    if seq_len == 0 || spec.drop_prefix_tokens >= seq_len {
+        return Err(Error::Config("encode_cuda_ggml_prefill invalid token_ids or drop_prefix_tokens".into()));
     }
     let mut capture = LayerCapture::new(spec, model.layers.len())?;
-    let h = prefill_selected_cuda(ctx, model, bank, token_ids, &mut capture)?;
-    capture.finish(ctx, model, &h, spec, &vec![0; seq_len])
+    let h = prefill_selected_cuda_with_vision_and_lora(ctx, model, bank, token_ids, vision, lora, &mut capture)?;
+    let mut mask = vec![0u8; seq_len];
+    if let Some(vis) = vision { for &p in &vis.image_pad_indices { if p < seq_len { mask[p] = 1; } } }
+    capture.finish(ctx, model, &h, spec, &mask)
+}
+
+fn encode_plain_prefill_with_lora(
+    ctx: &StepCtx, model: &QwenLmModel, token_ids: &[u32],
+    vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>, spec: &PrefillExtractSpec,
+) -> Result<PrefillOutput> {
+    let seq_len = token_ids.len();
+    if seq_len == 0 || spec.drop_prefix_tokens >= seq_len {
+        return Err(Error::Config("invalid prefill token_ids or drop_prefix_tokens".into()));
+    }
+    let mut capture = LayerCapture::new(spec, model.layers.len())?;
+    let mut h = model.embed_tokens_forward(ctx, token_ids)?;
+    let mut mask = vec![0u8; seq_len];
+    if let Some(vis) = vision {
+        inject_vision_embeds_in_place(ctx, &mut h, vis)?;
+        for &p in &vis.image_pad_indices { if p < seq_len { mask[p] = 1; } }
+    }
+    capture.record(ctx, 0, &h)?;
+    let (mut shared_kv, pos3) = (vec![None; model.layers.len()], vision.and_then(|v| v.mrope_positions.as_ref()));
+    for i in 0..capture.depth {
+        model.forward_layer_prefill_with_lora(ctx, &model.layers[i], &mut h, token_ids, pos3, &mut shared_kv, lora)?;
+        if let Some(vis) = vision && let Some(ds) = vis.deepstack_features.get(i) {
+            inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds)?;
+        }
+        capture.record(ctx, i + 1, &h)?;
+    }
+    capture.finish(ctx, model, &h, spec, &mask)
+}
+
+fn expand_image_placeholders(text: &str, counts: &[usize], prefix: &str, tok: &str, suffix: &str) -> Result<String> {
+    let mut out = String::with_capacity(text.len() + 256);
+    if text.contains(DEFAULT_MEDIA_MARKER) {
+        let parts: Vec<&str> = text.split(DEFAULT_MEDIA_MARKER).collect();
+        if parts.len() != counts.len() + 1 {
+            return Err(Error::Config(format!("media marker count ({}) != image count ({})", parts.len().saturating_sub(1), counts.len())));
+        }
+        for (i, part) in parts.iter().enumerate() {
+            out.push_str(part);
+            if let Some(&n) = counts.get(i) { out.push_str(prefix); for _ in 0..n { out.push_str(tok); } out.push_str(suffix); }
+        }
+        return Ok(out);
+    }
+    let (existing, total) = (text.matches(tok).count(), counts.iter().sum::<usize>());
+    if existing == total && total > 0 { return Ok(text.to_owned()); }
+    if existing == counts.len() && !counts.is_empty() {
+        for (i, part) in text.split(tok).enumerate() {
+            out.push_str(part);
+            if let Some(&n) = counts.get(i) { for _ in 0..n { out.push_str(tok); } }
+        }
+        return Ok(out);
+    }
+    for &n in counts { out.push_str(prefix); for _ in 0..n { out.push_str(tok); } out.push_str(suffix); }
+    out.push_str(text);
+    Ok(out)
+}
+
+fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<PathBuf> {
+    let mut cs: Vec<PathBuf> = fs::read_dir(gguf_path.parent()?).ok()?.filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            let l = n.to_ascii_lowercase(); l.contains("mmproj") && l.ends_with(".gguf")
+        })).collect();
+    cs.sort();
+    cs.into_iter().next()
+}
+
+fn is_mmproj_asset(name: &str) -> bool { let l = name.to_ascii_lowercase(); l.contains("mmproj") && l.ends_with(".gguf") }
+
+fn checkpoint_has_vision_metadata(ckpt: &Checkpoint, arch: QwenArch) -> bool {
+    ckpt.components().iter().any(|c| c.assets.keys().any(|k| is_mmproj_asset(k)) || c.tensors.iter().any(|t| {
+        if arch == QwenArch::Gemma4 { map_gemma4v_tensor_key(&t.key).is_some() }
+        else { let k = strip_base_layer_alias(&t.key); k.starts_with("model.visual.") || k.starts_with("visual.") || k == "v.patch_embd.weight" }
+    }))
+}
+
+fn load_vision_from_tensorfs_checkpoint(
+    ctx: &StepCtx, ckpt: &Checkpoint, comp_name: Option<&str>, arch: QwenArch,
+) -> Result<LoadedVisionTower> {
+    let comps: Vec<&CozyComponent> = comp_name.and_then(|n| ckpt.component(n).ok()).into_iter().chain(ckpt.components()).collect();
+    for c in &comps {
+        if let Some(asset) = c.assets.keys().find(|k| is_mmproj_asset(k)) {
+            let bytes = ckpt.asset(&c.name, asset).map_err(|e| Error::Weights(format!("mmproj asset read: {e}")))?;
+            return Ok(if arch == QwenArch::Gemma4 {
+                LoadedVisionTower::Gemma4(Arc::new(Gemma4VisionTower::load_from_mmproj_bytes(ctx, &bytes)?))
+            } else {
+                LoadedVisionTower::Qwen(Arc::new(QwenVisionTower::load_from_mmproj_bytes(ctx, &bytes)?))
+            });
+        }
+    }
+    if arch == QwenArch::Gemma4 {
+        let comp = comps.into_iter().find(|c| c.tensors.iter().any(|t| map_gemma4v_tensor_key(&t.key).is_some()))
+            .ok_or_else(|| Error::Unsupported("checkpoint lacks Gemma-4V vision weights".into()))?;
+        let pos_hint = comp.tensors.iter().find_map(|t| (map_gemma4v_tensor_key(&t.key)?.0 == "patch_embedder.position_embedding_table").then(|| t.shape.get(1).map(|&v| v as usize)).flatten());
+        let cfg = Gemma4VisionConfig::from_cozytensors_config(
+            &comp.config, pos_hint, comp.tensors.iter().any(|t| t.key.ends_with(".input_max")),
+            comp.tensors.iter().any(|t| t.key.ends_with("std_scale") || t.key.ends_with("std_bias")),
+        )?;
+        let (mut tensors, mut scalars) = (BTreeMap::new(), BTreeMap::new());
+        for t in &comp.tensors {
+            let Some((canon, needs_planar)) = map_gemma4v_tensor_key(&t.key) else { continue };
+            let raw = ckpt.read(&comp.name, &t.key).map_err(|e| Error::Weights(format!("read `{}`: {e}", t.key)))?;
+            let vals = decode_cozy_float_bytes(&t.dtype, &raw, &t.key)?;
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            if canon == "patch_embedder.input_proj.weight" {
+                let planar = if needs_planar { patch_rgb_hwc_to_planar(&vals, cfg.hidden_size, cfg.patch_size)? } else { vals };
+                tensors.insert(canon, ctx.from_host_f32_as_bf16(&planar, [cfg.hidden_size, cfg.patch_in_features()])?);
+            } else if [".input_min", ".input_max", ".output_min", ".output_max"].iter().any(|e| canon.ends_with(e)) {
+                if let Some(&v) = vals.first() { scalars.insert(canon, v); }
+            } else if canon == "std_bias" || canon == "std_scale" {
+                tensors.insert(canon, ctx.from_host_f32(&vals, shape)?);
+            } else {
+                tensors.insert(canon, ctx.from_host_f32_as_bf16(&vals, shape)?);
+            }
+        }
+        let mut bounds = BTreeMap::new();
+        if cfg.use_clipped_linears {
+            for i in 0..cfg.num_hidden_layers {
+                for p in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"] {
+                    let base = format!("layers.{i}.{p}");
+                    let g = |s: &str| scalars.get(&format!("{base}.{s}")).copied().ok_or_else(|| Error::Weights(format!("Gemma4V missing `{base}.{s}`")));
+                    bounds.insert(base.clone(), ClipBounds { input_min: g("input_min")?, input_max: g("input_max")?, output_min: g("output_min")?, output_max: g("output_max")? });
+                }
+            }
+        }
+        return Ok(LoadedVisionTower::Gemma4(Arc::new(Gemma4VisionTower::load_with_bounds(cfg, &WeightLoader::from_persistent_tensors(tensors), &bounds)?)));
+    }
+    let comp = comps.into_iter().find(|c| c.tensors.iter().any(|t| {
+        let k = strip_base_layer_alias(&t.key); k.starts_with("model.visual.") || k.starts_with("visual.") || k == "v.patch_embd.weight"
+    })).ok_or_else(|| Error::Unsupported("checkpoint lacks Qwen-VL vision weights".into()))?;
+    let cfg_obj = if comp.config.contains_key("vision_config") { comp.config.clone() }
+        else if let Ok(b) = ckpt.asset(&comp.name, "config.json") { serde_json::from_slice(&b).unwrap_or_default() }
+        else { serde_json::Map::new() };
+    let vc = cfg_obj.get("vision_config").and_then(Json::as_object).ok_or_else(|| Error::Weights("missing vision_config".into()))?;
+    let u = |ks: &[&str]| ks.iter().find_map(|k| vc.get(*k).and_then(Json::as_u64)).map(|v| v as usize);
+    let req = |ks: &[&str]| u(ks).ok_or_else(|| Error::Weights(format!("vision_config missing `{}`", ks[0])));
+    let out_hidden = u(&["out_hidden_size"]).or_else(|| cfg_obj.get("text_config")?.get("hidden_size")?.as_u64().map(|v| v as usize))
+        .ok_or_else(|| Error::Weights("missing vision out_hidden_size".into()))?;
+    let ds = vc.get("deepstack_visual_indexes").and_then(Json::as_array).map(|a| a.iter().filter_map(|v| v.as_u64().map(|n| n as usize)).collect()).unwrap_or_default();
+    let cfg = VisionTowerConfig {
+        in_channels: u(&["in_channels", "in_chans"]).unwrap_or(3), patch_size: req(&["patch_size"])?,
+        temporal_patch_size: u(&["temporal_patch_size"]).unwrap_or(2), spatial_merge_size: u(&["spatial_merge_size"]).unwrap_or(2),
+        hidden_size: req(&["hidden_size", "width"])?, out_hidden_size: out_hidden, depth: req(&["depth", "num_hidden_layers"])?,
+        num_heads: req(&["num_heads", "num_attention_heads"])?, intermediate_size: req(&["intermediate_size"])?,
+        num_position_embeddings: u(&["num_position_embeddings"]).unwrap_or(2304), deepstack_visual_indexes: ds,
+    };
+    let mut tensors = BTreeMap::new();
+    for t in &comp.tensors {
+        let Some(canon) = map_qwen_vision_tensor_key(&t.key, &cfg.deepstack_visual_indexes) else { continue };
+        let raw = ckpt.read(&comp.name, &t.key).map_err(|e| Error::Weights(format!("read `{}`: {e}", t.key)))?;
+        let vals = decode_cozy_float_bytes(&t.dtype, &raw, &t.key)?;
+        let shape = if canon == "patch_embed.proj.weight" { vec![cfg.hidden_size, cfg.patch_in_features()] } else { t.shape.iter().map(|&d| d as usize).collect() };
+        tensors.insert(canon, ctx.from_host_f32_as_bf16(&vals, shape)?);
+    }
+    Ok(LoadedVisionTower::Qwen(Arc::new(QwenVisionTower::load(cfg, &WeightLoader::from_persistent_tensors(tensors))?)))
 }
 
 // ============================================================================
@@ -1725,15 +2087,15 @@ fn resolve_cozytensors_config_and_kv(
         }
     }
 
-    let mut gguf_assets: Vec<&String> = comp
+    let gguf_assets: Vec<&String> = comp
         .assets
         .keys()
         .filter(|name| {
             let lower = name.to_ascii_lowercase();
-            lower.ends_with(".gguf") || lower.contains("gguf")
+            // Never read multi-GB bundled `mmproj*.gguf` vision projectors during LM config probing!
+            !lower.contains("mmproj") && (lower.ends_with(".gguf") || lower.contains("gguf"))
         })
         .collect();
-    gguf_assets.sort_by_key(|name| name.to_ascii_lowercase().contains("mmproj"));
     for asset_name in gguf_assets {
         if let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
             && bytes.starts_with(b"GGUF")
@@ -2182,7 +2544,7 @@ mod tests {
                 .with_layer_indices(indices)
                 .with_hf_hidden_state_index(true);
             let spec = svc.resolve_extract_spec(&req).unwrap();
-            let out = encode_cuda_ggml_prefill(&ctx, &svc.model, &bank, &tokens, &spec).unwrap();
+            let out = encode_cuda_ggml_prefill(&ctx, &svc.model, &bank, &tokens, None, None, &spec).unwrap();
             out.per_layer_states
                 .iter()
                 .map(|(label, t)| (label.clone(), ctx.to_host_bytes(t).unwrap()))
@@ -2455,6 +2817,182 @@ mod tests {
         g4.final_logit_softcapping = Some(30.0);
         g4.gemma4_ple_dim = Some(8);
         assert_eq!(cuda_ggml_prefill_unsupported_reason(&g4, 64), None);
+    }
+
+    #[test]
+    fn pr_l5b_gemma4_vision_multimodal_prefill_lazy_cozytensors_and_lora() {
+        use crate::cuda_decode::{QwenDecodeSession, is_vision_or_mmproj_tensor_key};
+        use crate::kv_cache::KvDType;
+        use crate::lora::{LlmLoraAdapter, LlmLoraSet};
+        use crate::state_machine::DecodeStepMode;
+        use crate::vision::gemma4v::Gemma4VisionConfig;
+        use crate::vision::write_test_cozy_folder;
+        use cozytensors::format::Config;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+
+        // 1. Tiny Gemma-4V vision tower + Gemma-4 LM -> `QwenDecodeSession::prefill_multimodal` (`<|image|>`).
+        let mut g4_cfg = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+        g4_cfg.num_hidden_layers = 1;
+        g4_cfg.layer_attention.truncate(1);
+        g4_cfg.layer_ffn.truncate(1);
+        let vcfg = Gemma4VisionConfig {
+            hidden_size: 16, intermediate_size: 32, num_hidden_layers: 1, num_attention_heads: 2,
+            head_dim: 8, patch_size: 2, position_embedding_size: 8, pooling_kernel_size: 2,
+            out_hidden_size: g4_cfg.hidden_size, rms_norm_eps: 1e-6, rope_theta: 100.0,
+            use_clipped_linears: false, standardize: false, default_output_length: 1,
+        };
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 77);
+        let tower = loader.pinned_group("g4v_test", |g| Gemma4VisionTower::load(vcfg.clone(), g)).unwrap().into_inner();
+        let model = loader.pinned_group("g4_lm_test", |g| QwenLmModel::load(g4_cfg.clone(), g)).unwrap().into_inner()
+            .with_gemma4_vision(tower.clone());
+
+        let rgb_4x4 = VisionRgbImage::new(4, 4, (0..4 * 4 * 3).map(|i| ((i * 19 + 30) % 255) as u8).collect()).unwrap();
+        let prompt_ids = [1u32, 58, 2]; // 1 pooled soft token for 4x4 (patch=2, pool=2)
+        let mut s_txt = QwenDecodeSession::new(&ctx, &model, "t", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 16, None, false).unwrap();
+        let mut s_mm = QwenDecodeSession::new(&ctx, &model, "m", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 16, None, false).unwrap();
+        let logits_txt = s_txt.prefill_prompt(&ctx, &model, None, &prompt_ids).unwrap();
+        let logits_mm = s_mm.prefill_multimodal(&ctx, &model, None, &prompt_ids, &[rgb_4x4.clone()], 58, None, None).unwrap();
+        assert_eq!(s_mm.decode_pos_offset(), prompt_ids.len(), "Gemma-4V must use 1D text positions");
+        let max_vis_diff = logits_txt.iter().zip(&logits_mm).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_vis_diff > 1e-3, "Gemma-4V visual injection must alter LM logits (diff={max_vis_diff})");
+
+        // 2. Real `.cozytensors` checkpoint lazy loading: text-only MUST NOT load vision tower!
+        let (d, q_out, kv_out, inter, vocab) = (
+            g4_cfg.hidden_size, g4_cfg.num_attention_heads * g4_cfg.head_dim,
+            g4_cfg.num_key_value_heads * g4_cfg.head_dim, g4_cfg.intermediate_size, g4_cfg.vocab_size,
+        );
+        let det = |seed: usize, n: usize, sc: f32| -> Vec<f32> {
+            (0..n).map(|i| ((((i.wrapping_mul(31).wrapping_add(seed * 97)) % 89) as f32) / 44.5 - 1.0) * sc).collect()
+        };
+        let ones = |n: usize| vec![1.0f32; n];
+        let cfg_json: Config = serde_json::from_value(serde_json::json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "vocab_size": vocab, "hidden_size": d, "num_hidden_layers": 1,
+                "num_attention_heads": g4_cfg.num_attention_heads, "num_key_value_heads": g4_cfg.num_key_value_heads,
+                "head_dim": g4_cfg.head_dim, "intermediate_size": inter, "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 64, "sliding_window": 4, "layer_types": ["sliding_attention"],
+                "tie_word_embeddings": true
+            },
+            "vision_config": {
+                "hidden_size": 16, "intermediate_size": 32, "num_hidden_layers": 1,
+                "num_attention_heads": 2, "head_dim": 8, "patch_size": 2,
+                "position_embedding_size": 8, "pooling_kernel_size": 2, "default_output_length": 1,
+                "rms_norm_eps": 1e-6, "rope_parameters": { "rope_theta": 100.0 }
+            }
+        })).unwrap();
+
+        let (t_emb, t_norm) = (det(1, vocab * d, 0.25), ones(d));
+        let (t_q, t_k, t_v, t_o) = (det(2, q_out * d, 0.2), det(3, kv_out * d, 0.2), det(4, kv_out * d, 0.2), det(5, d * q_out, 0.2));
+        let (t_g, t_u, t_dn) = (det(6, inter * d, 0.2), det(7, inter * d, 0.2), det(8, d * inter, 0.2));
+        let (t_n1, t_n2, t_n3, t_n4, t_qn, t_kn) = (ones(d), ones(d), ones(d), ones(d), ones(g4_cfg.head_dim), ones(g4_cfg.head_dim));
+        // Vision tensors (HF `model.vision_tower.*` + `model.embed_vision.*`).
+        let (v_in, v_pos) = (det(20, 16 * 12, 0.2), det(21, 2 * 8 * 16, 0.1));
+        let (v_q, v_k, v_v, v_o) = (det(22, 16 * 16, 0.2), det(23, 16 * 16, 0.2), det(24, 16 * 16, 0.2), det(25, 16 * 16, 0.2));
+        let (v_g, v_u, v_dn, v_proj) = (det(26, 32 * 16, 0.2), det(27, 32 * 16, 0.2), det(28, 16 * 32, 0.2), det(29, d * 16, 0.2));
+        let (v_n1, v_n2, v_n3, v_n4, v_qn, v_kn) = (ones(16), ones(16), ones(16), ones(16), ones(8), ones(8));
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 0, "content": "<pad>", "special": true},
+                {"id": 1, "content": "<bos>", "special": true},
+                {"id": 2, "content": "<|image|>", "special": true}
+            ],
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<pad>": 0, "<bos>": 1, "<|image|>": 2, "hi": 3, "bye": 4, "hello": 5},
+                "unk_token": "<pad>"
+            },
+            "pre_tokenizer": {"type": "WhitespaceSplit"}
+        });
+        let tok_bytes = serde_json::to_vec(&tok_json).unwrap();
+        let tensor_rows: Vec<(&str, Vec<u64>, &[f32])> = vec![
+            ("model.language_model.embed_tokens.weight", vec![vocab as u64, d as u64], &t_emb),
+            ("model.language_model.norm.weight", vec![d as u64], &t_norm),
+            ("model.language_model.layers.0.input_layernorm.weight", vec![d as u64], &t_n1),
+            ("model.language_model.layers.0.post_attention_layernorm.weight", vec![d as u64], &t_n2),
+            ("model.language_model.layers.0.pre_feedforward_layernorm.weight", vec![d as u64], &t_n3),
+            ("model.language_model.layers.0.post_feedforward_layernorm.weight", vec![d as u64], &t_n4),
+            ("model.language_model.layers.0.self_attn.q_proj.weight", vec![q_out as u64, d as u64], &t_q),
+            ("model.language_model.layers.0.self_attn.k_proj.weight", vec![kv_out as u64, d as u64], &t_k),
+            ("model.language_model.layers.0.self_attn.v_proj.weight", vec![kv_out as u64, d as u64], &t_v),
+            ("model.language_model.layers.0.self_attn.o_proj.weight", vec![d as u64, q_out as u64], &t_o),
+            ("model.language_model.layers.0.self_attn.q_norm.weight", vec![g4_cfg.head_dim as u64], &t_qn),
+            ("model.language_model.layers.0.self_attn.k_norm.weight", vec![g4_cfg.head_dim as u64], &t_kn),
+            ("model.language_model.layers.0.mlp.gate_proj.weight", vec![inter as u64, d as u64], &t_g),
+            ("model.language_model.layers.0.mlp.up_proj.weight", vec![inter as u64, d as u64], &t_u),
+            ("model.language_model.layers.0.mlp.down_proj.weight", vec![d as u64, inter as u64], &t_dn),
+            ("model.vision_tower.patch_embedder.input_proj.weight", vec![16, 12], &v_in),
+            ("model.vision_tower.patch_embedder.position_embedding_table", vec![2, 8, 16], &v_pos),
+            ("model.vision_tower.encoder.layers.0.input_layernorm.weight", vec![16], &v_n1),
+            ("model.vision_tower.encoder.layers.0.post_attention_layernorm.weight", vec![16], &v_n2),
+            ("model.vision_tower.encoder.layers.0.pre_feedforward_layernorm.weight", vec![16], &v_n3),
+            ("model.vision_tower.encoder.layers.0.post_feedforward_layernorm.weight", vec![16], &v_n4),
+            ("model.vision_tower.encoder.layers.0.self_attn.q_proj.weight", vec![16, 16], &v_q),
+            ("model.vision_tower.encoder.layers.0.self_attn.k_proj.weight", vec![16, 16], &v_k),
+            ("model.vision_tower.encoder.layers.0.self_attn.v_proj.weight", vec![16, 16], &v_v),
+            ("model.vision_tower.encoder.layers.0.self_attn.o_proj.weight", vec![16, 16], &v_o),
+            ("model.vision_tower.encoder.layers.0.self_attn.q_norm.weight", vec![8], &v_qn),
+            ("model.vision_tower.encoder.layers.0.self_attn.k_norm.weight", vec![8], &v_kn),
+            ("model.vision_tower.encoder.layers.0.mlp.gate_proj.weight", vec![32, 16], &v_g),
+            ("model.vision_tower.encoder.layers.0.mlp.up_proj.weight", vec![32, 16], &v_u),
+            ("model.vision_tower.encoder.layers.0.mlp.down_proj.weight", vec![16, 32], &v_dn),
+            ("model.embed_vision.embedding_projection.weight", vec![d as u64, 16], &v_proj),
+        ];
+        let (dir, _) = write_test_cozy_folder("pr_l5b_g4v_lazy", cfg_json, &tensor_rows, &[("tokenizer.json", &tok_bytes)]);
+        let tfs_ckpt = Checkpoint::folder(&dir, None).unwrap();
+        let svc = NativeTextEncoderService::from_cozytensors_checkpoint(
+            Arc::clone(&engine), &tfs_ckpt, Some("model"), NativeTextEncoderConfig::default(),
+        ).unwrap();
+        assert!(!svc.is_vision_loaded(), "vision tower must NEVER load eagerly on cold start");
+        assert!(svc.has_native_vision(), "metadata must detect bundled Gemma-4V vision weights");
+        assert!(svc.ggml_weights.as_ref().unwrap().keys().all(|k| !is_vision_or_mmproj_tensor_key(k)));
+
+        let spec = PrefillExtractSpec { extract_layers: vec![0], output_dtype: DType::F32, ..PrefillExtractSpec::default() };
+        let txt_only = svc.encode_multimodal("hi <|image|> bye", &[], &spec, None).unwrap();
+        assert!(!svc.is_vision_loaded(), "text-only encode_multimodal must keep vision unloaded");
+        assert!(txt_only.modality_tags.iter().all(|&t| t == 0));
+
+        let mm_out = svc.encode_multimodal("hi <|image|> bye", &[rgb_4x4], &spec, None).unwrap();
+        assert!(svc.is_vision_loaded(), "multimodal encode must lazily load Gemma4VisionTower");
+        assert_eq!(mm_out.next_rope_pos, mm_out.output.token_count);
+        assert_eq!(mm_out.modality_tags.iter().filter(|&&t| t == 1).count(), 1);
+        let mm_diff = txt_only.output.hidden_states.iter().zip(&mm_out.output.hidden_states)
+            .map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(mm_diff > 1e-3, "Gemma-4V encode_multimodal must alter hidden states (diff={mm_diff})");
+
+        // 3. `NativeTextEncoderService` runtime `LlmLoraSet` support (+ 0.0 diff for strength=0.0).
+        let (a, b) = (det(40, 2 * inter, 0.25), det(41, d * 2, 0.25));
+        let (mut st_hdr, mut st_data) = (serde_json::Map::new(), Vec::<u8>::new());
+        for (k, sh, vals) in [
+            ("model.layers.0.mlp.down_proj.lora_A.weight", vec![2, inter], &a),
+            ("model.layers.0.mlp.down_proj.lora_B.weight", vec![d, 2], &b),
+        ] {
+            let s = st_data.len();
+            for &v in vals { st_data.extend_from_slice(&v.to_le_bytes()); }
+            st_hdr.insert(k.into(), serde_json::json!({ "dtype": "F32", "shape": sh, "data_offsets": [s, st_data.len()] }));
+        }
+        let hb = serde_json::to_vec(&st_hdr).unwrap();
+        let mut st_bytes = (hb.len() as u64).to_le_bytes().to_vec();
+        st_bytes.extend_from_slice(&hb);
+        st_bytes.extend_from_slice(&st_data);
+        let lora = Arc::new(LlmLoraSet::new().with_adapter(
+            LlmLoraAdapter::from_safetensors_bytes(&ctx, "magic_prompt", &st_bytes, Some(4.0), false, 0.5).unwrap(),
+        ));
+        let lora_zero = Arc::new(LlmLoraSet::new().with_adapter(
+            LlmLoraAdapter::from_safetensors_bytes(&ctx, "zero", &st_bytes, Some(4.0), false, 0.0).unwrap(),
+        ));
+        let out_lora = svc.encode_multimodal("hello", &[], &spec, Some(Arc::clone(&lora))).unwrap();
+        let out_base = svc.encode_multimodal("hello", &[], &spec, None).unwrap();
+        let out_zero = svc.encode_multimodal("hello", &[], &spec, Some(lora_zero)).unwrap();
+        assert_eq!(out_base.output.hidden_states, out_zero.output.hidden_states, "strength=0.0 must have exact 0.0 diff");
+        let lora_diff = out_base.output.hidden_states.iter().zip(&out_lora.output.hidden_states)
+            .map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(lora_diff > 1e-3, "TE LoRA must change hidden states (diff={lora_diff})");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

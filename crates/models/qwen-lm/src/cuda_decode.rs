@@ -18,14 +18,17 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
+use cozytensors::direct::read_file_exact_at;
 use cozytensors::format::{Body, Dtype as WireDtype, Header, Location, Tensor as WireTensor};
 use cozytensors::{
-    DirectPlan, DirectReader, DirectReaderConfig, DirectSpan, ExecLayout, GgmlExpertStack,
-    GgmlPlacement, GgmlQuant, HostSliceSink, validate_ggml_row_tail_zeroed,
+    DirectReaderConfig, ExecLayout, GgmlExpertStack, GgmlPlacement, GgmlQuant,
+    validate_ggml_row_tail_zeroed,
 };
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
@@ -33,16 +36,16 @@ use strassen::graph::{GraphKey as StepGraphKey, GraphRunOutcome, GraphStats, Ste
 use strassen::nn::{
     AttnSpec, GGML_MATRIX_ROW_PADDING, GGML_MMVQ_MAX_BATCH_SIZE, GgmlFattnVecConfig, GgmlGdnConfig,
     GgmlGluOp, GgmlMmvqFusion, GgmlRopeMode, GgmlRopeParams, GgmlSsmConvConfig,
-    GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, Linear, RMSNorm, UlyssesMode, UnaryOp,
-    add_in_place, argmax_f32_into, cat, contiguous, copy_into, gdn_decay_gate, gelu_tanh,
-    ggml_add_rms_norm_q8_1_into, ggml_fattn_vec_graph, ggml_fattn_vec_workspace_bytes,
-    ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq, ggml_mmvq_glu_rows_into,
-    ggml_mmvq_into, ggml_moe_mmq, ggml_moe_mmvq_into,
+    GgmlSsmConvStateConfig, GgmlTopkMoeConfig, GgmlType, Linear, RMSNorm, RopeLayout, UlyssesMode,
+    UnaryOp, add_in_place, argmax_f32_into, cat, contiguous, copy_into, embedding_lookup,
+    gdn_decay_gate, gelu_tanh, ggml_add_rms_norm_q8_1_into, ggml_fattn_vec_graph,
+    ggml_fattn_vec_workspace_bytes, ggml_gdn_step, ggml_get_rows, ggml_kv_scatter, ggml_mmq,
+    ggml_mmvq_glu_rows_into, ggml_mmvq_into, ggml_moe_mmq, ggml_moe_mmvq_into,
     ggml_qsa_sparse_mask, ggml_quantize_q8_1_into, ggml_rms_norm_q8_1_into,
-    ggml_rope_mrope_in_place, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops, l2_normalize_rows_f32,
-    moe_combine_scatter_add, moe_gather_rows, moe_route_topk, moe_weighted_sum_f32, mul,
-    ple_gather_conv_f32, scale_in_place, sigmoid_mul, silu, swiglu_split, to_dtype, unary,
-    embedding_lookup,
+    ggml_rope_mrope_in_place, ggml_ssm_conv, ggml_ssm_conv_state, ggml_topk_moe, has_ggml_ops,
+    l2_normalize_rows_f32, moe_combine_scatter_add, moe_gather_rows, moe_route_topk,
+    moe_weighted_sum_f32, mul, ple_gather_conv_f32, scale_in_place, sigmoid_mul, silu,
+    swiglu_split, to_dtype, unary,
 };
 use strassen::tensor::{DType, StorageRef, Tensor};
 use strassen::toolkit::graph_cache::{
@@ -54,25 +57,32 @@ use strassen::{Error, Result};
 use crate::config::{LayerAttentionKind, LayerFfnKind, MropeLayout, QwenLmConfig};
 use crate::gdn::{GatedDeltaNetLayer, PendingGdnToken, causal_conv1d_silu_step, gdn_step_single_token};
 use crate::kv_cache::{DeviceKvCache, KvCachePlan, KvDType};
+use crate::lora::LlmLoraSet;
 use crate::model::gemma4_ple::is_gemma4_audio_tensor_key;
 use crate::model::{
     DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeMlpLayer, QsaAttentionLayer,
-    QwenLmModel, add_bias_2d_in_place, apply_logit_softcapping, apply_logit_softcapping_host,
-    build_sliding_window_bias, linear_forward_match_weight_dtype, mistral_attention_temp_scale,
-    rms_norm_match_weight_dtype,
+    QwenLmModel, add_bias_2d_in_place, apply_layer_lora, apply_logit_softcapping,
+    apply_logit_softcapping_host, build_sliding_window_bias, inject_deepstack_in_place,
+    inject_vision_embeds_in_place, linear_forward_match_weight_dtype, mistral_attention_temp_scale,
+    next_rope_pos_after_prefill, rms_norm_match_weight_dtype,
 };
 use crate::moe_stream::{
     HostPleDType, HostPleTable, MemoryRegime, PLE_AUTO_HOST_MIN_BYTES, StreamedExpertRuntime,
     moe_routing_from_fp32_logits,
 };
 use crate::prefill::{LayerCapture, PrefillExtractSpec};
-use crate::rope::build_proportional_rope_freqs_f32;
+use crate::rope::{build_layer_rope_table_with_layout, build_proportional_rope_freqs_f32};
 use crate::state_machine::{
     ChatPrefixKey, ChatSessionState, DecodeStateConfig, DecodeStateMachine, DecodeStepMode,
     GrammarState, PleTokenWindow, PrefixSnapshot, QsaIndexerState, SamplingParams,
     StateMachineError, TokenMask, VerifyTokenOutputs, sample_canonical,
 };
 use crate::tokenizer::map_gguf_tensor_name_with_options;
+use crate::vision::gemma4v::build_gemma4v_prefill_injection;
+use crate::vision::{
+    VisionPrefillInjection, VisionRgbImage, VisionTower, build_vision_prefill_injection,
+    preprocess_still_images,
+};
 
 pub(crate) mod nextn;
 
@@ -244,6 +254,30 @@ pub struct GgmlWeightBank {
     projected_nextn: bool,
     host_ple: Option<HostPleTable>,
     layer_scalars: BTreeMap<usize, f32>,
+}
+
+/// True for vision-tower / mmproj tensor keys that must never load eagerly into the LM bank.
+#[inline]
+pub(crate) fn is_vision_or_mmproj_tensor_key(key: &str) -> bool {
+    let k = key.strip_prefix("model.").unwrap_or(key);
+    ["visual.", "vision_tower.", "vision_model.", "embed_vision.", "multi_modal_projector.", "v.", "mm."]
+        .iter().any(|p| k.starts_with(p))
+}
+
+/// Upload owned GGML payload directly to `[0..data_bytes)` and zero-fill only the small tail.
+fn upload_ggml_bytes_with_tail(ctx: &StepCtx, mut data_vec: Vec<u8>, data_bytes: usize, device_len: usize) -> Result<Tensor> {
+    data_vec.truncate(data_bytes);
+    let dev = ctx.alloc_persistent([device_len], DType::U8)?;
+    if data_bytes > 0 {
+        let host = Tensor::from_host_bytes(data_vec, [data_bytes], DType::U8)?;
+        copy_into(ctx, &host, &mut dev.narrow(0, 0, data_bytes)?)?;
+    }
+    let tail_len = device_len - data_bytes;
+    if tail_len > 0 {
+        let tail = Tensor::from_host_bytes(vec![0u8; tail_len], [tail_len], DType::U8)?;
+        copy_into(ctx, &tail, &mut dev.narrow(0, data_bytes, tail_len)?)?;
+    }
+    Ok(dev)
 }
 
 /// Extract the 0-based layer index from canonical `model.layers.{i}.layer_scalar`.
@@ -418,6 +452,19 @@ impl GgmlWeightBank {
         ggml_type: GgmlType,
         raw_bytes: &[u8],
     ) -> Result<()> {
+        self.register_ggml_raw_owned(ctx, key, logical_shape, ggml_type, raw_bytes.to_vec())
+    }
+
+    /// Zero-copy owned variant of [`Self::register_ggml_raw`] avoiding a second full-tensor copy
+    /// and zero-padding stall during cold GGUF / `.cozytensors` loading.
+    pub(crate) fn register_ggml_raw_owned(
+        &mut self,
+        ctx: &StepCtx,
+        key: impl Into<String>,
+        logical_shape: Vec<usize>,
+        ggml_type: GgmlType,
+        raw_bytes: Vec<u8>,
+    ) -> Result<()> {
         if !ggml_type.is_mmvq_mmq_weight() {
             return Err(Error::Unsupported(format!(
                 "GgmlWeightBank::register_ggml_raw unsupported ggml_type {ggml_type:?}"
@@ -443,11 +490,7 @@ impl GgmlWeightBank {
             )));
         }
         let device_len = expected_data + GGML_MATRIX_ROW_PADDING;
-        let mut padded = vec![0u8; device_len];
-        padded[..expected_data].copy_from_slice(&raw_bytes[..expected_data]);
-        let mut dev = ctx.alloc_persistent([device_len], DType::U8)?;
-        let host = Tensor::from_host_bytes(padded, [device_len], DType::U8)?;
-        copy_into(ctx, &host, &mut dev)?;
+        let dev = upload_ggml_bytes_with_tail(ctx, raw_bytes, expected_data, device_len)?;
 
         let quant = match ggml_type {
             GgmlType::Q8_0 => GgmlQuant::Q8_0,
@@ -583,16 +626,29 @@ impl GgmlWeightBank {
 
         let data_bytes = usize::try_from(placement.data_bytes)
             .map_err(|_| Error::Weights("GGML data_bytes overflows usize".into()))?;
+        self.register_ggml_tensor_owned(
+            ctx,
+            canonical_key,
+            placement,
+            logical_shape,
+            raw_bytes_with_tail[..data_bytes].to_vec(),
+        )
+    }
+
+    fn register_ggml_tensor_owned(
+        &mut self,
+        ctx: &StepCtx,
+        canonical_key: impl Into<String>,
+        placement: GgmlPlacement,
+        logical_shape: Vec<usize>,
+        data_vec: Vec<u8>,
+    ) -> Result<()> {
+        let data_bytes = usize::try_from(placement.data_bytes)
+            .map_err(|_| Error::Weights("GGML data_bytes overflows usize".into()))?;
         let min_alloc = usize::try_from(placement.alloc_bytes)
             .map_err(|_| Error::Weights("GGML alloc_bytes overflows usize".into()))?;
-        // Guarantee at least `max(placement.zeroed_tail_bytes, GGML_MATRIX_ROW_PADDING)` zero tail.
         let device_len = min_alloc.max(data_bytes + GGML_MATRIX_ROW_PADDING);
-        let mut padded = vec![0u8; device_len];
-        padded[..data_bytes].copy_from_slice(&raw_bytes_with_tail[..data_bytes]);
-
-        let mut dev = ctx.alloc_persistent([device_len], DType::U8)?;
-        let host = Tensor::from_host_bytes(padded, [device_len], DType::U8)?;
-        copy_into(ctx, &host, &mut dev)?;
+        let dev = upload_ggml_bytes_with_tail(ctx, data_vec, data_bytes, device_len)?;
 
         let ggml_type = ggml_quant_to_type(placement.quant);
         let key = canonical_key.into();
@@ -682,20 +738,18 @@ impl GgmlWeightBank {
         component: &str,
         post_block_norms: bool,
         mut chunk_path: F,
-        reader_cfg: DirectReaderConfig,
+        _reader_cfg: DirectReaderConfig,
     ) -> Result<Self>
     where
         F: FnMut(usize) -> io::Result<PathBuf>,
     {
-        let reader = DirectReader::new(reader_cfg);
+        let mut open_chunks: BTreeMap<usize, File> = BTreeMap::new();
         Self::load_from_cozytensors_with_reader(
             ctx,
             header,
             component,
             post_block_norms,
-            |loc, dst| {
-                read_location_via_direct_reader(&reader, header, loc, &mut chunk_path, dst)
-            },
+            |loc, dst| read_location_cached_files(header, loc, &mut chunk_path, &mut open_chunks, dst),
         )
     }
 
@@ -746,9 +800,9 @@ impl GgmlWeightBank {
         let mut ple_scale: Option<f32> = None;
 
         for wire in &comp.tensors {
-            // Skip Gemma-4 E2B audio tower/model tensors (including 0D calibration scalars)
-            // before canonical ExecLayout validation.
-            if is_gemma4_audio_tensor_key(&wire.key) {
+            // Skip Gemma-4 audio tensors and vision/mmproj tensors on LM cold load
+            // (vision towers load lazily on demand ONLY for multimodal requests).
+            if is_gemma4_audio_tensor_key(&wire.key) || is_vision_or_mmproj_tensor_key(&wire.key) {
                 continue;
             }
             let layout = ExecLayout::validate_canonical(wire)
@@ -787,15 +841,12 @@ impl GgmlWeightBank {
                         .map_err(|e| Error::Weights(e.to_string()))?;
                     let data_bytes = usize::try_from(placement.data_bytes)
                         .map_err(|_| Error::Weights("GGML data_bytes overflow".into()))?;
-                    let alloc_bytes = usize::try_from(placement.alloc_bytes)
-                        .map_err(|_| Error::Weights("GGML alloc_bytes overflow".into()))?;
-                    let device_len = alloc_bytes.max(data_bytes + GGML_MATRIX_ROW_PADDING);
-                    let mut buf = vec![0u8; device_len];
+                    let mut buf = vec![0u8; data_bytes];
                     let Body::Encoded { parts, .. } = &wire.body else {
                         unreachable!("ExecLayout::Ggml requires Body::Encoded");
                     };
                     let loc = parts[0].at();
-                    read_location(&loc, &mut buf[..data_bytes])?;
+                    read_location(&loc, &mut buf)?;
 
                     // Host-resident PLE table (`cr-421`): quantized PLE tables ALWAYS stay host-resident
                     // because `ple_gather_conv_f32` expects dense FP32/FP16/BF16 staged rows.
@@ -870,24 +921,24 @@ impl GgmlWeightBank {
                         }
                         let half_shape = vec![n_exp, inter, cols];
                         let gtype = ggml_quant_to_type(placement.quant);
-                        bank.register_ggml_raw(
+                        bank.register_ggml_raw_owned(
                             ctx,
                             format!("{prefix}.mlp.experts.gate_proj.weight"),
                             half_shape.clone(),
                             gtype,
-                            &gate_raw,
+                            gate_raw,
                         )?;
-                        bank.register_ggml_raw(
+                        bank.register_ggml_raw_owned(
                             ctx,
                             format!("{prefix}.mlp.experts.up_proj.weight"),
                             half_shape,
                             gtype,
-                            &up_raw,
+                            up_raw,
                         )?;
                         continue;
                     }
 
-                    bank.register_ggml_tensor_with_key(ctx, canonical_key, wire, &buf[..alloc_bytes])?;
+                    bank.register_ggml_tensor_owned(ctx, canonical_key, placement, logical_shape, buf)?;
                 }
                 ExecLayout::Plain(ref wire_dt) => {
                     let dt = wire_dtype_to_strassen(wire_dt)?;
@@ -1531,56 +1582,39 @@ impl GgmlWeightBank {
     }
 }
 
-/// Stream a single tensor part/data location from chunk files via [`DirectReader`].
-fn read_location_via_direct_reader<F>(
-    reader: &DirectReader,
+/// Read a single tensor location via cached chunk `File` handles + positioned `pread` (zero
+/// per-tensor file reopen or SHA-256 plan overhead on cold loads).
+fn read_location_cached_files<F>(
     header: &Header,
-    loc: &cozytensors::format::Location,
+    loc: &Location,
     chunk_path: &mut F,
+    open_chunks: &mut BTreeMap<usize, File>,
     dst: &mut [u8],
 ) -> Result<()>
 where
     F: FnMut(usize) -> io::Result<PathBuf>,
 {
-    if dst.is_empty() {
-        return Ok(());
+    let mut rest = dst;
+    for cs in header.spans(loc) {
+        let len = usize::try_from(cs.length)
+            .map_err(|_| Error::Weights("chunk span length overflow".into()))?;
+        if len > rest.len() {
+            return Err(Error::Weights("chunk span exceeds destination buffer".into()));
+        }
+        let (head, tail) = rest.split_at_mut(len);
+        let file = match open_chunks.entry(cs.chunk) {
+            std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let path = chunk_path(cs.chunk).map_err(Error::Io)?;
+                e.insert(File::open(path).map_err(Error::Io)?)
+            }
+        };
+        read_file_exact_at(file, head, cs.start).map_err(Error::Io)?;
+        rest = tail;
     }
-    let chunk_spans = header.spans(loc);
-    let mut spans = Vec::with_capacity(chunk_spans.len());
-    let mut region_offset = 0u64;
-    let mut hasher = cozytensors::sha256::Sha256::new();
-
-    for cs in &chunk_spans {
-        let chunk_ref = &header.chunks[cs.chunk];
-        hasher.update(chunk_ref.sha256.as_bytes());
-        hasher.update(&cs.start.to_le_bytes());
-        hasher.update(&cs.length.to_le_bytes());
-        spans.push(DirectSpan {
-            chunk: cs.chunk,
-            file_offset: cs.start,
-            region_offset,
-            len: cs.length,
-        });
-        region_offset = region_offset
-            .checked_add(cs.length)
-            .ok_or_else(|| Error::Weights("DirectPlan region_offset overflow".into()))?;
+    if !rest.is_empty() {
+        return Err(Error::Weights("chunk spans shorter than destination buffer".into()));
     }
-    if region_offset as usize != dst.len() {
-        return Err(Error::Weights(format!(
-            "DirectReader span total {region_offset} B != destination {} B",
-            dst.len()
-        )));
-    }
-    let plan = DirectPlan {
-        region_len: region_offset,
-        content_sha: cozytensors::sha256::hex(&hasher.finish()),
-        spans,
-        patches: Vec::new(),
-    };
-    let mut sink = HostSliceSink::new(dst, reader.config().window_bytes);
-    reader
-        .stream_into(&plan, chunk_path, &mut sink)
-        .map_err(Error::Io)?;
     Ok(())
 }
 
@@ -1818,12 +1852,14 @@ pub struct SharedDecodeStateBuffers {
 pub struct DecodeGraphBuffers {
     pub batch_m: usize,
     n_seqs: usize,
-    /// Coalesced persistent step-input metadata buffer (`I32 [batch_m * 5 + n_seqs]`):
-    /// `[d_token_ids (batch_m) | d_pos (batch_m * 4) | d_seq_len (n_seqs)]`, uploaded in ONE
-    /// single tiny H2D `copy_into` ahead of each whole-token graph replay!
+    /// Coalesced persistent step-input metadata buffer (`I32 [batch_m * 6 + n_seqs]`):
+    /// `[d_token_ids (batch_m) | d_pos (batch_m * 4) | d_kv_pos (batch_m) | d_seq_len (n_seqs)]`,
+    /// uploaded in ONE single tiny H2D `copy_into` ahead of each whole-token graph replay!
     pub d_step_meta: Tensor,
     pub d_token_ids: Tensor,
     pub d_pos: Tensor,
+    /// Physical KV cache & QSA slot positions (`I32 [batch_m]`), decoupled from M-RoPE `d_pos`.
+    pub d_kv_pos: Tensor,
     pub d_seq_len: Tensor,
     pub d_hidden: Tensor,
     pub d_norm: Tensor,
@@ -1968,13 +2004,15 @@ impl DecodeGraphBuffers {
             .max(cfg.gemma4_ple_dim.unwrap_or(0));
 
         let n_seqs = kv_plan.n_seqs.max(1);
-        // Coalesced persistent `[batch_m * 5 + n_seqs]` I32 step input buffer:
-        // `[0..batch_m]` = `d_token_ids`, `[batch_m..batch_m*5]` = 4-axis `d_pos`,
-        // `[batch_m*5..batch_m*5+n_seqs]` = `d_seq_len` (uploaded in ONE H2D memcpy!).
-        let d_step_meta = ctx.alloc_persistent([batch_m * 5 + n_seqs], DType::I32)?;
+        // Coalesced persistent `[batch_m * 6 + n_seqs]` I32 step input buffer:
+        // `[0..batch_m]` = `d_token_ids`, `[batch_m..batch_m*5]` = 4-axis RoPE `d_pos`,
+        // `[batch_m*5..batch_m*6]` = physical KV/QSA `d_kv_pos`,
+        // `[batch_m*6..batch_m*6+n_seqs]` = `d_seq_len` (uploaded in ONE H2D memcpy!).
+        let d_step_meta = ctx.alloc_persistent([batch_m * 6 + n_seqs], DType::I32)?;
         let d_token_ids = d_step_meta.narrow(0, 0, batch_m)?;
         let d_pos = d_step_meta.narrow(0, batch_m, batch_m * 4)?;
-        let d_seq_len = d_step_meta.narrow(0, batch_m * 5, n_seqs)?;
+        let d_kv_pos = d_step_meta.narrow(0, batch_m * 5, batch_m)?;
+        let d_seq_len = d_step_meta.narrow(0, batch_m * 6, n_seqs)?;
         let d_hidden = ctx.alloc_persistent([batch_m, d], DType::F32)?;
         let d_norm = ctx.alloc_persistent([batch_m, d], DType::F32)?;
         let moe_q8_bytes = cfg
@@ -2282,6 +2320,7 @@ impl DecodeGraphBuffers {
             d_step_meta,
             d_token_ids,
             d_pos,
+            d_kv_pos,
             d_seq_len,
             d_hidden,
             d_norm,
@@ -2406,8 +2445,8 @@ impl DecodeGraphBuffers {
         self.upload_step_inputs_with_seq_len(ctx, token_ids, positions_1d, inferred_seq_len)
     }
 
-    /// Single coalesced in-place H2D update of `d_token_ids`, 4-axis `d_pos`, and `d_seq_len`
-    /// into `d_step_meta` (`(batch_m * 5 + n_seqs) * 4` bytes = 24 B for `M = 1, n_seqs = 1`)!
+    /// Single coalesced in-place H2D update of `d_token_ids`, 4-axis `d_pos`, `d_kv_pos`, and
+    /// `d_seq_len` into `d_step_meta` (`(batch_m * 6 + n_seqs) * 4` bytes = 28 B for `M = 1`)!
     pub fn upload_step_inputs_with_seq_len(
         &mut self,
         ctx: &StepCtx,
@@ -2415,11 +2454,34 @@ impl DecodeGraphBuffers {
         positions_1d: &[i32],
         seq_len: i32,
     ) -> Result<()> {
-        if token_ids.len() != self.batch_m || positions_1d.len() != self.batch_m {
+        self.upload_step_inputs_with_rope_and_kv_pos(
+            ctx,
+            token_ids,
+            positions_1d,
+            positions_1d,
+            seq_len,
+        )
+    }
+
+    /// Coalesced in-place H2D update with decoupled `rope_positions_1d` (`max_mrope_pos + 1 + step`
+    /// after Qwen-VL 2D vision grids) and physical `kv_positions` (`pos_c + step`).
+    pub fn upload_step_inputs_with_rope_and_kv_pos(
+        &mut self,
+        ctx: &StepCtx,
+        token_ids: &[u32],
+        rope_positions_1d: &[i32],
+        kv_positions: &[i32],
+        seq_len: i32,
+    ) -> Result<()> {
+        if token_ids.len() != self.batch_m
+            || rope_positions_1d.len() != self.batch_m
+            || kv_positions.len() != self.batch_m
+        {
             return Err(Error::Config(format!(
-                "DecodeGraphBuffers::upload_step_inputs len mismatch: got ({}, {}), expected {}",
+                "DecodeGraphBuffers::upload_step_inputs len mismatch: got ({}, {}, {}), expected {}",
                 token_ids.len(),
-                positions_1d.len(),
+                rope_positions_1d.len(),
+                kv_positions.len(),
                 self.batch_m
             )));
         }
@@ -2427,7 +2489,7 @@ impl DecodeGraphBuffers {
             let cap = mask.dim(2)?;
             let mut row = vec![0xfc00u16; mask.numel()];
             for sequence in row.chunks_exact_mut(self.batch_m * cap) {
-                for (dest, &pos) in sequence.chunks_exact_mut(cap).zip(positions_1d) {
+                for (dest, &pos) in sequence.chunks_exact_mut(cap).zip(kv_positions) {
                     let end = usize::try_from(pos)
                         .map_err(|_| Error::Config("negative SWA position".into()))? + 1;
                     for k in end.saturating_sub(window.max(1))..end {
@@ -2446,22 +2508,24 @@ impl DecodeGraphBuffers {
         if let (Some(dst), Some(beta)) = (&mut self.d_attn_temp_scale, self.attn_temp_beta) {
             let row_elems = dst.numel() / self.batch_m.max(1);
             let mut vals = Vec::with_capacity(dst.numel());
-            for &p in positions_1d {
+            for &p in rope_positions_1d {
                 let s = mistral_attention_temp_scale(p.max(0) as usize, beta, self.attn_temp_floor);
                 vals.extend(std::iter::repeat_n(s, row_elems));
             }
             ctx.upload_f32_into(dst, &vals)?;
         }
-        let total_i32 = self.batch_m * 5 + self.n_seqs;
+        let total_i32 = self.batch_m * 6 + self.n_seqs;
         let mut bytes = Vec::with_capacity(total_i32 * 4);
         for &t in token_ids {
             bytes.extend_from_slice(&(t as i32).to_le_bytes());
         }
-        // Replicate 1D position across all 4 axes so 1D, M-RoPE, IM-RoPE, KV scatter, and QSA read valid coords.
         for _axis in 0..4 {
-            for &p in positions_1d {
+            for &p in rope_positions_1d {
                 bytes.extend_from_slice(&p.to_le_bytes());
             }
+        }
+        for &p in kv_positions {
+            bytes.extend_from_slice(&p.to_le_bytes());
         }
         for _s in 0..self.n_seqs {
             bytes.extend_from_slice(&seq_len.to_le_bytes());
@@ -2601,178 +2665,152 @@ pub(crate) fn embed_tokens_cuda_or_plain(
 /// Dispatch one linear projection during prefill (`M > 8`): uses `ggml_mmq` (quantizing `x` to
 /// MMQ Q8_1 with caller-owned scratch inside `StepCtx`) when the weight exists in
 /// `bank` on CUDA, otherwise executes Strassen's dense [`Linear::forward`] matching weight dtype.
-fn prefill_linear_proj(
-    ctx: &StepCtx,
-    bank: Option<&GgmlWeightBank>,
-    key: &str,
-    fallback: &Linear,
-    x_2d: &Tensor,
-) -> Result<Tensor> {
-    if ctx.engine().is_cuda()
-        && has_ggml_ops(ctx)
-        && let Some(b) = bank
-        && let Some((w_u8, w_type, _)) =
-            b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
-    {
-        // `ggml_quantize_mmq_q8_1` accepts F32 or BF16 activations (not Fp16).
-        let x_mmq = if x_2d.dtype() == DType::Fp16 {
-            to_dtype(ctx, x_2d, DType::Bf16)?
-        } else {
-            x_2d.clone()
-        };
-        let mut out_f32 = ggml_mmq(
-            ctx,
-            w_u8,
-            w_type,
-            &x_mmq,
-            fallback.out_features,
-            fallback.in_features,
-            None,
-        )?;
-        if let Some(ref bias) = fallback.bias {
-            add_bias_2d_in_place(ctx, &mut out_f32, bias.as_tensor())?;
-        }
-        return if x_2d.dtype() == DType::F32 {
-            Ok(out_f32)
-        } else {
-            to_dtype(ctx, &out_f32, x_2d.dtype())
-        };
-    }
-    linear_forward_match_weight_dtype(ctx, fallback, x_2d)
+fn prefill_linear_proj(ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear, x_2d: &Tensor) -> Result<Tensor> {
+    prefill_linear_proj_with_lora(ctx, bank, key, fallback, x_2d, None)
 }
 
-/// Dispatch one linear projection inside the whole-token decode CUDA graph (`M = 1..=8`):
-/// uses `ggml_mmvq_into` when the quantized weight exists in `bank` on CUDA, otherwise executes
-/// Strassen's dense [`Linear::forward`] matching weight dtype (for real GGUFs storing unquantized
-/// matrices such as `ssm_alpha`/`ssm_beta`/`lm_head` in `F32`/`F16`/`BF16`).
+fn prefill_linear_proj_with_lora(
+    ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear, x_2d: &Tensor, lora: Option<&LlmLoraSet>,
+) -> Result<Tensor> {
+    let mut out = if ctx.engine().is_cuda()
+        && has_ggml_ops(ctx)
+        && let Some(b) = bank
+        && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
+    {
+        let x_mmq = if x_2d.dtype() == DType::Fp16 { to_dtype(ctx, x_2d, DType::Bf16)? } else { x_2d.clone() };
+        let mut out_f32 = ggml_mmq(ctx, w_u8, w_type, &x_mmq, fallback.out_features, fallback.in_features, None)?;
+        if let Some(ref bias) = fallback.bias { add_bias_2d_in_place(ctx, &mut out_f32, bias.as_tensor())?; }
+        if x_2d.dtype() == DType::F32 { out_f32 } else { to_dtype(ctx, &out_f32, x_2d.dtype())? }
+    } else {
+        linear_forward_match_weight_dtype(ctx, fallback, x_2d)?
+    };
+    if let Some(l) = lora { l.apply_delta(ctx, key, x_2d, &mut out)?; }
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_linear_proj_into(
-    ctx: &StepCtx,
-    bank: Option<&GgmlWeightBank>,
-    key: &str,
-    fallback: &Linear,
-    x_f32: &Tensor,
-    x_q8_1: &Tensor,
-    dst_f32: &mut Tensor,
-    fusion: Option<GgmlMmvqFusion<'_>>,
+    ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear,
+    x_f32: &Tensor, x_q8_1: &Tensor, dst_f32: &mut Tensor, fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<()> {
+    decode_linear_proj_into_with_lora(ctx, bank, key, fallback, x_f32, x_q8_1, dst_f32, fusion, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_linear_proj_into_with_lora(
+    ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear,
+    x_f32: &Tensor, x_q8_1: &Tensor, dst_f32: &mut Tensor, fusion: Option<GgmlMmvqFusion<'_>>, lora: Option<&LlmLoraSet>,
 ) -> Result<()> {
     let m = x_f32.dim(0)?;
     if ctx.engine().is_cuda()
         && has_ggml_ops(ctx)
         && let Some(b) = bank
-        && let Some((w_u8, w_type, _)) =
-            b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
+        && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
         let has_fusion = fusion.is_some();
-        ggml_mmvq_into(
-            ctx,
-            w_u8,
-            w_type,
-            x_q8_1,
-            dst_f32,
-            fallback.out_features,
-            fallback.in_features,
-            m,
-            fusion,
-        )?;
-        if !has_fusion
-            && let Some(ref bias) = fallback.bias
-        {
-            add_bias_2d_in_place(ctx, dst_f32, bias.as_tensor())?;
-        }
-        return Ok(());
-    }
-    let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
-    let out_f32 = if out.dtype() == DType::F32 {
-        out
+        ggml_mmvq_into(ctx, w_u8, w_type, x_q8_1, dst_f32, fallback.out_features, fallback.in_features, m, fusion)?;
+        if !has_fusion && let Some(ref bias) = fallback.bias { add_bias_2d_in_place(ctx, dst_f32, bias.as_tensor())?; }
     } else {
-        to_dtype(ctx, &out, DType::F32)?
-    };
-    copy_into(ctx, &out_f32, dst_f32)
+        let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
+        let out_f32 = if out.dtype() == DType::F32 { out } else { to_dtype(ctx, &out, DType::F32)? };
+        copy_into(ctx, &out_f32, dst_f32)?;
+    }
+    if let Some(l) = lora { l.apply_delta(ctx, key, x_f32, dst_f32)?; }
+    Ok(())
 }
 
-/// Zero-copy decode linear projection returning an FP32 `[m, out_features]` tensor directly
-/// (avoids extra D2D `copy_into` when the weight is plain `F32`/`Fp16`/`Bf16` such as GDN
-/// `in_proj_a`/`in_proj_b` or MoE `shared_expert_gate`).
 fn decode_linear_proj(
-    ctx: &StepCtx,
-    bank: Option<&GgmlWeightBank>,
-    key: &str,
-    fallback: &Linear,
-    x_f32: &Tensor,
-    x_q8_1: &Tensor,
-    fusion: Option<GgmlMmvqFusion<'_>>,
+    ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear,
+    x_f32: &Tensor, x_q8_1: &Tensor, fusion: Option<GgmlMmvqFusion<'_>>,
+) -> Result<Tensor> {
+    decode_linear_proj_with_lora(ctx, bank, key, fallback, x_f32, x_q8_1, fusion, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_linear_proj_with_lora(
+    ctx: &StepCtx, bank: Option<&GgmlWeightBank>, key: &str, fallback: &Linear,
+    x_f32: &Tensor, x_q8_1: &Tensor, fusion: Option<GgmlMmvqFusion<'_>>, lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let m = x_f32.dim(0)?;
-    if ctx.engine().is_cuda()
+    let mut dst_f32 = if ctx.engine().is_cuda()
         && has_ggml_ops(ctx)
         && let Some(b) = bank
-        && let Some((w_u8, w_type, _)) =
-            b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
+        && let Some((w_u8, w_type, _)) = b.get_ggml_matrix(key, fallback.out_features, fallback.in_features)?
     {
-        let mut dst_f32 = ctx.alloc([m, fallback.out_features], DType::F32)?;
+        let mut dst = ctx.alloc([m, fallback.out_features], DType::F32)?;
         let has_fusion = fusion.is_some();
-        ggml_mmvq_into(
-            ctx,
-            w_u8,
-            w_type,
-            x_q8_1,
-            &mut dst_f32,
-            fallback.out_features,
-            fallback.in_features,
-            m,
-            fusion,
-        )?;
-        if !has_fusion
-            && let Some(ref bias) = fallback.bias
-        {
-            add_bias_2d_in_place(ctx, &mut dst_f32, bias.as_tensor())?;
-        }
-        return Ok(dst_f32);
-    }
-    let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
-    if out.dtype() == DType::F32 {
-        Ok(out)
+        ggml_mmvq_into(ctx, w_u8, w_type, x_q8_1, &mut dst, fallback.out_features, fallback.in_features, m, fusion)?;
+        if !has_fusion && let Some(ref bias) = fallback.bias { add_bias_2d_in_place(ctx, &mut dst, bias.as_tensor())?; }
+        dst
     } else {
-        to_dtype(ctx, &out, DType::F32)
-    }
+        let out = linear_forward_match_weight_dtype(ctx, fallback, x_f32)?;
+        if out.dtype() == DType::F32 { out } else { to_dtype(ctx, &out, DType::F32)? }
+    };
+    if let Some(l) = lora { l.apply_delta(ctx, key, x_f32, &mut dst_f32)?; }
+    Ok(dst_f32)
 }
 
-/// Execute CUDA GGML quantized prefill hidden states (`M >= 1`, optimized for `M > 8` via
-/// `ggml_get_rows` + `ggml_mmq` + `ggml_rope_mrope` + `ggml_kv_scatter` + cuDNN FlashAttention +
-/// `ggml_ssm_conv` + `gdn_decay_gate` + `ggml_gdn_step` chunked Tensor Core MMA prefill +
-/// GPU-native QSA & PLE).
-///
-/// Used both by [`crate::te_service::NativeTextEncoderService`] (stateless text encoding) and
-/// prompt prefill inside [`QwenDecodeSession`].
+/// Build the 4-axis `[4 * seq_len]` I32 position vector for `ggml_rope_mrope_in_place`:
+/// axes 0..=2 hold 3D M-RoPE `(t, h, w)` shifted by `start_pos` (or 1D ramp); axis 3 holds
+/// MiniMax-H3 modality tags (`0` = text, `1` = visual at `image_pad_indices`) when `vision` is set.
+pub(crate) fn build_mrope_pos_4d_i32(seq_len: usize, start_pos: usize, vision: Option<&VisionPrefillInjection>) -> Result<Vec<i32>> {
+    let mut pos_data = Vec::with_capacity(seq_len * 4);
+    if let Some(pos3) = vision.and_then(|v| v.mrope_positions.as_ref()) {
+        if pos3.iter().any(|a| a.len() != seq_len) {
+            return Err(Error::Config(format!("M-RoPE position axis lengths != seq_len {seq_len}")));
+        }
+        for axis in pos3 { pos_data.extend(axis.iter().map(|&p| (start_pos as i64 + p) as i32)); }
+    } else {
+        for _ in 0..3 { pos_data.extend((0..seq_len).map(|p| (start_pos + p) as i32)); }
+    }
+    if let Some(vis) = vision {
+        let mut tags = vec![0i32; seq_len];
+        for &idx in &vis.image_pad_indices {
+            if idx >= seq_len { return Err(Error::Config(format!("image_pad index {idx} >= {seq_len}"))); }
+            tags[idx] = 1;
+        }
+        pos_data.extend_from_slice(&tags);
+    } else {
+        pos_data.extend((0..seq_len).map(|p| (start_pos + p) as i32));
+    }
+    Ok(pos_data)
+}
+
+/// Execute CUDA GGML quantized prefill hidden states (`M >= 1`).
 pub fn prefill_hidden_states_cuda(
-    ctx: &StepCtx,
-    model: &QwenLmModel,
-    bank: &GgmlWeightBank,
-    token_ids: &[u32],
-    max_layers: usize,
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32], max_layers: usize,
+) -> Result<Vec<Tensor>> {
+    prefill_hidden_states_cuda_with_vision_and_lora(ctx, model, bank, token_ids, max_layers, None, None)
+}
+
+/// Variant of [`prefill_hidden_states_cuda`] accepting multimodal [`VisionPrefillInjection`]
+/// (embed scatter, 3D M-RoPE + 4th-axis modality tags, DeepStack) and optional [`LlmLoraSet`].
+pub fn prefill_hidden_states_cuda_with_vision_and_lora(
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32],
+    max_layers: usize, vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>,
 ) -> Result<Vec<Tensor>> {
     let depth = max_layers.min(model.layers.len());
-    if depth == 0 {
-        return Ok(Vec::new());
-    }
-    let spec = PrefillExtractSpec::layers_concat((0..depth).collect());
-    let mut capture = LayerCapture::new(&spec, model.layers.len())?;
-    prefill_selected_cuda(ctx, model, bank, token_ids, &mut capture)?;
+    if depth == 0 { return Ok(Vec::new()); }
+    let mut capture = LayerCapture::new(&PrefillExtractSpec::layers_concat((0..depth).collect()), model.layers.len())?;
+    prefill_selected_cuda_with_vision_and_lora(ctx, model, bank, token_ids, vision, lora, &mut capture)?;
     Ok(capture.into_layers())
 }
 
-/// Record requested states only, including the optional embedding prior to block 0.
+#[cfg(test)]
 pub(crate) fn prefill_selected_cuda(
-    ctx: &StepCtx,
-    model: &QwenLmModel,
-    bank: &GgmlWeightBank,
-    token_ids: &[u32],
-    capture: &mut LayerCapture,
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32], capture: &mut LayerCapture,
 ) -> Result<Tensor> {
-    prefill_cuda_impl(
+    prefill_selected_cuda_with_vision_and_lora(ctx, model, bank, token_ids, None, None, capture)
+}
+
+pub(crate) fn prefill_selected_cuda_with_vision_and_lora(
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32],
+    vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>, capture: &mut LayerCapture,
+) -> Result<Tensor> {
+    let eff_lora = lora.or(model.lora.as_deref()).filter(|l| !l.is_empty());
+    prefill_cuda_impl_with_vision_lora(
         ctx, model, bank, token_ids, capture.depth, 0, Some(capture), None, None, None,
-        None, None, None, None, None, None,
+        None, None, None, None, None, None, vision, eff_lora,
     )
 }
 
@@ -2796,12 +2834,15 @@ fn prefill_into_device_kv_cuda(
     host_ple: Option<&HostPleTable>,
     streamed: Option<&mut StreamedExpertRuntime>,
     nextn_head: Option<&nextn::NextnBlock>,
+    vision: Option<&VisionPrefillInjection>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     ctx.scope(|s| {
         if model.layers.is_empty() {
             return Err(Error::Config("prefill_into_device_kv_cuda: model has 0 layers".into()));
         }
-        let last_h = prefill_cuda_impl(
+        let eff_lora = lora.or(model.lora.as_deref()).filter(|l| !l.is_empty());
+        let last_h = prefill_cuda_impl_with_vision_lora(
             s,
             model,
             bank,
@@ -2818,6 +2859,8 @@ fn prefill_into_device_kv_cuda(
             ple_window,
             host_ple,
             streamed,
+            vision,
+            eff_lora,
         )?;
         let seq_len = token_ids.len();
         let d = model.config.hidden_size;
@@ -2846,8 +2889,8 @@ fn prefill_into_device_kv_cuda(
                 Some(&model.final_norm),
             )?;
         }
-        let logits_t = if let Some(ref lm_head) = model.lm_head {
-            prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
+        let mut logits_t = if let Some(ref lm_head) = model.lm_head {
+            prefill_linear_proj_with_lora(s, Some(bank), "lm_head.weight", lm_head, &normed, eff_lora)?
         } else if s.engine().is_cuda()
             && has_ggml_ops(s)
             && let Some((emb_u8, emb_type, _)) =
@@ -2856,15 +2899,24 @@ fn prefill_into_device_kv_cuda(
             let norm_mmq = if normed.dtype() == DType::Fp16 {
                 to_dtype(s, &normed, DType::Bf16)?
             } else {
-                normed
+                normed.clone()
             };
-            ggml_mmq(s, emb_u8, emb_type, &norm_mmq, model.config.vocab_size, d, None)?
+            let mut l = ggml_mmq(s, emb_u8, emb_type, &norm_mmq, model.config.vocab_size, d, None)?;
+            if let Some(lo) = eff_lora {
+                lo.apply_delta(s, "lm_head.weight", &normed, &mut l)?;
+            }
+            l
         } else {
             let n_f32 = to_dtype(s, &normed, DType::F32)?;
             let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
-            strassen::nn::bmm_nt_f32(s, &n_f32, &emb_f32)?
+            let mut l = strassen::nn::bmm_nt_f32(s, &n_f32, &emb_f32)?;
+            if let Some(lo) = eff_lora {
+                lo.apply_delta(s, "lm_head.weight", &n_f32, &mut l)?;
+            }
+            l
         };
         let mut logits_f32 = s.to_host_f32(&to_dtype(s, &logits_t, DType::F32)?)?;
+        let _ = &mut logits_t;
         if let Some(softcap) = model.config.final_logit_softcapping {
             apply_logit_softcapping_host(&mut logits_f32, softcap);
         }
@@ -2872,8 +2924,25 @@ fn prefill_into_device_kv_cuda(
     })
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn prefill_cuda_impl(
+    ctx: &StepCtx, model: &QwenLmModel, bank: &GgmlWeightBank, token_ids: &[u32], max_layers: usize,
+    start_pos: usize, capture: Option<&mut LayerCapture>, kv_cache: Option<&mut DeviceKvCache>,
+    gdn_states: Option<&mut [Tensor]>, gdn_conv_states: Option<&mut [Tensor]>,
+    qsa_key_caches: Option<&mut [Tensor]>, qsa_pooled_keys: Option<&mut [Tensor]>,
+    ple_conv_history: Option<&mut Tensor>, ple_window: Option<&PleTokenWindow>,
+    host_ple: Option<&HostPleTable>, streamed: Option<&mut StreamedExpertRuntime>,
+) -> Result<Tensor> {
+    prefill_cuda_impl_with_vision_lora(
+        ctx, model, bank, token_ids, max_layers, start_pos, capture, kv_cache, gdn_states,
+        gdn_conv_states, qsa_key_caches, qsa_pooled_keys, ple_conv_history, ple_window,
+        host_ple, streamed, None, model.lora.as_deref().filter(|l| !l.is_empty()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_cuda_impl_with_vision_lora(
     ctx: &StepCtx,
     model: &QwenLmModel,
     bank: &GgmlWeightBank,
@@ -2890,18 +2959,25 @@ fn prefill_cuda_impl(
     ple_window: Option<&PleTokenWindow>,
     host_ple: Option<&HostPleTable>,
     mut streamed: Option<&mut StreamedExpertRuntime>,
+    vision: Option<&VisionPrefillInjection>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let seq_len = token_ids.len();
     let d = model.config.hidden_size;
     let n_layers = max_layers.min(model.layers.len());
+    let lora = lora.filter(|l| !l.is_empty());
     if start_pos != 0 || model.config.layer_attention.iter().take(n_layers)
         .any(|a| matches!(a, LayerAttentionKind::QsaSparseAttention { .. }))
     {
         return Err(Error::Unsupported("past KV and QSA require incremental prefill".into()));
     }
 
-    // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`).
+    // 1. Embedding gather (`ggml_get_rows` for quantized embed table, else `embed_tokens_forward`)
+    //    + optional multimodal vision embedding scatter at `image_pad_indices`.
     let mut h = embed_tokens_cuda_or_plain(ctx, model, bank, token_ids)?;
+    if let Some(vis) = vision {
+        inject_vision_embeds_in_place(ctx, &mut h, vis)?;
+    }
     if let Some(c) = capture.as_deref_mut() {
         c.record(ctx, 0, &h)?;
     }
@@ -2923,13 +2999,11 @@ fn prefill_cuda_impl(
         Some(gple.combine_per_layer_inputs(ctx, tok_2d, proj_2d, seq_len)?)
     } else { None };
 
-    let mut pos_data = Vec::with_capacity(seq_len * 4);
-    for _axis in 0..4 {
-        for p in 0..seq_len {
-            pos_data.push((start_pos + p) as i32);
-        }
-    }
+    let pos_data = build_mrope_pos_4d_i32(seq_len, start_pos, vision)?;
     let pos_dev = ctx.from_host_i32(&pos_data, [seq_len * 4])?;
+    let kv_pos_data: Vec<i32> = (0..seq_len).map(|p| (start_pos + p) as i32).collect();
+    let kv_pos_dev = ctx.from_host_i32(&kv_pos_data, [seq_len])?;
+    let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
 
     // Precompute PLE hash rows ONCE for the entire prompt if PLE is active; under
     // `MemoryRegime::HostPle`, deduplicate & upload ONLY the unique prompt rows to GPU!
@@ -3014,7 +3088,7 @@ fn prefill_cuda_impl(
                 DecoderAttention::GatedDeltaNet(_) => gdn_s.is_some() && gdn_c.is_some(),
                 DecoderAttention::Qsa(_) => false,
             };
-            let mut attention = |s: &StepCtx, h_buf: &mut Tensor, pos_dev: &Tensor,
+            let mut attention = |s: &StepCtx, h_buf: &mut Tensor, pos_dev: &Tensor, kv_pos: &Tensor,
                                  stage: Option<(usize, &mut Tensor, &mut Tensor)>| -> Result<()> {
                 let seq_len = h_buf.dim(1)?;
                 let x_norm = rms_norm_match_weight_dtype(s, &layer.input_layernorm, h_buf)?;
@@ -3029,11 +3103,14 @@ fn prefill_cuda_impl(
                         full,
                         &x_2d,
                         pos_dev,
+                        kv_pos,
+                        positions_3d,
                         start_pos,
                         kv_c.as_deref_mut(),
                         sh_kv,
                         record_shared,
                         stage,
+                        lora,
                     )?,
                     DecoderAttention::Qsa(qsa) => {
                         if let (Some(kcs), Some(pks)) = (qsa_k.as_deref_mut(), qsa_p.as_deref_mut())
@@ -3054,7 +3131,7 @@ fn prefill_cuda_impl(
                                 s,
                                 None,
                                 &ik_f32,
-                                pos_dev,
+                                kv_pos,
                                 &mut kcs[*q_idx],
                                 &mut pks[*q_idx],
                                 None,
@@ -3074,17 +3151,20 @@ fn prefill_cuda_impl(
                             &qsa.full,
                             &x_2d,
                             pos_dev,
+                            kv_pos,
+                            positions_3d,
                             start_pos,
                             kv_c.as_deref_mut(),
                             sh_kv,
                             record_shared,
                             None,
+                            lora,
                         )?
                     }
                     DecoderAttention::GatedDeltaNet(gdn) => {
                         let s_opt = gdn_s.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
                         let c_opt = gdn_c.as_deref_mut().and_then(|v| v.get_mut(*g_idx));
-                        let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt)?;
+                        let out = prefill_gdn_cuda(s, bank, &prefix, gdn, &x_norm, s_opt, c_opt, lora)?;
                         out
                     }
                 };
@@ -3098,7 +3178,7 @@ fn prefill_cuda_impl(
                 Ok(())
             };
             if record_shared {
-                attention(s, h_buf, &pos_dev, None)?;
+                attention(s, h_buf, &pos_dev, &kv_pos_dev, None)?;
             } else if can_tile {
                 s.scope(|s| {
                     let mut prefix_kv = if let DecoderAttention::Full(full) = &layer.attention {
@@ -3111,12 +3191,13 @@ fn prefill_cuda_impl(
                         let mut residual = h_buf.narrow(1, rows.start, rows.len())?;
                         let pos = pos_dev.view([4, seq_len])?.narrow(1, rows.start, rows.len())?;
                         let pos = contiguous(s, &pos)?.view([4 * rows.len()])?;
+                        let kvp = kv_pos_dev.narrow(0, rows.start, rows.len())?;
                         let stage = prefix_kv.as_mut().map(|(k, v)| (rows.start, k, v));
-                        attention(s, &mut residual, &pos, stage)
+                        attention(s, &mut residual, &pos, &kvp, stage)
                     })
                 })?;
             } else {
-                s.scope(|s| attention(s, h_buf, &pos_dev, None))?;
+                s.scope(|s| attention(s, h_buf, &pos_dev, &kv_pos_dev, None))?;
             }
             if matches!(&layer.attention, DecoderAttention::GatedDeltaNet(_)) {
                 *g_idx += 1;
@@ -3200,19 +3281,21 @@ fn prefill_cuda_impl(
                 let ffn_out = match &layer.ffn {
                     DecoderFfn::Dense(dense) => {
                         let x_f2d = x_ffn.view([seq_len, d])?;
-                        let gate = prefill_linear_proj(
+                        let gate = prefill_linear_proj_with_lora(
                             s,
                             Some(bank),
                             &format!("{prefix}.mlp.gate_proj.weight"),
                             &dense.gate_proj,
                             &x_f2d,
+                            lora,
                         )?;
-                        let up = prefill_linear_proj(
+                        let up = prefill_linear_proj_with_lora(
                             s,
                             Some(bank),
                             &format!("{prefix}.mlp.up_proj.weight"),
                             &dense.up_proj,
                             &x_f2d,
+                            lora,
                         )?;
                         let act = if dense.use_geglu {
                             let g = gelu_tanh(s, &gate)?;
@@ -3220,12 +3303,13 @@ fn prefill_cuda_impl(
                         } else {
                             swiglu_split(s, &gate, &up)?
                         };
-                        prefill_linear_proj(
+                        prefill_linear_proj_with_lora(
                             s,
                             Some(bank),
                             &format!("{prefix}.mlp.down_proj.weight"),
                             &dense.down_proj,
                             &act,
+                            lora,
                         )?
                         .view([1, seq_len, d])?
                     }
@@ -3307,6 +3391,12 @@ fn prefill_cuda_impl(
             })?;
         }
 
+        if let Some(vis) = vision
+            && let Some(ds_feat) = vis.deepstack_features.get(layer_idx)
+        {
+            inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds_feat)?;
+        }
+
         if let Some(c) = capture.as_deref_mut() {
             c.record(ctx, layer_idx + 1, &h)?;
         }
@@ -3324,11 +3414,14 @@ fn prefill_full_attn_cuda(
     full: &FullAttentionLayer,
     x_2d: &Tensor,
     pos_dev: &Tensor,
+    kv_pos_dev: &Tensor,
+    positions_3d: Option<&[Vec<i64>; 3]>,
     start_pos: usize,
     mut kv_cache: Option<&mut DeviceKvCache>,
     shared_kv: &mut [Option<(Tensor, Tensor)>],
     record_shared_kv: bool,
     stage: Option<(usize, &mut Tensor, &mut Tensor)>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let seq_len = x_2d.dim(0)?;
     let d = model.config.hidden_size;
@@ -3354,7 +3447,7 @@ fn prefill_full_attn_cuda(
         } else {
             to_dtype(ctx, &qkv_f32, x_2d.dtype())?
         };
-        let (q_s, k_s, v_s) = if seq_len == 1 {
+        let (mut q_s, mut k_s, mut v_s) = if seq_len == 1 {
             (
                 qkv.narrow(1, 0, q_out_dim)?,
                 qkv.narrow(1, q_out_dim, kv_dim)?,
@@ -3367,6 +3460,11 @@ fn prefill_full_attn_cuda(
                 contiguous(ctx, &qkv.narrow(1, q_out_dim + kv_dim, kv_dim)?)?,
             )
         };
+        if let Some(l) = lora {
+            l.apply_delta(ctx, &format!("{sa}.q_proj.weight"), x_2d, &mut q_s)?;
+            l.apply_delta(ctx, &format!("{sa}.k_proj.weight"), x_2d, &mut k_s)?;
+            l.apply_delta(ctx, &format!("{sa}.v_proj.weight"), x_2d, &mut v_s)?;
+        }
         (q_s, Some((k_s, v_s)))
     } else if use_cuda_ggml
         && full.shared_kv_source_layer.is_none()
@@ -3385,7 +3483,7 @@ fn prefill_full_attn_cuda(
         } else {
             to_dtype(ctx, &qk_f32, x_2d.dtype())?
         };
-        let (q_s, k_s) = if seq_len == 1 {
+        let (mut q_s, mut k_s) = if seq_len == 1 {
             (qk.narrow(1, 0, q_out_dim)?, qk.narrow(1, q_out_dim, kv_dim)?)
         } else {
             (
@@ -3393,15 +3491,21 @@ fn prefill_full_attn_cuda(
                 contiguous(ctx, &qk.narrow(1, q_out_dim, kv_dim)?)?,
             )
         };
+        if let Some(l) = lora {
+            l.apply_delta(ctx, &format!("{sa}.q_proj.weight"), x_2d, &mut q_s)?;
+            l.apply_delta(ctx, &format!("{sa}.k_proj.weight"), x_2d, &mut k_s)?;
+        }
         let v_s = if let Some(vp) = full.v_proj.as_ref().filter(|_| !full.k_eq_v) {
-            prefill_linear_proj(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d)?
+            prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d, lora)?
         } else {
             k_s.clone()
         };
         (q_s, Some((k_s, v_s)))
     } else {
         (
-            prefill_linear_proj(ctx, Some(bank), &format!("{sa}.q_proj.weight"), &full.q_proj, x_2d)?,
+            prefill_linear_proj_with_lora(
+                ctx, Some(bank), &format!("{sa}.q_proj.weight"), &full.q_proj, x_2d, lora,
+            )?,
             None,
         )
     };
@@ -3436,9 +3540,19 @@ fn prefill_full_attn_cuda(
     rope_q_params.sections = [model.config.mrope_section[0] as i32, model.config.mrope_section[1] as i32, model.config.mrope_section[2] as i32, 0];
     rope_q_params.inplace = true;
 
+    let cpu_rope = if !use_cuda_ggml {
+        let layout = if model.config.rope_is_neox { RopeLayout::SplitHalf } else { RopeLayout::Interleaved };
+        Some(build_layer_rope_table_with_layout(
+            ctx, seq_len, full.head_dim, full.rotary_dim, full.rope_theta, full.proportional_rope,
+            model.config.mrope_layout, model.config.mrope_section, positions_3d, layout,
+        )?)
+    } else { None };
+
     let mut q_rot = contiguous(ctx, &q)?;
     if use_cuda_ggml {
         ggml_rope_mrope_in_place(ctx, &mut q_rot, pos_dev, prop_freq_factors.as_ref(), &rope_q_params)?;
+    } else if let Some(ref rt) = cpu_rope {
+        rt.apply_in_place(ctx, &mut q_rot, None)?;
     }
     if let Some(beta) = model.config.attention_temperature_beta {
         let pos_start = start_pos + stage.as_ref().map_or(0, |(s, _, _)| *s);
@@ -3452,9 +3566,9 @@ fn prefill_full_attn_cuda(
             if full.k_eq_v { (k_s.clone(), k_s, true) } else { (k_s, v_s, full.v_proj.is_none()) }
         } else {
             let kp = full.k_proj.as_ref().ok_or_else(|| Error::Config(format!("layer {layer_idx} missing k_proj")))?;
-            let k_s = prefill_linear_proj(ctx, Some(bank), &format!("{sa}.k_proj.weight"), kp, x_2d)?;
+            let k_s = prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.k_proj.weight"), kp, x_2d, lora)?;
             if let Some(vp) = full.v_proj.as_ref().filter(|_| !full.k_eq_v) {
-                (k_s, prefill_linear_proj(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d)?, false)
+                (k_s, prefill_linear_proj_with_lora(ctx, Some(bank), &format!("{sa}.v_proj.weight"), vp, x_2d, lora)?, false)
             } else {
                 (k_s.clone(), k_s, true)
             }
@@ -3478,6 +3592,8 @@ fn prefill_full_attn_cuda(
             rope_k_params.sections = rope_q_params.sections;
             rope_k_params.inplace = true;
             ggml_rope_mrope_in_place(ctx, &mut k_out, pos_dev, prop_freq_factors.as_ref(), &rope_k_params)?;
+        } else if let Some(ref rt) = cpu_rope {
+            rt.apply_in_place(ctx, &mut k_out, None)?;
         }
         if let Some(ref mut kv) = kv_cache
             && let Some(slot_spec) = kv.plan().slot_for_layer(layer_idx).cloned()
@@ -3490,7 +3606,7 @@ fn prefill_full_attn_cuda(
                 ctx,
                 &k_f32,
                 &v_f32,
-                pos_dev,
+                kv_pos_dev,
                 k_cache,
                 v_cache,
                 kv_dtype.ggml_type(),
@@ -3549,8 +3665,9 @@ fn prefill_full_attn_cuda(
         flat = sigmoid_mul(ctx, &flat, g)?;
     }
     let flat_2d = flat.view([seq_len, full.num_heads * full.head_dim])?;
-    let out_2d =
-        prefill_linear_proj(ctx, Some(bank), &format!("{sa}.o_proj.weight"), &full.o_proj, &flat_2d)?;
+    let out_2d = prefill_linear_proj_with_lora(
+        ctx, Some(bank), &format!("{sa}.o_proj.weight"), &full.o_proj, &flat_2d, lora,
+    )?;
     out_2d.view([1, seq_len, d])
 }
 
@@ -3563,6 +3680,7 @@ fn prefill_gdn_cuda(
     x_norm: &Tensor,
     state_dst: Option<&mut Tensor>,
     conv_dst: Option<&mut Tensor>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let seq_len = x_norm.dim(1)?;
     let d = gdn.spec.hidden_size;
@@ -3591,7 +3709,7 @@ fn prefill_gdn_cuda(
         } else {
             x_2d.clone()
         };
-        let (qkv, z, a, b) = if let Some((w_u8, w_type, _)) = bank.get_ggml_matrix(
+        let (mut qkv, mut z, a, b) = if let Some((w_u8, w_type, _)) = bank.get_ggml_matrix(
             &format!("{la}.in_proj_qkvzab.weight"),
             qkv_dim + val_dim + 2 * hv,
             d,
@@ -3687,6 +3805,10 @@ fn prefill_gdn_cuda(
             };
             (qkv, z, a, b)
         };
+        if let Some(l) = lora {
+            l.apply_delta(ctx, &format!("{la}.in_proj_qkv.weight"), &x_2d, &mut qkv)?;
+            l.apply_delta(ctx, &format!("{la}.in_proj_z.weight"), &x_2d, &mut z)?;
+        }
 
         let qkv_f32 = to_dtype(ctx, &qkv, DType::F32)?;
         let conv_w_f32 = to_dtype(ctx, gdn.conv1d_weight.as_tensor(), DType::F32)?;
@@ -3775,12 +3897,13 @@ fn prefill_gdn_cuda(
         let z_silu = silu(ctx, &z_f32)?;
         let gated = mul(ctx, &o_normed, &z_silu)?;
         let gated_cast = to_dtype(ctx, &gated, x_norm.dtype())?;
-        let proj = prefill_linear_proj(
+        let proj = prefill_linear_proj_with_lora(
             ctx,
             Some(bank),
             &format!("{la}.out_proj.weight"),
             &gdn.out_proj,
             &gated_cast,
+            lora,
         )?;
         return proj.view([1, seq_len, d]);
     }
@@ -4303,9 +4426,17 @@ fn layer_attn_needs_fp32_norm(
     bank: &GgmlWeightBank,
     layer_idx: usize,
     use_cuda_ggml: bool,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<bool> {
     if !use_cuda_ggml {
         return Ok(true);
+    }
+    if let Some(l) = lora {
+        for s in ["attn_q", "attn_k", "attn_v", "attn_qkv", "attn_gate"] {
+            if l.has_target(&format!("blk.{layer_idx}.{s}")) {
+                return Ok(true);
+            }
+        }
     }
     let d = model.config.hidden_size;
     let lp = format!("model.layers.{layer_idx}");
@@ -4458,8 +4589,15 @@ fn layer_ffn_needs_fp32_norm(
     bank: &GgmlWeightBank,
     layer_idx: usize,
     use_cuda_ggml: bool,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<bool> {
     if !use_cuda_ggml {
+        return Ok(true);
+    }
+    if let Some(l) = lora
+        && (l.has_target(&format!("blk.{layer_idx}.ffn_gate"))
+            || l.has_target(&format!("blk.{layer_idx}.ffn_up")))
+    {
         return Ok(true);
     }
     let d = model.config.hidden_size;
@@ -4516,7 +4654,25 @@ pub fn record_cuda_whole_token_decode_graph(
     kv_cache: &mut DeviceKvCache,
     bufs: &mut DecodeGraphBuffers,
 ) -> Result<()> {
-    record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv_cache, bufs, None, None)
+    record_cuda_whole_token_decode_graph_with_lora(
+        ctx, model, bank, kv_cache, bufs, model.lora.as_deref(),
+    )
+}
+
+/// Variant of [`record_cuda_whole_token_decode_graph`] applying optional runtime [`LlmLoraSet`]
+/// deltas inside the captured whole-token CUDA graph (bypassing fused GLU only on layers that
+/// target `ffn_gate`/`ffn_up`, zero overhead when `lora` is `None` or empty).
+pub fn record_cuda_whole_token_decode_graph_with_lora(
+    ctx: &mut StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    kv_cache: &mut DeviceKvCache,
+    bufs: &mut DecodeGraphBuffers,
+    lora: Option<&LlmLoraSet>,
+) -> Result<()> {
+    record_cuda_whole_token_decode_graph_with_lora_inner(
+        ctx, model, bank, kv_cache, bufs, None, None, lora,
+    )
 }
 
 fn needs_incremental_prefill(cfg: &QwenLmConfig, base_pos: usize) -> bool {
@@ -4576,9 +4732,26 @@ fn record_cuda_whole_token_decode_graph_inner(
     bank: &GgmlWeightBank,
     kv_cache: &mut DeviceKvCache,
     bufs: &mut DecodeGraphBuffers,
+    streamed: Option<&mut StreamedExpertRuntime>,
+    prof: Option<&mut DecodeStageProfile>,
+) -> Result<()> {
+    record_cuda_whole_token_decode_graph_with_lora_inner(
+        ctx, model, bank, kv_cache, bufs, streamed, prof, model.lora.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_cuda_whole_token_decode_graph_with_lora_inner(
+    ctx: &StepCtx,
+    model: &QwenLmModel,
+    bank: &GgmlWeightBank,
+    kv_cache: &mut DeviceKvCache,
+    bufs: &mut DecodeGraphBuffers,
     mut streamed: Option<&mut StreamedExpertRuntime>,
     mut prof: Option<&mut DecodeStageProfile>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<()> {
+    let lora = lora.filter(|l| !l.is_empty());
     let m = bufs.batch_m;
     let d = model.config.hidden_size;
     let use_cuda_ggml = ctx.engine().is_cuda() && has_ggml_ops(ctx);
@@ -4586,6 +4759,7 @@ fn record_cuda_whole_token_decode_graph_inner(
         validate_decode_layers(&model.config, bank, streamed.is_some())?;
     }
     let last_ple_layer = model.layers.iter().rposition(|l| l.ple_proj.is_some());
+    let lm_has_lora = lora.is_some_and(|l| l.has_target("lm_head.weight"));
     let lm_is_ggml = if !use_cuda_ggml {
         false
     } else if let Some(ref lm_head) = model.lm_head {
@@ -4655,7 +4829,7 @@ fn record_cuda_whole_token_decode_graph_inner(
         let lp = format!("model.layers.{layer_idx}");
         if !input_norm_done {
             let attn_need_fp32_norm =
-                layer_attn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml)?;
+                layer_attn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml, lora)?;
             ctx.scope(|s| {
                 time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.rms_norm_q8_us), || {
                     rms_norm_to_q8_1_fused_or_plain(
@@ -4676,7 +4850,7 @@ fn record_cuda_whole_token_decode_graph_inner(
             && layer.ple_proj.is_some()
             && bufs.d_ple_hash_rows.is_some();
         let ffn_need_fp32_norm = streamed.is_some()
-            || layer_ffn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml)?;
+            || layer_ffn_needs_fp32_norm(model, bank, layer_idx, use_cuda_ggml, lora)?;
         let fused_post_attn = if use_cuda_ggml
             && layer.post_attn_out_norm.is_none()
             && !has_ple_on_layer
@@ -4704,6 +4878,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     fused_post_attn,
                     rope_mode,
                     prof.as_deref_mut(),
+                    lora,
                 )?;
             }
             DecoderAttention::Qsa(qsa) => {
@@ -4720,6 +4895,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     fused_post_attn,
                     rope_mode,
                     prof.as_deref_mut(),
+                    lora,
                 )?;
                 qsa_idx += 1;
             }
@@ -4734,6 +4910,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     bufs,
                     gdn_idx,
                     prof.as_deref_mut(),
+                    lora,
                 )?;
                 gdn_idx += 1;
             }
@@ -4820,10 +4997,10 @@ fn record_cuda_whole_token_decode_graph_inner(
         let (next_norm, next_need_fp32) = if layer_idx + 1 < model.layers.len() {
             (
                 &model.layers[layer_idx + 1].input_layernorm,
-                layer_attn_needs_fp32_norm(model, bank, layer_idx + 1, use_cuda_ggml)?,
+                layer_attn_needs_fp32_norm(model, bank, layer_idx + 1, use_cuda_ggml, lora)?,
             )
         } else {
-            (&model.final_norm, !lm_is_ggml || model.config.mtp.is_some())
+            (&model.final_norm, !lm_is_ggml || model.config.mtp.is_some() || lm_has_lora)
         };
         let layer_scalar = layer.layer_scalar.or_else(|| bank.layer_scalar(layer_idx));
         let has_gemma4_ple_on_layer = model.gemma4_ple.is_some()
@@ -4866,11 +5043,15 @@ fn record_cuda_whole_token_decode_graph_inner(
                     let up_key = format!("{lp}.mlp.up_proj.weight");
                     let down_key = format!("{lp}.mlp.down_proj.weight");
                     let mut act = s.alloc([m, inter], DType::F32)?;
+                    let has_glu_lora = lora.is_some_and(|l| {
+                        l.has_target(&gate_key) || l.has_target(&up_key)
+                    });
                     time_decode_stage(
                         s,
                         prof.as_deref_mut().map(|p| &mut p.ffn_gate_up_swiglu_us),
                         || {
-                            if use_cuda_ggml
+                            if !has_glu_lora
+                                && use_cuda_ggml
                                 && dense.gate_proj.bias.is_none()
                                 && dense.up_proj.bias.is_none()
                                 && let Some((gate_u8, gate_type, _)) =
@@ -4891,7 +5072,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                             } else {
                                 let mut gate = s.alloc([m, inter], DType::F32)?;
                                 let mut up = s.alloc([m, inter], DType::F32)?;
-                                decode_linear_proj_into(
+                                decode_linear_proj_into_with_lora(
                                     s,
                                     Some(bank),
                                     &gate_key,
@@ -4900,8 +5081,9 @@ fn record_cuda_whole_token_decode_graph_inner(
                                     &bufs.d_act_q8_1,
                                     &mut gate,
                                     None,
+                                    lora,
                                 )?;
-                                decode_linear_proj_into(
+                                decode_linear_proj_into_with_lora(
                                     s,
                                     Some(bank),
                                     &up_key,
@@ -4910,6 +5092,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                                     &bufs.d_act_q8_1,
                                     &mut up,
                                     None,
+                                    lora,
                                 )?;
                                 let glu = if dense.use_geglu {
                                     let g = gelu_tanh(s, &gate)?;
@@ -4930,7 +5113,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                             if use_cuda_ggml {
                                 ggml_quantize_q8_1_into(s, &act, &mut bufs.d_act_q8_1)?;
                             }
-                            decode_linear_proj_into(
+                            decode_linear_proj_into_with_lora(
                                 s,
                                 Some(bank),
                                 &down_key,
@@ -4939,6 +5122,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                                 &bufs.d_act_q8_1,
                                 &mut down_out,
                                 None,
+                                lora,
                             )
                         },
                     )?;
@@ -5041,14 +5225,14 @@ fn record_cuda_whole_token_decode_graph_inner(
                     &bufs.d_hidden,
                     &mut bufs.d_act_q8_1,
                     &mut bufs.d_norm,
-                    !lm_is_ggml || model.config.mtp.is_some(),
+                    !lm_is_ggml || model.config.mtp.is_some() || lm_has_lora,
                     use_cuda_ggml,
                 )
             })?;
         }
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.lm_head_us), || {
             if let Some(ref lm_head) = model.lm_head {
-                decode_linear_proj_into(
+                decode_linear_proj_into_with_lora(
                     s,
                     Some(bank),
                     "lm_head.weight",
@@ -5057,6 +5241,7 @@ fn record_cuda_whole_token_decode_graph_inner(
                     &bufs.d_act_q8_1,
                     &mut bufs.d_logits,
                     None,
+                    lora,
                 )
             } else if use_cuda_ggml
                 && let Some((emb_u8, emb_type, _)) =
@@ -5072,11 +5257,19 @@ fn record_cuda_whole_token_decode_graph_inner(
                     d,
                     m,
                     None,
-                )
+                )?;
+                if let Some(l) = lora {
+                    l.apply_delta(s, "lm_head.weight", &bufs.d_norm, &mut bufs.d_logits)?;
+                }
+                Ok(())
             } else {
                 let emb_f32 = to_dtype(s, model.embed_tokens.as_tensor(), DType::F32)?;
                 let logits = strassen::nn::bmm_nt_f32(s, &bufs.d_norm, &emb_f32)?;
-                copy_into(s, &logits, &mut bufs.d_logits)
+                copy_into(s, &logits, &mut bufs.d_logits)?;
+                if let Some(l) = lora {
+                    l.apply_delta(s, "lm_head.weight", &bufs.d_norm, &mut bufs.d_logits)?;
+                }
+                Ok(())
             }
         })?;
         if let Some(softcap) = model.config.final_logit_softcapping {
@@ -5112,6 +5305,7 @@ fn decode_full_attn_graph_layer(
     fused_post_attn: Option<FusedNextNorm<'_>>,
     rope_mode: GgmlRopeMode,
     mut prof: Option<&mut DecodeStageProfile>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<()> {
     let m = bufs.batch_m;
     let d = model.config.hidden_size;
@@ -5162,7 +5356,7 @@ fn decode_full_attn_graph_layer(
                 s,
                 Some(&iq),
                 &ik,
-                &bufs.d_pos,
+                &bufs.d_kv_pos,
                 &mut bufs.d_qsa_key_caches[qsa_idx],
                 &mut bufs.d_qsa_pooled_keys[qsa_idx],
                 bufs.d_qsa_mask_f16.as_mut(),
@@ -5203,7 +5397,7 @@ fn decode_full_attn_graph_layer(
                         m,
                         None,
                     )?;
-                    let (q_s, k_s, v_s) = if m == 1 {
+                    let (mut q_s, mut k_s, mut v_s) = if m == 1 {
                         (
                             qkv_raw.narrow(1, 0, q_out_dim)?,
                             qkv_raw.narrow(1, q_out_dim, kv_dim)?,
@@ -5216,6 +5410,11 @@ fn decode_full_attn_graph_layer(
                             contiguous(s, &qkv_raw.narrow(1, q_out_dim + kv_dim, kv_dim)?)?,
                         )
                     };
+                    if let Some(l) = lora {
+                        l.apply_delta(s, &format!("{sa}.q_proj.weight"), &bufs.d_norm, &mut q_s)?;
+                        l.apply_delta(s, &format!("{sa}.k_proj.weight"), &bufs.d_norm, &mut k_s)?;
+                        l.apply_delta(s, &format!("{sa}.v_proj.weight"), &bufs.d_norm, &mut v_s)?;
+                    }
                     Ok((q_s, Some((k_s, v_s))))
                 } else if use_cuda_ggml
                     && has_owned_kv
@@ -5240,7 +5439,7 @@ fn decode_full_attn_graph_layer(
                         m,
                         None,
                     )?;
-                    let (q_s, k_s) = if m == 1 {
+                    let (mut q_s, mut k_s) = if m == 1 {
                         (
                             qk_raw.narrow(1, 0, q_out_dim)?,
                             qk_raw.narrow(1, q_out_dim, kv_dim)?,
@@ -5251,8 +5450,12 @@ fn decode_full_attn_graph_layer(
                             contiguous(s, &qk_raw.narrow(1, q_out_dim, kv_dim)?)?,
                         )
                     };
+                    if let Some(l) = lora {
+                        l.apply_delta(s, &format!("{sa}.q_proj.weight"), &bufs.d_norm, &mut q_s)?;
+                        l.apply_delta(s, &format!("{sa}.k_proj.weight"), &bufs.d_norm, &mut k_s)?;
+                    }
                     let v_s = if let Some(vp) = full.v_proj.as_ref().filter(|_| !full.k_eq_v) {
-                        decode_linear_proj(
+                        decode_linear_proj_with_lora(
                             s,
                             Some(bank),
                             &format!("{sa}.v_proj.weight"),
@@ -5260,6 +5463,7 @@ fn decode_full_attn_graph_layer(
                             &bufs.d_norm,
                             &bufs.d_act_q8_1,
                             None,
+                            lora,
                         )?
                     } else {
                         k_s.clone()
@@ -5267,7 +5471,7 @@ fn decode_full_attn_graph_layer(
                     Ok((q_s, Some((k_s, v_s))))
                 } else {
                     let mut q_buf = s.alloc([m, q_out_dim], DType::F32)?;
-                    decode_linear_proj_into(
+                    decode_linear_proj_into_with_lora(
                         s,
                         Some(bank),
                         &format!("{sa}.q_proj.weight"),
@@ -5276,12 +5480,13 @@ fn decode_full_attn_graph_layer(
                         &bufs.d_act_q8_1,
                         &mut q_buf,
                         None,
+                        lora,
                     )?;
                     let kv_opt = if has_owned_kv
                         && let Some(kp) = &full.k_proj
                     {
                         let mut k_buf = s.alloc([m, kv_dim], DType::F32)?;
-                        decode_linear_proj_into(
+                        decode_linear_proj_into_with_lora(
                             s,
                             Some(bank),
                             &format!("{sa}.k_proj.weight"),
@@ -5290,10 +5495,11 @@ fn decode_full_attn_graph_layer(
                             &bufs.d_act_q8_1,
                             &mut k_buf,
                             None,
+                            lora,
                         )?;
                         let v_buf = if let Some(vp) = full.v_proj.as_ref().filter(|_| !full.k_eq_v) {
                             let mut vb = s.alloc([m, kv_dim], DType::F32)?;
-                            decode_linear_proj_into(
+                            decode_linear_proj_into_with_lora(
                                 s,
                                 Some(bank),
                                 &format!("{sa}.v_proj.weight"),
@@ -5302,6 +5508,7 @@ fn decode_full_attn_graph_layer(
                                 &bufs.d_act_q8_1,
                                 &mut vb,
                                 None,
+                                lora,
                             )?;
                             vb
                         } else {
@@ -5388,7 +5595,7 @@ fn decode_full_attn_graph_layer(
                         s,
                         &k_rope,
                         &v_4d,
-                        &bufs.d_pos,
+                        &bufs.d_kv_pos,
                         k_cache,
                         v_cache,
                         kv_type,
@@ -5472,7 +5679,7 @@ fn decode_full_attn_graph_layer(
             if use_cuda_ggml {
                 ggml_quantize_q8_1_into(s, &attn_2d, &mut bufs.d_act_q8_1)?;
             }
-            decode_linear_proj_into(
+            decode_linear_proj_into_with_lora(
                 s,
                 Some(bank),
                 &format!("{sa}.o_proj.weight"),
@@ -5481,6 +5688,7 @@ fn decode_full_attn_graph_layer(
                 &bufs.d_act_q8_1,
                 &mut o_out,
                 None,
+                lora,
             )
         })?;
 
@@ -5525,6 +5733,7 @@ fn decode_gdn_graph_layer(
     bufs: &mut DecodeGraphBuffers,
     gdn_idx: usize,
     mut prof: Option<&mut DecodeStageProfile>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<()> {
     let m = bufs.batch_m;
     let d = gdn.spec.hidden_size;
@@ -5542,7 +5751,7 @@ fn decode_gdn_graph_layer(
     // GPU `gdn_decay_gate` (`g` + `beta`) -> `ggml_gdn_step` -> gated head RMSNorm -> O-proj ->
     // fused `add_rms_norm_q8_1` (or residual add)! ZERO `ctx.no_graph` escapes!
     ctx.scope(|s| {
-        let (qkv, z, a, b) = time_decode_stage(
+        let (mut qkv, mut z, a, b) = time_decode_stage(
             s,
             prof.as_deref_mut().map(|p| &mut p.qkv_mmvq_us),
             || -> Result<(Tensor, Tensor, Tensor, Tensor)> {
@@ -5676,6 +5885,10 @@ fn decode_gdn_graph_layer(
                 Ok((qkv_t, z_t, a_t, b_t))
             },
         )?;
+        if let Some(l) = lora {
+            l.apply_delta(s, &format!("{la}.in_proj_qkv.weight"), &bufs.d_norm, &mut qkv)?;
+            l.apply_delta(s, &format!("{la}.in_proj_z.weight"), &bufs.d_norm, &mut z)?;
+        }
 
         let mut gdn_dst = s.alloc([1, m, hv, dv], DType::F32)?;
         time_decode_stage(s, prof.as_deref_mut().map(|p| &mut p.fattn_vec_us), || {
@@ -5787,7 +6000,7 @@ fn decode_gdn_graph_layer(
             if use_cuda_ggml {
                 ggml_quantize_q8_1_into(s, &gated, &mut bufs.d_act_q8_1)?;
             }
-            decode_linear_proj_into(
+            decode_linear_proj_into_with_lora(
                 s,
                 Some(bank),
                 &format!("{la}.out_proj.weight"),
@@ -5796,6 +6009,7 @@ fn decode_gdn_graph_layer(
                 &bufs.d_act_q8_1,
                 &mut o_out,
                 None,
+                lora,
             )
         })?;
 
@@ -6502,7 +6716,19 @@ pub fn forward_incremental_batch(
     committed: &DecodeStateMachine,
     tokens: &[u32],
 ) -> Result<IncrementalForwardOutput> {
-    ctx.scope(|s| forward_incremental_batch_inner(s, model, committed, tokens, None, None))
+    ctx.scope(|s| {
+        forward_incremental_batch_inner(
+            s,
+            model,
+            committed,
+            tokens,
+            None,
+            None,
+            committed.pos_c,
+            None,
+            model.lora.as_deref(),
+        )
+    })
 }
 
 /// Variant of [`forward_incremental_batch`] executing under explicit [`MemoryRegime::HostPle`]
@@ -6518,9 +6744,22 @@ pub fn forward_incremental_batch_with_regime(
     host_ple: Option<&HostPleTable>,
     streamed: Option<&mut StreamedExpertRuntime>,
 ) -> Result<IncrementalForwardOutput> {
-    ctx.scope(|s| forward_incremental_batch_inner(s, model, committed, tokens, host_ple, streamed))
+    ctx.scope(|s| {
+        forward_incremental_batch_inner(
+            s,
+            model,
+            committed,
+            tokens,
+            host_ple,
+            streamed,
+            committed.pos_c,
+            None,
+            model.lora.as_deref(),
+        )
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn forward_incremental_batch_inner(
     ctx: &StepCtx,
     model: &QwenLmModel,
@@ -6528,6 +6767,9 @@ fn forward_incremental_batch_inner(
     tokens: &[u32],
     host_ple: Option<&HostPleTable>,
     mut streamed: Option<&mut StreamedExpertRuntime>,
+    rope_base_pos: usize,
+    vision: Option<&VisionPrefillInjection>,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<IncrementalForwardOutput> {
     if committed.device_owned {
         return Err(Error::Unsupported("cannot read device-only prefix on the host".into()));
@@ -6540,10 +6782,15 @@ fn forward_incremental_batch_inner(
     let m = tokens.len();
     let d = model.config.hidden_size;
     let base_pos = committed.pos_c;
+    let lora = lora.or(model.lora.as_deref()).filter(|l| !l.is_empty());
+    let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
 
-    // 1. Embed `tokens` into `[1, m, d]` FP32 for exact deterministic arithmetic.
+    // 1. Embed `tokens` into `[1, m, d]` FP32 (+ optional multimodal vision embedding scatter).
     let emb = model.embed_tokens_forward(ctx, tokens)?;
     let mut h = to_dtype(ctx, &emb, DType::F32)?;
+    if let Some(vis) = vision {
+        inject_vision_embeds_in_place(ctx, &mut h, vis)?;
+    }
     let gemma4_ple_inputs: Option<Tensor> = if let Some(ref gple) = model.gemma4_ple {
         Some(gple.compute_per_layer_inputs(ctx, tokens, &h.view([m, d])?)?)
     } else {
@@ -6598,14 +6845,18 @@ fn forward_incremental_batch_inner(
                 incremental_full_attn_step(
                     ctx,
                     model,
+                    layer_idx,
                     full,
                     &x_2d,
                     committed,
                     kv_slot,
                     base_pos,
+                    rope_base_pos,
+                    positions_3d,
                     None,
                     &mut kv_k_all,
                     &mut kv_v_all,
+                    lora,
                 )?
             }
             DecoderAttention::Qsa(qsa) => {
@@ -6670,14 +6921,18 @@ fn forward_incremental_batch_inner(
                 incremental_full_attn_step(
                     ctx,
                     model,
+                    layer_idx,
                     &qsa.full,
                     &x_2d,
                     committed,
                     kv_slot,
                     base_pos,
+                    rope_base_pos,
+                    positions_3d,
                     Some(&qsa_allowed_per_t),
                     &mut kv_k_all,
                     &mut kv_v_all,
+                    lora,
                 )?
             }
             DecoderAttention::GatedDeltaNet(gdn) => {
@@ -6686,12 +6941,14 @@ fn forward_incremental_batch_inner(
                 next_gdn_idx += 1;
                 incremental_gdn_step(
                     ctx,
+                    layer_idx,
                     gdn,
                     &x_2d,
                     committed,
                     gdn_idx,
                     &mut gdn_toks_all,
                     &mut gdn_conv_all,
+                    lora,
                 )?
             }
         };
@@ -6731,7 +6988,9 @@ fn forward_incremental_batch_inner(
         // Post-attention / pre-FFN RMSNorm + Dense or MoE FFN (resident or streamed-expert!).
         let x_ffn = rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, &h)?;
         let ffn_out = match &layer.ffn {
-            DecoderFfn::Dense(dense) => incremental_dense_mlp(ctx, dense, &x_ffn, m, d)?,
+            DecoderFfn::Dense(dense) => {
+                incremental_dense_mlp(ctx, layer_idx, dense, &x_ffn, m, d, lora)?
+            }
             DecoderFfn::Moe(moe) => {
                 if let Some(rt) = streamed.as_deref_mut() {
                     rt.execute_moe_layer_streamed(ctx, layer_idx, moe, &x_ffn, m, d)?
@@ -6760,6 +7019,11 @@ fn forward_incremental_batch_inner(
         {
             scale_in_place(ctx, &mut h, scalar)?;
         }
+        if let Some(vis) = vision
+            && let Some(ds_feat) = vis.deepstack_features.get(layer_idx)
+        {
+            inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds_feat)?;
+        }
     }
 
     // Final RMSNorm + lm_head (or tied embed_tokens) -> per-position logits.
@@ -6767,15 +7031,17 @@ fn forward_incremental_batch_inner(
     let h_final_2d = h_final.view([m, d])?;
     let h_final_host = ctx.to_host_f32(&h_final_2d)?;
 
-    let mut logits_flat = if let Some(ref lm_head) = model.lm_head {
-        let l = linear_forward_match_weight_dtype(ctx, lm_head, &h_final_2d)?;
-        ctx.to_host_f32(&l)?
+    let mut logits_t = if let Some(ref lm_head) = model.lm_head {
+        linear_forward_match_weight_dtype(ctx, lm_head, &h_final_2d)?
     } else {
         // Tied embedding head fallback when `has_lm_head == false`.
         let emb_f32 = to_dtype(ctx, model.embed_tokens.as_tensor(), DType::F32)?;
-        let l = strassen::nn::bmm_nt_f32(ctx, &h_final_2d, &emb_f32)?;
-        ctx.to_host_f32(&l)?
+        strassen::nn::bmm_nt_f32(ctx, &h_final_2d, &emb_f32)?
     };
+    if let Some(l) = lora {
+        l.apply_delta(ctx, "lm_head.weight", &h_final_2d, &mut logits_t)?;
+    }
+    let mut logits_flat = ctx.to_host_f32(&logits_t)?;
     if let Some(softcap) = model.config.final_logit_softcapping {
         apply_logit_softcapping_host(&mut logits_flat, softcap);
     }
@@ -6838,14 +7104,18 @@ fn forward_incremental_batch_inner(
 fn incremental_full_attn_step(
     ctx: &StepCtx,
     model: &QwenLmModel,
+    layer_idx: usize,
     full: &FullAttentionLayer,
     x_2d: &Tensor,
     committed: &DecodeStateMachine,
     kv_slot: usize,
     base_pos: usize,
+    rope_base_pos: usize,
+    positions_3d: Option<&[Vec<i64>; 3]>,
     qsa_allowed: Option<&[(usize, Vec<bool>)]>,
     kv_k_all: &mut [Vec<Vec<f32>>],
     kv_v_all: &mut [Vec<Vec<f32>>],
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let m = x_2d.dim(0)?;
     let d = model.config.hidden_size;
@@ -6855,7 +7125,8 @@ fn incremental_full_attn_step(
     let gqa_group = nh / nkv;
 
     // 1. Project Q (+ optional output gate).
-    let q_lin = linear_forward_match_weight_dtype(ctx, &full.q_proj, x_2d)?;
+    let mut q_lin = linear_forward_match_weight_dtype(ctx, &full.q_proj, x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "attn_q", x_2d, &mut q_lin)?;
     let (mut q_4d, attn_gate) = if full.output_gated {
         let qg = q_lin.view([m, nh, hd * 2])?;
         let q_only = contiguous(ctx, &qg.narrow(2, 0, hd)?)?.view([1, m, nh, hd])?;
@@ -6869,7 +7140,7 @@ fn incremental_full_attn_step(
     }
     let mut q_vals = ctx.to_host_f32(&q_4d)?;
 
-    // Apply exact split-half (NeoX) or interleaved (Norm) RoPE at absolute positions `base_pos .. base_pos + m`.
+    // Apply exact 1D / 3D M-RoPE (`Contiguous`/`Interleaved`) at `rope_base_pos` (+ `positions_3d`).
     apply_rope_host_at_positions(
         &mut q_vals,
         m,
@@ -6879,14 +7150,17 @@ fn incremental_full_attn_step(
         full.rope_theta,
         full.proportional_rope,
         model.config.rope_is_neox,
-        base_pos,
+        rope_base_pos,
+        model.config.mrope_layout,
+        model.config.mrope_section,
+        positions_3d,
     );
 
     // Optional Mistral3 log-position temperature scaling.
     if let Some(beta) = model.config.attention_temperature_beta {
         for t in 0..m {
             let s = mistral_attention_temp_scale(
-                base_pos + t,
+                rope_base_pos + t,
                 beta,
                 model.config.attention_temperature_floor,
             );
@@ -6903,13 +7177,16 @@ fn incremental_full_attn_step(
             .k_proj
             .as_ref()
             .ok_or_else(|| Error::Config("owned full attention layer missing k_proj".into()))?;
-        let k_raw = linear_forward_match_weight_dtype(ctx, kp, x_2d)?;
+        let mut k_raw = linear_forward_match_weight_dtype(ctx, kp, x_2d)?;
+        apply_layer_lora(ctx, lora, layer_idx, "attn_k", x_2d, &mut k_raw)?;
         let mut k_4d = k_raw.view([1, m, nkv, hd])?;
         let mut v_4d = if full.k_eq_v || full.v_proj.is_none() {
             k_raw.view([1, m, nkv, hd])?
         } else {
             let vp = full.v_proj.as_ref().expect("checked above");
-            linear_forward_match_weight_dtype(ctx, vp, x_2d)?.view([1, m, nkv, hd])?
+            let mut v_raw = linear_forward_match_weight_dtype(ctx, vp, x_2d)?;
+            apply_layer_lora(ctx, lora, layer_idx, "attn_v", x_2d, &mut v_raw)?;
+            v_raw.view([1, m, nkv, hd])?
         };
         if let Some(ref vn) = full.v_norm {
             v_4d = rms_norm_match_weight_dtype(ctx, vn, &v_4d)?;
@@ -6927,7 +7204,10 @@ fn incremental_full_attn_step(
             full.rope_theta,
             full.proportional_rope,
             model.config.rope_is_neox,
-            base_pos,
+            rope_base_pos,
+            model.config.mrope_layout,
+            model.config.mrope_section,
+            positions_3d,
         );
         let v_vals = ctx.to_host_f32(&v_4d)?;
         let kv_dim = nkv * hd;
@@ -7021,19 +7301,22 @@ fn incremental_full_attn_step(
         attn_flat = sigmoid_mul(ctx, &attn_flat, &gate_f32)?;
     }
     let attn_2d = attn_flat.view([m, nh * hd])?;
-    let o_out = linear_forward_match_weight_dtype(ctx, &full.o_proj, &attn_2d)?;
+    let mut o_out = linear_forward_match_weight_dtype(ctx, &full.o_proj, &attn_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "attn_output", &attn_2d, &mut o_out)?;
     to_dtype(ctx, &o_out, DType::F32)?.view([1, m, d])
 }
 
 #[allow(clippy::too_many_arguments)]
 fn incremental_gdn_step(
     ctx: &StepCtx,
+    layer_idx: usize,
     gdn: &GatedDeltaNetLayer,
     x_2d: &Tensor,
     committed: &DecodeStateMachine,
     gdn_idx: usize,
     gdn_toks_all: &mut [Vec<Option<PendingGdnToken>>],
     gdn_conv_all: &mut [Vec<Vec<f32>>],
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let m = x_2d.dim(0)?;
     let d = gdn.spec.hidden_size;
@@ -7047,8 +7330,12 @@ fn incremental_gdn_step(
     let k_conv = gdn.spec.conv_kernel_size;
     let eps = gdn.spec.rms_norm_eps;
 
-    let qkv_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.qkv_proj, x_2d)?)?;
-    let z_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.z_proj, x_2d)?)?;
+    let mut qkv_t = linear_forward_match_weight_dtype(ctx, &gdn.qkv_proj, x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "attn_qkv", x_2d, &mut qkv_t)?;
+    let mut z_t = linear_forward_match_weight_dtype(ctx, &gdn.z_proj, x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "attn_gate", x_2d, &mut z_t)?;
+    let qkv_host = ctx.to_host_f32(&qkv_t)?;
+    let z_host = ctx.to_host_f32(&z_t)?;
     let a_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.a_proj, x_2d)?)?;
     let b_host = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, &gdn.b_proj, x_2d)?)?;
     let conv_w = ctx.to_host_f32(gdn.conv1d_weight.as_tensor())?;
@@ -7136,7 +7423,8 @@ fn incremental_gdn_step(
     }
 
     let gated = ctx.from_host_f32(&raw_out, [m, val_dim])?;
-    let proj = linear_forward_match_weight_dtype(ctx, &gdn.out_proj, &gated)?;
+    let mut proj = linear_forward_match_weight_dtype(ctx, &gdn.out_proj, &gated)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ssm_out", &gated, &mut proj)?;
     to_dtype(ctx, &proj, DType::F32)?.view([1, m, d])
 }
 
@@ -7240,21 +7528,26 @@ fn incremental_ple_step(
 
 fn incremental_dense_mlp(
     ctx: &StepCtx,
+    layer_idx: usize,
     mlp: &DenseMlpLayer,
     x: &Tensor,
     m: usize,
     hidden: usize,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let x_2d = x.view([m, hidden])?;
-    let gate = linear_forward_match_weight_dtype(ctx, &mlp.gate_proj, &x_2d)?;
-    let up = linear_forward_match_weight_dtype(ctx, &mlp.up_proj, &x_2d)?;
+    let mut gate = linear_forward_match_weight_dtype(ctx, &mlp.gate_proj, &x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_gate", &x_2d, &mut gate)?;
+    let mut up = linear_forward_match_weight_dtype(ctx, &mlp.up_proj, &x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_up", &x_2d, &mut up)?;
     let act = if mlp.use_geglu {
         let g = gelu_tanh(ctx, &gate)?;
         mul(ctx, &g, &up)?
     } else {
         swiglu_split(ctx, &gate, &up)?
     };
-    let out_2d = linear_forward_match_weight_dtype(ctx, &mlp.down_proj, &act)?;
+    let mut out_2d = linear_forward_match_weight_dtype(ctx, &mlp.down_proj, &act)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_down", &act, &mut out_2d)?;
     to_dtype(ctx, &out_2d, DType::F32)?.view([1, m, hidden])
 }
 
@@ -7290,7 +7583,7 @@ fn incremental_moe_mlp(
 
     let mut combined = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
     if let Some(ref shared) = moe.shared_expert {
-        let shared_out = incremental_dense_mlp(ctx, shared, x, m, hidden)?.view([m, hidden])?;
+        let shared_out = incremental_dense_mlp(ctx, 0, shared, x, m, hidden, None)?.view([m, hidden])?;
         if let Some(ref gate_lin) = moe.shared_expert_gate {
             let gate_f32 = ctx.to_host_f32(&linear_forward_match_weight_dtype(ctx, gate_lin, &x_2d)?)?;
             let mut sh_vals = ctx.to_host_f32(&shared_out)?;
@@ -7320,6 +7613,9 @@ fn apply_rope_host_at_positions(
     proportional: bool,
     rope_is_neox: bool,
     base_pos: usize,
+    mrope_layout: MropeLayout,
+    mrope_section: [usize; 3],
+    positions_3d: Option<&[Vec<i64>; 3]>,
 ) {
     let half = rotary_dim / 2;
     let pair_stride = if proportional { head_dim / 2 } else { half };
@@ -7327,11 +7623,43 @@ fn apply_rope_host_at_positions(
     let inv_freq: Vec<f64> = (0..half)
         .map(|i| 1.0 / rope_theta.powf((2 * i) as f64 / freq_denom))
         .collect();
+    let t_end = mrope_section[0].min(half);
+    let h_end = (t_end + mrope_section[1]).min(half);
+    let h_limit = mrope_section[1] * 3;
+    let w_limit = mrope_section[2] * 3;
     for t in 0..m {
-        let pos = (base_pos + t) as f64;
+        let (p0, p1, p2) = if let Some(pos3) = positions_3d {
+            (
+                (base_pos as i64 + pos3[0][t]) as f64,
+                (base_pos as i64 + pos3[1][t]) as f64,
+                (base_pos as i64 + pos3[2][t]) as f64,
+            )
+        } else {
+            let p = (base_pos + t) as f64;
+            (p, p, p)
+        };
         for h in 0..n_heads {
             let base = (t * n_heads + h) * head_dim;
             for (i, &freq) in inv_freq.iter().enumerate() {
+                let pos = if positions_3d.is_none() || proportional {
+                    p0
+                } else {
+                    match mrope_layout {
+                        MropeLayout::None => p0,
+                        MropeLayout::Contiguous => {
+                            if i < t_end { p0 } else if i < h_end { p1 } else { p2 }
+                        }
+                        MropeLayout::Interleaved => {
+                            if i % 3 == 1 && i < h_limit {
+                                p1
+                            } else if i % 3 == 2 && i < w_limit {
+                                p2
+                            } else {
+                                p0
+                            }
+                        }
+                    }
+                };
                 let angle = pos * freq;
                 let c = angle.cos() as f32;
                 let s = angle.sin() as f32;
@@ -7482,6 +7810,12 @@ pub struct QwenDecodeSession {
     buffers_by_m: BTreeMap<usize, DecodeGraphBuffers>,
     last_committed_token: Option<u32>,
     nextn: Option<std::sync::Arc<nextn::NextnBlock>>,
+    /// Signed delta `rope_pos - pos_c` (`0` for 1D text/Gemma-4V; `(max_mrope_pos + 1) - seq_len`
+    /// after 3D M-RoPE multimodal prefill).
+    decode_rope_pos_delta: i64,
+    /// Optional runtime PEFT LoRA adapter set applied during prefill & whole-token decode.
+    lora: Option<Arc<LlmLoraSet>>,
+    lora_generation: u64,
 }
 
 impl QwenDecodeSession {
@@ -7534,7 +7868,29 @@ impl QwenDecodeSession {
             buffers_by_m,
             last_committed_token: None,
             nextn: None,
+            decode_rope_pos_delta: 0,
+            lora: None,
+            lora_generation: 0,
         })
+    }
+
+    /// Next autoregressive RoPE position ID (`max_mrope_pos + 1 + generated` after 3D M-RoPE
+    /// multimodal prefill, or `pos_c` for 1D text / Gemma-4V).
+    #[inline]
+    pub fn decode_pos_offset(&self) -> usize {
+        let pos_c = self.session.decode.pos_c;
+        if pos_c == 0 { 0 } else { (pos_c as i64 + self.decode_rope_pos_delta).max(0) as usize }
+    }
+    /// Attach a runtime [`LlmLoraSet`] to this session (applied during prefill & decode).
+    pub fn with_lora(mut self, lora: Arc<LlmLoraSet>) -> Self { self.set_lora(Some(lora)); self }
+    /// Replace or clear the active runtime [`LlmLoraSet`] (invalidating cached graph keys).
+    pub fn set_lora(&mut self, lora: Option<Arc<LlmLoraSet>>) {
+        self.lora = lora;
+        self.lora_generation = self.lora_generation.wrapping_add(1);
+    }
+    #[inline] pub fn lora(&self) -> Option<&Arc<LlmLoraSet>> { self.lora.as_ref() }
+    #[inline] fn effective_lora<'a>(&'a self, model: &'a QwenLmModel) -> Option<&'a LlmLoraSet> {
+        self.lora.as_deref().or(model.lora.as_deref()).filter(|l| !l.is_empty())
     }
 
     /// Attach or replace the constrained output [`GrammarState`] (e.g. right after prompt prefill).
@@ -7555,6 +7911,15 @@ impl QwenDecodeSession {
 
     /// Build the [`DecodeGraphKey`] for batch width `batch_m` (independent of `seq_len`!).
     pub fn graph_key_for(&self, ctx: &StepCtx, batch_m: usize) -> Result<DecodeGraphKey> {
+        self.graph_key_for_lora(ctx, batch_m, self.lora.as_deref().filter(|l| !l.is_empty()))
+    }
+
+    fn graph_key_for_lora(
+        &self,
+        ctx: &StepCtx,
+        batch_m: usize,
+        active_lora: Option<&LlmLoraSet>,
+    ) -> Result<DecodeGraphKey> {
         let bufs = self.buffers_by_m.get(&batch_m).ok_or_else(|| {
             Error::Config(format!(
                 "QwenDecodeSession: no preallocated buffers for batch_m={batch_m}"
@@ -7562,6 +7927,10 @@ impl QwenDecodeSession {
         })?;
         let mut va_fp = fnv_mix_u64(FNV_OFFSET, self.kv_cache.va_fingerprint());
         va_fp = fnv_mix_u64(va_fp, bufs.va_fingerprint());
+        if let Some(l) = active_lora {
+            va_fp = fnv_mix_u64(va_fp, self.lora_generation.max(1));
+            va_fp = fnv_mix_u64(va_fp, std::ptr::from_ref(l) as usize as u64);
+        }
         Ok(DecodeGraphKey {
             model_id: self.model_id,
             batch_m,
@@ -7610,7 +7979,37 @@ impl QwenDecodeSession {
         prompt_tokens: &[u32],
     ) -> Result<Vec<f32>> {
         let hp = weights.and_then(GgmlWeightBank::host_ple);
-        self.prefill_prompt_with_regime(ctx, model, weights, prompt_tokens, hp, None)
+        self.prefill_prompt_with_regime_and_vision(ctx, model, weights, prompt_tokens, hp, None, None)
+    }
+
+    /// Multimodal prefill accepting a pre-built [`VisionPrefillInjection`] (embed scatter, 3D
+    /// M-RoPE + 4th-axis modality tags, DeepStack, and `decode_pos_offset = max_mrope_pos + 1`).
+    pub fn prefill_with_vision(
+        &mut self, ctx: &StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
+        prompt_tokens: &[u32], vision: Option<&VisionPrefillInjection>,
+    ) -> Result<Vec<f32>> {
+        let hp = weights.and_then(GgmlWeightBank::host_ple);
+        self.prefill_prompt_with_regime_and_vision(ctx, model, weights, prompt_tokens, hp, None, vision)
+    }
+
+    /// End-to-end multimodal prefill encoding `images` through `model.gemma4_vision` or
+    /// `model.vision` and injecting them into `prompt_tokens`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill_multimodal(
+        &mut self, ctx: &StepCtx, model: &QwenLmModel, weights: Option<&GgmlWeightBank>,
+        prompt_tokens: &[u32], images: &[VisionRgbImage], image_token_id: u32,
+        video_token_id: Option<u32>, gemma4_max_soft_tokens: Option<usize>,
+    ) -> Result<Vec<f32>> {
+        if images.is_empty() { return self.prefill_prompt(ctx, model, weights, prompt_tokens); }
+        let inj = if let Some(ref g4) = model.gemma4_vision {
+            build_gemma4v_prefill_injection(prompt_tokens, image_token_id, g4.encode_images(ctx, images, gemma4_max_soft_tokens)?)?
+        } else if let Some(ref qv) = model.vision {
+            let prep = preprocess_still_images(images, qv.config())?;
+            build_vision_prefill_injection(prompt_tokens, Some(image_token_id), video_token_id, qv.encode_vision(ctx, &prep.patch_batch)?)?
+        } else {
+            return Err(Error::Unsupported("prefill_multimodal requires QwenVisionTower or Gemma4VisionTower on model".into()));
+        };
+        self.prefill_with_vision(ctx, model, weights, prompt_tokens, Some(&inj))
     }
 
     /// Variant of [`Self::prefill_prompt`] accepting explicit [`HostPleTable`] and/or
@@ -7623,7 +8022,23 @@ impl QwenDecodeSession {
         weights: Option<&GgmlWeightBank>,
         prompt_tokens: &[u32],
         host_ple: Option<&HostPleTable>,
+        streamed: Option<&mut StreamedExpertRuntime>,
+    ) -> Result<Vec<f32>> {
+        self.prefill_prompt_with_regime_and_vision(
+            ctx, model, weights, prompt_tokens, host_ple, streamed, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_prompt_with_regime_and_vision(
+        &mut self,
+        ctx: &StepCtx,
+        model: &QwenLmModel,
+        weights: Option<&GgmlWeightBank>,
+        prompt_tokens: &[u32],
+        host_ple: Option<&HostPleTable>,
         mut streamed: Option<&mut StreamedExpertRuntime>,
+        vision: Option<&VisionPrefillInjection>,
     ) -> Result<Vec<f32>> {
         if prompt_tokens.is_empty() {
             return Err(Error::Config("prefill_prompt requires at least 1 token".into()));
@@ -7631,10 +8046,20 @@ impl QwenDecodeSession {
         let saved_grammar = self.session.decode.grammar.take();
         let fwd_res = (|| -> Result<Vec<f32>> {
             let base_pos = self.session.decode.pos_c;
+            let base_rope_pos = self.decode_pos_offset();
+            let next_rope_pos = next_rope_pos_after_prefill(prompt_tokens.len(), base_rope_pos, vision)?;
+            let eff_lora = self.lora.clone();
+            let lora_ref = eff_lora
+                .as_deref()
+                .or(model.lora.as_deref())
+                .filter(|l| !l.is_empty());
             if self.can_run_pure_cuda_graph_decode(ctx, model, weights)?
                 && let Some(bank) = weights
             {
                 if base_pos != 0 && self.kv_cache.plan().layers.len() > model.config.num_hidden_layers {
+                    if vision.is_some() {
+                        return Err(Error::Unsupported("NextN append does not support multimodal vision injection".into()));
+                    }
                     return self.append_nextn(ctx, model, bank, prompt_tokens);
                 }
                 let nextn_head = self.nextn(model, bank)?;
@@ -7646,6 +8071,9 @@ impl QwenDecodeSession {
                     return Err(Error::Config("prefill exceeds KV capacity".into()));
                 }
                 if needs_incremental_prefill(&model.config, base_pos) {
+                    if vision.is_some() {
+                        return Err(Error::Unsupported("incremental CUDA prefill does not support multimodal vision injection".into()));
+                    }
                     // The bulk path attends only within the new chunk. Use the
                     // actual decode kernels for past KV, ring attention and QSA.
                     if host_ple.is_some() && !bank.has_host_ple() {
@@ -7656,7 +8084,10 @@ impl QwenDecodeSession {
                     }
                     for (offset, &token) in prompt_tokens.iter().enumerate() {
                         let pos = base_pos + offset;
-                        b1.upload_step_inputs(ctx, &[token], &[pos as i32])?;
+                        let rpos = base_rope_pos + offset;
+                        b1.upload_step_inputs_with_rope_and_kv_pos(
+                            ctx, &[token], &[rpos as i32], &[pos as i32], (pos + 1) as i32,
+                        )?;
                         if model.config.ple.is_some() {
                             let rows = self.session.decode.ple_window.hash_candidates(&[token]);
                             if let Some(hp) = host_ple.or_else(|| bank.host_ple()) {
@@ -7665,8 +8096,8 @@ impl QwenDecodeSession {
                                 b1.upload_ple_hash_rows(ctx, &rows)?;
                             }
                         }
-                        ctx.scope(|s| record_cuda_whole_token_decode_graph_inner(
-                            s, model, bank, &mut self.kv_cache, b1, streamed.as_deref_mut(), None
+                        ctx.scope(|s| record_cuda_whole_token_decode_graph_with_lora_inner(
+                            s, model, bank, &mut self.kv_cache, b1, streamed.as_deref_mut(), None, lora_ref,
                         ))?;
                         let pending = if offset + 1 == prompt_tokens.len() {
                             Some(ctx.to_host_f32(&b1.d_hidden)?)
@@ -7676,6 +8107,7 @@ impl QwenDecodeSession {
                         self.last_committed_token = Some(token);
                         self.kv_cache.set_seq_len_host_only(pos + 1)?;
                     }
+                    self.decode_rope_pos_delta = next_rope_pos as i64 - self.session.decode.pos_c as i64;
                     self.kv_cache.update_seq_len(ctx, self.session.decode.pos_c)?;
                     return ctx.to_host_f32(&b1.d_logits);
                 }
@@ -7696,6 +8128,8 @@ impl QwenDecodeSession {
                     host_ple.or_else(|| bank.host_ple()),
                     streamed,
                     nextn_head.as_deref(),
+                    vision,
+                    lora_ref,
                 )?;
                 let last_idx = prompt_tokens.len() - 1;
                 for (i, &tok) in prompt_tokens.iter().enumerate() {
@@ -7709,20 +8143,26 @@ impl QwenDecodeSession {
                         .step_undrafted_device_token(tok, pending_h)
                         .map_err(|e| Error::Runtime(format!("CUDA prefill commit failed: {e}")))?;
                 }
+                self.decode_rope_pos_delta = next_rope_pos as i64 - self.session.decode.pos_c as i64;
                 self.kv_cache
                     .update_seq_len(ctx, self.session.decode.pos_c)?;
                 self.last_committed_token = prompt_tokens.last().copied();
                 return Ok(last_logits);
             }
 
-            let fwd = forward_incremental_batch_with_regime(
-                ctx,
-                model,
-                &self.session.decode,
-                prompt_tokens,
-                host_ple,
-                streamed,
-            )?;
+            let fwd = ctx.scope(|s| {
+                forward_incremental_batch_inner(
+                    s,
+                    model,
+                    &self.session.decode,
+                    prompt_tokens,
+                    host_ple,
+                    streamed,
+                    base_rope_pos,
+                    vision,
+                    lora_ref,
+                )
+            })?;
             for (i, (&tok, out)) in prompt_tokens
                 .iter()
                 .zip(fwd.verify_outputs)
@@ -7745,6 +8185,7 @@ impl QwenDecodeSession {
                     .step_undrafted_token(tok, out)
                     .map_err(|e| Error::Runtime(format!("prefill commit failed: {e}")))?;
             }
+            self.decode_rope_pos_delta = next_rope_pos as i64 - self.session.decode.pos_c as i64;
             self.kv_cache
                 .update_seq_len(ctx, self.session.decode.pos_c)?;
             self.last_committed_token = prompt_tokens.last().copied();
@@ -7983,8 +8424,14 @@ impl QwenDecodeSession {
                 } else {
                     let mut accepted_plus_bonus = plan.effective_drafts[..accepted_drafts].to_vec();
                     accepted_plus_bonus.push(b_tok);
-                    let bonus_fwd =
-                        forward_incremental_batch(ctx, model, &self.session.decode, &accepted_plus_bonus)?;
+                    let rope_base = self.decode_pos_offset();
+                    let lora_ref = self.effective_lora(model);
+                    let bonus_fwd = ctx.scope(|s| {
+                        forward_incremental_batch_inner(
+                            s, model, &self.session.decode, &accepted_plus_bonus, None, None,
+                            rope_base, None, lora_ref,
+                        )
+                    })?;
                     next_logits = bonus_fwd.logits.into_iter().last().expect("bonus logits");
                     staged_outputs = bonus_fwd.verify_outputs;
                     let pad_template = draft_fwd
@@ -8140,7 +8587,9 @@ impl QwenDecodeSession {
         // `StepGraph` warmup, capture, and every replay observe identical `cursor_start == 0`!
         ctx.begin_step();
 
-        let positions: Vec<i32> = (0..m).map(|j| (base_pos + j) as i32).collect();
+        let rope_base = self.decode_pos_offset() + accepted_prefix.len();
+        let kv_positions: Vec<i32> = (0..m).map(|j| (base_pos + j) as i32).collect();
+        let rope_positions: Vec<i32> = (0..m).map(|j| (rope_base + j) as i32).collect();
         let pure_cuda = self.can_run_pure_cuda_graph_decode(ctx, model, weights)?;
         let new_seq_len = base_pos + m;
         if pure_cuda {
@@ -8148,12 +8597,19 @@ impl QwenDecodeSession {
         } else {
             self.kv_cache.update_seq_len(ctx, new_seq_len)?;
         }
-        let key = self.graph_key_for(ctx, m)?;
+        let eff_lora = self.lora.clone();
+        let lora_ref = eff_lora
+            .as_deref()
+            .or(model.lora.as_deref())
+            .filter(|l| !l.is_empty());
+        let key = self.graph_key_for_lora(ctx, m, lora_ref)?;
 
         let bufs = self.buffers_by_m.get_mut(&m).ok_or_else(|| {
             Error::Config(format!("QwenDecodeSession: missing DecodeGraphBuffers for m={m}"))
         })?;
-        bufs.upload_step_inputs_with_seq_len(ctx, tokens, &positions, new_seq_len as i32)?;
+        bufs.upload_step_inputs_with_rope_and_kv_pos(
+            ctx, tokens, &rope_positions, &kv_positions, new_seq_len as i32,
+        )?;
         if model.config.ple.is_some() {
             let hash_rows = self.session.decode.ple_window.hash_after(accepted_prefix, tokens);
             if let Some(hp) = weights.and_then(GgmlWeightBank::host_ple) {
@@ -8166,7 +8622,7 @@ impl QwenDecodeSession {
         if pure_cuda && let Some(bank) = weights {
             let kv = &mut self.kv_cache;
             let outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
-                record_cuda_whole_token_decode_graph(c, model, bank, kv, bufs)
+                record_cuda_whole_token_decode_graph_with_lora(c, model, bank, kv, bufs, lora_ref)
             })?;
             // The greedy path transfers M IDs instead of M full vocabularies.
             let vocab = model.config.vocab_size;
@@ -8203,8 +8659,8 @@ impl QwenDecodeSession {
             c.scope(|s| {
                 kv.refresh_kv_max_on_device(s, m)?;
                 if !s.is_capturing() {
-                    fwd_out = Some(forward_incremental_batch_with_regime(
-                        s, model, sm_ref, tokens, hp, None,
+                    fwd_out = Some(forward_incremental_batch_inner(
+                        s, model, sm_ref, tokens, hp, None, rope_base, None, lora_ref,
                     )?);
                 }
                 Ok(())
@@ -8212,14 +8668,11 @@ impl QwenDecodeSession {
         })?;
         let fwd = match fwd_out {
             Some(f) => f,
-            None => forward_incremental_batch_with_regime(
-                ctx,
-                model,
-                &self.session.decode,
-                tokens,
-                hp,
-                None,
-            )?,
+            None => ctx.scope(|s| {
+                forward_incremental_batch_inner(
+                    s, model, &self.session.decode, tokens, hp, None, rope_base, None, lora_ref,
+                )
+            })?,
         };
         Ok((outcome, GraphBatch {
             winners: None,
@@ -8271,15 +8724,22 @@ impl QwenDecodeSession {
         if pure_cuda && let Some(bank) = weights {
             ctx.begin_step();
             let new_seq_len = base_pos + 1;
+            let rope_pos = self.decode_pos_offset();
+            let eff_lora = self.lora.clone();
+            let lora_ref = eff_lora
+                .as_deref()
+                .or(model.lora.as_deref())
+                .filter(|l| !l.is_empty());
             self.kv_cache.set_seq_len_host_only(new_seq_len)?;
-            let key = self.graph_key_for(ctx, 1)?;
+            let key = self.graph_key_for_lora(ctx, 1, lora_ref)?;
             let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
                 Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
             })?;
-            // Single coalesced 24-byte H2D upload (`d_token_ids`, 4-axis `d_pos`, `d_seq_len`).
-            bufs.upload_step_inputs_with_seq_len(
+            // Single coalesced 28-byte H2D upload (`d_token_ids`, 4-axis `d_pos`, `d_kv_pos`, `d_seq_len`).
+            bufs.upload_step_inputs_with_rope_and_kv_pos(
                 ctx,
                 &[token],
+                &[rope_pos as i32],
                 &[base_pos as i32],
                 new_seq_len as i32,
             )?;
@@ -8294,7 +8754,7 @@ impl QwenDecodeSession {
             }
             let kv = &mut self.kv_cache;
             let graph_outcome = self.graph_cache.run_whole_token_graph(ctx, &key, |c| {
-                record_cuda_whole_token_decode_graph(c, model, bank, kv, bufs)
+                record_cuda_whole_token_decode_graph_with_lora(c, model, bank, kv, bufs, lora_ref)
             })?;
             // Copy ONLY the 4-byte winning token ID from device (`d_argmax_id`) instead of
             // `vocab_size * 4` bytes of FP32 logits!
@@ -8390,6 +8850,12 @@ impl QwenDecodeSession {
         token: u32,
     ) -> Result<DecodeStageProfile> {
         let base_pos = self.session.decode.pos_c;
+        let rope_pos = self.decode_pos_offset();
+        let lora_arc = self.lora.clone();
+        let eff_lora = lora_arc
+            .as_deref()
+            .or(model.lora.as_deref())
+            .filter(|l| !l.is_empty());
         if base_pos >= self.kv_cache.kv_capacity() {
             return Err(Error::Config("no spare KV position for profiling".into()));
         }
@@ -8398,9 +8864,10 @@ impl QwenDecodeSession {
         let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
             Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
         })?;
-        bufs.upload_step_inputs_with_seq_len(
+        bufs.upload_step_inputs_with_rope_and_kv_pos(
             ctx,
             &[token],
+            &[rope_pos as i32],
             &[base_pos.min(self.kv_cache.kv_capacity().saturating_sub(1)) as i32],
             new_seq_len as i32,
         )?;
@@ -8427,7 +8894,16 @@ impl QwenDecodeSession {
             return Err(Error::Unsupported("profile requires spare ring capacity".into()));
         }
         bufs.backup_gdn_states(ctx)?;
-        let result = record_cuda_whole_token_decode_graph_inner(ctx, model, bank, kv, bufs, None, Some(&mut prof));
+        let result = record_cuda_whole_token_decode_graph_with_lora_inner(
+            ctx,
+            model,
+            bank,
+            kv,
+            bufs,
+            None,
+            Some(&mut prof),
+            eff_lora,
+        );
         bufs.restore_gdn_states(ctx)?;
         result?;
         prof.total_us = prof.embed_kv_max_us
@@ -8607,13 +9083,20 @@ impl QwenDecodeSession {
         if pure_cuda && let Some(bank) = weights {
             ctx.begin_step();
             let new_seq_len = base_pos + 1;
+            let rope_pos = self.decode_pos_offset();
+            let eff_lora = self.lora.clone();
+            let lora_ref = eff_lora
+                .as_deref()
+                .or(model.lora.as_deref())
+                .filter(|l| !l.is_empty());
             self.kv_cache.set_seq_len_host_only(new_seq_len)?;
             let bufs = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
                 Error::Config("QwenDecodeSession: missing DecodeGraphBuffers for m=1".into())
             })?;
-            bufs.upload_step_inputs_with_seq_len(
+            bufs.upload_step_inputs_with_rope_and_kv_pos(
                 ctx,
                 &[token],
+                &[rope_pos as i32],
                 &[base_pos as i32],
                 new_seq_len as i32,
             )?;
@@ -8627,7 +9110,7 @@ impl QwenDecodeSession {
                 }
             }
             let kv = &mut self.kv_cache;
-            record_cuda_whole_token_decode_graph_inner(
+            record_cuda_whole_token_decode_graph_with_lora_inner(
                 ctx,
                 model,
                 bank,
@@ -8635,6 +9118,7 @@ impl QwenDecodeSession {
                 bufs,
                 Some(streamed),
                 None,
+                lora_ref,
             )?;
             let next_logits = ctx.to_host_f32(&bufs.d_logits)?;
             self.session
@@ -8661,14 +9145,14 @@ impl QwenDecodeSession {
         }
 
         let hp = weights.and_then(GgmlWeightBank::host_ple);
-        let fwd = forward_incremental_batch_with_regime(
-            ctx,
-            model,
-            &self.session.decode,
-            &[token],
-            hp,
-            Some(streamed),
-        )?;
+        let rope_base = self.decode_pos_offset();
+        let lora_ref = self.effective_lora(model);
+        let fwd = ctx.scope(|s| {
+            forward_incremental_batch_inner(
+                s, model, &self.session.decode, &[token], hp, Some(streamed), rope_base, None,
+                lora_ref,
+            )
+        })?;
         let out0 = fwd.verify_outputs.into_iter().next().expect("m=1 output");
         let next_logits = fwd.logits.into_iter().next().expect("m=1 logits");
         let n_slots = self.kv_cache.plan().slots.len();
@@ -9193,6 +9677,9 @@ impl QwenDecodeSession {
         }
         self.engine.sync_compute()?;
         self.session.decode = candidate;
+        if snapshot.pos_c == 0 {
+            self.decode_rope_pos_delta = 0;
+        }
         self.last_committed_token = snapshot.committed_tokens.last().copied();
         Ok(())
     }
@@ -9489,5 +9976,240 @@ mod pr_l4_tests {
         let g4_bufs = DecodeGraphBuffers::allocate(&ctx, &g4, &KvCachePlan::from_config(&g4, KvDType::F16, 128, 1, 1).unwrap(), 1).unwrap();
         assert!(g4_bufs.d_neg_one.is_some());
         assert_eq!(ctx.to_host_f32(&g4_bufs.d_proportional_rope_freqs[&(16, 4)]).unwrap(), vec![1.0, 1.0, 1e30, 1e30, 1e30, 1e30, 1e30, 1e30]);
+    }
+
+    #[test]
+    fn pr_l5b_vision_prefill_deepstack_mrope_modality_and_decode_offset() {
+        use crate::lora::LlmLoraSet;
+        use crate::vision::{VisionEncodeOutput, build_vision_prefill_injection};
+        use strassen::{QuantLane, SmArch};
+        use strassen::engine::Engine;
+        use strassen::weights::WeightLoader;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        let cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3Vl);
+        let d = cfg.hidden_size;
+        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 101);
+        let model = loader.pinned_group("pr_l5b_vl", |g| QwenLmModel::load(cfg.clone(), g)).unwrap().into_inner();
+        let bank = GgmlWeightBank::new();
+
+        // 7-token prompt with a 2x2 merged image grid `(1, 2, 2)` at indices [2, 3, 4, 5]:
+        // text 0,1 -> (0,0,0), (1,1,1); grid (1,2,2) at cur=2 -> max=3, span=2 -> next=4; text 6 -> (4,4,4).
+        // Therefore max_mrope_pos + 1 = 5 < seq_len = 7!
+        let tokens = [1u32, 2, 55, 55, 55, 55, 3];
+        let vis_vals: Vec<f32> = (0..4 * d).map(|i| 0.25 + (i as f32) * 0.01).collect();
+        let ds0_vals: Vec<f32> = (0..4 * d).map(|i| 0.50 - (i as f32) * 0.005).collect();
+        let vis_t = ctx.from_host_f32_as_bf16(&vis_vals, [4, d]).unwrap();
+        let ds0_t = ctx.from_host_f32_as_bf16(&ds0_vals, [4, d]).unwrap();
+        let inj_no_ds = build_vision_prefill_injection(
+            &tokens, Some(55), None,
+            VisionEncodeOutput { visual_embeds: vis_t.clone(), deepstack_features: vec![], merged_grids: vec![(1, 2, 2)] },
+        ).unwrap();
+        let inj_ds = build_vision_prefill_injection(
+            &tokens, Some(55), None,
+            VisionEncodeOutput { visual_embeds: vis_t, deepstack_features: vec![ds0_t.clone()], merged_grids: vec![(1, 2, 2)] },
+        ).unwrap();
+
+        // Check 4-axis M-RoPE + MiniMax-H3 modality tags (`0` = text, `1` = visual).
+        let pos4 = build_mrope_pos_4d_i32(tokens.len(), 0, Some(&inj_ds)).unwrap();
+        assert_eq!(&pos4[0..7], &[0, 1, 2, 2, 2, 2, 4]);
+        assert_eq!(&pos4[7..14], &[0, 1, 2, 2, 3, 3, 4]);
+        assert_eq!(&pos4[14..21], &[0, 1, 2, 3, 2, 3, 4]);
+        assert_eq!(&pos4[21..28], &[0, 0, 1, 1, 1, 1, 0]);
+
+        // (a) Embedding scatter overwrites `image_pad_indices` ONLY.
+        let emb_spec = PrefillExtractSpec { extract_embedding: true, extract_layers: vec![], early_exit_layer: Some(0), ..PrefillExtractSpec::default() };
+        let (mut cap_txt, mut cap_vis) = (LayerCapture::new(&emb_spec, model.layers.len()).unwrap(), LayerCapture::new(&emb_spec, model.layers.len()).unwrap());
+        prefill_selected_cuda_with_vision_and_lora(&ctx, &model, &bank, &tokens, None, None, &mut cap_txt).unwrap();
+        prefill_selected_cuda_with_vision_and_lora(&ctx, &model, &bank, &tokens, Some(&inj_no_ds), None, &mut cap_vis).unwrap();
+        let e_txt = ctx.to_host_f32(&cap_txt.into_layers()[0]).unwrap();
+        let e_vis = ctx.to_host_f32(&cap_vis.into_layers()[0]).unwrap();
+        let vis_bf16 = ctx.to_host_f32(&inj_no_ds.visual_embeds).unwrap();
+        for t in 0..tokens.len() {
+            let row_txt = &e_txt[t * d..(t + 1) * d];
+            let row_vis = &e_vis[t * d..(t + 1) * d];
+            if (2..=5).contains(&t) {
+                let expected = &vis_bf16[(t - 2) * d..(t - 1) * d];
+                assert!(row_vis.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-5));
+            } else {
+                assert_eq!(row_vis, row_txt, "non-visual row {t} must remain unchanged");
+            }
+        }
+
+        // (b) DeepStack modifies layer 0 output ONLY at `image_pad_indices` by exact `+ds0`.
+        let n_layers = model.layers.len();
+        let out_no_ds = prefill_hidden_states_cuda_with_vision_and_lora(&ctx, &model, &bank, &tokens, n_layers, Some(&inj_no_ds), None).unwrap();
+        let out_ds = prefill_hidden_states_cuda_with_vision_and_lora(&ctx, &model, &bank, &tokens, n_layers, Some(&inj_ds), None).unwrap();
+        let l0_no = ctx.to_host_f32(&out_no_ds[0]).unwrap();
+        let l0_ds = ctx.to_host_f32(&out_ds[0]).unwrap();
+        let ds0_bf16 = ctx.to_host_f32(&ds0_t).unwrap();
+        for t in 0..tokens.len() {
+            for c in 0..d {
+                let diff = l0_ds[t * d + c] - l0_no[t * d + c];
+                if (2..=5).contains(&t) {
+                    assert!((diff - ds0_bf16[(t - 2) * d + c]).abs() < 2e-2, "deepstack delta mismatch at ({t},{c})");
+                } else {
+                    assert_eq!(diff, 0.0, "deepstack leaked into non-visual row {t}");
+                }
+            }
+        }
+        // `QwenLmModel::forward_prefill_with_vision` matches `prefill_hidden_states_cuda_with_vision_and_lora`.
+        let m_out = ctx.to_host_f32(&model.forward_prefill_with_vision(&ctx, &tokens, Some(&inj_ds)).unwrap()).unwrap();
+        let c_out = ctx.to_host_f32(out_ds.last().unwrap()).unwrap();
+        let mc_err = m_out.iter().zip(&c_out).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(mc_err < 1e-2, "model vs cuda prefill max_diff={mc_err}");
+
+        // (c) `QwenDecodeSession::prefill_with_vision` advances `decode_pos_offset` to `max_mrope_pos + 1 = 5` (NOT 7!).
+        let mut sess = QwenDecodeSession::new(
+            &ctx, &model, "vl", 42, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false,
+        ).unwrap();
+        sess.prefill_with_vision(&ctx, &model, Some(&bank), &tokens, Some(&inj_ds)).unwrap();
+        assert_eq!(sess.session.decode.pos_c, 7);
+        assert_eq!(sess.decode_pos_offset(), 5);
+
+        let snap = sess.session.decode.clone();
+        let mut force_tok4 = vec![0.0f32; cfg.vocab_size];
+        force_tok4[4] = 100.0;
+        let (sum, dec_logits) = sess.step_from_logits(
+            &mut ctx, &model, Some(&bank), &force_tok4, SamplingParams::greedy(), None, None,
+        ).unwrap();
+        assert_eq!(sum.committed_tokens, vec![4]);
+        assert_eq!(sess.session.decode.pos_c, 8);
+        assert_eq!(sess.decode_pos_offset(), 6);
+
+        let ref_right = forward_incremental_batch_inner(
+            &ctx, &model, &snap, &[4], None, None, 5, None, None::<&LlmLoraSet>,
+        ).unwrap();
+        let ref_wrong = forward_incremental_batch_inner(
+            &ctx, &model, &snap, &[4], None, None, 7, None, None::<&LlmLoraSet>,
+        ).unwrap();
+        let err_right = dec_logits.iter().zip(&ref_right.logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        let err_wrong = dec_logits.iter().zip(&ref_wrong.logits[0]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(err_right < 1e-5, "decode step did not use RoPE pos 5 (err={err_right})");
+        assert!(err_wrong > 1e-3, "decode step unexpectedly matched wrong RoPE pos 7 (err={err_wrong})");
+    }
+
+    #[test]
+    fn pr_l5b_lora_exact_parity_all_seven_targets_and_zero_overhead() {
+        use crate::lora::{LlmLoraAdapter, LlmLoraSet};
+        use strassen::SmArch;
+        use strassen::engine::Engine;
+        use strassen::weights::WeightLoader;
+
+        let engine = Engine::cpu(SmArch::Sm120);
+        let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
+        let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Qwen3);
+        cfg.num_hidden_layers = 1;
+        cfg.layer_attention.truncate(1);
+        cfg.layer_ffn.truncate(1);
+        let (d, q_out, kv_out, inter, vocab) = (
+            cfg.hidden_size, cfg.num_attention_heads * cfg.head_dim,
+            cfg.num_key_value_heads * cfg.head_dim, cfg.intermediate_size, cfg.vocab_size,
+        );
+
+        let det = |seed: usize, n: usize, scale: f32| -> Vec<f32> {
+            (0..n).map(|i| ((((i.wrapping_mul(37).wrapping_add(seed * 131)) % 97) as f32) / 48.5 - 1.0) * scale).collect()
+        };
+        let specs: [(&str, &str, usize, usize); 7] = [
+            ("model.layers.0.self_attn.q_proj", "model.layers.0.self_attn.q_proj.weight", q_out, d),
+            ("model.layers.0.self_attn.k_proj", "model.layers.0.self_attn.k_proj.weight", kv_out, d),
+            ("model.layers.0.self_attn.v_proj", "model.layers.0.self_attn.v_proj.weight", kv_out, d),
+            ("model.layers.0.self_attn.o_proj", "model.layers.0.self_attn.o_proj.weight", d, q_out),
+            ("model.layers.0.mlp.gate_proj", "model.layers.0.mlp.gate_proj.weight", inter, d),
+            ("model.layers.0.mlp.up_proj", "model.layers.0.mlp.up_proj.weight", inter, d),
+            ("model.layers.0.mlp.down_proj", "model.layers.0.mlp.down_proj.weight", d, inter),
+        ];
+
+        let (mut base_map, mut merged_map) = (BTreeMap::new(), BTreeMap::new());
+        let mut add_both = |k: &str, v: Vec<f32>, s: Vec<usize>| {
+            let t = ctx.from_host_f32(&v, s).unwrap();
+            base_map.insert(k.to_owned(), t.clone());
+            merged_map.insert(k.to_owned(), t);
+        };
+        add_both("model.embed_tokens.weight", det(1, vocab * d, 0.3), vec![vocab, d]);
+        add_both("lm_head.weight", det(2, vocab * d, 0.3), vec![vocab, d]);
+        add_both("model.norm.weight", vec![1.0; d], vec![d]);
+        add_both("model.layers.0.input_layernorm.weight", vec![1.0; d], vec![d]);
+        add_both("model.layers.0.post_attention_layernorm.weight", vec![1.0; d], vec![d]);
+        add_both("model.layers.0.self_attn.q_norm.weight", vec![1.0; cfg.head_dim], vec![cfg.head_dim]);
+        add_both("model.layers.0.self_attn.k_norm.weight", vec![1.0; cfg.head_dim], vec![cfg.head_dim]);
+
+        let (rank, alpha, strength) = (2usize, 6.0f32, 0.75f32);
+        let eff_scale = strength * (alpha / rank as f32);
+        let (mut st_hdr, mut st_data) = (serde_json::Map::new(), Vec::<u8>::new());
+        let mut push_st = |k: String, shape: Vec<usize>, vals: &[f32]| {
+            let s = st_data.len();
+            for &v in vals { st_data.extend_from_slice(&v.to_le_bytes()); }
+            st_hdr.insert(k, serde_json::json!({ "dtype": "F32", "shape": shape, "data_offsets": [s, st_data.len()] }));
+        };
+        for (idx, &(stem, hf_k, out_f, in_f)) in specs.iter().enumerate() {
+            let w_base = det(10 + idx * 3, out_f * in_f, 0.2);
+            let a = det(11 + idx * 3, rank * in_f, 0.25);
+            let b = det(12 + idx * 3, out_f * rank, 0.25);
+            let mut w_merged = w_base.clone();
+            for o in 0..out_f {
+                for i in 0..in_f {
+                    let mut delta = 0.0f32;
+                    for r in 0..rank { delta += b[o * rank + r] * a[r * in_f + i]; }
+                    w_merged[o * in_f + i] += eff_scale * delta;
+                }
+            }
+            base_map.insert(hf_k.into(), ctx.from_host_f32(&w_base, [out_f, in_f]).unwrap());
+            merged_map.insert(hf_k.into(), ctx.from_host_f32(&w_merged, [out_f, in_f]).unwrap());
+            push_st(format!("base_model.model.{stem}.lora_A.weight"), vec![rank, in_f], &a);
+            push_st(format!("base_model.model.{stem}.lora_B.weight"), vec![out_f, rank], &b);
+        }
+        let hb = serde_json::to_vec(&st_hdr).unwrap();
+        let mut st_bytes = (hb.len() as u64).to_le_bytes().to_vec();
+        st_bytes.extend_from_slice(&hb);
+        st_bytes.extend_from_slice(&st_data);
+
+        let model_base = QwenLmModel::load(cfg.clone(), &WeightLoader::from_persistent_tensors(base_map)).unwrap();
+        let model_merged = QwenLmModel::load(cfg, &WeightLoader::from_persistent_tensors(merged_map)).unwrap();
+        let lora = Arc::new(LlmLoraSet::new().with_adapter(
+            LlmLoraAdapter::from_safetensors_bytes(&ctx, "test_peft", &st_bytes, Some(alpha), false, strength).unwrap(),
+        ));
+        let lora_zero = Arc::new(LlmLoraSet::new().with_adapter(
+            LlmLoraAdapter::from_safetensors_bytes(&ctx, "zero_peft", &st_bytes, Some(alpha), false, 0.0).unwrap(),
+        ));
+        let bank = GgmlWeightBank::new();
+        let tokens = [3u32, 7, 11, 5];
+
+        // 1. `QwenLmModel::forward_prefill_with_vision_and_lora` & `prefill_hidden_states_cuda_with_vision_and_lora`.
+        let h_base = ctx.to_host_f32(&model_base.forward_prefill_with_vision(&ctx, &tokens, None).unwrap()).unwrap();
+        let h_merged = ctx.to_host_f32(&model_merged.forward_prefill_with_vision(&ctx, &tokens, None).unwrap()).unwrap();
+        let h_lora = ctx.to_host_f32(&model_base.forward_prefill_with_vision_and_lora(&ctx, &tokens, None, Some(&lora)).unwrap()).unwrap();
+        let h_zero = ctx.to_host_f32(&model_base.forward_prefill_with_vision_and_lora(&ctx, &tokens, None, Some(&lora_zero)).unwrap()).unwrap();
+        let h_cuda_lora = ctx.to_host_f32(&prefill_hidden_states_cuda_with_vision_and_lora(&ctx, &model_base, &bank, &tokens, 1, None, Some(&lora)).unwrap()[0]).unwrap();
+        let max_diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(max_diff(&h_base, &h_merged) > 1e-2, "LoRA delta should materially change outputs");
+        assert!(max_diff(&h_lora, &h_merged) < 1e-4, "model.rs LoRA != manual W + scale*B@A");
+        assert!(max_diff(&h_cuda_lora, &h_merged) < 1e-4, "cuda prefill LoRA != manual W + scale*B@A");
+        assert_eq!(max_diff(&h_zero, &h_base), 0.0, "strength=0.0 LoRA must have exact 0.0 diff");
+
+        // 2. `QwenDecodeSession` prefill + decode step parity + `DecodeGraphKey` discrimination.
+        let mut s_base = QwenDecodeSession::new(&ctx, &model_base, "b", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
+        let mut s_lora = QwenDecodeSession::new(&ctx, &model_base, "l", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
+        let mut s_merged = QwenDecodeSession::new(&ctx, &model_merged, "m", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
+        let key_none = s_lora.graph_key_for(&ctx, 1).unwrap();
+        s_lora.set_lora(Some(Arc::clone(&lora)));
+        let key_active = s_lora.graph_key_for(&ctx, 1).unwrap();
+        assert_ne!(key_none, key_active, "attaching LoRA must change DecodeGraphKey");
+
+        let p_lora = s_lora.prefill_prompt(&ctx, &model_base, Some(&bank), &tokens).unwrap();
+        let p_merged = s_merged.prefill_prompt(&ctx, &model_merged, Some(&bank), &tokens).unwrap();
+        assert!(max_diff(&p_lora, &p_merged) < 1e-4, "session prefill LoRA mismatch");
+        let mut force_tok9 = vec![0.0f32; vocab];
+        force_tok9[9] = 100.0;
+        let (_, d_lora) = s_lora.step_from_logits(&mut ctx, &model_base, Some(&bank), &force_tok9, SamplingParams::greedy(), None, None).unwrap();
+        let (_, d_merged) = s_merged.step_from_logits(&mut ctx, &model_merged, Some(&bank), &force_tok9, SamplingParams::greedy(), None, None).unwrap();
+        assert!(max_diff(&d_lora, &d_merged) < 1e-4, "session decode LoRA mismatch");
+
+        s_base.set_lora(Some(lora_zero));
+        let p_zero = s_base.prefill_prompt(&ctx, &model_base, Some(&bank), &tokens).unwrap();
+        let mut s_plain = QwenDecodeSession::new(&ctx, &model_base, "p", 1, DecodeStepMode::SingleStepOverlap, KvDType::F16, 32, None, false).unwrap();
+        let p_plain = s_plain.prefill_prompt(&ctx, &model_base, Some(&bank), &tokens).unwrap();
+        assert_eq!(max_diff(&p_zero, &p_plain), 0.0, "session strength=0.0 must have exact 0.0 diff");
     }
 }

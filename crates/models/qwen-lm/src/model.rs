@@ -10,12 +10,14 @@
 #[path = "gemma4_ple.rs"]
 pub mod gemma4_ple;
 
+use std::sync::Arc;
+
 use strassen::ctx::StepCtx;
 use strassen::nn::{
     AttnSpec, Attention, Linear, RMSNorm, RopeLayout, UlyssesMode, UnaryOp, add_in_place,
     broadcast_channel_add_in_place, contiguous, copy_into, embedding_lookup, gelu_tanh,
-    moe_combine_scatter_add, moe_gather_rows, moe_route_topk, mul, scale_in_place, sigmoid_mul,
-    swiglu_split, to_dtype, unary,
+    moe_combine_scatter_add, moe_gather_rows, moe_route_topk, mul, scale_in_place,
+    scatter_rows_in_place, sigmoid_mul, swiglu_split, to_dtype, unary,
 };
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{WeightLoader, WeightTensor};
@@ -23,10 +25,12 @@ use strassen::{Error, Result};
 
 use crate::config::{LayerAttentionKind, LayerFfnKind, PleConfig, QwenArch, QwenLmConfig};
 use crate::gdn::{GatedDeltaNetLayer, GdnSpec};
+use crate::lora::LlmLoraSet;
 use crate::model::gemma4_ple::{Gemma4PleGlobal, Gemma4PleLayer};
 use crate::rope::build_layer_rope_table_with_layout;
 use crate::state_machine::ple_ngram_hash;
-use crate::vision::QwenVisionTower;
+use crate::vision::gemma4v::Gemma4VisionTower;
+use crate::vision::{QwenVisionTower, VisionPrefillInjection};
 
 /// Standard or output-gated causal GQA attention layer weights.
 #[derive(Debug, Clone)]
@@ -144,9 +148,13 @@ pub struct QwenLmModel {
     pub final_norm: RMSNorm,
     pub lm_head: Option<Linear>,
     pub vision: Option<QwenVisionTower>,
+    /// Optional Gemma-4V native vision encoder tower (loaded lazily on demand, never eagerly on text-only prompts).
+    pub gemma4_vision: Option<Gemma4VisionTower>,
     pub ple_table: Option<WeightTensor>,
     /// Optional Gemma-4 E2B Per-Layer Input global embedding/projection/norm weights.
     pub gemma4_ple: Option<Gemma4PleGlobal>,
+    /// Optional runtime PEFT LoRA adapter set applied across projections with zero overhead when `None`.
+    pub lora: Option<Arc<LlmLoraSet>>,
 }
 
 fn load_rms_norm(
@@ -576,9 +584,42 @@ impl QwenLmModel {
             final_norm,
             lm_head,
             vision,
+            gemma4_vision: None,
             ple_table,
             gemma4_ple,
+            lora: None,
         })
+    }
+
+    /// Attach a native [`Gemma4VisionTower`] for Gemma-4V multimodal prefill.
+    pub fn with_gemma4_vision(mut self, tower: Gemma4VisionTower) -> Self { self.gemma4_vision = Some(tower); self }
+    /// Attach a runtime [`LlmLoraSet`] (zero overhead when `None` or empty).
+    pub fn with_lora(mut self, lora: Arc<LlmLoraSet>) -> Self { self.lora = Some(lora); self }
+    /// Replace or clear the runtime [`LlmLoraSet`].
+    pub fn set_lora(&mut self, lora: Option<Arc<LlmLoraSet>>) { self.lora = lora; }
+
+    /// Full-model prefill with optional multimodal [`VisionPrefillInjection`] (embedding scatter,
+    /// 3D M-RoPE, DeepStack residual injection) and optional runtime [`LlmLoraSet`] deltas.
+    pub fn forward_prefill_with_vision(&self, ctx: &StepCtx, token_ids: &[u32], vision: Option<&VisionPrefillInjection>) -> Result<Tensor> {
+        self.forward_prefill_with_vision_and_lora(ctx, token_ids, vision, None)
+    }
+
+    pub fn forward_prefill_with_vision_and_lora(
+        &self, ctx: &StepCtx, token_ids: &[u32], vision: Option<&VisionPrefillInjection>, lora: Option<&LlmLoraSet>,
+    ) -> Result<Tensor> {
+        if token_ids.is_empty() { return Err(Error::Config("forward_prefill_with_vision requires >= 1 token".into())); }
+        let mut h = self.embed_tokens_forward(ctx, token_ids)?;
+        if let Some(vis) = vision { inject_vision_embeds_in_place(ctx, &mut h, vis)?; }
+        let eff_lora = lora.or(self.lora.as_deref()).filter(|l| !l.is_empty());
+        let positions_3d = vision.and_then(|v| v.mrope_positions.as_ref());
+        let mut shared_kv = vec![None; self.layers.len()];
+        for (i, layer) in self.layers.iter().enumerate() {
+            self.forward_layer_prefill_with_lora(ctx, layer, &mut h, token_ids, positions_3d, &mut shared_kv, eff_lora)?;
+            if let Some(vis) = vision && let Some(ds) = vis.deepstack_features.get(i) {
+                inject_deepstack_in_place(ctx, &mut h, &vis.image_pad_indices, ds)?;
+            }
+        }
+        Ok(h)
     }
 
     /// Project post-final-norm hidden states `[M, hidden_size]` into vocabulary logits
@@ -591,6 +632,9 @@ impl QwenLmModel {
             let emb_f32 = to_dtype(ctx, self.embed_tokens.as_tensor(), DType::F32)?;
             strassen::nn::bmm_nt_f32(ctx, &h_f32, &emb_f32)?
         };
+        if let Some(l) = self.lora.as_deref().filter(|l| !l.is_empty()) {
+            l.apply_delta(ctx, "output", h_final_2d, &mut logits)?;
+        }
         if let Some(softcap) = self.config.final_logit_softcapping {
             apply_logit_softcapping(ctx, &mut logits, softcap, None)?;
         }
@@ -612,6 +656,17 @@ impl QwenLmModel {
     /// in-place and caching K/V into `shared_kv_cache` for Gemma4 shared-KV consumers.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_layer_prefill(
+        &self, ctx: &StepCtx, layer: &QwenDecoderLayer, h: &mut Tensor, token_ids: &[u32],
+        positions_3d: Option<&[Vec<i64>; 3]>, shared_kv_cache: &mut [Option<(Tensor, Tensor)>],
+    ) -> Result<()> {
+        self.forward_layer_prefill_with_lora(
+            ctx, layer, h, token_ids, positions_3d, shared_kv_cache,
+            self.lora.as_deref().filter(|l| !l.is_empty()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_layer_prefill_with_lora(
         &self,
         ctx: &StepCtx,
         layer: &QwenDecoderLayer,
@@ -619,6 +674,7 @@ impl QwenLmModel {
         token_ids: &[u32],
         positions_3d: Option<&[Vec<i64>; 3]>,
         shared_kv_cache: &mut [Option<(Tensor, Tensor)>],
+        lora: Option<&LlmLoraSet>,
     ) -> Result<()> {
         let seq_len = h.dim(1)?;
         let hidden = self.config.hidden_size;
@@ -634,6 +690,7 @@ impl QwenLmModel {
                 positions_3d,
                 shared_kv_cache,
                 None,
+                lora,
             )?,
             DecoderAttention::GatedDeltaNet(gdn) => {
                 gdn.forward_prefill_chunked(ctx, &x_norm, self.config.gdn_chunk_size)?
@@ -648,6 +705,7 @@ impl QwenLmModel {
                     positions_3d,
                     shared_kv_cache,
                     Some(&qsa_bias),
+                    lora,
                 )?
             }
         };
@@ -670,7 +728,9 @@ impl QwenLmModel {
         // 3. Post-attention / pre-FFN RMSNorm + Dense SwiGLU / GeGLU / MoE SwiGLU.
         let x_ffn = rms_norm_match_weight_dtype(ctx, &layer.post_attention_layernorm, h)?;
         let ffn_out = match &layer.ffn {
-            DecoderFfn::Dense(dense) => forward_dense_mlp(ctx, dense, &x_ffn, seq_len, hidden)?,
+            DecoderFfn::Dense(dense) => {
+                forward_dense_mlp(ctx, layer.layer_idx, dense, &x_ffn, seq_len, hidden, lora)?
+            }
             DecoderFfn::Moe(moe) => forward_moe_mlp(ctx, moe, &x_ffn, seq_len, hidden)?,
         };
 
@@ -718,22 +778,23 @@ impl QwenLmModel {
         positions_3d: Option<&[Vec<i64>; 3]>,
         shared_kv_cache: &mut [Option<(Tensor, Tensor)>],
         extra_row_bias: Option<&Tensor>,
+        lora: Option<&LlmLoraSet>,
     ) -> Result<Tensor> {
         let seq_len = x_norm.dim(1)?;
         let hidden = self.config.hidden_size;
         let x_2d = x_norm.view([seq_len, hidden])?;
 
         // 1. Q projection (plus optional output gate split for Qwen3.5 / Qwen4).
+        let mut q_lin = linear_forward_match_weight_dtype(ctx, &full.q_proj, &x_2d)?;
+        apply_layer_lora(ctx, lora, layer_idx, "attn_q", &x_2d, &mut q_lin)?;
         let (mut q, attn_gate) = if full.output_gated {
-            let qg = linear_forward_match_weight_dtype(ctx, &full.q_proj, &x_2d)?;
-            let qg_3d = qg.view([seq_len, full.num_heads, full.head_dim * 2])?;
+            let qg_3d = q_lin.view([seq_len, full.num_heads, full.head_dim * 2])?;
             let q_only = contiguous(ctx, &qg_3d.narrow(2, 0, full.head_dim)?)?
                 .view([1, seq_len, full.num_heads, full.head_dim])?;
             let gate = contiguous(ctx, &qg_3d.narrow(2, full.head_dim, full.head_dim)?)?
                 .view([1, seq_len, full.num_heads * full.head_dim])?;
             (q_only, Some(gate))
         } else {
-            let q_lin = linear_forward_match_weight_dtype(ctx, &full.q_proj, &x_2d)?;
             (
                 q_lin.view([1, seq_len, full.num_heads, full.head_dim])?,
                 None,
@@ -796,7 +857,8 @@ impl QwenLmModel {
                 .k_proj
                 .as_ref()
                 .ok_or_else(|| Error::Config(format!("layer {layer_idx} missing k_proj")))?;
-            let k_raw = linear_forward_match_weight_dtype(ctx, k_proj, &x_2d)?;
+            let mut k_raw = linear_forward_match_weight_dtype(ctx, k_proj, &x_2d)?;
+            apply_layer_lora(ctx, lora, layer_idx, "attn_k", &x_2d, &mut k_raw)?;
             let mut k = k_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?;
             let mut v = if full.k_eq_v || full.v_proj.is_none() {
                 if full.v_norm.is_some() {
@@ -808,8 +870,9 @@ impl QwenLmModel {
                 }
             } else {
                 let v_proj = full.v_proj.as_ref().expect("checked above");
-                linear_forward_match_weight_dtype(ctx, v_proj, &x_2d)?
-                    .view([1, seq_len, full.num_kv_heads, full.head_dim])?
+                let mut v_raw = linear_forward_match_weight_dtype(ctx, v_proj, &x_2d)?;
+                apply_layer_lora(ctx, lora, layer_idx, "attn_v", &x_2d, &mut v_raw)?;
+                v_raw.view([1, seq_len, full.num_kv_heads, full.head_dim])?
             };
             if let Some(ref vn) = full.v_norm {
                 v = rms_norm_match_weight_dtype(ctx, vn, &v)?;
@@ -883,28 +946,96 @@ impl QwenLmModel {
             attn_flat = sigmoid_mul(ctx, &attn_flat, gate)?;
         }
         let attn_2d = attn_flat.view([seq_len, full.num_heads * full.head_dim])?;
-        let out_2d = linear_forward_match_weight_dtype(ctx, &full.o_proj, &attn_2d)?;
+        let mut out_2d = linear_forward_match_weight_dtype(ctx, &full.o_proj, &attn_2d)?;
+        apply_layer_lora(ctx, lora, layer_idx, "attn_output", &attn_2d, &mut out_2d)?;
         out_2d.view([1, seq_len, hidden])
     }
 }
 
+#[inline]
+pub(crate) fn apply_layer_lora(
+    ctx: &StepCtx, lora: Option<&LlmLoraSet>, layer_idx: usize, suffix: &str, x: &Tensor, out: &mut Tensor,
+) -> Result<()> {
+    if let Some(l) = lora { l.apply_delta(ctx, &format!("blk.{layer_idx}.{suffix}"), x, out)?; }
+    Ok(())
+}
+
+/// Replace `vis.image_pad_indices` rows of `[1, seq_len, hidden]` token embeddings `h` in-place.
+pub(crate) fn inject_vision_embeds_in_place(ctx: &StepCtx, h: &mut Tensor, vis: &VisionPrefillInjection) -> Result<()> {
+    let (seq_len, hidden) = (h.dim(1)?, h.dim(2)?);
+    if vis.image_pad_indices.len() != vis.visual_embeds.dim(0)? || vis.visual_embeds.dim(1)? != hidden {
+        return Err(Error::Config(format!(
+            "VisionPrefillInjection shape {:?} != [{}, {hidden}]",
+            vis.visual_embeds.shape(), vis.image_pad_indices.len()
+        )));
+    }
+    if vis.image_pad_indices.is_empty() { return Ok(()); }
+    ctx.scope(|s| {
+        let vis_cast = if vis.visual_embeds.dtype() == h.dtype() { vis.visual_embeds.clone() }
+            else { to_dtype(s, &vis.visual_embeds, h.dtype())? };
+        let mut h_2d = h.view([seq_len, hidden])?;
+        scatter_rows_in_place(s, &mut h_2d, &vis.image_pad_indices, &vis_cast)
+    })
+}
+
+/// Add DeepStack residual `ds_feat` (`[K, hidden]`) into `h` ONLY at `image_pad_indices`.
+pub(crate) fn inject_deepstack_in_place(
+    ctx: &StepCtx, h: &mut Tensor, image_pad_indices: &[usize], ds_feat: &Tensor,
+) -> Result<()> {
+    if image_pad_indices.is_empty() { return Ok(()); }
+    let (seq_len, hidden) = (h.dim(1)?, h.dim(2)?);
+    if ds_feat.dim(0)? != image_pad_indices.len() || ds_feat.dim(1)? != hidden {
+        return Err(Error::Config(format!(
+            "DeepStack shape {:?} != [{}, {hidden}]", ds_feat.shape(), image_pad_indices.len()
+        )));
+    }
+    ctx.scope(|s| {
+        let ds_cast = if ds_feat.dtype() == h.dtype() { ds_feat.clone() } else { to_dtype(s, ds_feat, h.dtype())? };
+        let mut delta = s.alloc([seq_len, hidden], h.dtype())?;
+        let zero = Tensor::from_host_bytes(vec![0u8; seq_len * hidden * h.dtype().byte_size()], [seq_len, hidden], h.dtype())?;
+        copy_into(s, &zero, &mut delta)?;
+        scatter_rows_in_place(s, &mut delta, image_pad_indices, &ds_cast)?;
+        add_in_place(s, h, &delta.view([1, seq_len, hidden])?)
+    })
+}
+
+/// Next autoregressive RoPE position after a prefill chunk (`start + max(t,h,w) + 1` for 3D M-RoPE,
+/// or `start + seq_len` for 1D RoPE).
+pub(crate) fn next_rope_pos_after_prefill(
+    seq_len: usize, start_rope_pos: usize, vision: Option<&VisionPrefillInjection>,
+) -> Result<usize> {
+    let Some(pos3) = vision.and_then(|v| v.mrope_positions.as_ref()) else {
+        return Ok(start_rope_pos.saturating_add(seq_len));
+    };
+    if pos3.iter().any(|a| a.len() != seq_len) {
+        return Err(Error::Config(format!("VisionPrefillInjection mrope_positions len != {seq_len}")));
+    }
+    let max_pos = pos3.iter().flatten().copied().max().unwrap_or(-1);
+    Ok(start_rope_pos.saturating_add((max_pos + 1).max(0) as usize))
+}
+
 fn forward_dense_mlp(
     ctx: &StepCtx,
+    layer_idx: usize,
     mlp: &DenseMlpLayer,
     x: &Tensor,
     seq_len: usize,
     hidden: usize,
+    lora: Option<&LlmLoraSet>,
 ) -> Result<Tensor> {
     let x_2d = x.view([seq_len, hidden])?;
-    let gate = linear_forward_match_weight_dtype(ctx, &mlp.gate_proj, &x_2d)?;
-    let up = linear_forward_match_weight_dtype(ctx, &mlp.up_proj, &x_2d)?;
+    let mut gate = linear_forward_match_weight_dtype(ctx, &mlp.gate_proj, &x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_gate", &x_2d, &mut gate)?;
+    let mut up = linear_forward_match_weight_dtype(ctx, &mlp.up_proj, &x_2d)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_up", &x_2d, &mut up)?;
     let act = if mlp.use_geglu {
         let g = gelu_tanh(ctx, &gate)?;
         mul(ctx, &g, &up)?
     } else {
         swiglu_split(ctx, &gate, &up)?
     };
-    let out_2d = linear_forward_match_weight_dtype(ctx, &mlp.down_proj, &act)?;
+    let mut out_2d = linear_forward_match_weight_dtype(ctx, &mlp.down_proj, &act)?;
+    apply_layer_lora(ctx, lora, layer_idx, "ffn_down", &act, &mut out_2d)?;
     out_2d.view([1, seq_len, hidden])
 }
 
@@ -936,7 +1067,7 @@ fn forward_moe_mlp(
 
     let mut combined = moe_combine_scatter_add(ctx, &expert_outputs, &routing)?;
     if let Some(ref shared) = moe.shared_expert {
-        let shared_out = forward_dense_mlp(ctx, shared, x, seq_len, hidden)?.view([seq_len, hidden])?;
+        let shared_out = forward_dense_mlp(ctx, 0, shared, x, seq_len, hidden, None)?.view([seq_len, hidden])?;
         if let Some(ref gate_lin) = moe.shared_expert_gate {
             let gate_logits = linear_forward_match_weight_dtype(ctx, gate_lin, &x_2d)?;
             let gate_f32 = ctx.to_host_f32(&gate_logits)?;

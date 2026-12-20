@@ -57,13 +57,15 @@ pub use cuda_decode::{
     QwenDecodeSession, SharedDecodeStateBuffers, StreamedStepSummary, canonicalize_qwen_tensor_key,
     decode_state_config_from_model, forward_incremental_batch,
     forward_incremental_batch_with_regime, ggml_quant_to_type,
-    prefill_hidden_states_cuda, record_cuda_whole_token_decode_graph,
+    prefill_hidden_states_cuda, prefill_hidden_states_cuda_with_vision_and_lora,
+    record_cuda_whole_token_decode_graph, record_cuda_whole_token_decode_graph_with_lora,
 };
 pub use gdn::{GatedDeltaNetLayer, GdnSpec, PendingGdnToken, causal_conv1d_silu_step, gdn_chunk_forward, gdn_step_single_token};
 pub use kv_cache::{
     DeviceKvCache, KV_CAPACITY_ALIGN, KV_VMM_CHUNK_BYTES, KvCachePlan, KvDType, KvLayerPlan,
     KvLayerRole, KvSlotSpec, KvVmmGrowthPlan,
 };
+pub use model::gemma4_ple::{self, Gemma4PleGlobal, Gemma4PleLayer};
 pub use model::{
     DecoderAttention, DecoderFfn, DenseMlpLayer, FullAttentionLayer, MoeExpertWeights, MoeMlpLayer,
     PleLayerProjection, QsaAttentionLayer, QwenDecoderLayer, QwenLmModel,
@@ -94,7 +96,7 @@ pub use state_machine::{
     VerifyTokenOutputs, ple_ngram_hash, sample_canonical,
 };
 pub use te_service::{
-    ChatTemplateMode, DeterministicHashTokenizer, NativeTextEncoderConfig,
+    ChatTemplateMode, DeterministicHashTokenizer, MultimodalEncodeOutput, NativeTextEncoderConfig,
     NativeTextEncoderService, PromptTokenizer, StrassenTokenizerAdapter, TokenizedPrompt,
 };
 pub use tokenizer::{
@@ -111,6 +113,8 @@ pub use vision::gemma4v::{
     patch_rgb_hwc_to_planar, preprocess_gemma4v_images,
 };
 pub use vision::{
-    QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput, VisionPatchBatch,
-    VisionPrefillInjection, VisionTower, map_qwen_vision_tensor_key,
+    PreprocessedVisionBatch, QwenPatchMerger, QwenVisionBlock, QwenVisionTower, VisionEncodeOutput,
+    VisionPatchBatch, VisionPrefillInjection, VisionRgbImage, VisionTower,
+    build_multimodal_mrope_positions, build_vision_prefill_injection, map_qwen_vision_tensor_key,
+    preprocess_still_images,
 };
