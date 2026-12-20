@@ -4,7 +4,7 @@
 //! - Strictly `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`, and
 //!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`; ZERO `cozy-runtime` dependency.
 //! - Every declared entrypoint (`generate`, `image`, `upscale`) parses a typed
-//!   `#[derive(ModelInputs)]` contract flattening `cozy_model_catalog::models::sdxl::*` and
+//!   `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::sdxl::*` and
 //!   refuses retired FaceID / FaceLoRA options loudly before strict deserialization (Rule #2).
 //! - Preserves 100% of production SDXL capabilities: Dual-CLIP ViT-L + OpenCLIP ViT-bigG with
 //!   exact zero-uncond CFG and per-tower LoRA scoping, DPM++ 2M Karras / DDIM (GPU-resident FP32
@@ -114,24 +114,6 @@ const SDXL_CORESIDENT_MIN_VRAM: u64 = 10 * 1024 * 1024 * 1024;
 const SDXL_MAX_STEPS: i64 = 200;
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
-
-// ============================================================================
-// Typed Wire Input Contracts (flattening cozy-model-catalog::models::sdxl)
-// ============================================================================
-
-/// Temporary wire shim for `sdxl/generate` (flattens catalog [`GenerateInput`]).
-// TODO(catalog-only): delete once `crates/cozy-runtime/src/server.rs:11796` stops passing `width`/`height`.
-#[derive(Debug, ModelInputs)]
-#[cozy(
-    entrypoint = "generate",
-    summary = "SDXL 1.0 image, as a WebP: from words, steered by the pictures they mention and by control maps, or from a start picture."
-)]
-pub struct SdxlGenerateInputs {
-    #[cozy(flatten)]
-    pub catalog: GenerateInput,
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-}
 
 // ============================================================================
 // Scheduler, Resolution, Prediction-Type & HiDiffusion Helpers
@@ -3437,7 +3419,7 @@ impl SdxlPlugin {
 }
 
 impl ModelPlugin for SdxlPlugin {
-    type Inputs = SdxlGenerateInputs;
+    type Inputs = GenerateInput;
 
     fn spec(&self) -> &'static ModelSpec {
         &SDXL_SPEC
@@ -3445,7 +3427,7 @@ impl ModelPlugin for SdxlPlugin {
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
-            "" | "generate" => Some(SdxlGenerateInputs::FIELDS),
+            "" | "generate" => Some(GenerateInput::FIELDS),
             "image" => Some(ImageInput::FIELDS),
             "upscale" => Some(UpscaleInput::FIELDS),
             _ => None,
@@ -3576,18 +3558,16 @@ impl ModelPlugin for SdxlPlugin {
         validate_sdxl_request_options(&payload)
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-        let preprocessed = preprocess_sdxl_payload(ep, &payload);
+        let mut preprocessed = preprocess_sdxl_payload(ep, &payload);
+        strassen_model::normalize_reference_maps(&mut preprocessed);
         let raw_obj_clone = preprocessed.as_object().cloned();
         let raw_obj = raw_obj_clone.as_ref();
 
         let normalized = match ep {
             "generate" => {
-                let parsed = SdxlGenerateInputs::from_wire_value(preprocessed)?;
-                let SdxlGenerateInputsFields {
-                    catalog,
-                    width,
-                    height,
-                } = parsed.into_fields();
+                let width = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "width", &[])?;
+                let height = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "height", &[])?;
+                let parsed = GenerateInput::from_wire_value(preprocessed)?;
                 let GenerateInputFields {
                     prompt,
                     aspect_ratio,
@@ -3602,7 +3582,7 @@ impl ModelPlugin for SdxlPlugin {
                     negative_prompt,
                     hidiffusion,
                     edit_frame,
-                } = catalog.into_fields();
+                } = parsed.into_fields();
                 normalize_sdxl_request(
                     ep,
                     raw_obj,
@@ -3794,11 +3774,7 @@ impl ModelPlugin for SdxlPlugin {
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
-        let SdxlGenerateInputsFields {
-            catalog,
-            width,
-            height,
-        } = inputs.into_fields();
+        let (width, height) = (None, None);
         let GenerateInputFields {
             prompt,
             aspect_ratio,
@@ -3813,7 +3789,7 @@ impl ModelPlugin for SdxlPlugin {
             negative_prompt,
             hidiffusion,
             edit_frame,
-        } = catalog.into_fields();
+        } = inputs.into_fields();
         let mut req = normalize_sdxl_request(
             "generate",
             None,
@@ -3914,7 +3890,7 @@ mod tests {
         assert!(ep_names.contains(&"upscale"));
 
         // Verify catalog <-> plugin ModelInputs parity on all 3 entrypoints.
-        assert_eq!(SdxlGenerateInputs::ENTRYPOINT, "generate");
+        assert_eq!(GenerateInput::ENTRYPOINT, "generate");
         assert_eq!(ImageInput::ENTRYPOINT, "image");
         assert_eq!(UpscaleInput::ENTRYPOINT, "upscale");
 

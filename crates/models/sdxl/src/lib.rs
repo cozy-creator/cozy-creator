@@ -23,8 +23,7 @@ pub mod vae;
 
 pub use crate::plugin::{
     SDXL_DEFAULT_REFERENCE_STRENGTH, SDXL_DEFAULT_STRENGTH, SDXL_DEFAULT_UPSCALE_DENOISE,
-    SDXL_MAX_REFERENCES, SDXL_UPSCALE_NEGATIVE, SDXL_UPSCALE_PROMPT, SdxlGenerateInputs,
-    SdxlHostConditioning, SdxlPlugin, SdxlSchedulerKind, SdxlSession, build_sdxl_dry_run_tape,
+    SDXL_MAX_REFERENCES, SDXL_UPSCALE_NEGATIVE, SDXL_UPSCALE_PROMPT, SdxlHostConditioning, SdxlPlugin, SdxlSchedulerKind, SdxlSession, build_sdxl_dry_run_tape,
     build_sdxl_graph_key, center_crop_and_resize_rgb8, detect_sdxl_prediction_type,
     deterministic_gaussian_f32, encode_sdxl_conditioning, load_clip_tokenizer_from_assets,
     resolve_sdxl_size,
