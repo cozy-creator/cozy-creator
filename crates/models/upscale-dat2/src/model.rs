@@ -1395,12 +1395,6 @@ impl Dat2Model {
         align: usize,
     ) -> Result<Tensor> {
         self.guard_runtime_ctx(ctx)?;
-        self.verify_rpe_biases(ctx)?;
-        if tile <= overlap || align == 0 {
-            return Err(Error::Config(format!(
-                "Dat2Model::forward_tiled_with requires tile ({tile}) > overlap ({overlap}) and align ({align}) > 0"
-            )));
-        }
         x.validate_live()?;
         if x.ndim() != 4 || x.dim(0)? != 1 {
             return Err(Error::Config(format!(
@@ -1424,7 +1418,27 @@ impl Dat2Model {
         }
 
         let raw = ctx.to_host_f32(&nn::contiguous(ctx, x)?)?;
-        let (padded, h, w) = replicate_pad_min16(&raw, c, orig_h, orig_w)?;
+        let out = self.forward_host_tiles(ctx, &raw, orig_h, orig_w, tile, overlap, align, || {})?;
+        let scale = self.config.scale;
+        ctx.from_host_f32(&out, [1, c, orig_h * scale, orig_w * scale])
+    }
+
+    /// Share normalization, padded geometry, overlap accumulation and final crop
+    /// without uploading an entire source image for a host-driven tile request.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_host_tiles(
+        &self, ctx: &StepCtx, raw: &[f32], orig_h: usize, orig_w: usize,
+        tile: usize, overlap: usize, align: usize, mut on_tile: impl FnMut(),
+    ) -> Result<Vec<f32>> {
+        self.guard_runtime_ctx(ctx)?;
+        self.verify_rpe_biases(ctx)?;
+        if tile <= overlap || align == 0 {
+            return Err(Error::Config(format!(
+                "Dat2Model::forward_tiled_with requires tile ({tile}) > overlap ({overlap}) and align ({align}) > 0"
+            )));
+        }
+        let c = self.config.in_chans;
+        let (padded, h, w) = replicate_pad_min16(raw, c, orig_h, orig_w)?;
         let scale = self.config.scale;
         let full_oh = h * scale;
         let full_ow = w * scale;
@@ -1462,7 +1476,9 @@ impl Dat2Model {
 
         let blended = self.inner.with_pinned(ctx, |m| {
             if h <= tile && w <= tile {
-                run_tile(m, ctx, padded, h, w)
+                let result = run_tile(m, ctx, padded, h, w)?;
+                on_tile();
+                Ok(result)
             } else {
                 let rows = plan_tiles_with(h, tile, overlap, align);
                 let cols = plan_tiles_with(w, tile, overlap, align);
@@ -1513,6 +1529,7 @@ impl Dat2Model {
                                 }
                             }
                         }
+                        on_tile();
                     }
                 }
 
@@ -1531,7 +1548,7 @@ impl Dat2Model {
         let crop_oh = orig_h * scale;
         let crop_ow = orig_w * scale;
         if crop_oh == full_oh && crop_ow == full_ow {
-            return ctx.from_host_f32(&blended, [1, c, crop_oh, crop_ow]);
+            return Ok(blended);
         }
         let mut cropped = vec![0.0f32; c * crop_oh * crop_ow];
         for ci in 0..c {
@@ -1542,11 +1559,18 @@ impl Dat2Model {
                     .copy_from_slice(&src_plane[r * full_ow..r * full_ow + crop_ow]);
             }
         }
-        ctx.from_host_f32(&cropped, [1, c, crop_oh, crop_ow])
+        Ok(cropped)
     }
 
     /// Upscale a single packed RGB8 image by `config.scale` using overlap-tiled FP32 DAT2.
     pub fn upscale_rgb8_tiled(&self, ctx: &StepCtx, input: &RgbImage) -> Result<RgbImage> {
+        self.upscale_with_progress(ctx, input, TILE, OVERLAP, ALIGN, || {})
+    }
+
+    pub(crate) fn upscale_with_progress(
+        &self, ctx: &StepCtx, input: &RgbImage, tile: usize, overlap: usize, align: usize,
+        on_tile: impl FnMut(),
+    ) -> Result<RgbImage> {
         if self.config.in_chans != 3 {
             return Err(Error::Config(format!(
                 "upscale_rgb8_tiled requires 3-channel DAT2 model, got in_chans={}",
@@ -1554,11 +1578,9 @@ impl Dat2Model {
             )));
         }
         let nchw = rgb8_to_nchw_f32(&input.data, input.width, input.height)?;
-        let out_nchw = ctx.scope(|s| {
-            let x = s.from_host_f32(&nchw, [1, 3, input.height, input.width])?;
-            let y = self.forward_tiled(s, &x)?;
-            s.to_host_f32(&y)
-        })?;
+        let out_nchw = self.forward_host_tiles(
+            ctx, &nchw, input.height, input.width, tile, overlap, align, on_tile,
+        )?;
         let out_w = input.width * self.config.scale;
         let out_h = input.height * self.config.scale;
         let rgb = nchw_f32_to_rgb8(&out_nchw, out_w, out_h)?;

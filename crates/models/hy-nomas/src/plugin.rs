@@ -28,9 +28,10 @@ use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 #[cfg(feature = "cuda")]
-use strassen::weights::WeightLoader;
+use strassen_model::open_component_loader;
 use strassen::yield_gate::StepYieldGate;
 use strassen::DenoiseGeometry;
+use strassen_model::NormalizedModelPlugin;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
     RunProgressSink, TextEncodeRequest, WeightSlots,
@@ -325,16 +326,10 @@ fn build_prepared_invocation(
 
     let adjustments = req.adjustments.clone();
     PreparedInvocation {
-        entrypoint: "generate".to_owned(),
-        request: Box::new(req),
         features,
         geometry: Some(geometry),
         adjustments,
-        text_pre_encode: None,
-        turbo: false,
-        variant_override: None,
-        lora_activations: BTreeMap::new(),
-        session_key_tags: BTreeMap::new(),
+        ..PreparedInvocation::new("generate", req)
     }
 }
 
@@ -610,10 +605,7 @@ impl HyNomasPlugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
-        if ctx.session_mut().is_none() {
-            let loaded = self.load_session(Arc::clone(ctx.engine()), ctx.weights())?;
-            ctx.set_local_session(loaded);
-        }
+        ctx.ensure_session::<HyNomasPluginSession>(self)?;
 
         // Resolve decoder, LoRAs, attention policy, and session state.
         let weights = ctx.weights().clone();
@@ -625,12 +617,7 @@ impl HyNomasPlugin {
         let noise_source = self.noise_source;
 
         let (text_embed_dim, mut session, lora_epoch, instance_id, attn_policy_hash) = {
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<HyNomasPluginSession>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a HyNomasPluginSession".into())
-                })?;
+            let sess = ctx.session_as_mut::<HyNomasPluginSession>()?;
             sess.ensure_decoder(req.decoder, &weights)?;
             sess.pipeline.kv_storage = req.kv_storage;
             sess.pipeline.set_noise_source(noise_source);
@@ -725,12 +712,7 @@ impl HyNomasPlugin {
                 .map_err(|e| {
                     ModelError::Execution(format!("Hy-Nomas first_frame cover-crop failed: {e}"))
                 })?;
-            let sess = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<HyNomasPluginSession>())
-                .ok_or_else(|| {
-                    ModelError::Execution("RunCtx session is not a HyNomasPluginSession".into())
-                })?;
+            let sess = ctx.session_as_mut::<HyNomasPluginSession>()?;
             let _ = sess.pipeline.seed_reference_image(
                 &mut session,
                 &resized,
@@ -807,18 +789,8 @@ impl HyNomasPlugin {
         }
 
         // 4. Mux RGB8 frames to H.264 MP4 inside host scratch dir (or temp file with cleanup).
-        let (mp4_path, cleanup_file) = if let Some(dir) = ctx.scratch_dir() {
-            (dir.join("hy_nomas_out.mp4"), false)
-        } else {
-            let unique = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-            (
-                std::env::temp_dir().join(format!(
-                    "hy_nomas_out_{}_{unique}.mp4",
-                    std::process::id()
-                )),
-                true,
-            )
-        };
+        let scratch = strassen_model::WorkDirGuard::new(ctx.scratch_dir())?;
+        let mp4_path = scratch.path().join("hy_nomas_out.mp4");
         encode_rgb_frames_to_mp4(
             &mp4_path,
             res.width,
@@ -830,9 +802,6 @@ impl HyNomasPlugin {
         let mp4_bytes = std::fs::read(&mp4_path).map_err(|e| {
             ModelError::Execution(format!("read muxed MP4 {}: {e}", mp4_path.display()))
         })?;
-        if cleanup_file {
-            let _ = std::fs::remove_file(&mp4_path);
-        }
 
         let mut video_fields = BTreeMap::new();
         video_fields.insert("frame_count".into(), json!(res.num_frames));
@@ -923,9 +892,9 @@ impl ModelPlugin for HyNomasPlugin {
                 let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
                 dit_cfg.decoder_kind = initial_decoder;
 
-                let dit_loader = WeightLoader::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(dit_ckpt),
+                let dit_loader = open_component_loader(
+                    &engine,
+                    dit_ckpt,
                     dit_comp_name,
                     quant_policy.clone(),
                 )?
@@ -1025,19 +994,12 @@ impl ModelPlugin for HyNomasPlugin {
                 HY_NOMAS_SPEC.id
             )));
         }
-        let mut normalized = if payload.is_null() {
-            json!({})
-        } else {
-            payload
-        };
+        let mut normalized = self.normalize_request("generate", payload)?;
 
         // Normalize Calcifer structured prompt objects (`{"text": "..."}`) to plain string
         // before strict typed `ModelInputs` deserialization.
         let (explicit_width, explicit_height, explicit_duration) =
             if let Some(obj) = normalized.as_object_mut() {
-                for k in obj.keys() {
-                    self.spec().check_retired_field(Some("generate"), k)?;
-                }
                 for key in ["prompt", "instructions"] {
                     if let Some(Value::Object(map)) = obj.get(key) {
                         let text = match map.get("text") {
@@ -1125,13 +1087,7 @@ impl ModelPlugin for HyNomasPlugin {
         ctx: &mut RunCtx<'_>,
         prepared: PreparedInvocation,
     ) -> Result<ModelOutput> {
-        let req = *prepared
-            .request
-            .downcast::<NormalizedHyNomasRequest>()
-            .map_err(|_| {
-                ModelError::InvalidInput("Hy-Nomas received mismatched prepared request type".into())
-            })?;
-        self.execute_normalized(ctx, req)
+        self.execute_normalized(ctx, prepared.into_request::<NormalizedHyNomasRequest>()?)
     }
 
     fn run(&self, ctx: &mut RunCtx<'_>, inputs: Self::Inputs) -> Result<ModelOutput> {
@@ -1235,9 +1191,9 @@ fn load_cuda_codec(
                     "Hy-Nomas `dcae_v` decoder requires a `vae` component".into(),
                 )
             })?;
-            let loader = WeightLoader::from_checkpoint_live(
-                engine,
-                src,
+            let loader = open_component_loader(
+                &engine,
+                &src,
                 &vae_comp,
                 QuantPolicy::force_bf16(),
             )?;
@@ -1256,9 +1212,9 @@ fn load_cuda_codec(
                         .into(),
                 )
             })?;
-            let px_loader = WeightLoader::from_checkpoint_live(
-                Arc::clone(&engine),
-                px_src,
+            let px_loader = open_component_loader(
+                &engine,
+                &px_src,
                 &px_comp,
                 quant_policy.clone(),
             )?
@@ -1273,9 +1229,9 @@ fn load_cuda_codec(
             {
                 let enc_comp = resolve_comp_name(&vae_src, &["vae", "model"])
                     .unwrap_or_else(|| "vae".to_owned());
-                let enc_loader = WeightLoader::from_checkpoint_live(
-                    engine,
-                    vae_src,
+                let enc_loader = open_component_loader(
+                    &engine,
+                    &vae_src,
                     &enc_comp,
                     QuantPolicy::force_bf16(),
                 )?;
@@ -1289,15 +1245,7 @@ fn load_cuda_codec(
 }
 
 fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>)> {
-    let resolved = media.resolved().ok_or_else(|| {
-        ModelError::InvalidInput(format!("staged image `{}` was not resolved", media.id()))
-    })?;
-    let path = resolved.path().ok_or_else(|| {
-        ModelError::InvalidInput(format!(
-            "staged image `{}` has no backing file path",
-            media.id()
-        ))
-    })?;
+    let path = strassen_model::media::staged_image_path(media)?;
     strassen_media::image::decode_image_file_rgb(path).map_err(|e| {
         ModelError::Execution(format!("decode staged image {}: {e}", path.display()))
     })
