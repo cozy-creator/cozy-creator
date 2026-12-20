@@ -252,6 +252,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             devices: String::new(),
             models: vec![Binding::default()],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         })),
     )
     .unwrap();
@@ -324,6 +325,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         })),
     )
     .unwrap();
@@ -436,6 +438,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             devices: String::new(),
             models: vec![],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         })),
     )
     .unwrap();
@@ -478,6 +481,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         })),
     )
     .unwrap();

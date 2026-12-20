@@ -5125,6 +5125,7 @@ mod tests {
                 ..Binding::default()
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         };
         let load_reply = server
             .handle(Command::Load(Box::new(load.clone())), &mut sink)
@@ -6404,6 +6405,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -6522,6 +6524,7 @@ mod tests {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
             );
             assert_eq!(load["ok"], true);
@@ -6548,6 +6551,7 @@ mod tests {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
             );
             assert_eq!(load_hit["ok"], true);
@@ -6570,6 +6574,7 @@ mod tests {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
             );
             assert_eq!(load_swap["ok"], true);
@@ -6678,6 +6683,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -6854,6 +6860,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -7097,6 +7104,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
         let make_evict = |req_id: &str| {
@@ -7677,6 +7685,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -7836,6 +7845,7 @@ mod tests {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
                 &mut sink,
             )
@@ -8740,6 +8750,7 @@ mod tests {
                         ..executor_api::Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })),
             );
             assert_eq!(load["ok"], true);
@@ -8801,6 +8812,7 @@ mod tests {
                     vram_budget: None,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
+                    store_leases: Vec::new(),
                 })),
             )
             .expect("send invoke");
@@ -8890,6 +8902,7 @@ mod tests {
                     vram_budget: None,
                     host_ram_credit_bytes: None,
                     nccl_bootstrap: None,
+                    store_leases: Vec::new(),
                 })),
             )
             .expect("send invoke 2");
@@ -8976,6 +8989,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -9095,6 +9109,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -9172,6 +9187,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -9242,6 +9258,7 @@ mod tests {
                     ..Binding::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -9319,6 +9336,7 @@ mod tests {
                 ..Binding::default()
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         }));
         let load_val = server
             .handle(load_a, &mut sink)
@@ -9483,6 +9501,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         };
         let make_output = |text: &str| GenerationOutput {
             text: text.to_owned(),

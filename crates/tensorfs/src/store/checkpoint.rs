@@ -114,11 +114,63 @@ pub struct Checkpoint {
 #[derive(Clone, Debug)]
 enum Objects {
     Store(Store),
+    /// Zero-lock, zero-write read-only CAS store (`cozytensors::store::ReadOnlyStore`, `tfs-315`).
+    ReadOnly(cozytensors::store::ReadOnlyStore),
     /// A plain folder's `chunks/<sha256>`, else the cache.
     Folder { dir: PathBuf, cache: Option<Store> },
     /// A header that lives only in memory ([`Store::view`]): its own small objects, by digest,
     /// here; everything else from the store.
     Memory { store: Store, own: Arc<BTreeMap<String, Arc<[u8]>>> },
+    /// Read-only in-memory view (`ReadOnlyStore::view`, `tfs-315`): zero writes to the store dir.
+    ReadOnlyMemory {
+        store: cozytensors::store::ReadOnlyStore,
+        own: Arc<BTreeMap<String, Arc<[u8]>>>,
+    },
+}
+
+/// Zero-lock, zero-write read-only store handle backed by [`cozytensors::store::ReadOnlyStore`]
+/// (`tfs-315`), enforcing [`crate::ExecLayout::validate_header`] fail-closed on every open.
+#[derive(Clone, Debug)]
+pub struct ReadOnlyStore {
+    inner: cozytensors::store::ReadOnlyStore,
+}
+
+impl ReadOnlyStore {
+    pub fn open(root: impl Into<PathBuf>) -> Result<Self> {
+        Ok(Self { inner: cozytensors::store::ReadOnlyStore::open(root)? })
+    }
+
+    pub fn root(&self) -> &Path { self.inner.root() }
+    pub fn inner(&self) -> &cozytensors::store::ReadOnlyStore { &self.inner }
+
+    fn wrap(&self, ck: cozytensors::store::Checkpoint) -> Checkpoint {
+        let (id, hdr, repo_files) = ck.into_opened_parts();
+        Checkpoint::from_read_only(Objects::ReadOnly(self.inner.clone()), id, hdr, repo_files)
+    }
+
+    pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.checkpoint(header)?))
+    }
+
+    pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.at_checkpoint(tree)?))
+    }
+
+    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
+        Ok(self.wrap(self.inner.checkpoint_by_digest(sha256)?))
+    }
+
+    pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
+        let (id, hdr, repo_files) = self.inner.view(header, own)?.into_opened_parts();
+        let own_map: BTreeMap<String, Arc<[u8]>> =
+            own.iter().map(|b| (ObjectRef::of(b).sha256, Arc::from(b.as_slice()))).collect();
+        Ok(Checkpoint::from_read_only(
+            Objects::ReadOnlyMemory { store: self.inner.clone(), own: Arc::new(own_map) },
+            id,
+            hdr,
+            repo_files,
+        ))
+    }
 }
 
 impl Store {
@@ -225,6 +277,10 @@ impl Store {
 }
 
 impl Checkpoint {
+    fn from_read_only(objects: Objects, id: ObjectRef, header: Arc<Header>, repo_files: Arc<BTreeMap<String, ObjectRef>>) -> Self {
+        Self { objects, id, header, repo_files, chunk_index: Arc::default(), header_file: None, fetcher: None, _hold: None }
+    }
+
     /// Holds the header and what it cites in the store it reads, and the snapshot folder it is in.
     fn opened(objects: Objects, id: ObjectRef, header: Header, header_file: Option<PathBuf>) -> Result<Self> {
         Self::opened_with_repo_files(objects, id, header, header_file, BTreeMap::new())
@@ -251,7 +307,7 @@ impl Checkpoint {
                 }
                 Some(Hold::new(store, held)?)
             }
-            Objects::Folder { cache: None, .. } => None,
+            Objects::ReadOnly(_) | Objects::ReadOnlyMemory { .. } | Objects::Folder { cache: None, .. } => None,
         };
         Ok(Self {
             objects,
@@ -272,7 +328,7 @@ impl Checkpoint {
     }
 
     fn read_repo_file_local(&self, path: &str, object: &ObjectRef) -> Result<Vec<u8>> {
-        if let Objects::Memory { own, .. } = &self.objects {
+        if let Objects::Memory { own, .. } | Objects::ReadOnlyMemory { own, .. } = &self.objects {
             if let Some(bytes) = own.get(&object.sha256) {
                 return Ok(bytes.to_vec());
             }
@@ -538,6 +594,7 @@ impl Checkpoint {
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
             let (id, parsed) = read_thin_header(dir)?;
+            crate::ExecLayout::validate_header(&parsed)?;
             return Self::opened(
                 Objects::Folder { dir: parent.to_path_buf(), cache: cache.cloned() },
                 id,
@@ -558,6 +615,7 @@ impl Checkpoint {
             }
             Err(err) => return Err(err),
         };
+        crate::ExecLayout::validate_header(&parsed)?;
         Self::opened(Objects::Folder { dir: dir.to_path_buf(), cache: cache.cloned() }, id, parsed, Some(path))
     }
 
@@ -573,6 +631,19 @@ impl Checkpoint {
         }
         let store = match &self.objects {
             Objects::Store(store) => Some(store),
+            Objects::ReadOnly(ro) => {
+                let path = ro.blob_path(&object.sha256)?;
+                return verification_open(&path)?
+                    .ok_or_else(|| Error::Absent(object.sha256.clone()));
+            }
+            Objects::ReadOnlyMemory { store, own } => match own.get(&object.sha256) {
+                Some(bytes) => return frozen_in_dir(&std::env::temp_dir(), bytes),
+                None => {
+                    let path = store.blob_path(&object.sha256)?;
+                    return verification_open(&path)?
+                        .ok_or_else(|| Error::Absent(object.sha256.clone()));
+                }
+            },
             Objects::Folder { dir, cache } => {
                 if let Some(file) = verification_open(&dir.join(CHUNKS_DIR).join(&object.sha256))? {
                     return Ok(file);
@@ -700,6 +771,9 @@ impl Checkpoint {
         let sha256 = &self.header.chunks[i].sha256;
         match &self.objects {
             Objects::Store(store) | Objects::Memory { store, .. } => store.object_path(sha256),
+            Objects::ReadOnly(store) | Objects::ReadOnlyMemory { store, .. } => {
+                store.root().join("blobs").join(&sha256[..2]).join(&sha256[2..4]).join(sha256)
+            }
             Objects::Folder { dir, cache } => {
                 let own = dir.join(CHUNKS_DIR).join(sha256);
                 match (own.exists(), cache) {
@@ -736,9 +810,14 @@ impl Checkpoint {
     fn open_object_local(&self, object: &ObjectRef) -> Result<File> {
         match &self.objects {
             Objects::Store(store) => store.file(object),
+            Objects::ReadOnly(store) => Ok(store.open_object(object)?),
             Objects::Memory { store, own } => match own.get(&object.sha256) {
                 Some(bytes) => frozen(store, bytes),
                 None => store.file(object),
+            },
+            Objects::ReadOnlyMemory { store, own } => match own.get(&object.sha256) {
+                Some(bytes) => frozen_in_dir(&std::env::temp_dir(), bytes),
+                None => Ok(store.open_object(object)?),
             },
             Objects::Folder { dir, cache } => match folder_file(dir, object)? {
                 Some(file) => Ok(file),
@@ -781,7 +860,11 @@ impl Checkpoint {
     pub fn holds(&self, object: &ObjectRef) -> Result<bool> {
         match &self.objects {
             Objects::Store(store) => store.reuse(object),
+            Objects::ReadOnly(store) => Ok(store.has_object(object)?),
             Objects::Memory { store, own } => Ok(own.contains_key(&object.sha256) || store.reuse(object)?),
+            Objects::ReadOnlyMemory { store, own } => {
+                Ok(own.contains_key(&object.sha256) || store.has_object(object)?)
+            }
             Objects::Folder { dir, cache } => Ok(folder_file(dir, object)?.is_some()
                 || cache.as_ref().map(|c| c.reuse(object)).transpose()?.unwrap_or(false)),
         }
@@ -792,7 +875,7 @@ impl Checkpoint {
         let Some(object) = self.component(component)?.assets.get(name) else {
             return Err(format::Error::Invalid(format!("{component} has no asset {name:?}")).into());
         };
-        if let Objects::Memory { own, .. } = &self.objects {
+        if let Objects::Memory { own, .. } | Objects::ReadOnlyMemory { own, .. } = &self.objects {
             if let Some(bytes) = own.get(&object.sha256) {
                 return Ok(bytes.to_vec());
             }
@@ -809,7 +892,7 @@ impl Checkpoint {
         let Some(object) = self.component(component)?.assets.get(name) else {
             return Err(format::Error::Invalid(format!("{component} has no asset {name:?}")).into());
         };
-        if let Objects::Memory { own, .. } = &self.objects {
+        if let Objects::Memory { own, .. } | Objects::ReadOnlyMemory { own, .. } = &self.objects {
             if let Some(bytes) = own.get(&object.sha256) {
                 return Ok(Box::new(std::io::Cursor::new(bytes.to_vec())));
             }
@@ -940,6 +1023,14 @@ impl Checkpoint {
         spans.sort_by_key(|(chunk, start, _)| (*chunk, *start));
         let mut files = BTreeMap::new();
         for (chunk, start, dst) in spans {
+            if let Objects::ReadOnlyMemory { own, .. } = &self.objects {
+                if let Some(bytes) = self.header.chunks.get(chunk).and_then(|o| own.get(&o.sha256)) {
+                    let lo = usize::try_from(start).map_err(|_| invalid("memory", "chunk offset overflows"))?;
+                    let hi = lo.checked_add(dst.len()).filter(|&h| h <= bytes.len()).ok_or_else(|| invalid("memory", "chunk slice out of bounds"))?;
+                    dst.copy_from_slice(&bytes[lo..hi]);
+                    continue;
+                }
+            }
             let file = match files.entry(chunk) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
@@ -1032,12 +1123,16 @@ fn read_thin_header(path: &Path) -> Result<(ObjectRef, Header)> {
 /// once on Unix (or opened `FILE_FLAG_DELETE_ON_CLOSE` on Windows), so this descriptor is the
 /// only way to it and it is gone when that closes.
 fn frozen(store: &Store, bytes: &[u8]) -> Result<File> {
+    frozen_in_dir(&store.root().join("tmp"), bytes)
+}
+
+fn frozen_in_dir(dir: &Path, bytes: &[u8]) -> Result<File> {
     use std::io::{Seek, SeekFrom, Write};
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = store.root().join("tmp").join(format!(".tensorfs-view-{}-{n}", std::process::id()));
+        let path = dir.join(format!(".tensorfs-view-{}-{n}", std::process::id()));
         let mut opts = fs::OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         #[cfg(windows)]
@@ -2325,5 +2420,71 @@ mod tests {
             let comp_handle = sess.component("text_encoder").unwrap();
             assert_eq!(comp_handle.read_decoded(key).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn open_read_only_works_on_chmod_0555_store_and_enforces_exec_layout_gate() {
+        use crate::format::{Encoding, GlobalScale, NibbleOrder, Part, ScaleLayout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ro");
+        let (hdr, weights, _) = super::super::file::tests::fixture();
+        let own = b"{\"view\":true}".to_vec();
+        let put = |b: &[u8]| -> ObjectRef {
+            let o = ObjectRef::of(b);
+            let p = root.join("blobs").join(&o.sha256[..2]).join(&o.sha256[2..4]).join(&o.sha256);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b).unwrap();
+            o
+        };
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("format"), format!("{{\"format\":\"{}\"}}", super::super::FORMAT)).unwrap();
+        let w_ref = put(&weights);
+        let hdr_bytes = hdr.to_cbor().unwrap();
+        let hdr_ref = put(&hdr_bytes);
+        let mut view_comp = hdr.components()[0].clone();
+        view_comp.assets.insert("g.json".into(), ObjectRef::of(&own));
+        let view_bytes = Header::new(hdr.chunks.clone(), None, vec![view_comp], BTreeMap::new()).unwrap().to_cbor().unwrap();
+
+        #[cfg(unix)]
+        let _restore = {
+            use std::os::unix::fs::PermissionsExt;
+            fn chmod_all(p: &Path, d: u32, f: u32) {
+                if (d & 0o200) != 0 { let _ = fs::set_permissions(p, fs::Permissions::from_mode(d)); }
+                for e in fs::read_dir(p).into_iter().flatten().flatten() {
+                    if e.path().is_dir() { chmod_all(&e.path(), d, f); } else { let _ = fs::set_permissions(e.path(), fs::Permissions::from_mode(f)); }
+                }
+                if (d & 0o200) == 0 { let _ = fs::set_permissions(p, fs::Permissions::from_mode(d)); }
+            }
+            struct Restore(PathBuf);
+            impl Drop for Restore { fn drop(&mut self) { chmod_all(&self.0, 0o755, 0o644); } }
+            chmod_all(&root, 0o555, 0o444);
+            Restore(root.clone())
+        };
+
+        let ro = Store::open_read_only(&root).unwrap();
+        let ck = ro.checkpoint_by_digest(&hdr_ref.sha256).unwrap();
+        assert!(ck.holds(&w_ref).unwrap() && ck.read("model", "weight").unwrap() == weights);
+        let vck = ro.view(&view_bytes, &[own.clone()]).unwrap();
+        assert_eq!(vck.asset("model", "g.json").unwrap(), own);
+        assert_eq!(vck.read("model", "weight").unwrap(), weights);
+        assert!(!root.join("holds").exists(), "ReadOnlyStore must never create holds/gc.lock");
+
+        // Non-canonical ComfyUI NVFP4 header refused fail-closed on Checkpoint::folder.
+        let bad_dir = dir.path().join("bad-folder");
+        fs::create_dir_all(bad_dir.join(CHUNKS_DIR)).unwrap();
+        let bad = Header::new(vec![ObjectRef::of(&vec![0u8; 16384])], None, vec![Component {
+            name: "t".into(), class: ClassRef::new("cozy", "1", "Toy"),
+            tensors: vec![Tensor { key: "q".into(), dtype: Dtype::BF16, shape: vec![64, 64], body: Body::Encoded {
+                encoding: Encoding::nvfp4(GlobalScale::Divide, NibbleOrder::HighFirst, ScaleLayout::Cublas128x4),
+                parts: vec![
+                    Part { role: "weight".into(), dtype: Dtype::F4, shape: vec![64, 64], chunk: 0, offset: 0, length: 2048 },
+                    Part { role: "scale".into(), dtype: Dtype::F8_E4M3, shape: vec![64, 4], chunk: 0, offset: 4096, length: 256 },
+                    Part { role: "scale_2".into(), dtype: Dtype::F32, shape: vec![1], chunk: 0, offset: 8192, length: 4 },
+                ],
+            } }], ..Default::default()
+        }], BTreeMap::new()).unwrap().to_cbor().unwrap();
+        fs::write(bad_dir.join("model.cozytensors"), bad).unwrap();
+        assert!(Checkpoint::folder(&bad_dir, None).unwrap_err().to_string().contains("high_first"));
     }
 }

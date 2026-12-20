@@ -279,7 +279,7 @@ pub fn resolve_native_te_source(
                 .as_deref()
                 .or(cfg.companion_root.as_deref())
                 .filter(|p| p.join("blobs").is_dir())
-                && let Ok(store) = tensorfs::store::Store::open(store_root)
+                && let Ok(store) = tensorfs::store::ReadOnlyStore::open(store_root)
                 && let Ok(ck) = store.checkpoint_by_digest(&digest_lc)
             {
                 let fp = cfg

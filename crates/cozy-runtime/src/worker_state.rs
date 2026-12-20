@@ -126,6 +126,24 @@ pub struct WorkerState {
     process_poisoned: Mutex<Option<String>>,
     touched_projects: Mutex<BTreeSet<String>>,
     forget_hooks: Mutex<Vec<ForgetProjectHook>>,
+    /// Store leases held per loaded construction and per active `Invoke` (`tfs-315`).
+    construction_leases: Mutex<BTreeMap<String, BTreeSet<String>>>,
+    invoke_leases: Mutex<BTreeMap<String, BTreeSet<String>>>,
+}
+
+/// RAII guard releasing per-invoke `store_leases` when `on_invoke` exits (`tfs-315`).
+pub(crate) struct InvokeLeaseGuard {
+    state: Arc<WorkerState>,
+    request_id: String,
+    active: bool,
+}
+
+impl Drop for InvokeLeaseGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.state.invoke_leases.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.request_id);
+        }
+    }
 }
 
 impl WorkerState {
@@ -161,6 +179,8 @@ impl WorkerState {
             process_poisoned: Mutex::new(None),
             touched_projects: Mutex::new(BTreeSet::new()),
             forget_hooks: Mutex::new(Vec::new()),
+            construction_leases: Mutex::new(BTreeMap::new()),
+            invoke_leases: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -585,6 +605,42 @@ impl WorkerState {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len()
+    }
+
+    /// Record Engine-issued TensorFS `store_leases` for a loaded construction (`tfs-315`).
+    pub fn record_construction_leases(&self, construction: &str, leases: &[String]) {
+        let mut map = self.construction_leases.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(construction.to_owned()).or_default();
+        entry.extend(leases.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
+        if entry.is_empty() {
+            map.remove(construction);
+        }
+    }
+
+    /// Release all TensorFS `store_leases` bound to `construction` (`Command::Release`, `tfs-315`).
+    pub fn release_construction_leases(&self, construction: &str) {
+        self.construction_leases.lock().unwrap_or_else(|e| e.into_inner()).remove(construction);
+    }
+
+    /// Acquire Engine-issued TensorFS `store_leases` for the duration of an `Invoke` (`tfs-315`).
+    pub(crate) fn acquire_invoke_leases(self: &Arc<Self>, request_id: &str, leases: &[String]) -> InvokeLeaseGuard {
+        let cleaned: BTreeSet<String> = leases.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned).collect();
+        let active = !cleaned.is_empty();
+        if active {
+            self.invoke_leases.lock().unwrap_or_else(|e| e.into_inner()).insert(request_id.to_owned(), cleaned);
+        }
+        InvokeLeaseGuard { state: Arc::clone(self), request_id: request_id.to_owned(), active }
+    }
+
+    /// Sorted, deduplicated active TensorFS store leases echoed in `Hello::active_leases` (`tfs-315`).
+    pub fn active_leases(&self) -> Vec<String> {
+        let mut out = BTreeSet::new();
+        for map in [&self.construction_leases, &self.invoke_leases] {
+            for leases in map.lock().unwrap_or_else(|e| e.into_inner()).values() {
+                out.extend(leases.iter().cloned());
+            }
+        }
+        out.into_iter().collect()
     }
 }
 

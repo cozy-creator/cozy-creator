@@ -31,4 +31,4 @@ pub use format::{
     Provenance, Release, ReleaseVisibility, ScaleLayout, Span, TableEntry, TableIndex, Tensor,
     Tree, Value,
 };
-pub use store::{Checkpoint, ReadOnlyStore, Selection};
+pub use store::{Checkpoint, ObjectFetcher, ReadOnlyStore, Selection};

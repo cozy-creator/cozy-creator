@@ -460,6 +460,10 @@ pub struct Load {
     pub models: Vec<Binding>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub attention_pin: String,
+    /// Store lease IDs granted by Engine's single-writer store for checkpoints loaded by this
+    /// construction (`tfs-315`). Workers track and echo active leases in [`Hello::active_leases`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_leases: Vec<String>,
 }
 
 /// Resolve one request before entry and keep it for its Invoke; no device is touched.
@@ -704,6 +708,10 @@ pub struct Invoke {
     /// Optional NCCL communicator bootstrap lease for multi-GPU gangs (`cl-1444`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nccl_bootstrap: Option<NcclBootstrap>,
+    /// Store lease IDs granted by Engine's single-writer store for any per-invoke checkpoints
+    /// (`Invoke.sources`) mapped during this invocation (`tfs-315`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub store_leases: Vec<String>,
 }
 
 /// Warm a loaded construction at `level`; with a `payload`, also prepare its entrypoint's program.
@@ -1036,6 +1044,10 @@ pub struct Hello {
     /// sidecar library (`libstrassen_kernels_sm*.{so,dll}` or `strassen_kernels_apple.metallib`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sidecar_sha256: Option<String>,
+    /// Active TensorFS store lease IDs currently held by this read-only worker (`tfs-315`),
+    /// echoed so Engine's single-writer store can reconcile live worker leases across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_leases: Vec<String>,
 }
 
 /// One preview of a call's latents (`author.preview`): the step it shows, and its picture.
@@ -1795,6 +1807,7 @@ mod tests {
                 step_yield: 1,
                 sidecar_schema_hash: Some("0x0123456789abcdef".into()),
                 sidecar_sha256: Some("c".repeat(64)),
+                active_leases: vec!["lease-1".into()],
             },
             ..Frame::default()
         };

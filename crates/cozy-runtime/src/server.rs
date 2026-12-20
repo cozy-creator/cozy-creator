@@ -34,7 +34,7 @@ use platform::process::{Birth, Exact};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tensorfs::sha256::hex_digest;
-use tensorfs::store::{Checkpoint, ObjectFetcher, Store};
+use tensorfs::store::{Checkpoint, ObjectFetcher, ReadOnlyStore};
 
 use face_swap::{FaceIdentityBindings, extract_face_identity_bindings};
 use crate::host_binding::{
@@ -3116,6 +3116,7 @@ impl ExecutorSession {
                 step_yield: 1,
                 sidecar_schema_hash,
                 sidecar_sha256,
+                active_leases: self.worker_state.active_leases(),
             },
             ..Frame::default()
         }
@@ -3384,6 +3385,17 @@ impl ExecutorSession {
     }
 
     fn on_load(&mut self, load: executor_api::Load) -> Frame {
+        let construction = load.construction.clone();
+        let store_leases = load.store_leases.clone();
+        let frame = self.on_load_inner(load);
+        if frame.ok {
+            self.worker_state
+                .record_construction_leases(&construction, &store_leases);
+        }
+        frame
+    }
+
+    fn on_load_inner(&mut self, load: executor_api::Load) -> Frame {
         let requested_devs = if load.devices.trim().is_empty() {
             self.session_devices()
         } else {
@@ -5375,6 +5387,7 @@ impl ExecutorSession {
             parse_all_cuda_devices(&self.devices)
         };
         for name in constructions {
+            self.worker_state.release_construction_leases(name);
             self.prewarm.release(name);
             if let Some(loaded) = self.constructions.remove(name) {
                 if session_devs.is_empty() {
@@ -5634,6 +5647,9 @@ impl ExecutorSession {
         };
         let _yield_guard =
             ActiveYieldGuard::register(Arc::clone(&self.yield_registry), &request_id);
+        let _invoke_lease_guard = self
+            .worker_state
+            .acquire_invoke_leases(&request_id, &invoke.store_leases);
         let telemetry_scope = strassen::telemetry::enter_scope();
         #[cfg(feature = "cuda")]
         let varena_before = snapshot_varena_device_stats(&self.devices);
@@ -8301,7 +8317,7 @@ fn resolve_h3_plate_lora(
     }
     let mut last_error = "no TensorFS store available".to_owned();
     for path in invoke_source_stores(invoke, loaded_slots, store_root) {
-        match Store::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
+        match ReadOnlyStore::open(&path).and_then(|store| store.checkpoint_by_digest(digest)) {
             Ok(ck) => return Ok(Some(Arc::new(ck.with_fetcher(fetcher)))),
             Err(err) => last_error = err.to_string(),
         }
@@ -10921,7 +10937,7 @@ fn open_binding_checkpoint(
                 "{slot_ctx}: inline view binding requires a TensorFS store path"
             )));
         };
-        let store = Store::open(&store_path).map_err(|e| {
+        let store = ReadOnlyStore::open(&store_path).map_err(|e| {
             Error::Weights(format!(
                 "{slot_ctx}: failed to open TensorFS store {:?}: {e}",
                 store_path.display()
@@ -10969,7 +10985,7 @@ fn open_binding_checkpoint(
         });
     }
     if !binding.store.is_empty() && !binding.snapshot.is_empty() {
-        let store = Store::open(store_path).map_err(|e| {
+        let store = ReadOnlyStore::open(store_path).map_err(|e| {
             Error::Weights(format!(
                 "{slot_ctx}: failed to open TensorFS store {:?}: {e}",
                 store_path.display()
@@ -11102,6 +11118,7 @@ mod tests {
     use tensorfs::format::{
         Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, ObjectRef, Tensor,
     };
+    use tensorfs::store::Store;
 
     use super::*;
     use flux_2::Flux2Model;
@@ -11178,6 +11195,7 @@ mod tests {
                 ..Default::default()
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         }))
     }
 
@@ -11216,6 +11234,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         }))
     }
 
@@ -11616,6 +11635,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(load_reply.ok, "Load failed: {:?}", load_reply.detail);
@@ -11775,6 +11795,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         }))
     }
 
@@ -12301,6 +12322,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -12510,6 +12532,7 @@ mod tests {
                     },
                 ],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(load.ok, "load failed: {load:?}");
@@ -12707,6 +12730,7 @@ mod tests {
                     },
                 ],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(load.ok, "load failed: {load:?}");
@@ -12819,6 +12843,7 @@ mod tests {
                     },
                 ],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(load_img.ok, "image+face load failed: {load_img:?}");
@@ -12860,6 +12885,7 @@ mod tests {
                     },
                 ],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(load_face.ok, "standalone face load failed: {load_face:?}");
@@ -12999,6 +13025,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .expect("load reply");
         assert!(!load_reply.ok);
@@ -13585,6 +13612,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         };
         let (dit_t, vae_t) = select_active_dit_and_vae(&loaded, &invoke_turbo, true);
         assert_eq!(dit_t.id().sha256, model_ck.id().sha256);
@@ -13820,6 +13848,7 @@ mod tests {
                 devices: "1".into(),
                 models: Vec::new(),
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .expect("load reply");
         assert!(!load_reply.ok);
@@ -13993,6 +14022,7 @@ mod tests {
                         ..Binding::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })))
                 .unwrap()
                 .ok
@@ -14081,6 +14111,7 @@ mod tests {
                 vram_budget: None,
                 host_ram_credit_bytes: None,
                 nccl_bootstrap: None,
+                store_leases: Vec::new(),
             })))
             .unwrap();
         assert!(inv.ok, "{inv:?}");
@@ -14336,6 +14367,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -14466,6 +14498,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
 
@@ -14945,6 +14978,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         };
 
         // 1. `Ref2va` selects `ref2va_segment_base_model` + `ref2va_segment_turbo_lora` and aligns
@@ -15262,6 +15296,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         };
 
         let source_slots = open_invoke_source_checkpoints(&invoke, &loaded_slots, None)
@@ -15604,6 +15639,7 @@ mod tests {
             vram_budget: None,
             host_ram_credit_bytes: None,
             nccl_bootstrap: None,
+            store_leases: Vec::new(),
         };
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
@@ -15753,6 +15789,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             }))
         };
         assert!(session.handle_command(load("model-a")).unwrap().ok);
@@ -15870,6 +15907,7 @@ mod tests {
                         ..Default::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })))
                 .unwrap()
                 .ok
@@ -15959,6 +15997,7 @@ mod tests {
                         ..Default::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })))
                 .unwrap()
                 .ok
@@ -15976,6 +16015,7 @@ mod tests {
                         ..Default::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })))
                 .unwrap()
                 .ok
@@ -16041,6 +16081,7 @@ mod tests {
                     ..Default::default()
                 }],
                 attention_pin: String::new(),
+                store_leases: Vec::new(),
             })))
             .unwrap()
             .ok
@@ -16484,6 +16525,7 @@ mod tests {
                 homes: Default::default(),
             }],
             attention_pin: String::new(),
+            store_leases: Vec::new(),
         });
         assert!(!load_refused.ok);
         assert_eq!(load_refused.code, "custom_gpu_kernel_isolation_required");
@@ -16752,6 +16794,7 @@ mod tests {
                         ..Default::default()
                     }],
                     attention_pin: String::new(),
+                    store_leases: Vec::new(),
                 })))
                 .unwrap()
                 .ok
@@ -18247,5 +18290,76 @@ mod tests {
         assert_eq!(newer_img.residency(), Some(WarmResidency::HostRam));
         assert_eq!(active_leased.residency(), Some(WarmResidency::Gpu));
         assert_eq!(other_gpu.residency(), Some(WarmResidency::Gpu));
+    }
+
+    #[test]
+    fn store_leases_tracked_and_echoed_in_hello_active_leases() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_root = dir.path().join("ro-store");
+        fs::create_dir_all(&store_root).unwrap();
+        fs::write(store_root.join("format"), "{\"format\":\"tensorfs.store/1\"}").unwrap();
+        let hdr = build_synthetic_flux2_header_cbor();
+        let hdr_ref = ObjectRef::of(&hdr);
+        let blob = store_root.join("blobs").join(&hdr_ref.sha256[..2]).join(&hdr_ref.sha256[2..4]).join(&hdr_ref.sha256);
+        fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        fs::write(&blob, &hdr).unwrap();
+
+        let mut session = ExecutorSession::new(ServerConfig::default());
+        assert!(session.on_hello().hello.active_leases.is_empty());
+        assert!(session.handle_command(sample_start_command()).unwrap().ok);
+        let mk_load = |c: &str, snap: String, leases: &[&str]| Load {
+            construction: c.into(), tensorfs: None, actor: String::new(), devices: "cuda:0".into(),
+            models: vec![Binding {
+                model_class: "Flux2Transformer2DModel".into(),
+                store: store_root.to_string_lossy().into_owned(),
+                snapshot: snap,
+                ..Binding::default()
+            }],
+            attention_pin: String::new(), store_leases: leases.iter().map(|s| (*s).into()).collect(),
+        };
+        assert!(!session.on_load(mk_load("c-bad", "0".repeat(64), &["must-not-stick"])).ok);
+        assert!(session.on_hello().hello.active_leases.is_empty());
+
+        let loaded = session.on_load(mk_load("c-ro", hdr_ref.id(), &["lease-b", "lease-a", "lease-a"]));
+        assert!(loaded.ok, "RO load failed: {loaded:?}");
+        assert!(!store_root.join("holds").exists(), "RO worker load must never create holds/");
+        assert_eq!(session.on_hello().hello.active_leases, vec!["lease-a", "lease-b"]);
+        {
+            let _inv = session.worker_state.acquire_invoke_leases("req-1", &["lease-inv".into()]);
+            assert_eq!(session.on_hello().hello.active_leases, vec!["lease-a", "lease-b", "lease-inv"]);
+        }
+        assert_eq!(session.on_hello().hello.active_leases, vec!["lease-a", "lease-b"]);
+        session.on_release(&["c-ro".into()]);
+        assert!(session.on_hello().hello.active_leases.is_empty());
+    }
+
+    #[test]
+    fn zero_live_rw_store_open_calls_in_cozy_runtime_src() {
+        fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() { walk_rs(&p, out); } else if p.extension().is_some_and(|x| x == "rs") { out.push(p); }
+            }
+        }
+        let mut files = Vec::new();
+        walk_rs(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        assert!(!files.is_empty());
+        let mut violations = Vec::new();
+        for file in files {
+            let text = fs::read_to_string(&file).unwrap().replace("\r\n", "\n");
+            let prod = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&text);
+            for (idx, raw) in prod.lines().enumerate() {
+                let mut rest = raw.split("//").next().unwrap_or("");
+                while let Some(pos) = rest.find("Store::open(") {
+                    let prev = pos.checked_sub(1).and_then(|i| rest[..=i].chars().next_back());
+                    if !matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == '_') {
+                        violations.push(format!("{}:{}: {}", file.display(), idx + 1, raw.trim()));
+                        break;
+                    }
+                    rest = &rest[pos + "Store::open(".len()..];
+                }
+            }
+        }
+        assert!(violations.is_empty(), "Live RW Store::open( outside #[cfg(test)]:\n{}", violations.join("\n"));
     }
 }
