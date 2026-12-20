@@ -40,7 +40,7 @@ use strassen::engine::Engine;
 use strassen::plan::{DryRunTape, TapeOp};
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
+use strassen::weights::WeightLoader;
 use strassen_media::image::{ImageOutputFormat, decode_image_file_rgb, encode_image_rgb};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
@@ -366,6 +366,15 @@ pub struct BoundFaceComponent<C> {
     pub component_name: String,
     pub config: C,
     pub key_prefix: String,
+}
+
+#[cfg(feature = "cuda")]
+impl<C> BoundFaceComponent<C> {
+    fn loader(&self, engine: &Arc<Engine>) -> Result<WeightLoader> {
+        Ok(strassen_model::open_component_loader(
+            engine, &self.checkpoint, &self.component_name, QuantPolicy::force_bf16(),
+        )?.pp(&self.key_prefix))
+    }
 }
 
 impl<C: fmt::Debug> fmt::Debug for BoundFaceComponent<C> {
@@ -1425,18 +1434,13 @@ impl ModelPlugin for FaceIdentityPlugin {
                         .into(),
                 ));
             };
-            let quant_policy = QuantPolicy::force_bf16();
-            let det_loader = open_component_loader(
-                &engine, &det_slot.checkpoint, &det_slot.component_name, quant_policy.clone(),
-            )?.pp(&det_slot.key_prefix);
+            let det_loader = det_slot.loader(&engine)?;
             let yunet = YuNet::from_loader(&det_loader, det_slot.config.clone())
                 .map_err(|e| ModelError::Weights(format!("Failed to load face detector weights: {e}")))?;
             let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
 
             let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
-                let emb_loader = open_component_loader(
-                    &engine, &emb_slot.checkpoint, &emb_slot.component_name, quant_policy.clone(),
-                )?.pp(&emb_slot.key_prefix);
+                let emb_loader = emb_slot.loader(&engine)?;
                 let net = ArcFaceResNet::from_loader(&emb_loader, emb_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face embedder weights: {e}"))
@@ -1447,9 +1451,7 @@ impl ModelPlugin for FaceIdentityPlugin {
             };
 
             let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
-                let swp_loader = open_component_loader(
-                    &engine, &swp_slot.checkpoint, &swp_slot.component_name, quant_policy,
-                )?.pp(&swp_slot.key_prefix);
+                let swp_loader = swp_slot.loader(&engine)?;
                 let net = AdaInSwapperNet::from_loader(&swp_loader, swp_slot.config.clone())
                     .map_err(|e| {
                         ModelError::Weights(format!("Failed to load face swapper weights: {e}"))
