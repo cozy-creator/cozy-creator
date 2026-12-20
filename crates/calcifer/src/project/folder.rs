@@ -1599,6 +1599,24 @@ impl Folder {
         self.reading_db(|conn| db::meta(conn, "code"))
     }
 
+    /// Reads a local `meta` entry from `project.db`.
+    pub(super) fn meta(&self, key: &str) -> Result<Option<String>, Error> {
+        self.reading_db(|conn| db::meta(conn, key))
+    }
+
+    /// Writes (or clears) a local `meta` entry inside the active `Folder::act` transaction.
+    pub(super) fn set_meta_in_act(&self, key: &str, value: Option<&str>) -> Result<(), Error> {
+        self.extra(|extra| extra.meta.push((key.to_owned(), value.map(str::to_owned))))
+    }
+
+    /// Replaces `written` inside the active `Folder::act` transaction without attaching a request-scoped history diff.
+    pub(super) fn replace_written(&self, next: Written) -> Result<(), Error> {
+        self.writing_written(|written| {
+            *written = next;
+            Ok(())
+        })
+    }
+
     /// The keys its runs were named by (cl-987), its key now last.
     pub(crate) fn keys(&self) -> Result<Vec<String>, Error> {
         self.reading_db(db::keys)

@@ -224,6 +224,9 @@ pub(super) fn enhanced_map(value: Option<&Value>) -> Result<BTreeMap<String, Enh
                     Value::Bool(b) => ep.manual = Some(*b),
                     _ => return Err(invalid(ENHANCED, format!("enhanced.{model_key}.manual must be a boolean or null."))),
                 },
+                // Legacy pre-#5100 multi-beat enhancement entries stored `enhanced.<key>.beats`.
+                // Ignore and drop it on read so existing projects open cleanly instead of failing `Doc::of`.
+                "beats" => {}
                 other => {
                     return Err(invalid(
                         ENHANCED,
@@ -2298,6 +2301,31 @@ mod tests {
         // Invalid `enhanced` shapes are rejected loudly.
         assert!(enhanced_map(Some(&json!("not-an-object"))).is_err());
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"prompt": 42}}))).is_err());
+        assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
+    }
+
+    #[test]
+    fn legacy_enhanced_beats_is_ignored_and_dropped_while_unknown_keys_fail() {
+        let legacy = enhanced_map(Some(&json!({
+            "minimax-h3/generate": {
+                "prompt": "Enhanced summary",
+                "beats": ["Beat 1 enhanced", "Beat 2 enhanced"],
+                "active": true
+            },
+            "minimax-h3/edit": {
+                "beats": ["Only legacy beats"]
+            }
+        })))
+        .expect("legacy enhanced.<key>.beats must not block project load");
+        assert_eq!(
+            legacy.get("minimax-h3/generate").and_then(|e| e.prompt.as_deref()),
+            Some("Enhanced summary")
+        );
+        assert!(legacy.get("minimax-h3/generate").is_some_and(|e| e.active));
+        assert!(
+            !legacy.contains_key("minimax-h3/edit"),
+            "beats-only inactive entry should drop cleanly once beats is ignored"
+        );
         assert!(enhanced_map(Some(&json!({"sdxl/image": {"bogus": "x"}}))).is_err());
     }
 

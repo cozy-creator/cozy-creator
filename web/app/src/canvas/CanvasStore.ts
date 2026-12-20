@@ -133,7 +133,7 @@ import {
 import { isSelf, mentionFrom, numbersOf, SELF, versionIn, versionOf } from "./versions"
 import { endTrimmed, mergeValue, same, spliceOf, wordsChanged } from "./words"
 import { chose, forgetTriggers, renameTriggers } from "./triggers"
-import { getEnhancedEntry, withoutEnhancedEntry } from "./enhancedPrompts"
+import { getEnhancedEntry, withEnhancedEntry } from "./enhancedPrompts"
 import { enhancedModelKey } from "./rewrite"
 import { rewriteStore, type RewriteSettledEvent } from "./rewriteStore"
 import { plainProject } from "../app/view"
@@ -1838,8 +1838,10 @@ export class CanvasStore {
     if (next !== words) this.setDraft(rec.localName, field, next)
     const enhancedRaw = this.valueOf(rec.localName, "enhanced")
     const modelKey = enhancedModelKey(asset.tool, this.valueOf(rec.localName, "models")) ?? ""
-    if (modelKey && getEnhancedEntry(enhancedRaw, modelKey)) {
-      this.setDraft(rec.localName, "enhanced", withoutEnhancedEntry(enhancedRaw, modelKey))
+    const existingEnhanced = modelKey ? getEnhancedEntry(enhancedRaw, modelKey) : undefined
+    if (existingEnhanced?.active) {
+      // Switch back to Original so `<edit:self.N>` is immediately visible without deleting saved/manual Enhanced text.
+      this.setDraft(rec.localName, "enhanced", withEnhancedEntry(enhancedRaw, modelKey, { active: false }))
     }
     this.openDraft(rec.localName)
     this.syncActiveDraftFromLive(rec.id, true, false)

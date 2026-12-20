@@ -36,6 +36,9 @@ pub(crate) use journal::{OpenProject, ProjectStore, RunOwner};
 mod keyed;
 mod view;
 pub(crate) mod model;
+mod migrate;
+#[cfg(test)]
+mod migrate_tests;
 mod nodes;
 mod remote;
 mod render_plan;
@@ -564,6 +567,26 @@ impl Projects {
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
         purge::opened(&project.id, &project.folder);
+        // One-shot, undoable migration for legacy retired prompt fields (`instructions`, H3 beats).
+        match crate::store::blocking(|| migrate::on_open(&project.folder)) {
+            Ok(warnings) if !warnings.is_empty() => {
+                let mut told = project.said.lock().expect("said lock");
+                for warning in warnings {
+                    if !told.contains(&warning) {
+                        told.push(warning);
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    project = %project.id,
+                    code = %error.code,
+                    "legacy prompt migration deferred on open: {}",
+                    error.message
+                );
+            }
+        }
         // Told until a reader hears it: a project closes when nothing holds it, so this open may not be the one read.
         if let Some(said) = copy_note(&project.root) {
             let mut told = project.said.lock().expect("said lock");

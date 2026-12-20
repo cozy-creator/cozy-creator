@@ -1188,12 +1188,20 @@ impl Planning<'_> {
                 self.explicit_slots.insert(field.field.clone(), canonical);
             }
         }
+        let retired_reason = |key: &str| {
+            super::binder::retired_option_reason(id, key)
+                .or_else(|| api::builtins::retired_field_reason(id, key))
+                .or_else(|| {
+                    (api::calcifer::tool::is_auto(id) && key == "instructions")
+                        .then(|| "The `instructions` field is retired; use `prompt` instead.".to_owned())
+                })
+        };
         let mut checked = Map::new();
         // Bind prompts in declaration order, as the render binder does. JSON
         // map iteration may be lexical or insertion-ordered depending on
         // enabled features. The second edit target must be the same in both.
         for field in &tool.fields {
-            if super::binder::retired_option_reason(id, &field.field).is_some() {
+            if retired_reason(&field.field).is_some() {
                 continue;
             }
             let Some(value) = block.get(&field.field) else { continue };
@@ -1203,7 +1211,10 @@ impl Planning<'_> {
         }
         for (key, value) in block {
             let path = format!("{name}.{key}");
-            if let Some(reason) = super::binder::retired_option_reason(id, key) {
+            // Check retired fields BEFORE the `held.contains_key` branch so `cozy apply`
+            // refuses new writes to held retired fields (`instructions`, `summary`, `beats`,
+            // `soundscape`, `music`, etc.) while still allowing explicit `null` to clear them.
+            if let Some(reason) = retired_reason(key) {
                 if value.is_null() && held.contains_key(key) {
                     checked.insert(key.clone(), Value::Null);
                 } else {
@@ -1223,8 +1234,6 @@ impl Planning<'_> {
                     Ok(list) => drop(checked.insert(key.clone(), list)),
                     Err(why) => self.told.error(path, why),
                 }
-            } else if let Some(reason) = api::builtins::retired_field_reason(id, key) {
-                self.told.error(path, reason);
             } else {
                 let known = tool.fields.iter().map(|field| field.field.as_str()).chain(slots.iter().map(|(slot, _)| slot.as_str())).chain([node::LORAS]);
                 let fix = node::near(key, known).map_or_else(String::new, |near| format!(". Did you mean {near}?"));
@@ -2404,46 +2413,69 @@ mod tests {
             told_instr.errors
         );
 
-        // Setting any retired MiniMax-H3 multi-beat field fails loudly with manifest retired reason.
+        // Setting retired fields fails loudly even when already held on disk; `null` clears held retired keys.
+        let held_written = Written {
+            head: vec![],
+            boxes: vec![
+                Boxed {
+                    id: "portrait".into(),
+                    name: "portrait".into(),
+                    fields: vec![("tool".into(), json!("qwen-image-2/image")), ("instructions".into(), json!("held"))],
+                    at: None,
+                },
+                Boxed {
+                    id: "shot".into(),
+                    name: "shot".into(),
+                    fields: vec![
+                        ("tool".into(), json!("minimax-h3/generate")),
+                        ("instructions".into(), json!("held")),
+                        ("summary".into(), json!("held")),
+                        ("beats".into(), json!([{"duration": 6, "description": "held"}])),
+                        ("soundscape".into(), json!("held")),
+                        ("music".into(), json!("held")),
+                    ],
+                    at: None,
+                },
+                Boxed {
+                    id: "auto_box".into(),
+                    name: "auto_box".into(),
+                    fields: vec![("tool".into(), json!("cozy/auto")), ("instructions".into(), json!("held"))],
+                    at: None,
+                },
+            ],
+        };
+        let held_names: BTreeSet<String> = ["portrait", "shot", "auto_box"].into_iter().map(str::to_owned).collect();
+        let held_canonical: HashMap<String, String> = held_names.iter().map(|s| (s.clone(), s.clone())).collect();
+        let run_held = |node: &str, id: &str, t: &api::calcifer::tool::Tool, block: Map<String, Value>| {
+            let mut planning = Planning {
+                folder: &folder, lock: &lock, written: &held_written, canvas: &canvas_rows,
+                document: &document, tools: &tools, bases: &bases, names: held_names.clone(),
+                canonical_names: held_canonical.clone(), batch_attached: HashMap::new(),
+                batch_detached: BTreeSet::new(), fields: &fields, force: false, told: Told::default(),
+                changes: vec![], conflicts: vec![], kept: vec![], reads: values::reads_of(""),
+                node_name: String::new(), edit_target: None, tool_slots: vec![],
+                slot_targets: HashMap::new(), explicit_slots: HashMap::new(),
+            };
+            (planning.checked_block(node, id, t, &block), planning.told)
+        };
+
+        let (res, told_held) = run_held("portrait", "qwen-image-2/image", &tool, serde_json::from_value(json!({ "instructions": "new" })).unwrap());
+        assert!(res.is_none() && told_held.errors.iter().any(|e| e.path == "portrait.instructions"));
+        let (cleared, told_clr) = run_held("portrait", "qwen-image-2/image", &tool, serde_json::from_value(json!({ "instructions": null })).unwrap());
+        assert_eq!(cleared.unwrap().get("instructions"), Some(&Value::Null));
+        assert!(told_clr.errors.is_empty());
+
+        let auto_tool = api::calcifer::tool::auto_tool("image");
+        assert!(run_held("auto_box", "cozy/auto", &auto_tool, serde_json::from_value(json!({ "instructions": "new" })).unwrap()).0.is_none());
+
         let h3_tool = api::builtins::tool_of("minimax-h3/generate").unwrap();
         for retired in ["instructions", "summary", "beats", "soundscape", "music"] {
-            let mut planning = Planning {
-                folder: &folder,
-                lock: &lock,
-                written: &written,
-                canvas: &canvas_rows,
-                document: &document,
-                tools: &tools,
-                bases: &bases,
-                names: names.clone(),
-                canonical_names: canonical_names.clone(),
-                batch_attached: HashMap::new(),
-                batch_detached: BTreeSet::new(),
-                fields: &fields,
-                force: false,
-                told: Told::default(),
-                changes: vec![],
-                conflicts: vec![],
-                kept: vec![],
-                reads: values::reads_of(""),
-                node_name: String::new(),
-                edit_target: None,
-                tool_slots: vec![],
-                slot_targets: HashMap::new(),
-                explicit_slots: HashMap::new(),
-            };
-            let block: Map<String, Value> =
-                serde_json::from_value(json!({ retired: "legacy" })).unwrap();
-            let res = planning.checked_block("shot", "minimax-h3/generate", &h3_tool, &block);
-            assert!(res.is_none(), "minimax-h3/generate must reject {retired}");
+            let (res, told_h3) = run_held("shot", "minimax-h3/generate", &h3_tool, serde_json::from_value(json!({ retired: "legacy" })).unwrap());
+            assert!(res.is_none(), "minimax-h3/generate must reject held {retired}");
             assert!(
-                planning
-                    .told
-                    .errors
-                    .iter()
-                    .any(|e| e.path == format!("shot.{retired}") && e.message.contains("retired")),
+                told_h3.errors.iter().any(|e| e.path == format!("shot.{retired}") && e.message.contains("retired")),
                 "expected retired-field refusal for minimax-h3.{retired}, got {:?}",
-                planning.told.errors
+                told_h3.errors
             );
         }
     }

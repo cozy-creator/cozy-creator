@@ -337,7 +337,7 @@ pub(super) fn diffed(before: &Written, after: &Written) -> Vec<Change> {
 }
 
 /// `names` as a person says them: `a`, `a and b`, `a, b and c`, `a, b and 4 more`.
-fn listing(names: &[&str]) -> String {
+pub(super) fn listing(names: &[&str]) -> String {
     match names {
         [] => String::new(),
         [one] => (*one).to_owned(),
@@ -571,6 +571,52 @@ pub(super) fn committed(folder: &Folder, entries: Option<Vec<Entry>>) {
     let book = book(folder);
     *book.entries.lock().unwrap_or_else(|e| e.into_inner()) = entries;
     tell(folder, &book);
+}
+
+/// Whether the project's history already contains an entry tagged with `edit_tag`
+/// (whether standing or undone).
+pub(super) fn has_edit_tag(folder: &Folder, edit_tag: &str) -> bool {
+    book(folder)
+        .entries
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .any(|entry| entry.edits.iter().any(|tag| tag == edit_tag))
+}
+
+/// Prepares a single undoable history entry for a system-initiated edit (such as a one-shot
+/// project-open migration) inside an active `Folder::act` transaction. Call [`committed`] with
+/// the returned entry list once the transaction commits.
+pub(super) fn prepare_system_entry(
+    folder: &Folder,
+    words: String,
+    edit_tag: &str,
+    before: &Written,
+    after: &Written,
+) -> Result<Option<Vec<Entry>>, Error> {
+    let changes = diffed(before, after);
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let book = book(folder);
+    let mut entries = book.entries.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let id = entries.last().map_or(0, |entry| entry.id) + 1;
+    let entry = Entry {
+        uid: super::new_key(),
+        id,
+        at_ms: now_ms(),
+        by: By { via: "api".to_owned(), client: Some("cozy-migration".to_owned()) },
+        words,
+        edits: vec![edit_tag.to_owned()],
+        changes,
+        undone: None,
+    };
+    let row = entry.row();
+    entries.push(entry);
+    let over = entries.len().saturating_sub(KEPT);
+    let gone = entries.drain(..over).map(|entry| (entry.uid, entry.id)).collect();
+    folder.write_ops(vec![row], gone)?;
+    Ok(Some(entries))
 }
 
 fn tell(folder: &Folder, book: &Book) {

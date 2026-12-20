@@ -26,11 +26,13 @@ export interface ToolStep {
 }
 
 const said = (value: unknown) => typeof value === "string" && value.trim() !== ""
-/** Where a box of `tool` holds its words, when it holds any: its main text (`mainText`), or with no tool the list knows, what its fields hold
- *  says (`fieldsOf`). */
+/** Where a box of `tool` holds its words, when it holds any: its main text (`mainText`), falling back to a held legacy
+ *  `instructions` field if the canonical field is empty so tool swaps fold it into `prompt` instead of silently deleting it. */
 function wordsIn(fields: Fields, tool: Tool | undefined): string | undefined {
   const field = mainText(tool ? tool.fields : fromFields(fields))?.field
-  return field !== undefined && said(fields[field]) ? field : undefined
+  if (field !== undefined && said(fields[field])) return field
+  if (said(fields.instructions)) return "instructions"
+  return undefined
 }
 /** Its words moved from where a box of `from` holds them to where `tool` reads them: the fields that change. */
 function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool): Fields {
@@ -40,15 +42,16 @@ function wordsTo(fields: Fields, from: Tool | undefined, tool: Tool): Fields {
 }
 
 /**
- * Migrates the Original prompt across primary prompt field names
- * whenever `fromField !== toField`, `fromVal` is a non-empty string, and `toVal` is empty/unset.
- * Clears `[fromField]: null` so it never lingers as a read-only `HeldLine`, and never touches `enhanced`.
+ * Migrates the Original prompt across primary prompt field names (and folds any held legacy `instructions`
+ * into the target primary prompt field) whenever `fromField !== toField`, `fromVal` is a non-empty string,
+ * and `toVal` is empty/unset. Clears `[fromField]: null` so it never lingers as a read-only `HeldLine`,
+ * and never touches `enhanced`.
  */
 export function migratePromptField(fields: Fields, from: Tool | undefined, to: Tool | undefined): Fields {
   if (!to) return {}
-  const fromField = mainText(from ? from.fields : fromFields(fields))?.field
-  const toField = mainText(to.fields)?.field
-  if (!fromField || !toField || fromField === toField) return {}
+  const fromField = wordsIn(fields, from)
+  const toField = mainText(to.fields)?.field ?? "prompt"
+  if (!fromField || fromField === toField) return {}
   const fromVal = fields[fromField]
   const toVal = fields[toField]
   if (said(fromVal) && !said(toVal)) {
@@ -149,11 +152,26 @@ export function goingOn(asset: Asset, fields: Fields, from: Tool | undefined, to
 /** Its tool coming off leaves the box's kind and its words: where `from`, that tool, held them, or on a box of words as its text. */
 export function comingOff(asset: Asset, fields: Fields, from: Tool | undefined): ToolStep {
   const words = wordsIn(fields, from)
-  // Named in what's sent, they stay as the rest of what the tool asked goes.
-  const kept: Fields = words && asset.kind !== "text" ? { [words]: fields[words] } : {}
-  const own = { ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))), ...kept, node_kind: asset.kind }
+  const target = words === "instructions" ? "prompt" : words
+  // Named in what's sent, they stay as the rest of what the tool asked goes (folding legacy `instructions` into `prompt`).
+  const kept: Fields =
+    words && target && asset.kind !== "text"
+      ? target === words
+        ? { [words]: fields[words] }
+        : { [target]: fields[words], [words]: null }
+      : {}
+  const shownKept: Fields = words && target && asset.kind !== "text" ? { [target]: fields[words] } : {}
+  const own = { ...Object.fromEntries(Object.entries(fields).filter(([field]) => OWN.includes(field))), ...shownKept, node_kind: asset.kind }
   const gone = Object.keys(fields).filter((field) => !OWN.includes(field))
-  const back = { row: rowBack(asset), tool: asset.tool ?? "", fields: { ...Object.fromEntries(gone.map((field) => [field, fields[field]])), node_kind: fields.node_kind ?? null } }
+  const back = {
+    row: rowBack(asset),
+    tool: asset.tool ?? "",
+    fields: {
+      ...(target && words && target !== words && asset.kind !== "text" ? { [target]: fields[target] ?? null } : {}),
+      ...Object.fromEntries(gone.map((field) => [field, fields[field]])),
+      node_kind: fields.node_kind ?? null,
+    },
+  }
   if (holdsPictures(asset)) return { row: { tool: undefined, standing: "current", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
   if (asset.kind !== "text") return { row: { tool: undefined, kind: asset.kind, noun: asset.noun, standing: "missing", fields: own, timeline: undefined }, tool: "", fields: { ...kept, node_kind: asset.kind }, back, lost: [] }
   const text: Fields = words ? { [words]: null, text: fields[words] } : {}
