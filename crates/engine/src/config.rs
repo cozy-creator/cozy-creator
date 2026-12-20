@@ -28,7 +28,7 @@ pub struct Flags {
     pub home: Option<PathBuf>,
     /// Dev-only explicit CLI override permitting unpinned local kernel sidecars (`cl-1446`;
     /// bypasses pinned SHA-256 digest enforcement while still enforcing ABI/schema_hash/SM checks).
-    #[arg(long = "allow-unpinned-kernels")]
+    #[arg(long = "allow-unpinned-kernels", hide = true)]
     pub allow_unpinned_kernels: bool,
 }
 

@@ -20,7 +20,7 @@ use crate::regime::{
 };
 use crate::scratch::ScratchArena;
 use crate::weights::{
-    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionClass, RegionState, Source,
+    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionState, Source,
 };
 
 const MIB: usize = 1024 * 1024;
@@ -1306,7 +1306,7 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
     let owner = mgr.register_owner("ulysses-comm");
 
-    // 1. WeightRegion marked `RegionClass::NcclRegistered` MUST NEVER be evicted by reclaim or demote!
+    // 1. WeightRegion whose VA range is NCCL-pinned MUST NEVER be evicted by reclaim or demote!
     let reg_nccl = owner
         .weight_region(4 * MIB, Arc::new(MockWeightSource::new(1)), None)
         .unwrap();
@@ -1318,8 +1318,9 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
         drop(unsafe { reg_nccl.use_on(1) }.unwrap());
         drop(unsafe { reg_std.use_on(1) }.unwrap());
     }
-    reg_nccl.set_region_class(RegionClass::NcclRegistered);
-    assert_eq!(reg_nccl.region_class(), RegionClass::NcclRegistered);
+    let reg_nccl_pin_guard = mgr
+        .register_nccl_pinned_range_guard(reg_nccl.ptr(), 4 * MIB)
+        .unwrap();
     assert!(reg_nccl.is_nccl_registered());
 
     // 2. ScratchArena with first 2 MiB registered with NCCL, second 2 MiB unpinned:
@@ -1369,7 +1370,7 @@ fn var047_nccl_registered_pages_immune_to_reclaim_trim_and_pause() {
     assert_eq!(reg_nccl.state(), RegionState::Mapped);
 
     // Deregister everything -> now reclaim / unmap / free succeed cleanly!
-    reg_nccl.set_region_class(RegionClass::Standard);
+    drop(reg_nccl_pin_guard);
     drop(arena_pin_guard);
     assert!(mgr.unregister_nccl_pinned_range(comm_pin_id));
 

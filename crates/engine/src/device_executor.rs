@@ -1049,7 +1049,7 @@ fn validate_sidecar_dir_for_spawn(
 ) -> io::Result<()> {
     if requires_gpu && strict_pins && !allow_unpinned && sidecar_dir.is_none() {
         return Err(io::Error::other(
-            "refusing to start strict-pinned GPU executor without a verified --sidecar / --metallib directory (sidecar_abi_mismatch): local kernel sidecar verification failed or sidecar is missing; run `cozy doctor --install-gpu` or pass `--allow-unpinned-kernels` for local dev",
+            "refusing to start strict-pinned GPU executor without a verified --sidecar / --metallib directory (sidecar_abi_mismatch): local kernel sidecar verification failed or sidecar is missing; run `cozy doctor --install-gpu`",
         ));
     }
     Ok(())
@@ -1139,8 +1139,9 @@ impl DeviceExecutor {
             }
             _ => {
                 let allow_unpinned =
-                    crate::machine::local_sidecars::allow_unpinned_kernels_for_executors()
-                        || strassen_kernels::pins::allow_unpinned_kernels_active();
+                    strassen_kernels::pins::allow_unpinned_kernels_build_allowed()
+                        && (crate::machine::local_sidecars::allow_unpinned_kernels_for_executors()
+                            || strassen_kernels::pins::allow_unpinned_kernels_active());
                 let requires_gpu = !config.seal.devices.trim().is_empty();
                 validate_sidecar_dir_for_spawn(
                     config.sidecar_dir.as_deref(),

@@ -36,6 +36,9 @@ pub const SEALED_ENV_NAMES: &[&str] = &[
     "OMP_NUM_THREADS",
     "TMPDIR",
     "CUDA_CACHE_PATH",
+    "NCCL_GRAPH_REGISTER",
+    "NCCL_LOCAL_REGISTER",
+    "NCCL_RUNTIME_CONNECT",
     "NCCL_NVLS_ENABLE",
 ];
 
@@ -1891,6 +1894,9 @@ mod tests {
             std::io::ErrorKind::InvalidInput
         );
         assert!(SEALED_ENV_NAMES.contains(&"CUDA_VISIBLE_DEVICES"));
+        assert!(SEALED_ENV_NAMES.contains(&"NCCL_GRAPH_REGISTER"));
+        assert!(SEALED_ENV_NAMES.contains(&"NCCL_LOCAL_REGISTER"));
+        assert!(SEALED_ENV_NAMES.contains(&"NCCL_RUNTIME_CONNECT"));
         assert!(SEALED_ENV_NAMES.contains(&"NCCL_NVLS_ENABLE"));
         assert!(!SEALED_ENV_NAMES.contains(&"TENSORFS_HOME"));
         assert!(!SEALED_ENV_NAMES.contains(&"COZY_HOME"));

@@ -635,3 +635,82 @@ impl Drop for Tree {
         let _ = self.kill();
     }
 }
+
+const MAX_ETXTBSY_RETRIES: usize = 20;
+const ETXTBSY_RETRY_BACKOFF: Duration = Duration::from_millis(5);
+
+fn retry_on_etxtbsy_with_backoff<T>(
+    backoff: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    for attempt in 0..=MAX_ETXTBSY_RETRIES {
+        match op() {
+            Ok(out) => return Ok(out),
+            Err(err)
+                if err.kind() == io::ErrorKind::ExecutableFileBusy
+                    && attempt < MAX_ETXTBSY_RETRIES =>
+            {
+                if !backoff.is_zero() {
+                    std::thread::sleep(backoff);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!()
+}
+
+/// Executes a freshly staged binary (`cmd.output()`), retrying transient Linux `ETXTBSY`
+/// (`ExecutableFileBusy`) caused by a concurrent thread forking a subprocess before `O_CLOEXEC`
+/// closes the staging file descriptor.
+pub fn run_staged_command(cmd: &mut Command) -> io::Result<std::process::Output> {
+    retry_on_etxtbsy_with_backoff(ETXTBSY_RETRY_BACKOFF, || cmd.output())
+}
+
+/// Spawns a freshly staged binary (`cmd.spawn()`), retrying transient Linux `ETXTBSY`
+/// (`ExecutableFileBusy`) caused by a concurrent thread forking a subprocess before `O_CLOEXEC`
+/// closes the staging file descriptor.
+pub fn spawn_staged_command(cmd: &mut Command) -> io::Result<Child> {
+    retry_on_etxtbsy_with_backoff(ETXTBSY_RETRY_BACKOFF, || cmd.spawn())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_on_etxtbsy_recovers_transient_busy_and_bounds_exhaustion() {
+        let mut attempts = 0usize;
+        let value = retry_on_etxtbsy_with_backoff(Duration::ZERO, || {
+            attempts += 1;
+            if attempts < 4 {
+                Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "busy"))
+            } else {
+                Ok("ok")
+            }
+        })
+        .expect("transient ETXTBSY should recover");
+        assert_eq!(value, "ok");
+        assert_eq!(attempts, 4);
+
+        // Non-ETXTBSY errors fail immediately without retrying.
+        let mut other_attempts = 0usize;
+        let err = retry_on_etxtbsy_with_backoff::<()>(Duration::ZERO, || {
+            other_attempts += 1;
+            Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(other_attempts, 1);
+
+        // Persistent ETXTBSY stops after MAX_ETXTBSY_RETRIES + 1 total attempts.
+        let mut busy_attempts = 0usize;
+        let err = retry_on_etxtbsy_with_backoff::<()>(Duration::ZERO, || {
+            busy_attempts += 1;
+            Err(io::Error::new(io::ErrorKind::ExecutableFileBusy, "stuck"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert_eq!(busy_attempts, MAX_ETXTBSY_RETRIES + 1);
+    }
+}

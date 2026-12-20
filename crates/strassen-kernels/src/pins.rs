@@ -124,24 +124,48 @@ pub const fn strict_kernel_pins_enabled() -> bool {
     KERNEL_PINS_STRICT
 }
 
+/// Return `true` iff this binary was compiled as a dev build permitted to honor the explicit
+/// `--allow-unpinned-kernels` override: debug builds (`cfg!(debug_assertions)`) or builds
+/// explicitly opting in via Cargo feature `dev-unpinned-kernels` (which `build.rs` forbids under
+/// the `dist` release profile and `strict-kernel-pins*`).
+#[inline]
+pub const fn allow_unpinned_kernels_build_allowed() -> bool {
+    cfg!(any(debug_assertions, feature = "dev-unpinned-kernels"))
+}
+
 /// Enable or disable the explicit dev-only unpinned kernel override in-process (`cl-1446`).
 ///
 /// Only explicit CLI/dev opt-ins (`--allow-unpinned-kernels` or a dev-gated `--strassen` hot-swap)
-/// may enable this; ABI version, `struct_size`, `SIDECAR_SCHEMA_HASH`, embedded `(built_sm, built_os)`,
-/// and required slots remain enforced even when active.
+/// on dev builds may enable this; release/non-dev builds always ignore the override. ABI version,
+/// `struct_size`, `SIDECAR_SCHEMA_HASH`, embedded `(built_sm, built_os)`, and required slots
+/// remain enforced even when active.
 #[inline]
 pub fn set_allow_unpinned_kernels(allow: bool) {
-    ALLOW_UNPINNED_KERNELS.store(allow, Ordering::Release);
+    ALLOW_UNPINNED_KERNELS.store(
+        allow && allow_unpinned_kernels_build_allowed(),
+        Ordering::Release,
+    );
 }
 
-/// Return `true` iff an explicit dev-only unpinned kernel override is active (either via
-/// [`set_allow_unpinned_kernels`] or `--allow-unpinned-kernels` passed on process argv).
-/// Never reads any environment variable (`cl-1446`).
+#[inline]
+fn allow_unpinned_kernels_effective(
+    build_allowed: bool,
+    override_set: bool,
+    argv_has_flag: bool,
+) -> bool {
+    build_allowed && (override_set || argv_has_flag)
+}
+
+/// Return `true` iff an explicit dev-only unpinned kernel override is active on a dev build
+/// (either via [`set_allow_unpinned_kernels`] or `--allow-unpinned-kernels` passed on process
+/// argv). Release/non-dev builds always return `false`. Never reads any environment variable
+/// (`cl-1446`).
 pub fn allow_unpinned_kernels_active() -> bool {
-    if ALLOW_UNPINNED_KERNELS.load(Ordering::Acquire) {
-        return true;
-    }
-    std::env::args_os().any(|arg| arg == "--allow-unpinned-kernels")
+    allow_unpinned_kernels_effective(
+        allow_unpinned_kernels_build_allowed(),
+        ALLOW_UNPINNED_KERNELS.load(Ordering::Acquire),
+        std::env::args_os().any(|arg| arg == "--allow-unpinned-kernels"),
+    )
 }
 
 /// Look up the compiled-in expected lowercase 64-hex SHA-256 digest for `(target, sm)` when the
@@ -466,5 +490,18 @@ mod tests {
         let err = validate_kernel_pins(&empty_input, &spec, true, PlatformSet::LinuxX86_64, None)
             .unwrap_err();
         assert!(err.contains("kernel_input_hash"));
+    }
+
+    #[test]
+    fn allow_unpinned_kernels_effective_is_disabled_on_non_dev_builds() {
+        assert!(!allow_unpinned_kernels_effective(false, false, false));
+        assert!(!allow_unpinned_kernels_effective(false, true, false));
+        assert!(!allow_unpinned_kernels_effective(false, false, true));
+        assert!(!allow_unpinned_kernels_effective(false, true, true));
+
+        assert!(!allow_unpinned_kernels_effective(true, false, false));
+        assert!(allow_unpinned_kernels_effective(true, true, false));
+        assert!(allow_unpinned_kernels_effective(true, false, true));
+        assert!(allow_unpinned_kernels_effective(true, true, true));
     }
 }

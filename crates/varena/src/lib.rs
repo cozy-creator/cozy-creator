@@ -68,7 +68,7 @@ pub mod weights;
 #[cfg(feature = "cuda")]
 pub use weights::{
     Fill, FillDestination, FillOwners, FillResource, FillRetirement, FillSession, FillTicket,
-    LoopPlan, Pin, Region, RegionClass, RegionState, Source, WeightRegion,
+    LoopPlan, Pin, Region, RegionState, Source, WeightRegion,
 };
 
 /// Single-authority per-GPU `GpuMemoryManager`, 4-rung `reclaim()`, capture/replay guards,

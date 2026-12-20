@@ -20,11 +20,6 @@ use libloading::Library;
 use crate::cuda_ffi::{CuDevicePtr, CuStream, StreamHandle};
 use crate::{Error, Result};
 
-/// Minimum NCCL version (`2.32.3` -> `23203`) required before NCCL graph/local buffer registration
-/// (`NCCL_GRAPH_REGISTER=1` / `NCCL_LOCAL_REGISTER=1`) may ever be opted into, preventing
-/// NVIDIA/nccl#2362 multi-segment VMM allocation aliasing (`var-047`).
-pub const MIN_NCCL_REGISTRATION_VERSION: i32 = 23203;
-
 /// Default upper bound on simultaneously live NCCL communicators per physical GPU (`var-047`).
 pub const DEFAULT_MAX_LIVE_COMMS_PER_GPU: usize = 2;
 
@@ -42,24 +37,13 @@ pub enum NcclCommMemStat {
     GpuMemTotal = 3,
 }
 
-/// Active NCCL buffer-registration mode chosen before communicator init (`var-047`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NcclRegistrationPolicy {
-    /// Default safe mode: `NCCL_GRAPH_REGISTER=0` and `NCCL_LOCAL_REGISTER=0` imposed by Engine's
-    /// launch seal before worker `exec` so VMM page remaps can never silently alias peer IPC imports.
-    Disabled,
-    /// Explicit programmatic opt-in mode (only allowed when `ncclGetVersion >= 23203` / NCCL >= 2.32.3;
-    /// caller MUST also pin registered VA ranges in `varena::GpuMemoryManager`).
-    Enabled,
-}
-
 /// Configuration for initializing an [`NcclWorld`] clique (`var-047`).
+///
+/// NCCL graph/local buffer registration (`NCCL_GRAPH_REGISTER=0`, `NCCL_LOCAL_REGISTER=0`) and
+/// upfront peer connect (`NCCL_RUNTIME_CONNECT=0`) are unconditionally imposed by Engine's launch
+/// seal before worker `exec` to prevent NVIDIA/nccl#2362 multi-segment VMM aliasing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NcclWorldConfig {
-    /// Explicit programmatic opt-in to NCCL graph/local buffer registration. Always defaults to
-    /// `false` (no runtime env-var gate). When `true`, requires `ncclGetVersion >= 23203`
-    /// (NCCL >= 2.32.3) and fails loudly if older.
-    pub allow_buffer_registration: bool,
     /// Run a 1-byte warm-up `ncclAllReduce` plus pairwise grouped `ncclSend`/`ncclRecv` immediately
     /// after `ncclCommInitAll` so NCCL connects all collective and P2P peer channels and allocates
     /// its GPU buffers before we debit `ExternalVramKind::NcclComm`.
@@ -72,33 +56,10 @@ pub struct NcclWorldConfig {
 impl Default for NcclWorldConfig {
     fn default() -> Self {
         Self {
-            allow_buffer_registration: false,
             warmup_exchange: true,
             max_live_comms_per_gpu: None,
         }
     }
-}
-
-/// Pure validator enforcing the `var-047` NCCL registration policy:
-/// - Default (`allow_opt_in == false`): returns [`NcclRegistrationPolicy::Disabled`] (relying on
-///   Engine's launch seal imposing `NCCL_GRAPH_REGISTER=0`, `NCCL_LOCAL_REGISTER=0`, and
-///   `NCCL_RUNTIME_CONNECT=0` prior to `exec` without runtime process-env mutation).
-/// - Explicit opt-in (`allow_opt_in == true`): requires `nccl_version >= 23203` (NCCL >= 2.32.3)
-///   and fails loudly with [`Error::Unsupported`] on older NCCL versions vulnerable to
-///   NVIDIA/nccl#2362 multi-segment VMM aliasing.
-pub fn validate_nccl_registration_policy(
-    allow_opt_in: bool,
-    nccl_version: i32,
-) -> Result<NcclRegistrationPolicy> {
-    if !allow_opt_in {
-        return Ok(NcclRegistrationPolicy::Disabled);
-    }
-    if nccl_version < MIN_NCCL_REGISTRATION_VERSION {
-        return Err(Error::Unsupported(format!(
-            "NCCL buffer registration opt-in rejected: linked NCCL version {nccl_version} < {MIN_NCCL_REGISTRATION_VERSION} (requires NCCL >= 2.32.3 to prevent NVIDIA/nccl#2362 multi-segment VMM aliasing; disable buffer registration or upgrade libnccl)"
-        )));
-    }
-    Ok(NcclRegistrationPolicy::Enabled)
 }
 
 /// Bounded per-GPU tracker of simultaneously live NCCL communicators (`var-047`).
@@ -698,16 +659,6 @@ impl NcclProbe {
     pub fn supports_multi_gpu(&self) -> bool {
         self.available && self.has_comm_revoke
     }
-
-    /// True iff NCCL version is `>= 2.32.3` (`23203`), required before buffer registration opt-in
-    /// (`var-047`, preventing NVIDIA/nccl#2362 multi-segment VMM aliasing).
-    #[inline]
-    pub fn supports_safe_registration(&self) -> bool {
-        self.available
-            && self
-                .version
-                .is_some_and(|v| v >= MIN_NCCL_REGISTRATION_VERSION)
-    }
 }
 
 /// Cheap, process-wide cached startup probe of NVIDIA NCCL (`libnccl.so.2`) and `ncclCommRevoke`.
@@ -800,7 +751,6 @@ pub struct NcclWorld {
     revoke_lock: Mutex<()>,
     version: i32,
     world_tag: u64,
-    registration_policy: NcclRegistrationPolicy,
     comm_mem_bytes: Vec<u64>,
     _live_slot_guard: LiveCommSlotGuard,
 }
@@ -846,8 +796,6 @@ impl NcclWorld {
             .try_acquire(devices, config.max_live_comms_per_gpu)?;
         let lib = NcclLib::load()?;
         let version = lib.version()?;
-        let registration_policy =
-            validate_nccl_registration_policy(config.allow_buffer_registration, version)?;
         let ndev = c_int::try_from(devices.len())
             .map_err(|_| Error::Config("device list length overflows c_int".to_owned()))?;
 
@@ -942,7 +890,6 @@ impl NcclWorld {
             revoke_lock: Mutex::new(()),
             version,
             world_tag,
-            registration_policy,
             comm_mem_bytes,
             _live_slot_guard: live_slot_guard,
         })
@@ -952,12 +899,6 @@ impl NcclWorld {
     #[inline]
     pub fn comm_mem_bytes(&self, rank: usize) -> Option<u64> {
         self.comm_mem_bytes.get(rank).copied()
-    }
-
-    /// Active NCCL buffer-registration policy enforced for this clique (`var-047`).
-    #[inline]
-    pub fn registration_policy(&self) -> NcclRegistrationPolicy {
-        self.registration_policy
     }
 
     /// Query live `ncclCommMemStats(comm, ncclStatGpuMemTotal)` for `rank` if exported.
@@ -2265,47 +2206,13 @@ mod tests {
         assert_eq!(NcclCommMemStat::GpuMemSuspended as i32, 1);
         assert_eq!(NcclCommMemStat::GpuMemPersist as i32, 2);
         assert_eq!(NcclCommMemStat::GpuMemTotal as i32, 3);
-        assert_eq!(MIN_NCCL_REGISTRATION_VERSION, 23203);
     }
 
     #[test]
-    fn var047_registration_policy_defaults_disabled_and_rejects_old_nccl_on_opt_in() {
+    fn var047_world_config_defaults_to_warmup_exchange() {
         let cfg = NcclWorldConfig::default();
-        assert!(!cfg.allow_buffer_registration);
         assert!(cfg.warmup_exchange);
-
-        // Default (opt-in = false): ALWAYS Disabled regardless of NCCL version, without mutating
-        // process environment at runtime (Engine's launch seal imposes NCCL_GRAPH_REGISTER=0 /
-        // NCCL_LOCAL_REGISTER=0 / NCCL_RUNTIME_CONNECT=0 before worker exec).
-        assert_eq!(
-            validate_nccl_registration_policy(false, 22803).unwrap(),
-            NcclRegistrationPolicy::Disabled
-        );
-        assert_eq!(
-            validate_nccl_registration_policy(false, 23207).unwrap(),
-            NcclRegistrationPolicy::Disabled
-        );
-
-        // Explicit opt-in on NCCL < 2.32.3 (e.g. 2.28.3 or 2.32.2) MUST fail loudly!
-        let err_228 = validate_nccl_registration_policy(true, 22803)
-            .expect_err("NCCL 2.28.3 must be rejected on registration opt-in");
-        assert!(
-            matches!(err_228, Error::Unsupported(ref msg) if msg.contains("23203") && msg.contains("2362")),
-            "unexpected error: {err_228:?}"
-        );
-        let err_2322 = validate_nccl_registration_policy(true, 23202)
-            .expect_err("NCCL 2.32.2 must be rejected on registration opt-in");
-        assert!(matches!(err_2322, Error::Unsupported(_)));
-
-        // Explicit opt-in on NCCL >= 2.32.3 succeeds!
-        assert_eq!(
-            validate_nccl_registration_policy(true, 23203).unwrap(),
-            NcclRegistrationPolicy::Enabled
-        );
-        assert_eq!(
-            validate_nccl_registration_policy(true, 23207).unwrap(),
-            NcclRegistrationPolicy::Enabled
-        );
+        assert_eq!(cfg.max_live_comms_per_gpu, None);
     }
 
     #[test]
