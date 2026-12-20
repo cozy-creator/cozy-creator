@@ -47,6 +47,8 @@ pub mod private_exec;
 pub mod release;
 #[cfg(feature = "seams-core")]
 pub mod service;
+#[cfg(feature = "seams-core")]
+pub mod shm;
 pub mod signal;
 #[cfg(feature = "seams-core")]
 pub mod tail;
