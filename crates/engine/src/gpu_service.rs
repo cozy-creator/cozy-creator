@@ -663,6 +663,15 @@ struct Session {
     /// Estimated host-RAM footprint (bytes) of standalone `cozy-llama` weights + runtime when
     /// this session holds a live `NativeExecutor::Llm` process (`MG-1`, D2).
     llm_host_bytes: u64,
+    /// Per-construction encoded weight sizes recorded at load/call time so idle `Level::Host`
+    /// warm Strassen caches stay accurately accounted in `HostRamBudget` until released.
+    loaded_host_bytes: BTreeMap<String, u64>,
+    /// Last explicit `Invoke.host_ram_credit_bytes` granted to this worker (`S2`).
+    last_host_ram_credit_bytes: Option<u64>,
+    /// RAII host-RAM reservation held while this session sits idle with retained host caches
+    /// (standalone `cozy-llama` weights or Strassen `Level::Host` constructions), dropped
+    /// automatically on eviction, termination, or worker reap/loss.
+    retained_host_lease: Option<crate::scheduler::host_budget::HostRamGrant>,
     /// Engine-assigned monotonic worker incarnation for this spawned Strassen worker (`>= 1`),
     /// or `0` for non-Strassen / stub sessions (`scheduler-nccl.md` Finding #4).
     worker_incarnation: u64,
@@ -670,6 +679,21 @@ struct Session {
 impl Session {
     fn lane(&self) -> std::ops::Range<usize> {
         self.start..self.start + self.degree as usize
+    }
+    fn retained_host_ram_bytes(&self) -> u64 {
+        if self.llm_host_bytes > 0 {
+            return self.llm_host_bytes;
+        }
+        let host_constructions: u64 = self
+            .loaded
+            .iter()
+            .filter(|(_, level)| **level == Level::Host)
+            .filter_map(|(name, _)| self.loaded_host_bytes.get(name).copied())
+            .fold(0u64, u64::saturating_add);
+        match self.last_host_ram_credit_bytes {
+            Some(credit) => host_constructions.min(credit),
+            None => host_constructions,
+        }
     }
     fn effective_worker_incarnation(&self) -> u64 {
         if self.executor.hello.worker_incarnation > 0 {
@@ -1484,23 +1508,26 @@ pub(super) struct ActiveLlmLane {
     pub(super) active_calls: usize,
 }
 
-pub(super) struct LlmHostLease {
+pub(super) struct ActiveLlmGuard {
     pub(super) pool: Arc<Pool>,
-    pub(super) job_id: crate::scheduler::JobId,
     pub(super) start: usize,
 }
 
-impl Drop for LlmHostLease {
+impl Drop for ActiveLlmGuard {
     fn drop(&mut self) {
-        self.pool.release_llm_host_lease(self.job_id, self.start);
+        self.pool.release_active_llm_lane(self.start);
     }
 }
 
 pub(crate) struct Permit {
     pool: Arc<Pool>,
-    // Field order matters: drop `llm_host_lease` BEFORE `token` so the node-wide
-    // `HostRamBudget` reservation is released before `token::drop` wakes queued dispatchers.
-    llm_host_lease: Option<LlmHostLease>,
+    // Field order matters: drop `host_grant` and `active_llm` BEFORE `token` so the node-wide
+    // `HostRamBudget` reservation and `active_llm_lanes` occupancy are released BEFORE
+    // `token::drop` wakes queued dispatchers.
+    host_grant: Option<crate::scheduler::host_budget::HostRamGrant>,
+    desired_host_bytes: u64,
+    is_llm: bool,
+    active_llm: Option<ActiveLlmGuard>,
     token: crate::scheduler::allocation::Permit,
 }
 /// A deviceless root's allocation (Slurm-style), held while its call runs: its children's GPU
@@ -1522,6 +1549,52 @@ impl Permit {
     /// A prefetch's prewarm holds this call slot (`gpu_allocation::Permit::hint`).
     fn hint(&mut self) {
         self.token.hint();
+    }
+
+    pub(crate) fn host_grant_job_id(&self) -> Option<crate::scheduler::JobId> {
+        self.host_grant
+            .as_ref()
+            .map(crate::scheduler::host_budget::HostRamGrant::job_id)
+    }
+
+    pub(crate) fn host_grant_bytes(&self) -> u64 {
+        self.host_grant
+            .as_ref()
+            .map_or(0, crate::scheduler::host_budget::HostRamGrant::granted_bytes)
+    }
+
+    /// Atomically absorb a reused session's retained host-RAM lease into this permit's active
+    /// grant under `HostRamBudget`'s mutex (zero gap, zero double-charging).
+    fn absorb_session_lease(&mut self, lease: crate::scheduler::host_budget::HostRamGrant) {
+        if let Some(active) = self.host_grant.as_mut() {
+            active.absorb(lease, self.desired_host_bytes, self.is_llm);
+        } else {
+            let mut lease = lease;
+            let _ = lease.resize_up_to_or_force_sole(self.desired_host_bytes, self.is_llm);
+            self.host_grant = Some(lease);
+        }
+    }
+
+    /// If an expected idle session vanished before `run_on` started, attempt to top up the
+    /// active grant toward `desired_host_bytes` (strictly bounded by `HostRamBudget`).
+    fn refresh_host_grant_if_short(&mut self) {
+        if let Some(active) = self.host_grant.as_mut() {
+            if active.granted_bytes() < self.desired_host_bytes {
+                let _ = active.resize_up_to_or_force_sole(self.desired_host_bytes, self.is_llm);
+            }
+        }
+    }
+
+    /// Atomically transfer `retained_bytes` from this active permit into a retained idle-session
+    /// lease, releasing any excess active bytes immediately.
+    fn transfer_to_retained_session_lease(
+        &mut self,
+        retained_bytes: u64,
+        allow_force_if_sole: bool,
+    ) -> Option<crate::scheduler::host_budget::HostRamGrant> {
+        self.host_grant
+            .as_mut()
+            .and_then(|grant| grant.split_retained(retained_bytes, allow_force_if_sole))
     }
 }
 pub(crate) struct WakeOnExit(pub(crate) Weak<Engine>);
@@ -1599,6 +1672,25 @@ impl Pool {
         } else {
             Some(Arc::new(crate::memo::Memo::open(root.join("stage-memo"))?))
         };
+        let mut initial_worker_incarnations = load_worker_incarnations(root, config.zero_trace)?;
+        if !config.zero_trace {
+            // Migrate any legacy UUID-keyed counters into the device's envelope entry (and
+            // vice versa) using max() so strict monotonicity holds across ordinal & UUID keys.
+            for dev in &devices {
+                if let Some(uuid) = memory::row(&dev.entry, &config.inventory)
+                    .map(|r| r.device_uuid.as_str())
+                    .filter(|u| !u.is_empty())
+                {
+                    let entry_val = initial_worker_incarnations.get(&dev.entry).copied().unwrap_or(0);
+                    let uuid_val = initial_worker_incarnations.get(uuid).copied().unwrap_or(0);
+                    let max_val = entry_val.max(uuid_val);
+                    if max_val > 0 {
+                        initial_worker_incarnations.insert(dev.entry.clone(), max_val);
+                        initial_worker_incarnations.insert(uuid.to_owned(), max_val);
+                    }
+                }
+            }
+        }
         let pool = Arc::new_cyclic(|pool: &Weak<Self>| {
             let gpus = devices.iter().filter_map(|d| d.memory.clone()).map(memory::Source::Gpu);
             let sources: Vec<memory::Source> = gpus.chain(host.clone().map(memory::Source::Host)).collect();
@@ -1633,7 +1725,6 @@ impl Pool {
             let host_budget = Arc::new(crate::scheduler::HostRamBudget::new(
                 crate::scheduler::HostRamBudget::default_node_host_budget_bytes(),
             ));
-            let initial_worker_incarnations = load_worker_incarnations(root, config.zero_trace);
             Self {
                 exits: std::sync::OnceLock::new(),
                 disk_watch: Mutex::new(None),
@@ -1874,12 +1965,14 @@ impl Pool {
     }
     /// End idle executor `key` and observe its exit: what it held goes back. Whether it was idle.
     fn end_session(&self, key: &SessionKey) -> bool {
-        let Some(session) = self.sessions.lock().unwrap().remove(key) else {
+        let Some(mut session) = self.sessions.lock().unwrap().remove(key) else {
             return false;
         };
         let (plan, start, degree) = (session.env.clone(), session.start, session.degree);
         let lane_attached = session.executor.is_lane_attached();
         let birth = session.executor.birth.clone();
+        // Keep the retained host-RAM lease charged until the process has exited.
+        let _retained_lease = session.retained_host_lease.take();
         self.notes.note(serde_json::json!({"event": "end_idle", "plan": plan,
             "constructions": session.loaded.keys().collect::<Vec<_>>(), "gpus": start..start + degree as usize}));
         if let Err(error) = self.terminate_session_executor(
@@ -1888,6 +1981,7 @@ impl Pool {
         ) {
             tracing::warn!("memory: ending idle executor {key}: {error}");
         }
+        drop(_retained_lease);
         if lane_attached {
             self.retire_lane_session(&plan, start, &birth, true);
         } else {
@@ -3037,7 +3131,7 @@ impl Pool {
         } else if self.level(&plan.construction).is_some_and(|holds| holds >= level) {
             return "";
         }
-        let Some((start, _permit)) = self.place_with_executor(
+        let Some((start, mut permit)) = self.place_with_executor(
             plan,
             (None, None),
             None,
@@ -3050,7 +3144,15 @@ impl Pool {
         if gpu_request_queued(engine, None) {
             return "a request is queued; it loads after";
         }
-        let mut result = self.prewarm(engine, held, plan.clone(), start, member.fetch.clone(), preparation);
+        let mut result = self.prewarm_with_permit(
+            engine,
+            held,
+            plan.clone(),
+            start,
+            member.fetch.clone(),
+            preparation,
+            Some(&mut permit),
+        );
         if preparation.is_some_and(|preparation| preparation.stop.is_cancelled()) {
             if member.payload.is_some() { *member.prepared.lock().unwrap() = Some(false); }
             return "its warm preparation was canceled";
@@ -3203,7 +3305,16 @@ impl Pool {
     }
     /// Keep an executor idle for its next call, noting what a loaded one holds for Status.
     /// Once the pool stopped, or a cancel killed it, it ends instead.
-    fn keep_idle(&self, engine: &Arc<Engine>, mut session: Session) -> io::Result<Disposition> {
+    fn keep_idle(&self, engine: &Arc<Engine>, session: Session) -> io::Result<Disposition> {
+        self.keep_idle_with_permit(engine, session, None)
+    }
+
+    fn keep_idle_with_permit(
+        &self,
+        engine: &Arc<Engine>,
+        mut session: Session,
+        mut permit: Option<&mut Permit>,
+    ) -> io::Result<Disposition> {
         // Idle, a shared executor holds no project's memo (cl-984).
         session.executor.keep_memo(self.memo.clone());
         // Merge any private project scopes sent via lookahead or direct `PrepareRequest` so
@@ -3225,7 +3336,9 @@ impl Pool {
             drop(idle);
             let births = executor_births(&session.executor.birth);
             let (plan, start) = (session.env.clone(), session.start);
+            let _retained_lease = session.retained_host_lease.take();
             session.executor.terminate()?;
+            drop(_retained_lease);
             self.retire_returned(&plan, start, &births);
             return Ok(Disposition::ProvenEnded(births));
         }
@@ -3242,31 +3355,60 @@ impl Pool {
                 let lane_attached = session.executor.is_lane_attached();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
+                let _retained_lease = session.retained_host_lease.take();
                 let term = self.terminate_session_executor(
                     session.executor,
                     &format!("ending uncacheable lane {key}"),
                 );
+                drop(_retained_lease);
                 self.retire_lane_session(&plan, start, &birth, lane_attached);
                 term?;
                 return Ok(Disposition::ProvenEnded(births));
             }
-            if let Some(replaced) = sessions.remove(&key) {
+            if let Some(mut replaced) = sessions.remove(&key) {
                 drop(sessions);
                 let replaced_attached = replaced.executor.is_lane_attached();
                 let replaced_birth = replaced.executor.birth.clone();
                 let births = session_exit_births(&replaced);
                 let (plan, start) = (replaced.env.clone(), replaced.start);
+                let _replaced_lease = replaced.retained_host_lease.take();
                 if let Err(error) = self.terminate_session_executor(
                     replaced.executor,
                     &format!("ending replaced executor {key}"),
                 ) {
                     tracing::warn!("ending replaced executor {key}: {error}");
                 }
+                drop(_replaced_lease);
                 self.await_non_daemon_exits(engine, &births);
                 self.retire_lane_session(&plan, start, &replaced_birth, replaced_attached);
                 continue;
             }
             session.used = Instant::now();
+            // Account for any retained host-RAM caches (standalone `cozy-llama` or Strassen
+            // `Level::Host` constructions) atomically in `HostRamBudget` until this idle
+            // session is reused, evicted, or reaped (`S2`).
+            let retained_host_bytes = session.retained_host_ram_bytes();
+            let is_llm_session = session.llm_host_bytes > 0;
+            if let Some(permit) = permit.as_deref_mut() {
+                if let Some(existing) = session.retained_host_lease.take() {
+                    permit.absorb_session_lease(existing);
+                }
+                session.retained_host_lease =
+                    permit.transfer_to_retained_session_lease(retained_host_bytes, is_llm_session);
+            } else if retained_host_bytes == 0 {
+                session.retained_host_lease = None;
+            } else if let Some(existing) = session.retained_host_lease.as_mut() {
+                let _ = existing.resize_up_to_or_force_sole(retained_host_bytes, is_llm_session);
+            } else if is_llm_session {
+                session.retained_host_lease = Some(
+                    self.host_budget
+                        .try_grant_exact(retained_host_bytes, true)
+                        .unwrap_or_else(|| self.host_budget.grant_up_to(retained_host_bytes)),
+                );
+            } else {
+                let grant = self.host_budget.grant_up_to(retained_host_bytes);
+                session.retained_host_lease = (grant.granted_bytes() > 0).then_some(grant);
+            }
             let fallback_app = (session.generation.clone(), session.application.clone());
             let width = (session.degree as usize).max(1);
             let mut levels = self.levels.lock().unwrap();
@@ -3311,17 +3453,19 @@ impl Pool {
     /// exact owning process and waits for exit; for a `lane_attached` handle on a living shared
     /// node-wide daemon, closes ONLY the lane socket and cleans up lane-scoped `levels` /
     /// `lane_leaders` immediately without waiting for the shared daemon OS process to exit.
-    fn retire_canceled(&self, engine: &Arc<Engine>, id: &str, session: Session) -> Disposition {
+    fn retire_canceled(&self, engine: &Arc<Engine>, id: &str, mut session: Session) -> Disposition {
         let lane = session.lane();
         let lane_attached = session.executor.is_lane_attached();
         let birth = session.executor.birth.clone();
         let births = session_exit_births(&session);
         let (plan, start, began) = (session.env.clone(), session.start, Instant::now());
+        let _retained_lease = session.retained_host_lease.take();
         let before = self.free(&lane);
         let ended = self.terminate_session_executor(
             session.executor,
             &format!("retiring canceled run {id} on GPU {lane:?}"),
         );
+        drop(_retained_lease);
         self.await_non_daemon_exits(engine, &births);
         self.retire_lane_session(&plan, start, &birth, lane_attached);
         self.notes.note(serde_json::json!({"event": "canceled_executor_exit", "request": id,
@@ -4332,7 +4476,14 @@ impl Pool {
     }
     fn permit(self: &Arc<Self>, root: Option<&RootKey>, family: Option<&RunKey>, devices: std::ops::Range<usize>, claims: &Claims) -> Option<Permit> {
         let token = self.allocations.call(root, family, devices, claims)?;
-        Some(Permit { pool: self.clone(), llm_host_lease: None, token })
+        Some(Permit {
+            pool: self.clone(),
+            host_grant: None,
+            desired_host_bytes: 0,
+            is_llm: false,
+            active_llm: None,
+            token,
+        })
     }
     /// Resets transient per-pass interactive waiter state in `Allocations` (`xs-262`).
     pub(crate) fn begin_dispatch_pass(&self) {
@@ -4635,8 +4786,11 @@ impl Pool {
             };
             if incoming_llm_host_bytes > 0 {
                 match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
-                    Ok(lease) => {
-                        permit.llm_host_lease = Some(lease);
+                    Ok((grant, active_llm)) => {
+                        permit.host_grant = Some(grant);
+                        permit.desired_host_bytes = incoming_llm_host_bytes;
+                        permit.is_llm = true;
+                        permit.active_llm = Some(active_llm);
                         placed = Some((*start, permit));
                         break;
                     }
@@ -4651,6 +4805,10 @@ impl Pool {
                     }
                 }
             } else {
+                let (grant, desired) = self.commit_strassen_host_grant(*start, plan);
+                permit.host_grant = Some(grant);
+                permit.desired_host_bytes = desired;
+                permit.is_llm = false;
                 placed = Some((*start, permit));
                 break;
             }
@@ -4819,17 +4977,21 @@ impl Pool {
                 continue;
             }
             if let Some(token) = self.allocations.call_shared_interactive(root, device, headroom) {
-                let llm_host_lease = if incoming_llm_host_bytes > 0 {
-                    match self.commit_llm_host_lease(device, plan, incoming_llm_host_bytes) {
-                        Ok(lease) => Some(lease),
-                        Err(_) => {
-                            drop(token);
-                            continue;
+                let (host_grant, desired_host_bytes, is_llm, active_llm) =
+                    if incoming_llm_host_bytes > 0 {
+                        match self.commit_llm_host_lease(device, plan, incoming_llm_host_bytes) {
+                            Ok((grant, guard)) => {
+                                (Some(grant), incoming_llm_host_bytes, true, Some(guard))
+                            }
+                            Err(_) => {
+                                drop(token);
+                                continue;
+                            }
                         }
-                    }
-                } else {
-                    None
-                };
+                    } else {
+                        let (grant, desired) = self.commit_strassen_host_grant(device, plan);
+                        (Some(grant), desired, false, None)
+                    };
                 tracing::info!(
                     %root,
                     gpu = %self.devices[device].entry,
@@ -4850,7 +5012,17 @@ impl Pool {
                     "vlm_footprint_bytes": headroom.vlm_footprint_bytes,
                     "vlm_already_warm": headroom.vlm_already_warm,
                 }));
-                return Some((device, Permit { pool: self.clone(), llm_host_lease, token }));
+                return Some((
+                    device,
+                    Permit {
+                        pool: self.clone(),
+                        host_grant,
+                        desired_host_bytes,
+                        is_llm,
+                        active_llm,
+                        token,
+                    },
+                ));
             }
         }
         None
@@ -4941,12 +5113,15 @@ impl Pool {
             if let Some(token) = token {
                 if incoming_llm_host_bytes > 0 {
                     match self.commit_llm_host_lease(*start, plan, incoming_llm_host_bytes) {
-                        Ok(lease) => {
+                        Ok((grant, active_llm)) => {
                             placed = Some((
                                 *start,
                                 Permit {
                                     pool: self.clone(),
-                                    llm_host_lease: Some(lease),
+                                    host_grant: Some(grant),
+                                    desired_host_bytes: incoming_llm_host_bytes,
+                                    is_llm: true,
+                                    active_llm: Some(active_llm),
                                     token,
                                 },
                             ));
@@ -4963,7 +5138,18 @@ impl Pool {
                         }
                     }
                 } else {
-                    placed = Some((*start, Permit { pool: self.clone(), llm_host_lease: None, token }));
+                    let (grant, desired) = self.commit_strassen_host_grant(*start, plan);
+                    placed = Some((
+                        *start,
+                        Permit {
+                            pool: self.clone(),
+                            host_grant: Some(grant),
+                            desired_host_bytes: desired,
+                            is_llm: false,
+                            active_llm: None,
+                            token,
+                        },
+                    ));
                     break;
                 }
             }
@@ -5072,7 +5258,7 @@ impl Pool {
             let held_width = root.as_ref().map_or(0, |root| self.allocations.width(root.hold.root()) as u32);
             let pool = self.clone();
             return engine.dispatch_managed(&record.id, held_width, move |engine, id| {
-                let result = pool.run(&engine, &id, held, plan, 0, calls.as_ref());
+                let result = pool.run(&engine, &id, held, plan, 0, calls.as_ref(), None);
                 // The deviceless root's GPU children have returned before its CPU output work.
                 drop(root);
                 let result = result.and_then(|post| post.map_or(Ok(()), |post| post.finish(&engine, &id)));
@@ -5138,7 +5324,7 @@ impl Pool {
             return Ok(false);
         }
         let family_key = record.family().map(|fam| engine.run_key(fam));
-        let Some((start, permit)) = self.place_for_dispatch(
+        let Some((start, mut permit)) = self.place_for_dispatch(
             engine,
             &plan,
             (Some(&root), family_key.as_ref()),
@@ -5154,7 +5340,7 @@ impl Pool {
         if !admit()? { return Ok(false); }
         engine.dispatch_managed(&record.id, plan.degree, move |engine, id| {
             let pool = permit.pool.clone();
-            let result = pool.run(&engine, &id, held, plan, start, calls.as_ref());
+            let result = pool.run(&engine, &id, held, plan, start, calls.as_ref(), Some(&mut permit));
             // Session return and process detachment are already proven. CPU encoding uses
             // the existing managed worker after the next GPU call is allowed to start.
             drop(permit);
@@ -5244,7 +5430,15 @@ impl Pool {
                             engine.wait_activity(epoch, None);
                         });
                     });
-                    let result = pool.prewarm(&engine, &held, plan, start, Some(fetch), Some(&stop));
+                    let result = pool.prewarm_with_permit(
+                        &engine,
+                        &held,
+                        plan,
+                        start,
+                        Some(fetch),
+                        Some(&stop),
+                        Some(&mut permit),
+                    );
                     done.store(true, std::sync::atomic::Ordering::Release);
                     engine.notify_activity();
                     result
@@ -5262,10 +5456,24 @@ impl Pool {
         &self,
         engine: &Arc<Engine>,
         held: &HeldGeneration,
+        plan: Plan,
+        start: usize,
+        fetch: Option<Arc<crate::access::Fetch>>,
+        preparation: Option<&Stoppable>,
+    ) -> io::Result<&'static str> {
+        self.prewarm_with_permit(engine, held, plan, start, fetch, preparation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prewarm_with_permit(
+        &self,
+        engine: &Arc<Engine>,
+        held: &HeldGeneration,
         mut plan: Plan,
         start: usize,
         fetch: Option<Arc<crate::access::Fetch>>,
         preparation: Option<&Stoppable>,
+        mut permit: Option<&mut Permit>,
     ) -> io::Result<&'static str> {
         plan.bind_native_executor(held.record.native_executor.as_ref())?;
         let mut retained = self.sessions.lock().unwrap().remove(&SessionKey::new(&plan.executor, start));
@@ -5284,15 +5492,32 @@ impl Pool {
             }
         };
         let mut session = match retained {
-            Some(session) if session.loaded.contains_key(&plan.construction) => {
-                self.keep_idle(engine, session)?;
+            Some(mut session) if session.loaded.contains_key(&plan.construction) => {
+                if let Some(lease) = session.retained_host_lease.take() {
+                    if let Some(permit) = permit.as_deref_mut() {
+                        permit.absorb_session_lease(lease);
+                    } else {
+                        session.retained_host_lease = Some(lease);
+                    }
+                }
+                self.keep_idle_with_permit(engine, session, permit.as_deref_mut())?;
                 return Ok("already loaded");
             }
-            Some(session) => {
+            Some(mut session) => {
+                if let Some(lease) = session.retained_host_lease.take() {
+                    if let Some(permit) = permit.as_deref_mut() {
+                        permit.absorb_session_lease(lease);
+                    } else {
+                        session.retained_host_lease = Some(lease);
+                    }
+                }
                 serve(&session.executor.cancellation());
                 session
             }
             None => {
+                if let Some(permit) = permit.as_deref_mut() {
+                    permit.refresh_host_grant_if_short();
+                }
                 let born = Mutex::new(vec![]);
                 let created = self.new_session(engine, held, &plan, start, |birth, cancel| {
                     born.lock().unwrap().push(birth.clone());
@@ -5315,7 +5540,19 @@ impl Pool {
             }
         };
         let key = plan.executor.clone();
-        let result = self.call(engine, "", held, plan, &mut session, true, None, fetch, None, None);
+        let result = self.call(
+            engine,
+            "",
+            held,
+            plan,
+            &mut session,
+            true,
+            None,
+            fetch,
+            None,
+            None,
+            permit.as_deref_mut(),
+        );
         if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
         drop(halt);
         match result {
@@ -5323,7 +5560,7 @@ impl Pool {
                 let lane_attached = session.executor.is_lane_attached();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
-                if let Err(error) = self.keep_idle(engine, session) {
+                if let Err(error) = self.keep_idle_with_permit(engine, session, permit) {
                     self.await_non_daemon_exits(engine, &births);
                     self.retire_lane_session(&key, start, &birth, lane_attached);
                     return Err(error);
@@ -5334,7 +5571,9 @@ impl Pool {
                 let lane_attached = session.executor.is_lane_attached();
                 let birth = session.executor.birth.clone();
                 let births = session_exit_births(&session);
+                let _retained_lease = session.retained_host_lease.take();
                 let (error, _) = ended_with(engine, "", error, session.executor, None);
+                drop(_retained_lease);
                 self.await_non_daemon_exits(engine, &births);
                 self.retire_lane_session(&key, start, &birth, lane_attached);
                 Err(error)
@@ -5568,9 +5807,11 @@ impl Pool {
             }
         };
         let deviceless = std::mem::take(&mut *self.deviceless.lock().unwrap());
-        for session in sessions.into_values().chain(deviceless) {
+        for mut session in sessions.into_values().chain(deviceless) {
             let (plan, start) = (session.env.clone(), session.start);
+            let _retained_lease = session.retained_host_lease.take();
             record(session.executor.terminate().map(|_| ()));
+            drop(_retained_lease);
             self.ended(&plan, start);
         }
         self.strassen_capabilities.lock().unwrap().clear();
@@ -5725,6 +5966,7 @@ impl Pool {
         }
         Ok(path)
     }
+    #[allow(clippy::too_many_arguments)]
     fn run(
         &self,
         engine: &Arc<Engine>,
@@ -5733,6 +5975,7 @@ impl Pool {
         plan: Plan,
         start: usize,
         calls: Option<&Arc<crate::calls::Calls>>,
+        permit: Option<&mut Permit>,
     ) -> io::Result<Option<Postprocess>> {
         let key = plan.executor.clone();
         let run_key = engine.run_key(id);
@@ -5740,7 +5983,7 @@ impl Pool {
         if plan.degree > 0 {
             self.lanes.lock().unwrap().insert(run_key.clone(), start..start + plan.degree as usize);
         }
-        let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition);
+        let mut result = self.run_on(engine, id, held, plan, start, calls, &mut disposition, permit);
         let lane = self.lanes.lock().unwrap().remove(&run_key);
         self.unstepped(&run_key);
         if let (Ok(Some(post)), Some(lane)) = (&mut result, lane) {
@@ -5848,6 +6091,7 @@ impl Pool {
         start: usize,
         calls: Option<&Arc<crate::calls::Calls>>,
         disposition: &mut Disposition,
+        mut permit: Option<&mut Permit>,
     ) -> io::Result<Option<Postprocess>> {
         let private = engine.private_storage(id)?;
         // Retain the exact cancellation object registered for this invocation. Removing its
@@ -5890,7 +6134,12 @@ impl Pool {
         let cold = loads && retained.as_ref().is_none_or(|session| !session.started || !session.loaded.contains_key(&plan.construction));
         let starting = cold.then(tensorfs::fetch::starting);
         let session = match retained {
-            Some(session) => {
+            Some(mut session) => {
+                if let Some(lease) = session.retained_host_lease.take() {
+                    if let Some(permit) = permit.as_deref_mut() {
+                        permit.absorb_session_lease(lease);
+                    }
+                }
                 *disposition = Disposition::Unknown(session_exit_births(&session));
                 engine.register_managed(
                     id,
@@ -5907,7 +6156,12 @@ impl Pool {
                         start,
                         self.host_budget.total_budget_bytes(),
                         llm_host_bytes,
+                        permit.as_deref_mut().and_then(|p| p.host_grant.as_mut()),
+                        llm_host_bytes,
                     );
+                }
+                if let Some(permit) = permit.as_deref_mut() {
+                    permit.refresh_host_grant_if_short();
                 }
                 say(engine, id, "starting the executor");
                 let born = Mutex::new(vec![]);
@@ -5943,7 +6197,7 @@ impl Pool {
                 session.executor.hello.runtime_version);
             if let Some(cancel) = cancellation.lock().unwrap().as_ref() { cancel.disable(); }
             engine.returned_managed(id, &session.executor.birth)?;
-            *disposition = self.keep_idle(engine, session)?;
+            *disposition = self.keep_idle_with_permit(engine, session, permit.as_deref_mut())?;
             engine.finish(id, Outcome::Failed(Failure::machine("runtime_outdated", said)))?;
             return Ok(None);
         }
@@ -5974,7 +6228,7 @@ impl Pool {
             *disposition = if degree > 0 { self.retire_canceled(engine, id, session) }
                 else {
                     engine.returned_managed(id, &session.executor.birth)?;
-                    self.keep_idle(engine, session)?
+                    self.keep_idle_with_permit(engine, session, permit.as_deref_mut())?
                 };
             engine.finish_stopped(id)?;
             return Ok(None);
@@ -5996,6 +6250,7 @@ impl Pool {
                 fetch.clone(),
                 starting,
                 Some(&mut sidecar_error),
+                permit.as_deref_mut(),
             ) {
                 Ok(post) => {
                     // Serialize against any old in-flight Halt before the executor becomes
@@ -6008,7 +6263,7 @@ impl Pool {
                         self.retire_canceled(engine, id, session)
                     } else {
                         engine.returned_managed(id, &session.executor.birth)?;
-                        self.keep_idle(engine, session)?
+                        self.keep_idle_with_permit(engine, session, permit.as_deref_mut())?
                     };
                     *disposition = settled.with_sidecar_error(sidecar_error);
                     return Ok(post);
@@ -6016,11 +6271,14 @@ impl Pool {
                 Err(error) => {
                     let births = session_exit_births(&session);
                     *disposition = Disposition::Unknown(births);
+                    let _retained_lease = session.retained_host_lease.take();
                     if undelivered(&error) {
                         let (err, _, _) = ending(error, session.executor, None);
+                        drop(_retained_lease);
                         err
                     } else {
                         let (err, _) = ended_with(engine, id, error, session.executor, None);
+                        drop(_retained_lease);
                         return Err(err);
                     }
                 }
@@ -6038,20 +6296,31 @@ impl Pool {
         if !engine.redeliver(id)? {
             return Ok(None); // canceled meanwhile
         }
-        self.run_on(engine, id, held, fresh, start, calls, disposition)
+        self.run_on(engine, id, held, fresh, start, calls, disposition, permit)
     }
 
     /// Allocate the next strictly monotonic worker incarnation (`>= 1`) for the GPU lane
     /// `(start, degree)` (`scheduler-nccl.md` Finding #4). Multi-GPU lanes advance every covered
     /// GPU past their shared maximum so each GPU receives a strictly higher incarnation.
+    ///
+    /// Persists atomically to `worker-incarnations.json` BEFORE committing the in-memory
+    /// advance (except in `zero_trace` mode, which stays strictly in-memory with zero disk I/O),
+    /// failing closed on write/rename errors rather than silently risking incarnation reuse.
     fn next_worker_incarnation(&self, start: usize, degree: u32) -> io::Result<u64> {
         let keys: Vec<String> = if degree == 0 {
             vec![String::new()]
         } else {
-            self.lane(start, degree)?
-                .iter()
-                .map(|d| d.entry.clone())
-                .collect()
+            let mut ks = Vec::new();
+            for d in self.lane(start, degree)? {
+                ks.push(d.entry.clone());
+                if let Some(uuid) = memory::row(&d.entry, &self.config.inventory)
+                    .map(|r| r.device_uuid.as_str())
+                    .filter(|u| !u.is_empty() && *u != d.entry.as_str())
+                {
+                    ks.push(uuid.to_owned());
+                }
+            }
+            ks
         };
         let mut counters = self.worker_incarnations.lock().unwrap();
         let current = keys
@@ -6060,12 +6329,14 @@ impl Pool {
             .max()
             .unwrap_or(0);
         let next = current.saturating_add(1).max(1);
+        let mut updated = counters.clone();
         for key in keys {
-            counters.insert(key, next);
+            updated.insert(key, next);
         }
         if !self.config.zero_trace {
-            save_worker_incarnations(&self.root, &counters);
+            save_worker_incarnations(&self.root, &updated)?;
         }
+        *counters = updated;
         Ok(next)
     }
 
@@ -6194,6 +6465,9 @@ impl Pool {
             user: None,
             built: Default::default(),
             llm_host_bytes: 0,
+            loaded_host_bytes: BTreeMap::new(),
+            last_host_ram_credit_bytes: None,
+            retained_host_lease: None,
             worker_incarnation,
         })
     }
@@ -6215,14 +6489,23 @@ impl Pool {
         _fetch: Option<Arc<crate::access::Fetch>>,
         cold: Option<tensorfs::fetch::Starting>,
         sidecar_error: Option<&mut Option<String>>,
+        mut permit: Option<&mut Permit>,
     ) -> io::Result<Option<Postprocess>> {
         let (start, degree) = (session.start, plan.degree);
+        let plan_weights = plan_gpu_bytes(&plan);
+        if plan_weights > 0 {
+            session
+                .loaded_host_bytes
+                .insert(plan.construction.clone(), plan_weights);
+        }
         let llm_host_bytes =
             self.plan_llm_host_ram_bytes(&plan, held.record.native_executor.as_ref());
         if llm_host_bytes > 0 {
             self.retire_idle_cozy_llama_on_other_lanes(
                 start,
                 self.host_budget.total_budget_bytes(),
+                llm_host_bytes,
+                permit.as_deref_mut().and_then(|p| p.host_grant.as_mut()),
                 llm_host_bytes,
             );
             session.llm_host_bytes = session.llm_host_bytes.max(llm_host_bytes);
@@ -6571,7 +6854,26 @@ impl Pool {
             session.user.get_or_insert_default().last_invoked = Some(construction.clone());
             self.record_active_gpu_level(&session, &construction);
         }
-        let sched_job_id = self.host_budget.alloc_job_id();
+        // Atomic per-job host-RAM grant (`S2`): send the exact non-overlapping grant held by this
+        // job's RAII `HostRamGrant` (or carve a scoped grant for deviceless calls without a GPU
+        // permit). Never copy read-only `self.host_budget.available_bytes()` onto `Invoke`.
+        let _scoped_deviceless_grant = if permit.is_none() {
+            let desired = self.plan_strassen_host_ram_bytes(&plan);
+            Some(self.host_budget.grant_up_to(desired))
+        } else {
+            None
+        };
+        let (sched_job_id, host_ram_credit_bytes) = if let Some(permit) = permit.as_deref() {
+            let job_id = permit
+                .host_grant_job_id()
+                .unwrap_or_else(|| self.host_budget.alloc_job_id());
+            (job_id, permit.host_grant_bytes())
+        } else if let Some(ref grant) = _scoped_deviceless_grant {
+            (grant.job_id(), grant.granted_bytes())
+        } else {
+            (self.host_budget.alloc_job_id(), 0)
+        };
+        session.last_host_ram_credit_bytes = Some(host_ram_credit_bytes);
         let sched_scope_id = self
             .host_budget
             .scope_id_for(engine.current_vault_scope().as_deref());
@@ -6612,7 +6914,7 @@ impl Pool {
             gpus: sched_gpu_ordinals,
             group_generation: 0,
             vram_budget: self.config.gpu_memory_limit,
-            host_ram_credit_bytes: self.host_budget.available_bytes(),
+            host_ram_credit_bytes: Some(host_ram_credit_bytes),
             nccl_bootstrap: None,
         }));
         // Owner decision (2026-12-16, Q19): "We don't want a buggy kernel to bill forever, ideally
@@ -7144,24 +7446,81 @@ fn settle(_pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io
 /// Persisted per-lane monotonic worker incarnation counters (skipped in `zero_trace` mode).
 const WORKER_INCARNATIONS_FILE: &str = "worker-incarnations.json";
 
-fn load_worker_incarnations(root: &Path, zero_trace: bool) -> BTreeMap<String, u64> {
+fn load_worker_incarnations(root: &Path, zero_trace: bool) -> io::Result<BTreeMap<String, u64>> {
     if zero_trace {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
-    match fs::read(root.join(WORKER_INCARNATIONS_FILE)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => BTreeMap::new(),
+    let path = root.join(WORKER_INCARNATIONS_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|err| {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "worker-incarnations.json is corrupt; refusing to silently reset monotonic worker incarnations"
+            );
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt worker incarnation state at {}: {err}", path.display()),
+            )
+        }),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+        Err(err) => {
+            tracing::error!(
+                path = %path.display(),
+                error = %err,
+                "failed to read worker-incarnations.json; refusing to silently reset monotonic worker incarnations"
+            );
+            Err(io::Error::new(
+                err.kind(),
+                format!("failed to read worker incarnation state at {}: {err}", path.display()),
+            ))
+        }
     }
 }
 
-fn save_worker_incarnations(root: &Path, counters: &BTreeMap<String, u64>) {
-    let Ok(bytes) = serde_json::to_vec(counters) else {
-        return;
-    };
-    let tmp = root.join(format!("{WORKER_INCARNATIONS_FILE}.tmp.{}", std::process::id()));
-    if fs::write(&tmp, bytes).is_ok() {
-        let _ = fs::rename(&tmp, root.join(WORKER_INCARNATIONS_FILE));
+fn save_worker_incarnations(root: &Path, counters: &BTreeMap<String, u64>) -> io::Result<()> {
+    use std::io::Write as _;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let bytes = serde_json::to_vec(counters).map_err(|err| {
+        tracing::error!(error = %err, "failed to serialize worker-incarnations.json");
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("failed to serialize worker incarnation state: {err}"),
+        )
+    })?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(
+        "{WORKER_INCARNATIONS_FILE}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let target = root.join(WORKER_INCARNATIONS_FILE);
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, &target)?;
+        if let Ok(dir) = fs::File::open(root) {
+            let _ = dir.sync_all();
+        }
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        tracing::error!(
+            path = %target.display(),
+            error = %err,
+            "failed to persist worker-incarnations.json"
+        );
+        return Err(io::Error::new(
+            err.kind(),
+            format!(
+                "failed to persist worker incarnation state at {}: {err}",
+                target.display()
+            ),
+        ));
     }
+    Ok(())
 }
 
 /// Executor log roots are kept until disk pressure requires reclaiming them (design/liveness.md §5, cl-1376):
@@ -7854,6 +8213,9 @@ pub(super) mod gpu_affinity_tests {
             user: None,
             built: Default::default(),
             llm_host_bytes: 0,
+            loaded_host_bytes: BTreeMap::new(),
+            last_host_ram_credit_bytes: None,
+            retained_host_lease: None,
             worker_incarnation: 0,
         }
     }
@@ -9585,6 +9947,116 @@ if __name__ == "__main__":
             vec![1, 2, 3, 1, 2, 4],
             "expected monotonic --worker-incarnation sequence [lane0: 1,2,3 | lane1: 1,2 | restart lane0: 4]"
         );
+    }
+
+    #[test]
+    fn worker_incarnations_fail_closed_on_corrupt_json_and_surface_write_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        // 1. Clean directory (NotFound) starts empty without error.
+        assert!(
+            load_worker_incarnations(root, false)
+                .expect("missing file is clean first boot")
+                .is_empty()
+        );
+
+        // 2. Corrupt JSON fails closed with InvalidData instead of silently resetting to 0.
+        let file_path = root.join(WORKER_INCARNATIONS_FILE);
+        fs::write(&file_path, b"{corrupt json").expect("write corrupt file");
+        let corrupt_err = load_worker_incarnations(root, false)
+            .expect_err("corrupt worker-incarnations.json must fail closed");
+        assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
+
+        // Pool::new must also fail closed when worker-incarnations.json is corrupt.
+        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let cfg: GpuConfig =
+            serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("cfg");
+        let open_err = Pool::new(root, cfg.clone(), store.clone())
+            .err()
+            .expect("Pool::new must reject corrupt worker-incarnations.json");
+        assert_eq!(open_err.kind(), io::ErrorKind::InvalidData);
+
+        // 3. zero_trace mode ignores disk state and never writes worker-incarnations.json.
+        let zt_dir = tempfile::tempdir().expect("zt tempdir");
+        fs::write(zt_dir.path().join(WORKER_INCARNATIONS_FILE), b"{corrupt").unwrap();
+        assert!(
+            load_worker_incarnations(zt_dir.path(), true)
+                .expect("zero_trace ignores disk")
+                .is_empty()
+        );
+        let zt_clean = tempfile::tempdir().expect("zt clean tempdir");
+        let mut zt_cfg = cfg.clone();
+        zt_cfg.zero_trace = true;
+        let zt_pool = Pool::new(zt_clean.path(), zt_cfg, store.clone()).expect("zt pool");
+        assert_eq!(zt_pool.next_worker_incarnation(0, 1).expect("zt inc 1"), 1);
+        assert_eq!(zt_pool.next_worker_incarnation(0, 1).expect("zt inc 2"), 2);
+        assert!(
+            !zt_clean.path().join(WORKER_INCARNATIONS_FILE).exists(),
+            "zero_trace mode must never write worker-incarnations.json to disk"
+        );
+        zt_pool.stop().expect("stop zt pool");
+
+        // 4. Write/rename failure surfaces loudly and does NOT advance in-memory counter!
+        let bad_dir = tempfile::tempdir().expect("bad tempdir");
+        let pool = Pool::new(bad_dir.path(), cfg.clone(), store.clone()).expect("pool");
+        assert_eq!(pool.next_worker_incarnation(0, 1).expect("inc 1"), 1);
+        assert!(bad_dir.path().join(WORKER_INCARNATIONS_FILE).exists());
+        // Replace target file with a non-empty directory so atomic rename fails loudly on every OS.
+        fs::remove_file(bad_dir.path().join(WORKER_INCARNATIONS_FILE)).unwrap();
+        fs::create_dir(bad_dir.path().join(WORKER_INCARNATIONS_FILE)).unwrap();
+        fs::write(
+            bad_dir.path().join(WORKER_INCARNATIONS_FILE).join("blocker"),
+            b"x",
+        )
+        .unwrap();
+        let save_err = pool
+            .next_worker_incarnation(0, 1)
+            .expect_err("rename failure must surface as Err instead of being discarded");
+        assert_ne!(save_err.kind(), io::ErrorKind::NotFound);
+        // In-memory counter must remain at 1 (not mutated to 2 on failed persist), and no temp files left behind.
+        assert_eq!(
+            pool.worker_incarnations.lock().unwrap().get("0").copied(),
+            Some(1),
+            "failed persistence must not advance in-memory incarnation counter"
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(bad_dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(&format!("{WORKER_INCARNATIONS_FILE}.tmp."))
+            })
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "failed save_worker_incarnations must clean up temp file"
+        );
+        pool.stop().expect("stop bad pool");
+
+        // 5. Legacy UUID-keyed counter migrates forward monotonically on reopen.
+        let mig_dir = tempfile::tempdir().expect("mig tempdir");
+        let legacy = BTreeMap::from([("GPU-uuid-legacy-0".to_owned(), 7u64)]);
+        save_worker_incarnations(mig_dir.path(), &legacy).expect("write legacy uuid counters");
+        let mut mig_cfg = cfg;
+        mig_cfg.inventory = vec![crate::machine::receipt::Gpu {
+            device_index: 0,
+            device_name: "Mock GPU 0".into(),
+            device_uuid: "GPU-uuid-legacy-0".into(),
+            driver_version: "570.0".into(),
+            memory_bytes: 24 << 30,
+            pci_bus_id: "0000:01:00.0".into(),
+            compute_cap: "8.9".into(),
+            memory_class: "discrete".into(),
+        }];
+        let mig_pool = Pool::new(mig_dir.path(), mig_cfg, store).expect("migrated pool");
+        assert_eq!(
+            mig_pool.next_worker_incarnation(0, 1).expect("migrated inc"),
+            8,
+            "UUID-keyed prior counter 7 must migrate monotonically to 8"
+        );
+        mig_pool.stop().expect("stop migrated pool");
     }
 
 }

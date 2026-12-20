@@ -585,8 +585,10 @@ pub struct RestoreLender {
     pub stamp: GangControlStamp,
     pub request_id: String,
     pub lending_gpu: PhysicalGpuId,
-    #[serde(skip_serializing_if = "is_zero")]
-    pub host_ram_credit_bytes: u64,
+    /// Optional scheduler-issued host-RAM credit (`None` = absent/legacy no-override,
+    /// `Some(0)` = explicit zero-byte ceiling).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_credit_bytes: Option<u64>,
 }
 
 /// Step 7 of the 8-step cross-process gang preemption protocol (`cl-1445`): sent to EVERY rank in
@@ -691,8 +693,9 @@ pub struct Invoke {
     pub vram_budget: Option<u64>,
     /// Scheduler-issued host-RAM credit covering pinned caches, staging rings, and working sets
     /// against the single node-wide host budget (`cl-1443`, Owner decision D2 2026-12-18).
-    #[serde(default, skip_serializing_if = "is_zero")]
-    pub host_ram_credit_bytes: u64,
+    /// `None` means absent/legacy (no explicit override); `Some(0)` is an explicit zero-byte grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ram_credit_bytes: Option<u64>,
     /// Optional NCCL communicator bootstrap lease for multi-GPU gangs (`cl-1444`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nccl_bootstrap: Option<NcclBootstrap>,
@@ -2078,12 +2081,39 @@ mod tests {
             stamp,
             request_id: "r-42".into(),
             lending_gpu: PhysicalGpuId::new("GPU-1"),
-            host_ram_credit_bytes: 16 << 30,
+            host_ram_credit_bytes: Some(16 << 30),
         });
         assert_eq!(restore.name(), "restore_lender");
         assert!(matches!(
             Command::decode(&serde_json::to_vec(&restore).unwrap()).unwrap(),
-            Command::RestoreLender(r) if r.stamp == stamp && r.host_ram_credit_bytes == (16 << 30)
+            Command::RestoreLender(r) if r.stamp == stamp && r.host_ram_credit_bytes == Some(16 << 30)
+        ));
+
+        // Explicit zero credit serializes as `"host_ram_credit_bytes":0` and decodes as `Some(0)`,
+        // distinct from an omitted/legacy field (`None`).
+        let restore_zero = Command::RestoreLender(RestoreLender {
+            stamp,
+            request_id: "r-42-zero".into(),
+            lending_gpu: PhysicalGpuId::new("GPU-1"),
+            host_ram_credit_bytes: Some(0),
+        });
+        let restore_zero_json = serde_json::to_string(&restore_zero).unwrap();
+        assert!(restore_zero_json.contains(r#""host_ram_credit_bytes":0"#));
+        assert!(matches!(
+            Command::decode(restore_zero_json.as_bytes()).unwrap(),
+            Command::RestoreLender(r) if r.host_ram_credit_bytes == Some(0)
+        ));
+        let restore_absent = Command::RestoreLender(RestoreLender {
+            stamp,
+            request_id: "r-42-absent".into(),
+            lending_gpu: PhysicalGpuId::new("GPU-1"),
+            host_ram_credit_bytes: None,
+        });
+        let restore_absent_json = serde_json::to_string(&restore_absent).unwrap();
+        assert!(!restore_absent_json.contains("host_ram_credit_bytes"));
+        assert!(matches!(
+            Command::decode(restore_absent_json.as_bytes()).unwrap(),
+            Command::RestoreLender(r) if r.host_ram_credit_bytes.is_none()
         ));
 
         let resume = Command::ResumeGang(ResumeGang {
@@ -2111,7 +2141,37 @@ mod tests {
                 assert_eq!(inv.gpus, vec![1, 2]);
                 assert_eq!(inv.group_generation, 7);
                 assert_eq!(inv.vram_budget, Some(25769803776));
-                assert_eq!(inv.host_ram_credit_bytes, 34359738368);
+                assert_eq!(inv.host_ram_credit_bytes, Some(34359738368));
+            }
+            other => panic!("expected Invoke, got {other:?}"),
+        }
+
+        // Distinguish absent legacy Invoke credit (`None`) from explicit zero credit (`Some(0)`).
+        let legacy_invoke = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r-leg","construction":"c2","entrypoint":"run","spool":"/tmp/s"}"#,
+        )
+        .expect("decode legacy invoke");
+        match legacy_invoke {
+            Command::Invoke(ref inv) => {
+                assert_eq!(inv.host_ram_credit_bytes, None);
+                let encoded = serde_json::to_string(&legacy_invoke).unwrap();
+                assert!(!encoded.contains("host_ram_credit_bytes"));
+            }
+            other => panic!("expected Invoke, got {other:?}"),
+        }
+        let zero_invoke = Command::decode(
+            br#"{"cmd":"invoke","request_id":"r-zero","construction":"c2","entrypoint":"run","spool":"/tmp/s","host_ram_credit_bytes":0}"#,
+        )
+        .expect("decode zero-credit invoke");
+        match zero_invoke {
+            Command::Invoke(ref inv) => {
+                assert_eq!(inv.host_ram_credit_bytes, Some(0));
+                let encoded = serde_json::to_string(&zero_invoke).unwrap();
+                assert!(encoded.contains(r#""host_ram_credit_bytes":0"#));
+                assert!(matches!(
+                    Command::decode(encoded.as_bytes()).unwrap(),
+                    Command::Invoke(decoded) if decoded.host_ram_credit_bytes == Some(0)
+                ));
             }
             other => panic!("expected Invoke, got {other:?}"),
         }

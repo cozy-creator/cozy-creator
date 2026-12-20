@@ -322,7 +322,7 @@ fn wasm_ipc_full_e2e_with_progress_logs_outputs_and_child_call() {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         })),
     )
@@ -476,7 +476,7 @@ fn wasm_ipc_cancel_preempts_infinite_loop_via_epoch() {
             gpus: Vec::new(),
             group_generation: 0,
             vram_budget: None,
-            host_ram_credit_bytes: 0,
+            host_ram_credit_bytes: None,
             nccl_bootstrap: None,
         })),
     )
