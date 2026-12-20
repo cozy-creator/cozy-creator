@@ -70,20 +70,37 @@ fn deterministic_latents(n: usize, seed: u32) -> Vec<f32> {
 }
 
 // 1. Verify exact 1:1 bijection between `SteppeH3VideoTransformer::load` manifests and
-// `crates/tensorfs/families/steppe-h3-video.json` for BOTH 377-tensor (`4step`) and 373-tensor (`base`)!
+// `crates/tensorfs-tools/families/steppe-h3-video.json` for BOTH 377-tensor (`4step`) and 373-tensor (`base`)!
 #[test]
 fn manifest_matches_tensorfs_family_4step_and_base() {
-    let fam = tensorfs_tools::family::families()
+    let fam: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tensorfs-tools/families/steppe-h3-video.json"
+    ))
+    .expect("valid steppe-h3-video.json family spec");
+    assert_eq!(fam["name"].as_str(), Some("steppe-h3-video"));
+    let def = &fam["components"]["upscaler"];
+    let fam_4step: BTreeMap<String, Vec<usize>> = def["keys"]
+        .as_array()
+        .expect("upscaler keys array")
         .iter()
-        .find(|f| f.name == "steppe-h3-video")
-        .expect("steppe-h3-video family registered in tensorfs");
-    let def = &fam.components["upscaler"];
-    let fam_4step: BTreeMap<String, Vec<usize>> = def
-        .keys
-        .iter()
-        .map(|(k, s)| (k.clone(), s.iter().map(|&d| d as usize).collect()))
+        .map(|entry| {
+            let pair = entry.as_array().expect("key/shape pair");
+            let key = pair[0].as_str().expect("tensor key string").to_owned();
+            let shape = pair[1]
+                .as_array()
+                .expect("shape array")
+                .iter()
+                .map(|d| d.as_u64().expect("shape dim u64") as usize)
+                .collect();
+            (key, shape)
+        })
         .collect();
-    let optional: BTreeSet<&str> = def.optional.iter().map(String::as_str).collect();
+    let optional: BTreeSet<&str> = def["optional"]
+        .as_array()
+        .expect("upscaler optional array")
+        .iter()
+        .map(|k| k.as_str().expect("optional key string"))
+        .collect();
     let fam_base: BTreeMap<String, Vec<usize>> = fam_4step
         .iter()
         .filter(|(k, _)| !optional.contains(k.as_str()))

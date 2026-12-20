@@ -3048,7 +3048,6 @@ dependencies = [
  "strassen-model",
  "tempfile",
  "tensorfs",
- "tensorfs-tools",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -4783,7 +4782,6 @@ dependencies = [
  "strassen",
  "strassen-model",
  "tensorfs",
- "tensorfs-tools",
  "thiserror 2.0.21",
 ]
 
