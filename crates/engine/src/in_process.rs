@@ -138,10 +138,13 @@ pub struct LocalBootOptions {
     pub on_idle_stop: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// Single daemon-owned TensorFS [`tensorfs::store::StoreWriter`] handle shared with Calcifer.
+pub type SharedStoreWriter = Arc<Mutex<tensorfs::store::StoreWriter>>;
+
 struct HeldLocks {
     _agent: Held,
     _owner: std::fs::File,
-    _store_claim: std::fs::File,
+    store_writer: SharedStoreWriter,
 }
 
 impl Drop for HeldLocks {
@@ -149,7 +152,6 @@ impl Drop for HeldLocks {
         // Explicitly unlock before closing so a concurrent `fork()` before `execve()` in the
         // same process cannot retain `flock(2)` on an inherited open file description.
         let _ = self._owner.unlock();
-        let _ = self._store_claim.unlock();
     }
 }
 
@@ -313,8 +315,8 @@ impl InProcessHost {
             let holder = stuck
                 .first()
                 .map(|stuck| format!("the engine before this one ({})", stuck.line()));
-            let ((owner_lock, store_claim), store) =
-                crate::serve::own(&engine, &layout.store, holder.as_deref())?;
+            let (owner_lock, store_writer, store) =
+                crate::serve::own(&engine, &layout.store, false, holder.as_deref())?;
             if holder.is_some() {
                 crate::storage::take_over_locks(store.root(), &generations);
             }
@@ -330,6 +332,7 @@ impl InProcessHost {
                 encrypt_objects,
                 false,
             )?;
+            service.configure_store_writer(store_writer.clone());
             let mut service_guard = ServiceGuard(Some(service.clone()));
             crate::objects::restore(&service.engine)?;
             let reclaimer = Arc::downgrade(&service);
@@ -476,6 +479,7 @@ impl InProcessHost {
                     gpu_cfg,
                     store.clone(),
                 )?)?;
+                service.complete_store_reconciliation()?;
                 if let Some(pool) = service.pool() {
                     if !gpus.is_empty() && broken.is_none() {
                         if let Some(healer) = crate::machine::local_sidecars::SidecarHealer::new(
@@ -606,7 +610,7 @@ impl InProcessHost {
                 HeldLocks {
                     _agent: agent_held,
                     _owner: owner_lock,
-                    _store_claim: store_claim,
+                    store_writer,
                 },
             ))
         })
@@ -739,6 +743,15 @@ impl InProcessHost {
     /// Direct in-process handle to this machine (no HTTP, TLS, SSE, or Cozy-Cap).
     pub fn machine(&self) -> InProcessMachine {
         self.machine.clone()
+    }
+
+    /// Single shared TensorFS [`tensorfs::store::StoreWriter`] owned by this in-process Engine.
+    pub fn store_writer(&self) -> Option<SharedStoreWriter> {
+        self.locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|locks| Arc::clone(&locks.store_writer))
     }
 
     pub fn worker_id(&self) -> &str {

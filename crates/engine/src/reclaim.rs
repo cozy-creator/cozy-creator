@@ -157,6 +157,8 @@ pub(crate) struct Caches<'a> {
     pub bound: &'a HashSet<String>,
     pub kernels: Option<&'a KernelCaches>,
     pub memo: Option<&'a crate::memo::Memo>,
+    /// Single daemon-owned StoreWriter gating orphan-staging sweeps while `Reconciling`.
+    pub store_writer: Option<&'a crate::storage::SharedStoreWriter>,
     /// The filesystem the machine's state is on (`measure`; a test's own).
     pub disk: &'a dyn Fn() -> io::Result<Disk>,
 }
@@ -415,8 +417,9 @@ pub(crate) fn sweep(caches: &Caches) -> io::Result<Swept> {
     let filesystem = FileId::at(root).or_else(|_| FileId::at(run_root))?.dev;
     let run_filesystem = FileId::at(run_root).map_or(filesystem, |id| id.dev);
     let open = open_files();
-    // Spools of settled or unknown runs are leftovers of a crash, never needed again.
-    if let Ok(staging) = fs::read_dir(run_root.join("staging")) {
+    let reconciling = caches.store_writer.is_some_and(|w| w.lock().unwrap_or_else(PoisonError::into_inner).is_reconciling());
+    // Spools of settled or unknown runs are leftovers of a crash; blocked while Reconciling (tfs-316).
+    if let Ok(staging) = if reconciling { Err(io::Error::other("reconciling")) } else { fs::read_dir(run_root.join("staging")) } {
         for entry in staging.flatten() {
             let id = entry.file_name().to_string_lossy().into_owned();
             let settled = match engine.get(&id) {
@@ -746,10 +749,25 @@ pub(crate) fn measure_reclaimable(store: &crate::storage::Store, letting: &Letti
     true
 }
 
-/// Measures what fills the disk: the TensorFS store at `store`; the generations under `engine`;
-/// its runs' files (inputs and outputs); and what the store could free with `letting` (`frees`),
-/// which placement weighs a call's weights against (cl-1175): Status is told when that moved.
-pub(crate) fn measure_usage(store: &crate::storage::Store, engine: &Path, letting: &Letting) {
+pub(crate) fn make_room_via_writer(
+    store: &crate::storage::Store,
+    store_writer: Option<&crate::storage::SharedStoreWriter>,
+    incoming: u64,
+) -> tensorfs::store::Result<tensorfs::store::Collected> {
+    match store_writer {
+        Some(w) => w.lock().unwrap_or_else(PoisonError::into_inner).make_room(incoming),
+        None => store.make_room(incoming),
+    }
+}
+
+/// Measures what fills the disk: the TensorFS store at `store` (via `StoreWriter`'s unified
+/// `DiskBudget` when attached); the generations under `engine`; its runs' files; and reclaimable.
+pub(crate) fn measure_usage(
+    store: &crate::storage::Store,
+    store_writer: Option<&crate::storage::SharedStoreWriter>,
+    engine: &Path,
+    letting: &Letting,
+) {
     let (reclaimable, store) = (store.room().map_or(0, |room| room_freed(&room, letting)), store.root());
     let generations = engine.join("generations");
     let editable = engine.join("editable");
@@ -767,7 +785,10 @@ pub(crate) fn measure_usage(store: &crate::storage::Store, engine: &Path, lettin
         (environments, runtime)
     });
     let free = measure(store).ok().map(|disk| disk.available);
-    let usage = Usage { models: du(store, &[]), environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable };
+    let models = store_writer
+        .and_then(|w| w.lock().unwrap_or_else(PoisonError::into_inner).disk_budget().ok())
+        .map_or_else(|| du(store, &[]), |b| b.model_bytes.saturating_add(b.partial_bytes).saturating_add(b.derived_bytes));
+    let usage = Usage { models, environments, runtime, runs: du(&engine.join("execution"), &[]), reclaimable };
     let before = USAGE.lock().unwrap().replace(usage);
     *MEASURED_FREE.lock().unwrap() = free;
     if before.is_none_or(|before| before.reclaimable != reclaimable) {

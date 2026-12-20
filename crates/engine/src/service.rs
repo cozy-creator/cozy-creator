@@ -51,6 +51,8 @@ pub(crate) struct Service {
     calls: Mutex<Option<Arc<crate::calls::Calls>>>,
     /// The TensorFS store's caches (`Publisher::reclaim`), swept with the machine's.
     publisher: Mutex<Option<Arc<crate::published::Publisher>>>,
+    /// Single daemon-owned StoreWriter handle governing leases, reconciliation, and unified DiskBudget.
+    store_writer: Mutex<Option<crate::storage::SharedStoreWriter>>,
     startup_gpu_births: Mutex<Vec<Birth>>,
     /// This machine's birth: a fenced leader's group members born before it are its
     /// previous incarnation's followers.
@@ -207,6 +209,7 @@ impl Service {
             pool: Mutex::new(None),
             calls: Mutex::new(None),
             publisher: Mutex::new(None),
+            store_writer: Mutex::new(None),
             startup_gpu_births: Mutex::new(startup_gpu_births),
             started_ticks,
             queue: Default::default(),
@@ -273,6 +276,24 @@ impl Service {
         *self.calls.lock().unwrap() = Some(calls);
         self.engine.notify_activity();
     }
+    pub(crate) fn configure_store_writer(&self, writer: crate::storage::SharedStoreWriter) {
+        writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .add_staging_dir(self.engine.run_data_root().join("staging"));
+        if let Some(pool) = self.pool() { pool.set_store_writer(writer.clone()); }
+        *self.store_writer.lock().unwrap() = Some(writer);
+    }
+    pub(crate) fn complete_store_reconciliation(&self) -> io::Result<()> {
+        let Some(writer) = self.store_writer.lock().unwrap().clone() else { return Ok(()) };
+        let live = self.pool().map(|p| p.active_worker_leases()).unwrap_or_default();
+        let rep = writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .complete_reconciliation(&live, &BTreeSet::new()).map_err(crate::storage::io_error)?;
+        if !rep.released_leases.is_empty() || !rep.retained_leases.is_empty() || rep.swept_orphan_partials > 0 || rep.swept_orphan_staging > 0 {
+            tracing::info!(retained = rep.retained_leases.len(), released = rep.released_leases.len(),
+                swept_partials = rep.swept_orphan_partials, swept_staging = rep.swept_orphan_staging,
+                "tensorfs: completed boot lease reconciliation -> Active");
+        }
+        Ok(())
+    }
     /// Observation only. Unknown births stay reserved; CPU dispatch stays available.
     pub(crate) fn gpu_startup_fences(&self) -> usize {
         let mut births = self.startup_gpu_births.lock().unwrap();
@@ -287,6 +308,9 @@ impl Service {
                 io::ErrorKind::AlreadyExists,
                 "the executor pool is already configured",
             ));
+        }
+        if let Some(writer) = self.store_writer.lock().unwrap().clone() {
+            pool.set_store_writer(writer);
         }
         *current = Some(pool.clone());
         drop(current);
@@ -431,6 +455,7 @@ impl Service {
             }
         }
         self.engine.flush_and_lock_sealed();
+        self.store_writer.lock().unwrap().take();
         pool_result
     }
     fn dispatch_loop(self: Arc<Self>) {
@@ -516,7 +541,8 @@ impl Service {
             let (idle, loaded) = self.letting();
             let released = crate::reclaim::every_idle(&loaded);
             let letting = crate::reclaim::Letting { ended: &idle, loaded: &loaded, released: &released };
-            crate::reclaim::measure_usage(publisher.store(), engine, &letting);
+            let writer = self.store_writer.lock().unwrap().clone();
+            crate::reclaim::measure_usage(publisher.store(), writer.as_ref(), engine, &letting);
         }
     }
     /// Status's `reclaimable` alone, for `asks` asks (`reclaim::ask_reclaimable`); false when a whole measure must come first.
@@ -661,7 +687,8 @@ impl Service {
         tracing::info!(run = run, "disk: room check: {} short for its models, {} can be freed here (Status's figure: {})", size(short),
             size(evictable), crate::reclaim::usage().map_or_else(|| "none yet".to_owned(), |usage| size(usage.reclaimable)));
         let ended = self.free_executor_holds(&store, missing);
-        match store.make_room(missing) {
+        let writer = self.store_writer.lock().unwrap().clone();
+        match crate::reclaim::make_room_via_writer(&store, writer.as_ref(), missing) {
             Ok(made) if !made.evicted.is_empty() => {
                 let each: Vec<String> = made.evicted.iter()
                     .map(|e| format!("{} ({}, unused for {})", e.name, size(e.bytes), api::calcifer::clock(e.idle.as_millis() as i64)))
@@ -807,12 +834,14 @@ impl Service {
                 self.engine.root.parent().unwrap_or_else(|| self.engine.run_data_root())
             };
             let disk = || crate::reclaim::measure(disk_root).map(|d| crate::reclaim::Disk { available: d.available.saturating_sub(incoming), ..d });
+            let writer = self.store_writer.lock().unwrap().clone();
             let mut swept = crate::reclaim::sweep(&crate::reclaim::Caches {
                 engine: &self.engine,
                 catalog: &self.catalog,
                 bound: &bound,
                 kernels: kernels.as_ref(),
                 memo: pool.as_ref().and_then(|pool| pool.memo()),
+                store_writer: writer.as_ref(),
                 disk: &disk,
             })?;
             if let Some(calls) = self.calls().filter(|_| all) {

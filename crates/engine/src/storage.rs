@@ -17,6 +17,21 @@ use std::{
 pub(crate) use tensorfs::store::Store;
 use tensorfs::format::{Model, ObjectRef, TableIndex, Tree, TABLE_INDEX_PATH};
 use tensorfs::store::retention::Hold;
+use tensorfs::store::{StoreWriter, StoreWriterOptions};
+
+/// Single daemon-owned TensorFS store writer handle (`!Clone` [`StoreWriter`] wrapped once at boot).
+pub(crate) type SharedStoreWriter = Arc<Mutex<StoreWriter>>;
+
+pub(crate) fn open_writer(root: &Path, zero_trace: bool, over: Option<&str>) -> io::Result<(SharedStoreWriter, Arc<Store>)> {
+    let writer = StoreWriter::open_with_options(root, StoreWriterOptions {
+        zero_trace, take_over_holder: over.map(str::to_owned), ..Default::default()
+    }).map_err(io_error)?;
+    if let Err(error) = platform::durable::set_mode(writer.root(), 0o700) {
+        tracing::warn!("{} stays readable by other users: {error}", writer.root().display());
+    }
+    let store = Arc::new(writer.store().clone());
+    Ok((Arc::new(Mutex::new(writer)), store))
+}
 
 /// Opens (or creates) the machine store at `root`; one in an older format is refused.
 /// It holds this machine's runs' inputs and outputs with its models: its owner's alone to read.
@@ -78,28 +93,28 @@ pub(crate) fn take_over_locks(store: &Path, generations: &Path) {
     }
 }
 
-/// The machine's claim on its store: `owner.lock` at the store's real path, held exclusively
-/// (without waiting) for as long as the returned file lives; the OS releases it when the machine
-/// exits. A second machine on the same store, by any path, is refused. Readers (`tfs`, the
-/// library) never take it. Held by `over`, an earlier machine that can't exit (cl-977), it is taken over unclaimed.
-pub(crate) fn claim(root: &Path, over: Option<&str>) -> io::Result<std::fs::File> {
-    let real = std::fs::canonicalize(root)?;
-    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(real.join(OWNER_LOCK))?;
-    match (platform::lock::try_claim(&file)?, over) {
-        (true, _) => Ok(file),
-        (false, Some(holder)) => {
-            tracing::warn!("the store {} is held by {holder}; this machine takes it over", real.display());
-            Ok(file)
+/// Collect CAS digests for `selections` (`(manifest_or_tree, components)`) for a `StoreWriter` lease.
+pub(crate) fn lease_digests_for(store: &Store, selections: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut digests = BTreeSet::new();
+    for (id, components) in selections {
+        if let Some(v) = view(id) {
+            if let Ok(p) = tensorfs::format::Header::from_cbor(&v.header) {
+                digests.extend(p.objects().map(|o| o.sha256.clone()));
+            }
+            continue;
         }
-        (false, None) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            format!("STORE_BUSY: this TensorFS store already has an owner ({})", real.display()),
-        )),
+        let sha = id.trim().trim_start_matches("sha256:");
+        if !tensorfs::format::is_digest(sha) { continue; }
+        digests.insert(sha.to_owned());
+        if let Ok((href, header)) = structure(store, sha) {
+            digests.insert(href.sha256.clone());
+            let files = repo_files_of_id(store, sha, &href);
+            digests.extend(files.iter().flat_map(|f| f.values().map(|o| o.sha256.clone())));
+            digests.extend(chunks_with_tables(store, sha, &header, files.as_ref(), components).objects.into_iter().map(|o| o.sha256));
+        }
     }
+    digests.into_iter().collect()
 }
-
-/// The machine's claim on its store (`claim`).
-const OWNER_LOCK: &str = "owner.lock";
 
 /// Admits a run object (an input, an output, a tree's document). With `expect`, one already here is
 /// reused unread and other bytes are refused (`InvalidData`).
@@ -214,6 +229,8 @@ pub(crate) fn io_error(error: tensorfs::store::Error) -> io::Error {
     let kind = match &error {
         tensorfs::store::Error::Full { .. } => io::ErrorKind::StorageFull,
         tensorfs::store::Error::Absent(_) => io::ErrorKind::NotFound,
+        tensorfs::store::Error::StoreBusy { .. } => io::ErrorKind::AlreadyExists,
+        tensorfs::store::Error::Reconciling { .. } => io::ErrorKind::WouldBlock,
         tensorfs::store::Error::Io { source, .. } => source.kind(),
         _ => io::ErrorKind::InvalidData,
     };

@@ -167,6 +167,7 @@ impl From<store::Error> for Failure {
             store::Error::Absent(_) => Kind::NotFound,
             store::Error::Mismatch { .. } => Kind::Integrity,
             store::Error::Invalid { .. } => Kind::Invalid,
+            store::Error::StoreBusy { .. } | store::Error::Reconciling { .. } => Kind::Io,
         };
         Failure {
             kind,

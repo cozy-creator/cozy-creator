@@ -308,6 +308,34 @@ pub fn spare(path: &Path) -> u64 {
     cache.pages().map_or(0, |(pages, _)| pages.iter().map(|p| p.len).sum())
 }
 
+/// Total derived bytes (pages + `.part` writes) on `path`'s filesystem for unified `DiskBudget`.
+pub fn usage_on(path: &Path) -> u64 {
+    let Some(cache) = cache().filter(|cache| shares(cache, path)) else { return 0 };
+    let Ok(_held) = cache.lock() else { return 0 };
+    cache.pages().map_or(0, |(p, w)| w.saturating_add(p.iter().map(|p| p.len).sum::<u64>()))
+}
+
+/// Total derived bytes under an explicit derived directory `root` (pages + `.part` files).
+pub fn dir_bytes(root: &Path) -> u64 {
+    list(root).unwrap_or_default().into_iter().flat_map(|s| list(&s).unwrap_or_default())
+        .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| is_digest(n) || is_part(p)))
+        .map(|p| fs::metadata(&p).map_or(0, |m| m.len()))
+        .sum()
+}
+
+/// Reclaims at least `need` bytes of derived pages under an explicit directory `root`, LRU first.
+pub fn give_back_dir(root: &Path, need: u64) -> u64 {
+    if need == 0 { return 0; }
+    let mut all: Vec<Page> = list(root).unwrap_or_default().into_iter().flat_map(|s| pages(&s).unwrap_or_default()).collect();
+    all.sort_by_key(|p| p.used);
+    let mut freed = 0u64;
+    for page in all {
+        if freed >= need { break; }
+        if fs::remove_file(&page.path).is_ok() { freed = freed.saturating_add(page.len); }
+    }
+    freed
+}
+
 /// Gives back at least `need` bytes of `path`'s filesystem if the cache holds them there, least recently used first;
 /// what it freed. A store short of room calls it before giving up any model.
 pub fn give_back(path: &Path, need: u64) -> u64 {

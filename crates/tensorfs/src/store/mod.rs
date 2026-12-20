@@ -28,6 +28,11 @@ mod gc;
 pub use gc::{Collected, Evicted, RemovedModel, RetiredObjects};
 mod records;
 pub mod retention;
+pub mod writer;
+pub use writer::{
+    BudgetCategory, DiskBudget, LeaseId, LeaseRecord, ReconciliationReport, StoreWriter,
+    StoreWriterOptions, WriterState, OWNER_LOCK,
+};
 
 pub use checkpoint::{
     component_weights_fingerprint, wanted, wanted_components, wanted_exact, wanted_filtered,
@@ -107,6 +112,10 @@ pub enum Error {
     Mismatch { expected: ObjectRef, got: String },
     #[error("{}: {why}", path.display())]
     Invalid { path: PathBuf, why: String },
+    #[error("STORE_BUSY: TensorFS store {} already has an active writer", path.display())]
+    StoreBusy { path: PathBuf },
+    #[error("STORE_RECONCILING: TensorFS store {} is reconciling boot leases; GC is blocked", path.display())]
+    Reconciling { path: PathBuf },
     /// A document, or a tensor written or read, breaks cozytensors/1.
     #[error(transparent)]
     Format(#[from] format::Error),
@@ -117,6 +126,7 @@ impl Error {
     pub fn refusal(self) -> Refusal {
         let code = match &self {
             Error::Io { source, .. } if source.kind() == io::ErrorKind::WouldBlock => Code::STORE_BUSY,
+            Error::StoreBusy { .. } | Error::Reconciling { .. } => Code::STORE_BUSY,
             Error::Io { .. } => Code::IO_FAILED,
             Error::Full { .. } | Error::Short { .. } => Code::CAPACITY_EXHAUSTED,
             Error::Absent(_) => Code::OBJECT_ABSENT,
@@ -202,6 +212,8 @@ pub struct Store {
     collections: Arc<Mutex<u64>>,
     /// What frees the machine's garbage before this store evicts a model (`on_short`).
     reclaim: Arc<OnceLock<Reclaim>>,
+    /// Shared boot-reconciliation gate and pinned leases owned by [`StoreWriter`].
+    leases: Arc<Mutex<writer::LeaseGate>>,
 }
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
@@ -216,6 +228,10 @@ impl std::fmt::Debug for Reclaim {
 impl Store {
     /// Opens the store at `root`, creating it when `root` holds none.
     pub fn open(root: impl Into<PathBuf>) -> Result<Store> {
+        Self::open_with_gate(root, Arc::new(Mutex::new(writer::LeaseGate::active())))
+    }
+
+    pub(crate) fn open_with_gate(root: impl Into<PathBuf>, leases: Arc<Mutex<writer::LeaseGate>>) -> Result<Store> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let root = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
@@ -253,9 +269,20 @@ impl Store {
             cache: true,
             collections: Arc::default(),
             reclaim: Arc::default(),
+            leases,
         };
         store.convert_legacy_refs()?;
         Ok(store)
+    }
+
+    pub(super) fn ensure_not_reconciling(&self) -> Result<()> {
+        if self.leases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_reconciling() {
+            return Err(Error::Reconciling { path: self.root.clone() });
+        }
+        Ok(())
+    }
+    pub(super) fn leased_digests(&self) -> std::collections::BTreeSet<String> {
+        self.leases.lock().unwrap_or_else(std::sync::PoisonError::into_inner).leased_digests()
     }
 
     /// Open an existing store root strictly read-only via [`cozytensors::store::ReadOnlyStore`]
