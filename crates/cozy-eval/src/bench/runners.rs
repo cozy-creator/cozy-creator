@@ -564,9 +564,12 @@ impl CozyRunner {
             case.height,
         )?;
 
+        let base_qwen = model.id == "qwen-image-2" && model.default_steps == Some(40);
         if !self.cfg.refresh
             && let Some(hit) = cache.get_record("cozy", &cache_key)?
             && hit.status == "ok"
+            // Old results copied the requested 40 into .steps even on a 4-step run.
+            && (!base_qwen || hit.metadata.get("observed_steps") == Some(&json!(40)))
         {
             return Ok(hit);
         }
@@ -654,7 +657,8 @@ impl CozyRunner {
         let mut active_cli_lane: Option<String> = requested_lane.clone();
         let mut fallback_reason: Option<String> = fp8_arch_fallback
             .then(|| "gpu does not support fp8; fell back to bf16".to_owned());
-        let mut last_steps = model.default_steps;
+        let mut last_steps = if base_qwen { None } else { model.default_steps };
+        let mut observed_steps = None;
         let mut last_err: Option<String> = None;
 
         let cli_attention_pin: Option<String> = kernel_setting_norm.as_ref().map(|ks| {
@@ -672,6 +676,7 @@ impl CozyRunner {
                 cmd.current_dir(scratch_proj.path())
                     .arg("run")
                     .arg(model.cozy_target_for_case(case))
+                    .arg("--json")
                     .arg("--input")
                     .arg(&req_path)
                     .arg("--no-enhance")
@@ -742,9 +747,23 @@ impl CozyRunner {
                 warm_times_s.push(elapsed);
             }
 
-            if let Some(run_id) = extract_run_id(&stdout).or_else(|| extract_run_id(&stderr)) {
+            observed_steps = None;
+            if let Some(run_id) = completion_id(&stdout).or_else(|| extract_run_id(&stderr)) {
                 last_run_id = Some(run_id.clone());
-                if let Ok(show_val) = self.fetch_run_show_json(&run_id) {
+                if let Ok(show_val) = self.fetch_run_show_in(&run_id, Some(scratch_proj.path())) {
+                    observed_steps = receipt_steps(&show_val);
+                    if base_qwen && (show_val["id"] != run_id || show_val["status"] != "completed"
+                        || show_val.pointer("/memo/memoized") == Some(&Value::Bool(true)))
+                    {
+                        last_err = Some("expected a fresh completed Qwen Image run".into());
+                        break;
+                    }
+                    if observed_steps.is_some() {
+                        last_steps = observed_steps;
+                    } else if !base_qwen && let Some(n) = show_val.pointer("/metadata/steps")
+                        .and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()) {
+                        last_steps = Some(n);
+                    }
                     last_telemetry = KernelTelemetry::extract_from_run_show(&show_val);
                     if let Some(ms) = show_val
                         .get("execution_ms")
@@ -762,10 +781,8 @@ impl CozyRunner {
                             warm_exec_times_s.push(exec_s);
                         }
                     }
-                    if let Some(sha) = show_val
-                        .get("software")
-                        .and_then(|s| s.get("engine"))
-                        .and_then(Value::as_str)
+                    if let Some(sha) = show_val.pointer("/measurements/software/engine_commit")
+                        .or_else(|| show_val.pointer("/software/engine")).and_then(Value::as_str)
                         .or_else(|| show_val.get("worker").and_then(Value::as_str))
                     {
                         last_worker_sha = Some(sha.to_owned());
@@ -784,7 +801,8 @@ impl CozyRunner {
                     {
                         last_precision = Some(prec.to_owned());
                     }
-                    if let Some(models_arr) = show_val.get("models").and_then(Value::as_array)
+                    if let Some(models_arr) = show_val.pointer("/measurements/models")
+                        .or_else(|| show_val.get("models")).and_then(Value::as_array)
                         && let Some(primary) = models_arr
                             .iter()
                             .find(|m| m.get("slot").and_then(Value::as_str) == Some("model"))
@@ -802,14 +820,13 @@ impl CozyRunner {
                             last_precision = Some(p.to_owned());
                         }
                     }
-                    if let Some(st) = show_val
-                        .get("metadata")
-                        .and_then(|m| m.get("steps"))
-                        .and_then(Value::as_u64)
-                    {
-                        last_steps = Some(st as u32);
-                    }
                 }
+            }
+            if base_qwen && observed_steps != Some(40) {
+                last_err = Some(format!(
+                    "Qwen Image benchmark needs a 40-step receipt, observed {observed_steps:?}"
+                ));
+                break;
             }
 
             // Capture exported media blob.
@@ -842,6 +859,9 @@ impl CozyRunner {
             "ok".to_owned()
         };
         let mut metadata = BTreeMap::new();
+        if let Some(steps) = observed_steps {
+            metadata.insert("observed_steps".into(), json!(steps));
+        }
         if let Some(ref req_lane) = requested_lane {
             metadata.insert("requested_lane".to_owned(), Value::String(req_lane.clone()));
         }
@@ -957,8 +977,15 @@ impl CozyRunner {
 
     /// Query `cozy run show <run_id> --full --json` (with `COZY_HOME` removed) and parse JSON.
     pub fn fetch_run_show_json(&self, run_id: &str) -> Result<Value> {
-        let out = cozy_cmd(&self.cfg.cozy_bin)
-            .args(["run", "show", run_id, "--full", "--json"])
+        self.fetch_run_show_in(run_id, None)
+    }
+
+    fn fetch_run_show_in(&self, run_id: &str, dir: Option<&Path>) -> Result<Value> {
+        let mut cmd = cozy_cmd(&self.cfg.cozy_bin);
+        if let Some(path) = dir {
+            cmd.current_dir(path);
+        }
+        let out = cmd.args(["run", "show", run_id, "--full", "--json"])
             .output()
             .map_err(|e| EvalError::Runner(format!("cozy run show failed: {e}")))?;
         if !out.status.success() {
@@ -970,6 +997,22 @@ impl CozyRunner {
         let stdout = String::from_utf8_lossy(&out.stdout);
         serde_json::from_str::<Value>(stdout.trim()).map_err(EvalError::Json)
     }
+}
+
+fn receipt_steps(show: &Value) -> Option<u32> {
+    show.pointer("/result/steps")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn completion_id(stdout: &str) -> Option<String> {
+    // A tool invocation may contain several child runs. Trust the final
+    // completion event before falling back to the older text protocol.
+    stdout.lines().rev().find_map(|line| {
+        let event: Value = serde_json::from_str(line).ok()?;
+        if event.get("type")? != "run.completed" { return None; }
+        event.pointer("/run/id")?.as_str().map(str::to_owned)
+    }).or_else(|| extract_run_id(stdout))
 }
 
 fn lookup_builtin_callable(target: &str) -> Option<api::interface::Callable> {
@@ -2748,6 +2791,33 @@ mod tests {
                     spec.id
                 );
             }
+        }
+    }
+
+    #[test]
+    fn qwen_image_bench_reads_terminal_identity_and_actual_steps() {
+        let events = concat!(
+            "{\"type\":\"run.log\",\"text\":\"run-00000000\"}\n",
+            "{\"type\":\"run.completed\",\"run\":{\"id\":\"run-11223344\"}}\n"
+        );
+        assert_eq!(completion_id(events).as_deref(), Some("run-11223344"));
+        assert_eq!(receipt_steps(&json!({"metadata":{"steps":40},"result":{"steps":4}})), Some(4));
+        assert_eq!(receipt_steps(&json!({"request":{"steps":40},"metadata":{"steps":40}})), None);
+        let report = json!({"measurements":{"memory":{"driver":[
+            {"peak_bytes":1048576},{"peak_bytes":3145728}
+        ]}}});
+        assert_eq!(KernelTelemetry::extract_from_run_show(&report).peak_vram_mib, Some(3.0));
+        assert_eq!(receipt_steps(&json!({"result":{"steps":4294967297u64}})), None);
+    }
+
+    #[test]
+    fn qwen_image_bench_selects_the_same_base_schedule_as_comfy() {
+        let spec = find_model_spec("qwen-image-2").unwrap();
+        assert_eq!(spec.default_steps, Some(40));
+        for case in synthetic_test_cases().iter().filter(|c| c.id == "t2i" || c.id == "edit") {
+            let request = build_cozy_bench_payload(&spec, case, "raw", &case.prompt);
+            assert_eq!(request["turbo"], json!(false), "must override the public turbo default");
+            assert!(request.get("steps").is_none(), "the public tool selects steps by preset");
         }
     }
 
