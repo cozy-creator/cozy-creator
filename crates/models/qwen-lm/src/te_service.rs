@@ -393,9 +393,19 @@ pub struct MultimodalEncodeOutput {
 }
 
 #[derive(Clone)]
-enum LoadedVisionTower {
+pub(crate) enum LoadedVisionTower {
     Qwen(Arc<QwenVisionTower>),
     Gemma4(Arc<Gemma4VisionTower>),
+}
+
+impl LoadedVisionTower {
+    #[allow(dead_code)]
+    pub(crate) fn encode_and_build_injection(&self, ctx: &StepCtx, token_ids: &[u32], image_pad_id: Option<u32>, video_pad_id: Option<u32>, patch_batch: &VisionPatchBatch) -> Result<VisionPrefillInjection> {
+        match self {
+            Self::Qwen(vt) => build_vision_prefill_injection(token_ids, image_pad_id, video_pad_id, vt.encode_vision(ctx, patch_batch)?),
+            Self::Gemma4(gt) => build_gemma4v_prefill_injection(token_ids, image_pad_id.ok_or_else(|| Error::Unsupported("Gemma-4V requires image token ID".into()))?, gt.encode_patches(ctx, patch_batch)?),
+        }
+    }
 }
 
 enum ActiveVision<'a> { BorrowedQwen(&'a QwenVisionTower), BorrowedGemma4(&'a Gemma4VisionTower), Loaded(LoadedVisionTower) }
@@ -511,7 +521,7 @@ impl NativeTextEncoderService {
                 comp.name
             )));
         }
-        let (cfg, _) = resolve_cozytensors_config_and_kv(ckpt, comp)?;
+        let (cfg, _) = resolve_cozytensors_config_and_kv(ckpt, comp, false)?;
         Ok(cfg.arch)
     }
 
@@ -547,7 +557,7 @@ impl NativeTextEncoderService {
             )));
         }
 
-        let (mut cfg, gguf_kv) = resolve_cozytensors_config_and_kv(ckpt, comp)?;
+        let (mut cfg, gguf_kv) = resolve_cozytensors_config_and_kv(ckpt, comp, false)?;
         let uses_gguf_keys = comp
             .tensors
             .iter()
@@ -612,7 +622,7 @@ impl NativeTextEncoderService {
                 layer.layer_scalar = bank.layer_scalar(i);
             }
         }
-        if engine.is_cuda() && has_ggml_ops(&ctx) {
+        if has_ggml_ops(&ctx) {
             let _ = bank.fuse_qkv_projections(&ctx, &model.config)?;
         }
 
@@ -875,7 +885,7 @@ impl NativeTextEncoderService {
                 layer.layer_scalar = bank.layer_scalar(i);
             }
         }
-        if engine.is_cuda() && has_ggml_ops(&ctx) {
+        if has_ggml_ops(&ctx) {
             let _ = bank.fuse_qkv_projections(&ctx, &model.config)?;
         }
 
@@ -931,7 +941,7 @@ impl NativeTextEncoderService {
         let has_img_tok = self.tokenizer.token_to_id("<|image_pad|>").is_some()
             || self.tokenizer.token_to_id("<|image|>").is_some()
             || self.tokenizer.token_to_id("<image_soft_token>").is_some();
-        let weights_ready = !self.has_quantized_ggml_weights() || self.engine.is_cuda();
+        let weights_ready = !self.has_quantized_ggml_weights() || self.engine.is_cuda() || self.engine.is_metal();
         self.has_native_vision() && has_img_tok && weights_ready
     }
 
@@ -1194,8 +1204,8 @@ impl NativeTextEncoderService {
         }
         let eff_lora = self.resolve_effective_lora(override_lora);
         if let Some(ref bank) = self.ggml_weights {
-            let unsupported = if !ctx.engine().is_cuda() || !has_ggml_ops(ctx) {
-                Some("missing CUDA GGML backend")
+            let unsupported = if !has_ggml_ops(ctx) {
+                Some("missing GPU GGML backend")
             } else if bank.keys().any(|k| {
                 bank.get(k).is_some_and(|w| {
                     matches!(
@@ -1807,7 +1817,7 @@ fn encode_plain_prefill_with_lora(
     capture.finish(ctx, model, &h, spec, &mask)
 }
 
-fn expand_image_placeholders(text: &str, counts: &[usize], prefix: &str, tok: &str, suffix: &str) -> Result<String> {
+pub(crate) fn expand_image_placeholders(text: &str, counts: &[usize], prefix: &str, tok: &str, suffix: &str) -> Result<String> {
     let mut out = String::with_capacity(text.len() + 256);
     if text.contains(DEFAULT_MEDIA_MARKER) {
         let parts: Vec<&str> = text.split(DEFAULT_MEDIA_MARKER).collect();
@@ -1834,7 +1844,7 @@ fn expand_image_placeholders(text: &str, counts: &[usize], prefix: &str, tok: &s
     Ok(out)
 }
 
-fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<PathBuf> {
+pub(crate) fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<PathBuf> {
     let mut cs: Vec<PathBuf> = fs::read_dir(gguf_path.parent()?).ok()?.filter_map(|e| Some(e.ok()?.path()))
         .filter(|p| p.is_file() && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
             let l = n.to_ascii_lowercase(); l.contains("mmproj") && l.ends_with(".gguf")
@@ -1845,14 +1855,14 @@ fn find_sibling_mmproj_gguf(gguf_path: &Path) -> Option<PathBuf> {
 
 fn is_mmproj_asset(name: &str) -> bool { let l = name.to_ascii_lowercase(); l.contains("mmproj") && l.ends_with(".gguf") }
 
-fn checkpoint_has_vision_metadata(ckpt: &Checkpoint, arch: QwenArch) -> bool {
+pub(crate) fn checkpoint_has_vision_metadata(ckpt: &Checkpoint, arch: QwenArch) -> bool {
     ckpt.components().iter().any(|c| c.assets.keys().any(|k| is_mmproj_asset(k)) || c.tensors.iter().any(|t| {
         if arch == QwenArch::Gemma4 { map_gemma4v_tensor_key(&t.key).is_some() }
         else { let k = strip_base_layer_alias(&t.key); k.starts_with("model.visual.") || k.starts_with("visual.") || k == "v.patch_embd.weight" }
     }))
 }
 
-fn load_vision_from_tensorfs_checkpoint(
+pub(crate) fn load_vision_from_tensorfs_checkpoint(
     ctx: &StepCtx, ckpt: &Checkpoint, comp_name: Option<&str>, arch: QwenArch,
 ) -> Result<LoadedVisionTower> {
     let comps: Vec<&CozyComponent> = comp_name.and_then(|n| ckpt.component(n).ok()).into_iter().chain(ckpt.components()).collect();
@@ -1950,7 +1960,7 @@ fn ggml_plain_dtype(gtype: GgmlType, name: &str) -> Result<DType> {
     }
 }
 
-fn select_llm_component<'a>(
+pub(crate) fn select_llm_component<'a>(
     ckpt: &'a Checkpoint,
     requested: Option<&str>,
 ) -> Result<&'a CozyComponent> {
@@ -1966,9 +1976,11 @@ fn select_llm_component<'a>(
         .components()
         .iter()
         .find(|c| {
-            c.tensors
-                .iter()
-                .any(|t| t.key == "token_embd.weight" || t.key == "model.embed_tokens.weight")
+            c.tensors.iter().any(|t| {
+                t.key == "token_embd.weight"
+                    || t.key == "model.embed_tokens.weight"
+                    || t.key == "model.language_model.embed_tokens.weight"
+            })
         })
         .or_else(|| {
             header.components().iter().find(|c| {
@@ -2068,6 +2080,12 @@ fn synthetic_gguf_metas_from_component(comp: &CozyComponent) -> Vec<GgufTensorMe
 fn qwen_config_from_gguf_kv(
     kv: &BTreeMap<String, GgufValue>,
     tensors: &[GgufTensorMeta],
+) -> Result<QwenLmConfig> { qwen_config_from_gguf_kv_opt(kv, tensors, false) }
+
+fn qwen_config_from_gguf_kv_opt(
+    kv: &BTreeMap<String, GgufValue>,
+    tensors: &[GgufTensorMeta],
+    keep_mtp: bool,
 ) -> Result<QwenLmConfig> {
     let arch_str = kv
         .get("general.architecture")
@@ -2084,23 +2102,31 @@ fn qwen_config_from_gguf_kv(
         )));
     }
     let mut cfg = QwenLmConfig::from_gguf_kv(kv, tensors)?;
-    cfg.mtp = None;
+    if !keep_mtp { cfg.mtp = None; }
     Ok(cfg)
 }
 
+#[cfg(test)]
 fn parse_config_from_json_value(
     val: &serde_json::Value,
     synthetic_tensors: &[GgufTensorMeta],
+) -> Result<(QwenLmConfig, Option<BTreeMap<String, GgufValue>>)> { parse_config_from_json_value_opt(val, synthetic_tensors, false) }
+
+fn parse_config_from_json_value_opt(
+    val: &serde_json::Value,
+    synthetic_tensors: &[GgufTensorMeta],
+    keep_mtp: bool,
 ) -> Result<(QwenLmConfig, Option<BTreeMap<String, GgufValue>>)> {
     if let Some(obj) = val.as_object()
         && is_gguf_kv_json_object(obj)
     {
         let kv = json_map_to_gguf_kv(obj);
-        let cfg = qwen_config_from_gguf_kv(&kv, synthetic_tensors)?;
+        let cfg = qwen_config_from_gguf_kv_opt(&kv, synthetic_tensors, keep_mtp)?;
         return Ok((cfg, Some(kv)));
     }
-    let cfg = QwenLmConfig::from_hf_json(val)
+    let mut cfg = QwenLmConfig::from_hf_json(val)
         .map_err(|e| Error::Unsupported(format!("unsupported HF text encoder config: {e}")))?;
+    if !keep_mtp { cfg.mtp = None; }
     Ok((cfg, None))
 }
 
@@ -2121,9 +2147,10 @@ fn resolve_gguf_config(
     qwen_config_from_gguf_kv(kv, tensors)
 }
 
-fn resolve_cozytensors_config_and_kv(
+pub(crate) fn resolve_cozytensors_config_and_kv(
     ckpt: &Checkpoint,
     comp: &CozyComponent,
+    keep_mtp: bool,
 ) -> Result<(QwenLmConfig, Option<BTreeMap<String, GgufValue>>)> {
     let synthetic_tensors = synthetic_gguf_metas_from_component(comp);
 
@@ -2139,13 +2166,13 @@ fn resolve_cozytensors_config_and_kv(
     if let Some(bytes) = direct_cfg_bytes {
         let cfg_val: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| Error::Config(format!("invalid component config.json: {e}")))?;
-        return parse_config_from_json_value(&cfg_val, &synthetic_tensors);
+        return parse_config_from_json_value_opt(&cfg_val, &synthetic_tensors, keep_mtp);
     }
 
     if !comp.config.is_empty() {
         let cfg_bytes = config_json(&comp.config);
         if let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
-            && let Ok(parsed) = parse_config_from_json_value(&cfg_val, &synthetic_tensors)
+            && let Ok(parsed) = parse_config_from_json_value_opt(&cfg_val, &synthetic_tensors, keep_mtp)
         {
             return Ok(parsed);
         }
@@ -2160,7 +2187,7 @@ fn resolve_cozytensors_config_and_kv(
         if is_gguf_json
             && let Ok(bytes) = ckpt.asset(&comp.name, asset_name)
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Ok(parsed) = parse_config_from_json_value(&val, &synthetic_tensors)
+            && let Ok(parsed) = parse_config_from_json_value_opt(&val, &synthetic_tensors, keep_mtp)
         {
             return Ok(parsed);
         }
@@ -2186,7 +2213,7 @@ fn resolve_cozytensors_config_and_kv(
                 } else {
                     hdr.tensors.as_slice()
                 };
-                if let Ok(cfg) = qwen_config_from_gguf_kv(&hdr.kv, tensors_ref) {
+                if let Ok(cfg) = qwen_config_from_gguf_kv_opt(&hdr.kv, tensors_ref, keep_mtp) {
                     return Ok((cfg, Some(hdr.kv)));
                 }
             }
@@ -2208,7 +2235,7 @@ fn parse_tokenizer_config_bos_eos(bytes: &[u8]) -> (Option<bool>, Option<bool>) 
     (add_bos, add_eos)
 }
 
-fn resolve_cozytensors_tokenizer(
+pub(crate) fn resolve_cozytensors_tokenizer(
     ckpt: &Checkpoint,
     comp: &CozyComponent,
     arch: QwenArch,

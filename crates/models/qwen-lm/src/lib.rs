@@ -27,6 +27,7 @@
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
+pub mod chat_format;
 pub mod config;
 pub mod cuda_decode;
 pub mod gdn;
@@ -45,6 +46,20 @@ pub mod vision;
 
 #[cfg(test)]
 mod tests;
+
+pub use chat_format::{
+    ENCODE_ONLY_GEMMA4_DETAIL, H3_IMAGE_PE_CONTENT_RULES_TEMPLATE, H3_IMAGE_PE_EDIT_TASK_ASSET,
+    H3_IMAGE_PE_T2I_SYSTEM_ASSET, H3_IMAGE_PE_T2I_TASK_ASSET, H3_IMAGE_PE_XHIGH_PREAMBLE,
+    H3ImagePeAssets, PromptTextSegment, SplitThinking, StopStreamBuffer, ThinkStreamFilter,
+    concat_prompt_segments, format_chat_segments, format_gemma4_chat_segments,
+    format_qwen_chatml_segments, format_qwen_plain_chatml_segments, format_qwen4_chatml_segments,
+    is_encode_only_gemma4_unified, llm_seed, load_checkpoint_system_prompt, sanitize_llm_seed,
+    split_thinking, strip_thinking, tokenize_prompt_segments,
+};
+pub use llguidance::toktrie::TokEnv;
+
+pub fn build_tok_env(tokenizer: &QwenTokenizer, vocab_size: Option<usize>) -> StateResult<TokEnv> { GrammarState::tok_env(tokenizer, vocab_size) }
+pub fn validate_json_value(value: &serde_json::Value, schema: &serde_json::Value) -> std::result::Result<(), String> { GrammarState::validate_json_value(value, schema) }
 
 pub use config::{
     LayerAttentionKind, LayerFfnKind, MropeLayout, MtpConfig, PleConfig, QwenArch, QwenLmConfig,

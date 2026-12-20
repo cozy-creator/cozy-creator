@@ -103,6 +103,14 @@ pub enum TargetPlatform {
     Cpu,
 }
 
+impl TargetPlatform {
+    pub fn for_step_ctx(ctx: &strassen::ctx::StepCtx) -> Self {
+        if ctx.engine().is_metal() && strassen::nn::has_ggml_ops(ctx) { Self::MacOsMetal }
+        else if ctx.engine().is_cuda() { if cfg!(target_os = "windows") { Self::WindowsCuda } else { Self::LinuxCuda } }
+        else { Self::Cpu }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExecutionImpl {
     pub mode: crate::DecodeStepMode,
@@ -154,7 +162,7 @@ impl QualificationKey {
     fn supported(&self) -> bool {
         matches!(
             self.os,
-            TargetPlatform::LinuxCuda | TargetPlatform::WindowsCuda
+            TargetPlatform::LinuxCuda | TargetPlatform::WindowsCuda | TargetPlatform::MacOsMetal
         ) && !self.model_revision.starts_with("synthetic:")
             && self
                 .model_revision
@@ -356,6 +364,17 @@ impl NativeLlmSelector {
         }
         self.cells.insert(key.clone(), proof);
         Ok(self.select(key).backend)
+    }
+
+    /// Select backend while gating [`TargetPlatform::MacOsMetal`] on `has_ggml_ops(ctx)`.
+    pub fn select_for_ctx(&self, ctx: &strassen::ctx::StepCtx, key: &QualificationKey) -> SelectionDecision {
+        let mut d = self.select(key);
+        if key.os == TargetPlatform::MacOsMetal && !strassen::nn::has_ggml_ops(ctx) {
+            d.backend = LlmBackendChoice::CozyLlamaFallback;
+            d.meets_d3_gate = false;
+            d.rationale = "MacOsMetal requires active Metal GGML kernels (has_ggml_ops == false)".to_owned();
+        }
+        d
     }
 
     pub fn cells(&self) -> &BTreeMap<QualificationKey, QualificationCell> {

@@ -408,8 +408,7 @@ impl NextnBlock {
                 .map(|t| &t.tensor)
                 .ok_or_else(|| Error::Weights(format!("missing {key}")))
         };
-        let emb = if ctx.engine().is_cuda()
-            && has_ggml_ops(ctx)
+        let emb = if has_ggml_ops(ctx)
             && let Some((w, ty, _)) =
                 self.bank
                     .get_ggml_matrix("model.embed_tokens.weight", cfg.vocab_size, d)?
@@ -443,8 +442,7 @@ impl NextnBlock {
             (cat(ctx, &[&e, &h], 1)?, n)
         };
         let name = "nextn.eh_proj.weight";
-        let proj = if ctx.engine().is_cuda()
-            && has_ggml_ops(ctx)
+        let proj = if has_ggml_ops(ctx)
             && let Some((w, ty, _)) = self.bank.get_ggml_matrix(name, d, 2 * d)?
         {
             if rows_total <= GGML_MMVQ_MAX_BATCH_SIZE {
@@ -577,7 +575,7 @@ impl NextnBlock {
                     .collect();
                 let pos4_vec = positions_1d.repeat(4);
                 let pos = s.from_host_i32(&pos4_vec, [4 * n])?;
-                if s.engine().is_cuda() && has_ggml_ops(s) {
+                if has_ggml_ops(s) {
                     let mode = rope_mode_for_config(cfg.mrope_layout, cfg.mrope_section);
                     let mut rope = GgmlRopeParams::contiguous(
                         mode,
@@ -1204,6 +1202,7 @@ impl QwenDecodeSession {
             .clear_history(ctx)?;
         self.session = ChatSessionState::new(self.session.session_id.clone(), sm);
         self.last_committed_token = None;
+        self.decode_rope_pos_delta = 0;
         Ok(())
     }
 
@@ -1534,7 +1533,10 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first, &session.nextn(&model, &bank).unwrap().unwrap()));
 
         session.kv_cache.update_seq_len(&ctx, 12).unwrap();
+        session.decode_rope_pos_delta = 17;
         session.reset(&ctx, &model, None).unwrap();
+        assert_eq!(session.decode_rope_pos_delta, 0);
+        assert_eq!(session.decode_pos_offset(), 0);
         assert_eq!((session.kv_cache.va_fingerprint(), session.kv_cache.seq_len(), session.kv_cache.stale_rows()), (fp_before, 0, 12));
         assert!(std::sync::Arc::ptr_eq(&first, &session.nextn(&model, &bank).unwrap().unwrap()));
     }

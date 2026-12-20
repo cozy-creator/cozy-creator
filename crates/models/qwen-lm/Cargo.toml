@@ -19,6 +19,8 @@ path = "src/bin/qwen_bench.rs"
 default = []
 # Real CUDA Driver / cuBLASLt / Strassen kernel sidecar + varena VMM GPU execution.
 cuda = ["strassen/cuda", "strassen-model/cuda"]
+# Apple Silicon Metal / MPS GGML kernel execution (`PR-L8c`).
+metal = ["strassen/metal"]
 
 [dependencies]
 cozytensors.workspace = true
