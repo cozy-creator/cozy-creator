@@ -6384,3 +6384,156 @@ pub fn argmax_f32_into(
     raw[0..4].copy_from_slice(&winner.to_le_bytes());
     ctx.engine().upload_into_tensor_bytes(dst_token_id, &raw)
 }
+
+/// Qwen4Exp PLE signed-sqrt dot gate applied to broadcast value (`strassen_ple_gate_value_f32`).
+pub fn ple_gate_value_f32(ctx: &StepCtx, key: &Tensor, query: &Tensor, value: &Tensor, gated_out: &mut Tensor) -> Result<()> {
+    for (t, n) in [(key, "key"), (query, "query"), (value, "value"), (gated_out, "gated_out")] {
+        t.validate_live()?;
+        if t.dtype() != DType::F32 || !t.is_contiguous() { return Err(Error::Config(format!("ple_gate_value_f32 `{n}` must be contiguous F32"))); }
+    }
+    if key.ndim() != 3 || query.shape() != key.shape() || gated_out.shape() != key.shape() || value.ndim() != 2 {
+        return Err(Error::Config("ple_gate_value_f32 expects [T, hc, d] key/query/out and [T, d] value".into()));
+    }
+    let (nt, hc, d) = (key.dim(0)?, key.dim(1)?, key.dim(2)?);
+    if value.dim(0)? != nt || value.dim(1)? != d { return Err(Error::Config("ple_gate_value_f32 value mismatch".into())); }
+    if nt == 0 || hc == 0 || d == 0 { return Ok(()); }
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().ple_gate_value_f32(
+            cuda.resolve_va(key)?, cuda.resolve_va(query)?, cuda.resolve_va(value)?, cuda.resolve_va(gated_out)?,
+            i32::try_from(nt).map_err(|_| Error::Config("n_tokens overflows i32".into()))?,
+            i32::try_from(hc).map_err(|_| Error::Config("hc overflows i32".into()))?,
+            i32::try_from(d).map_err(|_| Error::Config("d overflows i32".into()))?, cuda.compute_stream(),
+        );
+    }
+    let (kv, qv, vv) = (ctx.engine().read_tensor_f32_cpu(key)?, ctx.engine().read_tensor_f32_cpu(query)?, ctx.engine().read_tensor_f32_cpu(value)?);
+    let inv_sd = 1.0_f32 / (d as f32).sqrt();
+    let mut out = vec![0.0_f32; nt * hc * d];
+    for t in 0..nt {
+        for h in 0..hc {
+            let b = (t * hc + h) * d;
+            let s = kv[b..b + d].iter().zip(&qv[b..b + d]).fold(0.0_f32, |a, (&k, &q)| k.mul_add(q, a)) * inv_sd;
+            let sgn = if s > 0.0 { 1.0 } else if s < 0.0 { -1.0 } else { 0.0 };
+            let gate = 1.0_f32 / (1.0_f32 + (-(sgn * s.abs().max(1e-6_f32).sqrt())).exp());
+            for c in 0..d { out[b + c] = vv[t * d + c] * gate; }
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(gated_out, &out)
+}
+
+/// Causal dilated depthwise Conv1d + SiLU + optional history ring shift `[channels, (K-1)*dilation]`.
+#[allow(clippy::too_many_arguments)]
+pub fn dilated_causal_conv1d_silu_f32(
+    ctx: &StepCtx, x: &Tensor, conv_w: &Tensor, hist_in: Option<&Tensor>,
+    out: &mut Tensor, hist_out: Option<&mut Tensor>, kernel_size: usize, dilation: usize,
+) -> Result<()> {
+    x.validate_live()?; conv_w.validate_live()?; out.validate_live()?;
+    let w_tag = scalar_dtype_tag(conv_w.dtype(), "dilated_causal_conv1d_silu_f32 conv_w")?;
+    if x.dtype() != DType::F32 || out.dtype() != DType::F32 || !out.is_contiguous()
+        || x.ndim() < 2 || x.shape() != out.shape() || kernel_size == 0 || dilation == 0
+    { return Err(Error::Config("dilated_causal_conv1d_silu_f32 invalid inputs".into())); }
+    let (nt, ch) = (x.dim(0)?, x.numel().checked_div(x.dim(0)?.max(1)).unwrap_or(0));
+    let hw = (kernel_size - 1).checked_mul(dilation).ok_or_else(|| Error::Config("hist_w overflow".into()))?;
+    if conv_w.numel() != ch * kernel_size { return Err(Error::Config("conv_w numel != channels*k".into())); }
+    if let Some(h) = hist_in {
+        h.validate_live()?;
+        if h.dtype() != DType::F32 || h.ndim() != 2 || h.dim(0)? != ch || h.dim(1)? != hw { return Err(Error::Config("hist_in mismatch".into())); }
+    }
+    if let Some(ref ho) = hist_out {
+        ho.validate_live()?;
+        if ho.dtype() != DType::F32 || !ho.is_contiguous() || ho.ndim() != 2 || ho.dim(0)? != ch || ho.dim(1)? != hw { return Err(Error::Config("hist_out mismatch".into())); }
+    }
+    if nt == 0 || ch == 0 { return Ok(()); }
+    let (x_c, w_c) = (contiguous(ctx, x)?, contiguous(ctx, conv_w)?);
+    let hi_c = match hist_in { Some(h) if hw > 0 => Some(contiguous(ctx, h)?), _ => None };
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        let cuda = ctx.engine().cuda_inner()?;
+        return cuda.ops().dilated_causal_conv1d_silu_f32(
+            cuda.resolve_va(&x_c)?, cuda.resolve_va(&w_c)?, w_tag, hi_c.as_ref().map(|h| cuda.resolve_va(h)).transpose()?,
+            cuda.resolve_va(out)?, hist_out.as_ref().filter(|_| hw > 0).map(|h| cuda.resolve_va(h)).transpose()?,
+            i32::try_from(nt).map_err(|_| Error::Config("n_tokens overflows i32".into()))?,
+            i32::try_from(ch).map_err(|_| Error::Config("channels overflows i32".into()))?,
+            i32::try_from(kernel_size).map_err(|_| Error::Config("kernel_size overflows i32".into()))?,
+            i32::try_from(dilation).map_err(|_| Error::Config("dilation overflows i32".into()))?, cuda.compute_stream(),
+        );
+    }
+    let _ = w_tag;
+    let (xv, wv) = (ctx.engine().read_tensor_f32_cpu(&x_c)?, ctx.engine().read_tensor_f32_cpu(&w_c)?);
+    let hiv = match hi_c.as_ref() { Some(h) => ctx.engine().read_tensor_f32_cpu(h)?, None => Vec::new() };
+    let mut ov = vec![0.0_f32; nt * ch];
+    for t in 0..nt {
+        for c in 0..ch {
+            let mut acc = 0.0_f32;
+            for tap in 0..kernel_size {
+                let lag = (kernel_size - 1 - tap) * dilation;
+                let s = if lag <= t { xv[(t - lag) * ch + c] }
+                    else if !hiv.is_empty() && (lag - t) <= hw { hiv[c * hw + (hw - (lag - t))] } else { 0.0 };
+                acc = s.mul_add(wv[c * kernel_size + tap], acc);
+            }
+            ov[t * ch + c] = acc / (1.0_f32 + (-acc).exp());
+        }
+    }
+    ctx.engine().write_tensor_f32_cpu(out, &ov)?;
+    if let Some(ho) = hist_out && hw > 0 {
+        let mut nh = vec![0.0_f32; ch * hw];
+        for c in 0..ch {
+            for j in 0..hw {
+                let off = hw - 1 - j;
+                nh[c * hw + j] = if off < nt { xv[(nt - 1 - off) * ch + c] }
+                    else if !hiv.is_empty() { hiv[c * hw + (j + nt)] } else { 0.0 };
+            }
+        }
+        ctx.engine().write_tensor_f32_cpu(ho, &nh)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod qwen4_ple_conv_tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_ple_gate_value_f32_math_and_sgn_zero() {
+        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
+        let (nt, hc, d) = (1, 4, 4);
+        let k_d = [1.0, -1.0, 0.0, 0.0, 2.0, 2.0, 2.0, 2.0, -1.0, -1.0, 0.0, 0.0, 1e-8, 0.0, 0.0, 0.0];
+        let q_d = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+        let v_d = [2.0, -4.0, 6.0, 8.0];
+        let (key, query, value) = (ctx.alloc([nt, hc, d], DType::F32).unwrap(), ctx.alloc([nt, hc, d], DType::F32).unwrap(), ctx.alloc([nt, d], DType::F32).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&key, &k_d).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&query, &q_d).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&value, &v_d).unwrap();
+        let mut out = ctx.alloc([nt, hc, d], DType::F32).unwrap();
+        ple_gate_value_f32(&ctx, &key, &query, &value, &mut out).unwrap();
+        let got = ctx.engine().read_tensor_f32_cpu(&out).unwrap();
+        let gates = [0.5_f32, 1.0 / (1.0 + (-2.0_f32).exp()), 1.0 / (1.0 + 1.0_f32.exp()), 1.0 / (1.0 + (-(1e-6_f32.sqrt())).exp())];
+        for h in 0..hc { for c in 0..d { assert!((got[h * d + c] - v_d[c] * gates[h]).abs() < 1e-6); } }
+    }
+
+    #[test]
+    fn qwen4_dilated_causal_conv1d_silu_f32_chunked_history_parity() {
+        let ctx = StepCtx::with_engine(crate::v1::engine::Engine::cpu(crate::SmArch::Sm89), 2 << 20).unwrap();
+        let (total_t, ch, k, dil) = (7, 4, 3, 2);
+        let hw = (k - 1) * dil;
+        let x_d: Vec<f32> = (0..total_t * ch).map(|i| (i as f32 - 10.0) * 0.2).collect();
+        let w_d: Vec<f32> = (0..ch * k).map(|i| 0.3 * ((i % 5) as f32 - 2.0)).collect();
+        let (x_all, w) = (ctx.alloc([total_t, ch], DType::F32).unwrap(), ctx.alloc([ch, k], DType::Bf16).unwrap());
+        ctx.engine().write_tensor_f32_cpu(&x_all, &x_d).unwrap();
+        ctx.engine().write_tensor_f32_cpu(&w, &w_d).unwrap();
+        let mut out_full = ctx.alloc([total_t, ch], DType::F32).unwrap();
+        dilated_causal_conv1d_silu_f32(&ctx, &x_all, &w, None, &mut out_full, None, k, dil).unwrap();
+        let want = ctx.engine().read_tensor_f32_cpu(&out_full).unwrap();
+        let (mut hist, mut collected, mut pos) = (ctx.alloc([ch, hw], DType::F32).unwrap(), Vec::new(), 0usize);
+        for cl in [3usize, 3, 1] {
+            let (xc, mut oc, mut nh) = (ctx.alloc([cl, ch], DType::F32).unwrap(), ctx.alloc([cl, ch], DType::F32).unwrap(), ctx.alloc([ch, hw], DType::F32).unwrap());
+            ctx.engine().write_tensor_f32_cpu(&xc, &x_d[pos * ch..(pos + cl) * ch]).unwrap();
+            dilated_causal_conv1d_silu_f32(&ctx, &xc, &w, (pos > 0).then_some(&hist), &mut oc, Some(&mut nh), k, dil).unwrap();
+            collected.extend(ctx.engine().read_tensor_f32_cpu(&oc).unwrap());
+            hist = nh; pos += cl;
+        }
+        assert_eq!(collected.len(), want.len());
+        for (a, b) in collected.iter().zip(&want) { assert!((a - b).abs() < 1e-6); }
+    }
+}

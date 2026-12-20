@@ -20,6 +20,8 @@
 #include "quantize.cuh"
 #include "getrows.cuh"
 #include "argsort.cuh"
+#include "dsv4-hc.cuh"
+#include "lightning-indexer.cuh"
 #include "ggml/exceptions.hpp"
 #include "ggml/internal.cuh"
 
@@ -156,6 +158,21 @@ std::unique_ptr<ggml_cuda_pool> ggml_backend_cuda_context::new_pool_for_device(
     (void) stream_no;
     return std::unique_ptr<ggml_cuda_pool>(new StrassenDisabledGgmlPool());
 }
+
+struct ggml_cuda_stream_context {};
+struct ggml_cuda_internal_async {};
+
+ggml_backend_cuda_context::ggml_backend_cuda_context(int dev) : device(dev) {}
+ggml_backend_cuda_context::~ggml_backend_cuda_context() = default;
+
+namespace strassen_ggml_li {
+constexpr float kS = 0.08838834764831844f; // 1.0f / sqrtf(128.0f)
+constexpr int32_t kZeroMaskMaxPools = 32768;
+#define LI_W8 kS, kS, kS, kS, kS, kS, kS, kS
+__device__ alignas(16) float g_weights_d128[64] = { LI_W8, LI_W8, LI_W8, LI_W8, LI_W8, LI_W8, LI_W8, LI_W8 };
+#undef LI_W8
+__device__ alignas(16) uint16_t g_zero_mask_f16[kZeroMaskMaxPools];
+} // namespace strassen_ggml_li
 
 // ============================================================================
 // Whole-token CUDA-graph device KV_max[] + causal mask updater kernel
@@ -777,6 +794,224 @@ __global__ void __launch_bounds__(256) strassen_ggml_add_rms_norm_q8_1_kernel(
         }
         __syncthreads();
     }
+}
+
+// Qwen4Exp exact IEEE kernels: grouped RMSNorm+Q8_1, QSA pool/mask, LI fallback
+__device__ __forceinline__ float strassen_load_f32_bf16(const void * p, int32_t dt, int64_t i) {
+    return dt == GGML_TYPE_F32 ? static_cast<const float *>(p)[i] : __bfloat162float(static_cast<const __nv_bfloat16 *>(p)[i]);
+}
+__device__ __forceinline__ void strassen_store_f32_bf16(void * p, int32_t dt, int64_t i, float v) {
+    if (dt == GGML_TYPE_F32) static_cast<float *>(p)[i] = v;
+    else static_cast<__nv_bfloat16 *>(p)[i] = __float2bfloat16_rn(v);
+}
+__device__ __forceinline__ void strassen_store_mask_val(void * p, int32_t dt, int64_t i, bool allow) {
+    if (dt == GGML_TYPE_F32) static_cast<float *>(p)[i] = allow ? 0.0f : -INFINITY;
+    else static_cast<uint16_t *>(p)[i] = allow ? 0x0000u : (dt == GGML_TYPE_F16 ? 0xFC00u : 0xFF80u);
+}
+__device__ __forceinline__ float block_reduce_sum_256(float v, float * s_warp) {
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u), warp = static_cast<int32_t>(threadIdx.x >> 5);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    if (lane == 0) s_warp[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? s_warp[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, off);
+        if (lane == 0) s_warp[0] = tot;
+    }
+    __syncthreads();
+    const float res = s_warp[0];
+    __syncthreads();
+    return res;
+}
+__device__ __forceinline__ void quantize_q8_1_warp(float y, block_q8_1 * blk, int32_t lane) {
+    float amax = fabsf(y);
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    const float dq = amax / 127.0f;
+    const int32_t q = dq > 0.0f ? static_cast<int32_t>(fminf(fmaxf(roundf(y / dq), -127.0f), 127.0f)) : 0;
+    int32_t q_sum = q;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) q_sum += __shfl_xor_sync(0xffffffffu, q_sum, off);
+    blk->qs[lane] = static_cast<int8_t>(q);
+    if (lane == 0) {
+        const uint32_t db = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(dq)));
+        const uint32_t sb = static_cast<uint32_t>(__half_as_ushort(__float2half_rn(dq * static_cast<float>(q_sum))));
+        *reinterpret_cast<uint32_t *>(blk) = db | (sb << 16);
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_ggml_grouped_rms_norm_q8_1_kernel(
+    const void * __restrict__ x, int32_t x_dt, const void * __restrict__ weight, int32_t w_dt,
+    float eps, int32_t add_one, int32_t n_tokens, int32_t hc, int32_t d, int32_t nblocks_padded,
+    block_q8_1 * __restrict__ dst_q8_1, void * __restrict__ dst_norm, int32_t dn_dt) {
+    extern __shared__ float s_inv_rms[];
+    __shared__ float s_warp[8];
+    const int32_t lane = static_cast<int32_t>(threadIdx.x & 31u), warp = static_cast<int32_t>(threadIdx.x >> 5);
+    const int32_t ncols = hc * d;
+    for (int32_t t = static_cast<int32_t>(blockIdx.x); t < n_tokens; t += static_cast<int32_t>(gridDim.x)) {
+        const int64_t tok_off = static_cast<int64_t>(t) * ncols;
+        for (int32_t s = 0; s < hc; ++s) {
+            const int64_t s_off = tok_off + static_cast<int64_t>(s) * d;
+            float sum_sq = 0.0f;
+            for (int32_t c = static_cast<int32_t>(threadIdx.x); c < d; c += 256) {
+                const float v = strassen_load_f32_bf16(x, x_dt, s_off + c);
+                sum_sq = fmaf(v, v, sum_sq);
+            }
+            const float tot = block_reduce_sum_256(sum_sq, s_warp);
+            if (threadIdx.x == 0) s_inv_rms[s] = 1.0f / sqrtf(tot / static_cast<float>(d) + eps);
+        }
+        __syncthreads();
+        if (dst_q8_1) {
+            block_q8_1 * y_row = dst_q8_1 + static_cast<int64_t>(t) * nblocks_padded;
+            for (int32_t b = warp; b < nblocks_padded; b += 8) {
+                const int32_t col = (b << 5) + lane;
+                float y = 0.0f;
+                if (col < ncols) {
+                    const float w = weight ? (strassen_load_rmsnorm_weight_f32(weight, w_dt, col) + (add_one ? 1.0f : 0.0f)) : 1.0f;
+                    y = strassen_load_f32_bf16(x, x_dt, tok_off + col) * s_inv_rms[col / d] * w;
+                    if (dst_norm) strassen_store_f32_bf16(dst_norm, dn_dt, tok_off + col, y);
+                }
+                quantize_q8_1_warp(y, y_row + b, lane);
+            }
+        } else {
+            for (int32_t col = static_cast<int32_t>(threadIdx.x); col < ncols; col += 256) {
+                const float w = weight ? (strassen_load_rmsnorm_weight_f32(weight, w_dt, col) + (add_one ? 1.0f : 0.0f)) : 1.0f;
+                strassen_store_f32_bf16(dst_norm, dn_dt, tok_off + col, strassen_load_f32_bf16(x, x_dt, tok_off + col) * s_inv_rms[col / d] * w);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_pool_norm_kernel(
+    const int32_t * __restrict__ d_pos, const void * __restrict__ k_norm_w, int32_t kw_dt,
+    float eps, int32_t add_one, const float * __restrict__ key_cache, float * __restrict__ scratch,
+    int32_t * __restrict__ ids_out, int32_t * __restrict__ pos4_out, int32_t m, int32_t idx_dim, int32_t kpool, int32_t kv_cap) {
+    __shared__ float s_warp[8];
+    const float inv_kpool = 1.0f / static_cast<float>(kpool);
+    for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
+        const int32_t pos = d_pos[t];
+        float * srow = scratch + static_cast<int64_t>(t) * idx_dim;
+        if (pos < 0 || pos >= kv_cap || ((pos + 1) % kpool) != 0) {
+            if (threadIdx.x == 0) {
+                ids_out[t] = -1;
+                for (int32_t a = 0; a < 4; ++a) pos4_out[static_cast<int64_t>(a) * m + t] = 0;
+            }
+            for (int32_t c = static_cast<int32_t>(threadIdx.x); c < idx_dim; c += 256) srow[c] = 0.0f;
+            __syncthreads();
+            continue;
+        }
+        const int32_t p = pos / kpool, start = p * kpool;
+        if (threadIdx.x == 0) {
+            ids_out[t] = p;
+            for (int32_t a = 0; a < 4; ++a) pos4_out[static_cast<int64_t>(a) * m + t] = start;
+        }
+        float sum_sq = 0.0f;
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < idx_dim; c += 256) {
+            float acc = 0.0f;
+            for (int32_t j = 0; j < kpool; ++j) acc += key_cache[static_cast<int64_t>(start + j) * idx_dim + c];
+            const float mv = acc * inv_kpool;
+            srow[c] = mv;
+            sum_sq = fmaf(mv, mv, sum_sq);
+        }
+        const float inv_rms = 1.0f / sqrtf(block_reduce_sum_256(sum_sq, s_warp) / static_cast<float>(idx_dim) + eps);
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < idx_dim; c += 256) {
+            const float w = k_norm_w ? (strassen_load_rmsnorm_weight_f32(k_norm_w, kw_dt, c) + (add_one ? 1.0f : 0.0f)) : 1.0f;
+            srow[c] *= inv_rms * w;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_scatter_pooled_kernel(
+    const float * __restrict__ scratch, const int32_t * __restrict__ ids, float * __restrict__ pooled,
+    int32_t m, int32_t idx_dim, int32_t max_pools) {
+    const int64_t total = static_cast<int64_t>(m) * idx_dim, stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int32_t p = ids[idx / idx_dim];
+        if (p >= 0 && p < max_pools) pooled[static_cast<int64_t>(p) * idx_dim + (idx % idx_dim)] = scratch[idx];
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_qsa_build_mask_from_topk_kernel(
+    const int32_t * __restrict__ top_k_ids, const float * __restrict__ scores, const int32_t * __restrict__ d_pos,
+    void * __restrict__ mask_out, int32_t mask_dt, int32_t m, int32_t n_pools, int32_t n_top, int32_t tk_stride, int32_t kpool, int32_t kv_len) {
+    const int32_t n_take = (n_top < n_pools ? n_top : n_pools) < tk_stride ? (n_top < n_pools ? n_top : n_pools) : tk_stride;
+    const int64_t top_cells = static_cast<int64_t>(n_take) * kpool;
+    for (int32_t t = static_cast<int32_t>(blockIdx.x); t < m; t += static_cast<int32_t>(gridDim.x)) {
+        const int64_t row_off = static_cast<int64_t>(t) * kv_len;
+        for (int32_t k = static_cast<int32_t>(threadIdx.x); k < kv_len; k += 256) strassen_store_mask_val(mask_out, mask_dt, row_off + k, false);
+        __syncthreads();
+        const int32_t pos = d_pos[t];
+        if (pos >= 0) {
+            const int32_t * ids_row = top_k_ids + static_cast<int64_t>(t) * tk_stride;
+            const float * sc_row = scores + static_cast<int64_t>(t) * n_pools;
+            for (int64_t i = static_cast<int64_t>(threadIdx.x); i < top_cells; i += 256) {
+                const int32_t p = ids_row[i / kpool];
+                if (p >= 0 && p < n_pools && sc_row[p] > -INFINITY) {
+                    const int32_t cell = p * kpool + static_cast<int32_t>(i % kpool);
+                    if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
+                }
+            }
+            const int32_t n_tail = (pos + 1) % kpool;
+            for (int32_t k = static_cast<int32_t>(threadIdx.x); k < n_tail; k += 256) {
+                const int32_t cell = pos - k;
+                if (cell >= 0 && cell < kv_len) strassen_store_mask_val(mask_out, mask_dt, row_off + cell, true);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_li_causal_mask_kernel(
+    const int32_t * __restrict__ d_pos, float * __restrict__ scores_out, int32_t n_tokens, int32_t n_pools, int32_t kpool) {
+    const int64_t total = static_cast<int64_t>(n_tokens) * n_pools, stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int32_t pos = d_pos[idx / n_pools], vis = pos >= 0 ? (pos + 1) / kpool : 0;
+        if (static_cast<int32_t>(idx % n_pools) >= vis) scores_out[idx] = -INFINITY;
+    }
+}
+
+__global__ void __launch_bounds__(256) strassen_li_fallback_kernel(
+    const float * __restrict__ q, const float * __restrict__ k_pooled, const int32_t * __restrict__ d_pos,
+    float * __restrict__ scores_out, int32_t n_tokens, int32_t n_heads, int32_t idx_dim, int32_t n_pools, int32_t kpool) {
+    const int64_t total = static_cast<int64_t>(n_tokens) * n_pools, stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    const float inv_sqrt_d = 1.0f / sqrtf(static_cast<float>(idx_dim));
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int32_t t = static_cast<int32_t>(idx / n_pools), p = static_cast<int32_t>(idx % n_pools);
+        const int32_t pos = d_pos[t], vis = pos >= 0 ? (pos + 1) / kpool : 0;
+        if (p >= vis) { scores_out[idx] = -INFINITY; continue; }
+        const float * kp = k_pooled + static_cast<int64_t>(p) * idx_dim;
+        float acc = 0.0f;
+        for (int32_t h = 0; h < n_heads; ++h) {
+            const float * qh = q + (static_cast<int64_t>(t) * n_heads + h) * idx_dim;
+            float dot = 0.0f;
+            for (int32_t c = 0; c < idx_dim; ++c) dot = fmaf(qh[c], kp[c], dot);
+            if (dot > 0.0f) acc = fmaf(dot, inv_sqrt_d, acc);
+        }
+        scores_out[idx] = acc;
+    }
+}
+
+static inline unsigned int grid_1d_256(int64_t n) {
+    return static_cast<unsigned int>(std::min<int64_t>(std::max<int64_t>((n + 255) / 256, 1), 65535));
+}
+static inline bool is_f32_bf16(int32_t dt) { return dt == GGML_TYPE_F32 || dt == GGML_TYPE_BF16; }
+static inline bool is_norm_w_dtype(int32_t dt) { return dt == GGML_TYPE_F32 || dt == GGML_TYPE_F16 || dt == GGML_TYPE_BF16; }
+static inline ggml_backend_cuda_context & borrow_ggml_cuda_ctx(int dev, cudaStream_t stream) {
+    thread_local ggml_backend_cuda_context ctx(0);
+    ctx.device = dev; ctx.curr_stream_no = 0;
+    ctx.streams[dev][0] = stream ? stream : cudaStreamLegacy;
+    return ctx;
+}
+static inline ggml_tensor make_dense_tensor(ggml_type type, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3, const void * data) {
+    ggml_tensor t{}; t.type = type; t.ne[0] = ne0; t.ne[1] = ne1; t.ne[2] = ne2; t.ne[3] = ne3;
+    const size_t es = ggml_type_size(type);
+    t.nb[0] = es; t.nb[1] = es * static_cast<size_t>(ne0); t.nb[2] = t.nb[1] * static_cast<size_t>(ne1); t.nb[3] = t.nb[2] * static_cast<size_t>(ne2);
+    t.data = const_cast<void *>(data);
+    return t;
 }
 
 // ============================================================================
@@ -1730,5 +1965,139 @@ STRASSEN_EXPORT int strassen_ggml_rope(const StrassenGgmlRopeDesc * desc, cudaSt
             }
         }
         return strassen_ggml::launch_rope(*desc, stream);
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_hc_pre_gated(
+        const void * x, const void * gate, void * dst, int32_t dtype,
+        int32_t n_embd, int32_t hc, int32_t n_tokens, float scale, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!x || !gate || !dst || n_embd <= 0 || hc <= 0 || n_tokens <= 0) return static_cast<int>(cudaErrorInvalidValue);
+        if (!is_f32_bf16(dtype)) return static_cast<int>(cudaErrorNotSupported);
+        const int dev = ggml_cuda_get_device();
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return static_cast<int>(cudaErrorInvalidDevice);
+        const ggml_type t = static_cast<ggml_type>(dtype);
+        ggml_tensor xt = make_dense_tensor(t, n_embd, hc, n_tokens, 1, x), gt = make_dense_tensor(t, n_embd, hc, n_tokens, 1, gate);
+        ggml_tensor dt = make_dense_tensor(t, n_embd, n_tokens, 1, 1, dst);
+        dt.src[0] = &xt; dt.src[1] = &gt; ggml_set_op_params_f32(&dt, 0, scale); ggml_set_op_params_i32(&dt, 1, 1);
+        ggml_cuda_op_dsv4_hc_pre(borrow_ggml_cuda_ctx(dev, stream), &dt);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_hc_post_add(
+        const void * block_out, const void * residual, const void * raw_inject, void * dst,
+        int32_t dtype, int32_t n_embd, int32_t hc, int32_t n_tokens, float gate_scale_out, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!block_out || !residual || !raw_inject || !dst || n_embd <= 0 || hc <= 0 || n_tokens <= 0) return static_cast<int>(cudaErrorInvalidValue);
+        if (!is_f32_bf16(dtype)) return static_cast<int>(cudaErrorNotSupported);
+        const int dev = ggml_cuda_get_device();
+        if (dev < 0 || dev >= GGML_CUDA_MAX_DEVICES) return static_cast<int>(cudaErrorInvalidDevice);
+        const ggml_type t = static_cast<ggml_type>(dtype);
+        ggml_tensor bt = make_dense_tensor(t, n_embd, n_tokens, 1, 1, block_out), rt = make_dense_tensor(t, n_embd, hc, n_tokens, 1, residual);
+        ggml_tensor it = make_dense_tensor(t, hc, n_tokens, 1, 1, raw_inject), sig{}, sc{};
+        sig.src[0] = &it; sc.src[0] = &sig; ggml_set_op_params_f32(&sc, 0, gate_scale_out);
+        ggml_tensor dt = make_dense_tensor(t, n_embd, hc, n_tokens, 1, dst);
+        dt.src[0] = &bt; dt.src[1] = &rt;
+        ggml_cuda_op_dsv4_hc_post(borrow_ggml_cuda_ctx(dev, stream), &dt, nullptr, &sc);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_lightning_indexer(
+        const float * q, const float * k_pooled, const int32_t * d_pos, float * scores_out,
+        int32_t n_tokens, int32_t n_idx_heads, int32_t idx_dim, int32_t n_pools, int32_t kpool, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!q || !k_pooled || !d_pos || !scores_out || n_tokens <= 0 || n_idx_heads <= 0 || idx_dim <= 0 || n_pools <= 0 || kpool <= 0)
+            return static_cast<int>(cudaErrorInvalidValue);
+        const unsigned int blocks = grid_1d_256(static_cast<int64_t>(n_tokens) * n_pools);
+        const bool ok_up = idx_dim == 128 && (n_idx_heads == 4 || n_idx_heads == 16 || n_idx_heads == 32 || n_idx_heads == 64)
+            && n_pools <= strassen_ggml_li::kZeroMaskMaxPools && (((reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(k_pooled)) & 15u) == 0u);
+        if (ok_up) {
+            const int dev = ggml_cuda_get_device();
+            void * dw = nullptr, * dm = nullptr;
+            if (dev >= 0 && dev < GGML_CUDA_MAX_DEVICES &&
+                cudaGetSymbolAddress(&dw, strassen_ggml_li::g_weights_d128) == cudaSuccess &&
+                cudaGetSymbolAddress(&dm, strassen_ggml_li::g_zero_mask_f16) == cudaSuccess) {
+                ggml_tensor qt = make_dense_tensor(GGML_TYPE_F32, idx_dim, n_idx_heads, n_tokens, 1, q);
+                ggml_tensor kt = make_dense_tensor(GGML_TYPE_F32, idx_dim, 1, n_pools, 1, k_pooled);
+                ggml_tensor wt = make_dense_tensor(GGML_TYPE_F32, n_idx_heads, n_tokens, 1, 1, dw); wt.nb[1] = wt.nb[2] = wt.nb[3] = 0;
+                ggml_tensor mt = make_dense_tensor(GGML_TYPE_F16, n_pools, n_tokens, 1, 1, dm); mt.nb[1] = mt.nb[2] = mt.nb[3] = 0;
+                ggml_tensor dt = make_dense_tensor(GGML_TYPE_F32, n_pools, n_tokens, 1, 1, scores_out);
+                dt.src[0] = &qt; dt.src[1] = &kt; dt.src[2] = &wt; dt.src[3] = &mt;
+                if (ggml_cuda_lightning_indexer_supported(dev, &dt)) {
+                    ggml_cuda_lightning_indexer(borrow_ggml_cuda_ctx(dev, stream), &dt);
+                    const cudaError_t err = cudaGetLastError();
+                    if (err != cudaSuccess) return static_cast<int>(err);
+                    strassen_li_causal_mask_kernel<<<blocks, 256, 0, stream>>>(d_pos, scores_out, n_tokens, n_pools, kpool);
+                    return static_cast<int>(cudaGetLastError());
+                }
+            }
+        }
+        strassen_li_fallback_kernel<<<blocks, 256, 0, stream>>>(q, k_pooled, d_pos, scores_out, n_tokens, n_idx_heads, idx_dim, n_pools, kpool);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_grouped_rms_norm_q8_1(
+        const void * x, int32_t x_dtype, const void * weight, int32_t weight_dtype, float eps, int32_t add_one,
+        int32_t n_tokens, int32_t hc, int32_t d, int32_t nblocks_padded, void * dst_q8_1_opt, void * dst_norm_opt,
+        int32_t dst_norm_dtype, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        const int64_t ncols64 = static_cast<int64_t>(hc) * d;
+        if (!x || (!dst_q8_1_opt && !dst_norm_opt) || n_tokens <= 0 || hc <= 0 || d <= 0 || ncols64 > INT_MAX)
+            return static_cast<int>(cudaErrorInvalidValue);
+        if (!is_f32_bf16(x_dtype) || (weight && !is_norm_w_dtype(weight_dtype)) || (dst_norm_opt && !is_f32_bf16(dst_norm_dtype)))
+            return static_cast<int>(cudaErrorNotSupported);
+        if (dst_q8_1_opt && (nblocks_padded <= 0 || static_cast<int64_t>(nblocks_padded) * QK8_1 < ncols64))
+            return static_cast<int>(cudaErrorInvalidValue);
+        const size_t smem = static_cast<size_t>(hc) * sizeof(float);
+        if (smem > ggml_cuda_info().devices[ggml_cuda_get_device()].smpb) return static_cast<int>(cudaErrorNotSupported);
+        strassen_ggml_grouped_rms_norm_q8_1_kernel<<<static_cast<unsigned int>(std::min(n_tokens, 65535)), 256, smem, stream>>>(
+            x, x_dtype, weight, weight_dtype, eps, add_one, n_tokens, hc, d, nblocks_padded,
+            static_cast<block_q8_1 *>(dst_q8_1_opt), dst_norm_opt, dst_norm_dtype);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_qsa_scatter_and_pool_norm(
+        const float * k_raw, const int32_t * d_pos, const void * k_norm_w, int32_t k_norm_dtype,
+        float eps, int32_t add_one, float * key_cache, float * new_pool_scratch,
+        int32_t * new_pool_ids_out, int32_t * new_pool_pos4_out, int32_t m, int32_t idx_dim, int32_t kpool, int32_t kv_capacity, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!k_raw || !d_pos || !key_cache || !new_pool_scratch || !new_pool_ids_out || !new_pool_pos4_out || m <= 0 || idx_dim <= 0 || kpool <= 0 || kv_capacity <= 0)
+            return static_cast<int>(cudaErrorInvalidValue);
+        if (k_norm_w && !is_norm_w_dtype(k_norm_dtype)) return static_cast<int>(cudaErrorNotSupported);
+        strassen_qsa_scatter_keys_kernel<<<grid_1d_256(static_cast<int64_t>(m) * idx_dim), 256, 0, stream>>>(k_raw, d_pos, key_cache, m, idx_dim, kv_capacity);
+        const cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+        strassen_qsa_pool_norm_kernel<<<static_cast<unsigned int>(std::min(m, 65535)), 256, 0, stream>>>(
+            d_pos, k_norm_w, k_norm_dtype, eps, add_one, key_cache, new_pool_scratch, new_pool_ids_out, new_pool_pos4_out, m, idx_dim, kpool, kv_capacity);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_qsa_scatter_pooled(
+        const float * new_pool_scratch, const int32_t * new_pool_ids, float * pooled_keys,
+        int32_t m, int32_t idx_dim, int32_t max_pools, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!new_pool_scratch || !new_pool_ids || !pooled_keys || m <= 0 || idx_dim <= 0 || max_pools <= 0)
+            return static_cast<int>(cudaErrorInvalidValue);
+        strassen_qsa_scatter_pooled_kernel<<<grid_1d_256(static_cast<int64_t>(m) * idx_dim), 256, 0, stream>>>(
+            new_pool_scratch, new_pool_ids, pooled_keys, m, idx_dim, max_pools);
+        return static_cast<int>(cudaGetLastError());
+    });
+}
+
+STRASSEN_EXPORT int strassen_ggml_qsa_build_mask_from_topk(
+        const int32_t * top_k_ids, const float * scores, const int32_t * d_pos, void * mask_out, int32_t mask_dtype,
+        int32_t m, int32_t n_pools, int32_t n_top_pool, int32_t top_k_stride, int32_t kpool, int32_t kv_len, cudaStream_t stream) {
+    return guard_ffi([&]() -> int {
+        if (!top_k_ids || !scores || !d_pos || !mask_out || m <= 0 || n_pools <= 0 || n_top_pool <= 0 || top_k_stride <= 0 || kpool <= 0 || kv_len <= 0)
+            return static_cast<int>(cudaErrorInvalidValue);
+        if (!is_norm_w_dtype(mask_dtype)) return static_cast<int>(cudaErrorNotSupported);
+        strassen_qsa_build_mask_from_topk_kernel<<<static_cast<unsigned int>(std::min(m, 65535)), 256, 0, stream>>>(
+            top_k_ids, scores, d_pos, mask_out, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len);
+        return static_cast<int>(cudaGetLastError());
     });
 }

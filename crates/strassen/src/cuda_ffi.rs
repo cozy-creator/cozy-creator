@@ -12774,6 +12774,20 @@ impl StrassenKernelOps {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_gate_value_f32(&self, key: CuDevicePtr, query: CuDevicePtr, value: CuDevicePtr, gated_out: CuDevicePtr, n_tokens: i32, hc: i32, d: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().ple_gate_value_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_ple_gate_value_f32".into()))?;
+        // SAFETY: Caller supplies valid F32 device buffers `[n_tokens, hc, d]` and `[n_tokens, d]`.
+        check_cu("strassen_ple_gate_value_f32", unsafe { func(key as _, query as _, value as _, gated_out as _, n_tokens, hc, d, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dilated_causal_conv1d_silu_f32(&self, x: CuDevicePtr, conv_w: CuDevicePtr, conv_w_dtype: i32, hist_in: Option<CuDevicePtr>, out: CuDevicePtr, hist_out: Option<CuDevicePtr>, n_tokens: i32, channels: i32, kernel_size: i32, dilation: i32, stream: StreamHandle) -> Result<()> {
+        let func = self.ew().dilated_causal_conv1d_silu_f32.ok_or_else(|| Error::Kernel("sidecar missing strassen_dilated_causal_conv1d_silu_f32".into()))?;
+        // SAFETY: Caller supplies valid non-aliasing F32 x/out/hist buffers and typed conv_w `[channels, kernel_size]`.
+        check_cu("strassen_dilated_causal_conv1d_silu_f32", unsafe { func(x as _, conv_w as _, conv_w_dtype, hist_in.map_or(std::ptr::null(), |p| p as _), out as _, hist_out.map_or(std::ptr::null_mut(), |p| p as _), n_tokens, channels, kernel_size, dilation, stream.raw()) })
+    }
+
     /// Multi-SM 2-stage device-side greedy argmax over FP32 logits (`strassen_argmax_f32`):
     /// writes lowest-index winning token ID (`i32`) into `dst_token_id` using caller-owned scratch.
     #[allow(clippy::too_many_arguments)]
@@ -19033,6 +19047,55 @@ impl StrassenKernelOps {
                 stream.raw(),
             )
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_grouped_rms_norm_q8_1(&self, x: CuDevicePtr, x_dtype: i32, weight: Option<CuDevicePtr>, weight_dtype: i32, eps: f32, add_one: bool, n_tokens: i32, hc: i32, d: i32, nblocks_padded: i32, dst_q8_1: Option<CuDevicePtr>, dst_norm: Option<CuDevicePtr>, dst_norm_dtype: i32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid device buffers matching `[n_tokens, hc, d]` and optional Q8_1/norm outputs.
+        check_cu("strassen_ggml_grouped_rms_norm_q8_1", unsafe { (g.grouped_rms_norm_q8_1)(x as _, x_dtype, weight.map_or(std::ptr::null(), |p| p as _), weight_dtype, eps, i32::from(add_one), n_tokens, hc, d, nblocks_padded, dst_q8_1.map_or(std::ptr::null_mut(), |p| p as _), dst_norm.map_or(std::ptr::null_mut(), |p| p as _), dst_norm_dtype, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_pre_gated(&self, x: CuDevicePtr, gate: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, scale: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers `[n_tokens, hc, n_embd]` and `[n_tokens, n_embd]`.
+        check_cu("strassen_ggml_hc_pre_gated", unsafe { (g.hc_pre_gated)(x as _, gate as _, dst as _, dtype, n_embd, hc, n_tokens, scale, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_hc_post_add(&self, block_out: CuDevicePtr, residual: CuDevicePtr, raw_inject: CuDevicePtr, dst: CuDevicePtr, dtype: i32, n_embd: i32, hc: i32, n_tokens: i32, gate_scale_out: f32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/BF16 device buffers (`dst` may safely alias `residual`).
+        check_cu("strassen_ggml_hc_post_add", unsafe { (g.hc_post_add)(block_out as _, residual as _, raw_inject as _, dst as _, dtype, n_embd, hc, n_tokens, gate_scale_out, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_qsa_scatter_and_pool_norm(&self, k_raw: CuDevicePtr, d_pos: CuDevicePtr, k_norm_w: Option<CuDevicePtr>, k_norm_dtype: i32, eps: f32, add_one: bool, key_cache: CuDevicePtr, new_pool_scratch: CuDevicePtr, new_pool_ids_out: CuDevicePtr, new_pool_pos4_out: CuDevicePtr, m: i32, idx_dim: i32, kpool: i32, kv_capacity: i32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32/I32 device buffers matching `[m, idx_dim]`, `[kv_capacity, idx_dim]`, `[4, m]`.
+        check_cu("strassen_ggml_qsa_scatter_and_pool_norm", unsafe { (g.qsa_scatter_and_pool_norm)(k_raw as _, d_pos as _, k_norm_w.map_or(std::ptr::null(), |p| p as _), k_norm_dtype, eps, i32::from(add_one), key_cache as _, new_pool_scratch as _, new_pool_ids_out as _, new_pool_pos4_out as _, m, idx_dim, kpool, kv_capacity, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_qsa_scatter_pooled(&self, new_pool_scratch: CuDevicePtr, new_pool_ids: CuDevicePtr, pooled_keys: CuDevicePtr, m: i32, idx_dim: i32, max_pools: i32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32 `[m, idx_dim]`, I32 `[m]`, and F32 `[max_pools, idx_dim]` device buffers.
+        check_cu("strassen_ggml_qsa_scatter_pooled", unsafe { (g.qsa_scatter_pooled)(new_pool_scratch as _, new_pool_ids as _, pooled_keys as _, m, idx_dim, max_pools, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_lightning_indexer(&self, q: CuDevicePtr, k_pooled: CuDevicePtr, d_pos: CuDevicePtr, scores_out: CuDevicePtr, n_tokens: i32, n_idx_heads: i32, idx_dim: i32, n_pools: i32, kpool: i32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid F32 `q`/`k_pooled`/`scores_out` and I32 `d_pos` device buffers.
+        check_cu("strassen_ggml_lightning_indexer", unsafe { (g.lightning_indexer)(q as _, k_pooled as _, d_pos as _, scores_out as _, n_tokens, n_idx_heads, idx_dim, n_pools, kpool, stream.raw()) })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ggml_qsa_build_mask_from_topk(&self, top_k_ids: CuDevicePtr, scores: CuDevicePtr, d_pos: CuDevicePtr, mask_out: CuDevicePtr, mask_dtype: i32, m: i32, n_pools: i32, n_top_pool: i32, top_k_stride: i32, kpool: i32, kv_len: i32, stream: StreamHandle) -> Result<()> {
+        let g = self.require_ggml()?;
+        // SAFETY: Caller supplies valid I32/F32 inputs and typed `mask_out` `[m, kv_len]` device buffer.
+        check_cu("strassen_ggml_qsa_build_mask_from_topk", unsafe { (g.qsa_build_mask_from_topk)(top_k_ids as _, scores as _, d_pos as _, mask_out as _, mask_dtype, m, n_pools, n_top_pool, top_k_stride, kpool, kv_len, stream.raw()) })
     }
 
     /// Query required varena workspace bytes and split-K `parallel_blocks` for `fattn-vec`.

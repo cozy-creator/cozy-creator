@@ -355,6 +355,60 @@ __global__ void __launch_bounds__(256) ple_update_hist_f32_kernel(
     }
 }
 
+__global__ void __launch_bounds__(256) ple_gate_value_f32_kernel(
+    const float* __restrict__ key, const float* __restrict__ query,
+    const float* __restrict__ value, float* __restrict__ gated_out,
+    int32_t n_tokens, int32_t hc, int32_t d) {
+    __shared__ float s_warp[8];
+    const int64_t n_pairs = static_cast<int64_t>(n_tokens) * hc;
+    const float inv_sqrt_d = 1.0f / sqrtf(static_cast<float>(d));
+    for (int64_t pair = static_cast<int64_t>(blockIdx.x); pair < n_pairs; pair += gridDim.x) {
+        const float* kr = key + pair * d;
+        const float* qr = query + pair * d;
+        const float* vr = value + (pair / hc) * d;
+        float* out = gated_out + pair * d;
+        float dot = 0.0f;
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < d; c += 256) dot = fmaf(kr[c], qr[c], dot);
+        const float s = block_reduce_sum(dot, s_warp) * inv_sqrt_d;
+        const float sgn = (s > 0.0f) ? 1.0f : ((s < 0.0f) ? -1.0f : 0.0f);
+        const float gate = exact_sigmoid_f32(sgn * sqrtf(fmaxf(fabsf(s), 1e-6f)));
+        for (int32_t c = static_cast<int32_t>(threadIdx.x); c < d; c += 256) out[c] = vr[c] * gate;
+    }
+}
+
+__global__ void __launch_bounds__(256) dilated_causal_conv1d_silu_f32_kernel(
+    const float* __restrict__ x, const void* __restrict__ conv_w, int32_t conv_w_dtype,
+    const float* __restrict__ hist_in, float* __restrict__ out,
+    int32_t n_tokens, int32_t channels, int32_t kernel_size, int32_t dilation, int32_t hist_w) {
+    const int64_t total = static_cast<int64_t>(n_tokens) * channels;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int32_t t = static_cast<int32_t>(idx / channels), c = static_cast<int32_t>(idx % channels);
+        float acc = 0.0f;
+        for (int32_t tap = 0; tap < kernel_size; ++tap) {
+            const int32_t lag = (kernel_size - 1 - tap) * dilation;
+            float sample = 0.0f;
+            if (lag <= t) sample = x[static_cast<int64_t>(t - lag) * channels + c];
+            else if (hist_in && (lag - t) <= hist_w) sample = hist_in[static_cast<int64_t>(c) * hist_w + (hist_w - (lag - t))];
+            acc = fmaf(sample, ple_load_typed_f32(conv_w, conv_w_dtype, static_cast<int64_t>(c) * kernel_size + tap), acc);
+        }
+        out[idx] = acc * exact_sigmoid_f32(acc);
+    }
+}
+
+__global__ void __launch_bounds__(256) dilated_causal_conv1d_hist_f32_kernel(
+    const float* __restrict__ x, const float* __restrict__ hist_in, float* __restrict__ hist_out,
+    int32_t n_tokens, int32_t channels, int32_t hist_w) {
+    const int64_t total = static_cast<int64_t>(channels) * hist_w;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < total; idx += stride) {
+        const int32_t c = static_cast<int32_t>(idx / hist_w), j = static_cast<int32_t>(idx % hist_w);
+        const int32_t off = hist_w - 1 - j;
+        if (off < n_tokens) hist_out[idx] = x[static_cast<int64_t>(n_tokens - 1 - off) * channels + c];
+        else hist_out[idx] = hist_in ? hist_in[static_cast<int64_t>(c) * hist_w + (j + n_tokens)] : 0.0f;
+    }
+}
+
 __device__ __forceinline__ bool argmax_is_better(
     float val,
     int32_t idx,
@@ -1074,6 +1128,42 @@ STRASSEN_EXPORT int strassen_ple_gather_conv_f32(
             table, hash_rows, hist_in, hist_out,
             table_rows, table_dtype,
             m, num_heads, d_ple, hist_w, inv_heads);
+        return static_cast<int>(cudaGetLastError());
+    }
+    return static_cast<int>(cudaSuccess);
+}
+
+STRASSEN_EXPORT int strassen_ple_gate_value_f32(
+    const float* key, const float* query, const float* value, float* gated_out,
+    int32_t n_tokens, int32_t hc, int32_t d, cudaStream_t stream) {
+    if (n_tokens < 0 || hc < 0 || d < 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (n_tokens == 0 || hc == 0 || d == 0) return static_cast<int>(cudaSuccess);
+    if (!key || !query || !value || !gated_out) return static_cast<int>(cudaErrorInvalidValue);
+    const int64_t n_pairs = static_cast<int64_t>(n_tokens) * hc;
+    ple_gate_value_f32_kernel<<<static_cast<unsigned int>(n_pairs < 65535 ? n_pairs : 65535), 256, 0, stream>>>(
+        key, query, value, gated_out, n_tokens, hc, d);
+    return static_cast<int>(cudaGetLastError());
+}
+
+STRASSEN_EXPORT int strassen_dilated_causal_conv1d_silu_f32(
+    const float* x, const void* conv_w, int32_t conv_w_dtype, const float* hist_in_opt,
+    float* out, float* hist_out_opt, int32_t n_tokens, int32_t channels,
+    int32_t kernel_size, int32_t dilation, cudaStream_t stream) {
+    if (n_tokens < 0 || channels < 0 || kernel_size <= 0 || dilation <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (conv_w_dtype < 0 || conv_w_dtype > 2) return static_cast<int>(cudaErrorNotSupported);
+    if (n_tokens == 0 || channels == 0) return static_cast<int>(cudaSuccess);
+    if (!x || !conv_w || !out || out == x) return static_cast<int>(cudaErrorInvalidValue);
+    const int64_t hist_w64 = static_cast<int64_t>(kernel_size - 1) * dilation;
+    if (hist_w64 > INT_MAX) return static_cast<int>(cudaErrorInvalidValue);
+    const int32_t hist_w = static_cast<int32_t>(hist_w64);
+    if (hist_out_opt && hist_w > 0 && hist_out_opt == hist_in_opt) return static_cast<int>(cudaErrorInvalidValue);
+    dilated_causal_conv1d_silu_f32_kernel<<<grid_1d(static_cast<int64_t>(n_tokens) * channels, 256), 256, 0, stream>>>(
+        x, conv_w, conv_w_dtype, hist_in_opt, out, n_tokens, channels, kernel_size, dilation, hist_w);
+    const cudaError_t err1 = cudaGetLastError();
+    if (err1 != cudaSuccess) return static_cast<int>(err1);
+    if (hist_out_opt && hist_w > 0) {
+        dilated_causal_conv1d_hist_f32_kernel<<<grid_1d(static_cast<int64_t>(channels) * hist_w, 256), 256, 0, stream>>>(
+            x, hist_in_opt, hist_out_opt, n_tokens, channels, hist_w);
         return static_cast<int>(cudaGetLastError());
     }
     return static_cast<int>(cudaSuccess);

@@ -168,7 +168,11 @@ foreach(_req
     "${GGML_CUDA_DIR}/topk-moe.cu"
     "${GGML_CUDA_DIR}/argsort.cu"
     "${GGML_CUDA_DIR}/getrows.cu"
-    "${GGML_CUDA_DIR}/rope.cu")
+    "${GGML_CUDA_DIR}/rope.cu"
+    "${GGML_CUDA_DIR}/dsv4-hc.cu"
+    "${GGML_CUDA_DIR}/dsv4-hc.cuh"
+    "${GGML_CUDA_DIR}/lightning-indexer.cu"
+    "${GGML_CUDA_DIR}/lightning-indexer.cuh")
     if(NOT EXISTS "${_req}")
         message(FATAL_ERROR "STRASSEN_LLAMA_CPP_DIR='${STRASSEN_LLAMA_CPP_DIR}' missing required upstream file: ${_req}")
     endif()
@@ -388,6 +392,8 @@ set(GGML_CUDA_SOURCES
     "${GGML_CUDA_DIR}/gated-delta-net-mma.cu"
     "${GGML_CUDA_DIR}/argsort.cu"
     "${GGML_CUDA_DIR}/getrows.cu"
+    "${GGML_CUDA_DIR}/dsv4-hc.cu"
+    "${GGML_CUDA_DIR}/lightning-indexer.cu"
     "${CSRC_DIR}/shims/ggml_cuda_stubs.cpp"
     "${CSRC_DIR}/shims/ggml/mmvq_inst.cu"
     "${CSRC_DIR}/shims/ggml/mmq_q4_0.cu"
