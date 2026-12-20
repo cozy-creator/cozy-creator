@@ -2676,6 +2676,7 @@ fn prefill_into_device_kv_cuda(
     ple_window: Option<&PleTokenWindow>,
     host_ple: Option<&HostPleTable>,
     streamed: Option<&mut StreamedExpertRuntime>,
+    nextn_head: Option<&nextn::NextnBlock>,
 ) -> Result<(Vec<f32>, Vec<f32>)> {
     ctx.scope(|s| {
         if model.layers.is_empty() {
@@ -2708,10 +2709,23 @@ fn prefill_into_device_kv_cuda(
             if start_pos != 0 {
                 return Err(Error::Config("NextN append requires target carry".into()));
             }
-            let head = nextn::NextnBlock::load(model, bank)?;
-            let h = to_dtype(s, &last_h, DType::F32)?.view([seq_len,d])?;
-            let normalized = rms_norm_f32(s,&model.final_norm,&h)?;
-            head.ingest(s, kv_cache, 0, token_ids, &vec![0.;d], &normalized)?;
+            let loaded_head;
+            let head = match nextn_head {
+                Some(head) => head,
+                None => {
+                    loaded_head = nextn::NextnBlock::load(model, bank)?;
+                    &loaded_head
+                }
+            };
+            head.ingest(
+                s,
+                kv_cache,
+                0,
+                token_ids,
+                &vec![0.0; d],
+                &last_h,
+                Some(&model.final_norm),
+            )?;
         }
         let logits_t = if let Some(ref lm_head) = model.lm_head {
             prefill_linear_proj(s, Some(bank), "lm_head.weight", lm_head, &normed)?
@@ -7269,6 +7283,7 @@ impl QwenDecodeSession {
                 if base_pos != 0 && self.kv_cache.plan().layers.len() > model.config.num_hidden_layers {
                     return self.append_nextn(ctx, model, bank, prompt_tokens);
                 }
+                let nextn_head = self.nextn(model, bank)?;
                 let b1 = self.buffers_by_m.get_mut(&1).ok_or_else(|| {
                     Error::Config("QwenDecodeSession: missing m=1 buffers for CUDA prefill".into())
                 })?;
@@ -7281,6 +7296,9 @@ impl QwenDecodeSession {
                     // actual decode kernels for past KV, ring attention and QSA.
                     if host_ple.is_some() && !bank.has_host_ple() {
                         return Err(Error::Unsupported("incremental CUDA PLE requires a staged bank".into()));
+                    }
+                    if self.kv_cache.stale_rows() > 0 {
+                        self.kv_cache.scrub_stale_from(ctx, base_pos)?;
                     }
                     for (offset, &token) in prompt_tokens.iter().enumerate() {
                         let pos = base_pos + offset;
@@ -7323,6 +7341,7 @@ impl QwenDecodeSession {
                     Some(&ple_win),
                     host_ple.or_else(|| bank.host_ple()),
                     streamed,
+                    nextn_head.as_deref(),
                 )?;
                 let last_idx = prompt_tokens.len() - 1;
                 for (i, &tok) in prompt_tokens.iter().enumerate() {
