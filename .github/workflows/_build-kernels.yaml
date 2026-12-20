@@ -36,6 +36,20 @@ on:
       pins_artifact_name:
         description: "Workflow artifact name containing verified kernel-pins.toml"
         value: ${{ jobs.plan.outputs.pins_artifact_name }}
+  workflow_dispatch:
+    inputs:
+      platform_set:
+        description: "Required platform coverage: 'linux-x86_64' or 'all'"
+        type: choice
+        options:
+          - linux-x86_64
+          - all
+        default: all
+      sha:
+        description: "Exact commit SHA to checkout (defaults to workflow ref HEAD)"
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -49,6 +63,7 @@ jobs:
       contents: read
       actions: read
     outputs:
+      sha: ${{ steps.plan.outputs.sha }}
       kernel_input_hash: ${{ steps.plan.outputs.kernel_input_hash }}
       hash12: ${{ steps.plan.outputs.hash12 }}
       schema_hash: ${{ steps.plan.outputs.schema_hash }}
@@ -74,7 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ inputs.sha || github.sha }}
           persist-credentials: false
 
       - id: plan
@@ -82,6 +97,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sha="$(git rev-parse HEAD)"
 
           case "$PLATFORM_SET" in
             linux-x86_64 | all) ;;
@@ -283,6 +299,7 @@ jobs:
           fi
 
           {
+            echo "sha=$sha"
             echo "kernel_input_hash=$kernel_input_hash"
             echo "hash12=$hash12"
             echo "schema_hash=$schema_hash"
@@ -338,7 +355,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - name: Install CMake, Ninja, binutils, and Rust toolchain for codegen
@@ -535,7 +552,7 @@ jobs:
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - name: Cache pinned kernel repositories (CUTLASS, comfy-kitchen, cudnn-frontend, llama.cpp, cuDNN 9 headers)
@@ -777,7 +794,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - name: Build Apple Silicon Metal shader library
@@ -834,11 +851,11 @@ jobs:
       PLATFORM_SET: ${{ inputs.platform_set }}
       KERNEL_INPUT_HASH: ${{ needs.plan.outputs.kernel_input_hash }}
       HASH12: ${{ needs.plan.outputs.hash12 }}
-      SHA: ${{ inputs.sha }}
+      SHA: ${{ needs.plan.outputs.sha }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.sha }}
+          ref: ${{ needs.plan.outputs.sha }}
           persist-credentials: false
 
       - name: Download newly built kernel unit artifacts

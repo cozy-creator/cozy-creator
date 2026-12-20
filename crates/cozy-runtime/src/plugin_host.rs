@@ -142,8 +142,6 @@ impl PluginRegistry {
             .expect("built-in Ltx25Plugin registration must never collide");
         reg.register(kandinsky_6::Kandinsky6Plugin::new())
             .expect("built-in Kandinsky6Plugin registration must never collide");
-        reg.register(steppe_h3_video::SteppeH3VideoPlugin::new())
-            .expect("built-in SteppeH3VideoPlugin registration must never collide");
         reg.register(hunyuan_image_3::HunyuanImage3Plugin::new())
             .expect("built-in HunyuanImage3Plugin registration must never collide");
         reg.register(hy_nomas::HyNomasPlugin::new())
@@ -1578,7 +1576,6 @@ fn model_error_to_strassen(err: ModelError) -> Error {
         ModelError::TextEncoder(msg) => Error::TextEncoder(msg),
         ModelError::Media(err) => Error::Media(err.to_string()),
         ModelError::Schema(err) => Error::Config(err.to_string()),
-        ModelError::PlanVerification(err) => Error::Config(err.to_string()),
         ModelError::OracleMismatch(msg)
         | ModelError::InvalidInput(msg)
         | ModelError::Execution(msg) => Error::Config(msg),
@@ -3015,8 +3012,6 @@ mod tests {
             ("kandinsky-6", "_/kandinsky-6"),
             ("_/kandinsky-6", "_/kandinsky-6"),
             ("kandinsky6", "_/kandinsky-6"),
-            ("steppe-h3-video", "_/steppe-h3-video"),
-            ("_/steppe-h3-video", "_/steppe-h3-video"),
         ] {
             assert!(
                 matches!(
