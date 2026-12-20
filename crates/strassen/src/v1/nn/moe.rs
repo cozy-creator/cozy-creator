@@ -85,6 +85,7 @@ pub fn embedding_lookup(
     if seq_len == 0 || hidden_dim == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("embedding_lookup", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -171,6 +172,7 @@ pub fn scatter_rows_in_place(
     if src_rows == 0 || d == 0 {
         return Ok(());
     }
+    let _verify = ctx.enter_verified_op("scatter_rows_in_place", &[dst]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -254,6 +256,7 @@ pub fn moe_route_topk(
     }
 
     let num_tokens = hidden_states.numel() / hidden_dim;
+    let _verify = ctx.enter_verified_op("moe_route_topk", &[]);
     if ctx.record_dry_run_op("moe_route_topk", &[hidden_states], &[], None) {
         let total = num_tokens * top_k;
         let w = 1.0f32 / (top_k as f32);
@@ -409,6 +412,7 @@ pub fn moe_gather_rows(
     if n == 0 || d == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("moe_gather_rows", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -498,6 +502,7 @@ pub fn moe_combine_scatter_add(
     if routing.num_tokens == 0 || d == 0 {
         return ctx.alloc([routing.num_tokens, d], dtype);
     }
+    let _verify = ctx.enter_verified_op_bytes("moe_combine_scatter_add", (routing.num_tokens * d * dtype.byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -687,6 +692,7 @@ pub fn moe_route_topk_device(
 
     let num_tokens = hidden_states.numel() / hidden_dim;
     let total_assignments = num_tokens * top_k;
+    let _verify = ctx.enter_verified_op_bytes("moe_route_topk_device", ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -837,6 +843,7 @@ pub fn moe_gather_rows_device(
     if total == 0 || d == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("moe_gather_rows_device", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()
@@ -923,6 +930,7 @@ pub fn moe_grouped_gemm_bf16(
     if total_tokens == 0 || n_out == 0 || k_in == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("moe_grouped_gemm", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1079,6 +1087,7 @@ pub fn moe_grouped_gemm_swiglu_bf16(
     if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, inter_dim], x_c.dtype());
     }
+    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm_swiglu", (total_tokens * inter_dim * x_c.dtype().byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1241,6 +1250,7 @@ pub fn moe_grouped_gemm_ptrs_bf16(
     if total_tokens == 0 || n_out == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, n_out], x_sorted.dtype());
     }
+    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm", (total_tokens * n_out * x_sorted.dtype().byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1434,6 +1444,7 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
     if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, inter_dim], x_sorted.dtype());
     }
+    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm_swiglu", (total_tokens * inter_dim * x_sorted.dtype().byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1600,6 +1611,7 @@ pub fn moe_combine_scatter_add_device(
     if routing.num_tokens == 0 || d == 0 {
         return ctx.alloc([routing.num_tokens, d], dtype);
     }
+    let _verify = ctx.enter_verified_op_bytes("moe_combine_scatter_add_device", (routing.num_tokens * d * dtype.byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()

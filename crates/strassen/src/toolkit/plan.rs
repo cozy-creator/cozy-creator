@@ -375,6 +375,98 @@ impl WorkspaceResolver for MapWorkspaceResolver {
     }
 }
 
+/// Parsed descriptor for `sdpa:` / `conv2d:` / `conv3d:` `vendor_plan_tag` strings emitted by
+/// `StepCtx` dry runs (`#5083`) and queried against `cudnn-frontend` by [`CudaWorkspaceResolver`].
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParsedVendorPlanTag {
+    Sdpa { b: i32, sq: i32, sk: i32, hq: i32, hkv: i32, d: i32, causal: bool, is_f16: bool },
+    Conv2d {
+        n: i32, ci: i32, hi: i32, wi: i32, co: i32, kh: i32, kw: i32,
+        sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_nhwc: bool, is_f16: bool,
+    },
+    Conv3d {
+        n: i32, ci: i32, ti: i32, hi: i32, wi: i32, co: i32, kt: i32, kh: i32, kw: i32,
+        st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32,
+        dlt: i32, dlh: i32, dlw: i32, dtype_code: i32, is_ndhwc: bool,
+    },
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub(crate) fn parse_vendor_plan_tag(tag: &str) -> std::result::Result<ParsedVendorPlanTag, String> {
+    let (kind, body) = tag.split_once(':').ok_or_else(|| format!("missing `<kind>:` prefix in `{tag}`"))?;
+    let mut kv: BTreeMap<&str, &str> = BTreeMap::new();
+    for pair in body.split(',').filter(|s| !s.is_empty()) {
+        let (k, v) = pair.split_once('=').ok_or_else(|| format!("malformed `{pair}` in `{tag}`"))?;
+        if kv.insert(k, v).is_some() { return Err(format!("duplicate key `{k}` in `{tag}`")); }
+    }
+    let req = |k: &str| kv.get(k).copied().ok_or_else(|| format!("missing `{k}` in `{tag}`"));
+    let r_i32 = |k: &str| req(k)?.parse::<i32>().map_err(|_| format!("invalid int `{k}` in `{tag}`"));
+    let o_i32 = |k: &str, def: i32| kv.get(k).map_or(Ok(def), |v| v.parse::<i32>().map_err(|_| format!("invalid int `{k}`")));
+    match kind {
+        "sdpa" => {
+            let (b, sq, sk, hq, hkv, d) = (r_i32("b")?, r_i32("sq")?, r_i32("sk")?, r_i32("hq")?, r_i32("hkv")?, r_i32("d")?);
+            if b <= 0 || sq <= 0 || sk <= 0 || hq <= 0 || hkv <= 0 || d <= 0 || hq % hkv != 0 {
+                return Err(format!("invalid sdpa dims in `{tag}`"));
+            }
+            let causal = match req("causal")? { "0" => false, "1" => true, o => return Err(format!("invalid causal `{o}`")) };
+            let is_f16 = match req("dtype")? { "bf16" => false, "fp16" => true, o => return Err(format!("unsupported sdpa dtype `{o}`")) };
+            Ok(ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, is_f16 })
+        }
+        "conv2d" => {
+            let is_nhwc = match req("layout")? { "nhwc" => true, "nchw" => false, o => return Err(format!("invalid layout `{o}`")) };
+            let is_f16 = match req("dtype")? { "bf16" => false, "fp16" => true, o => return Err(format!("unsupported conv2d dtype `{o}`")) };
+            Ok(ParsedVendorPlanTag::Conv2d {
+                n: r_i32("n")?, ci: r_i32("ci")?, hi: r_i32("hi")?, wi: r_i32("wi")?, co: r_i32("co")?,
+                kh: r_i32("kh")?, kw: r_i32("kw")?, sh: r_i32("sh")?, sw: r_i32("sw")?,
+                ph: r_i32("ph")?, pw: r_i32("pw")?, dh: r_i32("dh")?, dw: r_i32("dw")?, groups: r_i32("g")?,
+                is_nhwc, is_f16,
+            })
+        }
+        "conv3d" => {
+            let is_ndhwc = match req("layout")? { "ndhwc" => true, "ncdhw" => false, o => return Err(format!("invalid layout `{o}`")) };
+            let dtype_code = match req("dtype")? { "bf16" => 0, "f32" => 1, "fp16" => 2, o => return Err(format!("unsupported conv3d dtype `{o}`")) };
+            Ok(ParsedVendorPlanTag::Conv3d {
+                n: r_i32("n")?, ci: r_i32("ci")?, ti: r_i32("ti")?, hi: r_i32("hi")?, wi: r_i32("wi")?, co: r_i32("co")?,
+                kt: r_i32("kt")?, kh: r_i32("kh")?, kw: r_i32("kw")?, st: r_i32("st")?, sh: r_i32("sh")?, sw: r_i32("sw")?,
+                ptl: r_i32("ptl")?, ptr: r_i32("ptr")?, ph: r_i32("ph")?, pw: r_i32("pw")?,
+                dlt: o_i32("dlt", 1)?, dlh: o_i32("dlh", 1)?, dlw: o_i32("dlw", 1)?, dtype_code, is_ndhwc,
+            })
+        }
+        other => Err(format!("unknown vendor plan kind `{other}`")),
+    }
+}
+
+/// Live Stage 2 [`WorkspaceResolver`] querying real `cudnn-frontend` workspace bytes from a CUDA
+/// [`crate::v1::engine::Engine`] with zero GPU allocation (fail-closed: never fabricates `0`).
+#[cfg(feature = "cuda")]
+#[derive(Debug, Clone)]
+pub struct CudaWorkspaceResolver { engine: std::sync::Arc<crate::v1::engine::Engine> }
+
+#[cfg(feature = "cuda")]
+impl CudaWorkspaceResolver {
+    pub fn new(engine: &std::sync::Arc<crate::v1::engine::Engine>) -> Self { Self { engine: std::sync::Arc::clone(engine) } }
+}
+
+#[cfg(feature = "cuda")]
+impl WorkspaceResolver for CudaWorkspaceResolver {
+    fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
+        let unk = |reason: String| WorkspaceResolution::Unknown { reason };
+        if !self.engine.is_cuda() {
+            return unk(format!("CudaWorkspaceResolver requires a live CUDA Engine for `{}` (op `{}`)", query.vendor_plan_tag, query.op_name));
+        }
+        let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
+            Ok(p) => p,
+            Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
+        };
+        match self.engine.query_vendor_plan_workspace(&parsed) {
+            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+            Ok(None) => unk(format!("cuDNN unavailable or declined `{}`", query.vendor_plan_tag)),
+            Err(err) => unk(format!("cuDNN query failed for `{}`: {err}", query.vendor_plan_tag)),
+        }
+    }
+}
+
 /// Explicit unresolved term surfaced in offline quotes and refused at live device admission.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanUnknown {
@@ -652,7 +744,7 @@ impl DevicePrepPlan {
             if total == 0 {
                 return Err(AdmissionError::UnknownDeviceCapacity { rank: cap.rank });
             }
-            if usable == 0 && required > 0 {
+            if usable == 0 {
                 return Err(AdmissionError::ZeroUsableCapacity {
                     rank: cap.rank,
                     total_bytes: total,
@@ -678,6 +770,150 @@ impl DevicePrepPlan {
         Ok(AdmissionReservation {
             reserved_bytes_per_rank: self.per_rank_total_bytes.clone(),
             op_sequence_fingerprint: self.op_sequence_fingerprint,
+        })
+    }
+}
+
+/// One real executed operation recorded live by [`crate::ctx::StepCtx`] into an attached [`StepVerifier`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedOp { pub op_name: String, pub output_bytes: u64, pub all_outputs_persistent: bool }
+
+/// Structured failure returned on memory overshoot or structural op divergence (`cr-415`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("step verification failed: planned_bytes={planned_bytes}, observed_bytes={observed_bytes}{}", op_mismatch.as_deref().map(|m| format!(", op_mismatch={m}")).unwrap_or_default())]
+pub struct VerificationFailure { pub planned_bytes: u64, pub observed_bytes: u64, pub op_mismatch: Option<String> }
+
+impl From<VerificationFailure> for crate::Error {
+    fn from(err: VerificationFailure) -> Self { crate::Error::Config(err.to_string()) }
+}
+
+/// Verified real-execution summary returned by [`StepVerifier::finish_with_observed`] and
+/// [`crate::ctx::StepCtx::finish_step_verification`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepVerificationReport {
+    pub planned_bytes: u64, pub observed_bytes: u64,
+    pub observed_scratch_bytes: u64, pub observed_persistent_bytes: u64,
+    pub observed_op_count: usize, pub expected_op_count: usize,
+    pub observed_op_fingerprint: u64, pub expected_op_fingerprint: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedOp { op_name: String, output_bytes: u64 }
+
+fn hash_op_names<'a>(names: impl IntoIterator<Item = &'a str>) -> u64 {
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let (mut h, mut count) = (FNV_OFFSET_BASIS, 0u64);
+    for name in names {
+        count += 1;
+        for &b in name.as_bytes() { h = (h ^ u64::from(b)).wrapping_mul(PRIME); }
+        h = (h ^ 0xff).wrapping_mul(PRIME);
+    }
+    for &b in &count.to_le_bytes() { h = (h ^ u64::from(b)).wrapping_mul(PRIME); }
+    h
+}
+
+/// Live step verifier attached to [`crate::ctx::StepCtx`] (step 0, regime transitions,
+/// `--verify-graph`, and tests; zero overhead when detached; anti-cheat D1: never fed the plan's
+/// own ops or clamped peaks).
+#[derive(Debug, Clone)]
+pub struct StepVerifier {
+    planned_total_bytes: u64, planned_scratch_ceiling_bytes: u64,
+    expected_ops: Vec<ExpectedOp>, expected_op_fingerprint: u64, declared_dynamic_bounds: Vec<DynamicBound>,
+    observed_ops: Vec<ObservedOp>, observed_scratch_peak_bytes: u64, baseline_scratch_hwm_bytes: u64,
+    baseline_varena_persistent_bytes: u64, observed_step_persistent_alloc_bytes: u64,
+    observed_varena_persistent_delta_peak_bytes: u64, step_index: u64,
+}
+
+impl StepVerifier {
+    pub fn new(tape: &DryRunTape, plan: &DevicePrepPlan) -> Self { Self::for_rank(tape, plan, 0) }
+    pub fn for_rank(tape: &DryRunTape, plan: &DevicePrepPlan, rank: usize) -> Self {
+        let (mut expected_ops, mut declared_dynamic_bounds) = (Vec::<ExpectedOp>::new(), Vec::new());
+        for op in &tape.ops {
+            if let Some(b) = &op.dynamic_bound { declared_dynamic_bounds.push(b.clone()); }
+            if op.op_name == "dynamic_bound" || op.op_name == "alloc" { continue; }
+            if let Some((p, suf)) = op.op_name.rsplit_once(".out")
+                && !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit())
+                && let Some(last) = expected_ops.last_mut() && last.op_name == p
+            {
+                last.output_bytes = last.output_bytes.saturating_add(op.output_bytes());
+                continue;
+            }
+            expected_ops.push(ExpectedOp { op_name: op.op_name.clone(), output_bytes: op.output_bytes() });
+        }
+        let expected_op_fingerprint = hash_op_names(expected_ops.iter().map(|o| o.op_name.as_str()));
+        let planned_total_bytes = plan.per_rank_total_bytes.get(rank).copied().unwrap_or_else(|| plan.max_rank_peak_bytes());
+        let planned_scratch_ceiling_bytes = plan.activation_peak_bytes.saturating_add(plan.dynamic_bound_peak_bytes);
+        Self {
+            planned_total_bytes, planned_scratch_ceiling_bytes, expected_ops, expected_op_fingerprint,
+            declared_dynamic_bounds, observed_ops: Vec::new(), observed_scratch_peak_bytes: 0,
+            baseline_scratch_hwm_bytes: 0, baseline_varena_persistent_bytes: 0,
+            observed_step_persistent_alloc_bytes: 0, observed_varena_persistent_delta_peak_bytes: 0, step_index: 0,
+        }
+    }
+    pub fn record_op(&mut self, op_name: impl Into<String>, output_bytes: u64) {
+        self.observed_ops.push(ObservedOp { op_name: op_name.into(), output_bytes, all_outputs_persistent: false });
+    }
+    #[inline] pub fn observed_ops(&self) -> &[ObservedOp] { &self.observed_ops }
+    #[inline] pub fn planned_bytes(&self) -> u64 { self.planned_total_bytes }
+    pub(crate) fn bind_baselines(&mut self, step: u64, cursor: usize, hwm: usize, varena_p: u64) {
+        self.step_index = step;
+        self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(cursor as u64);
+        self.baseline_scratch_hwm_bytes = hwm as u64;
+        self.baseline_varena_persistent_bytes = varena_p;
+    }
+    pub(crate) fn observe_step_index(&mut self, step: u64) { self.step_index = step; }
+    pub(crate) fn observe_scratch_cursor(&mut self, cursor: usize) { self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(cursor as u64); }
+    pub(crate) fn observe_persistent_alloc(&mut self, bytes: u64, varena_p: u64) {
+        self.observed_step_persistent_alloc_bytes = self.observed_step_persistent_alloc_bytes.saturating_add(bytes);
+        self.observe_varena_persistent(varena_p);
+    }
+    pub(crate) fn observe_varena_persistent(&mut self, varena_p: u64) {
+        self.observed_varena_persistent_delta_peak_bytes = self.observed_varena_persistent_delta_peak_bytes.max(varena_p.saturating_sub(self.baseline_varena_persistent_bytes));
+    }
+    pub(crate) fn record_live_op(&mut self, op_name: &str, output_bytes: u64, all_pers: bool, cursor: usize, varena_p: u64) {
+        self.observed_ops.push(ObservedOp { op_name: op_name.to_owned(), output_bytes, all_outputs_persistent: all_pers });
+        self.observe_scratch_cursor(cursor);
+        self.observe_varena_persistent(varena_p);
+    }
+    fn verify_op_structure(&self, observed_fp: u64) -> Option<String> {
+        let repeating = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::MaxActiveExperts { .. } | DynamicBound::TilePlanBound { .. }));
+        let kv_growth = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::KvGrowthBound { .. }));
+        let regime = self.declared_dynamic_bounds.iter().any(|b| matches!(b, DynamicBound::RegimeTransition { transition_step, .. } if self.step_index >= *transition_step as u64));
+        if regime { return None; }
+        if repeating {
+            if let Some((i, o)) = self.observed_ops.iter().enumerate().find(|(_, o)| !self.expected_ops.iter().any(|e| e.op_name == o.op_name)) {
+                return Some(format!("undeclared op `{}` at index {i}", o.op_name));
+            }
+            return (self.observed_ops.is_empty() && !self.expected_ops.is_empty()).then(|| "expected >= 1 planned op(s), observed 0".into());
+        }
+        if self.observed_ops.len() != self.expected_ops.len() {
+            return Some(format!("op count mismatch: planned {}, observed {}", self.expected_ops.len(), self.observed_ops.len()));
+        }
+        for (i, (e, o)) in self.expected_ops.iter().zip(&self.observed_ops).enumerate() {
+            if e.op_name != o.op_name { return Some(format!("op mismatch at index {i}: planned `{}`, observed `{}`", e.op_name, o.op_name)); }
+            if !kv_growth && o.output_bytes != e.output_bytes && !(o.all_outputs_persistent && e.output_bytes == 0) {
+                return Some(format!("op `{}` output_bytes mismatch at index {i}: planned {} B, observed {} B", o.op_name, e.output_bytes, o.output_bytes));
+            }
+        }
+        (observed_fp != self.expected_op_fingerprint).then(|| format!("op fingerprint mismatch: planned {:#018x}, observed {:#018x}", self.expected_op_fingerprint, observed_fp))
+    }
+    pub fn finish_with_observed(&mut self, scratch_hwm: u64, varena_p: u64) -> std::result::Result<StepVerificationReport, VerificationFailure> {
+        if scratch_hwm > self.baseline_scratch_hwm_bytes { self.observed_scratch_peak_bytes = self.observed_scratch_peak_bytes.max(scratch_hwm); }
+        self.observe_varena_persistent(varena_p);
+        let observed_scratch = self.observed_scratch_peak_bytes;
+        let observed_persistent = self.observed_step_persistent_alloc_bytes.max(self.observed_varena_persistent_delta_peak_bytes);
+        let observed_total = observed_scratch.saturating_add(observed_persistent);
+        let observed_fp = hash_op_names(self.observed_ops.iter().map(|o| o.op_name.as_str()));
+        let op_mismatch = self.verify_op_structure(observed_fp);
+        let err = |planned_bytes, observed_bytes, op_mismatch| Err(VerificationFailure { planned_bytes, observed_bytes, op_mismatch });
+        if observed_total > self.planned_total_bytes { return err(self.planned_total_bytes, observed_total, op_mismatch); }
+        if observed_scratch > self.planned_scratch_ceiling_bytes { return err(self.planned_scratch_ceiling_bytes, observed_scratch, op_mismatch); }
+        if op_mismatch.is_some() { return err(self.planned_total_bytes, observed_total, op_mismatch); }
+        Ok(StepVerificationReport {
+            planned_bytes: self.planned_total_bytes, observed_bytes: observed_total,
+            observed_scratch_bytes: observed_scratch, observed_persistent_bytes: observed_persistent,
+            observed_op_count: self.observed_ops.len(), expected_op_count: self.expected_ops.len(),
+            observed_op_fingerprint: observed_fp, expected_op_fingerprint: self.expected_op_fingerprint,
         })
     }
 }
@@ -878,5 +1114,81 @@ mod tests {
         assert_eq!(plan_a, plan_b);
         // 1*2048*2048*2 = 8 MiB; aliased view shares that 8 MiB, plus 8 MiB proj_out = 16 MiB (not 24 MiB!).
         assert_eq!(plan_a.activation_peak_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn vendor_plan_tag_parser_covers_sdpa_conv2d_conv3d_and_fails_closed() {
+        assert_eq!(parse_vendor_plan_tag("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=1,dtype=bf16").unwrap(),
+            ParsedVendorPlanTag::Sdpa { b: 1, sq: 4096, sk: 4096, hq: 24, hkv: 8, d: 128, causal: true, is_f16: false });
+        assert_eq!(parse_vendor_plan_tag("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nhwc,dtype=fp16").unwrap(),
+            ParsedVendorPlanTag::Conv2d { n: 1, ci: 16, hi: 32, wi: 32, co: 32, kh: 3, kw: 3, sh: 1, sw: 1, ph: 1, pw: 1, dh: 1, dw: 1, groups: 1, is_nhwc: true, is_f16: true });
+        assert_eq!(parse_vendor_plan_tag("conv3d:n=1,ci=8,ti=4,hi=16,wi=16,co=16,kt=3,kh=3,kw=3,st=1,sh=1,sw=1,ptl=2,ptr=0,ph=1,pw=1,layout=ndhwc,dtype=f32").unwrap(),
+            ParsedVendorPlanTag::Conv3d { n: 1, ci: 8, ti: 4, hi: 16, wi: 16, co: 16, kt: 3, kh: 3, kw: 3, st: 1, sh: 1, sw: 1, ptl: 2, ptr: 0, ph: 1, pw: 1, dlt: 1, dlh: 1, dlw: 1, dtype_code: 1, is_ndhwc: true });
+        assert!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=7,hkv=3,d=128,causal=0,dtype=bf16").is_err());
+        assert!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=f32").is_err());
+        assert!(parse_vendor_plan_tag("unknown:foo=1").is_err());
+        #[cfg(feature = "cuda")]
+        {
+            let resolver = CudaWorkspaceResolver::new(&crate::v1::engine::Engine::cpu(crate::kernels::SmArch::Sm89));
+            let mut tape = DryRunTape::new("cpu-fail-closed");
+            tape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], DType::Bf16).with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
+            let plan = DevicePrepPlan::prepare(&tape, &resolver, 1);
+            assert_eq!(plan.unknowns.len(), 1);
+            assert!(matches!(plan.check_admission(&[DeviceRankCapacity { rank: 0, total_bytes: Some(24 << 30), usable_bytes: Some(20 << 30) }]), Err(AdmissionError::UnresolvedUnknowns { .. })));
+        }
+    }
+
+    #[test]
+    fn admission_checks_unequal_rank_budgets_zero_follower_and_busy_vs_impossible() {
+        const MIB: u64 = 1024 * 1024;
+        let cap = |rank, total_bytes, usable_bytes| DeviceRankCapacity { rank, total_bytes, usable_bytes };
+        let ok_r0 = cap(0, Some(24 << 30), Some(20 << 30));
+        // Even a 0-byte plan refuses follower usable == 0 and total == 0/None.
+        let empty = DevicePrepPlan::prepare(&DryRunTape::new("empty"), &MapWorkspaceResolver::new(), 2);
+        assert!(matches!(empty.check_admission(&[ok_r0, cap(1, Some(24 << 30), Some(0))]), Err(AdmissionError::ZeroUsableCapacity { rank: 1, .. })));
+        assert!(matches!(empty.check_admission(&[ok_r0, cap(1, Some(0), Some(1024))]), Err(AdmissionError::UnknownDeviceCapacity { rank: 1 })));
+        assert!(matches!(empty.check_admission(&[ok_r0, cap(1, None, Some(1024))]), Err(AdmissionError::UnknownDeviceCapacity { rank: 1 })));
+        // Unequal per-rank budgets checked independently per rank: DeviceBusy vs ImpossibleRequest.
+        let mut tape = DryRunTape::new("hetero");
+        tape.record_op(TapeOp::new("linear", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        tape.set_collective_bytes_per_rank(vec![100 * MIB, 400 * MIB]);
+        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 2);
+        let (req0, req1) = (plan.per_rank_total_bytes[0], plan.per_rank_total_bytes[1]);
+        assert!(req1 > req0);
+        assert!(matches!(plan.check_admission(&[ok_r0, cap(1, Some(req1 + 64 * MIB), Some(req1 - MIB))]), Err(AdmissionError::DeviceBusy { rank: 1, .. })));
+        assert!(matches!(plan.check_admission(&[ok_r0, cap(1, Some(req1 - MIB), Some(req1 - MIB))]), Err(AdmissionError::ImpossibleRequest { rank: 1, .. })));
+        assert_eq!(plan.check_admission(&[cap(0, Some(req0 + MIB), Some(req0)), cap(1, Some(req1 + MIB), Some(req1))]).unwrap().reserved_bytes_per_rank, vec![req0, req1]);
+    }
+
+    #[test]
+    fn step_verifier_dynamic_bounds_and_overshoot_enforcement() {
+        const MIB: u64 = 1024 * 1024;
+        let mut moe_tape = DryRunTape::new("moe");
+        moe_tape.record_op(TapeOp::new("dynamic_bound", vec![], vec![], DType::U8).with_dynamic_bound(DynamicBound::MaxActiveExperts { routed_experts: 2, max_active_experts: 8, bytes_per_expert: 2 * MIB }));
+        moe_tape.record_op(TapeOp::new("moe_grouped_gemm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        let moe_plan = DevicePrepPlan::prepare(&moe_tape, &MapWorkspaceResolver::new(), 1);
+        let mut v = StepVerifier::new(&moe_tape, &moe_plan);
+        v.record_op("moe_grouped_gemm", 2 * MIB);
+        v.record_op("moe_grouped_gemm", 2 * MIB);
+        assert!(v.finish_with_observed(16 * MIB, 0).is_ok());
+        let mut bad_op = StepVerifier::new(&moe_tape, &moe_plan);
+        bad_op.record_op("undeclared_conv", 2 * MIB);
+        assert!(bad_op.finish_with_observed(2 * MIB, 0).unwrap_err().op_mismatch.is_some());
+        let mut bad_mem = StepVerifier::new(&moe_tape, &moe_plan);
+        bad_mem.record_op("moe_grouped_gemm", 2 * MIB);
+        let err = bad_mem.finish_with_observed(moe_plan.max_rank_peak_bytes() + MIB, 0).unwrap_err();
+        assert!(err.observed_bytes > err.planned_bytes);
+
+        let mut reg_tape = DryRunTape::new("regime");
+        reg_tape.record_op(TapeOp::new("dynamic_bound", vec![], vec![], DType::U8).with_dynamic_bound(DynamicBound::RegimeTransition { regime_name: "sparse".into(), transition_step: 4, worst_case_batch: 2, extra_bytes: 4 * MIB }));
+        reg_tape.record_op(TapeOp::new("linear", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        let reg_plan = DevicePrepPlan::prepare(&reg_tape, &MapWorkspaceResolver::new(), 1);
+        let (mut pre, mut post) = (StepVerifier::new(&reg_tape, &reg_plan), StepVerifier::new(&reg_tape, &reg_plan));
+        pre.observe_step_index(1);
+        pre.record_op("sdpa", 2 * MIB);
+        assert!(pre.finish_with_observed(2 * MIB, 0).unwrap_err().op_mismatch.is_some());
+        post.observe_step_index(4);
+        post.record_op("sdpa", 4 * MIB);
+        assert!(post.finish_with_observed(4 * MIB, 0).is_ok());
     }
 }

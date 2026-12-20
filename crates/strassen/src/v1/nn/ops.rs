@@ -36,6 +36,7 @@ pub fn silu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc_like(&x_c)?.with_layout(x_c.layout());
+    let _verify = ctx.enter_verified_op("silu", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -105,6 +106,7 @@ pub fn gelu_tanh(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     x.validate_live()?;
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc_like(&x_c)?;
+    let _verify = ctx.enter_verified_op("gelu_tanh", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -250,6 +252,7 @@ pub fn swiglu_into(ctx: &StepCtx, x: &Tensor, gate_first: bool, out: &mut Tensor
         )));
     }
     let rows = x.numel() / last;
+    let _verify = ctx.enter_verified_op("swiglu", &[out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -374,6 +377,7 @@ pub fn swiglu_split(ctx: &StepCtx, gate: &Tensor, up: &Tensor) -> Result<Tensor>
     let gate_c = contiguous(ctx, gate)?;
     let up_c = contiguous(ctx, up)?;
     let out = ctx.alloc_like(&gate_c)?;
+    let _verify = ctx.enter_verified_op("swiglu_split", &[&out]);
     #[cfg(feature = "cuda")]
     let rows = gate_c.numel() / inner;
 
@@ -605,6 +609,7 @@ pub fn sigmoid_mul(ctx: &StepCtx, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let x_c = contiguous(ctx, x)?;
     let g_c = contiguous(ctx, gate)?;
     let out = ctx.alloc_like(&x_c)?;
+    let _verify = ctx.enter_verified_op("sigmoid_mul", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -702,6 +707,7 @@ pub fn affine_modulate(
     if rows == 0 || cols == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("affine_modulate", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -850,6 +856,7 @@ pub fn geglu(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     out_shape.as_mut_slice()[x_c.ndim() - 1] = inner;
     let out = ctx.alloc(out_shape, x_c.dtype())?;
     let rows = x_c.numel() / last;
+    let _verify = ctx.enter_verified_op("geglu", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -1225,6 +1232,7 @@ pub fn causal_pad3d(
 
     let x_c = contiguous(ctx, x)?;
     let out = ctx.alloc([n, c, t_out, h_out, w_out], x_c.dtype())?;
+    let _verify = ctx.enter_verified_op("causal_pad3d", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1373,6 +1381,7 @@ pub fn gate_residual_in_place_with_mode(
         Some(g) => resolve_rows_per_mod("gate_residual_in_place", rows, cols, g)?,
         None => (0, rows.max(1) as i64),
     };
+    let _verify = ctx.enter_verified_op("gate_residual_in_place", &[x]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -1574,6 +1583,7 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
             y.dtype()
         )));
     }
+    let _verify = ctx.enter_verified_op("add_in_place", &[x]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -1680,6 +1690,7 @@ pub fn add_in_place(ctx: &StepCtx, x: &mut Tensor, y: &Tensor) -> Result<()> {
 /// In-place scalar multiplication: `x *= scale`.
 pub fn scale_in_place(ctx: &StepCtx, x: &mut Tensor, scale: f32) -> Result<()> {
     x.validate_live()?;
+    let _verify = ctx.enter_verified_op("scale_in_place", &[x]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -1755,6 +1766,7 @@ pub fn clamp_in_place(ctx: &StepCtx, x: &mut Tensor, min: f32, max: f32) -> Resu
             "clamp_in_place invalid bounds: min={min}, max={max} (requires min <= max)"
         )));
     }
+    let _verify = ctx.enter_verified_op("clamp_in_place", &[x]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1850,6 +1862,7 @@ pub fn upsample_nearest_2d_hw(
         if out.numel() == 0 {
             return Ok(out);
         }
+        let _verify = ctx.enter_verified_op("upsample_nearest_2d", &[&out]);
 
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
@@ -1931,6 +1944,7 @@ pub fn upsample_nearest_2d_hw(
     if out.numel() == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("upsample_nearest_2d", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2043,6 +2057,7 @@ pub fn euler_step_in_place(ctx: &StepCtx, x: &mut Tensor, pred: &Tensor, dt: f32
             pred.dtype()
         )));
     }
+    let _verify = ctx.enter_verified_op("euler_step_in_place", &[x]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2174,6 +2189,7 @@ pub fn cat(ctx: &StepCtx, tensors: &[&Tensor], dim: isize) -> Result<Tensor> {
     }
     out_shape.as_mut_slice()[axis] = total_axis;
     let out = ctx.alloc(out_shape, dtype)?;
+    let _verify = ctx.enter_verified_op("cat", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2297,6 +2313,7 @@ pub fn contiguous(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
     if x.is_contiguous() {
         return Ok(x.clone());
     }
+    let _verify = ctx.enter_verified_op_bytes("contiguous", x.byte_len() as u64, false);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2395,6 +2412,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             let out = ctx
                 .alloc([n, h, w, c], x_c.dtype())?
                 .with_layout(Layout::Nhwc);
+            let _verify = ctx.enter_verified_op("to_layout", &[&out]);
 
             #[cfg(feature = "metal")]
             if ctx.engine().is_metal() {
@@ -2449,6 +2467,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
             let out = ctx
                 .alloc([n, c, h, w], x_c.dtype())?
                 .with_layout(Layout::Nchw);
+            let _verify = ctx.enter_verified_op("to_layout", &[&out]);
 
             #[cfg(feature = "metal")]
             if ctx.engine().is_metal() {
@@ -2496,6 +2515,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
         (Layout::Nchw | Layout::Contiguous, Layout::Nhwc) if x.ndim() == 5 => {
             let x_c = contiguous(ctx, x)?;
             let (n, c, t, h, w) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?, x_c.dim(4)?);
+            let _verify = ctx.enter_verified_op_bytes("to_layout", x_c.byte_len() as u64, false);
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let cuda = ctx.engine().cuda_inner()?;
@@ -2535,6 +2555,7 @@ pub fn to_layout(ctx: &StepCtx, x: &Tensor, target: Layout) -> Result<Tensor> {
         (Layout::Nhwc | Layout::Contiguous, Layout::Nchw) if x.ndim() == 5 => {
             let x_c = contiguous(ctx, x)?;
             let (n, t, h, w, c) = (x_c.dim(0)?, x_c.dim(1)?, x_c.dim(2)?, x_c.dim(3)?, x_c.dim(4)?);
+            let _verify = ctx.enter_verified_op_bytes("to_layout", x_c.byte_len() as u64, false);
             #[cfg(feature = "cuda")]
             if ctx.engine().is_cuda() {
                 let cuda = ctx.engine().cuda_inner()?;
@@ -2662,6 +2683,7 @@ pub fn to_dtype(ctx: &StepCtx, x: &Tensor, dtype: DType) -> Result<Tensor> {
     if x.dtype() == dtype {
         return contiguous(ctx, x);
     }
+    let _verify = ctx.enter_verified_op_bytes("to_dtype", (x.numel() * dtype.byte_size()) as u64, false);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2805,6 +2827,7 @@ pub fn copy_into(ctx: &StepCtx, src: &Tensor, dst: &mut Tensor) -> Result<()> {
     if src.numel() == 0 {
         return Ok(());
     }
+    let _verify = ctx.enter_verified_op("copy_into", &[dst]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -2946,6 +2969,7 @@ pub fn broadcast_channel_add_in_place(ctx: &StepCtx, x: &mut Tensor, bias: &Tens
     if x.numel() == 0 {
         return Ok(());
     }
+    let _verify = ctx.enter_verified_op("broadcast_channel_add_in_place", &[x]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -3136,6 +3160,7 @@ pub fn cfg_blend(ctx: &StepCtx, uncond: &Tensor, cond: &Tensor, guidance: f32) -
     let u_c = contiguous(ctx, uncond)?;
     let c_c = contiguous(ctx, cond)?;
     let out = ctx.alloc_like(&u_c)?;
+    let _verify = ctx.enter_verified_op("cfg_blend", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -3900,6 +3925,7 @@ pub fn row_softmax_in_place(ctx: &StepCtx, x: &mut Tensor) -> Result<()> {
         return Ok(());
     }
     let rows = x.numel() / cols;
+    let _verify = ctx.enter_verified_op("row_softmax_in_place", &[x]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -4272,6 +4298,7 @@ pub fn unary(ctx: &StepCtx, x: &Tensor, op: UnaryOp) -> Result<Tensor> {
     if out.numel() == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("unary", &[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -4371,6 +4398,7 @@ pub fn mul(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     if out.numel() == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("mul", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -5688,6 +5716,7 @@ pub fn bmm_nt_f32(ctx: &StepCtx, a: &Tensor, b: &Tensor) -> Result<Tensor> {
     if out.numel() == 0 {
         return Ok(out);
     }
+    let _verify = ctx.enter_verified_op("bmm_nt_f32", &[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {

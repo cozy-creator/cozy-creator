@@ -129,8 +129,12 @@ pub mod prelude {
         ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,
     };
     pub use crate::toolkit::noise::Noise;
+    #[cfg(feature = "cuda")]
+    pub use crate::toolkit::plan::CudaWorkspaceResolver;
     pub use crate::toolkit::plan::{
-        DevicePrepPlan, DryRunTape, DynamicBound, TapeOp, WorkspaceResolver,
+        AdmissionError, AdmissionReservation, DevicePrepPlan, DeviceRankCapacity, DryRunTape,
+        DynamicBound, ObservedOp, OfflineUnknownResolver, StepVerificationReport, StepVerifier,
+        TapeOp, VerificationFailure, WorkspaceResolver,
     };
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,

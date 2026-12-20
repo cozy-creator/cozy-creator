@@ -953,6 +953,8 @@ impl Linear {
             )));
         }
 
+        let _verify = ctx.enter_verified_op("linear_quant", &[out]);
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             if self.has_active_loras(ctx.loras()) {
@@ -1577,6 +1579,9 @@ impl Linear {
             )));
         }
 
+        let op = if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) { "linear_quant" } else { "linear" };
+        let _verify = ctx.enter_verified_op(op, &[out]);
+
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
             return self.forward_cuda_into_inner(ctx, x, prologue, w4a8, out);
@@ -1589,7 +1594,6 @@ impl Linear {
         }
 
         if ctx.engine().is_dry_run() {
-            let op = if self.quantizable && !matches!(self.weight.lane, QuantLane::Bf16 | QuantLane::Fp16) { "linear_quant" } else { "linear" };
             ctx.record_dry_run_op(op, &[x], &[out], None);
             return Ok(());
         }
