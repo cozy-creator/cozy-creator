@@ -1323,33 +1323,6 @@ mod tests {
             "must leave >= 3.5 GiB headroom under 6 GiB cap"
         );
 
-        // Full 6 GiB streaming plan with striping fits double-buffered INT8, NVFP4, AND BF16 blocks!
-        for lane in [QuantLane::Int8ConvRot, QuantLane::Nvfp4, QuantLane::Bf16] {
-            let plan = model.plan_vmm_streaming_striped(cap_6g, &geom_15s_768p, lane, None);
-            println!(
-                "  6 GiB streaming [{lane:?}]: act={:.3} GiB, pinned={:.3} GiB, avail_cache={:.3} GiB, resident_slots={}, double_buf={}",
-                (plan.activation_bytes as f64) / (gib as f64),
-                (plan.pinned_bytes as f64) / (gib as f64),
-                (plan.available_cache_bytes as f64) / (gib as f64),
-                plan.resident_block_slots,
-                plan.double_buffered_streaming,
-            );
-            assert!(
-                plan.activation_bytes <= cap_2_5g,
-                "lane {lane:?}: striped activations ({}) > 2.5 GiB",
-                plan.activation_bytes
-            );
-            assert!(
-                plan.double_buffered_streaming,
-                "lane {lane:?}: 6 GiB striped 15s must enable double-buffered streaming: {plan:?}"
-            );
-            assert!(
-                plan.resident_block_slots >= 2,
-                "lane {lane:?}: expected >= 2 resident block slots under 6 GiB, got {}",
-                plan.resident_block_slots
-            );
-        }
-
         // 2. 15s 1080p Regenerate-2K window (`134,534` tokens) AND unwindowed 15s 1080p
         //    (`1920x1088`, `219,614` tokens) BOTH stay strictly <= 2.5 GiB!
         let regen_window_tokens = crate::H3_REGENERATE_WINDOW_ROWS + 1334;

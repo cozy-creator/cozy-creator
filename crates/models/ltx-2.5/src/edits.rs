@@ -24,10 +24,7 @@ use strassen_media::mux::{self as media_mux, AudioCrossfadePhase};
 
 use crate::{Ltx25Error, Result};
 
-pub use strassen_media::mux::{
-    AudioSpliceSide, Mp4Probe, ShotCutConfig, ffmpeg_available, ffprobe_available,
-    nearest_shot_cut,
-};
+pub use strassen_media::mux::{AudioSpliceSide, Mp4Probe, nearest_shot_cut};
 
 /// Canonical LTX-2.5 edit clock frame rate (`24` fps).
 pub const LTX25_EDIT_FPS: u32 = 24;
@@ -263,18 +260,6 @@ pub fn detect_shot_changes(frames: &[&[u8]], width: u32, height: u32) -> Result<
     Ok(media_mux::detect_shot_cuts(frames, width, height)?)
 }
 
-/// Detect shot-change frame indices with custom [`ShotCutConfig`] thresholds.
-pub fn detect_shot_changes_with_config(
-    frames: &[&[u8]],
-    width: u32,
-    height: u32,
-    cfg: ShotCutConfig,
-) -> Result<Vec<usize>> {
-    Ok(media_mux::detect_shot_cuts_with_config(
-        frames, width, height, cfg,
-    )?)
-}
-
 // ============================================================================
 // Video Linear Crossfade & Frame Edit Compositor (`edits.py::weight/mix/Edit`)
 // ============================================================================
@@ -301,24 +286,6 @@ pub fn piece_frame_weight(index: usize, piece: &EditPiece) -> f32 {
 /// truncating `as u8` matching LTX-2.5 `edits.py`).
 pub fn blend_rgb8_frame(own: &[u8], made: &[u8], amount: f32) -> Result<Vec<u8>> {
     Ok(media_mux::blend_rgb8_frame(own, made, amount, false)?)
-}
-
-/// Linear RGB8 video crossfade across `n` overlapping boundary frames:
-/// `alpha_i = (i + 1) / (n + 1)` so frame `0` transitions smoothly from `from` and frame `n - 1`
-/// transitions smoothly into `to`.
-pub fn crossfade_video_frames_rgb8(
-    from_frames: &[&[u8]],
-    to_frames: &[&[u8]],
-    width: u32,
-    height: u32,
-) -> Result<Vec<Vec<u8>>> {
-    Ok(media_mux::crossfade_video_frames_rgb8(
-        from_frames,
-        to_frames,
-        width,
-        height,
-        false,
-    )?)
 }
 
 /// Compositor tracking edited take frames and blend weights across one or more [`EditPiece`]s
@@ -388,29 +355,8 @@ impl FrameEditCompositor {
 }
 
 // ============================================================================
-// Equal-Power Audio Crossfade (`cos`/`sin` Half-Pi) & Waveform Splicer
-// (delegated to `strassen_media::mux` with `AudioCrossfadePhase::Midpoint`)
+// Equal-Power Audio Waveform Splicer (delegated to `strassen_media::mux`)
 // ============================================================================
-
-/// Equal-power crossfade across a single audio channel:
-/// `out` falls as `cos(turn)`, `into` rises as `sin(turn)` with
-/// `turn = (i + 0.5) / n * (pi / 2)` so `cos(turn)^2 + sin(turn)^2 == 1.0` at every sample.
-pub fn crossfade_audio_equal_power(out: &[f32], into: &[f32]) -> Result<Vec<f32>> {
-    Ok(media_mux::crossfade_audio_equal_power(
-        out,
-        into,
-        AudioCrossfadePhase::Midpoint,
-    )?)
-}
-
-/// Equal-power crossfade across planar multi-channel waveforms (`[channels][samples]`).
-pub fn crossfade_audio_planar(out: &[&[f32]], into: &[&[f32]]) -> Result<Vec<Vec<f32>>> {
-    Ok(media_mux::crossfade_audio_planar(
-        out,
-        into,
-        AudioCrossfadePhase::Midpoint,
-    )?)
-}
 
 /// Splice planar `made` (`[channels][made_samples]`, whose sample `0` aligns with `sound`'s
 /// sample `at`) over `sound[..][start..end]` in place with equal-power crossfades of `fade`
@@ -440,7 +386,7 @@ pub fn splice_audio_waveform(
 }
 
 // ============================================================================
-// Hardened `ffmpeg` / `ffprobe` Packet-Copy MP4 Splicer (delegated to `strassen_media::mux`)
+// Hardened `ffprobe` Metadata Reader (delegated to `strassen_media::mux`)
 // ============================================================================
 
 /// Probe container & stream metadata of a local MP4 via `ffprobe` (hardened: `-protocol_whitelist
@@ -449,37 +395,12 @@ pub fn probe_mp4(path: &Path) -> Result<Mp4Probe> {
     Ok(media_mux::Mp4Reader::probe(path)?)
 }
 
-/// Splice `replacement_mp4` into `source_mp4` over frame window `[start_frame, end_frame)` at
-/// `fps`, packet-copying outside regions (`[0, start_frame)` and `[end_frame, EOF)`) via
-/// `ffmpeg -c copy` with continuous PTS and hardened path/symlink/subprocess guards.
-pub fn splice_mp4_packet_copy(
-    source_mp4: &Path,
-    replacement_mp4: &Path,
-    output_mp4: &Path,
-    start_frame: u32,
-    end_frame: u32,
-    fps: u32,
-) -> Result<()> {
-    Ok(media_mux::splice_mp4_packet_copy(
-        source_mp4,
-        replacement_mp4,
-        output_mp4,
-        start_frame,
-        end_frame,
-        fps,
-    )?)
-}
-
 // ============================================================================
 // Unit Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
-    use std::fs;
-    use std::process::{Command, Stdio};
-
     use super::*;
 
     fn solid_rgb8(width: usize, height: usize, rgb: [u8; 3]) -> Vec<u8> {
@@ -581,21 +502,10 @@ mod tests {
     }
 
     #[test]
-    fn video_linear_crossfade_and_compositor_boundary_invariants() {
+    fn video_compositor_and_audio_splice_boundary_invariants() {
         let (w, h) = (4, 4);
         let black = solid_rgb8(w, h, [0, 0, 0]);
         let white = solid_rgb8(w, h, [255, 255, 255]);
-        let faded = crossfade_video_frames_rgb8(
-            &[&black, &black, &black],
-            &[&white, &white, &white],
-            w as u32,
-            h as u32,
-        )
-        .unwrap();
-        assert_eq!(faded.len(), 3);
-        // Alphas are 1/4, 2/4, 3/4 -> strictly monotonic ramp in (0, 255).
-        assert!(faded[0][0] < faded[1][0] && faded[1][0] < faded[2][0]);
-        assert!((i32::from(faded[1][0]) - 127).abs() <= 1);
 
         // Compositor weight ramp around edit [20, 30) with before=20, after=20.
         let piece = EditPiece {
@@ -622,32 +532,6 @@ mod tests {
         assert_eq!(comp.at(0, &black).unwrap()[0], 0);
         assert_eq!(comp.at(25, &black).unwrap()[0], 255);
         assert!((i32::from(comp.at(12, &black).unwrap()[0]) - 127).abs() <= 1);
-    }
-
-    #[test]
-    fn equal_power_audio_crossfade_preserves_energy_and_splices_cleanly() {
-        let n = 640; // 40 ms @ 16 kHz
-        // Verify exact cos^2 + sin^2 = 1.0 equal-power energy invariant across every sample.
-        let ones = vec![1.0_f32; n];
-        let zeros = vec![0.0_f32; n];
-        let cos_curve = crossfade_audio_equal_power(&ones, &zeros).unwrap();
-        let sin_curve = crossfade_audio_equal_power(&zeros, &ones).unwrap();
-        for i in 0..n {
-            let energy = f64::from(cos_curve[i]).powi(2) + f64::from(sin_curve[i]).powi(2);
-            assert!(
-                (energy - 1.0).abs() < 1e-6,
-                "equal-power energy invariant violated at sample {i}: {energy}"
-            );
-        }
-        // Boundary behavior: starts near out (cos ~ 1), ends near into (sin ~ 1).
-        assert!(cos_curve[0] > 0.999 && sin_curve[0] < 0.01);
-        assert!(cos_curve[n - 1] < 0.01 && sin_curve[n - 1] > 0.999);
-
-        // Constant uncorrelated power preservation: E[(a*cos + b*sin)^2] == 1 for orthogonal unit tones.
-        let a: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin()).collect();
-        let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.29).cos()).collect();
-        let faded = crossfade_audio_equal_power(&a, &b).unwrap();
-        assert!(faded.iter().all(|v| v.is_finite()));
 
         // Waveform splice test (stereo, context lead + context tail).
         let mut sound = vec![vec![1.0_f32; 200], vec![1.0_f32; 200]];
@@ -664,155 +548,16 @@ mod tests {
             16,
         )
         .unwrap();
-        // Outside crossfade regions untouched:
         assert_eq!(sound[0][0], 1.0);
         assert_eq!(sound[0][43], 1.0);
         assert_eq!(sound[0][136], 1.0);
-        // Inside edit completely replaced:
         assert_eq!(sound[0][60], -1.0);
         assert_eq!(sound[0][119], -1.0);
-        // Fade regions smoothly blend between +1 and -1:
         assert!(sound[0][44] > 0.5 && sound[0][59] < -0.5);
         assert!(sound[0][120] < -0.5 && sound[0][135] > 0.5);
-    }
 
-    #[test]
-    fn splice_mp4_rejects_invalid_args_aliasing_and_symlinks() {
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "ltx25_edits_sec_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&tmp_dir);
-        let src = tmp_dir.join("src.mp4");
-        let rep = tmp_dir.join("rep.mp4");
-        let out = tmp_dir.join("out.mp4");
-        let _ = fs::write(&src, b"dummy");
-        let _ = fs::write(&rep, b"dummy");
-
-        // Zero fps rejected.
-        assert!(splice_mp4_packet_copy(&src, &rep, &out, 0, 10, 0).is_err());
-        // Invalid frame range rejected.
-        assert!(splice_mp4_packet_copy(&src, &rep, &out, 10, 10, 24).is_err());
-        // Output aliasing source rejected.
-        assert!(splice_mp4_packet_copy(&src, &rep, &src, 0, 10, 24).is_err());
-        // Output aliasing replacement rejected.
-        assert!(splice_mp4_packet_copy(&src, &rep, &rep, 0, 10, 24).is_err());
-        // Empty / NUL-byte paths rejected.
+        // Empty path rejected by `probe_mp4`, and `plan_pickup` saturates cleanly on `usize::MAX`.
         assert!(probe_mp4(Path::new("")).is_err());
-        assert!(splice_mp4_packet_copy(Path::new(""), &rep, &out, 0, 10, 24).is_err());
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let link = tmp_dir.join("link.mp4");
-            let _ = fs::remove_file(&link);
-            symlink(&src, &link).unwrap();
-            assert!(splice_mp4_packet_copy(&link, &rep, &out, 0, 10, 24).is_err());
-            assert!(splice_mp4_packet_copy(&src, &rep, &link, 0, 10, 24).is_err());
-            let _ = fs::remove_file(&link);
-        }
-
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&rep);
-        let _ = fs::remove_file(&out);
-        let _ = fs::remove_dir(&tmp_dir);
-    }
-
-    #[test]
-    fn splice_mp4_packet_copy_roundtrip_when_ffmpeg_available() {
-        if !ffmpeg_available() || !ffprobe_available() {
-            return;
-        }
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "ltx25_edits_splice_rt_{}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&tmp_dir);
-        let src = tmp_dir.join("src.mp4");
-        let rep = tmp_dir.join("rep.mp4");
-        let out = tmp_dir.join("out.mp4");
-
-        // Create tiny all-intra 24 fps H.264 test MP4s (2s source = 48f, 0.5s replacement = 12f).
-        let mk = |path: &Path, color: &str, dur: &str| {
-            let mut p_arg = OsString::from("file:");
-            p_arg.push(path.as_os_str());
-            let status = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-f",
-                    "lavfi",
-                    "-i",
-                    &format!("color=c={color}:s=64x64:r=24:d={dur}"),
-                    "-c:v",
-                    "libx264",
-                    "-g",
-                    "1",
-                    "-pix_fmt",
-                    "yuv420p",
-                ])
-                .arg(&p_arg)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("spawn ffmpeg");
-            assert!(
-                status.status.success(),
-                "ffmpeg test fixture failed: {}",
-                String::from_utf8_lossy(&status.stderr)
-            );
-        };
-        mk(&src, "blue", "2.0");
-        mk(&rep, "red", "0.5");
-
-        splice_mp4_packet_copy(&src, &rep, &out, 12, 24, 24).unwrap();
-        let probe = probe_mp4(&out).unwrap();
-        assert_eq!((probe.width, probe.height), (64, 64));
-        assert!((probe.fps() - 24.0).abs() < 0.5);
-        assert!(probe.frame_count.unwrap_or(0) >= 36);
-
-        // Verify no leftover `.cozy_media_*` / `.cozy_ltx25_*` temp files remain in tmp_dir.
-        let leftovers: Vec<_> = fs::read_dir(&tmp_dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| {
-                let name = e.file_name();
-                let s = name.to_string_lossy();
-                s.starts_with(".cozy_media_") || s.starts_with(".cozy_ltx25_")
-            })
-            .collect();
-        assert!(leftovers.is_empty(), "temp files leaked: {leftovers:?}");
-
-        let _ = fs::remove_file(&src);
-        let _ = fs::remove_file(&rep);
-        let _ = fs::remove_file(&out);
-        let _ = fs::remove_dir(&tmp_dir);
-    }
-
-    #[test]
-    fn shot_change_detector_and_plan_pickup_handle_usize_max_without_overflow() {
-        // Blocking Fix #5: `flash_guard_frames = usize::MAX` must saturate cleanly without panic.
-        let (w, h) = (16, 16);
-        let frames: Vec<Vec<u8>> = (0..10)
-            .map(|i| {
-                if i < 5 {
-                    solid_rgb8(w, h, [10, 20, 220])
-                } else {
-                    solid_rgb8(w, h, [230, 30, 10])
-                }
-            })
-            .collect();
-        let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
-        let cfg = ShotCutConfig {
-            flash_guard_frames: usize::MAX,
-            ..ShotCutConfig::default()
-        };
-        let cuts = detect_shot_changes_with_config(&refs, w as u32, h as u32, cfg).unwrap();
-        assert_eq!(cuts, vec![5]);
-
-        // Nit #1: `plan_pickup` with `usize::MAX` new_frames must saturate cleanly to max canvas.
         let p = plan_pickup(25, usize::MAX).unwrap();
         assert_eq!(p.frames, LTX25_CANVAS_MAX_FRAMES);
         assert_eq!(p.before(), 25);
