@@ -197,6 +197,9 @@ pub struct StockContext {
     pub prompt_ids_sha256: String,
     pub generated_ids_sha256: String,
     pub decode_tok_s: f64,
+    /// Historical prompt-only timings cannot be compared to streamed first-token latency.
+    #[serde(default)]
+    pub streamed_ttft: bool,
     pub ttft_ms: f64,
     pub peak_vram_mib: f64,
 }
@@ -209,6 +212,9 @@ pub struct ContextProof {
     pub generated_ids_sha256: String,
     pub decode_tok_s: f64,
     pub prefill_tok_s: f64,
+    /// Historical prompt-only timings cannot be compared to streamed first-token latency.
+    #[serde(default)]
+    pub streamed_ttft: bool,
     pub ttft_ms: f64,
     pub peak_vram_mib: f64,
     pub graph_max_abs_diff: f32,
@@ -222,7 +228,8 @@ pub struct ContextProof {
 impl ContextProof {
     fn passes(&self, tokens: usize, stock: &StockContext, width: usize) -> bool {
         let valid_digest = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
-        self.prompt_tokens == tokens && stock.prompt_tokens == tokens
+        self.streamed_ttft && stock.streamed_ttft
+            && self.prompt_tokens == tokens && stock.prompt_tokens == tokens
             && self.generated_tokens > 1 && self.generated_tokens == stock.generated_tokens
             && valid_digest(&self.prompt_ids_sha256) && self.prompt_ids_sha256 == stock.prompt_ids_sha256
             && valid_digest(&self.generated_ids_sha256) && self.generated_ids_sha256 == stock.generated_ids_sha256

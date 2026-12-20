@@ -14,6 +14,9 @@
 
 #![forbid(unsafe_code)]
 
+#[path = "qwen_bench/stream.rs"]
+mod stream;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
@@ -2108,14 +2111,14 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         mtp_decoder.reset_stats();
         if let Some(rt) = &mut streamed_runtime { rt.reset_stats(false); }
         let samples = if measured { VramSamples::start(&engine)? } else { None };
-        let request = Instant::now();
+        let request = stream::NativeProbe::start(&prompt_tokens, limit).map_err(Error::Io)?;
         let mut session = QwenDecodeSession::new(
             &ctx, &bundle.model, "bench-main", 1, mode, args.kv_dtype, max_seq_len,
             grammar.clone(), args.graph && streamed_runtime.is_none(),
         )?;
         let prefill = Instant::now();
         let mut logits = session.prefill_prompt_with_regime(
-            &ctx, &bundle.model, bank_ref, &prompt_tokens,
+            &ctx, &bundle.model, bank_ref, &request.prompt,
             bank_ref.and_then(GgmlWeightBank::host_ple), streamed_runtime.as_mut(),
         )?;
         engine.sync_compute()?;
@@ -2128,7 +2131,7 @@ fn run_decode(args: &DecodeArgs) -> Result<DecodeReport> {
         };
         let mut anchor = sample(&mut session, &logits)?;
         let mut generated = vec![anchor];
-        let ttft_ms = request.elapsed().as_secs_f64() * 1000.0;
+        let ttft_ms = request.emit(anchor).map_err(Error::Io)?.as_secs_f64() * 1000.0;
         let start = Instant::now();
         while generated.len() < limit && Some(anchor) != eos {
             let (committed, stop, next_token) = if let Some(rt) = &mut streamed_runtime {
@@ -2284,13 +2287,13 @@ fn measure_context_decode_gate(
     // Verification sessions have dropped before measuring a single user's decode.
     let samples = VramSamples::start(engine)?;
     engine.sync_compute()?;
-    let request_start = Instant::now();
+    let request = stream::NativeProbe::start(&prompt, args.max_tokens).map_err(Error::Io)?;
     let mut sess = QwenDecodeSession::new(
         ctx, model, "qualify-ctx", 303, decoder.recommended_step_mode(), args.kv_dtype,
         capacity, None, true,
     )?;
     let prefill = Instant::now();
-    let mut logits = sess.prefill_prompt(ctx, model, bank, &prompt)?;
+    let mut logits = sess.prefill_prompt(ctx, model, bank, &request.prompt)?;
     engine.sync_compute()?;
     let pre_s = prefill.elapsed().as_secs_f64().max(1e-9);
     let params = SamplingParams::greedy();
@@ -2301,7 +2304,7 @@ fn measure_context_decode_gate(
     // the prompt logits. Decode throughput counts only subsequent tokens.
     let mut generated = Vec::with_capacity(args.max_tokens);
     generated.push(tok);
-    let ttft = request_start.elapsed();
+    let ttft = request.emit(tok).map_err(Error::Io)?;
     let mut timed = GraphVerification::default();
     let cuda = engine.is_cuda() && bank.is_some() && strassen::nn::has_ggml_ops(ctx);
     let start = Instant::now();
@@ -2343,6 +2346,7 @@ fn measure_context_decode_gate(
             generated_tokens: generated.len(),
             prompt_ids_sha256: digest(&prompt)?,
             generated_ids_sha256: digest(&generated)?,
+            streamed_ttft: true,
             ttft_ms: ttft.as_secs_f64() * 1000.0,
             prefill_tok_s: prompt.len() as f64 / pre_s,
             decode_tok_s: decode_tokens as f64 / secs,
@@ -2884,6 +2888,18 @@ fn run_te_parity(args: &TeParityArgs) -> Result<TeParityReport> {
 
 fn main() -> ExitCode {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_args.first().is_some_and(|arg| arg == "stock-stream") {
+        return match stream::stock(&raw_args[1..]) {
+            Ok(report) => {
+                println!("{report}");
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("stock stream failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let cmd = match parse_args(&raw_args) {
         Ok(c) => c,
         Err(msg) => {
