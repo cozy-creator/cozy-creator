@@ -2752,6 +2752,17 @@ mod tests {
     }
 
     #[test]
+    fn qwen_image_bench_selects_the_same_base_schedule_as_comfy() {
+        let spec = find_model_spec("qwen-image-2").unwrap();
+        assert_eq!(spec.default_steps, Some(40));
+        for case in synthetic_test_cases().iter().filter(|c| c.id == "t2i" || c.id == "edit") {
+            let request = build_cozy_bench_payload(&spec, case, "raw", &case.prompt);
+            assert_eq!(request["turbo"], json!(false), "must override the public turbo default");
+            assert!(request.get("steps").is_none(), "the public tool selects steps by preset");
+        }
+    }
+
+    #[test]
     fn live_benchmark_targets_and_payloads_match_builtins() {
         let cases = synthetic_test_cases();
         let t2i = cases.iter().find(|c| c.id == "t2i").unwrap();
