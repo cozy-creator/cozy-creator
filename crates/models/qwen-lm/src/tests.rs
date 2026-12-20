@@ -1781,13 +1781,15 @@ fn cr417_device_only_commits_preserve_real_kv() {
         .step_undrafted_device_token(7, None)
         .unwrap();
     original.kv_cache.update_seq_len(&ctx, 1).unwrap();
-    let snap = original
-        .capture_prefix_snapshot(sample_chat_prefix_key(vec![7]))
-        .unwrap();
+    let budget = strassen::weights::GlobalPinnedHostBudget::with_limit(1);
+    let key = || sample_chat_prefix_key(vec![7]);
+    assert!(original.capture_with_budget(key(), &budget).is_err());
+    assert_eq!(budget.used_bytes(), 0);
+    budget.set_limit_bytes(4096);
+    let snap = original.capture_with_budget(key(), &budget).unwrap();
     let weak = std::sync::Arc::downgrade(snap.device.as_ref().unwrap());
-    assert!(snap.device.as_ref().unwrap()._reservation.bytes() > 0);
-    let budget = strassen::weights::global_pinned_host_budget();
-    assert!(budget.try_reserve(budget.limit_bytes()).is_none());
+    budget.set_limit_bytes(budget.used_bytes());
+    assert!(original.capture_with_budget(key(), &budget).is_err());
     let mut restored = session(DecodeStepMode::SingleStepOverlap);
     let mut bad = snap.clone();
     bad.mtp.mtp_kv_len = 0;
@@ -1809,6 +1811,7 @@ fn cr417_device_only_commits_preserve_real_kv() {
     assert!(weak.upgrade().is_some());
     drop(bad);
     assert!(weak.upgrade().is_none());
+    assert_eq!(budget.used_bytes(), 0);
     assert!(restored.prefill_prompt(&ctx, &model, None, &[8]).is_err());
 }
 

@@ -8414,6 +8414,16 @@ impl QwenDecodeSession {
         &mut self,
         key: ChatPrefixKey,
     ) -> std::result::Result<PrefixSnapshot, StateMachineError> {
+        // Pageable snapshots share one limit, independent of the pinned upload cache.
+        static HOST: std::sync::OnceLock<std::sync::Arc<strassen::weights::GlobalPinnedHostBudget>> = std::sync::OnceLock::new();
+        let budget = HOST.get_or_init(|| strassen::weights::GlobalPinnedHostBudget::with_limit(
+            usize::try_from(strassen::weights::host_memory_budget().total).unwrap_or(0),
+        ));
+        self.capture_with_budget(key, budget)
+    }
+
+    pub(crate) fn capture_with_budget(&mut self, key: ChatPrefixKey, host: &std::sync::Arc<strassen::weights::GlobalPinnedHostBudget>)
+        -> std::result::Result<PrefixSnapshot, StateMachineError> {
         if !self.session.decode.device_owned {
             let mut snap = self.session.decode.capture_prefix_snapshot(key)?;
             snap.session_model = Some(self.model_id);
@@ -8436,9 +8446,12 @@ impl QwenDecodeSession {
             }
             let charged = bytes.checked_add(state.snapshot_host_bytes(&key))
                 .ok_or_else(|| Error::Config("prefix charge overflow".into()))?;
-            let (reservation, _pending) = strassen::weights::global_pinned_host_budget()
-                .try_reserve_live_for_alloc(charged)
-                .ok_or_else(|| Error::Config(format!("insufficient prefix host budget for {charged} B")))?;
+            let (reservation, _pending) = if self.engine.is_cuda() {
+                host.try_reserve_live_for_alloc(charged).map(|(r, p)| (r, Some(p)))
+            } else {
+                // CPU tensor fixtures never perform a CUDA transfer or pin pages.
+                host.try_reserve(charged).map(|r| (r, None))
+            }.ok_or_else(|| Error::Config(format!("insufficient prefix host budget for {charged} B")))?;
             let ctx = StepCtx::with_engine(self.engine.clone(), 0)?;
             let tensors = views.iter().map(|t| {
                 Tensor::from_host_bytes(ctx.to_host_bytes(t)?, t.shape(), t.dtype())

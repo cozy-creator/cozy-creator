@@ -30,27 +30,22 @@ fn unequal_recurrent_dimensions_are_invalid() {
     assert!(cfg.validate().is_err());
 }
 
-#[test]
-fn empty_prefix_reset_clears_dirty_history_without_moving_it() {
+fn prefix_fixture(seed: u64, name: &str, id: u64, mode: DecodeStepMode) -> (StepCtx, QwenDecodeSession) {
     let engine = Engine::cpu(SmArch::Sm89);
     let ctx = StepCtx::with_engine(engine.clone(), 1 << 22).unwrap();
     let model = QwenLmModel::load(
         QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp),
-        &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 3),
-    )
-    .unwrap();
-    let mut session = QwenDecodeSession::new(
-        &ctx,
-        &model,
-        "history",
-        4,
-        DecodeStepMode::HostSyncMtp { draft_len: 2 },
-        KvDType::F16,
-        128,
-        None,
-        false,
-    )
-    .unwrap();
+        &WeightLoader::synthetic_on(engine, QuantLane::Bf16, seed),
+    ).unwrap();
+    let session = QwenDecodeSession::new(
+        &ctx, &model, name, id, mode, KvDType::F16, 128, None, false,
+    ).unwrap();
+    (ctx, session)
+}
+
+#[test]
+fn empty_prefix_reset_clears_dirty_history_without_moving_it() {
+    let (ctx, mut session) = prefix_fixture(3, "history", 4, DecodeStepMode::HostSyncMtp { draft_len: 2 });
     let empty = session
         .capture_prefix_snapshot(crate::tests::sample_chat_prefix_key(vec![]))
         .unwrap();
@@ -174,25 +169,7 @@ fn malformed_gdn_and_missing_routed_weights_fail_before_launch() {
 
 #[test]
 fn restore_reinstates_device_gdn_conv_ple_and_completed_indexer_pool() {
-    let engine = Engine::cpu(SmArch::Sm89);
-    let ctx = StepCtx::with_engine(engine.clone(), 1 << 22).unwrap();
-    let model = QwenLmModel::load(
-        QwenLmConfig::tiny_for_arch(QwenArch::Qwen4Exp),
-        &WeightLoader::synthetic_on(engine, QuantLane::Bf16, 4),
-    )
-    .unwrap();
-    let mut session = QwenDecodeSession::new(
-        &ctx,
-        &model,
-        "prefix",
-        9,
-        DecodeStepMode::SingleStepOverlap,
-        KvDType::F16,
-        128,
-        None,
-        false,
-    )
-    .unwrap();
+    let (ctx, mut session) = prefix_fixture(4, "prefix", 9, DecodeStepMode::SingleStepOverlap);
     for token in 1..=4 {
         session
             .session

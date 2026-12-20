@@ -29,7 +29,8 @@ use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
 use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
 use crate::raw_weights::{align_up_256, quant_lane_from_tensor};
-pub use crate::raw_weights::{PinnedHostReservation, global_pinned_host_budget};
+pub use crate::raw_weights::{PinnedHostReservation, GlobalPinnedHostBudget};
+pub use varena::ledger::host::budget as host_memory_budget;
 use crate::{Error, Result};
 
 #[cfg(any(feature = "cuda", feature = "metal"))]
