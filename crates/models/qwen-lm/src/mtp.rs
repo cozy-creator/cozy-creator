@@ -963,6 +963,7 @@ impl MtpSpeculativeDecoder {
             step_idx += 1;
             cur_logits = next_logits;
 
+            let mut matched_stop = false;
             for (tok_idx, &tok) in step.committed_tokens.iter().enumerate() {
                 if generated.len() >= req.max_new_tokens {
                     session
@@ -977,6 +978,7 @@ impl MtpSpeculativeDecoder {
                     && !stop_seq.is_empty()
                     && generated.ends_with(stop_seq)
                 {
+                    matched_stop = true;
                     if tok_idx + 1 < step.committed_tokens.len() {
                         session
                             .session
@@ -991,7 +993,7 @@ impl MtpSpeculativeDecoder {
                     break;
                 }
             }
-            if stopped_on_eos || stopped_on_overrun || step.hit_eos {
+            if matched_stop || stopped_on_eos || stopped_on_overrun || step.hit_eos {
                 if step.hit_eos {
                     stopped_on_eos = true;
                 }
