@@ -8419,17 +8419,32 @@ impl QwenDecodeSession {
             snap.session_model = Some(self.model_id);
             return Ok(snap);
         }
+        self.session.decode.validate_snapshot_phase()?;
         let capture = || -> Result<_> {
+            let state = &self.session.decode;
+            if state.pos_c != self.kv_cache.seq_len() {
+                return Err(Error::Config("inconsistent committed prefix length".into()));
+            }
+            let views = self.prefix_views(state.pos_c)?;
+            // Charge the retained image once, including recurrent host mirrors. The
+            // cross-process pending charge covers readback until the OS sees the pages.
+            let bytes = views.iter().try_fold(0usize, |n, t| n.checked_add(t.byte_len()))
+                .ok_or_else(|| Error::Config("prefix size overflow".into()))?;
+            let budget = self.engine.vram_budget_bytes();
+            if budget != 0 && bytes as u64 > budget {
+                return Err(Error::Config("prefix exceeds session working set".into()));
+            }
+            let charged = bytes.checked_add(state.snapshot_host_bytes(&key))
+                .ok_or_else(|| Error::Config("prefix charge overflow".into()))?;
+            let (reservation, _pending) = strassen::weights::global_pinned_host_budget()
+                .try_reserve_live_for_alloc(charged)
+                .ok_or_else(|| Error::Config(format!("insufficient prefix host budget for {charged} B")))?;
             let ctx = StepCtx::with_engine(self.engine.clone(), 0)?;
-            let bytes = self
-                .prefix_views(self.session.decode.pos_c)?
-                .into_iter()
-                .map(|t| ctx.to_host_bytes(&t))
-                .collect::<Result<Vec<_>>>()?;
+            let tensors = views.iter().map(|t| {
+                Tensor::from_host_bytes(ctx.to_host_bytes(t)?, t.shape(), t.dtype())
+            }).collect::<Result<_>>()?;
             Ok(std::sync::Arc::new(crate::state_machine::DevicePrefix {
-                model: self.model_id,
-                plan: self.kv_cache.plan().clone(),
-                bytes,
+                model: self.model_id, plan: self.kv_cache.plan().clone(), tensors, _reservation: reservation,
             }))
         };
         let image = capture().map_err(|e| StateMachineError::InvalidDimensions(e.to_string()))?;
@@ -8455,7 +8470,8 @@ impl QwenDecodeSession {
                 }
             }
         }
-        let b = &self.buffers_by_m[&1];
+        let b = self.buffers_by_m.get(&1)
+            .ok_or_else(|| Error::Config("missing prefix history".into()))?;
         views.extend(
             b.d_gdn_states
                 .iter()
@@ -8463,6 +8479,11 @@ impl QwenDecodeSession {
                 .chain(&b.d_ple_conv_history)
                 .cloned(),
         );
+        if b.d_qsa_key_caches.len() != b.d_qsa_pooled_keys.len()
+            || b.d_qsa_key_caches.len() != b.qsa_pool_sizes.len()
+        {
+            return Err(Error::Config("incomplete prefix QSA state".into()));
+        }
         for (i, (keys, pools)) in b.d_qsa_key_caches.iter().zip(&b.d_qsa_pooled_keys).enumerate() {
             let width = b.qsa_pool_sizes[i];
             if len > 0 {
@@ -8478,6 +8499,9 @@ impl QwenDecodeSession {
     /// Restore both `cr-417` [`DecodeStateMachine`] AND fixed-VA [`DeviceKvCache`] from `snapshot`
     /// without reallocating or moving any KV virtual addresses.
     pub fn restore_prefix_snapshot(&mut self, ctx: &StepCtx, snapshot: &PrefixSnapshot) -> Result<()> {
+        if ctx.is_capturing() || !std::sync::Arc::ptr_eq(&self.engine, ctx.engine()) {
+            return Err(Error::Config("prefix restore needs the owning engine outside capture".into()));
+        }
         if snapshot.session_model.is_some_and(|id| id != self.model_id) {
             return Err(Error::Config("prefix model mismatch".into()));
         }
@@ -8496,30 +8520,32 @@ impl QwenDecodeSession {
                 return Err(Error::Config("device prefix model or layout mismatch".into()));
             }
             let views = self.prefix_views(snapshot.pos_c)?;
-            if views.len() != image.bytes.len()
-                || views
-                    .iter()
-                    .zip(&image.bytes)
-                    .any(|(t, bytes)| t.byte_len() != bytes.len())
-            {
-                return Err(Error::Config("device prefix byte count mismatch".into()));
+            if views.len() != image.tensors.len() || views.iter().zip(&image.tensors).any(|(t, src)| {
+                t.shape() != src.shape() || t.dtype() != src.dtype() || !t.is_contiguous()
+            }) {
+                return Err(Error::Config("device prefix shape or dtype mismatch".into()));
             }
-            // A transfer failure after the first write leaves the old device state unusable.
+            for t in &views { t.validate_live()?; }
+            // A driver fault cannot safely be rolled back. Quarantine the session
+            // until the final fence succeeds and all cursors can publish together.
             self.session.decode.mark_overrun(0);
-            for (mut dst, bytes) in views.into_iter().zip(&image.bytes) {
-                let src = Tensor::from_host_bytes(bytes.clone(), dst.shape(), dst.dtype())?;
-                copy_into(ctx, &src, &mut dst)?;
+            for (mut dst, src) in views.into_iter().zip(&image.tensors) {
+                copy_into(ctx, src, &mut dst)?;
             }
             self.kv_cache.update_seq_len(ctx, snapshot.pos_c)?;
         } else {
             if self.engine.is_cuda() && snapshot.pos_c != 0 {
                 return Err(Error::Config("CUDA restore requires a device prefix".into()));
             }
+            self.kv_cache.validate_host_prefix(&candidate.kv)?;
+            self.session.decode.mark_overrun(0);
             self.kv_cache.sync_from_state_machine(ctx, &candidate.kv)?;
             if snapshot.pos_c == 0 {
-                self.buffers_by_m.get_mut(&1).unwrap().clear_history(ctx)?;
+                self.buffers_by_m.get_mut(&1)
+                    .ok_or_else(|| Error::Config("missing prefix history".into()))?.clear_history(ctx)?;
             }
         }
+        self.engine.sync_compute()?;
         self.session.decode = candidate;
         self.last_committed_token = snapshot.committed_tokens.last().copied();
         Ok(())

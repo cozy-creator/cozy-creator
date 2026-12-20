@@ -463,9 +463,9 @@ impl KvCachePlan {
                     ..
                 } => {
                     let physical_capacity = match sliding_window {
-                        // A later draft must not overwrite rows visible to an earlier query.
+                        // Even if no draft commits, all W previous rows must survive M scatters.
                         Some(w) if *w < kv_capacity => align_up(
-                            ((*w).max(1) + max_batch_m - 1).min(kv_capacity),
+                            (*w).max(1).saturating_add(max_batch_m).min(kv_capacity),
                             KV_CAPACITY_ALIGN,
                         ),
                         _ => kv_capacity,
@@ -1040,9 +1040,7 @@ impl DeviceKvCache {
         self.update_seq_len(ctx, new_seq_len)
     }
 
-    /// Materialize a restored `cr-417` [`KvCacheState`] snapshot back into this fixed-VA device
-    /// KV cache without changing any persistent buffer VA.
-    pub fn sync_from_state_machine(&mut self, ctx: &StepCtx, kv_state: &KvCacheState) -> Result<()> {
+    pub(crate) fn validate_host_prefix(&self, kv_state: &KvCacheState) -> Result<()> {
         if kv_state.num_layers != self.slots.len() {
             return Err(Error::Config(format!(
                 "DeviceKvCache::sync_from_state_machine slot count {} != kv_state layers {}",
@@ -1060,6 +1058,13 @@ impl DeviceKvCache {
         {
             return Err(Error::Config("incomplete or incompatible host KV snapshot".into()));
         }
+        Ok(())
+    }
+
+    /// Materialize a validated snapshot without changing any persistent buffer VA.
+    pub fn sync_from_state_machine(&mut self, ctx: &StepCtx, kv_state: &KvCacheState) -> Result<()> {
+        self.validate_host_prefix(kv_state)?;
+        let seq_len = kv_state.kv_seq_len;
         for slot_idx in 0..self.slots.len() {
             let owner_layer = self.slots[slot_idx].spec.owner_layer;
             let visible = self.slots[slot_idx].spec.visible_range(seq_len);

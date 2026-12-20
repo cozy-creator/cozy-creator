@@ -959,11 +959,18 @@ impl PartialEq for FrozenGrammar {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub(crate) struct DevicePrefix {
     pub model: u64,
     pub plan: crate::kv_cache::KvCachePlan,
-    pub bytes: Vec<Vec<u8>>,
+    pub tensors: Vec<strassen::Tensor>,
+    pub _reservation: strassen::weights::PinnedHostReservation,
+}
+
+impl PartialEq for DevicePrefix {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
 }
 
 /// Immutable atomic snapshot captured ONLY after `flush_recurrent()` at a committed position.
@@ -1551,13 +1558,7 @@ impl DecodeStateMachine {
         self.capture_with_device(key, None)
     }
 
-    pub(crate) fn capture_with_device(
-        &mut self, key: ChatPrefixKey, device: Option<std::sync::Arc<DevicePrefix>>,
-    ) -> StateResult<PrefixSnapshot> {
-        if self.device_owned != device.is_some() {
-            return Err(StateMachineError::InvalidDimensions(
-                "device prefix requires QwenDecodeSession snapshot".into()));
-        }
+    pub(crate) fn validate_snapshot_phase(&self) -> StateResult<()> {
         match &self.phase {
             TransactionPhase::Committed => {}
             TransactionPhase::Drafting(_) => {
@@ -1579,6 +1580,27 @@ impl DecodeStateMachine {
             }
         }
 
+        Ok(())
+    }
+
+    pub(crate) fn snapshot_host_bytes(&self, key: &ChatPrefixKey) -> usize {
+        let mirrors = self.gdn_layers.iter().fold(0usize, |n, g| {
+            n.saturating_add(g.state_s.len()).saturating_add(g.conv_history.len())
+        });
+        mirrors.saturating_add(self.ple_conv.history.len())
+            .saturating_add(self.mtp.pending_h.len())
+            .saturating_add(key.token_prefix.len()).saturating_mul(4)
+            .saturating_add(self.pos_c.saturating_mul(64))
+    }
+
+    pub(crate) fn capture_with_device(
+        &mut self, key: ChatPrefixKey, device: Option<std::sync::Arc<DevicePrefix>>,
+    ) -> StateResult<PrefixSnapshot> {
+        if self.device_owned != device.is_some() {
+            return Err(StateMachineError::InvalidDimensions(
+                "device prefix requires QwenDecodeSession snapshot".into()));
+        }
+        self.validate_snapshot_phase()?;
         // Flush recurrent GDN / conv / PLE / QSA state FIRST before capturing snapshot!
         self.flush_recurrent()?;
         self.assert_invariants();
@@ -1611,6 +1633,9 @@ impl DecodeStateMachine {
     }
 
     pub(crate) fn restore_committed(&mut self, snapshot: &PrefixSnapshot) -> StateResult<()> {
+        if !self.is_committed() && !self.is_overrun() {
+            return Err(StateMachineError::ActiveDraftTransaction);
+        }
         if snapshot.grammar.is_some() && matches!(self.step_mode, DecodeStepMode::DeviceCommitMtp { .. }) {
             return Err(StateMachineError::GrammarRequiresHostSync { mode: self.step_mode });
         }
@@ -1619,7 +1644,18 @@ impl DecodeStateMachine {
             || snapshot.kv.kv_seq_len != snapshot.pos_c
             || snapshot.kv.num_layers != self.kv.num_layers
             || snapshot.kv.kv_dim != self.kv.kv_dim
+            || snapshot.mtp.mtp_kv_len != snapshot.pos_c
+            || snapshot.mtp.pending_h.len() != self.mtp.hidden_dim
+            || snapshot.ple_window.committed_tokens != snapshot.committed_tokens
+            || snapshot.ple_conv.pos_r != snapshot.pos_c || snapshot.ple_conv.n_keep != 0
+            || snapshot.grammar_committed_len != snapshot.grammar.as_ref().map(|g| g.0.committed_len())
+            || snapshot.qsa_indexer.num_layers != self.qsa_indexer.num_layers
+            || (snapshot.qsa_indexer.num_layers > 0 && snapshot.qsa_indexer.seq_len() != snapshot.pos_c)
             || snapshot.gdn_layers.len() != self.gdn_layers.len()
+            || snapshot.gdn_layers.iter().zip(&self.gdn_layers).any(|(g, dst)| {
+                g.pos_r != snapshot.pos_c || g.n_keep != 0 || g.state_s.len() != dst.state_s.len()
+                    || g.conv_history.len() != dst.conv_history.len()
+            })
         {
             return Err(StateMachineError::InvalidDimensions(
                 "incompatible prefix geometry".into(),

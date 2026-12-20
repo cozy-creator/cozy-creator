@@ -234,6 +234,13 @@ fn restore_reinstates_device_gdn_conv_ple_and_completed_indexer_pool() {
     );
     session.model_id = 9;
     session.restore_prefix_snapshot(&ctx, &snapshot).unwrap();
+    session.session.decode.mark_overrun(2);
+    // Destroying the view inventory makes any attempt at readback fail first.
+    session.buffers_by_m.remove(&1);
+    assert!(matches!(
+        session.capture_prefix_snapshot(crate::tests::sample_chat_prefix_key(vec![])),
+        Err(StateMachineError::CannotSnapshotOverrun { .. })
+    ));
     for (i, view) in views.iter().enumerate() {
         assert!(
             ctx.to_host_f32(view)
@@ -241,5 +248,24 @@ fn restore_reinstates_device_gdn_conv_ple_and_completed_indexer_pool() {
                 .iter()
                 .all(|&v| v == i as f32 + 1.)
         );
+    }
+}
+
+#[test]
+fn cr417_ring_zero_accept_preserves_all_committed_rows() {
+    let mut cfg = QwenLmConfig::tiny_for_arch(QwenArch::Gemma4);
+    for width in 1..=4 {
+        let window = 129 - width;
+        for attn in &mut cfg.layer_attention {
+            if let LayerAttentionKind::FullAttention { sliding_window: Some(w), .. } = attn {
+                *w = window;
+            }
+        }
+        let plan = KvCachePlan::from_config(&cfg, KvDType::F16, 512, width, 1).unwrap();
+        let slot = plan.slot_for_layer(0).unwrap();
+        let committed: BTreeSet<_> = slot.visible_range(256).map(|i| slot.physical_slot_for(i).unwrap()).collect();
+        for draft in 256..256+width {
+            assert!(!committed.contains(&slot.physical_slot_for(draft).unwrap()));
+        }
     }
 }
