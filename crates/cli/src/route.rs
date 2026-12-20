@@ -84,6 +84,8 @@ pub(crate) async fn exec(ctx: &Context, args: Args) -> Result<ExitCode, Error> {
         ("model_key", "model_key"),
         ("checkpoint", "checkpoint"),
         ("router_model", "router_model"),
+        ("executed_machine", "executed_machine"),
+        ("effective_priority", "effective_priority"),
         ("positive_prompt", "positive_prompt"),
         ("negative_prompt", "negative_prompt"),
         ("rationale", "rationale"),
