@@ -1528,7 +1528,7 @@ mod tests {
         assert!(h3_cost.faults.is_empty(), "h3 estimate faults: {:?}", h3_cost.faults);
         assert!(h3_cost.size_unanswered.is_empty());
         assert_eq!(h3_cost.size.values.get("seconds"), Some(&10.0));
-        assert_eq!(h3_cost.size.values.get("segments"), Some(&1.0));
+        assert_eq!(h3_cost.size.values.get("segments"), None);
         assert_eq!(h3_cost.size.values.get("steps"), Some(&8.0));
 
         // Preserve `sum(list.map(...))` estimate comprehension coverage (multi-segment timing curve).

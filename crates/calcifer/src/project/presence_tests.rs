@@ -23,6 +23,17 @@ async fn changed(events: &mut Events, buffered: &mut String, id: &str) -> serde_
     }
 }
 
+/// Waits for an unleased plaintext project to close once its `LINGER` window (cl-1010) elapses.
+async fn wait_closed(api: &Api, id: &str, message: &str) {
+    tokio::time::timeout(LINGER + std::time::Duration::from_secs(3), async {
+        while api.projects.open_now(id).is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect(message);
+}
+
 /// A real request reaches Calcifer while the preceding walk owns admission.
 /// Seed the preceding walk at its terminal boundary so the schedule needs no machine.
 async fn board_handoff(api: &Arc<Api>, client: &reqwest::Client, base: &str, stream: &str, events: &mut Events, buffered: &mut String, arrived: &Notify) {
@@ -177,7 +188,7 @@ async fn native_presence_fixture() {
                 .send().await.unwrap().json().await.unwrap();
             assert!(state["assets"].as_array().unwrap().is_empty());
             full = Some(state);
-            assert!(api.projects.open_now(id).is_none(), "GET's unleased project did not close");
+            wait_closed(&api, id, "GET's unleased project did not close").await;
         } else {
             full = None;
         }
@@ -215,7 +226,7 @@ async fn native_presence_fixture() {
     let capped: serde_json::Value = capped.json().await.unwrap();
     assert!(capped["held"].as_array().unwrap().is_empty());
     assert_eq!(capped["refused"].as_object().unwrap().len(), 64);
-    assert!(api.projects.open_now(&last).is_none(), "omitted ID kept a Reader");
+    wait_closed(&api, &last, "omitted ID kept a Reader").await;
     println!("{}", serde_json::json!({"bounded_attempts": 64, "omitted_id_not_held": true}));
     board_handoff(&api, &client, &base, stream, &mut events, &mut buffered, &arrived).await;
     if let Some(script) = std::env::var_os("COZY_PRESENCE_CLIENT_FIXTURE") {

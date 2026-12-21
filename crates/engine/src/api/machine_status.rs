@@ -120,8 +120,13 @@ fn watch_with(
                 return None;
             };
             let looked = look(&identity, &runs, &watching).await;
-            if identity.authority.keys.owns(&watching.actor.public_key) {
-                let (logs, seen) = (identity.logs.clone(), watching.machine_log_seen);
+            let log_read = identity
+                .authority
+                .keys
+                .owns(&watching.actor.public_key)
+                .then(|| (identity.logs.clone(), watching.machine_log_seen));
+            drop((identity, runs));
+            if let Some((logs, seen)) = log_read {
                 if let Ok((seen, read)) = tokio::task::spawn_blocking(move || machine_log(&logs, seen)).await {
                     watching.machine_log_seen = seen;
                     if let Some(read) = read {
@@ -129,7 +134,6 @@ fn watch_with(
                     }
                 }
             }
-            drop((identity, runs));
             match looked.map(|next| v1::StatusFrame { machine_log: watching.machine_log.clone(), ..next }) {
                 Ok(next) if watching.last.as_ref().is_some_and(|last| !changed(last, &next)) => {}
                 Ok(next) => {
