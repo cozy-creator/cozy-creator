@@ -357,11 +357,10 @@ impl LlmClientConfig {
         }
     }
 
-    /// Returns `true` when this configuration targets a multi-TE VRAM-aware LRU `cozy-llama`
-    /// daemon (where `cozy-llama` keeps warm TEs resident when VRAM headroom allows and evicts
-    /// oldest LRU entries automatically via `evict_lru_for_incoming` only when live free VRAM
-    /// cannot fit the incoming TE, rather than the client blindly demoting the previous TE on
-    /// every model switch).
+    /// Returns `true` when this configuration targets a multi-TE `cozy-llama` daemon, where a
+    /// model switch keeps the previous TE warm instead of demoting it. Under VRAM pressure the
+    /// client's pre-load relief demotes idle TEs before any idle DiT; the daemon never evicts on
+    /// its own reading of free VRAM.
     ///
     /// Explicit `shared_daemon_max_loaded == Some(1)` always enforces strict single-model
     /// residency (matching `cozy-llama --max-loaded 1`).
@@ -791,31 +790,6 @@ pub(crate) fn releasable_llm_vram_credit_bytes(
         (None, None) => 0,
     };
     current_gpu_vram.saturating_sub(512 * 1024 * 1024)
-}
-
-/// Compute conservative GPU VRAM bytes that a multi-TE VRAM-budgeted `cozy-llama` daemon will
-/// evict via its in-process LRU (`evict_lru_for_incoming`) before loading an incoming model of
-/// size `needed_llm_bytes` under `max_vram_budget`.
-///
-/// Returns `0` when the incoming model fits alongside `resident_llm_bytes` within the budget
-/// (e.g. `fibo-vlm` 5.2 GB + `fibo` TE 5.2 GB <= 40 GiB) or when no VRAM budget is active.
-/// When `resident_llm_bytes + needed_llm_bytes > budget` (e.g. 29 GiB `minimax-h3-image-pe` +
-/// 35 GiB `qwen3-vl-32b` TE > 40 GiB on a single 80 GiB H100), returns the guaranteed eviction
-/// floor `(resident + needed - budget).min(resident)` so pre-LLM VRAM relief does not needlessly
-/// demote a warm DiT on the same GPU.
-#[cfg(any(test, all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
-pub(crate) fn multi_te_expected_lru_eviction_credit(
-    resident_llm_bytes: u64,
-    needed_llm_bytes: u64,
-    max_vram_budget: Option<u64>,
-) -> u64 {
-    let Some(budget) = max_vram_budget.filter(|&b| b > 0) else {
-        return 0;
-    };
-    resident_llm_bytes
-        .saturating_add(needed_llm_bytes)
-        .saturating_sub(budget)
-        .min(resident_llm_bytes)
 }
 
 /// Derive the VRAM headroom requested from idle `varena` peers before spawning `cozy-llama` from
@@ -2669,9 +2643,9 @@ impl CozyLlamaClient<LocalStream> {
                 // `PinnedGgufHostCache` for fast ~2–3 s PCIe reload on PE<->TE swaps (`Command::Release`
                 // is reserved for full eviction/shutdown where pinned host weights should be dropped).
                 // When weight-tensor fingerprints match (e.g. identical Qwen3-VL-4B weights with
-                // different tokenizer/chat-template metadata) OR when multi-TE VRAM-budgeted LRU
-                // is active on a shared daemon, skip pre-demote so `cozy-llama` reuses or
-                // co-resides warm models cleanly under its own `--max-vram-bytes` LRU!
+                // different tokenizer/chat-template metadata) OR when multi-TE residency is active
+                // on a shared daemon, skip pre-demote: the old TE stays warm, and pre-load relief
+                // already demoted idle TEs if VRAM was short.
                 let multi_te_lru = config.is_multi_te_lru() && client.is_shared_daemon();
                 let mut demoted_old = false;
                 let demote_res = if !same_weights
@@ -3114,6 +3088,7 @@ pub(crate) struct PreLlmReliefStats {
     pub free_before_bytes: u64,
     pub free_after_bytes: u64,
     pub ephemera_freed_bytes: u64,
+    pub idle_tes_freed_bytes: u64,
     pub siblings_demoted: usize,
     pub incoming_vmm_freed_bytes: u64,
     pub device_idle_freed_bytes: u64,
@@ -3259,7 +3234,9 @@ pub(crate) fn relieve_host_ram_for_llm_load_with(
 /// `cozy-llama` is guaranteed to release when replacing a different loaded construction) is below
 /// `needed_llm_bytes`:
 /// 1. Trim incoming ephemera + registered ephemeral pools (`0` weight demotion).
-/// 2. Demote idle sibling GPU models to host RAM in LRU order (stopping early once sufficient).
+/// 2. Demote idle models to host RAM: first every idle `cozy-llama` text encoder (`demote_idle_tes`),
+///    then idle sibling GPU models in LRU order (stopping early once sufficient), so an idle TE
+///    never keeps its VRAM at the cost of an idle DiT.
 /// 3. Demote ONLY the exact remaining shortfall of the incoming construction's own VMM weight
 ///    pages to host RAM (`reclaim_own_vmm_weights_deficit`, preserving exact VA reservations,
 ///    host-RAM backing, early blocks, and captured CUDA graphs) — gated by
@@ -3277,6 +3254,7 @@ pub(crate) fn relieve_vram_for_llm_load_gated(
     will_release_llm_bytes: u64,
     query_free: impl Fn() -> Option<u64>,
     mut trim_ephemera: impl FnMut() -> u64,
+    mut demote_idle_tes: impl FnMut() -> u64,
     mut demote_idle_siblings: impl FnMut(&dyn Fn() -> bool) -> usize,
     allow_incoming_vmm_eviction: impl FnOnce(u64) -> bool,
     mut demote_incoming_vmm: impl FnMut(u64) -> u64,
@@ -3304,8 +3282,16 @@ pub(crate) fn relieve_vram_for_llm_load_gated(
         }
     }
 
-    // Tier 2: Idle sibling GPU models -> Host RAM (LRU, stopping as soon as headroom is met).
+    // Tier 2: Idle models -> Host RAM: idle TEs first, then idle siblings (LRU), stopping as soon
+    // as headroom is met.
     stats.tiers_executed = 2;
+    stats.idle_tes_freed_bytes = demote_idle_tes();
+    if let Some(f) = query_free() {
+        stats.free_after_bytes = f;
+        if has_enough(f) {
+            return stats;
+        }
+    }
     let should_stop = || query_free().is_some_and(has_enough);
     stats.siblings_demoted = demote_idle_siblings(&should_stop);
     let free_after_t2 = if let Some(f) = query_free() {
@@ -3365,6 +3351,7 @@ pub(crate) fn relieve_vram_for_llm_load_with(
         will_release_llm_bytes,
         query_free,
         trim_ephemera,
+        || 0,
         demote_idle_siblings,
         |_| true,
         demote_incoming_vmm,
@@ -4400,7 +4387,7 @@ impl SharedLlmClientCache {
         } else {
             1
         };
-        self.ensure_vram_for_llm_load_inner(guard.as_mut().as_ref(), config, has_visual_inputs);
+        self.ensure_vram_for_llm_load_inner(guard.as_mut().as_mut(), config, has_visual_inputs);
         f(guard.as_mut())
     }
 
@@ -4500,12 +4487,23 @@ impl SharedLlmClientCache {
     #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
     fn ensure_vram_for_llm_load_inner(
         &self,
-        cached_client: Option<&CozyLlamaClient>,
+        mut cached_client: Option<&mut CozyLlamaClient>,
         config: &LlmClientConfig,
         has_visual_inputs: bool,
     ) {
-        let (needs_load, will_release_old) = client_needs_gpu_load(cached_client, config);
-        let mmproj_loaded = cached_client.is_some_and(|c| c.mmproj_loaded);
+        let (needs_load, will_release_old) =
+            client_needs_gpu_load(cached_client.as_deref(), config);
+        // A TE the shared daemon still holds for another construction loads without new VRAM.
+        let needs_load = needs_load
+            && !config.model_snapshot.as_deref().is_some_and(|snap| {
+                self.has_loaded_text_encoder(
+                    snap,
+                    config.model_component.as_deref().unwrap_or(""),
+                    config.weights_fingerprint.as_deref(),
+                )
+            });
+        let cached_client_ref = cached_client.as_deref();
+        let mmproj_loaded = cached_client_ref.is_some_and(|c| c.mmproj_loaded);
         if !needs_load && !(has_visual_inputs && !mmproj_loaded) {
             return;
         }
@@ -4528,37 +4526,29 @@ impl SharedLlmClientCache {
             return;
         }
 
-        let llm_rpc_snap = cached_client
+        let llm_rpc_snap = cached_client_ref
             .and_then(CozyLlamaClient::last_memory_snapshot)
             .cloned()
             .or_else(|| self.last_memory_snapshot());
-        let llm_pid = cached_client
+        let llm_pid = cached_client_ref
             .and_then(CozyLlamaClient::daemon_pid)
             .unwrap_or_else(|| self.active_or_shared_pid());
         let llm_nvml = (llm_pid != 0)
             .then(|| varena::nvml_process_used_bytes(dev, llm_pid))
             .flatten();
-        let will_release_llm_bytes = if !needs_load {
-            0
-        } else if will_release_old {
+        // This client is the only eviction authority: a private child's old TE is credited because
+        // the switch demotes it right before `Load`; a shared daemon's idle TEs are demoted by the
+        // idle-TE tier below, before any idle DiT, and the daemon never evicts on its own.
+        let daemon_is_shared = cached_client_ref.is_none_or(CozyLlamaClient::is_shared_daemon);
+        let will_release_llm_bytes = if needs_load && will_release_old && !daemon_is_shared {
             releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml)
-        } else if config.is_multi_te_lru()
-            && cached_client.is_some_and(CozyLlamaClient::is_shared_daemon)
-        {
-            let resident_credit =
-                releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml);
-            let lru_vram_ceiling = config
-                .shared_daemon_max_vram_bytes
-                .filter(|&b| b > 0)
-                .or_else(|| (effective_vram > 0).then_some(effective_vram));
-            multi_te_expected_lru_eviction_credit(
-                resident_credit,
-                needed_llm_bytes,
-                lru_vram_ceiling,
-            )
         } else {
             0
         };
+        let resident_te_vram = llm_rpc_snap
+            .as_ref()
+            .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+            .unwrap_or(0);
 
         let cuda_reclaimer = crate::gpu_residency::CudaDeviceVramReclaimer::new(dev);
         let query_free = || cuda_reclaimer.query_free_bytes();
@@ -4606,6 +4596,30 @@ impl SharedLlmClientCache {
             || {
                 cuda_reclaimer
                     .reclaim_cuda_ephemera_for_llm_load(&incoming_engines, vram_host.as_ref())
+            },
+            || {
+                if !needs_load || !daemon_is_shared || resident_te_vram == 0 {
+                    return 0;
+                }
+                let snap = match cached_client.as_deref_mut() {
+                    Some(client) => match client.unload_to_ram_with_snapshot() {
+                        Ok(snap) => snap,
+                        Err(_) => return 0,
+                    },
+                    None => match Self::unload_detached_shared_daemon_with_snapshot(
+                        &self.shared_daemon,
+                        &format!("cuda:{dev}"),
+                    ) {
+                        (true, snap) => snap,
+                        (false, _) => return 0,
+                    },
+                };
+                let after = snap
+                    .as_ref()
+                    .and_then(LlmMemorySnapshot::authoritative_vram_bytes)
+                    .unwrap_or(0);
+                self.record_memory_snapshot(snap);
+                resident_te_vram.saturating_sub(after)
             },
             |should_stop| match vram_host {
                 Some(ref host) => host.demote_idle_siblings_until(dev, should_stop),
@@ -4726,6 +4740,7 @@ impl SharedLlmClientCache {
                 free_after_mib = stats.free_after_bytes >> 20,
                 tiers_executed = stats.tiers_executed,
                 ephemera_freed_mib = stats.ephemera_freed_bytes >> 20,
+                idle_tes_freed_mib = stats.idle_tes_freed_bytes >> 20,
                 siblings_demoted = stats.siblings_demoted,
                 incoming_vmm_freed_mib = stats.incoming_vmm_freed_bytes >> 20,
                 device_idle_freed_mib = stats.device_idle_freed_bytes >> 20,
@@ -4737,7 +4752,7 @@ impl SharedLlmClientCache {
     #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
     fn ensure_vram_for_llm_load_inner(
         &self,
-        _cached_client: Option<&CozyLlamaClient>,
+        _cached_client: Option<&mut CozyLlamaClient>,
         _config: &LlmClientConfig,
         _has_visual_inputs: bool,
     ) {
@@ -7948,9 +7963,8 @@ fn wait_for_previous_daemon(endpoint: &Path, device: Option<i32>) -> io::Result<
 /// Build CLI arguments for spawning a shared per-GPU `cozy-llama --multi-client` daemon.
 ///
 /// Passes `--max-loaded 8` (`MULTI_TE_DEFAULT_MAX_LOADED`) by default so warm text encoders stay
-/// resident across unrelated switches whenever live VRAM headroom allows (`cozy-llama`'s
-/// `evict_lru_for_incoming` automatically evicts oldest LRU weights whenever live free VRAM is
-/// below the incoming model, and explicit DiT VRAM relief hooks still reclaim idle TEs on demand).
+/// resident across unrelated switches; under VRAM pressure the client demotes idle TEs (pre-LLM
+/// relief and the DiT relief hooks).
 /// Explicit `config.shared_daemon_max_loaded` (including `Some(1)`) is always honored verbatim.
 ///
 /// Intentionally does NOT bake a transient per-session `config.gpu_memory_limit` into CLI
@@ -9783,6 +9797,7 @@ mod tests {
             0,
             || Some(live_free.load(Ordering::Acquire)),
             || 0,
+            || 0,
             |_| 0,
             |_| true,
             |shortfall| {
@@ -9811,6 +9826,7 @@ mod tests {
             3 * gib,
             || Some(live_free_credit.load(Ordering::Acquire)),
             || 0,
+            || 0,
             |_| 0,
             |_| true,
             |shortfall| {
@@ -9831,6 +9847,7 @@ mod tests {
             12 * gib,
             0,
             || Some(live_free_fb.load(Ordering::Acquire)),
+            || 0,
             || 0,
             |_| 0,
             |_| true,
@@ -9880,6 +9897,7 @@ mod tests {
             0,
             || Some(free_5090),
             || 0,
+            || 0,
             |_| 0,
             |eff| should_demote_incoming_vmm_for_llm(eff, needed_5090, incoming_5090, false),
             |_| panic!("Tier 3 must NOT evict unpinned incoming DiT on low-RAM 30 GiB 5090 pod"),
@@ -9906,6 +9924,7 @@ mod tests {
             needed_h100,
             0,
             || Some(free_h100.load(Ordering::Acquire)),
+            || 0,
             || 0,
             |_| 0,
             |eff| should_demote_incoming_vmm_for_llm(eff, needed_h100, incoming_h100, true),
@@ -9936,6 +9955,7 @@ mod tests {
             needed_5090,
             0,
             || Some(free_crit.load(Ordering::Acquire)),
+            || 0,
             || 0,
             |_| 0,
             |eff| should_demote_incoming_vmm_for_llm(eff, needed_5090, incoming_5090, false),
@@ -9969,6 +9989,7 @@ mod tests {
             needed_h100,
             0,
             || Some(free_h100_inv2.load(Ordering::Acquire)),
+            || 0,
             || 0,
             |_| 0,
             |eff| should_demote_incoming_vmm_for_llm(eff, needed_h100, 0, false),
@@ -10020,7 +10041,7 @@ mod tests {
         let gate = |eff| should_demote_incoming_vmm_for_llm_request(eff, needed_llm, resident_h3_vmm, false, false, Some(avail_ram.load(Ordering::Acquire)));
         assert!(gate(free_vram.load(Ordering::Acquire)));
         let stats = relieve_vram_for_llm_load_gated(
-            needed_llm, 0, || Some(free_vram.load(Ordering::Acquire)), || 0, |_| 0, gate,
+            needed_llm, 0, || Some(free_vram.load(Ordering::Acquire)), || 0, || 0, |_| 0, gate,
             |shortfall| {
                 assert!(!should_capture_vmm_to_host_during_pre_llm_relief(false, shortfall, required_host_ram_for_llm_load_bytes(needed_llm, needed_llm), Some(avail_ram.load(Ordering::Acquire))));
                 let evict = shortfall.min(resident_h3_vmm);
@@ -10126,29 +10147,6 @@ mod tests {
         // `will_release_old == false` always returns 0.
         assert_eq!(
             releasable_llm_vram_credit_bytes(false, 0, Some(&partial_snap), Some(12 * gib)),
-            0
-        );
-
-        // Multi-TE LRU expected eviction credit:
-        // - Fits within budget (fibo-vlm 5.2 GiB + fibo TE 5.2 GiB <= 40 GiB) -> 0 credit.
-        assert_eq!(
-            multi_te_expected_lru_eviction_credit(5 * gib, 6 * gib, Some(40 * gib)),
-            0
-        );
-        // - Overflows budget (29 GiB H3-PE + 35 GiB Qwen3-VL-32B TE > 40 GiB) -> credits 24 GiB.
-        assert_eq!(
-            multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, Some(40 * gib)),
-            24 * gib
-        );
-        // - Never exceeds resident bytes even if incoming alone > budget.
-        assert_eq!(
-            multi_te_expected_lru_eviction_credit(10 * gib, 45 * gib, Some(40 * gib)),
-            10 * gib
-        );
-        // - Unbounded (`None` or `Some(0)`) returns 0.
-        assert_eq!(multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, None), 0);
-        assert_eq!(
-            multi_te_expected_lru_eviction_credit(29 * gib, 35 * gib, Some(0)),
             0
         );
 
@@ -10902,5 +10900,58 @@ mod tests {
         };
         assert_eq!(unloaded.authoritative_vram_bytes(), Some(0));
         assert_eq!(unloaded.verified_unloaded(512 * mib), Some(true));
+    }
+
+    #[test]
+    fn pre_llm_relief_demotes_idle_tes_before_idle_dits() {
+        let gib = 1024u64 * 1024 * 1024;
+        let free = AtomicU64::new(4 * gib);
+        let order = Mutex::new(Vec::new());
+        let demote_te = |freed: u64| {
+            order.lock().unwrap().push("te");
+            free.fetch_add(freed, Ordering::AcqRel);
+            freed
+        };
+        let demote_dit = |should_stop: &dyn Fn() -> bool| {
+            order.lock().unwrap().push("dit");
+            free.fetch_add(12 * gib, Ordering::AcqRel);
+            assert!(should_stop());
+            1
+        };
+
+        // 24 GiB card: an idle 12 GiB DiT of another model and idle TE A (8 GiB) are resident,
+        // 4 GiB is free and TE B needs 8 GiB. Demoting A makes room, so the DiT stays warm.
+        let stats = relieve_vram_for_llm_load_gated(
+            8 * gib,
+            0,
+            || Some(free.load(Ordering::Acquire)),
+            || 0,
+            || demote_te(8 * gib),
+            demote_dit,
+            |_| true,
+            |_| panic!("the incoming DiT's own weights must stay resident"),
+            |_| panic!("no device-wide sweep is needed"),
+        );
+        assert_eq!(*order.lock().unwrap(), ["te"]);
+        assert_eq!(stats.tiers_executed, 2);
+        assert_eq!(stats.idle_tes_freed_bytes, 8 * gib);
+        assert_eq!(stats.siblings_demoted, 0);
+
+        // Idle TEs that cannot cover the shortfall go first; idle DiTs only follow them.
+        free.store(gib, Ordering::Release);
+        order.lock().unwrap().clear();
+        let stats = relieve_vram_for_llm_load_gated(
+            8 * gib,
+            0,
+            || Some(free.load(Ordering::Acquire)),
+            || 0,
+            || demote_te(4 * gib),
+            demote_dit,
+            |_| true,
+            |_| panic!("the incoming DiT's own weights must stay resident"),
+            |_| panic!("no device-wide sweep is needed"),
+        );
+        assert_eq!(*order.lock().unwrap(), ["te", "dit"]);
+        assert_eq!(stats.siblings_demoted, 1);
     }
 }

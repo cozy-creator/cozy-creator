@@ -1610,9 +1610,9 @@ impl ExecutorServer {
     /// 2. Enforces `--max-vram-bytes <BYTES>` VRAM budget when set (`> 0`), evicting oldest LRU
     ///    models until `sum(resident) + incoming_bytes <= max_vram_bytes` (preserving at least the
     ///    incoming model if it alone exceeds budget).
-    /// 3. Evicts idle LRU models while live free GPU VRAM (`initial_available_vram_bytes`, when
-    ///    available) is below `incoming_bytes`, preventing silent partial CPU layer offload when an
-    ///    idle warm TE occupies needed VRAM.
+    ///
+    /// Only these configured caps evict here. Live free VRAM is the client's call: its pre-load
+    /// relief demotes idle TEs (`Map(Ram)`) before idle DiTs, so the daemon never second-guesses it.
     fn evict_lru_for_incoming(&mut self, incoming_bytes: u64) -> Vec<String> {
         #[cfg(feature = "llama")]
         self.shrink_resident_contexts_on_pressure();
@@ -1640,22 +1640,6 @@ impl ExecutorServer {
             }
         }
         if !evicted.is_empty() {
-            self.reclaim_varena_idle();
-        }
-        while !self.resident_weights.is_empty() {
-            let Some(avail) = crate::engine::initial_available_vram_bytes(
-                Some(self.allocator.as_ref()),
-                self.engine_config.main_gpu,
-            ) else {
-                break;
-            };
-            if avail >= incoming_bytes {
-                break;
-            }
-            let Some((fp, _)) = self.evict_one_lru_weight("live_free_vram") else {
-                break;
-            };
-            evicted.push(fp);
             self.reclaim_varena_idle();
         }
         evicted
@@ -9468,7 +9452,7 @@ mod tests {
 
     #[cfg(not(feature = "llama"))]
     #[test]
-    fn incoming_gpu_vram_estimate_live_free_eviction_and_lazy_mmproj_accounting() {
+    fn incoming_gpu_vram_estimate_client_owned_eviction_and_lazy_mmproj_accounting() {
         use executor_api::Binding;
         const GIB: u64 = 1024 * 1024 * 1024;
         const MIB: u64 = 1024 * 1024;
@@ -9488,10 +9472,9 @@ mod tests {
             "incoming GPU VRAM estimate must include KV cache and compute scratch reserve"
         );
 
-        // 2. Live free VRAM eviction: allocator has a 24 MiB hard cap with 16 MiB already in use
-        //    (`avail == 8 MiB`). Even when `max_vram_bytes` is 64 MiB (well above sum=16 MiB),
-        //    loading incoming B (10 MiB > 8 MiB live free) evicts idle warm A so `plan_n_gpu_layers`
-        //    doesn't silently spill layers to CPU!
+        // 2. The daemon follows the client's eviction decisions: with a 24 MiB hard cap and 16 MiB
+        //    already in use (`avail == 8 MiB`), loading incoming B (10 MiB) inside the 64 MiB
+        //    `max_vram_bytes` budget keeps idle warm A. Making room is the client's pre-load relief.
         let bridge = AllocatorBridge::new(Arc::new(AccountingBackend::new()), Some(24 * MIB));
         let held_ptr = bridge
             .alloc(0, (16 * MIB) as usize)
@@ -9537,8 +9520,8 @@ mod tests {
         );
         assert_eq!(
             server.loaded_constructions_lru(),
-            vec!["live-b"],
-            "idle warm model live-a must be evicted when live free VRAM (8 MiB) < incoming (10 MiB)"
+            vec!["live-a", "live-b"],
+            "the daemon must not evict idle live-a on its own reading of live free VRAM"
         );
         assert!(bridge.free(0, held_ptr, (16 * MIB) as usize));
 
