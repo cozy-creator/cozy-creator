@@ -47,23 +47,28 @@ const KOHYA: [&str; 2] = ["lora_unet_", "lora_te"];
 /// `.lora_B.weight`, its `dora_scale` `<m>.lora_magnitude_vector`, PEFT's adapter name goes
 /// (`<m>.lora_A.default.weight`), and so does `base_model.model.`.
 pub(crate) fn peft_key(key: &str) -> Option<String> {
+    peft_parts(key).map(|(module, suffix, _)| format!("{module}{suffix}"))
+}
+
+/// The module, canonical suffix and any explicit adapter name. Keep the name until
+/// normalization has verified that one projection's factors belong together.
+fn peft_parts(key: &str) -> Option<(&str, &'static str, Option<&str>)> {
     let key = key.strip_prefix(PEFT_PREFIX).unwrap_or(key);
     if let Some(m) = key.strip_suffix(ALPHA) {
-        return Some(format!("{m}{ALPHA}"));
-    }
-    let named = key.strip_suffix(".weight").and_then(|k| k.rsplit_once('.')).map(|(m, _)| m);
-    if let Some(m) = [key, named.unwrap_or("")].into_iter().find_map(|k| k.strip_suffix(MAGNITUDE).or_else(|| k.strip_suffix(".dora_scale"))) {
-        return Some(format!("{m}{MAGNITUDE}"));
+        return Some((m, ALPHA, None));
     }
     let weight = key.strip_suffix(".weight");
-    for (from, to) in [(".lora_down", A), (".lora_up", B), (".lora_A", A), (".lora_B", B)] {
-        if let Some(m) = weight.unwrap_or(key).strip_suffix(from) {
-            return Some(format!("{m}{to}"));
+    let named = weight.and_then(|k| k.rsplit_once('.')).filter(|(_, name)| !name.is_empty());
+    for (from, to) in [
+        (MAGNITUDE, MAGNITUDE), (".dora_scale", MAGNITUDE),
+        (".lora_down", A), (".lora_up", B), (".lora_A", A), (".lora_B", B),
+    ] {
+        let bare = if to == MAGNITUDE { key } else { weight.unwrap_or(key) };
+        if let Some(m) = bare.strip_suffix(from) {
+            return Some((m, to, None));
         }
-        // PEFT's adapter name: `<m>.lora_A.<name>.weight`.
-        let named = weight.and_then(|w| w.rsplit_once('.'));
-        if let Some(m) = named.and_then(|(m, name)| m.strip_suffix(from).filter(|_| !name.is_empty())) {
-            return Some(format!("{m}{to}"));
+        if let Some((m, name)) = named.and_then(|(stem, name)| stem.strip_suffix(from).map(|m| (m, name))) {
+            return Some((m, to, Some(name)));
         }
     }
     None
@@ -237,26 +242,42 @@ pub(crate) fn normalize(
             .cloned()
             .collect();
         let mut seen = BTreeSet::new();
+        let mut adapter_names = BTreeMap::new();
         let (mut modules, mut kept, mut magnitudes, mut strays) = (BTreeMap::new(), BTreeSet::new(), BTreeSet::new(), vec![]);
         for i in &mine {
             let p = &mut planned[*i];
             if carries.iter().any(|m| within(&p.key, m)) {
                 continue;
             }
-            match peft_key(&p.key) {
-                Some(key) => p.key = key,
-                None if source.as_ref().and_then(|config| saved_key(&p.key, config)).is_some() => {
-                    p.key = saved_key(&p.key, source.as_ref().expect("checked")).expect("checked");
-                }
-                None if !tabled.contains_key(component) => strays.push(p.key.clone()),
-                None => {}
+            let factor = peft_parts(&p.key);
+            let key = match factor {
+                Some((module, suffix, _)) => format!("{module}{suffix}"),
+                None => match source.as_ref().and_then(|config| saved_key(&p.key, config)) {
+                    Some(key) => key,
+                    None => {
+                        if !tabled.contains_key(component) {
+                            strays.push(p.key.clone());
+                        }
+                        p.key.clone()
+                    }
+                },
+            };
+            if !seen.insert(key.clone()) {
+                return refuse(Code::DUPLICATE_KEY, format!("{component}: two LoRA keys are {key}"));
             }
+            if let Some((module, _, Some(name))) = factor {
+                let first = adapter_names.entry(module.to_owned()).or_insert_with(|| name.to_owned());
+                if first.as_str() != name {
+                    return refuse(
+                        Code::ADAPTER_TARGET_UNSUPPORTED,
+                        format!("{component}/{module}: LoRA factors name different adapters {first:?} and {name:?}"),
+                    );
+                }
+            }
+            p.key = key;
             if let Some(m) = p.key.strip_suffix(MAGNITUDE).map(str::to_owned) {
                 magnitude(component, p)?;
                 magnitudes.insert(m);
-            }
-            if !seen.insert(p.key.clone()) {
-                return refuse(Code::DUPLICATE_KEY, format!("{component}: two LoRA keys are {}", p.key));
             }
             if let Some(m) = p.key.strip_suffix(A) {
                 modules.entry(m.to_owned()).or_insert(Module { rank: 0, b: *i }).rank =

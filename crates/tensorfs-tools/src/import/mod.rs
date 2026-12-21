@@ -1245,6 +1245,7 @@ mod tests {
 
     #[derive(Default)]
     struct Collected {
+        keys: Vec<String>,
         bytes: Vec<u8>,
         committed: bool,
         layout: Option<Layout>,
@@ -1259,12 +1260,13 @@ mod tests {
         fn put(
             &mut self,
             _: &str,
-            _: &str,
+            key: &str,
             _: &Dtype,
             _: &[u64],
             _: Option<&Encoding>,
             parts: Vec<Part>,
         ) -> Result<()> {
+            self.keys.push(key.to_owned());
             for part in parts {
                 part.data.read_to_end(&mut self.bytes).unwrap();
             }
@@ -1294,6 +1296,85 @@ mod tests {
             sources: &[path.display().to_string()], converter: Some(AS_IS), source_variant: None,
             trained_on: None, access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
         }, sink)
+    }
+
+    fn peft_import(keys: &[&str], sink: &mut Collected) -> Result<super::Imported> {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut file = std::fs::File::create(dir.path().join("adapter_model.safetensors")).unwrap();
+        let mut header = serde_json::Map::new();
+        let mut payload = Vec::new();
+        for (i, key) in keys.iter().enumerate() {
+            let begin = payload.len();
+            payload.extend_from_slice(&(i as f32 + 1.0).to_le_bytes());
+            let shape = if key.contains("magnitude") { vec![1] } else { vec![1, 1] };
+            header.insert(format!("base_model.model.{key}"), serde_json::json!({
+                "dtype":"F32", "shape": shape, "data_offsets": [begin, payload.len()]
+            }));
+        }
+        let header = serde_json::to_vec(&header).unwrap();
+        file.write_all(&(header.len() as u64).to_le_bytes()).unwrap();
+        file.write_all(&header).unwrap();
+        file.write_all(&payload).unwrap();
+        drop(file);
+        std::fs::write(
+            dir.path().join("adapter_config.json"),
+            br#"{"peft_type":"LORA","r":1,"lora_alpha":2}"#,
+        ).unwrap();
+        convert(&Request {
+            sources: &[dir.path().display().to_string()], converter: None, source_variant: None,
+            trained_on: None, access: &Access::default(), tmp: tmp.path(), progress: &|_, _, _| {}, stop: None,
+        }, sink)
+    }
+
+    #[test]
+    fn peft_import_never_cross_pairs_distinct_named_adapters() {
+        let mut valid = Collected::default();
+        peft_import(&["proj.lora_A.red.weight", "proj.lora_B.red.weight"], &mut valid).unwrap();
+        assert!(valid.committed);
+        assert_eq!(valid.keys, ["proj.lora_A.weight", "proj.lora_B.weight"]);
+        assert_eq!(valid.bytes, [1f32.to_le_bytes(), 2f32.to_le_bytes()].concat());
+
+        let mut mixed = Collected::default();
+        let err = peft_import(&["proj.lora_A.red.weight", "proj.lora_B.blue.weight"], &mut mixed)
+            .expect_err("red A and blue B cannot describe one adapter");
+        assert_eq!(err.code, Code::ADAPTER_TARGET_UNSUPPORTED);
+        for word in ["proj", "red", "blue"] {
+            assert!(err.detail.contains(word), "{}", err.detail);
+        }
+        assert!(mixed.layout.is_none() && mixed.keys.is_empty() && !mixed.committed);
+    }
+
+    #[test]
+    fn peft_import_preserves_per_module_names_and_unnamed_factors() {
+        let mut sink = Collected::default();
+        peft_import(&[
+            "q.lora_A.red.weight", "q.lora_B.red.weight",
+            "k.lora_A.blue.weight", "k.lora_B.blue.weight",
+            "v.lora_A.default.weight", "v.lora_B.weight",
+        ], &mut sink).unwrap();
+        sink.keys.sort();
+        assert_eq!(sink.keys, [
+            "k.lora_A.weight", "k.lora_B.weight", "q.lora_A.weight",
+            "q.lora_B.weight", "v.lora_A.weight", "v.lora_B.weight",
+        ]);
+        assert!(sink.committed);
+    }
+
+    #[test]
+    fn peft_import_checks_named_dora_magnitudes_and_still_refuses_duplicate_roles() {
+        let mut sink = Collected::default();
+        let err = peft_import(&[
+            "x.lora_A.red.weight", "x.lora_B.red.weight", "x.lora_magnitude_vector.blue.weight",
+        ], &mut sink).unwrap_err();
+        assert_eq!(err.code, Code::ADAPTER_TARGET_UNSUPPORTED);
+        assert!(!sink.committed);
+
+        let err = peft_import(&[
+            "x.lora_A.red.weight", "x.lora_A.blue.weight", "x.lora_B.red.weight",
+        ], &mut sink).unwrap_err();
+        assert_eq!(err.code, Code::DUPLICATE_KEY);
+        assert!(!sink.committed);
     }
 
     #[test]
