@@ -916,6 +916,15 @@ pub fn eval_cache_key(
     )
 }
 
+/// Preserve existing keys for reference-free runs. A role change can change
+/// the bytes sent to the model even when every reference digest is identical.
+pub(crate) fn with_edit_roles(key: String, roles: &[bool]) -> Result<String> {
+    if roles.is_empty() {
+        return Ok(key);
+    }
+    canonical_prefixed_key("cozy", &json!({"render": key, "edit_roles": roles}))
+}
+
 fn canonical_prefixed_key(prefix: &str, payload: &Value) -> Result<String> {
     let bytes = serde_json_canonicalizer::to_vec(payload)?;
     let full = hex::encode(Sha256::digest(&bytes));

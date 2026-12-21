@@ -571,11 +571,18 @@ impl CozyRunner {
             case.height,
         )?;
 
+        let roles = if kernel_setting_norm.is_some() && !case.media_kind.eq_ignore_ascii_case("video") {
+            case.edit_roles()
+        } else {
+            Vec::new()
+        };
+        let cache_key = super::cache::with_edit_roles(cache_key, &roles)?;
         let expected_steps = model.default_steps;
         if !self.cfg.refresh
             && !self.cfg.verify_plan
             && let Some(hit) = cache.get_record("cozy", &cache_key)?
             && hit.status == "ok"
+            && (roles.is_empty() || hit.metadata.get("edit_roles") == Some(&json!(roles)))
             // Require cached records for models with a declared step schedule to carry a
             // matching observed receipt step count rather than trusting requested steps (#5077).
             && cached_metadata_matches_expected_steps(&hit.metadata, expected_steps)
@@ -586,6 +593,9 @@ impl CozyRunner {
         let now = Timestamp::now().to_string();
         if self.cfg.dry_run {
             let mut metadata = BTreeMap::new();
+            if !roles.is_empty() {
+                metadata.insert("edit_roles".into(), json!(roles));
+            }
             if let Some(ref lane) = requested_lane {
                 metadata.insert("requested_lane".to_owned(), Value::String(lane.clone()));
             }
@@ -900,6 +910,9 @@ impl CozyRunner {
             "ok".to_owned()
         };
         let mut metadata = BTreeMap::new();
+        if !roles.is_empty() {
+            metadata.insert("edit_roles".into(), json!(roles));
+        }
         if let Some(steps) = observed_steps {
             metadata.insert("observed_steps".into(), json!(steps));
         }
@@ -926,7 +939,7 @@ impl CozyRunner {
         }
 
         let final_cache_key = if last_lane != requested_lane {
-            cozy_kernel_cache_key(
+            let effective = cozy_kernel_cache_key(
                 &self.cfg.cozy_version,
                 last_worker_sha.as_deref(),
                 &model.id,
@@ -942,7 +955,8 @@ impl CozyRunner {
                 last_steps,
                 last_width,
                 last_height,
-            )?
+            )?;
+            super::cache::with_edit_roles(effective, &roles)?
         } else {
             cache_key
         };
@@ -1253,16 +1267,11 @@ pub(crate) fn build_cozy_bench_payload(
             .enumerate()
             .map(|(idx, _)| {
                 let name = format!("ref{}", idx + 1);
-                let is_edit = case
-                    .ref_roles
-                    .get(idx)
-                    .is_some_and(|r| r.eq_ignore_ascii_case("edit"))
-                    || (idx == 0 && case.category.eq_ignore_ascii_case("edit"));
                 json!({
                     "key": name,
                     "type": "image",
                     "file": name,
-                    "role": if is_edit { "edit" } else { "reference" },
+                    "role": if case.is_edit_reference(idx) { "edit" } else { "reference" },
                 })
             })
             .collect();

@@ -434,6 +434,16 @@ fn default_seed() -> u64 {
 }
 
 impl PromptCase {
+    /// The runner and the image copy guard must agree on which inputs require an edit.
+    pub(crate) fn is_edit_reference(&self, index: usize) -> bool {
+        (index == 0 && self.category.eq_ignore_ascii_case("edit"))
+            || self.ref_roles.get(index).is_some_and(|role| role.eq_ignore_ascii_case("edit"))
+    }
+
+    pub(crate) fn edit_roles(&self) -> Vec<bool> {
+        (0..self.ref_paths.len()).map(|i| self.is_edit_reference(i)).collect()
+    }
+
     /// Map this case's category/media kind to the canonical [`EvalTrack`] used by `cozy-eval`.
     pub fn eval_track(&self) -> EvalTrack {
         if self.media_kind.eq_ignore_ascii_case("video")
@@ -1671,10 +1681,14 @@ pub struct KernelRefComparison {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ocr_fuzzy_delta: Option<f64>,
     /// `true` if this is an exact kernel (`is_lossy == false`) whose SSIM vs `cudnn9` fell
-    /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`).
+    /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`), or whose output is invalid where the
+    /// reference's is valid.
     #[serde(default)]
     pub exact_drift_flagged: bool,
-    /// Missing inputs keep diagnostics visible without implying qualification.
+    /// The candidate is blank, copies its input, or lost a face the reference kept.
+    #[serde(default)]
+    pub candidate_invalid: bool,
+    /// Missing evidence or invalid outputs keep diagnostics visible without implying qualification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
     /// Comparable lossy pair with structural and semantic evidence.
@@ -1739,7 +1753,10 @@ pub struct BenchEvalScore {
     /// Raw extracted OCR text.
     #[serde(default)]
     pub ocr_text: Option<String>,
-    /// Whether the VLM judge detected verbatim-copy / ignored-edit collapse.
+    /// Direct pixel equality for a case requiring an edit or scene change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verbatim_input_copy: bool,
+    /// A copy detected by pixel equality or suspected by the optional VLM.
     #[serde(default)]
     pub copy_paste_detected: Option<bool>,
     /// Failure flags raised by `cozy-eval` (e.g. `"degenerate_signal"`, `"copy_paste_detected"`).
@@ -1933,6 +1950,7 @@ impl CacheRecord {
             && self.prompt_sent == r.prompt_sent
             && self.prompt_original == r.prompt_original
             && self.ref_sha256s == r.ref_sha256s
+            && self.metadata.get("edit_roles") == r.metadata.get("edit_roles")
             && self.ref_paths.len() == self.ref_sha256s.len()
             && r.ref_paths.len() == r.ref_sha256s.len()
             && self
