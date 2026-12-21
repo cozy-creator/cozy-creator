@@ -43,30 +43,8 @@ const fn with_conversion<const N: usize>(
     result
 }
 
-// Preserve public order across the migration. Within each runtime the generator sorts by
-// module name, independently of directory enumeration and workspace member order.
-const fn ordered<const N: usize>(specs: [&'static ModelSpec; N]) -> [&'static ModelSpec; N] {
-    let mut result = specs;
-    let (mut next, mut i) = (0, 0);
-    while i < N {
-        if matches!(specs[i].runtime, RuntimeKind::Strassen) {
-            result[next] = specs[i];
-            next += 1;
-        }
-        i += 1;
-    }
-    i = 0;
-    while i < N {
-        if matches!(specs[i].runtime, RuntimeKind::NativeLlm) {
-            result[next] = specs[i];
-            next += 1;
-        }
-        i += 1;
-    }
-    result
-}
-
-include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
+pub mod models;
+pub use models::CATALOG;
 
 /// Alias for [`CATALOG`] containing every built-in [`ModelSpec`].
 pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
@@ -214,6 +192,7 @@ mod tests {
         assert_eq!(input.megapixels, 4);
         assert!(input.turbo);
         assert_eq!(spec.id, "_/flux.3-klein");
+        assert_eq!(spec.entrypoints[3].name, "quantize");
         assert_eq!(spec.release, "0.13.2");
         assert_eq!(spec.parallel_degrees, [1]);
         let canvas = spec.canvas.unwrap();

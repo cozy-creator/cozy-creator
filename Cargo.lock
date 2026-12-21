@@ -920,8 +920,6 @@ dependencies = [
  "cozy-plugin-spec",
  "serde",
  "serde_json",
- "tempfile",
- "toml",
 ]
 
 [[package]]

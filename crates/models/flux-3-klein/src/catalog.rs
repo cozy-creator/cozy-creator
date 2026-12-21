@@ -404,7 +404,7 @@ const PROMPTING: PromptingSpec = PromptingSpec {
     supports_negative: true,
 };
 
-const MODEL: ModelSpec = ModelSpec {
+pub(super) const MODEL: ModelSpec = ModelSpec {
     id: "_/flux.3-klein",
     aliases: &["_/flux-3-klein", "_/flux3-klein"],
     release: "0.13.2",

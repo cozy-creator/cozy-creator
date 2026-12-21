@@ -1,10 +1,15 @@
-//! First-party conversion definitions for the flux_3_klein package.
+//! Assemble the public Klein package without linking the model implementation.
+#[path = "../../../models/flux-3-klein/src/catalog.rs"]
+mod inference;
+
+pub use inference::*;
+use inference::MODEL;
 
 use cozy_plugin_spec::{EntrypointSpec, OutputKind, QuantizePlanSpec, RecipeSpec, SlotKind, SlotSpec, WeightsOutputSpec, entrypoint_spec};
 use crate::shared::{MODEL_RESULT_JSON, QuantizeInput};
 
 // Preserve the published function order between image and upscale.
-pub(super) const POSITION: usize = 3;
+const POSITION: usize = 3;
 
 const fn output(output_id: &'static str) -> WeightsOutputSpec {
     WeightsOutputSpec {
@@ -53,7 +58,7 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
     output("w4a8"),
 ];
 
-pub(super) const QUANTIZE: EntrypointSpec = entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
+const QUANTIZE: EntrypointSpec = entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
     .with_slots(QUANTIZE_SLOTS)
     .with_module("cozy_runtime.derive.recipes")
     .with_export("quantize_calibrated")
@@ -61,7 +66,7 @@ pub(super) const QUANTIZE: EntrypointSpec = entrypoint_spec::<QuantizeInput>(Out
     .with_result_json(MODEL_RESULT_JSON)
     .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS);
 
-pub(super) const RECIPES: &[RecipeSpec] = &[
+const RECIPES: &[RecipeSpec] = &[
     RecipeSpec {
         name: "drafter_head",
         lane: "bf16",
@@ -269,3 +274,11 @@ pub(super) const RECIPES: &[RecipeSpec] = &[
         },
     },
 ];
+
+pub const SPEC: crate::ModelSpec = crate::ModelSpec {
+    entrypoints: &crate::with_conversion::<{ MODEL.entrypoints.len() + 1 }>(
+        MODEL.entrypoints, POSITION, QUANTIZE,
+    ),
+    recipes: RECIPES,
+    ..MODEL
+};
