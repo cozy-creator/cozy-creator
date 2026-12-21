@@ -217,7 +217,35 @@ dtype, as `decode=True`. `asset(name)` returns `Vec<u8>`.
 `read_into(key, &mut out, &ReadInto { role, decode, offset })` fills `out` from byte
 `offset`, as Python's `read_into`. A plain tensor gives its data. A `role` selects that stored
 part, and `decode: true` an encoded tensor's logical bytes. An encoded tensor with neither
-returns `Invalid` naming its roles; a role with `decode` is also `Invalid`.
+returns `Invalid` naming its roles. A role with `decode` is also `Invalid`.
+
+Decoded offsets and lengths count logical bytes and can cross element or row boundaries.
+A range past the logical end returns `Kind::Invalid`. An empty range up to and including
+the end succeeds without reading any parts. For a nonempty partial read, TensorFS asks the
+codec for the smallest enclosing range of first-axis rows. This includes complete
+row tiles and shared parts such as a codebook. For a stack of shape `[M, H, W]`,
+one first-axis row spans an entire `H × W` matrix.
+Remote transfers can still include whole chunks containing the selected bytes.
+
+If a scheme or layout declares no legal row cuts, a nonempty partial decoded read returns
+`Kind::Unsupported` before fetching parts. For example, row-major NVFP4 supports partial
+reads while the cuBLAS-padded NVFP4 layout currently requires an explicit whole read.
+The following reads five bytes starting at logical byte 11 of a row-sliceable tensor.
+
+```rust
+use tensorfs::ReadInto;
+
+let mut bytes = [0u8; 5];
+component.read_into("weight", &mut bytes, &ReadInto {
+    offset: 11,
+    decode: true,
+    ..Default::default()
+})?;
+```
+
+To explicitly decode the entire tensor for any supported decoder, call
+`component.read_decoded("weight")?` or pass a full-sized buffer with offset
+zero and `decode: true` to `read_into`. Both require memory for the whole decode.
 
 These direct configuration, file and tensor reads are the normal cozytensors integration
 path. The I/O calls return `Result`.
