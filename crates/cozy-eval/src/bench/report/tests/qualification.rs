@@ -201,3 +201,91 @@ fn ev027_native_input_keys_track_content_in_place() {
     fs::write(&path, b"other").unwrap();
     assert_ne!(first, tag());
 }
+
+#[test]
+fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
+    let mut verdicts = Vec::new();
+    for (reference, candidate) in [
+        ("edit", "edit"),
+        ("copy", "copy"),
+        ("blank", "blank"),
+        ("edit", "copy"),
+        ("copy", "edit"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+        let version = "0.30.0-rc.2";
+        let original = make_test_png(17);
+        let (input_sha, input_path) = cache.put_blob_bytes(&original, "png").unwrap();
+        let case: PromptCase = serde_json::from_value(json!({
+            "id":"case", "title":"local edit", "category":"edit",
+            "prompt":"Lighten the corner.", "ref_paths":[input_path],
+        }))
+        .unwrap();
+        let (_, _, mut pixels) = decode_image_file_rgb(&cache.blob_abs_path(&input_path)).unwrap();
+        // Small genuine change. Both sides of the copy-vs-edit pair should clear the SSIM floor.
+        pixels[0..3].fill(32);
+        let edited = strassen_media::encode_png_rgb(&pixels, 32, 32).unwrap();
+        let blank = strassen_media::encode_png_rgb(&[0; 32 * 32 * 3], 32, 32).unwrap();
+        for (id, seconds, kind) in [
+            ("cudnn", 1.0, reference),
+            ("flash-attention", 0.25, candidate),
+        ] {
+            let output = match kind {
+                "edit" => &edited,
+                "copy" => &original,
+                "blank" => &blank,
+                _ => unreachable!(),
+            };
+            let (sha, path) = cache.put_blob_bytes(output, "png").unwrap();
+            let mut rec = kernel_record(&cache, id, version);
+            rec.ref_paths = vec![input_path.clone()];
+            rec.ref_sha256s = vec![input_sha.clone()];
+            rec.output_sha256 = Some(sha);
+            rec.output_blob = Some(path);
+            rec.prompt_original = case.prompt.clone();
+            rec.prompt_sent = case.prompt.clone();
+            rec.execution_s = Some(seconds);
+            rec.metadata.insert("warm_exec_times_s".into(), json!([seconds]));
+            cache.put_record(&rec).unwrap();
+        }
+        let cfg = BenchReportConfig {
+            current_version: Some(version.into()),
+            cases: vec![case],
+            ..Default::default()
+        };
+        for pass in 1..=2 {
+            let summary = generate_report(
+                &cache,
+                &dir.path().join(format!("pass-{pass}")),
+                &cfg,
+                &BenchScorers::none(),
+            )
+            .unwrap();
+            assert_eq!(summary.evals_computed == 0, pass == 2);
+            let doc: Value = serde_json::from_slice(&fs::read(summary.data_json).unwrap()).unwrap();
+            let row = &doc["kernel_rows"][0];
+            let entries = row["entries"].as_array().unwrap();
+            assert_eq!(entries.len(), 2);
+            for (entry, kind) in entries.iter().zip([reference, candidate]) {
+                let flags = &entry["record"]["eval"]["failure_flags"];
+                match kind {
+                    "copy" => assert_eq!(flags, &json!(["copy_paste_detected"])),
+                    "blank" => assert_eq!(flags, &json!(["degenerate_signal"])),
+                    _ => assert_eq!(flags, &json!([])),
+                }
+            }
+            assert!(entries[1]["ref_comparison"]["ssim"].as_f64().unwrap() >= EXACT_KERNEL_MIN_SSIM);
+            let winner = &row["winner_exact_kernel"];
+            let expected = match (reference, candidate) {
+                ("edit", "edit") => json!("flash-attention"),
+                ("edit", _) => json!("cudnn"),
+                _ => Value::Null,
+            };
+            if *winner != expected {
+                verdicts.push((reference, candidate, pass, winner.clone(), expected));
+            }
+        }
+    }
+    assert!(verdicts.is_empty(), "incorrect kernel awards: {verdicts:?}");
+}
