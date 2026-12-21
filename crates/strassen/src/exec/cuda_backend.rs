@@ -726,20 +726,30 @@ fn resolve_cpu_weight_slice<'a>(
 ) -> Result<&'a [u8], ExecError> {
     let key = (weight.slot.clone(), weight.key.clone());
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, len)) = slot.offsets.get(&key) {
-                return Ok(&slot.storage[off..off + len]);
-            }
+        let slot = staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!("bound slot {slot_ref} was not prepared"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        // A node bound to a slot reads only that slot: never a pinned copy of the same key.
+        let &(off, len) = slot
+            .offsets
+            .get(&key)
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: weight.slot.clone(),
+                key: weight.key.clone(),
+            })?;
+        return Ok(&slot.storage[off..off + len]);
     }
     pinned
         .get(&key)
@@ -758,23 +768,33 @@ fn resolve_cuda_weight_ptr(
 ) -> Result<CuDevicePtr, ExecError> {
     let key = (weight.slot.clone(), weight.key.clone());
     if let Some(slot_ref) = weight_slot {
-        if let Some(slot) = state.staged.get(&slot_ref.slot) {
-            if slot.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("cuda staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, slot.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, _len)) = slot.offsets.get(&key) {
-                return slot
-                    .buf
-                    .ptr_at(off)
-                    .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
-            }
+        let slot = state
+            .staged
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!("bound slot {slot_ref} was not prepared"),
+            })?;
+        if slot.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("cuda staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, slot.generation, slot_ref.generation
+                ),
+            });
         }
+        let &(off, _len) = slot
+            .offsets
+            .get(&key)
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: weight.slot.clone(),
+                key: weight.key.clone(),
+            })?;
+        return slot
+            .buf
+            .ptr_at(off)
+            .map_err(|e| map_strassen_err("staged_weight_ptr", 0, e));
     }
     state
         .pinned
@@ -865,12 +885,11 @@ impl ExecBackend for LiveExecBackend {
             if self.cpu_pinned.contains_key(key) {
                 continue;
             }
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
-                self.cpu_pinned.insert(key.clone(), bytes);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-            }
+            let bytes = self.load_host_weight(&key.0, &key.1)?;
+            uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
+            self.cpu_pinned.insert(key.clone(), bytes);
+            self.stats.total_device_allocations =
+                self.stats.total_device_allocations.saturating_add(1);
         }
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
@@ -1416,9 +1435,8 @@ impl LiveExecBackend {
             .collect();
         let mut missing_payloads: Vec<((String, String), Vec<u8>)> = Vec::new();
         for key in missing_keys {
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                missing_payloads.push((key, bytes));
-            }
+            let bytes = self.load_host_weight(&key.0, &key.1)?;
+            missing_payloads.push((key, bytes));
         }
 
         let state = self
@@ -5361,4 +5379,65 @@ fn apply_cpu_head_norm_rope(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::author::{MemoryWeightResolver, Net};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+    use crate::kernels::SmArch;
+
+    #[test]
+    fn prepare_refuses_pinned_weight_without_bytes_before_ready() {
+        let mut resolver = MemoryWeightResolver::new();
+        resolver
+            .insert_f32("model", "proj.weight", vec![8, 8])
+            .unwrap();
+        let graph = Net::record(
+            &[("x", TensorDesc::contiguous(vec![2, 8], DType::F32))],
+            &resolver,
+            |net, ins| net.linear("proj", ins[0], 8),
+        )
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 * 1024 * 1024,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 5.0,
+        };
+        let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
+        let err = backend
+            .prepare(&graph, ladder.primary().unwrap())
+            .expect_err("a pinned weight with no bytes must fail prepare, not the first launch");
+        assert!(matches!(err, ExecError::MissingWeight { ref key, .. } if key == "proj.weight"));
+    }
+
+    #[test]
+    fn slot_bound_weight_never_falls_back_to_pinned_copy() {
+        let weight = WeightRef::new("model", "b.weight", 4, WeightEncoding::F32);
+        let pinned = BTreeMap::from([(("model".to_owned(), "b.weight".to_owned()), vec![0u8; 4])]);
+        let slot_ref = SlotRef {
+            slot: SlotId(0),
+            generation: 1,
+        };
+        let staged = BTreeMap::from([(
+            slot_ref.slot,
+            CpuStagedSlot {
+                generation: 1,
+                capacity_bytes: 4,
+                storage: vec![1u8; 4],
+                offsets: BTreeMap::from([(("model".to_owned(), "a.weight".to_owned()), (0, 4))]),
+            },
+        )]);
+        let err = resolve_cpu_weight_slice(&pinned, &staged, &weight, Some(slot_ref))
+            .expect_err("a slot that lacks the weight must refuse, not read the pinned copy");
+        assert!(matches!(err, ExecError::MissingWeight { ref key, .. } if key == "b.weight"));
+        assert_eq!(
+            resolve_cpu_weight_slice(&pinned, &staged, &weight, None).unwrap(),
+            &[0u8; 4]
+        );
+    }
 }

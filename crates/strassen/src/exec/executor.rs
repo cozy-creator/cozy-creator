@@ -528,6 +528,8 @@ pub struct CpuRefBackend {
     free_events: BTreeSet<EventId>,
     total_device_allocations: u64,
     allocations_at_ready: u64,
+    /// Pinned weight bytes copied by the most recent `prepare` (0 on a warm repeat).
+    pub pinned_bytes_copied_last_prepare: u64,
     pub prepare_count: usize,
     pub drain_count: usize,
     pub fault_injector: CpuFaultInjector,
@@ -548,14 +550,16 @@ impl CpuRefBackend {
         self.prepare_count
     }
 
-    /// Register raw host bytes for a weight `(slot, key)`.
+    /// Register raw host bytes for a weight `(slot, key)`, replacing any resident pinned copy.
     pub fn insert_weight_bytes(
         &mut self,
         slot: impl Into<String>,
         key: impl Into<String>,
         bytes: Vec<u8>,
     ) {
-        self.host_weights.insert((slot.into(), key.into()), bytes);
+        let key = (slot.into(), key.into());
+        self.pinned_weights.remove(&key);
+        self.host_weights.insert(key, bytes);
     }
 
     /// Register `f32` host weights encoded as little-endian `F32` bytes.
@@ -664,20 +668,30 @@ fn resolve_weight_slice<'a>(
 ) -> Result<&'a [u8], ExecError> {
     let key = (weight.slot.clone(), weight.key.clone());
     if let Some(slot_ref) = weight_slot {
-        if let Some(staged) = staged_slots.get(&slot_ref.slot) {
-            if staged.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, staged.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, len)) = staged.offsets.get(&key) {
-                return Ok(&staged.storage[off..off + len]);
-            }
+        let staged = staged_slots
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!("bound slot {slot_ref} was not prepared"),
+            })?;
+        if staged.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, staged.generation, slot_ref.generation
+                ),
+            });
         }
+        // A node bound to a slot reads only that slot: never a pinned copy of the same key.
+        let &(off, len) = staged
+            .offsets
+            .get(&key)
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: weight.slot.clone(),
+                key: weight.key.clone(),
+            })?;
+        return Ok(&staged.storage[off..off + len]);
     }
     pinned_weights
         .get(&key)
@@ -686,6 +700,77 @@ fn resolve_weight_slice<'a>(
             slot: weight.slot.clone(),
             key: weight.key.clone(),
         })
+}
+
+#[cfg(test)]
+mod pinned_residency_tests {
+    use super::*;
+    use crate::exec::graph::{GraphBuilder, PrecisionReq, WeightEncoding};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder};
+
+    /// Warm repeats copy 0 pinned bytes, and a missing pinned weight or a slot without its
+    /// weight is a typed error rather than a silent fallback.
+    #[test]
+    fn warm_repeat_copies_zero_pinned_bytes_and_missing_weights_refuse() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![2, 4], DType::F32));
+        let w = WeightRef::new("pinned", "proj.weight", 64, WeightEncoding::F32);
+        let y = gb.linear("proj", x, 4, 4, w, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let plan = ladder.primary().unwrap();
+        let inputs = BTreeMap::from([(x, vec![0u8; 32])]);
+
+        let err = CpuRefBackend::new()
+            .prepare(&graph, plan)
+            .expect_err("a pinned weight without host bytes must fail prepare");
+        assert!(matches!(err, ExecError::MissingWeight { ref key, .. } if key == "proj.weight"));
+
+        let mut backend = CpuRefBackend::new();
+        backend.insert_weight_f32("pinned", "proj.weight", &[0.5; 16]);
+        let first = execute_plan(&graph, plan, &mut backend, &inputs).unwrap();
+        assert_eq!(backend.pinned_bytes_copied_last_prepare, 64);
+        let second = execute_plan(&graph, plan, &mut backend, &inputs).unwrap();
+        assert_eq!(
+            backend.pinned_bytes_copied_last_prepare, 0,
+            "warm repeat copied pinned bytes"
+        );
+        assert_eq!(first.outputs, second.outputs);
+        backend.insert_weight_f32("pinned", "proj.weight", &[1.0; 16]);
+        execute_plan(&graph, plan, &mut backend, &inputs).unwrap();
+        assert_eq!(
+            backend.pinned_bytes_copied_last_prepare, 64,
+            "replaced weight not recopied"
+        );
+
+        let pinned = BTreeMap::from([(("model".to_owned(), "b".to_owned()), vec![0u8; 4])]);
+        let staged = BTreeMap::from([(
+            SlotId(0),
+            StagedSlotBuffer {
+                generation: 1,
+                capacity_bytes: 4,
+                storage: vec![1u8; 4],
+                offsets: BTreeMap::new(),
+            },
+        )]);
+        let weight = WeightRef::new("model", "b", 4, WeightEncoding::F32);
+        let slot = SlotRef {
+            slot: SlotId(0),
+            generation: 1,
+        };
+        assert!(matches!(
+            resolve_weight_slice(&pinned, &staged, &weight, Some(slot)),
+            Err(ExecError::MissingWeight { .. })
+        ));
+    }
 }
 
 impl ExecBackend for CpuRefBackend {
@@ -714,23 +799,37 @@ impl ExecBackend for CpuRefBackend {
         self.arena = vec![0u8; arena_len];
         self.total_device_allocations = self.total_device_allocations.saturating_add(1);
 
-        // Provision pinned non-block weights + pinned prefix blocks.
-        self.pinned_weights.clear();
-        for w in &graph.pinned_weights {
-            let key = (w.slot.clone(), w.key.clone());
-            if let Some(bytes) = self.host_weights.get(&key) {
-                self.pinned_weights.insert(key, bytes.clone());
-                self.total_device_allocations = self.total_device_allocations.saturating_add(1);
+        // Keep pinned weights resident across prepares (a warm repeat copies 0 B), evict the
+        // ones this tier no longer pins, and refuse a pinned weight that has no host bytes.
+        let required: BTreeSet<(String, String)> = graph
+            .pinned_weights
+            .iter()
+            .chain(
+                graph
+                    .blocks
+                    .iter()
+                    .take(plan.pinned_prefix_blocks)
+                    .flat_map(|b| b.weights.iter()),
+            )
+            .map(|w| (w.slot.clone(), w.key.clone()))
+            .collect();
+        self.pinned_weights.retain(|k, _| required.contains(k));
+        self.pinned_bytes_copied_last_prepare = 0;
+        for key in required {
+            if self.pinned_weights.contains_key(&key) {
+                continue;
             }
-        }
-        for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
-            for w in &block.weights {
-                let key = (w.slot.clone(), w.key.clone());
-                if let Some(bytes) = self.host_weights.get(&key) {
-                    self.pinned_weights.insert(key, bytes.clone());
-                    self.total_device_allocations = self.total_device_allocations.saturating_add(1);
-                }
-            }
+            let bytes = self
+                .host_weights
+                .get(&key)
+                .ok_or_else(|| ExecError::MissingWeight {
+                    slot: key.0.clone(),
+                    key: key.1.clone(),
+                })?
+                .clone();
+            self.pinned_bytes_copied_last_prepare += bytes.len() as u64;
+            self.pinned_weights.insert(key, bytes);
+            self.total_device_allocations = self.total_device_allocations.saturating_add(1);
         }
 
         // Pre-allocate every staging/ring slot buffer to its maximum planned H2D payload so
