@@ -1346,7 +1346,7 @@ fn build_compiled_plan(
     // Account for real host<->device tile input/output transfers on `ActivationStriped` plans.
     if tiles.is_some() {
         let mut tile_io_bytes: u64 = 0;
-        for &val_id in graph.inputs.iter().chain(graph.outputs.iter()) {
+        for val_id in graph.inputs.iter().copied().chain(graph.unique_outputs()) {
             let desc = graph.value_desc(val_id).ok_or_else(|| {
                 PlanError::InvalidGraph(format!("missing value desc for tiled IO {val_id}"))
             })?;
@@ -2182,7 +2182,7 @@ fn emit_tiled_two_stream_schedule(
         }
 
         // 3. Write each graph output's row tile back out to host output bytes.
-        for &out_val in &graph.outputs {
+        for out_val in graph.unique_outputs() {
             let (slice, host_byte_offset) = tile_slice_and_host_off(out_val, tile)?;
             schedule.push(ScheduleOp::TileOutputWrite {
                 stream: StreamKind::Compute,

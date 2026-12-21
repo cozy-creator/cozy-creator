@@ -183,7 +183,7 @@ pub fn execute_plan<B: ExecBackend>(
     // 4. Upload external inputs (untiled) OR pre-allocate host output buffers (physically tiled).
     let mut tiled_outputs: BTreeMap<ValId, Vec<u8>> = BTreeMap::new();
     if is_tiled {
-        for &out_val in &graph.outputs {
+        for out_val in graph.unique_outputs() {
             let desc = graph.value_desc(out_val).ok_or_else(|| ExecError::Backend {
                 context: format!("output {out_val}"),
                 detail: "missing value descriptor".to_owned(),
@@ -385,7 +385,7 @@ pub fn execute_plan<B: ExecBackend>(
         tiled_outputs
     } else {
         let mut out = BTreeMap::new();
-        for &out_val in &graph.outputs {
+        for out_val in graph.unique_outputs() {
             let slice = plan.arena.value_slices.get(&out_val).ok_or_else(|| {
                 ExecError::Backend {
                     context: format!("output {out_val}"),
