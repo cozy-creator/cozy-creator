@@ -19,6 +19,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "cuda", test))]
+mod pinned;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -1880,52 +1883,34 @@ impl LiveExecBackend {
             state.captured_plan = None;
         }
 
-        let missing_keys: Vec<(String, String)> = required_pinned
-            .keys()
-            .filter(|k| !state.pinned.contains_key(*k))
-            .cloned()
-            .collect();
-        let mut missing_payloads: Vec<((String, String), Vec<u8>)> = Vec::new();
-        for key in missing_keys {
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                missing_payloads.push((key, bytes));
-            }
-        }
-
-        let state = self
-            .cuda_state
-            .as_mut()
-            .expect("cuda_state initialized above");
-        let mut uploaded_bytes: u64 = 0;
-        for (key, data) in missing_payloads {
-            let declared = required_pinned.get(&key).map_or(0, |w| w.bytes);
-            if data.len() as u64 != declared {
-                return Err(ExecError::ByteLengthMismatch {
-                    context: format!("pinned weight '{}'", key.1),
-                    expected: usize::try_from(declared).unwrap_or(usize::MAX),
-                    actual: data.len(),
-                });
-            }
-            let alloc_len = data.len().max(256);
-            let buf =
-                DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
+        let mut allocations = 0u64;
+        let mut uploaded_bytes = 0u64;
+        let resident = &self.cuda_state.as_ref().expect("cuda_state initialized above").pinned;
+        let pending = pinned::stage(
+            required_pinned,
+            resident,
+            |key| self.load_host_weight(&key.0, &key.1),
+            |data| {
+                let alloc_len = data.len().max(256);
+                let buf = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e))?;
-            buf.record_stream(compute_stream)
-                .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
-            if !data.is_empty() {
-                buf.upload_sync(&data, copy_stream)
-                    .map_err(|e| map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e))?;
-            }
-            uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
-            state.pinned.insert(key, buf);
-            self.stats.total_device_allocations =
-                self.stats.total_device_allocations.saturating_add(1);
-        }
+                allocations += 1;
+                buf.record_stream(compute_stream)
+                    .map_err(|e| map_strassen_err("prepare_cuda_pinned_stream", 0, e))?;
+                if !data.is_empty() {
+                    buf.upload_sync(data, copy_stream)
+                        .map_err(|e| map_strassen_err("prepare_cuda_pinned_upload", data.len() as u64, e))?;
+                }
+                uploaded_bytes = uploaded_bytes.saturating_add(data.len() as u64);
+                Ok(buf)
+            },
+        );
+        // Count actual allocations and completed transfers even on a failed attempt.
+        self.stats.total_device_allocations = self.stats.total_device_allocations.saturating_add(allocations);
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
-        self.stats.pinned_bytes_uploaded_total = self
-            .stats
-            .pinned_bytes_uploaded_total
-            .saturating_add(uploaded_bytes);
+        self.stats.pinned_bytes_uploaded_total = self.stats.pinned_bytes_uploaded_total.saturating_add(uploaded_bytes);
+        let state = self.cuda_state.as_mut().expect("cuda_state initialized above");
+        state.pinned.extend(pending?);
         if !required_pinned.is_empty() && uploaded_bytes == 0 {
             self.stats.warm_prepare_hits = self.stats.warm_prepare_hits.saturating_add(1);
         }
