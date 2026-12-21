@@ -56,7 +56,7 @@ use crate::engine::EngineError;
 use crate::ffi::MemoryBreakdown;
 use crate::gguf_cache::{
     gguf_cache_key, is_ephemeral_cache_root, lookup_cached_gguf, prune_gguf_cache,
-    GgufCacheConfig, GgufWriteThroughSession, GGUF_CACHE_DIR,
+    resident_weights_fingerprint, GgufCacheConfig, GgufWriteThroughSession, GGUF_CACHE_DIR,
 };
 #[cfg(test)]
 use crate::loader::open_checkpoint_by_id;
@@ -2728,10 +2728,12 @@ impl ExecutorServer {
             ),
             None => mmproj_combined_fingerprint,
         };
-        let weights_fingerprint = match plan.model_config_fingerprint() {
+        let with_settings = match plan.model_config_fingerprint() {
             Some(config) => hex_digest(format!("{with_vocab}|model-config:{config}").as_bytes()),
             None => with_vocab,
         };
+        let weights_fingerprint =
+            resident_weights_fingerprint(&with_settings, &plan, checkpoint.header());
         // Pure in-memory metadata check (0 ms, 0 disk I/O): defer actual `mmproj` GGUF v3
         // synthesis & disk materialization strictly until a multimodal `Invoke` carries visual
         // inputs (`ensure_construction_mmproj_attached`).
@@ -6910,6 +6912,120 @@ mod tests {
                 assert_eq!(distinct["reused"], false);
                 assert_ne!(distinct["weights_fingerprint"], base["weights_fingerprint"]);
             }
+        }
+
+        enum Projection {
+            Original,
+            Reordered,
+            Permuted,
+            Redirected,
+        }
+
+        // Keep the two source tensors constant, and vary only their GGUF projection.
+        fn imported_qk(store: &Store, projection: Projection) -> Binding {
+            let mut chunks = vec![];
+            let mut component = Component {
+                name: "text_encoder".into(),
+                ..Default::default()
+            };
+            let mut rows = vec![];
+            let reordered = matches!(projection, Projection::Reordered | Projection::Redirected);
+            for (idx, key) in ["q", "k"].into_iter().enumerate() {
+                let data: Vec<_> = (0..4)
+                    .flat_map(|i| ((4 * idx + i) as f32).to_le_bytes())
+                    .collect();
+                chunks.push(store.put_bytes(&data).unwrap());
+                component.tensors.push(Tensor {
+                    key: key.into(),
+                    dtype: Dtype::F32,
+                    shape: vec![4, 1],
+                    body: Body::Data(Location {
+                        chunk: (if reordered { 1 - idx } else { idx }) as u64,
+                        offset: 0,
+                        length: 16,
+                    }),
+                });
+                let from = if matches!(projection, Projection::Redirected) {
+                    ["k", "q"][idx]
+                } else {
+                    key
+                };
+                rows.push(json!({
+                    "name": format!("blk.0.attn_{key}.weight"), "type": "f32", "ne": [1,4],
+                    "from": [["text_encoder", from, ""]]
+                }));
+            }
+            if matches!(projection, Projection::Permuted) {
+                rows[0]["permute"] = json!(1);
+            }
+            if reordered {
+                chunks.reverse();
+                rows.reverse();
+            }
+            let asset = json!({
+                "version": 3, "kv": [["general.architecture", "STRING", "llama"]], "tensors": rows
+            });
+            component.assets.insert(
+                "model.gguf.json".into(),
+                store.put_bytes(asset.to_string().as_bytes()).unwrap(),
+            );
+            binding(
+                store,
+                &Header::new(chunks, None, vec![component], BTreeMap::new()).unwrap(),
+            )
+        }
+
+        fn assert_distinct_q_rows(projection: Projection, expected: [f32; 4]) {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let base = load(
+                &mut server,
+                "base",
+                imported_qk(&store, Projection::Original),
+            );
+            let reordered = load(
+                &mut server,
+                "order",
+                imported_qk(&store, Projection::Reordered),
+            );
+            assert_eq!(reordered["reused"], true);
+            // For swapped sources, reverse the chunk table too. This preserves Q's
+            // physical index while changing which content it designates.
+            let variant = load(&mut server, "other", imported_qk(&store, projection));
+            let a = &server.constructions["base"];
+            let b = &server.constructions["other"];
+            assert_eq!(a.plan.kv, b.plan.kv);
+            let weights = |c: &LoadedConstruction| {
+                compute_llm_weights_fingerprint(&c.checkpoint, c.component.as_deref())
+            };
+            assert_eq!(weights(a), weights(b));
+            let read = |c: &LoadedConstruction| {
+                let mut bytes = [0; 16];
+                c.plan
+                    .read_tensor_bytes(&c.checkpoint, "blk.0.attn_q.weight", &mut bytes)
+                    .unwrap();
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&x| f32::from_le_bytes(x))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(read(a), [0., 1., 2., 3.]);
+            assert_eq!(read(b), expected);
+            assert_eq!(variant["reused"], false, "Q rows changed to {expected:?}");
+            assert_ne!(base["weights_fingerprint"], variant["weights_fingerprint"]);
+        }
+
+        #[test]
+        fn imported_gguf_permuted_q_rows_need_a_different_engine() {
+            assert_distinct_q_rows(Projection::Permuted, [0., 2., 1., 3.]);
+        }
+
+        #[test]
+        fn imported_gguf_resolved_sources_need_a_different_engine() {
+            assert_distinct_q_rows(Projection::Redirected, [4., 5., 6., 7.]);
         }
 
         #[test]

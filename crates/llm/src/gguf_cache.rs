@@ -22,7 +22,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use tensorfs::format::Dtype;
+use tensorfs::format::{Dtype, Header, Location};
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::Checkpoint;
 
@@ -31,7 +31,8 @@ use crate::disk_cache::{
     default_free_space_bytes, list_cache_entries_lru,
 };
 use crate::loader::{
-    F32ElementTransform, GgufFileLayout, GgufMetadataPlan, Qwen35VReorder, TensorReadMode,
+    F32ElementTransform, GgufFileLayout, GgufMetadataPlan, MappedTensor, Qwen35VReorder,
+    TensorReadMode,
 };
 
 /// Subdirectory under the executor root storing content-addressed transcoded `.gguf` files.
@@ -156,10 +157,63 @@ pub(crate) fn gguf_cache_key_with_schema(
     hasher.update(&layout.alignment.to_le_bytes());
     hasher.update(&layout.expected_total_len.to_le_bytes());
     hash_bytes(&mut hasher, &layout.header_bytes);
+    hash_tensor_plan(hasher, plan.tensors.iter(), None)
+}
 
-    hasher.update(&(plan.tensors.len() as u64).to_le_bytes());
-    for t in &plan.tensors {
+/// Bind the model, vocabulary and adapter digest to the effective tensor projection.
+/// Resident and pinned weights are addressed by target name, so descriptor order
+/// and unrelated GGUF header fields (such as the chat template) can vary.
+pub(crate) fn resident_weights_fingerprint(
+    base: &str,
+    plan: &GgufMetadataPlan,
+    header: &Header,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"cozy-llm-resident-tensor-plan-v1\0");
+    hash_bytes(&mut hasher, base.as_bytes());
+    let mut tensors: Vec<_> = plan.tensors.iter().collect();
+    tensors.sort_by_key(|t| &t.llama_name);
+    hash_tensor_plan(hasher, tensors.into_iter(), Some(header))
+}
+
+fn hash_sources(hasher: &mut Sha256, sources: &[Location], resident_header: Option<&Header>) {
+    hasher.update(&(sources.len() as u64).to_le_bytes());
+    for loc in sources {
+        if let Some(header) = resident_header {
+            // GGUF imports can redirect a target or concatenate several parts.
+            // Resolve each in read order. Chunk numbers are local to a header.
+            let spans = header.spans(loc);
+            hasher.update(&(spans.len() as u64).to_le_bytes());
+            for span in spans {
+                hash_bytes(hasher, header.chunks[span.chunk].sha256.as_bytes());
+                hasher.update(&span.start.to_le_bytes());
+                hasher.update(&span.length.to_le_bytes());
+            }
+        } else {
+            // Preserve the on-disk schema's ordered location encoding.
+            hasher.update(&loc.chunk.to_le_bytes());
+            hasher.update(&loc.offset.to_le_bytes());
+            hasher.update(&loc.length.to_le_bytes());
+        }
+    }
+}
+
+/// Share the exhaustive transform and read-mode encoding across both caches.
+fn hash_tensor_plan<'a>(
+    mut hasher: Sha256,
+    tensors: impl ExactSizeIterator<Item = &'a MappedTensor>,
+    resident_header: Option<&Header>,
+) -> String {
+    hasher.update(&(tensors.len() as u64).to_le_bytes());
+    for t in tensors {
         hash_bytes(&mut hasher, t.llama_name.as_bytes());
+        if resident_header.is_some() {
+            // Source keys select LoRA deltas even when two tensors alias storage.
+            hasher.update(&[u8::from(t.source_key.is_some())]);
+            if let Some(key) = &t.source_key {
+                hash_bytes(&mut hasher, key.as_bytes());
+            }
+        }
         hasher.update(&t.ggml_type_id.to_le_bytes());
         hasher.update(&t.nbytes.to_le_bytes());
         hasher.update(&(t.ne.len() as u32).to_le_bytes());
@@ -207,12 +261,7 @@ pub(crate) fn gguf_cache_key_with_schema(
         match &t.read_mode {
             TensorReadMode::Direct => {
                 hasher.update(&[0u8]);
-                hasher.update(&(t.sources.len() as u64).to_le_bytes());
-                for loc in &t.sources {
-                    hasher.update(&loc.chunk.to_le_bytes());
-                    hasher.update(&loc.offset.to_le_bytes());
-                    hasher.update(&loc.length.to_le_bytes());
-                }
+                hash_sources(&mut hasher, &t.sources, resident_header);
             }
             TensorReadMode::TranscodeEncodedToQ8_0 {
                 component,
@@ -237,12 +286,7 @@ pub(crate) fn gguf_cache_key_with_schema(
             TensorReadMode::PromoteDirectToF32 { source_dtype } => {
                 hasher.update(&[3u8]);
                 hash_dtype(&mut hasher, source_dtype);
-                hasher.update(&(t.sources.len() as u64).to_le_bytes());
-                for loc in &t.sources {
-                    hasher.update(&loc.chunk.to_le_bytes());
-                    hasher.update(&loc.offset.to_le_bytes());
-                    hasher.update(&loc.length.to_le_bytes());
-                }
+                hash_sources(&mut hasher, &t.sources, resident_header);
             }
             TensorReadMode::PromoteEncodedToF32 {
                 component,
@@ -1509,6 +1553,39 @@ mod tests {
         // 6. Schema version bump
         let k_v2 = gguf_cache_key_with_schema(&fp, &plan, &layout, GGUF_CACHE_SCHEMA_VERSION + 1);
         assert_ne!(k1, k_v2);
+    }
+
+    #[test]
+    fn resident_identity_tracks_tensor_transforms_and_lora_targets() {
+        let (_dir, ck) = make_transcoded_fixture_checkpoint();
+        let plan = GgufMetadataPlan::from_checkpoint(&ck, Some("model")).unwrap();
+        let q = plan.tensor_index["blk.0.attn_q.weight"];
+        let key = |alter: fn(&mut MappedTensor)| {
+            let mut variant = plan.clone();
+            alter(&mut variant.tensors[q]);
+            resident_weights_fingerprint("base", &variant, ck.header())
+        };
+        let original = key(|_| {});
+        assert_ne!(original, key(|t| t.source_key = Some("other".into())));
+        assert_ne!(original, key(|t| t.ne.reverse()));
+        assert_ne!(original, key(|t| t.ggml_type_id = 12));
+        assert_ne!(
+            original,
+            key(|t| t.f32_transform = F32ElementTransform::AddOne)
+        );
+        assert_ne!(
+            original,
+            key(|t| t.qwen35_v_reorder = Some(Qwen35VReorder::Rows {
+                row_offset: 0,
+                num_k_heads: 2,
+                num_v_per_k: 2,
+                head_dim: 1,
+            }))
+        );
+        assert_ne!(
+            key(|t| t.read_mode = TensorReadMode::SyntheticF32Bits(vec![0])),
+            key(|t| t.read_mode = TensorReadMode::SyntheticF32Bits(vec![1])),
+        );
     }
 
     #[test]
