@@ -63,7 +63,7 @@ use crate::gpu_residency::LlmSidecarResidency;
 use crate::gpu_residency::{
     DeviceAdmissionError, GangVramReservation, GpuDeviceResidency, LlmMemorySource,
     ModelResidencyTier, NodeGpuResidency as GpuMemoryAuthority, RegimeWeightProfile,
-    plan_rank_activation_bytes, query_physical_gpu_uuid,
+    query_physical_gpu_uuid,
 };
 use crate::warm_cache::{
     ConstructionWarmCache, WarmDemoteOutcome, WarmResidency, component_weights_fingerprint,
@@ -7499,7 +7499,7 @@ impl ExecutorSession {
         match self.admit_plan_with_busy_retry(&plan, target_devs, construction, request_id, &protected) {
             Ok((reservation, gang_guard)) => {
                 let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
+                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, crate::gpu_residency::plan_rank_activation_bytes(&plan, profile, r)))
                 }).collect();
                 Ok((plan, reservation, gang_guard, regimes, full_plan))
             }
@@ -8752,7 +8752,7 @@ fn plan_required_free_vram_bytes(
         .first()
         .copied()
         .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let dynamic_peak = plan_rank_activation_bytes(plan, profile, 0);
+    let dynamic_peak = crate::gpu_residency::plan_rank_activation_bytes(plan, profile, 0);
     let (weight_target, regime_peak) = match regime {
         varena::ExecutionRegime::FullResident => {
             let w = profile.total_weight_bytes;
