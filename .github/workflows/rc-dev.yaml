@@ -125,7 +125,7 @@ jobs:
           }
           build=
           deps=$(closure cozy)
-          if moved cozy $deps vendor crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
+          if moved cozy $deps crates/cozy-runtime crates/strassen crates/strassen-kernels crates/models crates/calcifer crates/engine web; then build=cozy; fi
           sidecar_abi_version="$(cargo run --quiet --manifest-path crates/strassen-kernels/codegen/Cargo.toml -- --spec crates/strassen-kernels/kernels.toml --print-abi-version)"
           if [ -z "$sidecar_abi_version" ]; then
             echo "::error::failed to extract abi_version from crates/strassen-kernels/kernels.toml"

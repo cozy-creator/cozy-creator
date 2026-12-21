@@ -170,8 +170,7 @@ impl Client {
             let why = crate::home::resolve(None).err().map_or_else(|| "it is empty".into(), |e| e.detail);
             return fail(Kind::Invalid, format!("name cache_dir: {why}"));
         }
-        #[allow(deprecated)]
-        let store = Store::open(&config.cache_dir)?;
+        let store = Store::shared(&config.cache_dir)?;
         Ok(Self {
             store,
             config: Arc::new(config),

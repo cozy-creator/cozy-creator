@@ -847,12 +847,7 @@ impl FlashVsr {
                 let res_nchw = nn::contiguous(s, &res_tok.transpose(1, 2)?)?
                     .view([batch, res_channels, th, tw])?;
                 let residual = nn::pixel_shuffle_2d(s, &res_nchw, shuffle)?;
-                let mut bicubic = if s.engine().is_dry_run() {
-                    s.alloc([batch, 3, out_h, out_w], frame.dtype())?
-                        .with_layout(Layout::Nchw)
-                } else {
-                    nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?
-                };
+                let mut bicubic = nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?;
                 nn::add_in_place(s, &mut bicubic, &residual)?;
                 nn::copy_into(s, &bicubic, out)
             })
@@ -1054,12 +1049,7 @@ impl FlashVsr {
                 let res_nchw = nn::contiguous(s, &res_tok.transpose(1, 2)?)?
                     .view([batch, res_channels, th, tw])?;
                 let residual = nn::pixel_shuffle_2d(s, &res_nchw, shuffle)?;
-                let mut bicubic = if s.engine().is_dry_run() {
-                    s.alloc([batch, 3, out_h, out_w], frame.dtype())?
-                        .with_layout(Layout::Nchw)
-                } else {
-                    nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?
-                };
+                let mut bicubic = nn::interpolate_2d_bicubic(s, frame, out_h, out_w, false)?;
                 nn::add_in_place(s, &mut bicubic, &residual)?;
                 nn::copy_into(s, &bicubic, out)
             })

@@ -216,8 +216,6 @@ pub struct RunPolicies {
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub quant_policy: QuantPolicy,
-    pub step_verification_mode: strassen::plan::StepVerificationMode,
-    pub planned_sdpa: Option<Arc<strassen::plan::PlannedSdpaBindings>>,
 }
 
 /// Device & budget context passed into warm session loading.
@@ -449,11 +447,11 @@ pub enum AppOutputs {
         prompt: String,
         width: u32,
         height: u32,
-        steps: usize,
-        guidance_scale: f32,
         seed: u64,
         /// Each picture the model read, in its order (`result.references`).
         references: Vec<crate::media_io::BoundReference>,
+        /// The model's own request fields as the run used them (`steps`, `guidance`), and what else it says of the run.
+        extra_doc_fields: BTreeMap<String, Value>,
         peak_vram_bytes: u64,
     },
     /// Encoded video artifact (`<spool>/video-0`) with optional sidecar artifacts and metadata.
@@ -527,7 +525,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
         let make_ckpt = |tag: &[u8], with_vae: bool| -> Arc<Checkpoint> {
             let obj = store.put_bytes(tag).unwrap();
             let mut comps = vec![Component {

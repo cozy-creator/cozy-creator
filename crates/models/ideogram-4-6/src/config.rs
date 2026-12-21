@@ -4,11 +4,8 @@
 //! verification, quantization lane helpers, and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -732,104 +729,11 @@ impl DitArchitecture for Ideogram46Model {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[
-            "Ideogram46Transformer2DModel",
-            "Ideogram4_6Transformer",
-            "Ideogram46Pipeline",
-            "Ideogram4_6Pipeline",
-        ]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let seq_len = geom.total_sequence_tokens(IDEOGRAM46_PIXEL_STRIDE);
-        let block_name = format!("layers.{block_index}");
-        let d = self.config.emb_dim;
-        let ff = self.config.intermediate_size;
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim();
-        let fused_norm = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let blk_lane = ideogram46_tensor_lane(lane, &format!("{block_name}.feed_forward.w1.weight"));
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize, l: QuantLane| {
-            BlockKernelOp::Linear {
-                label: label.into(),
-                weight_key: format!("{block_name}.{suf}"),
-                in_features: inf,
-                out_features: outf,
-                lane: l,
-            }
-        };
-
-        let mut ops = vec![BlockKernelOp::ModulatedNorm {
-            label: "attention_norm1_adaln".into(),
-            hidden_dim: d,
-            fused_with_quant: fused_norm,
-        }];
-        if self.config.fused_qkv {
-            ops.push(lin("attn_qkv", "attention.qkv.weight", d, 3 * d, blk_lane));
-        } else {
-            ops.push(lin("attn_q", "attention.to_q.weight", d, d, blk_lane));
-            ops.push(lin("attn_k", "attention.to_k.weight", d, d, blk_lane));
-            ops.push(lin("attn_v", "attention.to_v.weight", d, d, blk_lane));
-        }
-        ops.push(BlockKernelOp::QkRmsNormRope {
-            label: "qk_rms_mrope_splithalf".into(),
-            heads,
-            head_dim,
-            interleaved: false,
-        });
-        ops.push(BlockKernelOp::Attention {
-            label: "mha_sdpa".into(),
-            heads,
-            head_dim,
-            seq_len,
-        });
-        let out_suf = if self.config.fused_qkv {
-            "attention.o.weight"
-        } else {
-            "attention.to_out.0.weight"
-        };
-        ops.push(lin("attn_out", out_suf, d, d, blk_lane));
-        ops.push(BlockKernelOp::ModulatedNorm {
-            label: "ffn_norm1_adaln".into(),
-            hidden_dim: d,
-            fused_with_quant: fused_norm,
-        });
-        ops.push(lin("ff_w1", "feed_forward.w1.weight", d, ff, blk_lane));
-        ops.push(lin("ff_w3", "feed_forward.w3.weight", d, ff, blk_lane));
-        ops.push(BlockKernelOp::GatedMlpResidual {
-            label: "swiglu_tanh_sandwich_res".into(),
-            hidden_dim: d,
-            ff_dim: ff,
-        });
-        ops.push(lin("ff_w2", "feed_forward.w2.weight", ff, d, blk_lane));
-
-        let linear_elems = (4 * d * d + 3 * d * ff) as u64;
-        let bpe = match blk_lane {
-            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Nvfp4 => 1,
-            _ => 2,
-        };
-        let region_bytes = linear_elems * bpe + (4 * d * self.config.adaln_dim * 2) as u64;
-
-        BlockGraphSpec {
-            block_index,
-            name: block_name,
-            region_bytes,
-            estimated_ms: 8.0,
-            ops,
-        }
     }
 }

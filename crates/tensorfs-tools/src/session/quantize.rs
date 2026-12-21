@@ -1021,19 +1021,6 @@ fn float_reader<'s>(source: &'s Checkpoint, pending: &'s Pending<'_>) -> FloatRe
     }
 }
 
-#[cfg(feature = "svdq")]
-async fn read_window(
-    source: &Checkpoint,
-    pending: &Pending<'_>,
-    start: usize,
-    count: usize,
-    control: &ConversionControl,
-) -> Result<Vec<u8>> {
-    float_reader(source, pending)
-        .read(start, count, control)
-        .await
-}
-
 /// Shared bounded F32 source windows for normalization and encoded quantization.
 struct FloatReader<'a> {
     checkpoint: &'a Checkpoint,
@@ -1167,23 +1154,6 @@ impl FloatReader<'_> {
             }
         }
     }
-}
-
-#[cfg(feature = "svdq")]
-#[allow(clippy::too_many_arguments)]
-async fn read_named_part(
-    source: &Checkpoint,
-    component: &Component,
-    component_name: &str,
-    key: &str,
-    role: Option<&str>,
-    offset: u64,
-    length: usize,
-    control: &ConversionControl,
-) -> Result<Vec<u8>> {
-    let range = Some(offset..offset + length as u64);
-    fetch_part(source, component_name, key, role, range, control).await?;
-    local_part(component, key, role, offset, length, control)
 }
 
 /// A stored part's bytes (`range`, or all of them) made local.

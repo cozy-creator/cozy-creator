@@ -11,7 +11,7 @@ pub struct GenerateInput {
     pub prompt: String,
     #[cozy(default = "", advanced)]
     pub negative_prompt: String,
-    #[cozy(staged_media(image), alias = "image", alias = "init_image")]
+    #[cozy(staged_media(image), alias = "image")]
     pub first_frame: Option<StagedMedia>,
     #[cozy(staged_media(image))]
     pub last_frame: Option<StagedMedia>,
@@ -23,7 +23,7 @@ pub struct GenerateInput {
     pub duration_s: f64,
     #[cozy(extra_json = "{\"ratios\":{\"max\":2.5,\"min\":0.4}}")]
     pub aspect_ratio: Option<AspectRatio>,
-    #[cozy(advanced, alias = "num_inference_steps")]
+    #[cozy(advanced)]
     pub steps: Option<i64>,
     #[cozy(advanced)]
     pub guidance_scale: Option<f64>,
@@ -39,7 +39,7 @@ pub struct UpscaleInput {
     pub video: StagedMedia,
     #[cozy(default = 2.25, alias = "scale", type_json = "{\"literal\":[2,2.25,4]}")]
     pub resolution_scale: f64,
-    #[cozy(range(1..=50), advanced, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(range(1..=50), advanced, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
     #[cozy(default = 0.7, range(0.05..=1.0), advanced)]
     pub lq_noise_scale: f64,

@@ -13,7 +13,9 @@ use crate::chunk_slab::ChunkSha256;
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
 use crate::host_cache::{PinnedHostBudget, compute_host_cache_limit_bytes};
-use crate::manager::{AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, WorkingScope};
+use crate::manager::{
+    AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, RegionId, WorkingScope,
+};
 use crate::regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
     measured_usable_vram_bytes, select_regime,
@@ -532,13 +534,15 @@ fn sha256_weight_dedup_shares_physical_2mib_slabs_zero_extra_vram() {
     assert_eq!(backend.allocated_bytes(), 4 * MIB);
     assert_eq!(src_a.fill_count.load(Ordering::Relaxed), 1);
 
-    // Second region with same SHA aliases the exact same 2x 2 MiB slabs -> 0 extra bytes, 0 fills!
+    // Second region with same SHA aliases the exact same single contiguous 4 MiB physical VMM
+    // handle -> 0 extra bytes, 0 fills, 1 dedup hit (1 contiguous handle instead of 2 x 2 MiB)!
     #[allow(unsafe_code)]
     let pin_b = unsafe { reg_b.use_on(1) }.unwrap();
     assert_ne!(reg_a.ptr(), reg_b.ptr());
     assert_eq!(backend.allocated_bytes(), 4 * MIB);
+    assert_eq!(backend.create_physical_calls(), 1);
     assert_eq!(src_b.fill_count.load(Ordering::Relaxed), 0);
-    assert_eq!(mgr.chunk_slab_stats().dedup_hits, 2);
+    assert_eq!(mgr.chunk_slab_stats().dedup_hits, 1);
 
     drop(pin_a);
     drop(pin_b);
@@ -954,14 +958,15 @@ fn bug3_async_weight_dedup_orders_peer_stream_behind_incomplete_producer_event()
 
 #[test]
 fn bug3_mixed_hit_miss_multislab_never_overwrites_shared_page() {
-    // Regression for `var-045`: a 2-slab (4 MiB) region whose slab 0 hits `AlreadyReady`
-    // in `ChunkSlabPool` while slab 1 is a miss (`Claimed`) MUST NOT hand the already-shared
-    // slab 0 physical handle to `source.fill(...)` (which writes the full contiguous VA range).
+    // Owner decision (2026-12-21, Smoking Gun #3): each weight region maps ONE contiguous
+    // physical VMM handle (`cuMemCreate(rounded_bytes)` + 1 `cuMemMap`) keyed directly by
+    // `(base_sha, rounded_bytes)` in `ChunkSlabPool`, making partial slab eviction / mixed
+    // hit-miss overwrite structurally impossible while cutting VMM ioctls by 100x-200x.
     let backend = Arc::new(MockBackend::new(0, 16 * MIB, 0));
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
     let base_sha: ChunkSha256 = [0x5A; 32];
 
-    // Region A (4 MiB = 2 slabs) populates both slab 0 and slab 1.
+    // Region A (4 MiB = 2 x 2 MiB granularity) allocates ONE single contiguous 4 MiB handle.
     let reg_a = mgr
         .weight_region(
             4 * MIB,
@@ -973,51 +978,44 @@ fn bug3_mixed_hit_miss_multislab_never_overwrites_shared_page() {
     #[allow(unsafe_code)]
     let pin_a = unsafe { reg_a.use_on(1) }.unwrap();
     assert_eq!(backend.allocated_bytes(), 4 * MIB);
+    assert_eq!(backend.create_physical_calls(), 1);
+    assert_eq!(backend.total_map_calls(), 1);
 
-    // Hold ONLY slab 0 alive in `ChunkSlabPool` via an extra reference, then evict Region A so
-    // slab 1 disappears from the pool while slab 0 stays `AlreadyReady` & live!
-    let slab0_sha = {
-        let mut out = base_sha;
-        let idx_bytes = 0u64.to_le_bytes();
-        let tot_bytes = 2u64.to_le_bytes();
-        for i in 0..8 {
-            out[i] ^= idx_bytes[i].wrapping_mul(0x9e).wrapping_add(i as u8);
-            out[8 + i] ^= tot_bytes[i].wrapping_mul(0x37).wrapping_add(0x5a);
-            out[16 + i] = out[16 + i].wrapping_add(idx_bytes[i] ^ 0xa5);
-            out[24 + i] = out[24 + i].wrapping_add(tot_bytes[i] ^ 0x3c);
-        }
-        out
-    };
-    let held_slab0 = mgr
+    // Hold the shared 4 MiB physical slab alive in `ChunkSlabPool`, then evict Region A:
+    // physical backing stays alive and uncorrupted (`strong_count == 1`).
+    let held_slab = mgr
         .chunk_slab_pool()
-        .peek(&slab0_sha, 2 * MIB)
-        .expect("slab 0 must be in ChunkSlabPool");
-    let shared_handle0 = held_slab0.handle();
+        .peek(&base_sha, 4 * MIB)
+        .expect("contiguous 4 MiB slab must be in ChunkSlabPool");
+    let shared_handle = held_slab.handle();
 
     drop(pin_a);
-    assert_eq!(mgr.reclaim_regions(&[reg_a.id()], true).unwrap(), 2 * MIB);
-    assert_eq!(backend.allocated_bytes(), 2 * MIB);
+    assert_eq!(mgr.reclaim_regions(&[reg_a.id()], true).unwrap(), 0);
+    assert_eq!(backend.allocated_bytes(), 4 * MIB);
+    assert_eq!(backend.total_unmap_calls(), 1);
 
-    // Now Region B (4 MiB, same `base_sha`) hits `AlreadyReady` on slab 0 and misses on slab 1!
+    // Region B (4 MiB, same `base_sha`) reuses the exact Ready shared handle with 0 fills and
+    // 0 overwrite of `held_slab`, mapping in 1 single `map()` call!
     let src_b = Arc::new(MockWeightSource::new(2));
     let reg_b = mgr
         .weight_region(4 * MIB, src_b.clone(), Some("b"), Some(base_sha))
         .unwrap();
     #[allow(unsafe_code)]
     let pin_b = unsafe { reg_b.use_on(1) }.unwrap();
-    assert_eq!(src_b.fill_count.load(Ordering::Relaxed), 1);
-    // Region B replaced slab 0 with a private slab so `source.fill` did NOT overwrite `held_slab0`!
     assert_eq!(
-        Arc::strong_count(&held_slab0),
-        1,
-        "mixed hit/miss fill MUST NOT retain/overwrite the already-shared slab 0"
+        src_b.fill_count.load(Ordering::Relaxed),
+        0,
+        "Region B must alias Ready shared slab with 0 fills and 0 overwrite"
     );
-    assert_eq!(backend.allocated_bytes(), 6 * MIB); // held_slab0 (2 MiB) + reg_b private (4 MiB)
-    assert_eq!(held_slab0.handle(), shared_handle0);
+    assert_eq!(Arc::strong_count(&held_slab), 2);
+    assert_eq!(backend.allocated_bytes(), 4 * MIB);
+    assert_eq!(backend.create_physical_calls(), 1);
+    assert_eq!(backend.total_map_calls(), 2);
+    assert_eq!(held_slab.handle(), shared_handle);
 
     drop(pin_b);
     drop(reg_b);
-    drop(held_slab0);
+    drop(held_slab);
     assert_eq!(backend.allocated_bytes(), 0);
     assert_eq!(mgr.stats().weight_resident_bytes, 0);
 }
@@ -3253,4 +3251,431 @@ fn reserve_vram_with_reclaim_all_pinned_genuine_oom_and_last_resort_ceiling_refr
     let _pin_extra = unsafe { extra.use_on(1) }.expect("LastResort ceiling refresh must allow retry");
     assert_eq!(mgr.usable_capacity_bytes(), 16 * MIB);
     drop(pins3);
+}
+
+#[test]
+fn prefix_pin_50_block_cyclic_scan_eliminates_belady_thrash_and_reuses_warm() {
+    // Part A: 50 blocks (2 MiB each = 100 MiB) scanned cyclically for 8 steps with 34-block
+    // prefix + 1 streaming slot (35-block VRAM = 70 MiB), WITHOUT any active `LoopPlan`
+    // (proving persistent `PinClass::LoopPrefix` + `PinClass::StreamTail` ring eviction):
+    //   - Cold 8-step run: 50 (step 0) + 7 * 16 = 162 fills (exact Belady OPT vs 400 naive LRU!)
+    //   - 0 evictions of blocks `0..34`!
+    //   - Warm Request #2 (8 steps): 0 refills of blocks `0..34`, 16 * 8 = 128 fills total!
+    //   - Pending consumer fences on `StreamTail` NEVER escalate to Rung 3 (`WarmCache` hook
+    //     calls == 0, idle `ScratchArena` untouched -> 0 graph invalidations)!
+    {
+        let block_bytes = 2 * MIB;
+        let backend = Arc::new(MockBackend::new(0, 35 * block_bytes, 0));
+        backend.set_events_start_pending(true);
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let warm_hook_calls = Arc::new(AtomicUsize::new(0));
+        let wh = Arc::clone(&warm_hook_calls);
+        let _warm_guard = mgr.register_hook(Arc::new(FnReclaimHook::new(
+            "graph_cache_probe",
+            HookPriority::WarmCache,
+            move |_| {
+                wh.fetch_add(1, Ordering::Relaxed);
+                0
+            },
+        )));
+
+        let mut sources = Vec::with_capacity(50);
+        let mut regions = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let src = Arc::new(MockWeightSource::new(i as u8));
+            let reg = mgr
+                .weight_region(block_bytes, src.clone(), Some("h3-block"), None)
+                .unwrap();
+            sources.push(src);
+            regions.push(reg);
+        }
+        let ids: Vec<RegionId> = regions.iter().map(|r| r.id()).collect();
+
+        let summary = mgr.pin_loop_prefix(&ids, 35 * block_bytes);
+        assert_eq!(summary.total_regions, 50);
+        assert_eq!(summary.pinned_count, 34);
+        assert_eq!(summary.streamed_count, 16);
+        assert_eq!(summary.prefix_pinned_bytes, 34 * block_bytes);
+        assert_eq!(summary.tail_streamed_bytes, 16 * block_bytes);
+        assert!(!summary.full_resident);
+
+        let st0 = mgr.stats();
+        assert_eq!(st0.prefix_pinned_bytes, 34 * block_bytes);
+        assert_eq!(st0.tail_streamed_bytes, 16 * block_bytes);
+
+        // Cold Request #1: 8 steps × 50 blocks, fencing every block on compute stream 1.
+        for step in 0..8usize {
+            let fills_before = mgr.stats().fills;
+            for reg in &regions {
+                #[allow(unsafe_code)]
+                let pin = unsafe { reg.use_on(1) }.unwrap();
+                #[allow(unsafe_code)]
+                let _ = unsafe { pin.into_fenced_region(&[1]) };
+            }
+            let step_fills = mgr.stats().fills - fills_before;
+            if step == 0 {
+                assert_eq!(step_fills, 50, "cold step 0 fills all 50 blocks once");
+            } else {
+                assert_eq!(
+                    step_fills, 16,
+                    "steady step {step} must refill <= 16 StreamTail blocks (exact Belady OPT)"
+                );
+            }
+        }
+
+        let after_cold = mgr.stats();
+        assert_eq!(after_cold.fills, 162, "total cold fills must be 50 + 7*16 = 162");
+        assert_eq!(
+            after_cold.warm_reuse_hits,
+            (34 * 7) as u64,
+            "every steady-state prefix access must record a warm reuse hit"
+        );
+        assert_eq!(
+            warm_hook_calls.load(Ordering::Relaxed),
+            0,
+            "pending-fence StreamTail pacing must NEVER escalate to Rung 3 WarmCache"
+        );
+        for (idx, reg) in regions[..34].iter().enumerate() {
+            assert_eq!(
+                backend.unmap_count(reg.ptr()),
+                0,
+                "LoopPrefix block {idx} must NEVER be evicted"
+            );
+            assert_eq!(sources[idx].fill_count.load(Ordering::Relaxed), 1);
+            assert!(reg.holds_contents());
+        }
+
+        // Warm Request #2: 8 more steps × 50 blocks -> 0 refills of blocks `0..34`!
+        let fills_before_warm = mgr.stats().fills;
+        let warm_hits_before = mgr.stats().warm_reuse_hits;
+        for _step in 0..8usize {
+            for reg in &regions {
+                #[allow(unsafe_code)]
+                let pin = unsafe { reg.use_on(1) }.unwrap();
+                #[allow(unsafe_code)]
+                let _ = unsafe { pin.into_fenced_region(&[1]) };
+            }
+        }
+        assert_eq!(
+            mgr.stats().fills - fills_before_warm,
+            (16 * 8) as u64,
+            "warm request must refill ONLY the 16 StreamTail blocks per step"
+        );
+        assert_eq!(
+            mgr.stats().warm_reuse_hits - warm_hits_before,
+            (34 * 8) as u64
+        );
+        for (idx, reg) in regions[..34].iter().enumerate() {
+            assert_eq!(
+                sources[idx].fill_count.load(Ordering::Relaxed),
+                1,
+                "LoopPrefix block {idx} must have 0 refills on Warm Request #2"
+            );
+            assert_eq!(backend.unmap_count(reg.ptr()), 0);
+        }
+        assert_eq!(warm_hook_calls.load(Ordering::Relaxed), 0);
+    }
+
+    // Part B: Strict 34-block total VRAM capacity (33 `LoopPrefix` blocks `0..33` + 1 stream slot):
+    // proves exact Belady OPT (`17` refills/step, `169` cold fills vs `400` naive LRU, `0`
+    // evictions of blocks `0..33`, and `0` refills of blocks `0..33` on Warm Request #2).
+    {
+        let block_bytes = 2 * MIB;
+        let backend = Arc::new(MockBackend::new(0, 34 * block_bytes, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let mut sources = Vec::with_capacity(50);
+        let mut regions = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let src = Arc::new(MockWeightSource::new(i as u8));
+            let reg = mgr
+                .weight_region(block_bytes, src.clone(), Some("h3-34"), None)
+                .unwrap();
+            sources.push(src);
+            regions.push(reg);
+        }
+        let ids: Vec<RegionId> = regions.iter().map(|r| r.id()).collect();
+        let summary = mgr.pin_loop_prefix(&ids, 34 * block_bytes);
+        assert_eq!(summary.pinned_count, 33);
+        assert_eq!(summary.streamed_count, 17);
+
+        for _step in 0..8usize {
+            for reg in &regions {
+                #[allow(unsafe_code)]
+                drop(unsafe { reg.use_on(1) }.unwrap());
+            }
+        }
+        assert_eq!(mgr.stats().fills, (50 + 7 * 17) as u64);
+        for (idx, reg) in regions[..33].iter().enumerate() {
+            assert_eq!(backend.unmap_count(reg.ptr()), 0);
+            assert_eq!(sources[idx].fill_count.load(Ordering::Relaxed), 1);
+        }
+        let warm_start = mgr.stats().fills;
+        for _step in 0..8usize {
+            for reg in &regions {
+                #[allow(unsafe_code)]
+                drop(unsafe { reg.use_on(1) }.unwrap());
+            }
+        }
+        assert_eq!(mgr.stats().fills - warm_start, (17 * 8) as u64);
+        for (idx, src) in sources[..33].iter().enumerate() {
+            assert_eq!(
+                src.fill_count.load(Ordering::Relaxed),
+                1,
+                "block {idx} in 0..33 must have 0 refills on warm run"
+            );
+        }
+    }
+}
+
+#[test]
+fn full_resident_32_blocks_zero_evictions_cold_and_warm_even_after_external_vram_frees() {
+    // Reproduces the 32 GB RTX 5090 Qwen-Image-2 bug (`drv_peak = 12.71 GiB`, >19 GiB free, yet
+    // 64 evictions!): a temporary external VRAM consumer (e.g. `cozy-llama` TE) latches
+    // `unaccounted_external_bytes` when `free_bytes()` is queried, then frees its VRAM before the
+    // 32-block FullResident model runs. `reserve_vram_with_reclaim_on_stream_for_region` MUST
+    // refresh the device ceiling BEFORE running reclaim, yielding 0 evictions on cold & warm runs!
+    let block_bytes = 2 * MIB;
+    let total_vram = 96 * MIB; // 32 blocks = 64 MiB -> >32 MiB free (mirrors 32 GB 5090 headroom)
+    let backend = Arc::new(MockBackend::new(0, total_vram, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+    // 1. Temporary external consumer holds 56 MiB while `free_bytes()` is probed -> latches
+    //    `unaccounted_external_bytes = 56 MiB`, shrinking cached `usable_capacity_bytes` to 40 MiB!
+    backend.set_extra_driver_used_bytes(56 * MIB);
+    assert_eq!(mgr.free_bytes(), 40 * MIB);
+    assert_eq!(mgr.usable_capacity_bytes(), 40 * MIB);
+
+    // 2. External consumer exits (frees 56 MiB in CUDA) without explicitly notifying `varena`.
+    backend.set_extra_driver_used_bytes(0);
+
+    // 3. Build 32-block model (64 MiB total, fits easily in 96 MiB!) and run 4 cold + 4 warm steps.
+    let mut regions = Vec::with_capacity(32);
+    for i in 0..32usize {
+        regions.push(
+            mgr.weight_region(
+                block_bytes,
+                Arc::new(MockWeightSource::new(i as u8)),
+                Some("qwen-block"),
+                None,
+            )
+            .unwrap(),
+        );
+    }
+    let ids: Vec<RegionId> = regions.iter().map(|r| r.id()).collect();
+    let summary = mgr.pin_loop_prefix(&ids, total_vram);
+    assert!(summary.full_resident);
+    assert_eq!(summary.pinned_count, 32);
+    assert_eq!(summary.streamed_count, 0);
+
+    for _step in 0..4usize {
+        for reg in &regions {
+            #[allow(unsafe_code)]
+            drop(unsafe { reg.use_on(1) }.unwrap());
+        }
+    }
+    let st_cold = mgr.stats();
+    assert_eq!(st_cold.fills, 32, "cold 4-step FullResident must fill each block once");
+    assert_eq!(st_cold.evictions, 0, "must have ZERO evictions when VRAM is free");
+    assert_eq!(st_cold.warm_reuse_hits, (32 * 3) as u64);
+    assert_eq!(mgr.usable_capacity_bytes(), total_vram);
+
+    // Warm repeated request (4 more steps): 0 fills, 0 evictions!
+    for _step in 0..4usize {
+        for reg in &regions {
+            #[allow(unsafe_code)]
+            drop(unsafe { reg.use_on(1) }.unwrap());
+        }
+    }
+    let st_warm = mgr.stats();
+    assert_eq!(st_warm.fills, 32, "warm FullResident run must perform 0 additional fills");
+    assert_eq!(st_warm.evictions, 0, "warm FullResident run must perform 0 evictions");
+    assert_eq!(st_warm.warm_reuse_hits, (32 * 7) as u64);
+}
+
+#[test]
+fn single_contiguous_vmm_handle_per_region_and_peer_abort_recovery() {
+    use std::sync::Barrier;
+
+    // Part A: 16 MiB (8 x 2 MiB granularity) regions map with 1 contiguous physical handle
+    // (`create_physical == 1, map == 1, unmap == 1`), both with and without `content_sha`.
+    {
+        let backend = Arc::new(MockBackend::new(0, 64 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+        let reg_plain = mgr
+            .weight_region(16 * MIB, Arc::new(MockWeightSource::new(1)), Some("plain"), None)
+            .unwrap();
+        #[allow(unsafe_code)]
+        let pin = unsafe { reg_plain.use_on(1) }.unwrap();
+        assert_eq!(backend.create_physical_calls(), 1);
+        assert_eq!(backend.total_map_calls(), 1);
+        assert_eq!(backend.physical_handle_count(), 1);
+        drop(pin);
+        assert_eq!(mgr.reclaim_regions(&[reg_plain.id()], true).unwrap(), 16 * MIB);
+        assert_eq!(backend.total_unmap_calls(), 1);
+        assert_eq!(backend.physical_handle_count(), 0);
+
+        let sha: ChunkSha256 = [0xAB; 32];
+        let reg_sha = mgr
+            .weight_region(
+                16 * MIB,
+                Arc::new(MockWeightSource::new(2)),
+                Some("dedup"),
+                Some(sha),
+            )
+            .unwrap();
+        #[allow(unsafe_code)]
+        let pin2 = unsafe { reg_sha.use_on(1) }.unwrap();
+        assert_eq!(backend.create_physical_calls(), 2);
+        assert_eq!(backend.total_map_calls(), 2);
+        assert_eq!(backend.physical_handle_count(), 1);
+        drop(pin2);
+        assert_eq!(mgr.reclaim_regions(&[reg_sha.id()], true).unwrap(), 16 * MIB);
+        assert_eq!(backend.total_unmap_calls(), 2);
+        assert_eq!(backend.physical_handle_count(), 0);
+    }
+
+    // Part B (Owner decision 2026-12-21): If Borrower A aborts/cancels mid-fill on a shared
+    // `ChunkSha256` slab while Borrower B is waiting (`SlabFillClaim::Busy`), Borrower B cleanly
+    // claims the slab and completes the fill instead of failing with `Error::Busy`!
+    {
+        struct AbortOnceSource {
+            entered: Arc<Barrier>,
+            release: Arc<Barrier>,
+        }
+        impl Source for AbortOnceSource {
+            fn fill(&self, _fill: Fill, _consumer: Option<u64>) -> Result<Option<Pin>> {
+                self.entered.wait();
+                self.release.wait();
+                // Abort without committing (`Fill::drop` calls `slab.abort_fill()`).
+                Err(Error::Busy)
+            }
+        }
+
+        let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+        let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+        let sha: ChunkSha256 = [0xCD; 32];
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+
+        let reg_a = mgr
+            .weight_region(
+                4 * MIB,
+                Arc::new(AbortOnceSource {
+                    entered: Arc::clone(&entered),
+                    release: Arc::clone(&release),
+                }),
+                Some("borrower-a"),
+                Some(sha),
+            )
+            .unwrap();
+        let src_b = Arc::new(MockWeightSource::new(7));
+        let reg_b = mgr
+            .weight_region(4 * MIB, src_b.clone(), Some("borrower-b"), Some(sha))
+            .unwrap();
+
+        let ra = Arc::clone(&reg_a);
+        let t_a = std::thread::spawn(move || {
+            #[allow(unsafe_code)]
+            unsafe { ra.use_on(1) }
+        });
+        // Wait until Borrower A holds `SlabFillClaim::Claimed` and is inside `source.fill`.
+        entered.wait();
+
+        let rb = Arc::clone(&reg_b);
+        let t_b = std::thread::spawn(move || {
+            #[allow(unsafe_code)]
+            unsafe { rb.use_on(2) }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        // Now Borrower A aborts/cancels!
+        release.wait();
+
+        assert!(matches!(t_a.join().unwrap(), Err(Error::Busy)));
+        let pin_b = t_b
+            .join()
+            .unwrap()
+            .expect("Borrower B must cleanly recover and complete fill after Borrower A aborts");
+        assert_eq!(src_b.fill_count.load(Ordering::Relaxed), 1);
+        assert_eq!(reg_b.state(), RegionState::Pinned);
+        assert_eq!(backend.allocated_bytes(), 4 * MIB);
+        drop(pin_b);
+    }
+}
+
+#[test]
+fn request_cancel_or_end_preserves_loop_prefix_cache_for_next_request() {
+    // Owner decision (2026-12-21, tracker `2eb14e403`):
+    // "model cache is an independent consideration from the request itself. The runtime (engine)
+    // is in charge of managing its memory, and cancelling a request or ending a request doesn't
+    // necessarily evict anything it happened to be using, because another request may re-use it"
+    let block_bytes = 2 * MIB;
+    let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+    let mut sources = Vec::with_capacity(8);
+    let mut regions = Vec::with_capacity(8);
+    for i in 0..8usize {
+        let src = Arc::new(MockWeightSource::new(i as u8));
+        let reg = mgr
+            .weight_region(block_bytes, src.clone(), Some("cached-model"), None)
+            .unwrap();
+        sources.push(src);
+        regions.push(reg);
+    }
+    let ids: Vec<RegionId> = regions.iter().map(|r| r.id()).collect();
+    let summary = mgr.pin_loop_prefix(&ids, 16 * MIB);
+    assert!(summary.full_resident);
+
+    // Request A borrows blocks 0..8 (and simulates cancelling midway after block 4 by dropping
+    // its active pins & fencing stream 10 without evicting cached weight regions).
+    {
+        let mut active_pins = Vec::new();
+        for reg in &regions[..5] {
+            #[allow(unsafe_code)]
+            active_pins.push(unsafe { reg.use_on(10) }.unwrap());
+        }
+        // Request A cancels mid-flight: releases active pins on stream 10 (only borrow refcount!).
+        for pin in active_pins {
+            #[allow(unsafe_code)]
+            let _ = unsafe { pin.into_fenced_region(&[10]) };
+        }
+    }
+
+    // All 5 loaded LoopPrefix weights stay warm in VRAM cache (`0` bytes evicted!).
+    assert_eq!(mgr.stats().evictions, 0);
+    assert_eq!(mgr.stats().weight_resident_bytes, 5 * block_bytes);
+    for reg in &regions[..5] {
+        assert_eq!(reg.state(), RegionState::Mapped);
+        assert!(reg.holds_contents());
+        assert_eq!(backend.unmap_count(reg.ptr()), 0);
+    }
+
+    // Request B runs the full 8-block model on stream 20:
+    // - Blocks 0..5 are reused directly from VRAM cache with 0 fills / 0 bytes moved!
+    // - Only cold blocks 5..8 are filled!
+    let fills_before_b = mgr.stats().fills;
+    let filled_bytes_before_b = mgr.stats().filled_bytes;
+    let warm_hits_before_b = mgr.stats().warm_reuse_hits;
+    for reg in &regions {
+        #[allow(unsafe_code)]
+        let pin = unsafe { reg.use_on(20) }.unwrap();
+        #[allow(unsafe_code)]
+        let _ = unsafe { pin.into_fenced_region(&[20]) };
+    }
+    assert_eq!(mgr.stats().fills - fills_before_b, 3);
+    assert_eq!(
+        mgr.stats().filled_bytes - filled_bytes_before_b,
+        (3 * block_bytes) as u64
+    );
+    assert_eq!(mgr.stats().warm_reuse_hits - warm_hits_before_b, 5);
+    for (idx, src) in sources[..5].iter().enumerate() {
+        assert_eq!(
+            src.fill_count.load(Ordering::Relaxed),
+            1,
+            "Request B must reuse cancelled Request A's cached LoopPrefix block {idx} with 0 fills"
+        );
+    }
+    assert_eq!(mgr.stats().evictions, 0);
 }

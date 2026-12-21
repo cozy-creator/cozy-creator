@@ -357,9 +357,11 @@ impl LlmClientConfig {
         }
     }
 
-    /// Returns `true` when this configuration targets a multi-TE VRAM-budgeted LRU `cozy-llama`
-    /// daemon (where `cozy-llama` itself manages LRU eviction instead of the client pre-releasing
-    /// the prior construction on every model switch).
+    /// Returns `true` when this configuration targets a multi-TE VRAM-aware LRU `cozy-llama`
+    /// daemon (where `cozy-llama` keeps warm TEs resident when VRAM headroom allows and evicts
+    /// oldest LRU entries automatically via `evict_lru_for_incoming` only when live free VRAM
+    /// cannot fit the incoming TE, rather than the client blindly demoting the previous TE on
+    /// every model switch).
     ///
     /// Explicit `shared_daemon_max_loaded == Some(1)` always enforces strict single-model
     /// residency (matching `cozy-llama --max-loaded 1`).
@@ -367,7 +369,8 @@ impl LlmClientConfig {
         if matches!(self.shared_daemon_max_loaded, Some(1)) {
             return false;
         }
-        matches!(self.shared_daemon_max_vram_bytes, Some(b) if b > 0)
+        self.shared_daemon
+            || matches!(self.shared_daemon_max_vram_bytes, Some(b) if b > 0)
             || matches!(self.shared_daemon_max_loaded, Some(n) if n > 1)
     }
 }
@@ -4389,7 +4392,14 @@ impl SharedLlmClientCache {
     /// Variant of [`Self::with_checked_out_for`] signaling visual inputs needing GPU `mmproj` headroom.
     pub fn with_checked_out_for_visual<T>(&self, config: &LlmClientConfig, has_visual_inputs: bool, f: impl FnOnce(&mut Option<CozyLlamaClient>) -> T) -> T {
         let mut guard = self.checkout();
-        guard.multi_te_max_loaded = if config.is_multi_te_lru() { config.shared_daemon_max_loaded.unwrap_or(1).max(1) as usize } else { 1 };
+        guard.multi_te_max_loaded = if config.is_multi_te_lru() {
+            config
+                .shared_daemon_max_loaded
+                .filter(|&n| n > 0)
+                .unwrap_or(MULTI_TE_DEFAULT_MAX_LOADED)
+        } else {
+            1
+        };
         self.ensure_vram_for_llm_load_inner(guard.as_mut().as_ref(), config, has_visual_inputs);
         f(guard.as_mut())
     }
@@ -4537,10 +4547,14 @@ impl SharedLlmClientCache {
         {
             let resident_credit =
                 releasable_llm_vram_credit_bytes(true, dev, llm_rpc_snap.as_ref(), llm_nvml);
+            let lru_vram_ceiling = config
+                .shared_daemon_max_vram_bytes
+                .filter(|&b| b > 0)
+                .or_else(|| (effective_vram > 0).then_some(effective_vram));
             multi_te_expected_lru_eviction_credit(
                 resident_credit,
                 needed_llm_bytes,
-                config.shared_daemon_max_vram_bytes,
+                lru_vram_ceiling,
             )
         } else {
             0
@@ -5170,7 +5184,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                 .map(|c| vec![c.to_owned()])
                 .unwrap_or_default();
             let mut models = vec![Binding {
-                model_class: "CozyLlama".into(),
                 snapshot: snapshot.to_string_lossy().into_owned(),
                 store: model_store
                     .map(|p| p.to_string_lossy().into_owned())
@@ -5184,7 +5197,6 @@ impl<S: LlmIpcStream> CozyLlamaClient<S> {
                     .map(|c| vec![c.to_owned()])
                     .unwrap_or_default();
                 models.push(Binding {
-                    model_class: "CozyLlamaLora".into(),
                     snapshot: lora_snap.to_string_lossy().into_owned(),
                     store: lora_store
                         .or(model_store)
@@ -7935,9 +7947,11 @@ fn wait_for_previous_daemon(endpoint: &Path, device: Option<i32>) -> io::Result<
 
 /// Build CLI arguments for spawning a shared per-GPU `cozy-llama --multi-client` daemon.
 ///
-/// Passes `--max-loaded 1` by default (Phase 1 single-model residency), or `--max-loaded <N>
-/// --max-vram-bytes <BYTES>` when multi-TE VRAM-budgeted LRU is configured on a dedicated or
-/// large-VRAM (`>= 40 GiB`) TE GPU.
+/// Passes `--max-loaded 8` (`MULTI_TE_DEFAULT_MAX_LOADED`) by default so warm text encoders stay
+/// resident across unrelated switches whenever live VRAM headroom allows (`cozy-llama`'s
+/// `evict_lru_for_incoming` automatically evicts oldest LRU weights whenever live free VRAM is
+/// below the incoming model, and explicit DiT VRAM relief hooks still reclaim idle TEs on demand).
+/// Explicit `config.shared_daemon_max_loaded` (including `Some(1)`) is always honored verbatim.
 ///
 /// Intentionally does NOT bake a transient per-session `config.gpu_memory_limit` into CLI
 /// `--budget-mb` or `--max-vram-bytes`: the daemon enforces per-session `Command::Start.gpu_memory_limit`
@@ -7959,13 +7973,7 @@ pub(crate) fn shared_daemon_spawn_args(
     let max_loaded = config
         .shared_daemon_max_loaded
         .filter(|&n| n > 0)
-        .unwrap_or_else(|| {
-            if configured_max_vram.is_some() {
-                MULTI_TE_DEFAULT_MAX_LOADED
-            } else {
-                1
-            }
-        });
+        .unwrap_or(MULTI_TE_DEFAULT_MAX_LOADED);
     args.push("--max-loaded".into());
     args.push(max_loaded.to_string().into());
     if let Some(vram_bytes) = configured_max_vram {
@@ -8082,7 +8090,10 @@ fn connect_or_spawn_shared_llama(
         root = %root_dir.display(),
         devices = %config.devices,
         child_cuda_visible = child_cuda_visible.as_deref().unwrap_or(""),
-        max_loaded = config.shared_daemon_max_loaded.unwrap_or(if config.shared_daemon_max_vram_bytes.is_some_and(|b| b > 0) { MULTI_TE_DEFAULT_MAX_LOADED } else { 1 }),
+        max_loaded = config
+            .shared_daemon_max_loaded
+            .filter(|&n| n > 0)
+            .unwrap_or(MULTI_TE_DEFAULT_MAX_LOADED),
         max_vram_mib = config.shared_daemon_max_vram_bytes.map_or(0, |b| b >> 20),
         "spawning shared multi-client per-GPU cozy-llama daemon"
     );
@@ -9336,7 +9347,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let w_shared = store.put_bytes(&[42u8; 64]).unwrap();
         let w_other = store.put_bytes(&[99u8; 64]).unwrap();
         let tok_heretic = store.put_bytes(b"{\"chat_template\":\"heretic\"}").unwrap();
@@ -9570,7 +9581,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let gib = 1024u64 * 1024 * 1024;
         let hdr = Header::new(
             vec![ObjectRef {
@@ -10185,7 +10196,7 @@ mod tests {
 
         let gib = 1024u64 * 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
 
         // 1. Bundled checkpoint: `transformer` (48 GiB tensors) + `text_encoder` (10 GiB GGUF asset, 0 tensors).
         let mut te_assets = BTreeMap::new();
@@ -10583,9 +10594,29 @@ mod tests {
             .into_iter()
             .map(|s| s.to_string_lossy().into_owned())
             .collect();
-        assert!(shared_args.windows(2).any(|w| w == ["--max-loaded", "1"]));
+        // Default shared daemon preserves warm TEs under VRAM-aware LRU (`--max-loaded 8`),
+        // while explicit `shared_daemon_max_loaded: Some(1)` still enforces `--max-loaded 1`.
+        assert!(
+            shared_args
+                .windows(2)
+                .any(|w| w == ["--max-loaded", &MULTI_TE_DEFAULT_MAX_LOADED.to_string()])
+        );
         assert!(!shared_args.iter().any(|a| a == "--budget-mb"));
         assert!(!shared_args.iter().any(|a| a == "--max-vram-bytes"));
+
+        let single_slot_cfg = LlmClientConfig {
+            shared_daemon: true,
+            shared_daemon_max_loaded: Some(1),
+            ..LlmClientConfig::default()
+        };
+        assert!(!single_slot_cfg.is_multi_te_lru());
+        let single_args: Vec<String> = shared_daemon_spawn_args(&sock, &root, &single_slot_cfg)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert!(single_args.windows(2).any(|w| w == ["--max-loaded", "1"]));
+        assert!(LlmClientConfig::from_env().is_multi_te_lru());
+        assert!(!LlmClientConfig::default().is_multi_te_lru());
 
         let multi_te_cfg = LlmClientConfig {
             shared_daemon_max_vram_bytes: Some(twenty_four_gib),

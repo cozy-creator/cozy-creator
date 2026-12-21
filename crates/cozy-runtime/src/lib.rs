@@ -15,6 +15,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 mod cli;
+mod describe;
 pub mod gpu_residency;
 pub mod host_binding;
 pub mod llm_client;

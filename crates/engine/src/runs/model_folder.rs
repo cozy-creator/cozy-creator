@@ -146,7 +146,7 @@ pub(super) fn prepare(
     // This payload view contains ONLY this caller's staged files. The shared model cache may
     // hold another actor's tensor bytes: citing their hash in a fabricated header grants no
     // right to upload them. An unstaged object can only be reused by the endpoint's own HEAD.
-    let store = Store::open(staging.root.join("store")).map_err(invalid)?;
+    let store = Store::shared(staging.root.join("store")).map_err(invalid)?;
     let (tree, _) = store.admit_folder(&folder, &spec.lane).map_err(invalid)?;
     let checkpoint = store.at_checkpoint(&tree).map_err(invalid)?;
     Ok(Some(Folder { header: checkpoint.id().clone(), tree, store, _checkpoint: checkpoint, _staging: staging }))

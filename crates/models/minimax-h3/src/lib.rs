@@ -53,12 +53,11 @@ pub mod video_vae;
 pub use plugin::{
     H3_ROLE_CARRY_AUDIO, H3_ROLE_CARRY_VIDEO, H3_ROLE_KEYFRAME_FIRST, H3_ROLE_KEYFRAME_LAST,
     H3_ROLE_REF_AUDIO, H3_ROLE_REF_IMAGE, H3_ROLE_REF_VIDEO, H3_ROLE_TARGET_AUDIO,
-    H3_ROLE_TARGET_VIDEO, H3_ROLE_TEXT, H3DefaultWorkspaceResolver, H3ExecutionRegime,
-    H3GraphKeyParams, MINIMAX_H3_PLUGIN_SPEC, MinimaxH3Inputs, MinimaxH3InputsFields,
-    MinimaxH3Plugin, TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN,
-    TAP_V_STEP0, TAP_V_STEP4_SPARSE, TAP_VIDEO_FRAMES, build_h3_dry_run_tape, build_h3_graph_key,
-    build_ref_segments_from_entries, build_ref_segments_from_geometry,
-    build_ref_segments_from_plan, h3_default_workspace_resolver,
+    H3_ROLE_TARGET_VIDEO, H3_ROLE_TEXT, H3ExecutionRegime, H3GraphKeyParams,
+    MINIMAX_H3_PLUGIN_SPEC, MinimaxH3Inputs, MinimaxH3InputsFields, MinimaxH3Plugin,
+    TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_V_STEP0,
+    TAP_V_STEP4_SPARSE, TAP_VIDEO_FRAMES, build_h3_graph_key, build_ref_segments_from_entries,
+    build_ref_segments_from_geometry, build_ref_segments_from_plan,
 };
 pub use plugin_image::{
     MinimaxH3ImageInputs, MinimaxH3ImagePlugin, MinimaxH3ImageSession,
@@ -148,9 +147,8 @@ pub use story::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
@@ -1628,10 +1626,6 @@ impl MinimaxH3Model {
         self.config.variant.component_name()
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["MiniMaxH3Transformer3DModel"]
-    }
-
     /// Build the authoritative [`WeightManifest`] via `WeightLoader::manifest()` dry-run
     /// (single source of truth shared between manifest validation and live CPU/CUDA loading).
     pub fn manifest(&self) -> WeightManifest {
@@ -1896,118 +1890,6 @@ impl MinimaxH3Model {
             host_stage_attn_out: true,
         })
     }
-
-    /// Build the ordered kernel capture specification for main block `block_index`.
-    pub(crate) fn block_graph_spec_for_seq(
-        &self,
-        block_index: usize,
-        seq_len: usize,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let p = format!("transformer_blocks.{block_index}");
-        let h = self.config.hidden_size as usize;
-        let inner = self.config.attn_inner_dim() as usize;
-        let heads = self.config.num_attention_heads as usize;
-        let head_dim = self.config.attention_head_dim as usize;
-        let ff = self.config.ffn_dim as usize;
-        let te_dim = self.config.time_embed_dim as usize;
-        let adaln_out = self.config.adaln_out_dim() as usize;
-        let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-
-        let qkv_lane = minimax_h3_tensor_lane(lane, &format!("{p}.attn.to_q.weight"));
-        let ff0_lane = minimax_h3_tensor_lane(lane, &format!("{p}.ff.net.0.proj.weight"));
-        let ff2_lane = minimax_h3_tensor_lane(lane, &format!("{p}.ff.net.2.weight"));
-
-        let mut ops = Vec::with_capacity(14);
-        if self.config.modulation == MinimaxH3Modulation::Full {
-            ops.push(BlockKernelOp::Linear {
-                label: "adaln_proj".into(),
-                weight_key: format!("{p}.adaln_proj.linear.weight"),
-                in_features: te_dim,
-                out_features: adaln_out,
-                lane: QuantLane::Bf16,
-            });
-        }
-        ops.extend([
-            BlockKernelOp::ModulatedNorm {
-                label: "rms_adaln_attn".into(),
-                hidden_dim: h,
-                fused_with_quant: fused_quant,
-            },
-            BlockKernelOp::Linear {
-                label: "attn_q".into(),
-                weight_key: format!("{p}.attn.to_q.weight"),
-                in_features: h,
-                out_features: inner,
-                lane: qkv_lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn_k".into(),
-                weight_key: format!("{p}.attn.to_k.weight"),
-                in_features: h,
-                out_features: inner,
-                lane: qkv_lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn_v".into(),
-                weight_key: format!("{p}.attn.to_v.weight"),
-                in_features: h,
-                out_features: inner,
-                lane: qkv_lane,
-            },
-            BlockKernelOp::QkRmsNormRope {
-                label: "qk_rms_partial_rope_3d".into(),
-                heads,
-                head_dim,
-                interleaved: false,
-            },
-            BlockKernelOp::Attention {
-                label: "joint_av_sdpa".into(),
-                heads,
-                head_dim,
-                seq_len,
-            },
-            BlockKernelOp::Linear {
-                label: "attn_out".into(),
-                weight_key: format!("{p}.attn.to_out.0.weight"),
-                in_features: inner,
-                out_features: h,
-                lane: qkv_lane,
-            },
-            BlockKernelOp::ModulatedNorm {
-                label: "rms_adaln_mlp".into(),
-                hidden_dim: h,
-                fused_with_quant: fused_quant,
-            },
-            BlockKernelOp::Linear {
-                label: "ff_gate_up".into(),
-                weight_key: format!("{p}.ff.net.0.proj.weight"),
-                in_features: h,
-                out_features: 2 * ff,
-                lane: ff0_lane,
-            },
-            BlockKernelOp::GatedMlpResidual {
-                label: "ff_swiglu".into(),
-                hidden_dim: h,
-                ff_dim: ff,
-            },
-            BlockKernelOp::Linear {
-                label: "ff_down".into(),
-                weight_key: format!("{p}.ff.net.2.weight"),
-                in_features: ff,
-                out_features: h,
-                lane: ff2_lane,
-            },
-        ]);
-
-        BlockGraphSpec {
-            block_index,
-            name: p,
-            region_bytes: 0,
-            estimated_ms: 12.0,
-            ops,
-        }
-    }
 }
 
 /// Implement `strassen`'s [`DitArchitecture`] trait cleanly via [`MinimaxH3Model::manifest`].
@@ -2024,26 +1906,12 @@ impl DitArchitecture for MinimaxH3Model {
         self.component_name()
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        self.class_names()
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let seq_len = geom.total_sequence_tokens(H3_CANVAS_MULTIPLE);
-        self.block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }
 

@@ -309,10 +309,7 @@ impl PReLU {
 
                 let w_t = nn::to_dtype(s, self.weight.as_tensor(), x_c.dtype())?;
                 let w_4d = w_t.view([c, 1, 1, 1])?;
-                if s.engine().is_dry_run() {
-                    let scaled = s.alloc([b, c, h, w], x_c.dtype())?;
-                    nn::add_in_place(s, &mut pos, &scaled)?;
-                } else if b == 1 {
+                if b == 1 {
                     let scaled = nn::mul_spatial_gate_nchw(s, &neg.view([c, hw, 1, 1])?, &w_4d)?
                         .view([1, c, h, w])?;
                     nn::add_in_place(s, &mut pos, &scaled)?;
@@ -361,11 +358,7 @@ impl SeBlock {
         }
         Ok(ctx
             .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
-                let pooled = if s.engine().is_dry_run() {
-                    s.alloc([b, c, 1, 1], x.dtype())?.with_layout(Layout::Nchw)
-                } else {
-                    nn::adaptive_avg_pool2d_1x1(s, x)?
-                };
+                let pooled = nn::adaptive_avg_pool2d_1x1(s, x)?;
                 let h1 = self.fc1.forward(s, &pooled)?;
                 let h1 = nn::unary(s, &h1, nn::UnaryOp::Relu)?;
                 let h2 = self.fc2.forward(s, &h1)?;
@@ -374,16 +367,12 @@ impl SeBlock {
                 let x_c = nn::contiguous(s, x)?;
                 let gate_c = nn::contiguous(s, &gate)?;
                 let bc = b * c;
-                let gated = if s.engine().is_dry_run() {
-                    s.alloc([b, c, h, w], x_c.dtype())?
-                } else {
-                    nn::mul_spatial_gate_nchw(
-                        s,
-                        &x_c.view([bc, hw, 1, 1])?,
-                        &gate_c.view([bc, 1, 1, 1])?,
-                    )?
-                    .view([b, c, h, w])?
-                };
+                let gated = nn::mul_spatial_gate_nchw(
+                    s,
+                    &x_c.view([bc, hw, 1, 1])?,
+                    &gate_c.view([bc, 1, 1, 1])?,
+                )?
+                .view([b, c, h, w])?;
                 nn::copy_into(s, &gated, dst)
             })?
             .with_layout(Layout::Nchw))
@@ -637,11 +626,7 @@ impl ArcFaceResNet {
                 .with_layout(Layout::Nchw);
             let normed_4d = m.features_bn.forward(ctx, &proj_4d)?;
             let normed_2d = nn::contiguous(ctx, &normed_4d)?.view([b, self.config.embedding_dim])?;
-            if ctx.engine().is_dry_run() {
-                ctx.alloc_like(&normed_2d)
-            } else {
-                nn::l2_normalize_rows_f32(ctx, &normed_2d, L2_NORM_EPS)
-            }
+            nn::l2_normalize_rows_f32(ctx, &normed_2d, L2_NORM_EPS)
         })?;
         Ok(out)
     }

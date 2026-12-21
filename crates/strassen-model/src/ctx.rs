@@ -279,8 +279,6 @@ pub struct RunArtifactMeta {
     pub prompt: String,
     pub width: u32,
     pub height: u32,
-    pub steps: usize,
-    pub guidance_scale: f32,
     pub seed: u64,
     pub format: ImageFormat,
     pub has_alpha: bool,
@@ -295,6 +293,14 @@ pub struct RunArtifactMeta {
     pub video_fields: BTreeMap<String, Value>,
     pub extra_doc_fields: BTreeMap<String, Value>,
     pub warnings: Vec<Value>,
+}
+
+impl RunArtifactMeta {
+    /// Writes request field `name` into the result document as the run used it (`steps`, `guidance`): the model's own
+    /// field names, so a result says what its request said.
+    pub fn echo_input(&mut self, name: &str, value: impl Into<Value>) {
+        self.extra_doc_fields.insert(name.to_owned(), value.into());
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

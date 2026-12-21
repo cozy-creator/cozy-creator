@@ -1182,7 +1182,7 @@ mod tests {
         b_vals: &[f32],
         b_shape: Vec<u64>,
     ) -> Checkpoint {
-        let store = Store::open(dir).expect("open store");
+        let store = Store::shared(dir).expect("open store");
         let mut chunk = Vec::new();
         let loc_a = write_f32_tensor(&mut chunk, a_vals);
         let loc_b = write_f32_tensor(&mut chunk, b_vals);
@@ -1438,7 +1438,7 @@ mod tests {
     #[test]
     fn lora_overlay_from_composed_view_reads_graph_and_matches_base_layer_keys() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         // A: [2, 3], B: [2, 2], alpha = 4, rank = 2, strength = 0.5 -> scale = (4/2)*0.5 = 1.0
         let a_vals: Vec<f32> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];

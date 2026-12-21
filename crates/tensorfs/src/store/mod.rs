@@ -46,7 +46,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{
-    Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard,
+    Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, RwLockReadGuard,
     RwLockWriteGuard, TryLockError, Weak,
 };
 use std::time::Duration;
@@ -234,17 +234,61 @@ pub struct Store {
     _owner_lock: Arc<writer::OwnerLock>,
 }
 
-struct LegacyShared {
+/// An open store's shared parts, held weakly by [`OPEN`]: alive while any writable handle is.
+pub(crate) struct Shared {
+    durability: Durability,
     owner_lock: Weak<writer::OwnerLock>,
     gc_lock: Weak<RwLock<u64>>,
     refs_lock: Weak<Mutex<()>>,
     uses_lock: Weak<Mutex<()>>,
     active: Weak<Mutex<ActiveOps>>,
+    reclaim: Weak<OnceLock<Reclaim>>,
     leases: Weak<Mutex<writer::LeaseGate>>,
     reconciling: Weak<AtomicBool>,
 }
 
-static LEGACY_OPEN: LazyLock<Mutex<HashMap<PathBuf, LegacyShared>>> = LazyLock::new(Mutex::default);
+impl Shared {
+    pub(crate) fn of(store: &Store) -> Self {
+        Shared {
+            durability: store.durability,
+            owner_lock: Arc::downgrade(&store._owner_lock),
+            gc_lock: Arc::downgrade(&store.gc_lock),
+            refs_lock: Arc::downgrade(&store.refs_lock),
+            uses_lock: Arc::downgrade(&store.uses_lock),
+            active: Arc::downgrade(&store.active),
+            reclaim: Arc::downgrade(&store.reclaim),
+            leases: Arc::downgrade(&store.leases),
+            reconciling: Arc::downgrade(&store.reconciling),
+        }
+    }
+
+    fn upgrade(&self, root: &Path) -> Option<Store> {
+        Some(Store {
+            root: root.to_path_buf(),
+            durability: self.durability,
+            cache: true,
+            gc_lock: self.gc_lock.upgrade()?,
+            refs_lock: self.refs_lock.upgrade()?,
+            uses_lock: self.uses_lock.upgrade()?,
+            active: self.active.upgrade()?,
+            reclaim: self.reclaim.upgrade()?,
+            leases: self.leases.upgrade()?,
+            reconciling: self.reconciling.upgrade()?,
+            _owner_lock: self.owner_lock.upgrade()?,
+        })
+    }
+}
+
+/// This process's open stores by canonical root. The OS `owner.lock` keeps a store to one
+/// process; within it, a second open shares the first's handle.
+static OPEN: LazyLock<Mutex<HashMap<PathBuf, Shared>>> = LazyLock::new(Mutex::default);
+
+/// [`OPEN`], its dropped stores forgotten. Hold it across taking `owner.lock` and registering.
+pub(crate) fn open_stores() -> MutexGuard<'static, HashMap<PathBuf, Shared>> {
+    let mut open = OPEN.lock().unwrap_or_else(PoisonError::into_inner);
+    open.retain(|_, s| s.owner_lock.strong_count() > 0);
+    open
+}
 
 /// What frees disk outside a store for bytes coming in, before it evicts a model.
 struct Reclaim(Box<dyn Fn(u64) -> bool + Send + Sync>);
@@ -256,56 +300,30 @@ impl std::fmt::Debug for Reclaim {
 }
 
 impl Store {
-    /// Deprecated single-writer compatibility shim: acquires `<root>/owner.lock` (failing loudly
-    /// with [`Error::StoreBusy`] if another process or [`StoreWriter`] owns `root`). New code
-    /// MUST use [`StoreWriter::open_exclusive`] (writes) or [`ReadOnlyStore::open`] (read-only).
-    #[doc(hidden)]
-    #[deprecated(note = "use StoreWriter::open_exclusive (write) or ReadOnlyStore::open (read-only)")]
-    pub fn open(root: impl Into<PathBuf>) -> Result<Store> {
+    /// This process's writable handle on the store at `root`, opened (or created) on first use.
+    /// A second call for the same root, or one after a [`StoreWriter`] opened it here, shares
+    /// that handle. Another process holding `<root>/owner.lock` fails it with
+    /// [`Error::StoreBusy`]. Read-only callers use [`ReadOnlyStore::open`].
+    pub fn shared(root: impl Into<PathBuf>) -> Result<Store> {
         let root = root.into();
         fs::create_dir_all(&root).map_err(fail("create", &root))?;
         let real = platform::durable::canonical(&root).map_err(|e| fail("resolve", &root)(e.into()))?;
-        let mut table = LEGACY_OPEN.lock().unwrap_or_else(PoisonError::into_inner);
-        table.retain(|_, s| s.owner_lock.strong_count() > 0);
-        if let Some(shared) = table.get(&real) {
-            if let (Some(owner), Some(gc), Some(refs), Some(uses), Some(active), Some(leases), Some(reconciling)) = (
-                shared.owner_lock.upgrade(),
-                shared.gc_lock.upgrade(),
-                shared.refs_lock.upgrade(),
-                shared.uses_lock.upgrade(),
-                shared.active.upgrade(),
-                shared.leases.upgrade(),
-                shared.reconciling.upgrade(),
-            ) {
-                return Self::open_initialized(real, gc, refs, uses, active, leases, reconciling, owner);
-            }
+        let mut open = open_stores();
+        if let Some(store) = open.get(&real).and_then(|s| s.upgrade(&real)) {
+            return Ok(store);
         }
         let owner = Arc::new(writer::OwnerLock::acquire(&real, None)?);
-        let gc = Arc::new(RwLock::new(0));
-        let refs = Arc::new(Mutex::new(()));
-        let uses = Arc::new(Mutex::new(()));
-        let active = Arc::new(Mutex::new(ActiveOps::default()));
-        let leases = Arc::new(Mutex::new(writer::LeaseGate::active()));
-        let reconciling = Arc::new(AtomicBool::new(false));
         let store = Self::open_initialized(
             real.clone(),
-            Arc::clone(&gc),
-            Arc::clone(&refs),
-            Arc::clone(&uses),
-            Arc::clone(&active),
-            Arc::clone(&leases),
-            Arc::clone(&reconciling),
-            Arc::clone(&owner),
+            Arc::new(RwLock::new(0)),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(())),
+            Arc::new(Mutex::new(ActiveOps::default())),
+            Arc::new(Mutex::new(writer::LeaseGate::active())),
+            Arc::new(AtomicBool::new(false)),
+            owner,
         )?;
-        table.insert(real, LegacyShared {
-            owner_lock: Arc::downgrade(&owner),
-            gc_lock: Arc::downgrade(&gc),
-            refs_lock: Arc::downgrade(&refs),
-            uses_lock: Arc::downgrade(&uses),
-            active: Arc::downgrade(&active),
-            leases: Arc::downgrade(&leases),
-            reconciling: Arc::downgrade(&reconciling),
-        });
+        open.insert(real, Shared::of(&store));
         Ok(store)
     }
 

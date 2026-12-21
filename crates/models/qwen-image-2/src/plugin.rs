@@ -1600,8 +1600,7 @@ impl QwenImage2Plugin {
         meta_mut.prompt = effective_prompt;
         meta_mut.width = eff_w;
         meta_mut.height = eff_h;
-        meta_mut.steps = actual_steps;
-        meta_mut.guidance_scale = 1.0;
+        meta_mut.echo_input("steps", actual_steps);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;
@@ -1623,34 +1622,6 @@ impl ModelPlugin for QwenImage2Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &QWEN_IMAGE_2_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| crate::QwenImage2Config::from_component(c).ok())
-            .or_else(|| {
-                weights
-                    .resource::<crate::QwenImage2Config>("transformer_config")
-                    .map(|c| (*c).clone())
-            })
-            .unwrap_or_else(crate::QwenImage2Config::base_21);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(crate::runner::QwenImage2Weights::dry_run_step(
-            &cfg, ctx, geom, &loader,
-        )?)
     }
 
     fn manages_own_adapters(&self) -> bool {
@@ -1803,7 +1774,7 @@ impl ModelPlugin for QwenImage2Plugin {
             }
             "generate_turbo" => {
                 let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"],
+                    &mut normalized_payload, "generate_turbo", "steps", &[],
                 )?;
                 let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
                 consume_generate_turbo_inputs(inputs, steps, explicit_mp_present)?
@@ -2009,7 +1980,7 @@ mod plugin_tests {
         );
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mk = |name: &str, cls: &str| {
             let comp = Component {
                 name: name.into(), class: ClassRef::new("qwen2", "1", cls),

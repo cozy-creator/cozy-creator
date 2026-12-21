@@ -1,8 +1,6 @@
 # One Rust workspace for the `cozy` binary and its machine role (xs-043).
 [workspace]
 resolver = "3"
-# Build the pinned bounded-SVD dependency as a dependency, not a workspace test target.
-exclude = ["vendor/faer"]
 members = [
     "crates/api",
     "crates/calcifer",

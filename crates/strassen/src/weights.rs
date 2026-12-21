@@ -5,9 +5,9 @@
 //! dtype, and encoded part role against a [`DitArchitecture`], and packs each block's tensors
 //! into 256-byte-aligned `varena` `Region` layouts for zero-copy streaming into stable VAs.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock, Weak};
 
 use cozytensors::format::{Body, Dtype, Header, Location, Tensor};
 use cozytensors::ExecLayout;
@@ -91,6 +91,115 @@ fn parse_proc_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
 #[inline]
 pub fn should_promote_direct_fill(prev_fills: u64, streaming_hint: bool) -> bool {
     prev_fills >= 1 || streaming_hint
+}
+
+/// Class-aware promotion policy for `DirectChunkSource::fill` (Owner decision 2026-12-21):
+/// - Cold first load (`prev_fills == 0`): ALWAYS returns `false` so Step-1 loads stream directly
+///   through the pre-allocated ping-pong staging ring (overlapping parallel pageable-bounce
+///   `pread` with async H2D DMA) with **ZERO synchronous per-block `cuMemHostAlloc` stalls** and
+///   **ZERO pinned host RAM wasted on `FullResident` / `LoopPrefix` blocks**.
+/// - Actual refill (`prev_fills >= 1`, i.e. a `StreamTail` or evicted block returning to VRAM):
+///   returns `true` so it promotes ONCE from warm OS page cache into `SharedPinnedHostWeightCache`
+///   and every subsequent refill runs at full PCIe Gen4/5 DMA speed with ZERO disk I/O!
+#[inline]
+pub fn should_promote_direct_fill_on_pass(
+    prev_fills: u64,
+    _streaming_hint: bool,
+    _pin_class: varena::PinClass,
+) -> bool {
+    prev_fills >= 1
+}
+
+/// Chunk size (`4 MiB`) for each reusable pageable bounce buffer used to stage OS `pread()`
+/// calls before copying into `cuMemHostAlloc` DMA-pinned pages (eliminates the ~200x Linux VFIO
+/// throughput collapse observed when `pread()` targets NVIDIA DMA-pinned memory directly).
+pub const PAGEABLE_BOUNCE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+const MAX_POOLED_BOUNCE_BUFS: usize = 8;
+const MIN_POOLED_BOUNCE_BYTES: usize = 64 * 1024;
+
+/// Bounded process-wide pool of pre-faulted ordinary pageable `Vec<u8>` bounce buffers.
+///
+/// Guarantees:
+/// 1. OS `pread()` NEVER writes directly into `cuMemHostAlloc` DMA-pinned pages (preserving
+///    3–7 GB/s NVMe throughput on cloud VFIO GPUs instead of 16 MB/s).
+/// 2. Workers reuse already-faulted pageable buffers across windows/blocks without `mmap`/`munmap`
+///    minor page-fault storms (bounded strictly to `MAX_POOLED_BOUNCE_BUFS * 4 MiB = 32 MiB`).
+pub struct PageableBouncePool {
+    buffers: Mutex<Vec<Vec<u8>>>,
+}
+
+impl Default for PageableBouncePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PageableBouncePool {
+    pub fn new() -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(MAX_POOLED_BOUNCE_BUFS)),
+        }
+    }
+
+    /// Check out a reusable pageable bounce buffer of at least `desired_len.min(PAGEABLE_BOUNCE_CHUNK_BYTES)` bytes.
+    pub fn checkout(&self, desired_len: usize) -> BounceBufGuard<'_> {
+        let target = desired_len.clamp(MIN_POOLED_BOUNCE_BYTES, PAGEABLE_BOUNCE_CHUNK_BYTES);
+        let mut buf = self
+            .buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| vec![0u8; target]);
+        if buf.len() < target {
+            buf.resize(target, 0);
+        }
+        BounceBufGuard {
+            pool: self,
+            buf: Some(buf),
+        }
+    }
+
+    /// Number of idle reusable bounce buffers currently parked in this pool.
+    pub fn pooled_count(&self) -> usize {
+        self.buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+/// RAII checkout guard returning a pageable bounce buffer to [`PageableBouncePool`] on drop.
+pub struct BounceBufGuard<'a> {
+    pool: &'a PageableBouncePool,
+    buf: Option<Vec<u8>>,
+}
+
+impl BounceBufGuard<'_> {
+    #[inline]
+    pub fn as_mut_vec(&mut self) -> &mut Vec<u8> {
+        self.buf.as_mut().expect("BounceBufGuard buffer live")
+    }
+}
+
+impl Drop for BounceBufGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take()
+            && buf.capacity() <= PAGEABLE_BOUNCE_CHUNK_BYTES + (64 * 1024)
+        {
+            let mut pool = self.pool.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < MAX_POOLED_BOUNCE_BUFS {
+                pool.push(buf);
+            }
+        }
+    }
+}
+
+static GLOBAL_PAGEABLE_BOUNCE_POOL: OnceLock<PageableBouncePool> = OnceLock::new();
+
+/// Process-wide reusable pageable bounce buffer pool (`<= 32 MiB` bounded RAM).
+pub fn global_pageable_bounce_pool() -> &'static PageableBouncePool {
+    GLOBAL_PAGEABLE_BOUNCE_POOL.get_or_init(PageableBouncePool::new)
 }
 
 static PINNED_SLAB_LRU_CLOCK: AtomicU64 = AtomicU64::new(1);
@@ -2012,39 +2121,113 @@ impl DirectChunkPlan {
             }
         }
 
-        // Materialize small converted tensors inline into sorted `DirectInlinePatch` overlays.
+        // Materialize small converted tensors inline into sorted `DirectInlinePatch` overlays,
+        // parallelizing across worker threads when multiple patches exceed 256 KiB total.
         let mut patches: Vec<DirectInlinePatch> = Vec::with_capacity(pending_patches.len());
         let mut patch_disk_bytes_read = 0u64;
-        for job in pending_patches {
-            let raw = checkpoint.read(component, job.key).map_err(|e| {
-                describe_checkpoint_read_error(
-                    checkpoint,
-                    component,
-                    Some(&layout.name),
-                    Some(job.key),
-                    None,
-                    e,
-                )
-            })?;
-            patch_disk_bytes_read = patch_disk_bytes_read.saturating_add(raw.len() as u64);
-            let bytes = convert_packed_tensor_bytes(
-                job.role,
-                job.src_dtype,
-                raw,
-                job.expected_len,
-                job.key,
-            )?;
-            let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
-            let bytes = permute_channels_last_conv_weight_bytes(
-                bytes,
-                job.src_shape,
-                job.dst_shape,
-                elem_bytes,
-            );
-            patches.push(DirectInlinePatch {
-                region_offset: job.off,
-                bytes,
+        let patch_workers = if pending_patches.len() > 1 && total_patch_bytes >= 256 * 1024 {
+            pack_conversion_worker_count(pending_patches.len()).min(8)
+        } else {
+            1
+        };
+        if patch_workers <= 1 {
+            for job in pending_patches {
+                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(&layout.name),
+                        Some(job.key),
+                        None,
+                        e,
+                    )
+                })?;
+                patch_disk_bytes_read = patch_disk_bytes_read.saturating_add(raw.len() as u64);
+                let bytes = convert_packed_tensor_bytes(
+                    job.role,
+                    job.src_dtype,
+                    raw,
+                    job.expected_len,
+                    job.key,
+                )?;
+                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                let bytes = permute_channels_last_conv_weight_bytes(
+                    bytes,
+                    job.src_shape,
+                    job.dst_shape,
+                    elem_bytes,
+                );
+                patches.push(DirectInlinePatch {
+                    region_offset: job.off,
+                    bytes,
+                });
+            }
+        } else {
+            let mut buckets: Vec<Vec<PendingPatch<'_>>> =
+                (0..patch_workers).map(|_| Vec::new()).collect();
+            for (idx, job) in pending_patches.into_iter().enumerate() {
+                buckets[idx % patch_workers].push(job);
+            }
+            let results: Result<(Vec<DirectInlinePatch>, u64)> = std::thread::scope(|s| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|bucket| {
+                        s.spawn(move || -> Result<(Vec<DirectInlinePatch>, u64)> {
+                            let mut local_patches = Vec::with_capacity(bucket.len());
+                            let mut local_read = 0u64;
+                            for job in bucket {
+                                let raw = checkpoint.read(component, job.key).map_err(|e| {
+                                    describe_checkpoint_read_error(
+                                        checkpoint,
+                                        component,
+                                        Some(&layout.name),
+                                        Some(job.key),
+                                        None,
+                                        e,
+                                    )
+                                })?;
+                                local_read = local_read.saturating_add(raw.len() as u64);
+                                let bytes = convert_packed_tensor_bytes(
+                                    job.role,
+                                    job.src_dtype,
+                                    raw,
+                                    job.expected_len,
+                                    job.key,
+                                )?;
+                                let elem_bytes = if job.role == "convert_f32" { 4 } else { 2 };
+                                let bytes = permute_channels_last_conv_weight_bytes(
+                                    bytes,
+                                    job.src_shape,
+                                    job.dst_shape,
+                                    elem_bytes,
+                                );
+                                local_patches.push(DirectInlinePatch {
+                                    region_offset: job.off,
+                                    bytes,
+                                });
+                            }
+                            Ok((local_patches, local_read))
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::new();
+                let mut total_read = 0u64;
+                for h in handles {
+                    let (mut lp, lr) = h.join().map_err(|_| {
+                        Error::Weights(format!(
+                            "worker panicked while converting inline patches for region {:?}",
+                            layout.name
+                        ))
+                    })??;
+                    all.append(&mut lp);
+                    total_read = total_read.saturating_add(lr);
+                }
+                Ok((all, total_read))
             });
+            let (built, read_b) = results?;
+            patches = built;
+            patch_disk_bytes_read = read_b;
         }
         patches.sort_unstable_by_key(|p| p.region_offset);
 
@@ -2116,13 +2299,9 @@ impl DirectChunkPlan {
     }
 
     /// Fill `dst` representing `[window_start .. window_start + dst.len())` of this region by
-    /// reading directly from TensorFS chunk files via `pread` (`read_exact_at` on Unix), zeroing
-    /// inter-span alignment padding gaps, and overlaying any pre-converted [`DirectInlinePatch`]
-    /// entries overlapping this window.
-    ///
-    /// On Unix, windows reading `>= 8 MiB` fan out non-overlapping `2–4 MiB` `pread` slices across
-    /// up to 8 scoped worker threads (`std::thread::scope`, zero `unsafe`) so cold NVMe saturates
-    /// multi-queue bandwidth and warm OS page-cache reads keep pace with PCIe Gen5 H2D DMA.
+    /// reading directly from TensorFS chunk files via parallel pageable-bounce `pread` (never
+    /// targeting `cuMemHostAlloc` pages directly!), zeroing inter-span alignment padding gaps,
+    /// and overlaying any pre-converted [`DirectInlinePatch`] entries overlapping this window.
     pub fn fill_window(
         &self,
         checkpoint: &tensorfs::store::Checkpoint,
@@ -2144,11 +2323,34 @@ impl DirectChunkPlan {
         Ok(())
     }
 
+    /// Cached-FD variant of [`Self::fill_window`] sharing persistent `Arc<std::fs::File>` chunk
+    /// descriptors across windows and refills (eliminates per-block `openat`/`close` syscalls).
+    pub fn fill_window_with_shared_files(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        shared_files: &Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
+        window_start: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        self.fill_spans_window_with_shared_files(
+            checkpoint,
+            component,
+            region_name,
+            shared_files,
+            window_start,
+            dst,
+        )?;
+        self.apply_patches_to_window(window_start, dst);
+        Ok(())
+    }
+
     /// Populate every byte of `dst` for `[window_start .. window_start + dst.len())` without
-    /// pre-zeroing the whole buffer (`RS-9`): reads chunk spans directly via `pread`, zeroes ONLY
-    /// inter-span padding gaps and trailing bytes, and returns an [`InitProof`] certifying full
-    /// initialization. Caller overlays any [`Self::patches`] via [`Self::apply_patches_to_window`]
-    /// once converted to `&mut [u8]`.
+    /// pre-zeroing the whole buffer (`RS-9`): reads chunk spans in parallel through reusable
+    /// **pageable** bounce buffers (`global_pageable_bounce_pool`) before copying into `dst`
+    /// (avoiding direct `pread()` into `cuMemHostAlloc` VFIO pages), zeroes ONLY inter-span
+    /// padding gaps and trailing bytes, and returns an [`InitProof`] certifying full init.
     #[cfg(feature = "cuda")]
     pub(crate) fn fill_spans_window_uninit(
         &self,
@@ -2159,9 +2361,34 @@ impl DirectChunkPlan {
         window_start: usize,
         dst: crate::cuda_ffi::UninitByteSlice<'_>,
     ) -> Result<crate::cuda_ffi::InitProof> {
+        let cache = Mutex::new(BTreeMap::new());
+        let proof = self.fill_spans_window_uninit_with_shared_files(
+            checkpoint,
+            component,
+            region_name,
+            &cache,
+            window_start,
+            dst,
+        )?;
+        let _ = open_files;
+        Ok(proof)
+    }
+
+    /// Shared-FD variant of [`Self::fill_spans_window_uninit`] reusing cached `Arc<File>` handles
+    /// and staging every `pread()` through [`global_pageable_bounce_pool`].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn fill_spans_window_uninit_with_shared_files(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        shared_files: &Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
+        window_start: usize,
+        dst: crate::cuda_ffi::UninitByteSlice<'_>,
+    ) -> Result<crate::cuda_ffi::InitProof> {
         use crate::cuda_ffi::{InitProof, UninitByteSlice};
 
-        const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+        const PARALLEL_READ_MIN_BYTES: usize = 4 * 1024 * 1024;
         const PARALLEL_MAX_WORKERS: usize = 8;
         const PARALLEL_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
         const PARALLEL_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
@@ -2180,6 +2407,7 @@ impl DirectChunkPlan {
             rel_end: usize,
         }
         let mut segs: Vec<WindowSeg> = Vec::new();
+        let mut needed_chunks: Vec<usize> = Vec::new();
         let mut total_read_bytes = 0usize;
         for span in &self.spans[first_idx..] {
             if span.region_offset >= window_end {
@@ -2191,20 +2419,8 @@ impl DirectChunkPlan {
             if ov_start >= ov_end {
                 continue;
             }
-            if let std::collections::btree_map::Entry::Vacant(e) = open_files.entry(span.chunk_index)
-            {
-                let opened = checkpoint.chunk(span.chunk_index).map_err(|err| {
-                    let (tk, pr) = self.owner_for_chunk(span.chunk_index);
-                    describe_checkpoint_read_error(
-                        checkpoint,
-                        component,
-                        Some(region_name),
-                        tk,
-                        pr,
-                        err,
-                    )
-                })?;
-                e.insert(opened);
+            if !needed_chunks.contains(&span.chunk_index) {
+                needed_chunks.push(span.chunk_index);
             }
             let rel_start = ov_start - window_start;
             let rel_end = ov_end - window_start;
@@ -2221,6 +2437,14 @@ impl DirectChunkPlan {
             return Ok(dst.zero());
         }
 
+        let files_map = self.resolve_shared_chunk_files(
+            checkpoint,
+            component,
+            region_name,
+            shared_files,
+            &needed_chunks,
+        )?;
+
         #[cfg(any(unix, windows))]
         let max_workers = if total_read_bytes >= PARALLEL_READ_MIN_BYTES {
             std::thread::available_parallelism()
@@ -2229,10 +2453,13 @@ impl DirectChunkPlan {
         } else {
             1
         };
+        #[cfg(not(any(unix, windows)))]
+        let max_workers = 1usize;
 
         let mut proof = InitProof::empty();
         let slice_bytes = if max_workers > 1 {
-            (total_read_bytes / max_workers).clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES)
+            (total_read_bytes / max_workers)
+                .clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES)
         } else {
             usize::MAX
         };
@@ -2266,7 +2493,7 @@ impl DirectChunkPlan {
         {
             let workers = jobs.len().min(max_workers);
             if workers > 1 {
-                let open_files_ref: &BTreeMap<usize, std::fs::File> = &*open_files;
+                let files_ref: &BTreeMap<usize, Arc<std::fs::File>> = &files_map;
                 let batch_size = jobs.len().div_ceil(workers);
                 let mut batches: Vec<Vec<(usize, u64, UninitByteSlice<'_>)>> =
                     Vec::with_capacity(workers);
@@ -2279,12 +2506,16 @@ impl DirectChunkPlan {
 
                 let run_batch = |batch: Vec<(usize, u64, UninitByteSlice<'_>)>|
                  -> std::result::Result<InitProof, (usize, std::io::Error)> {
+                    let max_len = batch.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+                    let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+                    let bounce = bounce_guard.as_mut_vec();
                     let mut local = InitProof::empty();
                     for (chunk_idx, src_off, slice) in batch {
-                        let file = &open_files_ref[&chunk_idx];
-                        let p = slice
-                            .read_exact_at(file, src_off)
-                            .map_err(|io_err| (chunk_idx, io_err))?;
+                        let file = &files_ref[&chunk_idx];
+                        let p = read_exact_at_uninit_via_pageable_bounce(
+                            file, src_off, slice, bounce,
+                        )
+                        .map_err(|io_err| (chunk_idx, io_err))?;
                         local = local.combine(p);
                     }
                     Ok(local)
@@ -2350,26 +2581,75 @@ impl DirectChunkPlan {
             }
         }
 
+        let max_len = jobs.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+        let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+        let bounce = bounce_guard.as_mut_vec();
         for (chunk_index, src_off, slice) in jobs {
-            let file = &open_files[&chunk_index];
-            let p = slice.read_exact_at(file, src_off).map_err(|io_err| {
-                let (tk, pr) = self.owner_for_chunk(chunk_index);
-                describe_checkpoint_read_error(
-                    checkpoint,
-                    component,
-                    Some(region_name),
-                    tk,
-                    pr,
-                    tensorfs::store::Error::Io {
-                        op: "read",
-                        path: checkpoint.chunk_path(chunk_index),
-                        source: io_err,
-                    },
-                )
-            })?;
+            let file = &files_map[&chunk_index];
+            let p = read_exact_at_uninit_via_pageable_bounce(file, src_off, slice, bounce)
+                .map_err(|io_err| {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(chunk_index),
+                            source: io_err,
+                        },
+                    )
+                })?;
             proof = proof.combine(p);
         }
         Ok(proof)
+    }
+
+    fn resolve_shared_chunk_files(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        shared_files: &Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
+        needed_chunks: &[usize],
+    ) -> Result<BTreeMap<usize, Arc<std::fs::File>>> {
+        let mut out = BTreeMap::new();
+        let mut missing = Vec::new();
+        {
+            let guard = shared_files.lock().unwrap_or_else(|e| e.into_inner());
+            for &idx in needed_chunks {
+                if let Some(f) = guard.get(&idx) {
+                    out.insert(idx, Arc::clone(f));
+                } else {
+                    missing.push(idx);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            let mut opened = Vec::with_capacity(missing.len());
+            for idx in missing {
+                let file = checkpoint.chunk(idx).map_err(|err| {
+                    let (tk, pr) = self.owner_for_chunk(idx);
+                    describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        err,
+                    )
+                })?;
+                opened.push((idx, Arc::new(file)));
+            }
+            let mut guard = shared_files.lock().unwrap_or_else(|e| e.into_inner());
+            for (idx, arc_f) in opened {
+                let entry = guard.entry(idx).or_insert(arc_f);
+                out.insert(idx, Arc::clone(entry));
+            }
+        }
+        Ok(out)
     }
 
     fn apply_patches_to_window(&self, window_start: usize, dst: &mut [u8]) {
@@ -2406,7 +2686,7 @@ impl DirectChunkPlan {
         window_start: usize,
         dst: &mut [u8],
     ) -> Result<()> {
-        const PARALLEL_READ_MIN_BYTES: usize = 8 * 1024 * 1024;
+        const PARALLEL_READ_MIN_BYTES: usize = 4 * 1024 * 1024;
         const PARALLEL_MAX_WORKERS: usize = 8;
         const PARALLEL_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
         const PARALLEL_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
@@ -2520,9 +2800,12 @@ impl DirectChunkPlan {
                 }
 
                 let run_batch = |batch: Vec<(usize, u64, &mut [u8])>| -> std::result::Result<(), (usize, std::io::Error)> {
+                    let max_len = batch.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+                    let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+                    let bounce = bounce_guard.as_mut_vec();
                     for (chunk_idx, src_off, slice) in batch {
                         let file = &open_files_ref[&chunk_idx];
-                        read_exact_at_file_ref(file, src_off, slice)
+                        read_exact_at_via_pageable_bounce(file, src_off, slice, bounce)
                             .map_err(|io_err| (chunk_idx, io_err))?;
                     }
                     Ok(())
@@ -2566,10 +2849,13 @@ impl DirectChunkPlan {
                 return Ok(());
             }
 
-            // Degenerate single-job case after splitting: execute directly on caller thread.
+            // Degenerate single-job case after splitting: stage through pageable bounce on caller.
+            let max_len = jobs.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+            let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+            let bounce = bounce_guard.as_mut_vec();
             for (chunk_index, src_off, slice) in jobs {
                 let file = &open_files[&chunk_index];
-                read_exact_at_file_ref(file, src_off, slice).map_err(|io_err| {
+                read_exact_at_via_pageable_bounce(file, src_off, slice, bounce).map_err(|io_err| {
                     let (tk, pr) = self.owner_for_chunk(chunk_index);
                     describe_checkpoint_read_error(
                         checkpoint,
@@ -2588,6 +2874,9 @@ impl DirectChunkPlan {
             return Ok(());
         }
 
+        let max_seg_len = segs.iter().map(|s| s.rel_end - s.rel_start).max().unwrap_or(0);
+        let mut bounce_guard = global_pageable_bounce_pool().checkout(max_seg_len);
+        let bounce = bounce_guard.as_mut_vec();
         let mut written_cursor = 0usize;
         for seg in &segs {
             if seg.rel_start > written_cursor {
@@ -2596,9 +2885,227 @@ impl DirectChunkPlan {
             let file = open_files
                 .get_mut(&seg.chunk_index)
                 .expect("chunk file opened above");
-            read_exact_at_file(file, seg.src_offset, &mut dst[seg.rel_start..seg.rel_end])
-                .map_err(|io_err| {
-                    let (tk, pr) = self.owner_for_chunk(seg.chunk_index);
+            read_exact_at_via_pageable_bounce_mut(
+                file,
+                seg.src_offset,
+                &mut dst[seg.rel_start..seg.rel_end],
+                bounce,
+            )
+            .map_err(|io_err| {
+                let (tk, pr) = self.owner_for_chunk(seg.chunk_index);
+                describe_checkpoint_read_error(
+                    checkpoint,
+                    component,
+                    Some(region_name),
+                    tk,
+                    pr,
+                    tensorfs::store::Error::Io {
+                        op: "read",
+                        path: checkpoint.chunk_path(seg.chunk_index),
+                        source: io_err,
+                    },
+                )
+            })?;
+            written_cursor = seg.rel_end;
+        }
+        if written_cursor < dst.len() {
+            dst[written_cursor..].fill(0);
+        }
+        Ok(())
+    }
+
+    fn fill_spans_window_with_shared_files(
+        &self,
+        checkpoint: &tensorfs::store::Checkpoint,
+        component: &str,
+        region_name: &str,
+        shared_files: &Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
+        window_start: usize,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        const PARALLEL_READ_MIN_BYTES: usize = 4 * 1024 * 1024;
+        const PARALLEL_MAX_WORKERS: usize = 8;
+        const PARALLEL_MIN_SLICE_BYTES: usize = 2 * 1024 * 1024;
+        const PARALLEL_MAX_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
+        let window_end = window_start.checked_add(dst.len()).ok_or_else(|| {
+            Error::Weights(format!("region {region_name:?}: window offset overflow"))
+        })?;
+        let first_idx = self
+            .spans
+            .partition_point(|s| s.region_offset + s.length <= window_start);
+
+        struct WindowSeg {
+            chunk_index: usize,
+            src_offset: u64,
+            rel_start: usize,
+            rel_end: usize,
+        }
+        let mut segs: Vec<WindowSeg> = Vec::new();
+        let mut needed_chunks: Vec<usize> = Vec::new();
+        let mut total_read_bytes = 0usize;
+        for span in &self.spans[first_idx..] {
+            if span.region_offset >= window_end {
+                break;
+            }
+            let span_end = span.region_offset + span.length;
+            let ov_start = span.region_offset.max(window_start);
+            let ov_end = span_end.min(window_end);
+            if ov_start >= ov_end {
+                continue;
+            }
+            if !needed_chunks.contains(&span.chunk_index) {
+                needed_chunks.push(span.chunk_index);
+            }
+            let rel_start = ov_start - window_start;
+            let rel_end = ov_end - window_start;
+            total_read_bytes += rel_end - rel_start;
+            segs.push(WindowSeg {
+                chunk_index: span.chunk_index,
+                src_offset: span.file_offset + (ov_start - span.region_offset) as u64,
+                rel_start,
+                rel_end,
+            });
+        }
+
+        if segs.is_empty() {
+            dst.fill(0);
+            return Ok(());
+        }
+
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = shared_files;
+            let mut open_files = BTreeMap::new();
+            return self.fill_spans_window(
+                checkpoint,
+                component,
+                region_name,
+                &mut open_files,
+                window_start,
+                dst,
+            );
+        }
+
+        #[cfg(any(unix, windows))]
+        {
+            let files_map = self.resolve_shared_chunk_files(
+                checkpoint,
+                component,
+                region_name,
+                shared_files,
+                &needed_chunks,
+            )?;
+
+            let max_workers = if total_read_bytes >= PARALLEL_READ_MIN_BYTES {
+                std::thread::available_parallelism()
+                    .map_or(1, |n| n.get())
+                    .min(PARALLEL_MAX_WORKERS)
+            } else {
+                1
+            };
+
+            let slice_bytes = if max_workers > 1 {
+                (total_read_bytes / max_workers)
+                    .clamp(PARALLEL_MIN_SLICE_BYTES, PARALLEL_MAX_SLICE_BYTES)
+            } else {
+                usize::MAX
+            };
+            let mut jobs: Vec<(usize, u64, &mut [u8])> = Vec::new();
+            let mut rest = dst;
+            let mut cursor = 0usize;
+            for seg in &segs {
+                if seg.rel_start > cursor {
+                    let (gap, tail) = rest.split_at_mut(seg.rel_start - cursor);
+                    gap.fill(0);
+                    rest = tail;
+                }
+                let seg_len = seg.rel_end - seg.rel_start;
+                let (mut seg_dst, tail) = rest.split_at_mut(seg_len);
+                rest = tail;
+                cursor = seg.rel_end;
+                let mut src_off = seg.src_offset;
+                while !seg_dst.is_empty() {
+                    let take = seg_dst.len().min(slice_bytes);
+                    let (piece, rem) = seg_dst.split_at_mut(take);
+                    jobs.push((seg.chunk_index, src_off, piece));
+                    src_off += take as u64;
+                    seg_dst = rem;
+                }
+            }
+            if !rest.is_empty() {
+                rest.fill(0);
+            }
+
+            let workers = jobs.len().min(max_workers);
+            if workers > 1 {
+                let files_ref: &BTreeMap<usize, Arc<std::fs::File>> = &files_map;
+                let batch_size = jobs.len().div_ceil(workers);
+                let mut batches: Vec<Vec<(usize, u64, &mut [u8])>> = Vec::with_capacity(workers);
+                let mut remaining = jobs;
+                while !remaining.is_empty() {
+                    let split_at = remaining.len().saturating_sub(batch_size);
+                    let batch = remaining.split_off(split_at);
+                    batches.push(batch);
+                }
+
+                let run_batch = |batch: Vec<(usize, u64, &mut [u8])>| -> std::result::Result<(), (usize, std::io::Error)> {
+                    let max_len = batch.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+                    let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+                    let bounce = bounce_guard.as_mut_vec();
+                    for (chunk_idx, src_off, slice) in batch {
+                        let file = &files_ref[&chunk_idx];
+                        read_exact_at_via_pageable_bounce(file, src_off, slice, bounce)
+                            .map_err(|io_err| (chunk_idx, io_err))?;
+                    }
+                    Ok(())
+                };
+
+                let first_err: Option<(usize, std::io::Error)> = std::thread::scope(|s| {
+                    let mut iter = batches.into_iter();
+                    let first_batch = iter.next();
+                    let handles: Vec<_> = iter
+                        .map(|batch| s.spawn(move || run_batch(batch)))
+                        .collect();
+                    let mut err = first_batch.and_then(|b| run_batch(b).err());
+                    for handle in handles {
+                        match handle.join() {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => {
+                                if err.is_none() {
+                                    err = Some(e);
+                                }
+                            }
+                            Err(payload) => std::panic::resume_unwind(payload),
+                        }
+                    }
+                    err
+                });
+                if let Some((chunk_index, io_err)) = first_err {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
+                    return Err(describe_checkpoint_read_error(
+                        checkpoint,
+                        component,
+                        Some(region_name),
+                        tk,
+                        pr,
+                        tensorfs::store::Error::Io {
+                            op: "read",
+                            path: checkpoint.chunk_path(chunk_index),
+                            source: io_err,
+                        },
+                    ));
+                }
+                return Ok(());
+            }
+
+            let max_len = jobs.iter().map(|(_, _, s)| s.len()).max().unwrap_or(0);
+            let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+            let bounce = bounce_guard.as_mut_vec();
+            for (chunk_index, src_off, slice) in jobs {
+                let file = &files_map[&chunk_index];
+                read_exact_at_via_pageable_bounce(file, src_off, slice, bounce).map_err(|io_err| {
+                    let (tk, pr) = self.owner_for_chunk(chunk_index);
                     describe_checkpoint_read_error(
                         checkpoint,
                         component,
@@ -2607,17 +3114,14 @@ impl DirectChunkPlan {
                         pr,
                         tensorfs::store::Error::Io {
                             op: "read",
-                            path: checkpoint.chunk_path(seg.chunk_index),
+                            path: checkpoint.chunk_path(chunk_index),
                             source: io_err,
                         },
                     )
                 })?;
-            written_cursor = seg.rel_end;
+            }
+            Ok(())
         }
-        if written_cursor < dst.len() {
-            dst[written_cursor..].fill(0);
-        }
-        Ok(())
     }
 
     fn owner_for_chunk(&self, chunk_index: usize) -> (Option<&str>, Option<&str>) {
@@ -2704,6 +3208,98 @@ fn read_exact_at_file(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> 
     use std::io::{Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(buf)
+}
+
+/// Stage OS `pread()` through an ordinary pageable `bounce` buffer before copying into `dst`
+/// (which may be a `cuMemHostAlloc` DMA-pinned buffer where direct kernel `pread()` collapses to
+/// ~16 MB/s on cloud VFIO GPUs).
+#[cfg(any(unix, windows))]
+fn read_exact_at_via_pageable_bounce(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    bounce: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let want_cap = dst.len().min(PAGEABLE_BOUNCE_CHUNK_BYTES);
+    if bounce.len() < want_cap {
+        bounce.resize(want_cap, 0);
+    }
+    while !dst.is_empty() {
+        let take = dst.len().min(bounce.len());
+        read_exact_at_file_ref(file, offset, &mut bounce[..take])?;
+        dst[..take].copy_from_slice(&bounce[..take]);
+        offset = offset.checked_add(take as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file read offset overflow")
+        })?;
+        dst = &mut dst[take..];
+    }
+    Ok(())
+}
+
+fn read_exact_at_via_pageable_bounce_mut(
+    file: &mut std::fs::File,
+    mut offset: u64,
+    mut dst: &mut [u8],
+    bounce: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
+    }
+    let want_cap = dst.len().min(PAGEABLE_BOUNCE_CHUNK_BYTES);
+    if bounce.len() < want_cap {
+        bounce.resize(want_cap, 0);
+    }
+    while !dst.is_empty() {
+        let take = dst.len().min(bounce.len());
+        read_exact_at_file(file, offset, &mut bounce[..take])?;
+        dst[..take].copy_from_slice(&bounce[..take]);
+        offset = offset.checked_add(take as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file read offset overflow")
+        })?;
+        dst = &mut dst[take..];
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "cuda", any(unix, windows)))]
+fn read_exact_at_uninit_via_pageable_bounce(
+    file: &std::fs::File,
+    mut offset: u64,
+    mut dst: crate::cuda_ffi::UninitByteSlice<'_>,
+    bounce: &mut Vec<u8>,
+) -> std::io::Result<crate::cuda_ffi::InitProof> {
+    let mut proof = crate::cuda_ffi::InitProof::empty();
+    if dst.is_empty() {
+        return Ok(proof);
+    }
+    let want_cap = dst.len().min(PAGEABLE_BOUNCE_CHUNK_BYTES);
+    if bounce.len() < want_cap {
+        bounce.resize(want_cap, 0);
+    }
+    while !dst.is_empty() {
+        let take = dst.len().min(bounce.len());
+        let (head, tail) = dst.split_at(take);
+        read_exact_at_file_ref(file, offset, &mut bounce[..take])?;
+        proof = proof.combine(head.copy_from(&bounce[..take]));
+        offset = offset.checked_add(take as u64).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "file read offset overflow")
+        })?;
+        dst = tail;
+    }
+    Ok(proof)
+}
+
+#[cfg(all(feature = "cuda", not(any(unix, windows))))]
+fn read_exact_at_uninit_via_pageable_bounce(
+    file: &std::fs::File,
+    offset: u64,
+    dst: crate::cuda_ffi::UninitByteSlice<'_>,
+    _bounce: &mut Vec<u8>,
+) -> std::io::Result<crate::cuda_ffi::InitProof> {
+    dst.read_exact_at(file, offset)
 }
 
 #[inline]
@@ -3073,22 +3669,365 @@ pub fn prepack_checkpoint_regions_into_host_pool(
     })
 }
 
+/// Configuration for [`PrefetchPipeline`] (and CUDA `varena_bind::AsyncWeightLoader`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefetchPipelineConfig {
+    /// Maximum concurrent I/O worker threads reading checkpoint chunks via [`PageableBouncePool`].
+    pub io_workers: usize,
+    /// Number of reusable host staging buffers in the bounded ring (`>= io_workers`).
+    pub ring_slots: usize,
+    /// VRAM headroom margin preserved by non-evicting background GPU pre-uploads.
+    pub vram_margin_bytes: usize,
+}
+
+impl Default for PrefetchPipelineConfig {
+    fn default() -> Self {
+        let io_workers = std::thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(2, 8);
+        Self {
+            io_workers,
+            ring_slots: io_workers.max(4),
+            vram_margin_bytes: 512 * 1024 * 1024,
+        }
+    }
+}
+
+/// Telemetry returned by [`PrefetchPipeline`] and `AsyncWeightLoader::prefetch_regions`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PrefetchPipelineStats {
+    pub regions_submitted: u64,
+    pub regions_completed: u64,
+    pub regions_deduplicated: u64,
+    pub regions_skipped_headroom: u64,
+    pub bytes_read_from_disk: u64,
+    pub bytes_reused_from_pinned_cache: u64,
+    pub bytes_uploaded: u64,
+}
+
+/// One direct-streamable checkpoint region queued for [`PrefetchPipeline`].
+#[derive(Debug, Clone)]
+pub struct PrefetchItem {
+    pub name: String,
+    pub plan: DirectChunkPlan,
+    pub pin_class: varena::PinClass,
+    pub shared_key: SharedPinnedRegionKey,
+    pub content_sha: Option<ChunkSha256>,
+    pub owner_tag: String,
+}
+
+/// Bounded multi-stage prefetch pipeline overlapping parallel pageable-bounce NVMe `pread`
+/// (with `SharedPinnedHostWeightCache` instant hits and cached chunk file descriptors) against
+/// an ordered consumer/upload stage using a bounded ring of reusable staging buffers (zero
+/// per-block buffer churn once warm).
+pub struct PrefetchPipeline;
+
+impl PrefetchPipeline {
+    /// Run the bounded prefetch pipeline over `items`, prioritizing [`varena::PinClass::LoopPrefix`]
+    /// items first and delivering each region's contiguous bytes in order to `on_region_ready`.
+    ///
+    /// - When `cache` already holds a populated slab for `(item.shared_key, item.content_sha)`,
+    ///   delivers it with **0 disk I/O** (`bytes_reused_from_pinned_cache += len`).
+    /// - Otherwise reads via [`DirectChunkPlan::fill_window_with_shared_files`] (parallel
+    ///   [`PageableBouncePool`] `pread` + inline patches) into a recycled ring buffer.
+    /// - Returning `Ok(false)` from `on_region_ready` stops scheduling further regions cleanly
+    ///   (e.g. tight VRAM headroom or active CUDA graph capture) without treating it as an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_with_cache<T, B, F>(
+        config: PrefetchPipelineConfig,
+        checkpoint: &Checkpoint,
+        component: &str,
+        items: &[PrefetchItem],
+        cache: Option<&SharedPinnedHostWeightCache<T>>,
+        as_bytes: B,
+        cancel: &AtomicBool,
+        mut on_region_ready: F,
+    ) -> Result<PrefetchPipelineStats>
+    where
+        T: PinnedBackingPayload + 'static,
+        B: Fn(&T) -> &[u8] + Send + Sync,
+        F: FnMut(&PrefetchItem, &[u8]) -> Result<bool>,
+    {
+        let mut stats = PrefetchPipelineStats {
+            regions_submitted: items.len() as u64,
+            ..Default::default()
+        };
+        if items.is_empty() || cancel.load(Ordering::Acquire) {
+            return Ok(stats);
+        }
+
+        // Order `LoopPrefix` items ahead of `StreamTail` / `Evictable` while preserving relative
+        // block order within each priority class.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_by(|&a, &b| items[b].pin_class.cmp(&items[a].pin_class));
+
+        let io_workers = config.io_workers.max(1).min(order.len());
+        // Guarantee `ring_slots >= io_workers` so the worker owning `next_expected` can NEVER
+        // deadlock waiting on out-of-order workers for a free staging slot.
+        let ring_slots = config.ring_slots.max(io_workers).max(1);
+
+        enum ReadyPayload<T> {
+            Cached(T),
+            Staged { buf: Vec<u8>, len: usize, disk_bytes: u64 },
+        }
+
+        struct RingState<T> {
+            free_bufs: Vec<Vec<u8>>,
+            allocated_bufs: usize,
+            ready: VecDeque<(usize, usize, Result<ReadyPayload<T>>)>,
+            active_producers: usize,
+            stop: bool,
+        }
+
+        let ring_mu = Mutex::new(RingState::<T> {
+            free_bufs: Vec::with_capacity(ring_slots),
+            allocated_bufs: 0,
+            ready: VecDeque::with_capacity(ring_slots),
+            active_producers: io_workers,
+            stop: false,
+        });
+        let ring_free_cv = Condvar::new();
+        let ring_ready_cv = Condvar::new();
+        let next_work = AtomicUsize::new(0);
+        let shared_files: Mutex<BTreeMap<usize, Arc<std::fs::File>>> = Mutex::new(BTreeMap::new());
+
+        let stop_flag = || {
+            cancel.load(Ordering::Acquire)
+                || ring_mu.lock().unwrap_or_else(|e| e.into_inner()).stop
+        };
+
+        let consumer_result: Result<()> = std::thread::scope(|s| {
+            let mut producer_handles = Vec::with_capacity(io_workers);
+            for _ in 0..io_workers {
+                let order_ref = &order;
+                let ring_mu_ref = &ring_mu;
+                let ring_free_ref = &ring_free_cv;
+                let ring_ready_ref = &ring_ready_cv;
+                let next_work_ref = &next_work;
+                let shared_files_ref = &shared_files;
+                producer_handles.push(s.spawn(move || {
+                    loop {
+                        if cancel.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let seq = next_work_ref.fetch_add(1, Ordering::AcqRel);
+                        if seq >= order_ref.len() {
+                            break;
+                        }
+                        if ring_mu_ref.lock().unwrap_or_else(|e| e.into_inner()).stop {
+                            break;
+                        }
+                        let item_idx = order_ref[seq];
+                        let item = &items[item_idx];
+
+                        // Fast path: reuse already-cached pinned host slab with 0 disk I/O!
+                        if let Some(c) = cache
+                            && let Some(hit) = c.get(&item.shared_key, item.content_sha)
+                        {
+                            let mut st = ring_mu_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            if st.stop {
+                                break;
+                            }
+                            st.ready.push_back((seq, item_idx, Ok(ReadyPayload::Cached(hit))));
+                            ring_ready_ref.notify_one();
+                            continue;
+                        }
+
+                        // Checkout or lazily allocate one bounded reusable staging buffer.
+                        let mut buf = {
+                            let mut st = ring_mu_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if st.stop || cancel.load(Ordering::Acquire) {
+                                    break None;
+                                }
+                                if let Some(b) = st.free_bufs.pop() {
+                                    break Some(b);
+                                }
+                                if st.allocated_bufs < ring_slots {
+                                    st.allocated_bufs += 1;
+                                    break Some(Vec::new());
+                                }
+                                st = ring_free_ref.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let Some(mut staging) = buf.take() else {
+                            break;
+                        };
+                        let len = item.plan.region_len;
+                        if staging.len() < len {
+                            staging.resize(len, 0);
+                        }
+                        let res = item
+                            .plan
+                            .fill_window_with_shared_files(
+                                checkpoint,
+                                component,
+                                &item.name,
+                                shared_files_ref,
+                                0,
+                                &mut staging[..len],
+                            )
+                            .map(|()| ReadyPayload::Staged {
+                                buf: staging,
+                                len,
+                                disk_bytes: item.plan.total_data_bytes,
+                            });
+                        let mut st = ring_mu_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        st.ready.push_back((seq, item_idx, res));
+                        ring_ready_ref.notify_one();
+                    }
+
+                    let mut st = ring_mu_ref.lock().unwrap_or_else(|e| e.into_inner());
+                    st.active_producers = st.active_producers.saturating_sub(1);
+                    ring_ready_ref.notify_all();
+                }));
+            }
+
+            // Consumer stage: drain in exact deterministic `seq` order and recycle staging buffers.
+            let mut next_expected = 0usize;
+            let mut buffered: BTreeMap<usize, (usize, Result<ReadyPayload<T>>)> = BTreeMap::new();
+            let mut first_err: Option<Error> = None;
+
+            while next_expected < order.len() && first_err.is_none() && !stop_flag() {
+                while !buffered.contains_key(&next_expected) {
+                    let popped = {
+                        let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(entry) = st.ready.pop_front() {
+                                break Some(entry);
+                            }
+                            if st.active_producers == 0 || st.stop || cancel.load(Ordering::Acquire) {
+                                break None;
+                            }
+                            st = ring_ready_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some((seq, item_idx, payload_res)) = popped else {
+                        break;
+                    };
+                    buffered.insert(seq, (item_idx, payload_res));
+                }
+
+                let Some((item_idx, payload_res)) = buffered.remove(&next_expected) else {
+                    break;
+                };
+                next_expected += 1;
+                let item = &items[item_idx];
+                match payload_res {
+                    Ok(ReadyPayload::Cached(val)) => {
+                        let slice = as_bytes(&val);
+                        stats.bytes_reused_from_pinned_cache = stats
+                            .bytes_reused_from_pinned_cache
+                            .saturating_add(slice.len() as u64);
+                        match on_region_ready(item, slice) {
+                            Ok(true) => {
+                                stats.regions_completed += 1;
+                                stats.bytes_uploaded =
+                                    stats.bytes_uploaded.saturating_add(slice.len() as u64);
+                            }
+                            Ok(false) => {
+                                stats.regions_skipped_headroom += 1;
+                                let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.stop = true;
+                                ring_free_cv.notify_all();
+                                break;
+                            }
+                            Err(err) => {
+                                first_err = Some(err);
+                                let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.stop = true;
+                                ring_free_cv.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    Ok(ReadyPayload::Staged {
+                        buf,
+                        len,
+                        disk_bytes,
+                    }) => {
+                        stats.bytes_read_from_disk =
+                            stats.bytes_read_from_disk.saturating_add(disk_bytes);
+                        let res = on_region_ready(item, &buf[..len]);
+                        // Recycle staging buffer back to the bounded ring immediately!
+                        {
+                            let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                            st.free_bufs.push(buf);
+                            ring_free_cv.notify_one();
+                        }
+                        match res {
+                            Ok(true) => {
+                                stats.regions_completed += 1;
+                                stats.bytes_uploaded =
+                                    stats.bytes_uploaded.saturating_add(len as u64);
+                            }
+                            Ok(false) => {
+                                stats.regions_skipped_headroom += 1;
+                                let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.stop = true;
+                                ring_free_cv.notify_all();
+                                break;
+                            }
+                            Err(err) => {
+                                first_err = Some(err);
+                                let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                                st.stop = true;
+                                ring_free_cv.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        first_err = Some(err);
+                        let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                        st.stop = true;
+                        ring_free_cv.notify_all();
+                        break;
+                    }
+                }
+            }
+
+            // Signal stop & recycle any remaining buffered staging slots so all producers exit.
+            {
+                let mut st = ring_mu.lock().unwrap_or_else(|e| e.into_inner());
+                st.stop = true;
+                for (_, (_, payload)) in buffered {
+                    if let Ok(ReadyPayload::Staged { buf, .. }) = payload {
+                        st.free_bufs.push(buf);
+                    }
+                }
+                ring_free_cv.notify_all();
+            }
+            for handle in producer_handles {
+                let _ = handle.join();
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        });
+        consumer_result?;
+        Ok(stats)
+    }
+}
+
 #[cfg(feature = "cuda")]
 pub mod varena_bind {
     //! Live `varena::Region` weight binding for `--features cuda`.
 
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tensorfs::store::Checkpoint;
     use varena::chunk_slab::{ChunkSha256, HostChunkPool, HostSlab, SlabPoolStats};
 
     use super::{
-        BlockRegionLayout, BoundTensor, DirectChunkPlan, PinnedBackingPayload, QuantLane,
-        ResolvedModelWeights, SharedPinnedHostCacheStats, SharedPinnedHostWeightCache,
-        SharedPinnedRegionKey, SharedPinnedSlot, compute_region_content_sha256,
-        direct_pinned_owner_tag, global_host_bytes_pool,
+        BlockRegionLayout, BoundTensor, DirectChunkPlan, PinnedBackingPayload,
+        PrefetchPipelineConfig, PrefetchPipelineStats, QuantLane, ResolvedModelWeights,
+        SharedPinnedHostCacheStats, SharedPinnedHostWeightCache, SharedPinnedRegionKey,
+        SharedPinnedSlot, compute_region_content_sha256, direct_pinned_owner_tag,
+        global_host_bytes_pool,
     };
     use crate::cuda_ffi::varena_bridge::{
         VarenaUploadContext, map_varena_err, prefetch_region_on, release_pin_fenced, use_region_on,
@@ -3140,11 +4079,174 @@ pub mod varena_bind {
         pub completed: bool,
     }
 
-    /// Background secondary-stream async H2D pre-upload for a queued model (`#4301`):
-    /// creates content-addressed `varena::Region`s backed by a dedicated **low-priority**
-    /// non-blocking `CU_STREAM_NON_BLOCKING` copy stream (`VarenaUploadContext::from_runtime_low_priority`)
-    /// and uploads each block only when free VRAM exceeds `block_bytes + vram_margin_bytes`
-    /// without evicting any active pages and without blocking Model A's GPU stream.
+    /// RAII handle for a background [`AsyncWeightLoader::prefetch_regions`] task.
+    ///
+    /// Cancels and joins the background loader thread cleanly on drop if not explicitly waited.
+    pub struct AsyncPrefetchHandle {
+        cancel: Arc<AtomicBool>,
+        done: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<PrefetchPipelineStats>>,
+    }
+
+    impl AsyncPrefetchHandle {
+        /// Request prompt cooperative cancellation of the background pre-upload task.
+        pub fn cancel(&self) {
+            self.cancel.store(true, Ordering::Release);
+        }
+
+        /// Returns `true` once the background pre-upload thread has finished.
+        pub fn is_done(&self) -> bool {
+            self.done.load(Ordering::Acquire)
+        }
+
+        /// Wait for the background pre-upload thread to finish and return its telemetry snapshot.
+        pub fn wait(mut self) -> PrefetchPipelineStats {
+            self.join
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for AsyncPrefetchHandle {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+            if let Some(handle) = self.join.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Background cold-boot async weight pre-uploader (`Owner decision 2026-12-21`):
+    /// pipelines parallel pageable-bounce NVMe `pread` through a pre-allocated reusable pinned
+    /// staging ring (`VarenaUploadContext`, zero per-block `cuMemHostAlloc` stalls) onto an
+    /// asynchronous CUDA H2D copy stream so `LoopPrefix` / `FullResident` blocks pre-upload
+    /// concurrently during model load and text-encoder execution!
+    pub struct AsyncWeightLoader {
+        device: Arc<varena::GpuMemoryManager>,
+        upload: Arc<VarenaUploadContext>,
+        config: PrefetchPipelineConfig,
+    }
+
+    impl AsyncWeightLoader {
+        /// Create a loader backed by a dedicated CUDA upload context (`low_priority = true` for
+        /// non-interfering background pre-uploads alongside an active model).
+        pub fn new(
+            runtime: &CudaBlockGraphRuntime,
+            device: Arc<varena::GpuMemoryManager>,
+            low_priority: bool,
+        ) -> Result<Self> {
+            let upload = if low_priority {
+                Arc::new(VarenaUploadContext::from_runtime_low_priority(runtime)?)
+            } else {
+                let ctx = VarenaUploadContext::from_runtime(runtime)?;
+                ctx.set_async_enabled(true);
+                Arc::new(ctx)
+            };
+            Ok(Self {
+                device,
+                upload,
+                config: PrefetchPipelineConfig::default(),
+            })
+        }
+
+        /// Wrap an existing [`VarenaUploadContext`] and [`PrefetchPipelineConfig`].
+        pub fn with_upload(
+            device: Arc<varena::GpuMemoryManager>,
+            upload: Arc<VarenaUploadContext>,
+            config: PrefetchPipelineConfig,
+        ) -> Self {
+            Self {
+                device,
+                upload,
+                config,
+            }
+        }
+
+        /// Return the underlying [`VarenaUploadContext`] owning the reusable pinned staging ring.
+        pub fn upload_context(&self) -> Arc<VarenaUploadContext> {
+            Arc::clone(&self.upload)
+        }
+
+        /// Start asynchronous background pre-upload of `regions` (prioritizing
+        /// [`varena::PinClass::LoopPrefix`] blocks first, stopping cleanly on `cancel`, active
+        /// capture, or VRAM headroom dropping below `vram_margin_bytes`).
+        pub fn prefetch_regions(
+            &self,
+            mut regions: Vec<Arc<varena::Region>>,
+            vram_margin_bytes: usize,
+            cancel: Arc<AtomicBool>,
+        ) -> AsyncPrefetchHandle {
+            regions.sort_by_key(|r| std::cmp::Reverse(r.pin_class()));
+            let device = Arc::clone(&self.device);
+            let done = Arc::new(AtomicBool::new(false));
+            let done_bg = Arc::clone(&done);
+            let cancel_bg = Arc::clone(&cancel);
+            let margin = if vram_margin_bytes == 0 {
+                self.config.vram_margin_bytes
+            } else {
+                vram_margin_bytes
+            };
+
+            let join = std::thread::Builder::new()
+                .name(format!("strassen-async-loader-{}", device.device_ordinal()))
+                .spawn(move || {
+                    let mut stats = PrefetchPipelineStats {
+                        regions_submitted: regions.len() as u64,
+                        ..Default::default()
+                    };
+                    for region in regions {
+                        if cancel_bg.load(Ordering::Acquire)
+                            || device.is_any_stream_capturing_or_pending()
+                        {
+                            break;
+                        }
+                        if region.holds_contents() {
+                            stats.regions_deduplicated += 1;
+                            stats.regions_completed += 1;
+                            continue;
+                        }
+                        let before_hits = device.chunk_slab_stats().dedup_hits;
+                        match region.preupload_if_free(margin) {
+                            Ok(true) => {
+                                stats.regions_completed += 1;
+                                if device.chunk_slab_stats().dedup_hits > before_hits {
+                                    stats.regions_deduplicated += 1;
+                                } else {
+                                    stats.bytes_uploaded = stats
+                                        .bytes_uploaded
+                                        .saturating_add(region.len() as u64);
+                                }
+                            }
+                            Ok(false) => {
+                                stats.regions_skipped_headroom += 1;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    done_bg.store(true, Ordering::Release);
+                    stats
+                })
+                .ok();
+
+            if join.is_none() {
+                done.store(true, Ordering::Release);
+            }
+            AsyncPrefetchHandle { cancel, done, join }
+        }
+    }
+
+    /// Background secondary-stream async H2D pre-upload for a queued model (`#4301`, upgraded for
+    /// Owner decision 2026-12-21):
+    /// 1. Binds content-addressed `varena::Region`s using fast metadata SHA-256 keying (zero
+    ///    bulk payload disk read during binding for `DirectChunkPlan` regions!).
+    /// 2. Partitions the bound sequence via `device.pin_loop_prefix` against
+    ///    `free_bytes - vram_margin_bytes` so ONLY `LoopPrefix` / `FullResident` blocks that fit
+    ///    in VRAM are uploaded (never thrashing `StreamTail`!).
+    /// 3. Streams every region through `VarenaUploadContext`'s pre-allocated ping-pong pinned
+    ///    staging ring + [`super::PageableBouncePool`] parallel `pread` onto a dedicated
+    ///    low-priority `CU_STREAM_NON_BLOCKING` copy stream without blocking Model A's GPU stream.
     ///
     /// Immediately stops if `cancel` is set, VRAM headroom drops below `vram_margin_bytes`, or
     /// Model A enters CUDA graph capture.
@@ -3157,17 +4259,21 @@ pub mod varena_bind {
         vram_margin_bytes: usize,
         cancel: &AtomicBool,
     ) -> Result<PreuploadedGpuWeights> {
-        let upload = Arc::new(VarenaUploadContext::from_runtime_low_priority(runtime)?);
-        let mut regions = Vec::with_capacity(1 + resolved.blocks.len());
-        let mut uploaded_regions = 0usize;
-        let mut deduplicated_regions = 0usize;
-        let mut completed = true;
+        let loader = AsyncWeightLoader::new(runtime, Arc::clone(device), true)?;
+        let upload = loader.upload_context();
 
+        // Phase 1: fast metadata bind (0 bulk payload disk read for DirectChunkPlan regions).
+        let mut bound_regions: Vec<Arc<varena::Region>> =
+            Vec::with_capacity(1 + resolved.blocks.len());
         let layouts = std::iter::once(&resolved.pinned).chain(resolved.blocks.iter());
         for layout in layouts {
             if cancel.load(Ordering::Acquire) {
-                completed = false;
-                break;
+                return Ok(PreuploadedGpuWeights {
+                    regions: Vec::new(),
+                    uploaded_regions: 0,
+                    deduplicated_regions: 0,
+                    completed: false,
+                });
             }
             if layout.tensors.is_empty() {
                 continue;
@@ -3181,10 +4287,29 @@ pub mod varena_bind {
                 layout.clone(),
                 set_name,
             )?;
-            let Some(region) = bound.varena_region() else {
-                continue;
-            };
-            if cancel.load(Ordering::Acquire) {
+            if let Some(region) = bound.varena_region() {
+                bound_regions.push(region);
+            }
+        }
+
+        // Phase 2: pin the maximum prefix that fits in `free_bytes - vram_margin_bytes` so
+        // background pre-upload only fills blocks that will stay resident (`LoopPrefix`).
+        let ids: Vec<varena::RegionId> = bound_regions.iter().map(|r| r.id()).collect();
+        let prefix_budget = device.free_bytes().saturating_sub(vram_margin_bytes);
+        let pin_summary = device.pin_loop_prefix(&ids, prefix_budget);
+        let upload_count = if pin_summary.full_resident {
+            bound_regions.len()
+        } else {
+            pin_summary.pinned_count
+        };
+
+        let mut regions = Vec::with_capacity(upload_count);
+        let mut uploaded_regions = 0usize;
+        let mut deduplicated_regions = 0usize;
+        let mut completed = pin_summary.full_resident;
+
+        for region in bound_regions.into_iter().take(upload_count) {
+            if cancel.load(Ordering::Acquire) || device.is_any_stream_capturing_or_pending() {
                 completed = false;
                 break;
             }
@@ -3199,8 +4324,6 @@ pub mod varena_bind {
                     regions.push(region);
                 }
                 Ok(false) => {
-                    // Tight VRAM or active capture: keep host-RAM pre-pack intact and stop
-                    // uploading more blocks onto VRAM so active Model A always keeps full headroom.
                     completed = false;
                     break;
                 }
@@ -3421,6 +4544,9 @@ pub mod varena_bind {
         component: String,
         region_name: String,
         plan: DirectChunkPlan,
+        /// Cached open TensorFS chunk file handles reused across windows and refills (zero
+        /// per-block `openat`/`close` syscall churn).
+        open_files: Mutex<BTreeMap<usize, Arc<std::fs::File>>>,
         fill_count: AtomicU64,
         capture: Arc<DirectPinnedCaptureHandle>,
     }
@@ -3517,6 +4643,7 @@ pub mod varena_bind {
                             component: component.to_owned(),
                             region_name: layout.name.clone(),
                             plan,
+                            open_files: Mutex::new(BTreeMap::new()),
                             fill_count: AtomicU64::new(0),
                             capture: Arc::clone(&capture),
                         }),
@@ -4376,14 +5503,19 @@ pub mod varena_bind {
                     let prev_fills = direct.fill_count.fetch_add(1, Ordering::AcqRel);
                     let alloc_len = direct.plan.region_len;
 
-                    // Trigger 1 (Refill / Streaming Promotion): cold load on FullResident pins
-                    // 0 bytes; refill (`prev_fills >= 1`) or active streaming (`is_streaming_hint`)
-                    // promotes once into a budgeted, host-admitted uninitialized `PinnedHostBuf`
-                    // (`RS-9`, zero wasted `write_bytes(0)`) and serves THIS and every subsequent
-                    // refill via `fill_from_pinned`!
-                    if super::should_promote_direct_fill(
+                    // Trigger 1 (Refill Promotion — Owner decision 2026-12-21):
+                    // - On cold first load (`prev_fills == 0`): NEVER run synchronous per-block
+                    //   `cuMemHostAlloc(200–400 MiB)` + blocking full-block read on Step 1! Stream
+                    //   immediately through `VarenaUploadContext`'s pre-allocated ping-pong pinned
+                    //   staging ring overlapping parallel pageable-bounce `pread` with async H2D!
+                    // - On actual refill (`prev_fills >= 1`, e.g. evicted `StreamTail` or returned
+                    //   model): promote ONCE from warm OS page cache into `SharedPinnedHostWeightCache`
+                    //   (staged via `PageableBouncePool`, NEVER direct `pread` into `cuMemHostAlloc`)
+                    //   so all subsequent refills run at full PCIe Gen4/5 DMA bandwidth with 0 disk I/O!
+                    if super::should_promote_direct_fill_on_pass(
                         prev_fills,
                         self.upload.is_streaming_hint(),
+                        fill.pin_class(),
                     ) {
                         if let Some(cached) = direct.capture.try_attach_existing_pool_pinned() {
                             return self
@@ -4407,16 +5539,15 @@ pub mod varena_bind {
                                 .try_alloc_pinned_host_uninit_budgeted(alloc_len);
                         }
                         if let Some(uninit_pinned) = pinned_opt {
-                            let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
                             let (mut pinned, ()) = uninit_pinned
                                 .try_init_proven(|dst| {
                                     let proof = direct
                                         .plan
-                                        .fill_spans_window_uninit(
+                                        .fill_spans_window_uninit_with_shared_files(
                                             &direct.checkpoint,
                                             &direct.component,
                                             &direct.region_name,
-                                            &mut open_files,
+                                            &direct.open_files,
                                             0,
                                             dst,
                                         )
@@ -4435,7 +5566,6 @@ pub mod varena_bind {
                         }
                     }
 
-                    let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
                     self.upload.fill_from_windowed_reader_cancellable(
                         fill,
                         alloc_len,
@@ -4443,11 +5573,11 @@ pub mod varena_bind {
                         |window_start, dst| {
                             direct
                                 .plan
-                                .fill_window(
+                                .fill_window_with_shared_files(
                                     &direct.checkpoint,
                                     &direct.component,
                                     &direct.region_name,
-                                    &mut open_files,
+                                    &direct.open_files,
                                     window_start,
                                     dst,
                                 )
@@ -4532,6 +5662,8 @@ pub(crate) fn f16_to_f32(bits: u16) -> f32 {
     f32::from_bits(f32_bits)
 }
 
+const PARALLEL_CONVERT_MIN_OUT_BYTES: usize = 4 * 1024 * 1024;
+
 #[allow(dead_code)]
 pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8>> {
     match src_dtype.to_ascii_uppercase().as_str() {
@@ -4551,11 +5683,49 @@ pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u
                     raw.len()
                 )));
             }
-            let mut out = Vec::with_capacity(raw.len());
-            for &c in raw.as_chunks::<2>().0 {
-                let v = f16_to_f32(u16::from_le_bytes(c));
-                out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
+            let out_len = raw.len();
+            let workers = if out_len >= PARALLEL_CONVERT_MIN_OUT_BYTES {
+                pack_conversion_worker_count(8).min(8)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(out_len);
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
+                }
+                return Ok(out);
             }
+            let mut out = vec![0u8; out_len];
+            let elems = out_len / 2;
+            let chunk_elems = elems.div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut in_rem = raw.as_slice();
+                let mut out_rem = out.as_mut_slice();
+                let mut handles = Vec::with_capacity(workers);
+                while !in_rem.is_empty() {
+                    let take_bytes = (chunk_elems * 2).min(in_rem.len());
+                    let (src_part, src_tail) = in_rem.split_at(take_bytes);
+                    let (dst_part, dst_tail) = out_rem.split_at_mut(take_bytes);
+                    in_rem = src_tail;
+                    out_rem = dst_tail;
+                    handles.push(s.spawn(move || {
+                        for (&c, dst_c) in src_part
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .zip(dst_part.as_chunks_mut::<2>().0.iter_mut())
+                        {
+                            let v = f16_to_f32(u16::from_le_bytes(c));
+                            *dst_c = crate::diffusion::f32_to_bf16_bits(v).to_le_bytes();
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
             Ok(out)
         }
         "F32" | "FP32" => {
@@ -4565,11 +5735,49 @@ pub(crate) fn convert_raw_to_bf16(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u
                     raw.len()
                 )));
             }
-            let mut out = Vec::with_capacity(raw.len() / 2);
-            for &c in raw.as_chunks::<4>().0 {
-                let v = f32::from_le_bytes(c);
-                out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
+            let out_len = raw.len() / 2;
+            let workers = if out_len >= PARALLEL_CONVERT_MIN_OUT_BYTES {
+                pack_conversion_worker_count(8).min(8)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(out_len);
+                for &c in raw.as_chunks::<4>().0 {
+                    let v = f32::from_le_bytes(c);
+                    out.extend_from_slice(&crate::diffusion::f32_to_bf16_bits(v).to_le_bytes());
+                }
+                return Ok(out);
             }
+            let mut out = vec![0u8; out_len];
+            let elems = out_len / 2;
+            let chunk_elems = elems.div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut in_rem = raw.as_slice();
+                let mut out_rem = out.as_mut_slice();
+                let mut handles = Vec::with_capacity(workers);
+                while !in_rem.is_empty() {
+                    let take_elems = chunk_elems.min(in_rem.len() / 4);
+                    let (src_part, src_tail) = in_rem.split_at(take_elems * 4);
+                    let (dst_part, dst_tail) = out_rem.split_at_mut(take_elems * 2);
+                    in_rem = src_tail;
+                    out_rem = dst_tail;
+                    handles.push(s.spawn(move || {
+                        for (&c, dst_c) in src_part
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .zip(dst_part.as_chunks_mut::<2>().0.iter_mut())
+                        {
+                            let v = f32::from_le_bytes(c);
+                            *dst_c = crate::diffusion::f32_to_bf16_bits(v).to_le_bytes();
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
             Ok(out)
         }
         other => Err(Error::Weights(format!(
@@ -4597,11 +5805,49 @@ pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8
                     raw.len()
                 )));
             }
-            let mut out = Vec::with_capacity(raw.len() * 2);
-            for &c in raw.as_chunks::<2>().0 {
-                let v = crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes(c));
-                out.extend_from_slice(&v.to_le_bytes());
+            let out_len = raw.len() * 2;
+            let workers = if out_len >= PARALLEL_CONVERT_MIN_OUT_BYTES {
+                pack_conversion_worker_count(8).min(8)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(out_len);
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok(out);
             }
+            let mut out = vec![0u8; out_len];
+            let elems = raw.len() / 2;
+            let chunk_elems = elems.div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut in_rem = raw.as_slice();
+                let mut out_rem = out.as_mut_slice();
+                let mut handles = Vec::with_capacity(workers);
+                while !in_rem.is_empty() {
+                    let take_elems = chunk_elems.min(in_rem.len() / 2);
+                    let (src_part, src_tail) = in_rem.split_at(take_elems * 2);
+                    let (dst_part, dst_tail) = out_rem.split_at_mut(take_elems * 4);
+                    in_rem = src_tail;
+                    out_rem = dst_tail;
+                    handles.push(s.spawn(move || {
+                        for (&c, dst_c) in src_part
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .zip(dst_part.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            let v = crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes(c));
+                            *dst_c = v.to_le_bytes();
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
             Ok(out)
         }
         "F16" | "FP16" => {
@@ -4611,11 +5857,49 @@ pub(crate) fn convert_raw_to_f32(src_dtype: &str, raw: Vec<u8>) -> Result<Vec<u8
                     raw.len()
                 )));
             }
-            let mut out = Vec::with_capacity(raw.len() * 2);
-            for &c in raw.as_chunks::<2>().0 {
-                let v = f16_to_f32(u16::from_le_bytes(c));
-                out.extend_from_slice(&v.to_le_bytes());
+            let out_len = raw.len() * 2;
+            let workers = if out_len >= PARALLEL_CONVERT_MIN_OUT_BYTES {
+                pack_conversion_worker_count(8).min(8)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                let mut out = Vec::with_capacity(out_len);
+                for &c in raw.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(c));
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                return Ok(out);
             }
+            let mut out = vec![0u8; out_len];
+            let elems = raw.len() / 2;
+            let chunk_elems = elems.div_ceil(workers);
+            std::thread::scope(|s| {
+                let mut in_rem = raw.as_slice();
+                let mut out_rem = out.as_mut_slice();
+                let mut handles = Vec::with_capacity(workers);
+                while !in_rem.is_empty() {
+                    let take_elems = chunk_elems.min(in_rem.len() / 2);
+                    let (src_part, src_tail) = in_rem.split_at(take_elems * 2);
+                    let (dst_part, dst_tail) = out_rem.split_at_mut(take_elems * 4);
+                    in_rem = src_tail;
+                    out_rem = dst_tail;
+                    handles.push(s.spawn(move || {
+                        for (&c, dst_c) in src_part
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .zip(dst_part.as_chunks_mut::<4>().0.iter_mut())
+                        {
+                            let v = f16_to_f32(u16::from_le_bytes(c));
+                            *dst_c = v.to_le_bytes();
+                        }
+                    }));
+                }
+                for h in handles {
+                    let _ = h.join();
+                }
+            });
             Ok(out)
         }
         other => Err(Error::Weights(format!(
@@ -4902,8 +6186,22 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
     }
 
     if !direct_assigned.is_empty() {
+        const DIRECT_PARALLEL_MIN_BYTES: usize = 4 * 1024 * 1024;
+        const DIRECT_MAX_WORKERS: usize = 8;
+        const DIRECT_SLICE_BYTES: usize = 4 * 1024 * 1024;
+
         let header = checkpoint.header();
         let mut open_files: BTreeMap<usize, std::fs::File> = BTreeMap::new();
+        struct DirectReadJob<'a> {
+            chunk: usize,
+            src_off: u64,
+            key: &'a str,
+            role: &'a str,
+            slot: UninitByteSlice<'a>,
+        }
+        let mut read_jobs: Vec<DirectReadJob<'_>> = Vec::new();
+        let mut total_direct_bytes = 0usize;
+
         for (copy, mut slot) in direct_assigned {
             if copy.loc.length == 0 {
                 proof = proof.combine(slot.zero());
@@ -4938,28 +6236,119 @@ pub(crate) fn pack_checkpoint_region_bytes_uninit(
                     })?;
                     e.insert(opened);
                 }
-                let (piece, rem) = slot.split_at(span_len);
+                let (mut span_slot, rem) = slot.split_at(span_len);
                 slot = rem;
-                let file = &open_files[&span.chunk];
-                let p = piece.read_exact_at(file, span.start).map_err(|io_err| {
-                    describe_checkpoint_read_error(
-                        checkpoint,
-                        component,
-                        Some(&layout.name),
-                        Some(copy.key),
-                        (!copy.role.is_empty()).then_some(copy.role),
-                        tensorfs::store::Error::Io {
-                            op: "read",
-                            path: checkpoint.chunk_path(span.chunk),
-                            source: io_err,
-                        },
-                    )
-                })?;
-                proof = proof.combine(p);
+                total_direct_bytes = total_direct_bytes.saturating_add(span_len);
+                let mut src_off = span.start;
+                while !span_slot.is_empty() {
+                    let take = span_slot.len().min(DIRECT_SLICE_BYTES);
+                    let (piece, tail) = span_slot.split_at(take);
+                    read_jobs.push(DirectReadJob {
+                        chunk: span.chunk,
+                        src_off,
+                        key: copy.key,
+                        role: copy.role,
+                        slot: piece,
+                    });
+                    src_off = src_off.saturating_add(take as u64);
+                    span_slot = tail;
+                }
             }
             if !slot.is_empty() {
                 proof = proof.combine(slot.zero());
             }
+        }
+
+        let workers = if total_direct_bytes >= DIRECT_PARALLEL_MIN_BYTES && read_jobs.len() > 1 {
+            std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(DIRECT_MAX_WORKERS)
+                .min(read_jobs.len())
+        } else {
+            1
+        };
+
+        if workers <= 1 {
+            let max_len = read_jobs.iter().map(|j| j.slot.len()).max().unwrap_or(0);
+            let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+            let bounce = bounce_guard.as_mut_vec();
+            for job in read_jobs {
+                let file = &open_files[&job.chunk];
+                let p = read_exact_at_uninit_via_pageable_bounce(file, job.src_off, job.slot, bounce)
+                    .map_err(|io_err| {
+                        describe_checkpoint_read_error(
+                            checkpoint,
+                            component,
+                            Some(&layout.name),
+                            Some(job.key),
+                            (!job.role.is_empty()).then_some(job.role),
+                            tensorfs::store::Error::Io {
+                                op: "read",
+                                path: checkpoint.chunk_path(job.chunk),
+                                source: io_err,
+                            },
+                        )
+                    })?;
+                proof = proof.combine(p);
+            }
+        } else {
+            let open_files_ref: &BTreeMap<usize, std::fs::File> = &open_files;
+            let mut buckets: Vec<Vec<DirectReadJob<'_>>> =
+                (0..workers).map(|_| Vec::new()).collect();
+            for (idx, job) in read_jobs.into_iter().enumerate() {
+                buckets[idx % workers].push(job);
+            }
+            let direct_proof: Result<InitProof> = std::thread::scope(|s| {
+                let handles: Vec<_> = buckets
+                    .into_iter()
+                    .filter(|b| !b.is_empty())
+                    .map(|bucket| {
+                        s.spawn(move || -> Result<InitProof> {
+                            let max_len = bucket.iter().map(|j| j.slot.len()).max().unwrap_or(0);
+                            let mut bounce_guard = global_pageable_bounce_pool().checkout(max_len);
+                            let bounce = bounce_guard.as_mut_vec();
+                            let mut local_proof = InitProof::empty();
+                            for job in bucket {
+                                let file = &open_files_ref[&job.chunk];
+                                let p = read_exact_at_uninit_via_pageable_bounce(
+                                    file,
+                                    job.src_off,
+                                    job.slot,
+                                    bounce,
+                                )
+                                .map_err(|io_err| {
+                                    describe_checkpoint_read_error(
+                                        checkpoint,
+                                        component,
+                                        Some(&layout.name),
+                                        Some(job.key),
+                                        (!job.role.is_empty()).then_some(job.role),
+                                        tensorfs::store::Error::Io {
+                                            op: "read",
+                                            path: checkpoint.chunk_path(job.chunk),
+                                            source: io_err,
+                                        },
+                                    )
+                                })?;
+                                local_proof = local_proof.combine(p);
+                            }
+                            Ok(local_proof)
+                        })
+                    })
+                    .collect();
+                let mut combined = InitProof::empty();
+                for h in handles {
+                    let p = h.join().map_err(|_| {
+                        Error::Weights(format!(
+                            "worker panicked while streaming direct region {:?} tensors",
+                            layout.name
+                        ))
+                    })??;
+                    combined = combined.combine(p);
+                }
+                Ok(combined)
+            });
+            proof = proof.combine(direct_proof?);
         }
     }
 
@@ -5373,18 +6762,60 @@ pub(crate) fn permute_channels_last_conv_weight_bytes(
     }
     let mut out = vec![0u8; expected];
     let slice_elems = c_in * k_prod;
-    for o in 0..c_out {
-        let o_base = o * slice_elems;
-        for k in 0..k_prod {
-            let src_k_base = o_base + k * c_in;
-            for i in 0..c_in {
-                let src_off = (src_k_base + i) * elem_bytes;
-                let dst_off = (o_base + i * k_prod + k) * elem_bytes;
-                out[dst_off..dst_off + elem_bytes]
-                    .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+    let slice_bytes = slice_elems * elem_bytes;
+    let workers = if expected >= PARALLEL_CONVERT_MIN_OUT_BYTES && c_out > 1 {
+        pack_conversion_worker_count(c_out).min(8)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for o in 0..c_out {
+            let o_base = o * slice_elems;
+            for k in 0..k_prod {
+                let src_k_base = o_base + k * c_in;
+                for i in 0..c_in {
+                    let src_off = (src_k_base + i) * elem_bytes;
+                    let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                    out[dst_off..dst_off + elem_bytes]
+                        .copy_from_slice(&bytes[src_off..src_off + elem_bytes]);
+                }
             }
         }
+        return out;
     }
+
+    let chunk_o = c_out.div_ceil(workers);
+    let src_bytes = bytes.as_slice();
+    std::thread::scope(|s| {
+        let mut dst_rem = out.as_mut_slice();
+        let mut o_start = 0usize;
+        let mut handles = Vec::with_capacity(workers);
+        while o_start < c_out {
+            let take_o = chunk_o.min(c_out - o_start);
+            let take_bytes = take_o * slice_bytes;
+            let (dst_chunk, dst_tail) = dst_rem.split_at_mut(take_bytes);
+            dst_rem = dst_tail;
+            let src_chunk = &src_bytes[o_start * slice_bytes..(o_start + take_o) * slice_bytes];
+            handles.push(s.spawn(move || {
+                for local_o in 0..take_o {
+                    let o_base = local_o * slice_elems;
+                    for k in 0..k_prod {
+                        let src_k_base = o_base + k * c_in;
+                        for i in 0..c_in {
+                            let src_off = (src_k_base + i) * elem_bytes;
+                            let dst_off = (o_base + i * k_prod + k) * elem_bytes;
+                            dst_chunk[dst_off..dst_off + elem_bytes]
+                                .copy_from_slice(&src_chunk[src_off..src_off + elem_bytes]);
+                        }
+                    }
+                }
+            }));
+            o_start += take_o;
+        }
+        for h in handles {
+            let _ = h.join();
+        }
+    });
     out
 }
 
@@ -5398,8 +6829,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::raw_graph::BlockGraphSpec;
-    use crate::models::{BlockGroupSpec, DenoiseGeometry, ExpectedTensor};
+    use crate::models::{BlockGroupSpec, ExpectedTensor};
 
     struct TestDitArch {
         blocks: usize,
@@ -5416,10 +6846,6 @@ mod tests {
 
         fn component_name(&self) -> &'static str {
             "transformer"
-        }
-
-        fn class_names(&self) -> &'static [&'static str] {
-            &["TestDitModel"]
         }
 
         fn expected_tensors(&self) -> Vec<ExpectedTensor> {
@@ -5472,21 +6898,6 @@ mod tests {
                 });
             }
             groups
-        }
-
-        fn block_graph_spec(
-            &self,
-            block_index: usize,
-            _geom: &DenoiseGeometry,
-            _lane: QuantLane,
-        ) -> BlockGraphSpec {
-            BlockGraphSpec {
-                block_index,
-                name: format!("block_{block_index}"),
-                region_bytes: 0,
-                estimated_ms: 1.0,
-                ops: Vec::new(),
-            }
         }
     }
 
@@ -6020,7 +7431,7 @@ mod tests {
     #[test]
     fn pack_checkpoint_region_bytes_batches_multipart_reads_and_rejects_overlap() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         // Two chunks (12 KiB each) with deterministic distinct byte patterns and 4 KiB-aligned offsets.
         let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 5) % 251) as u8).collect();
@@ -6240,7 +7651,7 @@ mod tests {
     #[test]
     fn pack_checkpoint_region_bytes_parallel_conversion_matches_sequential_bit_for_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let mut chunk = vec![0u8; 6 * 4096];
         let mut comp_tensors = Vec::new();
@@ -6390,7 +7801,7 @@ mod tests {
     #[test]
     fn missing_tensorfs_chunk_surfaces_component_tensor_region_and_object_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let present_chunk = vec![0u8; 4096];
         let present_obj = store.put_bytes(&present_chunk).unwrap();
@@ -6560,7 +7971,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         // Build a two-chunk block checkpoint with a cross-chunk spanning tensor and an encoded
         // `int8.convrot` tensor (`weight` + `scale`).
@@ -6754,7 +8165,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         // Chunk 0: 256 F32 norm weights (1024 B) + raw BF16 linear weights (4096 B) + 128 BF16 scales (256 B)
         let mut c0 = Vec::new();
@@ -6942,7 +8353,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mib = 1usize << 20;
 
         // Build two large chunks (~10 MiB + ~8 MiB = 18 MiB) so `fill_window` exercises the
@@ -7059,7 +8470,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let shared_payload = vec![0x3Cu8; 4096];
         let unique_a = vec![0x11u8; 4096];
         let unique_b = vec![0x22u8; 4096];
@@ -7190,7 +8601,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let raw_weights = vec![0x42u8; 256];
         let scale_a = vec![0x01u8; 32];
         let scale_b = vec![0x02u8; 32];
@@ -7982,6 +9393,370 @@ mod tests {
             assert_eq!(
                 repacked.blocks[0].tensors[1].parts[0].region_offset,
                 align_up_256(q8_len + 510)
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_content_sha256_requires_zero_chunk_payload_files_on_disk() {
+        use tensorfs::format::{ClassRef, Component, Config};
+        use tensorfs::store::Store;
+
+        // Build a checkpoint whose header references a 16 MiB chunk SHA-256 WITHOUT ever writing
+        // the 16 MiB payload file to disk — proves `compute_region_content_sha256` keys purely
+        // from TensorFS header chunk digests with ZERO payload disk I/O!
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::shared(dir.path()).expect("open store");
+        let absent_sha = "1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef";
+        let chunk_ref = ObjectRef {
+            sha256: absent_sha.to_owned(),
+            length: 16 * 1024 * 1024,
+        };
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("cozy", "0", "strassen"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "block.0.q.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2048, 2048],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 8 * 1024 * 1024,
+                    }),
+                },
+                Tensor {
+                    key: "block.0.k.weight".into(),
+                    dtype: Dtype::BF16,
+                    shape: vec![2048, 2048],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 8 * 1024 * 1024,
+                        length: 8 * 1024 * 1024,
+                    }),
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(vec![chunk_ref], None, vec![comp], Metadata::new()).unwrap();
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&href).unwrap();
+
+        let layout = pack_region(
+            "block_0",
+            BlockGroupKind::StreamedBlock,
+            vec![
+                BoundTensor {
+                    key: "block.0.q.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![2048, 2048],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 8 * 1024 * 1024,
+                    logical_bytes: 8 * 1024 * 1024,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "bf16".into(),
+                        shape: vec![2048, 2048],
+                        region_offset: 0,
+                        length: 8 * 1024 * 1024,
+                        chunk: 0,
+                        chunk_offset: 0,
+                    }],
+                },
+                BoundTensor {
+                    key: "block.0.k.weight".into(),
+                    logical_dtype: "bf16".into(),
+                    logical_shape: vec![2048, 2048],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: 8 * 1024 * 1024,
+                    logical_bytes: 8 * 1024 * 1024,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "bf16".into(),
+                        shape: vec![2048, 2048],
+                        region_offset: 0,
+                        length: 8 * 1024 * 1024,
+                        chunk: 0,
+                        chunk_offset: 8 * 1024 * 1024,
+                    }],
+                },
+            ],
+        );
+        let alloc_len = layout.aligned_bytes as usize;
+        let sha1 = compute_region_content_sha256(&ck, "transformer", &layout, alloc_len)
+            .expect("metadata SHA-256 must succeed without chunk payload file on disk");
+        let sha2 = compute_region_content_sha256(&ck, "transformer", &layout, alloc_len)
+            .expect("metadata SHA-256 must be deterministic");
+        assert_eq!(sha1, sha2);
+
+        // `DirectChunkPlan::try_from_checkpoint_layout` ALSO builds purely from metadata with
+        // 0 disk bytes read for untransformed regions!
+        let (plan, patch_read) =
+            DirectChunkPlan::try_from_checkpoint_layout(&ck, "transformer", &layout, alloc_len)
+                .expect("plan build must not read absent payload chunk")
+                .expect("untransformed region must produce DirectChunkPlan");
+        assert_eq!(patch_read, 0);
+        assert_eq!(plan.total_data_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn direct_fill_on_pass_never_blocks_step1_and_promotes_only_refills() {
+        // Cold first load (`prev_fills == 0`): ALWAYS false across all PinClasses & streaming_hint
+        // so Step 1 streams via pre-allocated ping-pong staging with ZERO per-block cuMemHostAlloc!
+        for class in [
+            varena::PinClass::Evictable,
+            varena::PinClass::StreamTail,
+            varena::PinClass::LoopPrefix,
+        ] {
+            assert!(!should_promote_direct_fill_on_pass(0, false, class));
+            assert!(!should_promote_direct_fill_on_pass(0, true, class));
+            // Actual refill (`prev_fills >= 1`) always promotes to SharedPinnedHostWeightCache!
+            assert!(should_promote_direct_fill_on_pass(1, false, class));
+            assert!(should_promote_direct_fill_on_pass(1, true, class));
+        }
+    }
+
+    #[test]
+    fn prefetch_pipeline_parallel_bounce_streaming_and_pinned_cache_reuse_across_cancel() {
+        use tensorfs::format::{ClassRef, Component, Config};
+        use tensorfs::store::Store;
+
+        #[derive(Clone)]
+        struct TestCachedBytes(Arc<Vec<u8>>);
+        impl PinnedBackingPayload for TestCachedBytes {
+            fn is_sole_owner(&self) -> bool {
+                Arc::strong_count(&self.0) == 1
+            }
+            fn drop_and_measure_freed(self, _expected: usize) -> usize {
+                match Arc::try_unwrap(self.0) {
+                    Ok(v) => v.len(),
+                    Err(_) => 0,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::shared(dir.path()).expect("open store");
+        let block_bytes = 5 * 1024 * 1024usize; // 5 MiB (> 4 MiB parallel threshold!)
+
+        let mut expected_blocks: Vec<Vec<u8>> = Vec::new();
+        let mut obj_refs = Vec::new();
+        let mut tensors = Vec::new();
+        for b in 0..4usize {
+            let data: Vec<u8> = (0..block_bytes)
+                .map(|i| ((i.wrapping_mul(19 + b * 7) ^ (b * 53)) & 0xff) as u8)
+                .collect();
+            obj_refs.push(store.put_bytes(&data).unwrap());
+            tensors.push(Tensor {
+                key: format!("blocks.{b}.weight"),
+                dtype: Dtype::U8,
+                shape: vec![block_bytes as u64],
+                body: Body::Data(Location {
+                    chunk: b as u64,
+                    offset: 0,
+                    length: block_bytes as u64,
+                }),
+            });
+            expected_blocks.push(data);
+        }
+        let comp = Component {
+            name: "transformer".into(),
+            class: ClassRef::new("cozy", "0", "strassen"),
+            config: Config::new(),
+            tensors,
+            assets: BTreeMap::new(),
+            config_file: None,
+        };
+        let header = Header::new(obj_refs, None, vec![comp], Metadata::new()).unwrap();
+        let href = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = store.checkpoint(&href).unwrap();
+
+        // Build 4 PrefetchItems: 2 StreamTail + 2 LoopPrefix (submitted out of priority order
+        // to prove `PrefetchPipeline` prioritizes `LoopPrefix` ahead of `StreamTail`!).
+        let mut items = Vec::new();
+        for b in 0..4usize {
+            let layout = pack_region(
+                &format!("block_{b}"),
+                BlockGroupKind::StreamedBlock,
+                vec![BoundTensor {
+                    key: format!("blocks.{b}.weight"),
+                    logical_dtype: "u8".into(),
+                    logical_shape: vec![block_bytes as u64],
+                    lane: QuantLane::Bf16,
+                    stored_bytes: block_bytes as u64,
+                    logical_bytes: block_bytes as u64,
+                    parts: vec![BoundPart {
+                        role: String::new(),
+                        dtype: "u8".into(),
+                        shape: vec![block_bytes as u64],
+                        region_offset: 0,
+                        length: block_bytes as u64,
+                        chunk: b as u64,
+                        chunk_offset: 0,
+                    }],
+                }],
+            );
+            let alloc_len = layout.aligned_bytes as usize;
+            let plan = DirectChunkPlan::try_from_layout(ck.header(), &layout, alloc_len)
+                .unwrap()
+                .unwrap();
+            let sha = compute_region_content_sha256(&ck, "transformer", &layout, alloc_len);
+            let pin_class = if b >= 2 {
+                varena::PinClass::LoopPrefix
+            } else {
+                varena::PinClass::StreamTail
+            };
+            items.push(PrefetchItem {
+                name: format!("block_{b}"),
+                plan,
+                pin_class,
+                shared_key: SharedPinnedRegionKey::new(
+                    &ck.id().sha256,
+                    "transformer",
+                    format!("block_{b}"),
+                    alloc_len,
+                ),
+                content_sha: sha,
+                owner_tag: direct_pinned_owner_tag(&ck.id().sha256, "transformer", "denoise"),
+            });
+        }
+
+        let cache = SharedPinnedHostWeightCache::<TestCachedBytes>::new();
+        let cancel_a = AtomicBool::new(false);
+        let cfg = PrefetchPipelineConfig {
+            io_workers: 3,
+            ring_slots: 4,
+            vram_margin_bytes: 0,
+        };
+
+        // Request A: streams cold from disk through `PageableBouncePool` + bounded ring, caches
+        // populated slabs into `SharedPinnedHostWeightCache`, then cancels after receiving the
+        // first 2 (`LoopPrefix`) blocks!
+        let mut seen_order_a = Vec::new();
+        let stats_a = PrefetchPipeline::run_with_cache(
+            cfg,
+            &ck,
+            "transformer",
+            &items,
+            Some(&cache),
+            |v| v.0.as_slice(),
+            &cancel_a,
+            |item, bytes| {
+                let idx: usize = item.name.strip_prefix("block_").unwrap().parse().unwrap();
+                assert_eq!(bytes, expected_blocks[idx].as_slice());
+                cache.insert(
+                    item.shared_key.clone(),
+                    item.content_sha,
+                    item.owner_tag.clone(),
+                    TestCachedBytes(Arc::new(bytes.to_vec())),
+                );
+                seen_order_a.push(idx);
+                if seen_order_a.len() == 2 {
+                    cancel_a.store(true, Ordering::Release);
+                }
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            seen_order_a,
+            vec![2, 3],
+            "LoopPrefix blocks (2, 3) must be delivered BEFORE StreamTail blocks (0, 1)"
+        );
+        assert_eq!(stats_a.regions_completed, 2);
+        assert!(global_pageable_bounce_pool().pooled_count() >= 1);
+
+        // Request A cancelled -> cached slabs remain intact (Owner decision 2026-12-21)!
+        assert_eq!(cache.stats().populated_slabs, 2);
+
+        // Request B runs all 4 blocks:
+        // - Blocks 2 & 3 hit `SharedPinnedHostWeightCache` with 0 disk bytes read!
+        // - Blocks 0 & 1 stream from disk via parallel pageable-bounce `pread`!
+        let cancel_b = AtomicBool::new(false);
+        let mut seen_order_b = Vec::new();
+        let stats_b = PrefetchPipeline::run_with_cache(
+            cfg,
+            &ck,
+            "transformer",
+            &items,
+            Some(&cache),
+            |v| v.0.as_slice(),
+            &cancel_b,
+            |item, bytes| {
+                let idx: usize = item.name.strip_prefix("block_").unwrap().parse().unwrap();
+                assert_eq!(bytes, expected_blocks[idx].as_slice());
+                seen_order_b.push(idx);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert_eq!(seen_order_b, vec![2, 3, 0, 1]);
+        assert_eq!(stats_b.regions_completed, 4);
+        assert_eq!(
+            stats_b.bytes_reused_from_pinned_cache,
+            (2 * block_bytes) as u64,
+            "Request B must reuse Request A's 2 cached blocks with 0 disk I/O"
+        );
+        assert_eq!(
+            stats_b.bytes_read_from_disk,
+            (2 * block_bytes) as u64,
+            "Request B must read ONLY the 2 uncached blocks from disk"
+        );
+        assert_eq!(cache.clear(), 2 * block_bytes);
+    }
+
+    #[test]
+    fn parallel_large_tensor_dtype_conversion_and_conv_permute_match_expected() {
+        // Exercises the >= 4 MiB parallel path in `convert_raw_to_bf16` (F32->BF16, F16->BF16),
+        // `convert_raw_to_f32` (BF16->F32), and `permute_channels_last_conv_weight_bytes`!
+        let elems = 2 * 1024 * 1024usize; // 2M elems -> 8 MiB F32 / 4 MiB BF16
+        let f32_raw: Vec<u8> = (0..elems)
+            .flat_map(|i| (((i % 257) as f32 - 128.0) * 0.25).to_le_bytes())
+            .collect();
+        let bf16 = convert_raw_to_bf16("F32", f32_raw).unwrap();
+        assert_eq!(bf16.len(), elems * 2);
+        // Spot-check start, middle, and end elements across worker chunk boundaries.
+        for idx in [0usize, 1, elems / 3, elems / 2, elems - 2, elems - 1] {
+            let expected = ((idx % 257) as f32 - 128.0) * 0.25;
+            let got = crate::diffusion::bf16_bits_to_f32(u16::from_le_bytes([
+                bf16[idx * 2],
+                bf16[idx * 2 + 1],
+            ]));
+            assert_eq!(got, expected, "mismatch at elem {idx}");
+        }
+
+        let roundtrip_f32 = convert_raw_to_f32("BF16", bf16).unwrap();
+        assert_eq!(roundtrip_f32.len(), elems * 4);
+        for idx in [0usize, elems / 4, elems / 2, elems - 1] {
+            let expected = ((idx % 257) as f32 - 128.0) * 0.25;
+            let got = f32::from_le_bytes(
+                roundtrip_f32[idx * 4..idx * 4 + 4].try_into().unwrap(),
+            );
+            assert_eq!(got, expected, "BF16->F32 mismatch at elem {idx}");
+        }
+
+        // Large 4D channels-last conv permute: [O=64, Kh=3, Kw=3, I=4096] BF16 (~4.7 MiB > 4 MiB).
+        let src_shape = [64u64, 3, 3, 4096];
+        let dst_shape = [64u64, 4096, 3, 3];
+        let total_elems = (64 * 3 * 3 * 4096) as usize;
+        let mut raw_conv = vec![0u8; total_elems * 2];
+        for (idx, chunk) in raw_conv.chunks_exact_mut(2).enumerate() {
+            let val = ((idx * 13 + 7) & 0xffff) as u16;
+            chunk.copy_from_slice(&val.to_le_bytes());
+        }
+        let permuted =
+            permute_channels_last_conv_weight_bytes(raw_conv.clone(), &src_shape, &dst_shape, 2);
+        assert_eq!(permuted.len(), raw_conv.len());
+        for &(o, i, k) in &[(0usize, 0usize, 0usize), (17, 1023, 5), (63, 4095, 8)] {
+            let src_idx = (o * 9 * 4096 + k * 4096 + i) * 2;
+            let dst_idx = (o * 4096 * 9 + i * 9 + k) * 2;
+            assert_eq!(
+                &permuted[dst_idx..dst_idx + 2],
+                &raw_conv[src_idx..src_idx + 2],
+                "parallel conv permute mismatch at (o={o}, i={i}, k={k})"
             );
         }
     }

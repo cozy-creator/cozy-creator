@@ -3388,7 +3388,7 @@ mod model_need_tests {
     #[test]
     fn need_wanted_objects_handles_component_object_fallback_and_full_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let fl2va = ObjectRef::of(&[1u8; 64]);
         let ref2va = ObjectRef::of(&[2u8; 64]);
@@ -3462,7 +3462,7 @@ mod model_need_tests {
     #[test]
     fn need_wanted_objects_filtered_skips_excluded_tensors_and_selects_only_requested_repo_files() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let core_chunk = ObjectRef::of(&[1u8; 64]);
         let adaln_chunk = ObjectRef::of(&[2u8; 64]);

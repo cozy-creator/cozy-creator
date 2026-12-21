@@ -2,7 +2,7 @@
 //! side-file table builder/verifier, exporter, and `tfs` CLI (`tfs-315`).
 //!
 //! Separated from `cozytensors` (read-only runtime) and `tensorfs` (slim store + fetch) so
-//! runtime crates never link converters or `faer`/`rayon`/`pulp` SVDQ fitting deps.
+//! runtime crates never link converters or quantizers.
 #![deny(unreachable_pub)]
 #![deny(unsafe_code, clippy::undocumented_unsafe_blocks)]
 

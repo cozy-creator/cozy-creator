@@ -344,7 +344,7 @@ impl InProcessHost {
             )?;
             let engine = layout.engine();
             let generations = engine.join("generations");
-            let paths = crate::machine::update::Paths::new_in_home(&engine, &layout.root, &grant.home);
+            let paths = crate::machine::update::Paths::new_in_home(&engine, &grant.home);
             let stuck = crate::machine::stuck::current(&paths);
             let holder = stuck
                 .first()

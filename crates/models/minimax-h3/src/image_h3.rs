@@ -28,10 +28,9 @@ use serde::{Deserialize, Serialize};
 use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy, has_outlier_key_gain};
 use strassen::engine::{Engine, ProcessGroup};
 use strassen::dist::UlyssesPlan;
-use strassen::graph::BlockGraphSpec;
 use strassen::QuantLane;
 use strassen::model::RunCallbacks;
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     AdalnTable, AttnSpec, Attention, Linear, RMSNorm, RopeLayout, RopeTable, UlyssesMode,
     add_in_place, cat, copy_into, gate_residual_in_place, scale_in_place, silu, swiglu, to_dtype,
@@ -1487,10 +1486,6 @@ impl DitArchitecture for MinimaxH3ImageModel {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["MiniMaxH3ImageTransformer2DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest()
             .map(|m| m.to_expected_tensors())
@@ -1501,17 +1496,6 @@ impl DitArchitecture for MinimaxH3ImageModel {
         self.manifest()
             .map(|m| m.to_block_group_specs())
             .unwrap_or_default()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let seq_len = geom.total_sequence_tokens(H3_IMAGE_GRID);
-        self.inner_video_model()
-            .block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }
 

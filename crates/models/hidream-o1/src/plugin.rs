@@ -617,8 +617,8 @@ impl HiDreamO1Plugin {
         meta_mut.prompt = req.prompt_text;
         meta_mut.width = out.width;
         meta_mut.height = out.height;
-        meta_mut.steps = req.planned_steps;
-        meta_mut.guidance_scale = req.planned_guidance;
+        meta_mut.echo_input("steps", req.planned_steps);
+        meta_mut.echo_input("guidance", req.planned_guidance);
         meta_mut.seed = req.seed;
         meta_mut.format = ImageFormat::Webp;
         meta_mut.references = bound_refs;
@@ -634,35 +634,6 @@ impl ModelPlugin for HiDreamO1Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &HIDREAM_O1_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component(crate::HIDREAM_O1_COMPONENT_NAME).ok())
-            .and_then(|c| HiDreamO1Config::from_component(c).ok())
-            .unwrap_or_else(HiDreamO1Config::full);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            crate::HIDREAM_O1_COMPONENT_NAME,
-        )?;
-        Ok(crate::model::HiDreamO1Weights::dry_run_step(
-            &cfg,
-            ctx,
-            geom.height,
-            geom.width,
-            geom.text_tokens,
-            geom.reference_tokens,
-            &loader,
-        )?)
     }
 
     fn load_session(
@@ -776,7 +747,7 @@ impl ModelPlugin for HiDreamO1Plugin {
             "generate_turbo" => {
                 // Keep direct invocation step overrides outside the public Turbo schema.
                 let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized, canonical_ep, "steps", &["num_inference_steps"],
+                    &mut normalized, canonical_ep, "steps", &[],
                 )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
                 consume_generate_turbo_inputs(parsed, steps, meta)?
@@ -850,8 +821,6 @@ fn filter_non_image_references(refs_val: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::build_hidream_o1_step_tape;
-    use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
 
     #[test]
@@ -870,15 +839,13 @@ mod tests {
     }
 
     #[test]
-    fn catalog_wire_turbo_aliases_and_seed_are_stable() {
+    fn catalog_wire_turbo_steps_and_seed_are_stable() {
         let plugin = HiDreamO1Plugin::new();
         let meta = PrepareMeta::default();
-        for key in ["steps", "num_inference_steps"] {
-            let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", (key):8}), &meta).unwrap();
-            assert_eq!(prepared.features["steps"], 8);
-            assert_eq!(prepared.features["seed"], 42);
-        }
-        for bad in [json!({"steps":0}), json!({"steps":2,"num_inference_steps":4}), json!({"steps":"8"})] {
+        let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", "steps":8}), &meta).unwrap();
+        assert_eq!(prepared.features["steps"], 8);
+        assert_eq!(prepared.features["seed"], 42);
+        for bad in [json!({"steps":0}), json!({"num_inference_steps":4}), json!({"steps":"8"})] {
             assert!(plugin.prepare("generate_turbo", bad, &meta).is_err());
         }
     }
@@ -1053,43 +1020,7 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_tape_models_cfg_regime_transition_and_graph_key_invalidation() {
-        let cfg = HiDreamO1Config::full();
-        let tape = build_hidream_o1_step_tape(&cfg, 1, 2048, 2048, 256, 0);
-        let bound = tape
-            .ops
-            .iter()
-            .find_map(|op| op.dynamic_bound.as_ref())
-            .expect("Full HiDream-O1 DryRunTape must declare DynamicBound::RegimeTransition");
-        match bound {
-            DynamicBound::RegimeTransition {
-                regime_name,
-                transition_step,
-                worst_case_batch,
-                extra_bytes,
-            } => {
-                assert_eq!(regime_name, "limited_interval_cfg_2branch");
-                assert_eq!(*transition_step, 40);
-                assert_eq!(*worst_case_batch, 2);
-                assert!(*extra_bytes > 0);
-            }
-            other => panic!("expected RegimeTransition, got {other:?}"),
-        }
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        assert!(plan.activation_peak_bytes > 0);
-        assert!(plan.dynamic_bound_peak_bytes > 0);
-        let plugin_tape = HiDreamO1Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("HiDreamO1Plugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(DevicePrepPlan::prepare(&plugin_tape, &OfflineUnknownResolver, 1).activation_peak_bytes > 0);
-
+    fn graph_key_invalidation_and_tap_recorder() {
         let k_cond = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);
         let k_same = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);
         let k_uncond = build_hidream_o1_graph_key(1, 1, false, 64, 4096, 0, 4096, 0x11);

@@ -1229,46 +1229,6 @@ mod cuda_host_alloc {
     }
 }
 
-#[cfg(feature = "cuda")]
-fn parallel_zero_pinned_bytes(ptr: *mut u8, bytes: usize) {
-    const PARALLEL_MIN_BYTES: usize = 8 * 1024 * 1024;
-    const MAX_WORKERS: usize = 8;
-    if bytes == 0 {
-        return;
-    }
-    let workers = if bytes >= PARALLEL_MIN_BYTES {
-        std::thread::available_parallelism()
-            .map_or(1, |n| n.get())
-            .min(MAX_WORKERS)
-    } else {
-        1
-    };
-    if workers <= 1 {
-        // SAFETY: Caller guarantees `ptr` owns `bytes` writable bytes.
-        unsafe {
-            std::ptr::write_bytes(ptr, 0, bytes);
-        }
-        return;
-    }
-    let base = ptr as usize;
-    let chunk = bytes.div_ceil(workers);
-    std::thread::scope(|s| {
-        let mut offset = 0usize;
-        while offset < bytes {
-            let take = (bytes - offset).min(chunk);
-            let piece_addr = base + offset;
-            offset += take;
-            s.spawn(move || {
-                // SAFETY: Each spawned task zeroes a disjoint `[piece_addr..piece_addr + take)`
-                // range inside the uniquely owned `[ptr..ptr + bytes)` allocation.
-                unsafe {
-                    std::ptr::write_bytes(piece_addr as *mut u8, 0, take);
-                }
-            });
-        }
-    });
-}
-
 #[cfg(all(feature = "cuda", unix))]
 fn parallel_pread_exact_uninit(
     file: &std::fs::File,
@@ -1365,6 +1325,23 @@ fn parallel_pread_exact_uninit(
     Ok(())
 }
 
+#[cfg(feature = "cuda")]
+fn record_written_span(spans: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = spans.last_mut() {
+        if last.0 <= start && end <= last.1 {
+            return;
+        }
+        if last.1 == start {
+            last.1 = end;
+            return;
+        }
+    }
+    spans.push((start, end));
+}
+
 enum PinnedHostBacking {
     Empty,
     #[cfg(feature = "cuda")]
@@ -1372,6 +1349,11 @@ enum PinnedHostBacking {
         ptr: *mut u8,
         len: usize,
         device: i32,
+        /// `true` iff every byte in `[0..len)` is initialized (`false` for
+        /// `try_alloc_uninit_for_device`, avoiding redundant multi-GiB upfront zero-fill).
+        initialized: bool,
+        /// Coalesced half-open `[start, end)` byte ranges written when `initialized == false`.
+        written_spans: Vec<(usize, usize)>,
     },
     #[cfg(test)]
     TestHeap(Box<[u8]>),
@@ -1382,8 +1364,8 @@ enum PinnedHostBacking {
 /// context) for zero-copy, full-PCIe-bandwidth `ggml_backend_tensor_set` reloads of LLM text
 /// encoders after `Map(Level::Ram)`.
 ///
-/// Always checks live host-RAM admission (`>= bytes + 6 GiB`) before pinning and returns `None`
-/// on non-CUDA builds, driver error, or `CUDA_ERROR_OUT_OF_MEMORY` so callers degrade seamlessly.
+/// Always checks live host-RAM admission before pinning and returns `None` on non-CUDA builds,
+/// driver error, or `CUDA_ERROR_OUT_OF_MEMORY` so callers degrade seamlessly.
 pub struct PinnedHostBuf {
     backing: PinnedHostBacking,
 }
@@ -1391,15 +1373,46 @@ pub struct PinnedHostBuf {
 // SAFETY: Portable CUDA pinned host memory (`CU_MEMHOSTALLOC_PORTABLE`) and empty/test heap
 // buffers are safe to send across threads and share immutably across reader threads.
 unsafe impl Send for PinnedHostBuf {}
-// SAFETY: Shared immutable access (`as_ptr`/`as_slice`) is thread-safe; mutation requires `&mut self`.
+// SAFETY: Shared immutable access (`as_ptr`/`as_slice`/`slice_written`) is thread-safe; mutation
+// requires `&mut self`.
 unsafe impl Sync for PinnedHostBuf {}
 
 impl PinnedHostBuf {
-    /// Fallibly allocate `bytes` of zero-initialized portable CUDA pinned host RAM on device 0,
-    /// returning `None` if live host admission falls below `bytes + 6 GiB`, CUDA is unavailable,
-    /// or `cuMemHostAlloc` fails.
+    /// Fallibly allocate `bytes` of zero-initialized portable CUDA pinned host RAM on device 0.
     pub fn try_alloc(bytes: usize) -> Option<Self> {
         Self::try_alloc_for_device(bytes, 0)
+    }
+
+    /// Fallibly allocate `bytes` of UNINITIALIZED portable CUDA pinned host RAM using `device`
+    /// without a redundant multi-GiB zero-fill pass before disk reads overwrite the slots.
+    ///
+    /// Populated slots are written via [`Self::write_from_slice`] (or [`Self::zero_and_slice_mut`])
+    /// and read safely via [`Self::slice_written`].
+    pub fn try_alloc_uninit_for_device(bytes: usize, device: i32) -> Option<Self> {
+        if bytes == 0 {
+            return Some(Self {
+                backing: PinnedHostBacking::Empty,
+            });
+        }
+        let _host_pin = varena::ledger::host::try_reserve_pin(bytes as u64, 0)?;
+        #[cfg(feature = "cuda")]
+        {
+            let ptr = cuda_host_alloc::try_alloc_pinned(bytes, device)?;
+            Some(Self {
+                backing: PinnedHostBacking::Cuda {
+                    ptr,
+                    len: bytes,
+                    device,
+                    initialized: false,
+                    written_spans: Vec::new(),
+                },
+            })
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (device, _host_pin);
+            None
+        }
     }
 
     /// Fallibly allocate `bytes` of zero-initialized portable CUDA pinned host RAM using `device`
@@ -1414,12 +1427,17 @@ impl PinnedHostBuf {
         #[cfg(feature = "cuda")]
         {
             let ptr = cuda_host_alloc::try_alloc_pinned(bytes, device)?;
-            parallel_zero_pinned_bytes(ptr, bytes);
+            // SAFETY: `ptr` owns `bytes` writable bytes returned by `cuMemHostAlloc`.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0, bytes);
+            }
             Some(Self {
                 backing: PinnedHostBacking::Cuda {
                     ptr,
                     len: bytes,
                     device,
+                    initialized: true,
+                    written_spans: Vec::new(),
                 },
             })
         }
@@ -1431,12 +1449,12 @@ impl PinnedHostBuf {
     }
 
     /// Fallibly allocate `bytes` of portable CUDA pinned host RAM and populate 100% of it directly
-    /// from `file` at `[start_offset .. start_offset + bytes)` WITHOUT an intermediate 24 GiB
+    /// from `file` at `[start_offset .. start_offset + bytes)` WITHOUT an intermediate multi-GiB
     /// zero-initialization pass before overwriting every byte.
     ///
-    /// Returns `Ok(None)` when live host admission falls below `bytes + 6 GiB`, CUDA is
-    /// unavailable, or `cuMemHostAlloc` fails; on I/O error or unwind, frees the pinned allocation
-    /// cleanly without ever exposing uninitialized memory.
+    /// Returns `Ok(None)` when live host admission declines, CUDA is unavailable, or
+    /// `cuMemHostAlloc` fails; on I/O error or unwind, frees the pinned allocation cleanly without
+    /// ever exposing uninitialized memory.
     pub fn try_alloc_from_file_range_for_device(
         file: &std::fs::File,
         start_offset: u64,
@@ -1490,18 +1508,36 @@ impl PinnedHostBuf {
                     ptr: ready_ptr,
                     len: bytes,
                     device,
+                    initialized: true,
+                    written_spans: Vec::new(),
                 },
             }))
         }
         #[cfg(all(feature = "cuda", not(unix)))]
         {
             use std::io::{Read, Seek, SeekFrom};
-            let Some(mut buf) = Self::try_alloc_for_device(bytes, device) else {
+            let Some(mut buf) = Self::try_alloc_uninit_for_device(bytes, device) else {
                 return Ok(None);
             };
             let mut f = file.try_clone()?;
             f.seek(SeekFrom::Start(start_offset))?;
-            f.read_exact(buf.as_mut_slice())?;
+            let mut bounce = vec![0u8; bytes.min(4 * 1024 * 1024)];
+            let mut written = 0usize;
+            while written < bytes {
+                let take = (bytes - written).min(bounce.len());
+                f.read_exact(&mut bounce[..take])?;
+                let _ = buf.write_from_slice(written, &bounce[..take]);
+                written += take;
+            }
+            if let PinnedHostBacking::Cuda {
+                initialized,
+                written_spans,
+                ..
+            } = &mut buf.backing
+            {
+                *initialized = true;
+                written_spans.clear();
+            }
             Ok(Some(buf))
         }
         #[cfg(not(feature = "cuda"))]
@@ -1557,13 +1593,137 @@ impl PinnedHostBuf {
         }
     }
 
+    /// Copy `src` into `[offset .. offset + src.len())` without requiring prior zeroing of the
+    /// whole allocation, returning the initialized slice at `[offset .. offset + src.len())`.
+    pub fn write_from_slice(&mut self, offset: usize, src: &[u8]) -> Option<&[u8]> {
+        let end = offset.checked_add(src.len())?;
+        match &mut self.backing {
+            PinnedHostBacking::Empty => (end == 0).then_some(&[][..]),
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda {
+                ptr,
+                len,
+                initialized,
+                written_spans,
+                ..
+            } => {
+                if end > *len {
+                    return None;
+                }
+                if src.is_empty() {
+                    return Some(&[]);
+                }
+                // SAFETY: `end <= *len` guarantees `[ptr + offset .. ptr + end)` lies inside this
+                // uniquely owned `cuMemHostAlloc` allocation and cannot alias `src`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.as_ptr(), ptr.add(offset), src.len());
+                }
+                if !*initialized {
+                    record_written_span(written_spans, offset, end);
+                }
+                // SAFETY: We just initialized `[ptr + offset .. ptr + end)`.
+                Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), src.len()) })
+            }
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => {
+                let dst = b.get_mut(offset..end)?;
+                dst.copy_from_slice(src);
+                Some(&*dst)
+            }
+        }
+    }
+
+    /// Return a mutable initialized slice for `[offset .. offset + len)`, zeroing ONLY that
+    /// range on demand if the buffer was allocated uninitialized (never zeroing unrelated GiB).
+    pub fn zero_and_slice_mut(&mut self, offset: usize, len: usize) -> Option<&mut [u8]> {
+        let end = offset.checked_add(len)?;
+        match &mut self.backing {
+            PinnedHostBacking::Empty => (end == 0).then_some(&mut [][..]),
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda {
+                ptr,
+                len: total,
+                initialized,
+                written_spans,
+                ..
+            } => {
+                if end > *total {
+                    return None;
+                }
+                if len == 0 {
+                    return Some(&mut []);
+                }
+                if !*initialized
+                    && !written_spans
+                        .iter()
+                        .any(|&(s, e)| s <= offset && end <= e)
+                {
+                    // SAFETY: `end <= *total` and `self` uniquely owns `[ptr + offset .. ptr + end)`.
+                    unsafe {
+                        std::ptr::write_bytes(ptr.add(offset), 0, len);
+                    }
+                    record_written_span(written_spans, offset, end);
+                }
+                // SAFETY: `[ptr + offset .. ptr + end)` is initialized and uniquely borrowed.
+                Some(unsafe { std::slice::from_raw_parts_mut(ptr.add(offset), len) })
+            }
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b.get_mut(offset..end),
+        }
+    }
+
+    /// Return an immutable slice for `[offset .. offset + len)` iff that range has been written
+    /// (or the entire buffer is initialized). Safe to call from non-`unsafe` modules.
+    pub fn slice_written(&self, offset: usize, len: usize) -> Option<&[u8]> {
+        let end = offset.checked_add(len)?;
+        match &self.backing {
+            PinnedHostBacking::Empty => (end == 0).then_some(&[][..]),
+            #[cfg(feature = "cuda")]
+            PinnedHostBacking::Cuda {
+                ptr,
+                len: total,
+                initialized,
+                written_spans,
+                ..
+            } => {
+                if end > *total {
+                    return None;
+                }
+                if len == 0 {
+                    return Some(&[]);
+                }
+                if *initialized
+                    || written_spans
+                        .iter()
+                        .any(|&(s, e)| s <= offset && end <= e)
+                {
+                    // SAFETY: `[ptr + offset .. ptr + end)` is guaranteed initialized above.
+                    Some(unsafe { std::slice::from_raw_parts(ptr.add(offset), len) })
+                } else {
+                    None
+                }
+            }
+            #[cfg(test)]
+            PinnedHostBacking::TestHeap(b) => b.get(offset..end),
+        }
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
         match &self.backing {
             PinnedHostBacking::Empty => &[],
             #[cfg(feature = "cuda")]
-            PinnedHostBacking::Cuda { ptr, len, .. } => {
-                // SAFETY: `ptr` owns `len` initialized bytes for the lifetime of `&self`.
+            PinnedHostBacking::Cuda {
+                ptr,
+                len,
+                initialized,
+                ..
+            } => {
+                assert!(
+                    *initialized,
+                    "as_slice called on partially initialized PinnedHostBuf; use slice_written"
+                );
+                // SAFETY: `*initialized` guarantees `ptr` owns `len` initialized bytes for `&self`.
                 unsafe { std::slice::from_raw_parts(*ptr, *len) }
             }
             #[cfg(test)]
@@ -1576,7 +1736,21 @@ impl PinnedHostBuf {
         match &mut self.backing {
             PinnedHostBacking::Empty => &mut [],
             #[cfg(feature = "cuda")]
-            PinnedHostBacking::Cuda { ptr, len, .. } => {
+            PinnedHostBacking::Cuda {
+                ptr,
+                len,
+                initialized,
+                written_spans,
+                ..
+            } => {
+                if !*initialized {
+                    // SAFETY: `ptr` owns `len` writable bytes uniquely borrowed by `&mut self`.
+                    unsafe {
+                        std::ptr::write_bytes(*ptr, 0, *len);
+                    }
+                    *initialized = true;
+                    written_spans.clear();
+                }
                 // SAFETY: `ptr` owns `len` initialized bytes uniquely borrowed by `&mut self`.
                 unsafe { std::slice::from_raw_parts_mut(*ptr, *len) }
             }

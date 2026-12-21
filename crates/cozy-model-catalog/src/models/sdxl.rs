@@ -14,7 +14,7 @@ pub struct GenerateInput {
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
     pub seed: Option<u64>,
-    #[cozy(staged_media(image), alias = "init_image")]
+    #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
     pub strength: f64,
@@ -22,9 +22,9 @@ pub struct GenerateInput {
     pub control: Vec<Value>,
     #[cozy(default = 0.4, range(0.0..=2.0), advanced)]
     pub reference_strength: f64,
-    #[cozy(omissible, ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(omissible, ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(omissible, ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(omissible, ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     #[cozy(omissible)]
     pub negative_prompt: Option<String>,
@@ -39,7 +39,7 @@ pub struct GenerateInput {
 pub struct ImageInput {
     #[cozy(staged_media(image), default, type_json = "{\"prompt\":{\"kinds\":[\"image\"],\"labels\":[{\"as\":\"{description}\"}],\"promote_edit_to_front\":true}}")]
     pub prompt: PromptInput,
-    #[cozy(staged_media(image), alias = "init_image")]
+    #[cozy(staged_media(image))]
     pub image: Option<StagedMedia>,
     #[cozy(default = 0.9, gt = 0.0, le = 1.0, advanced, alias = "denoise")]
     pub strength: f64,
@@ -60,7 +60,7 @@ pub struct ImageInput {
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "upscale", summary = "The picture larger: Lanczos to the size asked, then SDXL img2img over the whole canvas (DPM++ 2M Karras).")]
 pub struct UpscaleInput {
-    #[cozy(staged_media(image), alias = "init_image")]
+    #[cozy(staged_media(image))]
     pub image: StagedMedia,
     #[cozy(choices(2, 4, 8), default = 8)]
     pub megapixels: i64,

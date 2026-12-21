@@ -120,6 +120,11 @@ struct Cli {
     #[arg(long = "print-kernel-pins", hide = true)]
     print_kernel_pins: bool,
 
+    /// Print every package this runtime serves as one `cozy.describe/1` JSON line, read from static
+    /// declarations only (`cr-426`).
+    #[arg(long = "describe", hide = true)]
+    describe: bool,
+
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
     kernels: bool,
@@ -308,6 +313,13 @@ fn run(cli: Cli) -> strassen::Result<()> {
         println!("{}", serde_json::to_string(&report)?);
         return Ok(());
     }
+    if cli.describe {
+        println!(
+            "{}",
+            crate::describe::document(&crate::plugin_host::PluginRegistry::default_builtin())
+        );
+        return Ok(());
+    }
     if let Some(sidecar_path) = cli.check_sidecar_abi {
         let expected_arch = cli.arch.as_deref().map(SmArch::parse).transpose()?;
         return run_check_sidecar_abi(&sidecar_path, expected_arch, cli.json);
@@ -408,13 +420,10 @@ fn run(cli: Cli) -> strassen::Result<()> {
                 report.max_block_bytes as f64 / (1024.0 * 1024.0),
             );
             println!(
-                "Schedule ({:.2} GiB cap): mode={:?} | max_concurrent_blocks={} | peak={:.2} GiB | verified={}",
+                "Budget ({:.2} GiB cap): vram={:.2} GiB | recommended_lookahead_depth={}",
                 inspect_vram_gib,
-                report.schedule_summary.mode,
-                report.schedule_summary.max_concurrent_blocks,
-                report.verification.peak_total_vram_bytes as f64 / gib,
-                report.verification.zero_budget_overflow
-                    && report.verification.zero_use_before_ready,
+                report.vram_bytes as f64 / gib,
+                report.recommended_lookahead_depth,
             );
         }
         return Ok(());
@@ -551,6 +560,13 @@ mod tests {
             Cli::try_parse_from(["cozy-runtime", "--sidecar-abi-version"]).is_err(),
             "obsolete --sidecar-abi-version must be removed"
         );
+    }
+
+    #[test]
+    fn describe_flag_parses_and_runs_without_a_device() {
+        let cli = Cli::try_parse_from(["cozy-runtime", "--describe"]).expect("parse --describe");
+        assert!(cli.describe);
+        run(cli).expect("--describe succeeds on a CPU-only host");
     }
 
     #[test]

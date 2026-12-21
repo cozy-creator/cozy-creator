@@ -751,7 +751,7 @@ impl NormalizedKrea2Request {
             && self.control_mode != Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint)
         {
             return Err(ModelError::InvalidInput(
-                "Krea 2 `mask_image` is only supported with `control_mode = inpaint`".into(),
+                "Krea 2 `mask` is only supported with `control_mode = inpaint`".into(),
             ));
         }
         match self.control_mode {
@@ -807,7 +807,7 @@ impl NormalizedKrea2Request {
             mask.resolve("mask", MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = self.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         for (i, r) in self.references.iter_mut().enumerate() {
             r.resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
@@ -2415,8 +2415,8 @@ impl Krea2Plugin {
         meta_mut.prompt = req.prompt_text;
         meta_mut.width = eff_w;
         meta_mut.height = eff_h;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = encoded_cond.bound_refs;
@@ -2438,27 +2438,6 @@ impl ModelPlugin for Krea2Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &KREA2_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| crate::Krea2Config::from_component(c).ok())
-            .unwrap_or_else(crate::Krea2Config::turbo);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(Krea2Transformer2DModel::dry_run_step(&cfg, ctx, geom, &loader)?)
     }
 
     fn load_session(
@@ -2725,26 +2704,5 @@ mod plugin_tests {
             Noise::torch_cpu(42).randn_f32(32),
             "Krea 2 initial noise must be torch_cpu(seed)"
         );
-    }
-
-    #[test]
-    fn krea2_plugin_dry_run_tape_records_real_ops() {
-        let tape = Krea2Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("Krea2Plugin::build_dry_run_tape");
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
     }
 }

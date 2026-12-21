@@ -46,9 +46,8 @@ pub use strassen_components::vae::qwen_image::{
 };
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::diffusion::quantize_bf16;
 #[cfg(test)]
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
@@ -410,81 +409,12 @@ impl DitArchitecture for QwenImage2Model {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["QwenImage21Transformer2DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let d = self.config.hidden_dim() as usize;
-        let ff = self.config.mlp_hidden_dim() as usize;
-        let heads = self.config.num_attention_heads as usize;
-        let head_dim = self.config.attention_head_dim as usize;
-        let seq_len = geom.total_sequence_tokens(QWEN2_VAE_SCALE_FACTOR);
-        let p = format!("transformer_blocks.{block_index}");
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin_lane = qwen2_tensor_lane(lane, &format!("{p}.attn.to_q.weight"));
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            weight_key: format!("{p}.{suf}"),
-            in_features: inf,
-            out_features: outf,
-            lane: lin_lane,
-        };
-        BlockGraphSpec {
-            block_index,
-            name: p.clone(),
-            region_bytes: self.estimated_block_bytes(lane),
-            estimated_ms: if seq_len > 8192 { 18.0 } else { 4.5 },
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "img_norm1_scale".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("attn_q", "attn.to_q.weight", d, d),
-                lin("attn_k", "attn.to_k.weight", d, d),
-                lin("attn_v", "attn.to_v.weight", d, d),
-                BlockKernelOp::QkRmsNormRope {
-                    label: "qk_rms_mrope".into(),
-                    heads,
-                    head_dim,
-                    interleaved: true,
-                },
-                BlockKernelOp::Attention {
-                    label: "cached_or_block_causal_sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin("attn_out", "attn.to_out.0.weight", d, d),
-                BlockKernelOp::ModulatedNorm {
-                    label: "img_norm2_scale".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("mlp_gate", "img_mlp.gate_layer.weight", d, ff),
-                lin("mlp_proj", "img_mlp.proj.weight", d, ff),
-                BlockKernelOp::GatedMlpResidual {
-                    label: "img_swiglu_tanh_res".into(),
-                    hidden_dim: d,
-                    ff_dim: ff,
-                },
-                lin("mlp_out", "img_mlp.out.weight", ff, d),
-            ],
-        }
     }
 }
 

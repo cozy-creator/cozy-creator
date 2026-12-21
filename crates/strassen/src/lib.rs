@@ -33,7 +33,9 @@ pub use exec::{
     CompiledPlan, ExecTarget, GraphBuilder, HardwareBudget, OomStepDownRunner, OpGraph, PlanLadder,
     ResidencyMode,
 };
-pub use toolkit::{diffusion, graph_cache, noise, plan, quant_cache};
+pub use toolkit::{
+    VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,
+};
 pub use v1::{
     adapter, chunking, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor,
     weights, yield_gate,
@@ -84,18 +86,7 @@ pub mod prelude {
         ExecutionRegime, GraphKey as StructuralGraphKey, RefSegmentMeta, TensorSig,
     };
     pub use crate::toolkit::noise::Noise;
-    #[cfg(feature = "cuda")]
-    pub use crate::toolkit::plan::CudaWorkspaceResolver;
-    pub use crate::toolkit::plan::{
-        AdmissionError, AdmissionReservation, DevicePrepPlan, DeviceRankCapacity, DryRunTape,
-        DynamicBound, ObservedOp, OfflineUnknownResolver, StepVerificationCounts,
-        StepVerificationMode, StepVerificationOutcome, StepVerificationReport,
-        StepVerificationScopeGuard, StepVerificationScopeHandle, StepVerifier, TapeOp,
-        VerificationFailure, WorkspaceResolver, clear_quarantined_plan_key,
-        current_step_verification_scope, enter_step_verification_scope, is_plan_key_quarantined,
-        quarantine_plan_key, quarantined_plan_key_count, record_step_verifier_mismatch,
-        step_verifier_checked_steps_count, step_verifier_mismatch_count,
-    };
+    pub use crate::toolkit::{VMM_PAGE_GRANULARITY_BYTES, round_up_vmm_page};
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,
     };
@@ -171,10 +162,7 @@ use serde::{Deserialize, Serialize};
 use tensorfs::format::Header;
 
 use crate::kernels::KernelRegistry;
-use crate::raw_graph::{
-    BlockStreamSchedule, ScheduleVerification, StreamingPlanSummary, VmmBudget,
-    build_block_stream_schedule, verify_schedule,
-};
+use crate::raw_graph::recommended_varena_lookahead_depth;
 use crate::raw_weights::CheckpointResolver;
 
 /// Crate-wide result alias for `strassen`.
@@ -270,40 +258,33 @@ pub struct InspectPlanReport {
     pub geometry: DenoiseGeometry,
     pub steps: usize,
     pub turbo: bool,
-    pub budget: VmmBudget,
-    pub schedule_summary: StreamingPlanSummary,
-    pub verification: ScheduleVerification,
+    pub vram_bytes: u64,
+    pub recommended_lookahead_depth: usize,
     pub selected_attention_kernel: String,
     pub selected_linear_kernel: String,
 }
 
-/// Build and verify an offline VMM streaming + per-block `CUgraphExec` plan for a parsed
-/// `cozytensors/1` [`Header`] using an explicit [`DitArchitecture`] implementation.
+/// Inspect a parsed `cozytensors/1` [`Header`] using an explicit [`DitArchitecture`]
+/// implementation (weight layout, block sizing, kernel selection, and recommended `varena`
+/// lookahead depth).
 pub fn inspect_header_with_architecture(
     header: &Header,
     arch_ref: &dyn DitArchitecture,
     vram_bytes: u64,
     geometry: DenoiseGeometry,
-    activation_bytes: u64,
     steps: usize,
     turbo: bool,
     arch: SmArch,
 ) -> Result<InspectPlanReport> {
     let weights = CheckpointResolver::resolve(header, arch_ref)?;
-    let budget = VmmBudget::new(vram_bytes, weights.pinned.aligned_bytes, activation_bytes)?;
-    let block_specs = weights
+    let max_block_bytes = weights
         .blocks
         .iter()
-        .enumerate()
-        .map(|(idx, layout)| {
-            let mut spec = arch_ref.block_graph_spec(idx, &geometry, layout.dominant_lane);
-            spec.region_bytes = layout.aligned_bytes;
-            spec
-        })
-        .collect::<Vec<_>>();
-
-    let schedule: BlockStreamSchedule = build_block_stream_schedule(&block_specs, &budget)?;
-    let verification = verify_schedule(&schedule, &block_specs, &budget)?;
+        .map(|b| b.aligned_bytes)
+        .max()
+        .unwrap_or(0);
+    let recommended_lookahead_depth =
+        recommended_varena_lookahead_depth(Some(vram_bytes), max_block_bytes);
 
     let registry = KernelRegistry::native_inventory();
     let attn = registry.select_attention(arch, weights.dominant_lane)?;
@@ -320,18 +301,12 @@ pub fn inspect_header_with_architecture(
         total_logical_bytes: weights.total_logical_bytes,
         pinned_bytes: weights.pinned.aligned_bytes,
         block_count: weights.blocks.len(),
-        max_block_bytes: weights
-            .blocks
-            .iter()
-            .map(|b| b.aligned_bytes)
-            .max()
-            .unwrap_or(0),
+        max_block_bytes,
         geometry,
         steps,
         turbo,
-        budget,
-        schedule_summary: schedule.summary(),
-        verification,
+        vram_bytes,
+        recommended_lookahead_depth,
         selected_attention_kernel: attn.id.to_owned(),
         selected_linear_kernel: linear.id.to_owned(),
     })

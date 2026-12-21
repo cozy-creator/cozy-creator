@@ -26,9 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::QuantLane;
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::diffusion::{FlowMatchEuler, bf16_bits_to_f32};
 use strassen::adapter::f16_bits_to_f32;
 use strassen::ctx::StepCtx;
@@ -265,27 +263,12 @@ impl DitArchitecture for PH3ImageModel {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["PH3ImageTransformer2DModel", "MiniMaxH3Transformer3DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.inner_video_model().expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.inner_video_model().block_groups()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let seq_len = geom.total_sequence_tokens(PH3_IMAGE_GRID) + self.config.dummy_audio_rows();
-        self.inner_video_model()
-            .block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }
 

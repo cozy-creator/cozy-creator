@@ -807,10 +807,6 @@ impl OutLayerVideo {
         let out_w = w_patches * pw;
         let c = self.out_visual_dim;
 
-        if ctx.engine().is_dry_run() {
-            return Ok(ctx.alloc_persistent([b, out_t, out_h, out_w, c], DType::F32)?);
-        }
-
         // Exact upstream unpatchify order (`dit.py` L308-313):
         // view(B, T_p, H_p, W_p, out_visual_dim, pT, pH, pW)
         //   .permute(0, 1, 5, 2, 6, 3, 7, 4)
@@ -1035,10 +1031,6 @@ pub fn patchify_visual_latents(
     let hp = h / ph;
     let wp = w / pw;
     let patch_dim = pt * ph * pw * c;
-    if ctx.engine().is_dry_run() {
-        let patched = ctx.alloc_persistent([b, tp * hp * wp, patch_dim], DType::Bf16)?;
-        return Ok((patched, [tp, hp, wp]));
-    }
     let src = ctx.to_host_f32(x_video)?;
     let mut dst = vec![0.0f32; b * tp * hp * wp * patch_dim];
     for bi in 0..b {
@@ -1080,15 +1072,6 @@ pub fn reshape_piflow_grid_first(ctx: &StepCtx, tensor: &Tensor, n_grid: usize) 
     let b = shape[0];
     let c = last / n_grid;
     let mid: usize = shape[1..shape.len() - 1].iter().product();
-    if ctx.engine().is_dry_run() {
-        let mut out_shape = Vec::with_capacity(shape.len() + 1);
-        out_shape.push(b);
-        out_shape.push(n_grid);
-        out_shape.extend_from_slice(&shape[1..shape.len() - 1]);
-        out_shape.push(c);
-        let dv = strassen::tensor::DimVec::from_slice(&out_shape)?;
-        return Ok(ctx.alloc_persistent(dv, DType::F32)?);
-    }
     let src = ctx.to_host_f32(tensor)?;
     let mut dst = vec![0.0f32; src.len()];
     for bi in 0..b {
@@ -1378,24 +1361,21 @@ impl Kandinsky6Dit {
                             let b = emb.dim(0)?;
                             let d = self.config.model_dim;
                             let spatial = hp * wp;
-                            let add_t = if s.engine().is_dry_run() {
-                                s.alloc_persistent([b, tp * spatial, d], DType::Bf16)?
-                            } else {
-                                let tbl_f32 = s.to_host_f32(table.as_tensor())?;
-                                let mut add_buf = vec![0.0f32; b * tp * spatial * d];
-                                for bi in 0..b {
-                                    for (ti, &tid) in type_ids.iter().enumerate() {
-                                        let row_idx =
-                                            tid.min(self.config.visual_token_type_num_embeddings - 1);
-                                        let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
-                                        for sp in 0..spatial {
-                                            let tok = (bi * tp + ti) * spatial + sp;
-                                            add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
-                                        }
+                            let tbl_f32 = s.to_host_f32(table.as_tensor())?;
+                            let mut add_buf = vec![0.0f32; b * tp * spatial * d];
+                            for bi in 0..b {
+                                for (ti, &tid) in type_ids.iter().enumerate() {
+                                    let row_idx =
+                                        tid.min(self.config.visual_token_type_num_embeddings - 1);
+                                    let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
+                                    for sp in 0..spatial {
+                                        let tok = (bi * tp + ti) * spatial + sp;
+                                        add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
                                     }
                                 }
-                                s.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?
-                            };
+                            }
+                            let add_t =
+                                s.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?;
                             nn::add_in_place(s, &mut emb, &add_t)?;
                         }
                         if let Some(dst) = w.vis_embed.as_mut() {
@@ -1464,24 +1444,20 @@ impl Kandinsky6Dit {
                         let b = emb.dim(0)?;
                         let d = self.config.model_dim;
                         let spatial = hp * wp;
-                        let add_t = if ctx.engine().is_dry_run() {
-                            ctx.alloc_persistent([b, tp * spatial, d], DType::Bf16)?
-                        } else {
-                            let tbl_f32 = ctx.to_host_f32(table.as_tensor())?;
-                            let mut add_buf = vec![0.0f32; b * tp * spatial * d];
-                            for bi in 0..b {
-                                for (ti, &tid) in type_ids.iter().enumerate() {
-                                    let row_idx =
-                                        tid.min(self.config.visual_token_type_num_embeddings - 1);
-                                    let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
-                                    for sp in 0..spatial {
-                                        let tok = (bi * tp + ti) * spatial + sp;
-                                        add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
-                                    }
+                        let tbl_f32 = ctx.to_host_f32(table.as_tensor())?;
+                        let mut add_buf = vec![0.0f32; b * tp * spatial * d];
+                        for bi in 0..b {
+                            for (ti, &tid) in type_ids.iter().enumerate() {
+                                let row_idx =
+                                    tid.min(self.config.visual_token_type_num_embeddings - 1);
+                                let src = &tbl_f32[row_idx * d..(row_idx + 1) * d];
+                                for sp in 0..spatial {
+                                    let tok = (bi * tp + ti) * spatial + sp;
+                                    add_buf[tok * d..(tok + 1) * d].copy_from_slice(src);
                                 }
                             }
-                            ctx.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?
-                        };
+                        }
+                        let add_t = ctx.from_host_f32_as_bf16(&add_buf, [b, tp * spatial, d])?;
                         nn::add_in_place(ctx, &mut emb, &add_t)?;
                     }
                     (Some(emb), Some(grid))

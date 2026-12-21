@@ -4517,6 +4517,8 @@ mod tests {
         let image_callable = qwen.callables.iter().find(|c| c.name == "image").unwrap();
         let h3 = api::builtins::find("minimax-h3").unwrap().interface();
         let h3_callable = h3.callables.iter().find(|c| c.name == "generate").unwrap();
+        let ltx = api::builtins::find("ltx-2.5").unwrap().interface();
+        let ltx_callable = ltx.callables.iter().find(|c| c.name == "generate").unwrap();
 
         // (a) Deleted `<style>` mention warns, strips cleanly without double spaces or `<...>`,
         //     and does NOT fail `bare_self_error` or `bind`.
@@ -4721,6 +4723,7 @@ mod tests {
         }
 
         // (f) Retired prompt / multi-beat fields (`instructions`, `summary`, `beats`, `soundscape`, `music`)
+        //     and LTX-2.5's fixed-schedule `num_inference_steps` (never an accepted spelling of `steps`, xs-282)
         //     must fail loudly with `option_retired` even on saved project boxes (`own: Some(...)`).
         for (callable, tool, pkg, title, retired) in [
             (image_callable, "qwen-image-2/image", "_/qwen-image-2", "Qwen Image 2.1", "instructions"),
@@ -4729,6 +4732,7 @@ mod tests {
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "beats"),
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "soundscape"),
             (h3_callable, "minimax-h3/generate", "_/minimax-h3", "MiniMax H3", "music"),
+            (ltx_callable, "ltx-2.5/generate", "_/ltx-2.5", "LTX-2.5", "num_inference_steps"),
         ] {
             let fields_retired: Map<String, Value> =
                 serde_json::from_value(json!({ retired: "legacy" })).unwrap();

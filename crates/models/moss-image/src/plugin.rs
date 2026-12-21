@@ -1527,8 +1527,8 @@ impl MossImagePlugin {
         meta_mut.prompt = compiled_prompt;
         meta_mut.width = final_out_dims.0;
         meta_mut.height = final_out_dims.1;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;
@@ -1565,29 +1565,6 @@ impl ModelPlugin for MossImagePlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &MOSS_IMAGE_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| MossImageConfig::from_component(c).ok())
-            .unwrap_or_else(MossImageConfig::production);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(crate::model::MOSSImageTransformer::dry_run_step(
-            &cfg, ctx, geom, &loader,
-        )?)
     }
 
     fn load_session(
@@ -1783,7 +1760,7 @@ impl ModelPlugin for MossImagePlugin {
                 .resolve(&format!("control[{i}].image"), MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         let first_ref_dims = (!req.is_control())
             .then(|| req.references.first().and_then(|r| probe_staged_image_dims(&r.media)))
@@ -1829,7 +1806,7 @@ impl ModelPlugin for MossImagePlugin {
             )?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, ctx.staged_inputs())?;
+            init.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
     }
@@ -1893,26 +1870,5 @@ mod plugin_regression_tests {
         assert_eq!(edit_prep.features["edit_preserve"], json!(true));
         ModelPlugin::resolve_staged_prepared(&plugin, &mut edit_prep, &staged).unwrap();
         assert_eq!(edit_prep.geometry.as_ref().unwrap().reference_tokens, (512 / 16) * (288 / 16));
-    }
-
-    #[test]
-    fn moss_image_plugin_dry_run_tape_records_real_ops() {
-        let tape = MossImagePlugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("MossImagePlugin::build_dry_run_tape");
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
     }
 }

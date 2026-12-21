@@ -525,6 +525,32 @@ mod tests {
         }
     }
 
+    /// One request vocabulary (xs-282): no field takes a Diffusers word as an alias.
+    #[test]
+    fn requests_take_no_diffusers_aliases() {
+        const DIFFUSERS: [&str; 5] = ["num_inference_steps", "guidance_scale", "init_image", "mask_image", "inpaint_mask"];
+        for spec in CATALOG {
+            for ep in spec.entrypoints {
+                for field in ep.fields {
+                    for alias in field.aliases {
+                        assert!(!DIFFUSERS.contains(alias), "{}/{}.{} aliases Diffusers' `{alias}`", spec.id, ep.name, field.name);
+                    }
+                }
+            }
+        }
+        for key in DIFFUSERS {
+            assert!(
+                matches!(models::sdxl::GenerateInput::from_wire_value(json!({ (key): 1 })), Err(SchemaError::UnknownField { .. })),
+                "sdxl/generate must refuse `{key}`"
+            );
+        }
+        // LTX-2.5's schedule is fixed: it refuses `num_inference_steps` loudly rather than ignoring it.
+        assert!(matches!(
+            models::ltx_2_5::SPEC.check_retired_field(Some("generate"), "num_inference_steps"),
+            Err(SchemaError::RetiredField { .. })
+        ));
+    }
+
     #[test]
     fn ltx_2_5_native_rewriter_uses_on_demand_generative_gemma4_expander_not_encode_only_text_encoder() {
         let nr = models::ltx_2_5::SPEC

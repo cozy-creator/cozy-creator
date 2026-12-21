@@ -4,12 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::QuantLane;
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
-use strassen::plan::DryRunTape;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -675,36 +670,6 @@ pub fn resolve_hidream_o1_size(
     Ok(crate::layout::t2i_default_size(ratio, megapixels))
 }
 
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
-/// [`HiDreamO1Weights::dry_run_step`] on `Engine::dry_run`.
-pub fn build_hidream_o1_step_tape(
-    cfg: &HiDreamO1Config,
-    _batch: u32,
-    height: u32,
-    width: u32,
-    text_tokens: u32,
-    ref_tokens: u32,
-) -> DryRunTape {
-    strassen_model::record_dry_run_tape("hidream-o1", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = WeightLoader::synthetic_on(
-            std::sync::Arc::clone(ctx.engine()),
-            QuantLane::Bf16,
-            0,
-        )
-        .with_vram_budget(u64::MAX, 0);
-        Ok(HiDreamO1Weights::dry_run_step(
-            cfg,
-            ctx,
-            height,
-            width,
-            text_tokens,
-            ref_tokens,
-            &loader,
-        )?)
-    })
-    .expect("HiDreamO1Weights Engine::dry_run step")
-}
-
 /// [`DitArchitecture`] implementation for HiDream-O1-Image (`ModelFamily::HiDreamO1`).
 #[derive(Debug, Clone)]
 pub struct HiDreamO1Model {
@@ -763,77 +728,11 @@ impl DitArchitecture for HiDreamO1Model {
         HIDREAM_O1_COMPONENT_NAME
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[HIDREAM_O1_CLASS_NAME]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let patch = self.config.patch_size as u32;
-        let seq_len = 1 + geom.latent_tokens(patch) + (geom.reference_tokens as usize);
-        let d = self.config.text.hidden_size;
-        let q_dim = self.config.text.q_dim();
-        let kv_dim = self.config.text.kv_dim();
-        let ff = self.config.text.intermediate_size;
-        let heads = self.config.text.num_attention_heads;
-        let head_dim = self.config.text.head_dim;
-        let prefix = format!("model.language_model.layers.{block_index}");
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize, quant: bool| {
-            let key = format!("{prefix}.{suf}");
-            BlockKernelOp::Linear {
-                label: label.into(),
-                weight_key: key,
-                in_features: inf,
-                out_features: outf,
-                lane: if quant { lane } else { QuantLane::Bf16 },
-            }
-        };
-        let ops = vec![
-            lin("q_proj", "self_attn.q_proj.weight", d, q_dim, true),
-            lin("k_proj", "self_attn.k_proj.weight", d, kv_dim, true),
-            lin("v_proj", "self_attn.v_proj.weight", d, kv_dim, false),
-            BlockKernelOp::QkRmsNormRope {
-                label: "qk_rmsnorm_mrope".into(),
-                heads,
-                head_dim,
-                interleaved: false,
-            },
-            BlockKernelOp::Attention {
-                label: "gqa_sdpa_static_prefix".into(),
-                heads,
-                head_dim,
-                seq_len,
-            },
-            lin("o_proj", "self_attn.o_proj.weight", q_dim, d, false),
-            lin("gate_proj", "mlp.gate_proj.weight", d, ff, true),
-            lin("up_proj", "mlp.up_proj.weight", d, ff, true),
-            lin("down_proj", "mlp.down_proj.weight", ff, d, false),
-        ];
-        let q_bpe: u64 = match lane {
-            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise | QuantLane::Nvfp4 => 1,
-            _ => 2,
-        };
-        let quant_elems = (d * q_dim + d * kv_dim + 2 * d * ff) as u64;
-        let bf16_elems = (d * kv_dim + q_dim * d + ff * d + 2 * d + 2 * head_dim) as u64;
-        let region_bytes = quant_elems * q_bpe + bf16_elems * 2;
-        BlockGraphSpec {
-            block_index,
-            name: format!("language_model.layers.{block_index}"),
-            region_bytes,
-            estimated_ms: 12.0,
-            ops,
-        }
     }
 }

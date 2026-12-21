@@ -42,7 +42,14 @@ if [[ -d crates/api/builtins ]]; then
   fi
 fi
 
-# 3. Zero faer or pulp dependencies in cozytensors (Cargo.toml and Cargo.lock).
+# 3. Zero faer anywhere (xs-282 removed the vendored SVDQ fitter), and zero faer or pulp
+#    dependencies in cozytensors (Cargo.toml and Cargo.lock).
+faer_lock_bad="$(grep -nE '^name = "faer(-[a-z0-9_-]+)?"$' Cargo.lock || true)"
+if [[ -n "$faer_lock_bad" || -e vendor/faer ]]; then
+  fail "Forbidden faer package in Cargo.lock or vendor/faer:"
+  echo "$faer_lock_bad" >&2
+fi
+
 cozytensors_toml_bad="$(
   grep -nE '(^|[^a-zA-Z0-9_-])(faer|pulp)([^a-zA-Z0-9_-]|$)' crates/cozytensors/Cargo.toml \
     | grep -vE '^[0-9]+:\s*#' || true
@@ -219,4 +226,4 @@ if [[ "$failures" -ne 0 ]]; then
   exit 1
 fi
 
-echo "Strassen v1 architecture invariants OK (0 legacy apps, 0 hand-maintained builtins, 0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on plugins, shrink-only .py allowlist intact)."
+echo "Strassen v1 architecture invariants OK (0 legacy apps, 0 hand-maintained builtins, 0 faer, 0 pulp in cozytensors, 100% #![forbid(unsafe_code)] on plugins, shrink-only .py allowlist intact)."

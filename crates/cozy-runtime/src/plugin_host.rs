@@ -258,12 +258,17 @@ impl PluginRegistry {
         self.by_canonical_id.is_empty()
     }
 
-    /// Static [`ModelSpec`]s for all registered plugins in deterministic canonical-ID order.
-    pub fn specs(&self) -> Vec<&'static ModelSpec> {
-        self.by_canonical_id
+    /// Every package the registered plugins serve, companions included, sorted by id.
+    pub fn packages(&self) -> Vec<&'static ModelSpec> {
+        let mut out: Vec<&'static ModelSpec> = self
+            .by_canonical_id
             .values()
-            .map(|p| p.plugin_spec())
-            .collect()
+            .flat_map(|p| {
+                std::iter::once(p.plugin_spec()).chain(p.plugin_companion_specs().iter().copied())
+            })
+            .collect();
+        out.sort_by_key(|spec| spec.id);
+        out
     }
 
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]
@@ -770,8 +775,8 @@ pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
     )))
 }
 
-/// Load a `.cozytensors` header file or folder on disk and build a verified offline VMM streaming
-/// + per-block `CUgraphExec` plan across any supported DiT/UNet model.
+/// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
+/// and recommended `varena` lookahead depth across any supported DiT/UNet model.
 pub fn inspect_checkpoint(
     path: &Path,
     vram_budget_bytes: u64,
@@ -783,33 +788,11 @@ pub fn inspect_checkpoint(
     let checkpoint = Arc::new(tensorfs::store::Checkpoint::folder(path, None)?);
     let header = checkpoint.header();
     let arch = resolve_architecture(header)?;
-    let registry = PluginRegistry::default_builtin();
-    let plugin = registry.resolve(arch.family()).ok_or_else(|| {
-        Error::UnsupportedArchitecture(format!(
-            "no built-in ModelPlugin registered for family `{}`",
-            arch.family()
-        ))
-    })?;
-    let mut slots = strassen_model::WeightSlots::new();
-    let comp_name = arch.component_name().to_owned();
-    slots.insert_checkpoint("primary", Arc::clone(&checkpoint), Some(comp_name.clone()));
-    slots.insert_checkpoint("model", Arc::clone(&checkpoint), Some(comp_name.clone()));
-    slots.insert_checkpoint(comp_name.clone(), Arc::clone(&checkpoint), Some(comp_name));
-    let tape = plugin
-        .build_dry_run_tape(target_arch, 1, 0, &geom, &slots)
-        .map_err(|e| Error::Config(format!("dry-run tape failed for `{}`: {e}", arch.family())))?;
-    let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
     inspect_header_with_architecture(
         header,
         arch.as_ref(),
         vram_budget_bytes,
         geom,
-        activation_bytes,
         steps,
         turbo,
         target_arch,
@@ -2477,28 +2460,6 @@ impl PluginHost {
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
-            let step_verify_mode = run_ctx.policies().step_verification_mode;
-            let planned_sdpa = run_ctx.policies().planned_sdpa.clone();
-            let mut mode_engines = lease.session.engines();
-            if !mode_engines.iter().any(|e| Arc::ptr_eq(e, &primary_engine)) {
-                mode_engines.push(Arc::clone(&primary_engine));
-            }
-            for eng in &mode_engines {
-                eng.set_step_verification_mode(step_verify_mode);
-                eng.set_planned_sdpa_bindings(planned_sdpa.clone());
-            }
-            struct StepVerificationModeGuard(Vec<Arc<Engine>>);
-            impl Drop for StepVerificationModeGuard {
-                fn drop(&mut self) {
-                    for eng in &self.0 {
-                        eng.set_step_verification_mode(
-                            strassen::plan::StepVerificationMode::ObserveOnly,
-                        );
-                        eng.set_planned_sdpa_bindings(None);
-                    }
-                }
-            }
-            let _step_verify_mode_guard = StepVerificationModeGuard(mode_engines);
 
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
@@ -2515,8 +2476,6 @@ impl PluginHost {
                     {
                         existing.set_cancel(Arc::clone(&cancel_token));
                         existing.set_loras(Arc::clone(&lease.active_loras));
-                        existing.set_step_verification_mode(step_verify_mode);
-                        existing.set_planned_sdpa_bindings(planned_sdpa.clone());
                         existing.begin_step();
                         existing
                     }
@@ -2525,9 +2484,7 @@ impl PluginHost {
                         16 * 1024 * 1024,
                     )?
                     .with_cancel(Arc::clone(&cancel_token))
-                    .with_loras(Arc::clone(&lease.active_loras))
-                    .with_step_verification_mode(step_verify_mode)
-                    .with_planned_sdpa_bindings(planned_sdpa),
+                    .with_loras(Arc::clone(&lease.active_loras)),
                 };
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
@@ -2583,10 +2540,6 @@ impl PluginHost {
                     && !returned_step_ctx.is_capturing()
                     && !returned_step_ctx.scratch().is_frozen()
                 {
-                    returned_step_ctx.set_step_verification_mode(
-                        strassen::plan::StepVerificationMode::ObserveOnly,
-                    );
-                    returned_step_ctx.set_planned_sdpa_bindings(None);
                     match returned_step_ctx.release_idle_run_leases() {
                         Ok(()) => {
                             lease.step_ctx = Some(returned_step_ctx);
@@ -2764,10 +2717,9 @@ fn convert_plugin_output(
                 prompt,
                 width,
                 height,
-                steps: meta.steps,
-                guidance_scale: meta.guidance_scale,
                 seed: meta.seed,
                 references,
+                extra_doc_fields: meta.extra_doc_fields,
                 peak_vram_bytes,
             })
         }
@@ -2903,10 +2855,9 @@ fn convert_plugin_output(
                 prompt: meta.prompt,
                 width: out_w,
                 height: out_h,
-                steps: meta.steps,
-                guidance_scale: meta.guidance_scale,
                 seed: meta.seed,
                 references,
+                extra_doc_fields: meta.extra_doc_fields,
                 peak_vram_bytes,
             })
         }
@@ -4304,7 +4255,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let d = 8usize;
         let r = 2usize;
@@ -4424,7 +4375,7 @@ mod tests {
             Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
         };
 
-        let header_for_arch = |arch: &dyn DitArchitecture| -> Header {
+        let header_for_arch = |arch: &dyn DitArchitecture, class: &str| -> Header {
             let mut cursor = 0u64;
             let align = tensorfs::format::ALIGN;
             let mut tensors = Vec::new();
@@ -4446,7 +4397,7 @@ mod tests {
             cursor = (cursor + align - 1) & !(align - 1);
             let comp = Component {
                 name: arch.component_name().into(),
-                class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                class: ClassRef::new("diffusers", "0.41.0", class),
                 config: Config::new(),
                 tensors,
                 assets: BTreeMap::new(),
@@ -4506,26 +4457,26 @@ mod tests {
                 .unwrap()
             };
 
-        let dit_cases: Vec<(&str, Box<dyn DitArchitecture>)> = vec![
-            ("flux2", Box::new(flux_2::Flux2Model::klein_4b())),
-            ("flux3-klein", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
-            ("minimax-h3", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
-            ("minimax-h3-image", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
-            ("ltx25", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
-            ("qwen-image-2", Box::new(qwen_image_2::QwenImage2Model::base_21())),
-            ("krea2", Box::new(krea_2::Krea2Model::turbo())),
-            ("moss-image", Box::new(moss_image::MossImageModel::production())),
-            ("fibo-2", Box::new(fibo_2::Fibo2Model::dev())),
-            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev())),
-            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
-            ("relay-vsr", Box::new(relayvsr::RelayVsrModel::canonical())),
-            ("sdxl", Box::new(sdxl::SdxlModel::base_1_0())),
-            ("anima", Box::new(anima::AnimaModel::canonical())),
-            ("hidream-o1", Box::new(hidream_o1::HiDreamO1Model::full())),
-            ("hunyuan-image-3", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
+        let dit_cases: Vec<(&str, &str, Box<dyn DitArchitecture>)> = vec![
+            ("flux2", "Flux2Transformer2DModel", Box::new(flux_2::Flux2Model::klein_4b())),
+            ("flux3-klein", "Flux3Transformer2DModel", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
+            ("minimax-h3", "MiniMaxH3Transformer3DModel", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
+            ("minimax-h3-image", "MiniMaxH3ImageTransformer2DModel", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
+            ("ltx25", "LTX2VideoTransformer3DModel", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
+            ("qwen-image-2", "QwenImage21Transformer2DModel", Box::new(qwen_image_2::QwenImage2Model::base_21())),
+            ("krea2", "Krea2Transformer2DModel", Box::new(krea_2::Krea2Model::turbo())),
+            ("moss-image", "MOSSImageTransformer", Box::new(moss_image::MossImageModel::production())),
+            ("fibo-2", "BriaFibo2Transformer2DModel", Box::new(fibo_2::Fibo2Model::dev())),
+            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev())),
+            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
+            ("relay-vsr", "RelayVSR", Box::new(relayvsr::RelayVsrModel::canonical())),
+            ("sdxl", "UNet2DConditionModel", Box::new(sdxl::SdxlModel::base_1_0())),
+            ("anima", "CosmosTransformer3DModel", Box::new(anima::AnimaModel::canonical())),
+            ("hidream-o1", "Qwen3VLForConditionalGeneration", Box::new(hidream_o1::HiDreamO1Model::full())),
+            ("hunyuan-image-3", "HunyuanImage3ForCausalMM", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
         ];
-        for (expected_family, model) in dit_cases {
-            let header = header_for_arch(model.as_ref());
+        for (expected_family, class, model) in dit_cases {
+            let header = header_for_arch(model.as_ref(), class);
             let resolved = resolve_checkpoint(&header).unwrap();
             assert_eq!(resolved.family(), expected_family);
             assert_eq!(resolved.component_name(), model.component_name());
@@ -4571,7 +4522,7 @@ mod tests {
         }
 
         // `p-h3-image` vs `minimax-h3` disambiguation.
-        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical());
+        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical(), "PH3ImageTransformer2DModel");
         assert_eq!(resolve_checkpoint(&ph3_base).unwrap().family(), "minimax-h3");
         let conn_manifest =
             minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
@@ -4659,7 +4610,7 @@ mod tests {
                 None,
                 vec![Component {
                     name: arch.component_name().into(),
-                    class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                    class: ClassRef::new("diffusers", "0.41.0", arch.family()),
                     config: Config::new(),
                     tensors,
                     assets,

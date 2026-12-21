@@ -828,6 +828,26 @@ fn compute_loaded_slot_vram_bytes(
     fallback_vram_bytes
 }
 
+/// Lazy vision projector (`mmproj`) origin for a loaded construction.
+///
+/// Synthesis & disk materialization under `<root>/mmproj-cache/` are strictly deferred until
+/// the first multimodal `Invoke` carrying visual inputs (`raw_visual_count() > 0`), so text-only
+/// T2I/T2V loads (`minimax-h3`, `qwen-image-2`, `ltx-2.5`, `P-H3`) pay `0 ms` and touch zero
+/// vision-encoder tensors or disk cache files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MmprojSource {
+    /// Model has no vision projector (text-only checkpoint).
+    None,
+    /// Explicit CLI `--mmproj <PATH>` configured on `EngineConfig`.
+    Explicit(PathBuf),
+    /// Checkpoint carries a TensorFS vision encoder; synthesize `<root>/mmproj-cache/*.gguf`
+    /// lazily on first multimodal `Invoke`.
+    DeferredSynthesized,
+    /// Checkpoint bundles a prebuilt `mmproj*.gguf` asset/component; materialize lazily on first
+    /// multimodal `Invoke`.
+    DeferredBundled,
+}
+
 /// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
 /// checkpoints with identical weight tensors share one GPU model with 0s reload.
 struct ResidentWeightSlot {
@@ -840,10 +860,17 @@ struct ResidentWeightSlot {
     last_used_seq: u64,
     /// Timestamp of most recent load/reuse/invoke.
     last_used_at: Instant,
+    mmproj_source: MmprojSource,
     mmproj_path: Option<PathBuf>,
     mmproj_attached: Arc<AtomicBool>,
     #[cfg(feature = "llama")]
     engine: Arc<Mutex<LlamaEngine>>,
+}
+
+impl ResidentWeightSlot {
+    fn supports_mmproj(&self) -> bool {
+        self.mmproj_source != MmprojSource::None || self.mmproj_path.is_some()
+    }
 }
 
 /// Bounded LRU cache of GGUF-ready model payloads held in page-locked (`cuMemHostAlloc`) host
@@ -1038,8 +1065,9 @@ impl PinnedGgufHostCache {
         true
     }
 
-    /// Evict older LRU entries as needed, verify budget + live host-RAM safety floor
-    /// (`admission >= needed_bytes + 6 GiB`), and allocate a fallible [`PinnedHostBuf`].
+    /// Evict older LRU entries as needed, verify budget + live host-RAM admission, and allocate a
+    /// fallible UNINITIALIZED [`PinnedHostBuf`] (never spending seconds zero-filling GiB of pinned
+    /// memory that will immediately be overwritten by disk reads).
     pub fn try_alloc_for_entry(&mut self, needed_bytes: usize, device: i32) -> Option<PinnedHostBuf> {
         if !self.make_room_for_entry(needed_bytes) {
             return None;
@@ -1049,7 +1077,32 @@ impl PinnedGgufHostCache {
             let _ = device;
             return PinnedHostBuf::try_alloc_for_test(needed_bytes, ov);
         }
-        PinnedHostBuf::try_alloc_for_device(needed_bytes, device)
+        PinnedHostBuf::try_alloc_uninit_for_device(needed_bytes, device)
+    }
+
+    /// Policy gate controlling whether a cold TensorFS or cold disk-cached GGUF load should
+    /// synchronously `cuMemHostAlloc` a full-model pinned host slab upfront before reading byte 0.
+    ///
+    /// Always returns `false`: upfront multi-GiB `cuMemHostAlloc` + VFIO IOMMU DMA page-pinning
+    /// burned 8–15 s on cold pods (e.g. `qwen3-vl-32b` 34 GiB, `ltx-2.5` 12B, `P-H3` 4B) before
+    /// disk I/O even began. Cold loads stream directly into GPU VRAM / pageable CPU buffers via
+    /// parallel chunk reads + bounded lookahead prefetching.
+    pub const fn should_eagerly_pin_on_cold_load(&self, _plan_bytes: u64) -> bool {
+        false
+    }
+
+    /// Cold-load entry point for preparing a [`PinnedModelWeightsBuilder`]; respects
+    /// [`Self::should_eagerly_pin_on_cold_load`] so cold TensorFS loads never pay synchronous
+    /// upfront multi-GiB `cuMemHostAlloc` stalls.
+    pub fn try_prepare_cold_load_builder(
+        &mut self,
+        plan: &GgufMetadataPlan,
+        device: i32,
+    ) -> Option<PinnedModelWeightsBuilder> {
+        if !self.should_eagerly_pin_on_cold_load(plan.total_weight_bytes()) {
+            return None;
+        }
+        self.try_prepare_builder(plan, device)
     }
 
     /// Evict older LRU entries as needed, verify budget + live host-RAM safety floor, and read a
@@ -1125,10 +1178,17 @@ pub struct LoadedConstruction {
     pub application: String,
     pub store_root: PathBuf,
     pub checkpoint: Checkpoint,
+    /// Optional component name inside `checkpoint` (retained for lazy on-demand `mmproj` synthesis).
+    pub component: Option<String>,
+    /// Optional PEFT LoRA overlay (retained for lazy on-demand `mmproj` LoRA baking).
+    pub lora_overlay: Option<Arc<LoraOverlay>>,
     pub plan: GgufMetadataPlan,
     pub weight_bytes: u64,
-    /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or auto-synthesized under
-    /// `<root>/mmproj-cache/` from the checkpoint's vision encoder).
+    /// Lazy vision projector origin (`DeferredSynthesized` / `DeferredBundled` materialize only
+    /// when a multimodal invoke actually carries visual inputs).
+    pub mmproj_source: MmprojSource,
+    /// Trusted `mmproj` GGUF path (explicit CLI `--mmproj` or lazily synthesized/materialized
+    /// under `<root>/mmproj-cache/` on the first multimodal invoke carrying visual inputs).
     pub mmproj_path: Option<PathBuf>,
     /// Tracks whether `mmproj_path` has been lazily attached (`mtmd_context` initialized) on
     /// demand for a multimodal invoke carrying visual inputs (`false` on text-only T2I loads).
@@ -2564,10 +2624,10 @@ impl ExecutorServer {
         } else {
             None
         };
-        let lora_overlay: Option<LoraOverlay> = match (composed_overlay, extra_overlay) {
-            (Some(composed), Some(extra)) => Some(composed.merge(extra)),
-            (Some(composed), None) => Some(composed),
-            (None, Some(extra)) => Some(extra),
+        let lora_overlay: Option<Arc<LoraOverlay>> = match (composed_overlay, extra_overlay) {
+            (Some(composed), Some(extra)) => Some(Arc::new(composed.merge(extra))),
+            (Some(composed), None) => Some(Arc::new(composed)),
+            (None, Some(extra)) => Some(Arc::new(extra)),
             (None, None) => None,
         };
 
@@ -2600,7 +2660,7 @@ impl ExecutorServer {
         // LE-5: validate that every PEFT LoRA adapter module matches a bakeable 2D base tensor
         // (LLM or vision projector) and none land on stacked/unbakeable tensors; refuse cleanly
         // if any module matches zero base tensors, and log `applied/total`.
-        if let Some(overlay) = lora_overlay.as_ref() {
+        if let Some(overlay) = lora_overlay.as_deref() {
             let extra_bakeable_keys: Vec<String> =
                 if checkpoint_has_vision_encoder(&checkpoint, component) {
                     build_mmproj_plan(&checkpoint, component)
@@ -2640,7 +2700,7 @@ impl ExecutorServer {
         // Vision-encoder compatibility guard: a non-vision resident slot (`mmproj_path == None`)
         // MUST NOT be reused when the incoming checkpoint or engine config requires `mmproj`.
         let base_weights_fingerprint = compute_llm_weights_fingerprint(&checkpoint, component);
-        let lora_combined_fingerprint = match lora_overlay.as_ref() {
+        let lora_combined_fingerprint = match lora_overlay.as_deref() {
             Some(overlay) => overlay.combine_weights_fingerprint(&base_weights_fingerprint),
             None => base_weights_fingerprint,
         };
@@ -2659,16 +2719,31 @@ impl ExecutorServer {
             ),
             None => mmproj_combined_fingerprint,
         };
-        let needs_mmproj = self.engine_config.mmproj_path.is_some()
-            || checkpoint_has_vision_encoder(&checkpoint, component)
-            || checkpoint_has_bundled_mmproj(&checkpoint, component);
+        // Pure in-memory metadata check (0 ms, 0 disk I/O): defer actual `mmproj` GGUF v3
+        // synthesis & disk materialization strictly until a multimodal `Invoke` carries visual
+        // inputs (`ensure_construction_mmproj_attached`).
+        let mmproj_source = if let Some(explicit) = &self.engine_config.mmproj_path {
+            MmprojSource::Explicit(explicit.clone())
+        } else if checkpoint_has_vision_encoder(&checkpoint, component) {
+            MmprojSource::DeferredSynthesized
+        } else if checkpoint_has_bundled_mmproj(&checkpoint, component) {
+            MmprojSource::DeferredBundled
+        } else {
+            MmprojSource::None
+        };
+        let needs_mmproj = mmproj_source != MmprojSource::None;
 
         if let Some(slot) = self.resident_weights.get(&weights_fingerprint)
-            && (!needs_mmproj || slot.mmproj_path.is_some())
+            && (!needs_mmproj || slot.supports_mmproj())
         {
             let t_reuse = Instant::now();
             let weight_bytes = slot.weight_bytes;
             let resolved_mmproj = slot.mmproj_path.clone();
+            let reused_mmproj_source = if needs_mmproj {
+                mmproj_source
+            } else {
+                slot.mmproj_source.clone()
+            };
             let mmproj_attached = Arc::clone(&slot.mmproj_attached);
             #[cfg(feature = "llama")]
             let shared_engine = Arc::clone(&slot.engine);
@@ -2688,8 +2763,11 @@ impl ExecutorServer {
                     application: construction_app,
                     store_root: store_path.clone(),
                     checkpoint,
+                    component: component_owned,
+                    lora_overlay,
                     plan,
                     weight_bytes,
+                    mmproj_source: reused_mmproj_source,
                     mmproj_path: resolved_mmproj,
                     mmproj_attached,
                     #[cfg(feature = "llama")]
@@ -2793,74 +2871,22 @@ impl ExecutorServer {
             }
         }
 
-        // Automatically synthesize & cache a `libmtmd`-compatible `mmproj` GGUF v3 under the
-        // trusted executor `<root>/mmproj-cache/` whenever no explicit `--mmproj` was configured
-        // and the TensorFS checkpoint contains a supported multimodal vision encoder.
-        let mut mmproj_synth_ms: Option<f64> = None;
-        let resolved_mmproj: Option<PathBuf> = if let Some(explicit) = &self.engine_config.mmproj_path
-        {
-            Some(explicit.clone())
-        } else if checkpoint_has_vision_encoder(&checkpoint, component) {
-            let t_mmproj = Instant::now();
-            match ensure_cached_mmproj_with_lora(
-                &checkpoint,
-                component,
-                lora_overlay.as_ref(),
-                &self.root,
-            ) {
-                Ok(res) => {
-                    mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
-                    tracing::info!(
-                        path = %res.path.display(),
-                        cache_hit = res.cache_hit,
-                        tensors = res.tensor_count,
-                        bytes = res.bytes_on_disk,
-                        "resolved TensorFS mmproj vision projector"
-                    );
-                    Some(res.path)
-                }
-                Err(err) => {
-                    return refusal(
-                        "load",
-                        "mmproj_synthesis_failed",
-                        format!(
-                            "failed to prepare vision projector (mmproj) for model {model_label} (component {comp_label:?}): {err}"
-                        ),
-                    );
-                }
-            }
-        } else if checkpoint_has_bundled_mmproj(&checkpoint, component) {
-            let t_mmproj = Instant::now();
-            match ensure_cached_bundled_mmproj(&checkpoint, component, &self.root) {
-                Ok(res) => {
-                    mmproj_synth_ms = Some(t_mmproj.elapsed().as_secs_f64() * 1000.0);
-                    tracing::info!(
-                        path = %res.path.display(),
-                        cache_hit = res.cache_hit,
-                        source = %res.source_label,
-                        bytes = res.bytes_on_disk,
-                        "resolved bundled TensorFS mmproj vision projector"
-                    );
-                    Some(res.path)
-                }
-                Err(err) => {
-                    return refusal(
-                        "load",
-                        "mmproj_synthesis_failed",
-                        format!(
-                            "failed to materialize bundled vision projector (mmproj) for model {model_label} (component {comp_label:?}): {err}"
-                        ),
-                    );
-                }
-            }
-        } else {
-            None
+        // Defer `mmproj` GGUF v3 synthesis & disk write strictly until an actual multimodal
+        // `Invoke` with visual inputs (`raw_visual_count() > 0`) arrives in
+        // `ensure_construction_mmproj_attached`. Text-only T2I/T2V loads (`minimax-h3`,
+        // `qwen-image-2`, `ltx-2.5`, `P-H3`) skip vision-encoder reads and `mmproj-cache` writes
+        // completely (`0 ms`).
+        let resolved_mmproj: Option<PathBuf> = match &mmproj_source {
+            MmprojSource::Explicit(explicit) => Some(explicit.clone()),
+            MmprojSource::None
+            | MmprojSource::DeferredSynthesized
+            | MmprojSource::DeferredBundled => None,
         };
 
         let mut load_config = self.engine_config.clone();
         // Defer `mmproj` (`mtmd_context`) initialization until an `Invoke` actually carries visual
-        // inputs (images/videos), keeping text-only T2I loads free of `mmproj` VRAM reservation
-        // (`mmproj_vram_bytes = 0`) and ViT warmup latency.
+        // inputs (images/videos), keeping text-only T2I/T2V loads free of `mmproj` VRAM
+        // reservation (`mmproj_vram_bytes = 0`), synthesis I/O, and ViT warmup latency.
         load_config.defer_mmproj = true;
         if load_config.mmproj_path.is_none()
             && let Some(auto_mmproj) = &resolved_mmproj
@@ -2870,7 +2896,7 @@ impl ExecutorServer {
             } else {
                 tracing::warn!(
                     path = %auto_mmproj.display(),
-                    "auto-synthesized mmproj skipped because cozy-llama was compiled without libmtmd"
+                    "explicit mmproj skipped because cozy-llama was compiled without libmtmd"
                 );
             }
         }
@@ -2930,7 +2956,7 @@ impl ExecutorServer {
                     &plan,
                     &pinned_weights,
                     Some(&checkpoint),
-                    lora_overlay.as_ref(),
+                    lora_overlay.as_deref(),
                     &load_config,
                     Some(self.allocator.clone()),
                 ) {
@@ -2961,14 +2987,16 @@ impl ExecutorServer {
                 }
             }
 
-            // 2. Disk-cached GGUF hit: populate `PinnedGgufHostCache` directly from the aligned
-            //    data section when budget & live host admission allow (so BOTH this load and every
-            //    subsequent warm reload after `Map(Level::Ram)` stream from pinned RAM!), degrading
-            //    seamlessly to `LlamaLoadMode::Mmap` when uncached or host-RAM constrained.
+            // 2. Disk-cached GGUF hit: load directly via `LlamaLoadMode::Mmap` (avoiding
+            //    synchronous upfront multi-GiB `cuMemHostAlloc` stalls on cold boots).
             if loaded_engine.is_none()
                 && let Some(cached_path) = cached_gguf_path
             {
-                if let Some((_, layout)) = cache_ctx.as_ref() {
+                if let Some((_, layout)) = cache_ctx.as_ref()
+                    && self
+                        .pinned_host_cache
+                        .should_eagerly_pin_on_cold_load(layout.total_data_bytes)
+                {
                     match self.pinned_host_cache.try_load_cached_gguf_file(
                         &cached_path,
                         &plan,
@@ -3055,9 +3083,9 @@ impl ExecutorServer {
                 }
             }
 
-            // 3. Cold TensorFS load: populate a `PinnedModelWeightsBuilder` in-flight during
-            //    `fill_tensor_data` when budget & host admission allow so the very first warm
-            //    reload after `Map(Level::Ram)` hits 100% pinned RAM with zero extra copy.
+            // 3. Cold TensorFS load: stream directly from TensorFS into GPU VRAM / pageable CPU
+            //    buffers via parallel chunk reads + bounded lookahead prefetching without
+            //    synchronously calling `cuMemHostAlloc` + zero-filling tens of GiB upfront.
             if let Some(eng) = loaded_engine {
                 eng
             } else {
@@ -3073,14 +3101,14 @@ impl ExecutorServer {
                 });
                 let mut pinned_builder = self
                     .pinned_host_cache
-                    .try_prepare_builder(&plan, load_config.main_gpu);
+                    .try_prepare_cold_load_builder(&plan, load_config.main_gpu);
                 match LlamaEngine::load_from_checkpoint_with_cache_lora_and_pinned(
                     &checkpoint,
                     &plan,
                     &load_config,
                     Some(self.allocator.clone()),
                     cache_session.as_mut(),
-                    lora_overlay.as_ref(),
+                    lora_overlay.as_deref(),
                     pinned_builder.as_mut(),
                 ) {
                     Ok(mut eng) => {
@@ -3088,7 +3116,7 @@ impl ExecutorServer {
                             && let Some(res) = session.finish_with_lora(
                                 &checkpoint,
                                 &plan,
-                                lora_overlay.as_ref(),
+                                lora_overlay.as_deref(),
                             )
                         {
                             gguf_cache_write_ms = Some(res.cache_write_ms as f64);
@@ -3144,7 +3172,7 @@ impl ExecutorServer {
                     lora_overlay.is_some(),
                 )
                 && let Some(res) =
-                    session.finish_with_lora(&checkpoint, &plan, lora_overlay.as_ref())
+                    session.finish_with_lora(&checkpoint, &plan, lora_overlay.as_deref())
             {
                 gguf_cache_write_ms = Some(res.cache_write_ms as f64);
             }
@@ -3156,9 +3184,6 @@ impl ExecutorServer {
         let (filled_bytes, stages) = {
             let lt = engine.load_timings();
             let mut st = vec![("metadata_plan_ms".to_owned(), lt.metadata_plan_ms)];
-            if let Some(mm_ms) = mmproj_synth_ms {
-                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
-            }
             if let Some(d2h) = lt.disk_to_host_ms {
                 st.push(("disk_to_host_ms".to_owned(), d2h));
             }
@@ -3175,9 +3200,6 @@ impl ExecutorServer {
         #[cfg(not(feature = "llama"))]
         let (filled_bytes, stages) = {
             let mut st = vec![("metadata_plan_ms".to_owned(), metadata_plan_ms)];
-            if let Some(mm_ms) = mmproj_synth_ms {
-                st.push(("mmproj_synth_ms".to_owned(), mm_ms));
-            }
             if let Some(cw_ms) = gguf_cache_write_ms {
                 st.push(("gguf_cache_write_ms".to_owned(), cw_ms));
             }
@@ -3248,6 +3270,7 @@ impl ExecutorServer {
                 vram_bytes: slot_vram_bytes,
                 last_used_seq: 0,
                 last_used_at: Instant::now(),
+                mmproj_source: mmproj_source.clone(),
                 mmproj_path: resolved_mmproj.clone(),
                 mmproj_attached: Arc::clone(&mmproj_attached),
                 #[cfg(feature = "llama")]
@@ -3268,8 +3291,11 @@ impl ExecutorServer {
                 application: construction_app,
                 store_root: store_path,
                 checkpoint,
+                component: component_owned,
+                lora_overlay,
                 plan,
                 weight_bytes,
+                mmproj_source,
                 mmproj_path: resolved_mmproj,
                 mmproj_attached,
                 #[cfg(feature = "llama")]
@@ -3495,34 +3521,112 @@ impl ExecutorServer {
         }
     }
 
-    /// Lazily attach the construction's deferred `mmproj` vision projector (`mtmd_context`) on
-    /// the first `Invoke` that carries actual visual inputs (images/videos), updating the
-    /// resident slot's accounted `vram_bytes` so multi-TE LRU reflects the attached ViT projector.
+    /// Lazily synthesize/materialize (when deferred) and attach the construction's `mmproj` vision
+    /// projector (`mtmd_context`) on the first `Invoke` that carries actual visual inputs
+    /// (images/videos), updating the resident slot's accounted `vram_bytes` so multi-TE LRU
+    /// reflects the attached ViT projector.
     ///
-    /// Text-only requests never call this, keeping `mmproj` unloaded on T2I loads (0 mmproj VRAM
-    /// reservation, 0 ViT warmup latency).
+    /// Text-only requests never call this, keeping `mmproj` unsynthesized (`0 ms`, `0 B` disk I/O)
+    /// and unloaded (`0 B` mmproj VRAM reservation) on T2I/T2V loads.
     fn ensure_construction_mmproj_attached(&mut self, construction: &str) -> Result<(), String> {
-        let (mmproj_path, weights_fp, mmproj_flag, engine_handle) = {
+        let (mmproj_path_opt, weights_fp, mmproj_flag, engine_handle) = {
             let Some(loaded) = self.constructions.get(construction) else {
                 return Err(format!("construction `{construction}` is not loaded"));
             };
             if loaded.mmproj_attached.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let Some(mmproj_path) = loaded.mmproj_path.clone() else {
-                return Ok(());
+            let resolved_path = if let Some(existing) = loaded.mmproj_path.clone() {
+                Some(existing)
+            } else {
+                match &loaded.mmproj_source {
+                    MmprojSource::None => None,
+                    MmprojSource::Explicit(p) => Some(p.clone()),
+                    MmprojSource::DeferredSynthesized => {
+                        #[cfg(feature = "llama")]
+                        if !crate::vision::MtmdVisionContext::is_available() {
+                            return Err(
+                                "cozy-llama was compiled without libmtmd; cannot attach vision projector"
+                                    .into(),
+                            );
+                        }
+                        let t_mmproj = Instant::now();
+                        let res = ensure_cached_mmproj_with_lora(
+                            &loaded.checkpoint,
+                            loaded.component.as_deref(),
+                            loaded.lora_overlay.as_deref(),
+                            &self.root,
+                        )
+                        .map_err(|err| {
+                            format!(
+                                "lazy mmproj synthesis failed for construction `{construction}`: {err}"
+                            )
+                        })?;
+                        let synth_ms = t_mmproj.elapsed().as_secs_f64() * 1000.0;
+                        tracing::info!(
+                            construction = %construction,
+                            path = %res.path.display(),
+                            cache_hit = res.cache_hit,
+                            tensors = res.tensor_count,
+                            bytes = res.bytes_on_disk,
+                            mmproj_synth_ms = synth_ms,
+                            "lazily resolved TensorFS mmproj vision projector on multimodal invoke"
+                        );
+                        Some(res.path)
+                    }
+                    MmprojSource::DeferredBundled => {
+                        #[cfg(feature = "llama")]
+                        if !crate::vision::MtmdVisionContext::is_available() {
+                            return Err(
+                                "cozy-llama was compiled without libmtmd; cannot attach vision projector"
+                                    .into(),
+                            );
+                        }
+                        let t_mmproj = Instant::now();
+                        let res = ensure_cached_bundled_mmproj(
+                            &loaded.checkpoint,
+                            loaded.component.as_deref(),
+                            &self.root,
+                        )
+                        .map_err(|err| {
+                            format!(
+                                "lazy bundled mmproj materialization failed for construction `{construction}`: {err}"
+                            )
+                        })?;
+                        let synth_ms = t_mmproj.elapsed().as_secs_f64() * 1000.0;
+                        tracing::info!(
+                            construction = %construction,
+                            path = %res.path.display(),
+                            cache_hit = res.cache_hit,
+                            source = %res.source_label,
+                            bytes = res.bytes_on_disk,
+                            mmproj_synth_ms = synth_ms,
+                            "lazily materialized bundled TensorFS mmproj vision projector on multimodal invoke"
+                        );
+                        Some(res.path)
+                    }
+                }
             };
             #[cfg(feature = "llama")]
             let engine_handle = Arc::clone(&loaded.engine);
             #[cfg(not(feature = "llama"))]
             let engine_handle = ();
             (
-                mmproj_path,
+                resolved_path,
                 loaded.weights_fingerprint.clone(),
                 Arc::clone(&loaded.mmproj_attached),
                 engine_handle,
             )
         };
+        let Some(mmproj_path) = mmproj_path_opt else {
+            return Ok(());
+        };
+        if let Some(loaded) = self.constructions.get_mut(construction) {
+            loaded.mmproj_path = Some(mmproj_path.clone());
+        }
+        if let Some(slot) = self.resident_weights.get_mut(&weights_fp) {
+            slot.mmproj_path = Some(mmproj_path.clone());
+        }
         #[cfg(feature = "llama")]
         let alloc_before = self.allocator.snapshot().live_bytes;
         #[cfg(feature = "llama")]
@@ -5067,7 +5171,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0xABu8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -5334,7 +5438,7 @@ mod tests {
         use crate::engine::GenerationStats;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x5Au8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -5675,7 +5779,7 @@ mod tests {
         use crate::vision::{DEFAULT_MEDIA_MARKER, TOKEN_TAG_TEXT, TOKEN_TAG_VISION};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x3Cu8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
 
@@ -6185,7 +6289,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -6290,10 +6394,28 @@ mod tests {
             .constructions
             .get("c-auto-mmproj")
             .expect("loaded construction");
+        // Text-only load MUST defer mmproj synthesis (0 ms, no `<root>/mmproj-cache` written yet).
+        assert_eq!(loaded.mmproj_source, MmprojSource::DeferredSynthesized);
+        assert!(
+            loaded.mmproj_path.is_none(),
+            "text-only load must defer mmproj GGUF synthesis until a multimodal invoke arrives"
+        );
+        assert!(
+            !root_dir.path().join(crate::mmproj::MMPROJ_CACHE_DIR).exists(),
+            "mmproj-cache directory must NOT be created during text-only load"
+        );
+        // First multimodal attach lazily synthesizes & caches under trusted `<root>/mmproj-cache/`.
+        server
+            .ensure_construction_mmproj_attached("c-auto-mmproj")
+            .expect("lazy mmproj synthesis on multimodal attach");
+        let loaded = server
+            .constructions
+            .get("c-auto-mmproj")
+            .expect("loaded construction");
         let mmproj_path = loaded
             .mmproj_path
             .as_ref()
-            .expect("auto-synthesized mmproj path");
+            .expect("lazily synthesized mmproj path");
         assert!(
             mmproj_path.starts_with(
                 root_dir
@@ -6390,7 +6512,7 @@ mod tests {
     fn lru_eviction_and_map_ram_unload_keep_shared_server_bounded() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
         let snap_b = write_minimal_q8_checkpoint(&store, 0x22);
 
@@ -6479,7 +6601,7 @@ mod tests {
             })
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x33);
         let snap_b = write_minimal_q8_checkpoint(&store, 0x44);
 
@@ -6602,7 +6724,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Encoding, Header, Part, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         let write_variant = |seed_byte: u8, chat_tpl: &str, tok_cfg_tag: &str| -> String {
             let chunk_ref = store.put_bytes(&vec![seed_byte; 34]).expect("put chunk");
@@ -6763,7 +6885,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -6881,7 +7003,8 @@ mod tests {
         assert_eq!(server.resident_weight_count(), 1);
 
         // 2. Load vision checkpoint with IDENTICAL weight tensors -> MUST NOT reuse non-vision
-        //    slot! Must upgrade cleanly to a vision-capable slot with synthesized `mmproj_path`.
+        //    slot! Must upgrade cleanly to a vision-capable slot (deferring mmproj disk synthesis
+        //    until first multimodal attach).
         let rep2 = server
             .handle(make_load("llm-vision", &snap_vision), &mut sink)
             .unwrap()
@@ -6893,6 +7016,14 @@ mod tests {
         );
         assert_eq!(rep2["weights_reused"], false);
         assert_eq!(rep2["weights_fingerprint"], rep1["weights_fingerprint"]);
+        assert_eq!(
+            server.constructions["llm-vision"].mmproj_source,
+            MmprojSource::DeferredSynthesized
+        );
+        assert!(server.constructions["llm-vision"].mmproj_path.is_none());
+        server
+            .ensure_construction_mmproj_attached("llm-vision")
+            .expect("lazy mmproj synthesis on vision slot");
         assert!(server.constructions["llm-vision"].mmproj_path.is_some());
         assert_eq!(server.resident_weight_count(), 1);
 
@@ -6967,7 +7098,7 @@ mod tests {
 
         let store_dir = tempfile::tempdir().expect("store dir");
         let root_dir = tempfile::tempdir().expect("root dir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::<u8>::new();
         let mut tensors = Vec::new();
@@ -7122,14 +7253,23 @@ mod tests {
             })
         };
 
-        // 1. Cold load -> cache miss, commits `<root>/gguf-cache/*.gguf` AND attaches `mmproj`.
+        // 1. Cold load -> cache miss, commits `<root>/gguf-cache/*.gguf`, defers `mmproj` until
+        //    multimodal attach.
         let rep1 = server.handle(make_load(), &mut sink).unwrap().unwrap();
         assert_eq!(rep1["ok"], true);
         assert_eq!(rep1["gguf_cache_hit"], false);
+        assert_eq!(
+            server.constructions["qwen3vl"].mmproj_source,
+            MmprojSource::DeferredSynthesized
+        );
+        assert!(server.constructions["qwen3vl"].mmproj_path.is_none());
+        server
+            .ensure_construction_mmproj_attached("qwen3vl")
+            .expect("lazy mmproj synthesis on first multimodal attach");
         let mmproj1 = server.constructions["qwen3vl"]
             .mmproj_path
             .clone()
-            .expect("mmproj must be synthesized and attached on cold load");
+            .expect("mmproj must be synthesized and attached on multimodal invoke");
 
         let cache_dir = root_dir.path().join(crate::gguf_cache::GGUF_CACHE_DIR);
         let cached_files: Vec<PathBuf> = fs::read_dir(&cache_dir)
@@ -7141,7 +7281,8 @@ mod tests {
         assert_eq!(cached_files.len(), 1, "exactly one cached GGUF file must exist");
 
         // 2. Evict to RAM (simulating consumer GPU `LlmClientCheckout::drop`), then reload ->
-        //    MUST hit disk cache (`gguf_cache_hit: true`) AND preserve identical `mmproj_path`!
+        //    MUST hit disk cache (`gguf_cache_hit: true`) AND preserve identical `mmproj_path`
+        //    when lazily attached!
         let evict1 = server.handle(make_evict("ev1"), &mut sink).unwrap().unwrap();
         assert_eq!(evict1["ok"], true);
         assert_eq!(server.resident_weight_count(), 0);
@@ -7153,6 +7294,9 @@ mod tests {
             rep2["gguf_cache_hit"], true,
             "warm reload after Map(Level::Ram) must hit disk GGUF cache"
         );
+        server
+            .ensure_construction_mmproj_attached("qwen3vl")
+            .expect("cached mmproj attach after gguf cache hit");
         assert_eq!(
             server.constructions["qwen3vl"].mmproj_path.as_ref(),
             Some(&mmproj1),
@@ -7171,6 +7315,9 @@ mod tests {
             rep3["gguf_cache_hit"], false,
             "corrupt cached GGUF must miss and fall back to checkpoint load"
         );
+        server
+            .ensure_construction_mmproj_attached("qwen3vl")
+            .expect("cached mmproj attach after fallback load");
         assert_eq!(
             server.constructions["qwen3vl"].mmproj_path.as_ref(),
             Some(&mmproj1)
@@ -7303,7 +7450,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = vec![0x5Au8; 4096];
         let chunk_ref = store.put_bytes(&chunk).expect("put chunk");
         let q8_0 = GgmlType::by_name("q8_0").expect("q8_0");
@@ -7672,7 +7819,7 @@ mod tests {
     fn map_level_ram_retains_pinned_host_cache_while_unloading_engine_and_release_drops_it() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0x11);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
@@ -7831,7 +7978,7 @@ mod tests {
     fn pinned_host_cache_zero_budget_degrades_seamlessly_on_load() {
         use executor_api::Binding;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap = write_minimal_q8_checkpoint(&store, 0x22);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf())
@@ -8306,7 +8453,7 @@ mod tests {
 
         let root_dir = tempfile::tempdir().expect("root tempdir");
         let store_dir = tempfile::tempdir().expect("store tempdir");
-        let store = Store::open(store_dir.path()).expect("open store");
+        let store = Store::shared(store_dir.path()).expect("open store");
 
         let mut buf = Vec::new();
         let mut tensors = Vec::new();
@@ -8424,7 +8571,8 @@ mod tests {
         }));
         let mut sink = Vec::new();
 
-        // 1. Load vision-capable checkpoint: mmproj path is resolved & cached, but NOT eagerly attached!
+        // 1. Load vision-capable checkpoint: mmproj synthesis AND attachment are BOTH strictly
+        //    deferred (0 ms, 0 bytes written under `<root>/mmproj-cache/`).
         let load_cmd = Command::decode(
             &serde_json::to_vec(&json!({
                 "cmd": "load",
@@ -8441,7 +8589,24 @@ mod tests {
         .expect("decode load");
         let load_reply = server.handle(load_cmd, &mut sink).unwrap().unwrap();
         assert_eq!(load_reply["ok"], true, "load reply: {load_reply}");
-        assert!(server.constructions["c-lazy-mmproj"].mmproj_path.is_some());
+        assert_eq!(
+            server.constructions["c-lazy-mmproj"].mmproj_source,
+            MmprojSource::DeferredSynthesized
+        );
+        assert!(
+            server.constructions["c-lazy-mmproj"].mmproj_path.is_none(),
+            "text-only load MUST skip mmproj GGUF synthesis completely"
+        );
+        let mmproj_cache_dir = root_dir.path().join(crate::mmproj::MMPROJ_CACHE_DIR);
+        assert!(
+            !mmproj_cache_dir.exists(),
+            "mmproj-cache directory must NOT be created during cold load"
+        );
+        let stages = load_reply["facts"]["stages"].as_array().unwrap();
+        assert!(
+            !stages.iter().any(|s| s[0] == "mmproj_synth_ms"),
+            "load facts must not report mmproj_synth_ms on text-only load: {stages:?}"
+        );
         assert!(
             !server.constructions["c-lazy-mmproj"]
                 .mmproj_attached
@@ -8528,8 +8693,13 @@ mod tests {
                 .load(Ordering::Acquire),
             "text-only generate invoke must NOT load mmproj"
         );
+        assert!(
+            server.constructions["c-lazy-mmproj"].mmproj_path.is_none()
+                && !mmproj_cache_dir.exists(),
+            "text-only T2I/generate invokes must skip mmproj GGUF synthesis completely"
+        );
 
-        // 4. Multimodal invoke carrying a real image triggers lazy mmproj attachment!
+        // 4. Multimodal invoke carrying a real image triggers lazy mmproj synthesis & attachment!
         let prep_mm = Command::decode(
             &serde_json::to_vec(&json!({
                 "cmd": "prepare_request",
@@ -8562,9 +8732,88 @@ mod tests {
         assert_eq!(rep_mm["outcome"]["terminal"], "succeeded", "mm reply: {rep_mm}");
         assert!(
             server.constructions["c-lazy-mmproj"]
+                .mmproj_path
+                .as_ref()
+                .is_some_and(|p| p.is_file()),
+            "multimodal invoke carrying images must lazily synthesize mmproj GGUF on disk"
+        );
+        assert!(
+            server.constructions["c-lazy-mmproj"]
                 .mmproj_attached
                 .load(Ordering::Acquire),
             "multimodal invoke carrying images must lazily attach mmproj"
+        );
+    }
+
+    #[test]
+    fn cold_load_skips_upfront_multi_gb_pinned_host_allocation() {
+        use crate::loader::{F32ElementTransform, GgufValue, MappedTensor, TensorReadMode};
+
+        let gib = 1024u64 * 1024 * 1024;
+        // Roomy 128 GiB host with a huge 90 GiB pinned cache budget (mirroring 64–180 GiB pods
+        // after #4803 raised `LLM_PINNED_HOST_BUDGET_NUM` to 70%).
+        let mut cache = PinnedGgufHostCache::with_budget((90 * gib) as usize);
+        cache.set_admission_override(Some((120 * gib) as i64));
+
+        // 4B (~4.5 GiB), 12B (~13 GiB), and 32B Q8_0 (~34 GiB) cold loads MUST NEVER synchronously
+        // allocate multi-GiB `cuMemHostAlloc` + zero-fill buffers upfront before reading byte 0.
+        for model_bytes in [4_500_000_000u64, 13 * gib, 34 * gib] {
+            assert!(
+                !cache.should_eagerly_pin_on_cold_load(model_bytes),
+                "cold load of {model_bytes} B model must not eagerly pin multi-GiB host RAM"
+            );
+        }
+
+        // Even for a small synthetic plan, `try_prepare_cold_load_builder` returns `None` and
+        // leaves the pinned host cache empty with zero upfront `cuMemHostAlloc`.
+        let mut tensor_index = BTreeMap::new();
+        tensor_index.insert("blk.0.attn_q.weight".into(), 0);
+        let plan = GgufMetadataPlan {
+            version: 3,
+            kv: vec![(
+                "general.architecture".into(),
+                GgufValue::String("qwen3vl".into()),
+            )],
+            tensors: vec![MappedTensor {
+                llama_name: "blk.0.attn_q.weight".into(),
+                source_key: None,
+                ggml_type_id: crate::ffi_gen::GGML_TYPE_Q8_0,
+                ggml_type_name: "q8_0".into(),
+                ne: vec![32, 64],
+                nbytes: 34 * 64,
+                sources: Vec::new(),
+                permute_heads: None,
+                read_mode: TensorReadMode::Direct,
+                f32_transform: F32ElementTransform::None,
+                qwen35_v_reorder: None,
+            }],
+            tensor_index,
+            unbakeable_lora_targets: Vec::new(),
+        };
+        assert!(
+            cache.try_prepare_cold_load_builder(&plan, 0).is_none(),
+            "try_prepare_cold_load_builder must skip upfront pinned slab allocation on cold loads"
+        );
+        assert_eq!(cache.used_bytes(), 0);
+
+        // And when `PinnedModelWeightsBuilder` IS explicitly constructed, `write_slot` +
+        // `written_slot_slice` populate tensors directly without requiring upfront zero-fill.
+        let mut builder = cache
+            .try_prepare_builder(&plan, 0)
+            .expect("explicit builder for unit check");
+        let payload = vec![0xA5u8; 34 * 64];
+        assert!(builder.write_slot("blk.0.attn_q.weight", &payload).is_some());
+        assert_eq!(
+            builder
+                .written_slot_slice("blk.0.attn_q.weight", payload.len())
+                .unwrap(),
+            payload.as_slice()
+        );
+        builder.mark_written("blk.0.attn_q.weight");
+        let weights = builder.finish().expect("finalized weights");
+        assert_eq!(
+            weights.tensor_slice("blk.0.attn_q.weight").unwrap(),
+            payload.as_slice()
         );
     }
 
@@ -8665,7 +8914,7 @@ mod tests {
     #[test]
     fn serve_shared_client_ipc_eof_cancels_active_invoke_and_encode_hs_returns_canceled() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap = write_minimal_q8_checkpoint(&store, 0x55);
 
         let endpoint = dir.path().join("shared-cancel-llama.ipc");
@@ -8963,7 +9212,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_qwen32b = write_minimal_q8_checkpoint(&store, 0xA1);
         let snap_h3_pe = write_minimal_q8_checkpoint(&store, 0xA2);
         let snap_qwen_img21 = write_minimal_q8_checkpoint(&store, 0xA3);
@@ -9087,7 +9336,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xB1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xB2);
         let snap_c = write_minimal_q8_checkpoint(&store, 0xB3);
@@ -9171,7 +9420,7 @@ mod tests {
         const GIB: u64 = 1024 * 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xC1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xC2);
 
@@ -9225,7 +9474,7 @@ mod tests {
         const MIB: u64 = 1024 * 1024;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
         let snap_b = write_minimal_q8_checkpoint(&store, 0xD2);
 
@@ -9324,7 +9573,7 @@ mod tests {
         use executor_api::{Binding, Frame};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let snap_a = write_minimal_q8_checkpoint(&store, 0xD1);
 
         let mut server = ExecutorServer::with_default_allocator(dir.path().to_path_buf());
@@ -9690,6 +9939,7 @@ mod tests {
                     vram_bytes: 14 * gib,
                     last_used_seq: 1,
                     last_used_at: Instant::now(),
+                    mmproj_source: MmprojSource::None,
                     mmproj_path: None,
                     mmproj_attached: Arc::new(AtomicBool::new(false)),
                 },
@@ -9803,6 +10053,7 @@ mod tests {
                     vram_bytes: split_slot_vram,
                     last_used_seq: 1,
                     last_used_at: Instant::now(),
+                    mmproj_source: MmprojSource::None,
                     mmproj_path: None,
                     mmproj_attached: Arc::new(AtomicBool::new(false)),
                 },
@@ -9858,7 +10109,7 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         let make_ck = |comp_name: &str, cfg: Config| -> Checkpoint {
             let header = Header::new(
@@ -9909,6 +10160,8 @@ mod tests {
                     application: "qwen3_5:app".into(),
                     store_root: dir.path().to_path_buf(),
                     checkpoint: unified_ck,
+                    component: None,
+                    lora_overlay: None,
                     plan: GgufMetadataPlan {
                         version: 3,
                         kv: Vec::new(),
@@ -9917,6 +10170,7 @@ mod tests {
                         unbakeable_lora_targets: Vec::new(),
                     },
                     weight_bytes: 0,
+                    mmproj_source: MmprojSource::None,
                     mmproj_path: None,
                     mmproj_attached: Arc::new(AtomicBool::new(false)),
                 },

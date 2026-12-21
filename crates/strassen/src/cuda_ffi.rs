@@ -18714,16 +18714,6 @@ mod perf_fuse_ffi_tests {
         assert_eq!((classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", 0, 65536).unwrap(), classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", CUDA_ERROR_NOT_SUPPORTED, 0).unwrap()), (Some(65536), None));
         for rc in [1, CUDA_ERROR_MEMORY_ALLOCATION, 700, 719, 999] { assert!(classify_cudnn_plan_ws_status("cudnn_sdpa_prepare_desc", rc, 0).is_err(), "rc={rc} must return Err"); }
     }
-    #[test]
-    fn row_bias_plan_tag_builds_identical_cudnn_sdpa_desc_as_eager() {
-        let tag = "sdpa:b=2,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=0,dtype=bf16,bias=1,bias_shape=2x1x4096x4096,bias_dtype=f32,qs=3072,ks=1024,vs=1024,os=3072,qbs=12582912,kbs=4194304,vbs=4194304,obs=12582912,backend=auto";
-        let crate::toolkit::plan::ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } = crate::toolkit::plan::parse_vendor_plan_tag(tag).unwrap() else { unreachable!() };
-        assert!(has_bias && bias_dims == Some([2, 1, 4096, 4096]) && bias_dtype == Some(crate::v1::tensor::DType::F32));
-        let plan_desc = build_cudnn_sdpa_plan_desc(dtype == crate::v1::tensor::DType::Fp16, b, hq, hkv, sq, sk, d, strides, causal, Some(CudnnSdpaBiasKey { dims: bias_dims.unwrap(), is_f32: bias_dtype == Some(crate::v1::tensor::DType::F32) })).unwrap();
-        let eager_desc = build_cudnn_sdpa_plan_desc(false, 2, 24, 8, 4096, 4096, 128, [4096 * 3072, 3072, 4096 * 1024, 1024, 4096 * 1024, 1024, 4096 * 3072, 3072], false, Some(CudnnSdpaBiasKey { dims: [2, 1, 4096, 4096], is_f32: true })).unwrap();
-        let f = |x: &StrassenCudnnSdpaDesc| -> [i64; 22] { [i64::from(x.dtype), i64::from(x.batch), i64::from(x.h_q), i64::from(x.h_kv), i64::from(x.seq_q), i64::from(x.seq_k), i64::from(x.head_dim), i64::from(x.causal), x.q_batch_stride, x.q_seq_stride, x.k_batch_stride, x.k_seq_stride, x.v_batch_stride, x.v_seq_stride, x.o_batch_stride, x.o_seq_stride, i64::from(x.has_bias), i64::from(x.bias_b), i64::from(x.bias_h), i64::from(x.bias_q), i64::from(x.bias_k), i64::from(x.bias_is_f32)] };
-        assert_eq!((f(&plan_desc), plan_desc.bias_is_f32), (f(&eager_desc), 1));
-    }
 
     #[test]
     fn causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims() {

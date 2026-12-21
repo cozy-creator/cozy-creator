@@ -1093,8 +1093,8 @@ impl Flux3KleinPlugin {
         meta_mut.prompt = effective_prompt;
         meta_mut.width = final_out_dims.0;
         meta_mut.height = final_out_dims.1;
-        meta_mut.steps = req.steps;
-        meta_mut.guidance_scale = req.guidance_scale;
+        meta_mut.echo_input("steps", req.steps);
+        meta_mut.echo_input("guidance", req.guidance_scale);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;
@@ -1116,27 +1116,6 @@ impl ModelPlugin for Flux3KleinPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &FLUX3_KLEIN_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| Flux3KleinConfig::from_component(c).ok())
-            .or_else(|| weights.resource::<Flux3KleinConfig>("transformer_config").map(|c| (*c).clone()))
-            .unwrap_or_else(Flux3KleinConfig::distilled);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(Flux3Transformer2DModel::dry_run_step(&cfg, ctx, geom, &loader)?)
     }
 
     fn load_session(
@@ -1275,7 +1254,7 @@ impl ModelPlugin for Flux3KleinPlugin {
                 .resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         let first_media_dims = req
             .init_image
@@ -1328,7 +1307,7 @@ impl ModelPlugin for Flux3KleinPlugin {
             )?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, ctx.staged_inputs())?;
+            init.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
     }

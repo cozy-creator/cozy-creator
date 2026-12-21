@@ -578,11 +578,6 @@ fn build_connector_rope(
         Ltx25RopeType::Split => RopeLayout::SplitHalf,
         Ltx25RopeType::Interleaved => RopeLayout::Interleaved,
     };
-    if ctx.engine().is_dry_run() {
-        let cos = ctx.alloc_persistent([seq_len, heads, head_dim / 2], DType::F32)?;
-        let sin = ctx.alloc_persistent([seq_len, heads, head_dim / 2], DType::F32)?;
-        return Ok(RopeTable::from_cos_sin(cos, sin, head_dim, layout)?);
-    }
     let dim = heads * head_dim;
     let (cos_vals, sin_vals) = build_connector_1d_rope_tables(
         seq_len,

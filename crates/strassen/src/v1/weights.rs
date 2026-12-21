@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Dtype as CozyDtype, Header, TableEntry};
+use tensorfs::format::{Body, Header, TableEntry};
+#[cfg(test)]
+use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
 use tensorfs::Selection;
 
-use crate::raw_graph::VmmBudget;
 use crate::kernels::{QuantLane, SmArch};
 use crate::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use crate::v1::adapter::{QuantPolicy, canonicalize_module_key};
@@ -28,7 +29,7 @@ use crate::v1::engine::Engine;
 use crate::v1::graph::{GraphKey, GraphState, StepGraph};
 use crate::v1::nn;
 use crate::v1::tensor::{DType, DimVec, IntoShape, Tensor, WeightSlice};
-use crate::raw_weights::{align_up_256, ggml_part_row_tail_bytes, quant_lane_from_tensor, resolve_header_tensor};
+use crate::raw_weights::{align_up_256, quant_lane_from_tensor, resolve_header_tensor};
 pub use crate::raw_weights::{PinnedHostReservation, GlobalPinnedHostBudget};
 pub use varena::ledger::host::budget as host_memory_budget;
 use crate::{Error, Result};
@@ -58,12 +59,17 @@ fn validate_single_block_fit(
     activation_bytes: u64,
     block_bytes: &[u64],
 ) -> Result<()> {
-    let budget = VmmBudget::new(vram_budget_bytes, pinned_bytes, activation_bytes)?;
-    let max_block = block_bytes.iter().copied().max().unwrap_or(0);
-    if max_block > budget.stream_window_bytes {
+    let fixed = pinned_bytes.saturating_add(activation_bytes);
+    if fixed >= vram_budget_bytes {
         return Err(Error::Schedule(format!(
-            "largest block ({max_block} B) exceeds available VRAM stream window ({} B)",
-            budget.stream_window_bytes
+            "pinned ({pinned_bytes} B) + activations ({activation_bytes} B) >= capacity ({vram_budget_bytes} B)"
+        )));
+    }
+    let stream_window_bytes = vram_budget_bytes - fixed;
+    let max_block = block_bytes.iter().copied().max().unwrap_or(0);
+    if max_block > stream_window_bytes {
+        return Err(Error::Schedule(format!(
+            "largest block ({max_block} B) exceeds available VRAM stream window ({stream_window_bytes} B)"
         )));
     }
     Ok(())
@@ -782,7 +788,7 @@ impl WeightTensor {
         &self.tensor
     }
 
-    /// Physical stored byte length (reflects quantized encodings under [`WeightLoader::dry_run`]).
+    /// Physical stored byte length (reflects quantized encodings).
     #[inline]
     pub fn stored_bytes(&self) -> u64 { self.stored_bytes }
 
@@ -917,7 +923,6 @@ impl<M> PinnedModule<M> {
         } else {
             None
         };
-        let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifest.name, self.manifest.aligned_bytes);
         f(&self.inner)
     }
 
@@ -980,71 +985,10 @@ impl<T> Deref for PhasedWeight<T> {
     }
 }
 
-#[derive(Debug, Clone)]
-struct DryRunHeaderMeta { shape: DimVec, dtype: DType, lane: QuantLane, stored_bytes: u64, aligned_stored_bytes: u64 }
-
-fn map_cozy_dtype_for_dry_run(dt: &CozyDtype) -> DType {
-    match dt {
-        CozyDtype::BF16 => DType::Bf16,
-        CozyDtype::F16 => DType::Fp16,
-        CozyDtype::F32 => DType::F32,
-        CozyDtype::I8 => DType::I8,
-        CozyDtype::U8 | CozyDtype::BOOL | CozyDtype::F4 | CozyDtype::F6_E2M3 | CozyDtype::F6_E3M2 => DType::U8,
-        CozyDtype::F8_E4M3 | CozyDtype::F8_E5M2 | CozyDtype::F8_E8M0 | CozyDtype::F8_E4M3FNUZ | CozyDtype::F8_E5M2FNUZ => DType::Fp8E4m3,
-        CozyDtype::I32 | CozyDtype::U32 => DType::I32,
-        CozyDtype::I64 | CozyDtype::U64 => DType::I64,
-        _ => DType::Bf16,
-    }
-}
-
-fn parse_dry_run_header_entries(header: &Header, component_filter: Option<&str>) -> Result<(BTreeMap<String, DryRunHeaderMeta>, BTreeMap<String, String>)> {
-    let comps: Vec<_> = match component_filter {
-        Some(name) => vec![header.component(name).ok_or_else(|| Error::Weights(format!("checkpoint header missing component {name:?}")))?],
-        None => header.components().iter().collect(),
-    };
-    let multi = component_filter.is_none() && comps.len() > 1;
-    let (mut tensors, mut unsupported) = (BTreeMap::new(), BTreeMap::new());
-    for comp in comps {
-        for (t, alias) in checkpoint_entries(header, comp) {
-            let dims: Vec<usize> = t.shape.iter().map(|&d| usize::try_from(d).map_err(|_| Error::Weights(format!("tensor {:?} dim overflow", t.key)))).collect::<Result<_>>()?;
-            let shape = DimVec::from_slice(&dims)?;
-            let is_ggml = matches!(&t.body, Body::Encoded { encoding, .. } if encoding.scheme.starts_with("ggml."));
-            let lane = if is_ggml { Ok(QuantLane::Bf16) } else { quant_lane_from_tensor(t) };
-            let (stored_bytes, aligned_stored_bytes) = match &t.body {
-                Body::Data(loc) => (loc.length, align_up_256(loc.length)),
-                Body::Encoded { parts, .. } => {
-                    let (mut raw, mut cursor) = (0u64, 0u64);
-                    for p in parts {
-                        raw = raw.saturating_add(p.length);
-                        cursor = align_up_256(cursor).saturating_add(p.length);
-                        if p.role == "blocks" && p.dtype == CozyDtype::U8 { cursor = cursor.saturating_add(ggml_part_row_tail_bytes(&t.shape, &p.shape).unwrap_or(0)); }
-                    }
-                    (raw, align_up_256(cursor))
-                }
-            };
-            match lane {
-                Ok(lane) => {
-                    let meta = DryRunHeaderMeta { shape, dtype: map_cozy_dtype_for_dry_run(&t.dtype), lane, stored_bytes, aligned_stored_bytes };
-                    tensors.entry(t.key.clone()).or_insert_with(|| meta.clone());
-                    if multi && !comp.name.is_empty() { tensors.insert(format!("{}.{}", comp.name, t.key), meta.clone()); }
-                    if let Some(canonical) = alias { tensors.entry(canonical).or_insert(meta); }
-                }
-                Err(err) => {
-                    let msg = err.to_string();
-                    unsupported.insert(t.key.clone(), msg.clone());
-                    if let Some(canonical) = alias { unsupported.entry(canonical).or_insert(msg); }
-                }
-            }
-        }
-    }
-    Ok((tensors, unsupported))
-}
-
 /// Operating mode of a [`WeightLoader`].
 #[derive(Clone)]
 enum LoaderMode {
     Manifest,
-    DryRunHeader { tensors: Arc<BTreeMap<String, DryRunHeaderMeta>>, unsupported: Arc<BTreeMap<String, String>> },
     Synthetic {
         lane: QuantLane,
         seed: u64,
@@ -1070,7 +1014,6 @@ impl fmt::Debug for LoaderMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Manifest => write!(f, "Manifest"),
-            Self::DryRunHeader { tensors, .. } => f.debug_struct("DryRunHeader").field("count", &tensors.len()).finish(),
             Self::Synthetic { lane, seed } => f
                 .debug_struct("Synthetic")
                 .field("lane", lane)
@@ -1334,34 +1277,6 @@ impl WeightLoader {
     /// touching disk or GPU.
     pub fn manifest() -> Self {
         Self::with_mode(LoaderMode::Manifest, None)
-    }
-
-    /// Virtual zero-byte dry-run weight loader reading shapes, dtypes, and physical storage sizes
-    /// directly from a `.cozytensors` CBOR [`Header`] without touching chunk bytes.
-    pub fn dry_run(header: &Header, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(header, None, engine) }
-    /// Component-scoped variant of [`Self::dry_run`].
-    pub fn dry_run_component(header: &Header, component: &str, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(header, Some(component), engine) }
-    /// Virtual zero-byte dry-run weight loader from a [`Checkpoint`]'s CBOR header (zero chunk reads).
-    pub fn dry_run_from_checkpoint(checkpoint: &Checkpoint, component: &str, engine: &Arc<Engine>) -> Result<Self> { Self::dry_run_inner(checkpoint.header(), Some(component), engine) }
-
-    fn dry_run_inner(header: &Header, component: Option<&str>, engine: &Arc<Engine>) -> Result<Self> {
-        if !engine.is_dry_run() { return Err(Error::Config("WeightLoader::dry_run requires an Engine::dry_run engine".into())); }
-        let (tensors, unsupported) = parse_dry_run_header_entries(header, component)?;
-        let arch = engine.arch();
-        Ok(Self::with_mode(LoaderMode::DryRunHeader { tensors: Arc::new(tensors), unsupported: Arc::new(unsupported) }, Some(Arc::clone(engine))).with_target_arch(arch))
-    }
-
-    /// Construct a zero-byte virtual [`WeightTensor`] directly from a [`Self::dry_run`] header entry.
-    pub fn dry_run_tensor(&self, name: &str) -> Result<WeightTensor> {
-        let key = self.full_key(name);
-        let (shape, dtype) = {
-            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let LoaderMode::DryRunHeader { tensors, unsupported } = &st.mode else { return Err(Error::Config("WeightLoader::dry_run_tensor requires WeightLoader::dry_run".into())); };
-            if let Some(reason) = unsupported.get(&key) { return Err(Error::Weights(reason.clone())); }
-            let m = tensors.get(&key).ok_or_else(|| Error::Weights(format!("dry-run header missing tensor {key:?}")))?;
-            (m.shape, m.dtype)
-        };
-        self.register_tensor(key, shape, dtype, false, false, None)
     }
 
     /// Zero-copy persistent-tensor overlay loader: binds any key present in `tensors` directly to
@@ -1724,8 +1639,8 @@ impl WeightLoader {
         lora_target: Option<String>,
     ) -> Result<WeightTensor> {
         let logical_bytes = shape.byte_len(dtype)? as u64;
-        let mut stored_bytes = logical_bytes;
-        let mut aligned_part = align_up_256(logical_bytes);
+        let stored_bytes = logical_bytes;
+        let aligned_part = align_up_256(logical_bytes);
 
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut persistent_override: Option<Tensor> = None;
@@ -1741,19 +1656,6 @@ impl WeightLoader {
         }
         let (lane, owned_host_data, synthetic_seed) = match &st.mode {
             LoaderMode::Manifest => (QuantLane::Bf16, None, None),
-            LoaderMode::DryRunHeader { tensors, unsupported } => {
-                if let Some(reason) = unsupported.get(&key) { return Err(Error::Weights(reason.clone())); }
-                if let Some(m) = tensors.get(&key) {
-                    if m.shape != shape {
-                        return Err(Error::Weights(format!("dry-run header tensor {key:?} shape {:?} != {:?}", m.shape.as_slice(), shape.as_slice())));
-                    }
-                    stored_bytes = m.stored_bytes;
-                    aligned_part = m.aligned_stored_bytes;
-                    (m.lane, None, None)
-                } else if !optional {
-                    return Err(Error::Weights(format!("dry-run header missing required weight {key:?}")));
-                } else { (QuantLane::Bf16, None, None) }
-            }
             LoaderMode::PersistentMap { tensors } => {
                 persistent_override = tensors.get(&key).cloned();
                 (QuantLane::Bf16, None, None)
@@ -1951,7 +1853,6 @@ impl WeightLoader {
         let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &st.mode {
             LoaderMode::Manifest | LoaderMode::Synthetic { .. } => true,
-            LoaderMode::DryRunHeader { tensors, .. } => tensors.contains_key(key),
             LoaderMode::HostMap { tensors, .. } => tensors.contains_key(key),
             LoaderMode::PersistentMap { tensors } => tensors.contains_key(key),
             LoaderMode::Checkpoint { spec, .. } => spec.contains_key(key),
@@ -2876,7 +2777,7 @@ impl WeightLoader {
                 .map(|g| g.aligned_bytes)
                 .sum();
             (
-                matches!(st.mode, LoaderMode::Manifest | LoaderMode::DryRunHeader { .. } | LoaderMode::PersistentMap { .. }),
+                matches!(st.mode, LoaderMode::Manifest | LoaderMode::PersistentMap { .. }),
                 st.vram_budget_bytes,
                 st.activation_budget_bytes,
                 pinned,
@@ -4539,9 +4440,7 @@ impl<B> StreamedBlocks<B> {
             if cs.last_plan_lora_fp != lora_fp {
                 cs.last_plan_lora_fp = 0;
             }
-            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled())
-                && !ctx.engine().is_dry_run()
-                && !ctx.has_step_verifier();
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             // Only activate multi-block `varena-ahead` once all blocks are captured for the active
             // `(geometry_hash, CtxStructuralSig)` (so Step-0 scratch high-water is stable and
             // cannot OOM tight-VRAM cards) or when CUDA Graphs are disabled and any active LoRA
@@ -4636,14 +4535,12 @@ impl<B> StreamedBlocks<B> {
                 }
             };
 
-            let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes);
             let run_res = if let Some(ref mut g) = graphs {
                 let key = GraphKey::new(block_id_offset + idx, phase_id, geometry_hash);
                 g.run(ctx, key, |c| f(c, idx, block)).map(|_| ())
             } else {
                 f(ctx, idx, block)
             };
-            drop(_dry_pin);
 
             #[cfg(feature = "cuda")]
             if active_pin.is_some() {
@@ -4690,9 +4587,7 @@ impl<B> StreamedBlocks<B> {
             && let Some(ref mut cs) = self.cuda_streaming
             && !cs.is_plan_active()
         {
-            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled())
-                && !ctx.engine().is_dry_run()
-                && !ctx.has_step_verifier();
+            let graphs_enabled = graphs.as_ref().is_some_and(|g| g.is_enabled());
             let should_activate_now = if let Some(ref g) = graphs
                 && graphs_enabled
             {
@@ -4890,9 +4785,9 @@ impl<E> ExpertBank<E> {
                 .saturating_add(stats.persistent_mapped_bytes as u64);
             return Ok((live_headroom.min(ctx_budget.saturating_sub(non_evictable)), (stats.usable_capacity_bytes as u64).min(ctx_budget)));
         }
-        let committed = self.pinned_shared_bytes
-            .saturating_add(ctx.engine().ephemeral_vram_bytes())
-            .saturating_add(ctx.engine().observed_engine_persistent_bytes());
+        let committed = self
+            .pinned_shared_bytes
+            .saturating_add(ctx.engine().ephemeral_vram_bytes());
         Ok((ctx_budget.saturating_sub(committed), ctx_budget))
     }
 
@@ -4988,9 +4883,7 @@ impl<E> ExpertBank<E> {
             None
         };
 
-        let _dry_pin = ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes);
         let res = f(&self.experts[idx]);
-        drop(_dry_pin);
 
         #[cfg(feature = "cuda")]
         if active_pin.is_some() {
@@ -5073,9 +4966,7 @@ impl<E> ExpertBank<E> {
             .iter()
             .map(|&(exp_id, idx)| (exp_id, &self.experts[idx]))
             .collect();
-        let _dry_pins: Vec<_> = indices.iter().filter_map(|&(_, idx)| ctx.engine().dry_run_pin_region(&self.manifests[idx].name, self.manifests[idx].aligned_bytes)).collect();
         let res = f(&borrowed);
-        drop(_dry_pins);
 
         #[cfg(feature = "cuda")]
         if active_pins.is_some() {
@@ -5259,15 +5150,14 @@ mod tests {
     }
 
     #[test]
-    fn streamed_blocks_for_each_auto_cpu_dry_run_and_step_verifier() {
-        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver, StepVerifier};
+    fn streamed_blocks_for_each_auto_cpu() {
         let make_blocks = |eng: Arc<Engine>| {
             WeightLoader::synthetic_on(eng, QuantLane::Bf16, 77)
                 .streamed_blocks(2, |i| format!("blk_{i}"), |i, l| l.pp(format!("blocks.{i}")).linear("proj", 16, 16))
                 .unwrap()
         };
 
-        // 1. CPU: warmup -> capture -> replay via StepCtx::run_step + StreamedBlocks::for_each_auto.
+        // CPU: warmup -> capture -> replay via StepCtx::run_step + StreamedBlocks::for_each_auto.
         let cpu_eng = Engine::cpu(SmArch::Sm89);
         let mut blocks = make_blocks(Arc::clone(&cpu_eng));
         let mut ctx = StepCtx::with_engine(cpu_eng, 64 * 1024).unwrap().with_cuda_graphs(true);
@@ -5281,32 +5171,6 @@ mod tests {
         assert_eq!((st.warmups, st.captures, st.replays), (2, 2, 2));
         ctx.run_step("sparse", &[&x], |c| blocks.for_each_auto(c, |bc, _, blk| { calls += 1; bc.scope(|s| blk.forward(s, &x).map(|_| ())) })).unwrap();
         assert_eq!((calls, ctx.graph_stats().unwrap().invalidations), (6, 2));
-
-        // 2. Engine::dry_run auto-disables graphs and tapes every block op.
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let mut dry_blocks = make_blocks(Arc::clone(&dry_eng));
-        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap().with_cuda_graphs(true);
-        assert!(!dry_ctx.cuda_graphs_enabled());
-        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        dry_ctx.run_step("denoise", &[&dry_x], |c| dry_blocks.for_each_auto(c, |bc, _, blk| bc.scope(|s| blk.forward(s, &dry_x).map(|_| ())))).unwrap();
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-        // 3. StepVerifier auto-disables graphs while attached, then re-enables warmup->capture->replay!
-        let v_eng = Engine::cpu(SmArch::Sm89);
-        let mut v_blocks = make_blocks(Arc::clone(&v_eng));
-        let mut v_ctx = StepCtx::with_engine(v_eng, 64 * 1024).unwrap().with_cuda_graphs(true);
-        let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        v_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        assert!(!v_ctx.cuda_graphs_enabled());
-        v_ctx.run_step("denoise", &[&vx], |c| v_blocks.for_each_auto(c, |bc, _, blk| bc.scope(|s| blk.forward(s, &vx).map(|_| ())))).unwrap();
-        assert!(v_ctx.finish_step_verification().is_ok() && v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());
-        let mut post_calls = 0usize;
-        for _ in 0..3 {
-            v_ctx.run_step("denoise", &[&vx], |c| v_blocks.for_each_auto(c, |bc, _, blk| { post_calls += 1; bc.scope(|s| blk.forward(s, &vx).map(|_| ())) })).unwrap();
-        }
-        let vst = v_ctx.graph_stats().unwrap();
-        assert_eq!((post_calls, vst.warmups, vst.captures, vst.replays), (4, 2, 2, 2));
     }
 
     #[test]
@@ -5548,49 +5412,38 @@ mod tests {
 
     #[test]
     fn adapter_lookup_exact_tensor_wins_independent_of_storage_order() {
-        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
         for alias_first in [true, false] {
             let header = adapter_lookup_header(Some(CozyDtype::BF16), CozyDtype::F16, alias_first, true);
             let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
-            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
-            for (key, shape) in [("proj.weight", &[4, 8][..]), ("proj.bias", &[4][..])] {
+            for key in ["proj.weight", "proj.bias"] {
                 let stored = resolve_component_tensor(header.component("transformer").unwrap(), key).unwrap();
                 assert_eq!(stored.key, key);
                 assert_eq!(resolve_header_tensor(&header, "transformer", key), Some(stored));
                 assert_eq!(spec.lane_for(key), QuantLane::Bf16);
-                let t = dry.dry_run_tensor(key).unwrap();
-                assert_eq!(t.shape.as_slice(), shape);
-                assert_eq!(t.lane, QuantLane::Bf16);
             }
         }
     }
 
     #[test]
     fn adapter_lookup_unsupported_error_belongs_only_to_the_selected_tensor() {
-        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
         for (exact, alias) in [(CozyDtype::BF16, CozyDtype::F64), (CozyDtype::F64, CozyDtype::BF16)] {
             let header = adapter_lookup_header(Some(exact.clone()), alias.clone(), true, true);
             let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
-            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
             for (key, dtype) in [("proj.weight", exact), ("proj.base_layer.weight", alias)] {
                 let usable = dtype == CozyDtype::BF16;
                 assert_eq!(spec.contains_key(key), usable, "{key}");
                 assert_eq!(spec.unsupported_keys.contains_key(key), !usable, "{key}");
-                assert_eq!(dry.dry_run_tensor(key).is_ok(), usable, "{key}");
             }
         }
     }
 
     #[test]
     fn adapter_lookup_fallback_requires_composed_view() {
-        let engine = Engine::dry_run(SmArch::Sm89, 1, 0);
         for composed in [false, true] {
             let header = adapter_lookup_header(None, CozyDtype::F16, true, composed);
             let spec = CheckpointSpec::from_header(&header, "transformer").unwrap();
-            let dry = WeightLoader::dry_run_component(&header, "transformer", &engine).unwrap();
             for key in ["proj.weight", "proj.bias"] {
                 assert_eq!(spec.contains_key(key), composed);
-                assert_eq!(dry.dry_run_tensor(key).is_ok(), composed);
                 let physical = resolve_header_tensor(&header, "transformer", key);
                 assert_eq!(physical, resolve_component_tensor(header.component("transformer").unwrap(), key));
                 assert_eq!(physical.is_some(), composed);
@@ -5659,7 +5512,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let raw_f32 = vec![0u8; 2048 * 24 * 4];
         let raw_bf16 = vec![0u8; 2048 * 24 * 2];
         let mut chunk = Vec::with_capacity(raw_f32.len() + raw_bf16.len() + 4096);
@@ -6012,7 +5865,7 @@ mod tests {
         // 1. Live checkpoint with Int8ConvRot, Fp8Rowwise, and Bf16 concat groups verifying zero
         //    inter-member 256B gaps AND 100% DirectChunkPlan compatibility.
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         // Use non-256-aligned row byte sizes (out=12, in=16 -> 192 B weight, 48 B scale, 384 B bf16)
         // to prove there is ZERO 256-byte gap inserted between members!
         let mut chunk = vec![0u8; 64 * 1024];
@@ -6701,7 +6554,7 @@ mod tests {
         use tensorfs::store::{ObjectFetcher, Store};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let attn_bytes = vec![0x11u8; 4096];
         let adaln_bytes = vec![0x22u8; 4096];

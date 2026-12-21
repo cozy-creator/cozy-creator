@@ -256,7 +256,7 @@ mod tests {
     #[test]
     fn checkpoint_component_tokenizer_and_module_alpha() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
         let obj = store.put_bytes(&vec![0; 4096 + 8]).unwrap();
         let matrix = |key: &str, shape: Vec<u64>, offset| Tensor {
             key: key.into(),

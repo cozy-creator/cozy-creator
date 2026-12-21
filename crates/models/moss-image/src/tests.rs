@@ -11,7 +11,7 @@ use strassen::engine::Engine;
 use strassen::nn::{self, LinearPrologue};
 use strassen::noise::Noise;
 use strassen::weights::WeightLoader;
-use strassen::{DenoiseGeometry, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
+use strassen::{DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
 use strassen_components::fixture::f32_to_bf16_bytes;
 use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeVariant};
 use strassen_model::{
@@ -140,22 +140,6 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     assert_eq!(model.family(), "moss-image");
     assert_eq!(model.variant_name(), "moss-image-sft");
     assert_eq!(model.component_name(), "transformer");
-    assert_eq!(model.class_names(), &["MOSSImageTransformer"]);
-    let geom = DenoiseGeometry::image_1024();
-    let spec = model.block_graph_spec(22, &geom, QuantLane::Int8ConvRot);
-    assert_eq!(spec.name, "layers.22");
-    assert!(
-        spec.ops.iter().any(|op| matches!(
-            op,
-            strassen::kernels::BlockKernelOp::QkRmsNormRope {
-                heads: 24,
-                head_dim: 128,
-                interleaved: false,
-                ..
-            }
-        )),
-        "expected split-half QK-RMSNorm+RoPE op in BlockGraphSpec"
-    );
 }
 
 #[test]

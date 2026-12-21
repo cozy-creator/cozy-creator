@@ -802,12 +802,12 @@ impl HyNomasPlugin {
         extra_doc_fields.insert("global_frame_start".into(), json!(res.global_frame_start));
         extra_doc_fields.insert("global_frame_end".into(), json!(res.global_frame_end));
         extra_doc_fields.insert("decoder".into(), json!(res.decoder_kind.as_str()));
+        extra_doc_fields.insert("steps".into(), json!(req.steps));
 
         let meta_mut = ctx.run_meta_mut();
         meta_mut.prompt = req.prompt.clone();
         meta_mut.width = res.width;
         meta_mut.height = res.height;
-        meta_mut.steps = req.steps;
         meta_mut.seed = req.seed;
         meta_mut.peak_vram_bytes = peak_vram_bytes;
         meta_mut.adjustments = req.adjustments;
@@ -834,41 +834,6 @@ impl ModelPlugin for HyNomasPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &HY_NOMAS_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").or_else(|_| ck.component("model")).ok())
-            .and_then(|c| HyNomasConfig::from_component(c).ok())
-            .unwrap_or_else(HyNomasConfig::canonical);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        let req = crate::config::HyNomasTurnMemoryRequest {
-            batch: geom.batch.max(1),
-            frames: geom.frames.max(crate::config::HY_NOMAS_TEMPORAL_COMPRESSION),
-            height: geom.height,
-            width: geom.width,
-            text_tokens: geom.text_tokens,
-            committed_history_frames: cfg.past_frames,
-            retained_text_tokens: 0,
-            commit_text_head_tokens: 0,
-            kv_storage: crate::kv_cache::KvStorageDtype::Float,
-            decoder: cfg.decoder_kind,
-            active_dtype: strassen::DType::Bf16,
-            update_kv_cache: true,
-        };
-        Ok(crate::dit::HyNomasDiT::dry_run_step(&cfg, ctx, &req, &loader)?)
     }
 
     fn load_session(
@@ -1281,8 +1246,6 @@ fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::build_hy_nomas_step_tape;
-    use strassen::plan::{DevicePrepPlan, DynamicBound, OfflineUnknownResolver};
     use strassen_model::TapRecorder;
 
     #[test]
@@ -1408,43 +1371,6 @@ mod tests {
 
         let r1 = hy_nomas_text_encode_request("Camera pans left", 1, Some(3584));
         assert!(r1.prompt.contains("description_change"));
-    }
-
-    #[test]
-    fn dry_run_tape_models_kv_growth_bound() {
-        let cfg = HyNomasConfig::canonical();
-        let tape = build_hy_nomas_step_tape(&cfg, 1, 120, 704, 1280, 256);
-        let bound = tape
-            .ops
-            .iter()
-            .find_map(|op| op.dynamic_bound.as_ref())
-            .expect("Hy-Nomas DryRunTape must declare DynamicBound::KvGrowthBound");
-        match bound {
-            DynamicBound::KvGrowthBound {
-                initial_tokens,
-                max_tokens,
-                bytes_per_token,
-            } => {
-                assert!(*max_tokens > *initial_tokens);
-                assert!(*bytes_per_token > 0);
-            }
-            other => panic!("expected KvGrowthBound, got {other:?}"),
-        }
-        let plan = DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1);
-        assert!(plan.activation_peak_bytes > 0);
-        assert!(plan.dynamic_bound_peak_bytes > 0);
-        assert!(plan.persistent_state_bytes > 0);
-        let plugin_tape = HyNomasPlugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::video(640, 384, 16),
-                &WeightSlots::new(),
-            )
-            .expect("HyNomasPlugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(DevicePrepPlan::prepare(&plugin_tape, &OfflineUnknownResolver, 1).activation_peak_bytes > 0);
     }
 
     #[test]

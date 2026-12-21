@@ -128,7 +128,7 @@ impl Conv2d {
         let out = ctx
             .alloc(out_shape, x_c.dtype())?
             .with_layout(if is_nhwc { Layout::Nhwc } else { Layout::Nchw });
-        let _verify = ctx.enter_verified_op("conv2d", &[&out]);
+        ctx.note_op_writes(&[&out]);
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -138,17 +138,6 @@ impl Conv2d {
         #[cfg(feature = "metal")]
         if ctx.engine().is_metal() {
             return self.forward_metal(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out);
-        }
-
-        if ctx.engine().is_dry_run() {
-            let c = self.config;
-            let tag = format!(
-                "conv2d:n={n},ci={c_in},hi={h_in},wi={w_in},co={c_out},kh={},kw={},sh={},sw={},ph={},pw={},dh={},dw={},g={},layout={},dtype={}",
-                c.kernel.0, c.kernel.1, c.stride.0, c.stride.1, c.padding.0, c.padding.1, c.dilation.0, c.dilation.1, c.groups,
-                if is_nhwc { "nhwc" } else { "nchw" }, x_c.dtype()
-            );
-            ctx.record_dry_run_op("conv2d", &[&x_c], &[&out], Some(tag));
-            return Ok(out);
         }
 
         self.forward_cpu(ctx, &x_c, &out, is_nhwc, n, c_in, h_in, w_in, h_out, w_out)?;
@@ -1799,7 +1788,7 @@ impl Conv3d {
         };
         let (t_out, h_out, w_out) = self.output_thw_for_padding(t_in, h_in, w_in, padding)?;
         let c_out = cfg.out_channels;
-        let _verify = ctx.enter_verified_op_bytes("conv3d", (n * c_out * t_out * h_out * w_out * x.dtype().byte_size()) as u64, false);
+        ctx.note_op_writes_untracked("conv3d");
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -2674,15 +2663,6 @@ impl Conv3d {
             } else {
                 Layout::Contiguous
             });
-        if ctx.engine().is_dry_run() {
-            let tag = format!(
-                "conv3d:n={n},ci={c_in},ti={t_in},hi={h_in},wi={w_in},co={c_out},kt={},kh={},kw={},st={},sh={},sw={},ptl={pt_l},ptr={pt_r},ph={ph},pw={pw},layout={},dtype={}",
-                cfg.kernel.0, cfg.kernel.1, cfg.kernel.2, cfg.stride.0, cfg.stride.1, cfg.stride.2,
-                if is_ndhwc { "ndhwc" } else { "ncdhw" }, x_c.dtype()
-            );
-            ctx.record_dry_run_op("conv3d", &[&x_c], &[&out], Some(tag));
-            return Ok(out);
-        }
         let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
         let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
         let b_vals = match &self.bias {
@@ -3434,7 +3414,7 @@ impl Conv1d {
         let c_out = self.config.out_channels;
         #[allow(unused_variables)]
         let (pad_left, pad_right) = self.config.pad_left_right();
-        let _verify = ctx.enter_verified_op_bytes("conv1d", (n * c_out * l_out * x.dtype().byte_size()) as u64, false);
+        ctx.note_op_writes_untracked("conv1d");
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -3775,7 +3755,6 @@ impl Conv1d {
 
         let x_c = contiguous(ctx, x)?;
         let out = ctx.alloc([n, c_out, l_out], x_c.dtype())?;
-        if ctx.record_dry_run_op("conv1d", &[&x_c], &[&out], None) { return Ok(out); }
         let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
         let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
         let b_vals = match &self.bias {
@@ -3959,7 +3938,7 @@ impl ConvTranspose1d {
         }
         let l_out = self.output_len(l_in)?;
         let c_out = self.config.out_channels;
-        let _verify = ctx.enter_verified_op_bytes("conv_transpose1d", (n * c_out * l_out * x.dtype().byte_size()) as u64, false);
+        ctx.note_op_writes_untracked("conv_transpose1d");
 
         #[cfg(feature = "cuda")]
         if ctx.engine().is_cuda() {
@@ -4104,7 +4083,6 @@ impl ConvTranspose1d {
 
         let x_c = contiguous(ctx, x)?;
         let out = ctx.alloc([n, c_out, l_out], x_c.dtype())?;
-        if ctx.record_dry_run_op("conv_transpose1d", &[&x_c], &[&out], None) { return Ok(out); }
         let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
         let w_vals = ctx.engine().read_weight_f32_cpu(&self.weight)?;
         let b_vals = match &self.bias {

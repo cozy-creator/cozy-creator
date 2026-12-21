@@ -163,6 +163,10 @@ The [ordered package list](../crates/cozy-model-catalog/src/models/mod.rs) decla
 
 The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) imports [typed inputs and metadata](../crates/models/flux-3-klein/src/catalog.rs) and supplies its conversion recipes. Both are required Rust sources under `crates/`. A missing input fails compilation. Models without conversions need no recipe. No model library, directory scan or custom build step is required to read the catalog.
 
+#### Self-description (cr-426)
+
+`cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision and update time. It reads static declarations only. Its D5 test requires it to be byte-identical to `api::builtins`' projection of `CATALOG`. The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) moves every consumer to an engine registry fed by this output and by `.wasm` installs, then deletes `CATALOG`.
+
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
 [`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. Every built-in model implements [`ModelPlugin`](../crates/strassen-model/src/plugin.rs) and (if it keeps GPU weights resident across invokes) [`ModelSession`](../crates/strassen-model/src/plugin.rs):
@@ -442,6 +446,8 @@ Every built-in Cozy model is engineered to finish end-to-end under `--gpu-memory
 | **[`crates/cozytensors`](../crates/cozytensors/)** | `#![forbid(unsafe_code)]`; **zero `faer`, zero `pulp`, zero `rayon`** (verified across both `Cargo.toml` and `Cargo.lock` in `check-strassen-invariants.sh`) | `.cozytensors` CBOR header & chunk reader/writer, closed `ExecLayout` validator, pure-Rust encoded CPU decode (`int8.convrot`, `#4971`), content SHA-256 verification, and node-wide `HostMemoryBudget`. |
 | **[`crates/tensorfs`](../crates/tensorfs/)** | `#![deny(unsafe_code)]` (audited `mmap` boundaries in `fetch/mod.rs` & `store/mod.rs`) | Single-writer daemon store (`StoreWriter`), content-addressed blob fetch & Hugging Face remote ingest, durable `WorkerLeaseRecord` registry, and zero-copy read-only worker opening. |
 | **[`crates/tensorfs-tools`](../crates/tensorfs-tools/)** | Offline CLI & conversion toolkit | Offline checkpoint import, `conform`, quantization (`int8.convrot`, FP8, NVFP4, W4A8), repacking, GGUF name mapping, and export. |
+
+A store has one writer process, enforced by the OS `<root>/owner.lock`: another process gets `StoreBusy`. Within that process, `Store::shared(root)` returns the handle already open for that canonical root (the daemon's `StoreWriter` store or an earlier `Store::shared`) and opens one otherwise; a second `StoreWriter` is refused. Readers open `ReadOnlyStore` and take no lock.
 
 ### 5.2 Closed Canonical `ExecLayout` at Ingest (`exec_layout.rs`)
 

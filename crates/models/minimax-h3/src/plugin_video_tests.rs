@@ -101,7 +101,7 @@ fn build_tiny_plate_lora_safetensors(dim: usize, rank: usize, scale_val: f32) ->
 }
 
 fn tiny_h3_plate_checkpoints(dir: &Path, dim: usize) -> (Checkpoint, Checkpoint) {
-    let store = Store::open(dir).unwrap();
+    let store = Store::shared(dir).unwrap();
     let mut bytes = Vec::new();
     let mut tensor = |key: &str, rows: usize, cols: usize, period: usize| {
         let offset = bytes
@@ -936,7 +936,7 @@ fn minimax_h3_plate_edit_probes_24fps_frame_count_during_prepare() {
 #[test]
 fn minimax_h3_plugin_warm_session_key_and_validate_before_load_invariants() {
     let dir = tempfile::tempdir().unwrap();
-    let store = Store::open(dir.path().join("store")).unwrap();
+    let store = Store::shared(dir.path().join("store")).unwrap();
     let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
         let obj = store.put_bytes(tag).unwrap();
         let comps: Vec<Component> = comp_names
@@ -1256,9 +1256,7 @@ fn minimax_h3_staged_string_and_object_refs_match_in_arrays_and_maps_and_reject_
 }
 
 #[test]
-fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
-    use strassen_model::plugin::DryRunOptions;
-    use crate::plugin::resolve_h3_dry_run_plan;
+fn minimax_h3_guide_window_matches_across_decode_vae_and_packing() {
     use crate::plugin_video_exec::decode_video_source;
     use crate::plugin_video_req::H3GuideWindow;
     use crate::ref2va::{
@@ -1271,7 +1269,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         H3_VAE_SPATIAL_COMPRESSION, audio_latent_num_frames, video_latent_num_frames,
     };
 
-    let (plugin, meta, slots) = (MinimaxH3Plugin::new(), PrepareMeta::default(), WeightSlots::new());
+    let (plugin, meta) = (MinimaxH3Plugin::new(), PrepareMeta::default());
     let (w, h) = (64u32, 64u32);
     let (lh, lw) = (h / H3_VAE_SPATIAL_COMPRESSION, w / H3_VAE_SPATIAL_COMPRESSION);
     let cases = [
@@ -1303,8 +1301,6 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
             req.refresh_plate_frames_from_media();
             req.num_frames
         };
-        let geom = prep.request.downcast_ref::<MinimaxH3PreparedRequest>().unwrap().denoise_geometry().with_text_tokens(4);
-        prep.geometry = Some(geom);
 
         let gw = H3GuideWindow::resolve(
             req_num_frames,
@@ -1316,11 +1312,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         assert_eq!((gw.target_frames, gw.guide_frames, gw.guide_video_latents, gw.guide_audio_rows), (exp_target, exp_target, exp_lat, exp_guide_aud_rows), "{label}");
         assert_eq!(gw.target_video_latents, video_latent_num_frames(exp_target).unwrap(), "{label}");
 
-        // Admission matches guide video latents AND guide audio rows.
-        let adm = resolve_h3_dry_run_plan(SmArch::Sm89, &geom, &slots, Some(&prep), &DryRunOptions::default(), false).unwrap();
-        assert_eq!(adm.geom.audio_tokens, target_aud_rows + exp_guide_aud_rows, "{label}");
-
-        // Windowed decode trims video frames & stereo PCM to admitted cap before VAE encode.
+        // Windowed decode trims video frames & stereo PCM to target cap before VAE encode.
         let decoded = decode_video_source(&guide, w, h, true, true, Some(gw.target_frames as usize)).unwrap();
         assert_eq!(decoded.num_frames, exp_target as usize, "{label}");
         let max_pcm = ((f64::from(exp_target) / f64::from(H3_FPS)) * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
@@ -1331,7 +1323,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         let vae_lat = enc_plan.num_clips * TOKENS_CHUNK_SIZE - enc_plan.token_drop;
         assert_eq!(vae_lat, exp_lat as usize, "{label}");
 
-        // Ref2VA packing succeeds and matches admission token & audio row counts identically.
+        // Ref2VA packing succeeds and matches expected audio row counts identically.
         let mut plan = Ref2VaPackedPlan::build(&[1u8; 4], &[], w, h, gw.target_frames, H3_PATCH_SIZE, 24 * (H3_PATCH_SIZE[1] * H3_PATCH_SIZE[2]) as usize, 32).unwrap();
         let guide_lat = vec![0.0f32; 24 * vae_lat * (lh as usize) * (lw as usize)];
         let guide_aud = with_audio.then(|| vec![0.0f32; gw.guide_audio_rows * 32]);
@@ -1345,7 +1337,11 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
             &[], 24,
         ).expect("trimmed guide must pack cleanly");
         assert!(packed_rows > 0, "{label}");
-        assert_eq!((plan.num_condition_audio_rows, plan.audio_indices.len(), plan.position_ids.len()), (exp_guide_aud_rows, adm.geom.audio_tokens, adm.geom.total_tokens), "{label}");
+        assert_eq!(
+            (plan.num_condition_audio_rows, plan.audio_indices.len()),
+            (exp_guide_aud_rows, target_aud_rows + exp_guide_aud_rows),
+            "{label}"
+        );
     }
 }
 
@@ -1397,4 +1393,21 @@ fn minimax_h3_retake_resolves_ref2va_mode_once_and_reformats_alignment_without_c
     let enc_ret = build_minimax_h3_qwen3vl_text_request(ret.effective_prompt.clone(), ret.qwen3vl_mode_str(), Vec::new(), None);
     assert_eq!(enc_ret.qwen3vl_mode.as_deref(), Some("ref2va"));
     assert!(enc_ret.prompt.starts_with("detailed_description:\n[Shot 1]") && !enc_ret.prompt.contains("aligns with"));
+}
+
+/// xs-282: the H3 wire parser takes `steps`, never Diffusers' `num_inference_steps`.
+#[test]
+fn minimax_h3_wire_takes_steps_not_num_inference_steps() {
+    let empty = StagedInputs::new();
+    for bad in [
+        json!({ "prompt": "A fox crosses fresh snow.", "num_inference_steps": 30 }),
+        json!({ "prompt": "A fox crosses fresh snow.", "steps": 30, "num_inference_steps": 30 }),
+    ] {
+        let err = parse_minimax_h3_wire_request("generate", &bad, &empty, "").unwrap_err();
+        assert!(err.contains("num_inference_steps"), "{err}");
+    }
+    let (prep, _) =
+        parse_minimax_h3_wire_request("generate", &json!({ "prompt": "A fox crosses fresh snow.", "steps": 30 }), &empty, "").unwrap();
+    let MinimaxH3PreparedRequest::Standard(req) = prep else { panic!("expected Standard") };
+    assert_eq!(req.steps, 30);
 }

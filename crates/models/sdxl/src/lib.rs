@@ -21,10 +21,10 @@ pub mod scheduler;
 
 pub use crate::plugin::{
     SDXL_DEFAULT_REFERENCE_STRENGTH, SDXL_DEFAULT_STRENGTH, SDXL_DEFAULT_UPSCALE_DENOISE,
-    SDXL_MAX_REFERENCES, SDXL_UPSCALE_NEGATIVE, SDXL_UPSCALE_PROMPT, SdxlHostConditioning, SdxlPlugin, SdxlSchedulerKind, SdxlSession, build_sdxl_dry_run_tape,
-    build_sdxl_graph_key, center_crop_and_resize_rgb8, detect_sdxl_prediction_type,
-    deterministic_gaussian_f32, encode_sdxl_conditioning, load_clip_tokenizer_from_assets,
-    resolve_sdxl_size,
+    SDXL_MAX_REFERENCES, SDXL_UPSCALE_NEGATIVE, SDXL_UPSCALE_PROMPT, SdxlHostConditioning,
+    SdxlPlugin, SdxlSchedulerKind, SdxlSession, build_sdxl_graph_key,
+    center_crop_and_resize_rgb8, detect_sdxl_prediction_type, deterministic_gaussian_f32,
+    encode_sdxl_conditioning, load_clip_tokenizer_from_assets, resolve_sdxl_size,
 };
 
 pub use crate::clip::{
@@ -95,21 +95,15 @@ use tensorfs::format::Component;
 use strassen::ctx::StepCtx;
 #[cfg(test)]
 use strassen::engine::Engine;
-use strassen::graph::{
-    BlockGraphSpec, BlockStreamSchedule, ScheduleVerification, VmmBudget,
-    build_block_stream_schedule, verify_multi_step_schedule,
-};
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+#[cfg(test)]
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     self, AttnSpec, Attention, Conv2d, Conv2dConfig, GroupNorm, LayerNorm, Linear, LinearPrologue,
 };
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightManifest};
-use strassen::weights::CheckpointResolver;
 
 use crate::scheduler::{scale_model_input_factor, sdxl_sinusoidal_embedding_bf16};
 
@@ -396,18 +390,6 @@ impl SdxlStageKind {
             Self::Up2Conv => "up_blocks.2",
         }
     }
-}
-
-/// Verified VMM streaming plan for a target GPU VRAM tier.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SdxlVramPlan {
-    pub vram_gib: f64,
-    pub budget: VmmBudget,
-    pub schedule: BlockStreamSchedule,
-    pub verification: ScheduleVerification,
-    pub pinned_bytes: u64,
-    pub total_weight_bytes: u64,
-    pub max_stage_bytes: u64,
 }
 
 // ============================================================================
@@ -1197,26 +1179,6 @@ impl SdxlUnet {
         timestep: f64,
     ) -> strassen::Result<Tensor> {
         self.forward_with_controlnet(ctx, state, graphs, sample, timestep, None)
-    }
-
-    /// Execute one real values-free SDXL UNet step on `ctx` (`Engine::dry_run` or `Engine::cpu`)
-    /// so `strassen` records every real `Conv2d`, `GroupNorm`, `Linear`, `Attention` (`sdpa:`),
-    /// `conv2d:` tag, scope lifetime, and transfer onto the engine's `DryRunTape` (`cr-415`).
-    pub fn dry_run_step(
-        cfg: &SdxlConfig,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        loader: &WeightLoader,
-    ) -> strassen::Result<()> {
-        let batch = geom.batch.max(1) as usize;
-        let h0 = ((geom.height.max(32) / SDXL_LATENT_SCALE) as usize).max(4);
-        let w0 = ((geom.width.max(32) / SDXL_LATENT_SCALE) as usize).max(4);
-        let text_tokens = (geom.text_tokens as usize).max(1);
-        let mut unet = Self::load(cfg.clone(), loader)?;
-        let mut state = SdxlStepState::allocate(ctx, cfg, batch, h0, w0, text_tokens)?;
-        let sample = ctx.alloc_persistent([batch, cfg.in_channels as usize, h0, w0], DType::Bf16)?;
-        let _ = unet.forward(ctx, &mut state, None, &sample, 500.0)?;
-        Ok(())
     }
 
     /// Run the SDXL UNet forward pass on `sample` (`[batch, in_channels, h0, w0]`), optionally
@@ -2067,67 +2029,6 @@ impl SdxlModel {
             })
             .collect()
     }
-
-    /// Build and verify a multi-step VMM streaming schedule for a target GPU VRAM tier.
-    pub fn plan_for_vram_gib(
-        &self,
-        vram_gib: f64,
-        width: u32,
-        height: u32,
-        batch: u32,
-        steps: usize,
-        lane: QuantLane,
-    ) -> Result<SdxlVramPlan> {
-        let capacity_bytes = (vram_gib * 1024.0 * 1024.0 * 1024.0) as u64;
-        let geom = DenoiseGeometry::image(width, height)
-            .with_batch(batch)
-            .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
-        let resolved = CheckpointResolver::synthetic_bf16(self)
-            .map_err(|e| SdxlError::Weights(e.to_string()))?;
-        let mut dry_slots = strassen_model::WeightSlots::new();
-        dry_slots.insert_resource("unet_config", std::sync::Arc::new(self.config.clone()));
-        let tape = <crate::plugin::SdxlPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-            &crate::plugin::SdxlPlugin::new(),
-            strassen::SmArch::Sm89,
-            1,
-            0,
-            &geom,
-            &dry_slots,
-        )
-        .map_err(|e| SdxlError::Schedule(e.to_string()))?;
-        let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        )
-        .working_activation_bytes();
-        let budget = VmmBudget::new(capacity_bytes, resolved.pinned.aligned_bytes, activation_bytes)
-            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
-        let block_specs: Vec<BlockGraphSpec> = resolved
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(idx, layout)| {
-                let mut spec = self.block_graph_spec(idx, &geom, lane);
-                spec.region_bytes = layout.aligned_bytes;
-                spec
-            })
-            .collect();
-        let schedule = build_block_stream_schedule(&block_specs, &budget)
-            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
-        let verification = verify_multi_step_schedule(&schedule, &block_specs, &budget, steps.max(1))
-            .map_err(|e| SdxlError::Schedule(e.to_string()))?;
-        let max_stage_bytes = resolved.blocks.iter().map(|b| b.aligned_bytes).max().unwrap_or(0);
-        Ok(SdxlVramPlan {
-            vram_gib,
-            budget,
-            schedule,
-            verification,
-            pinned_bytes: resolved.pinned.aligned_bytes,
-            total_weight_bytes: resolved.total_stored_bytes,
-            max_stage_bytes,
-        })
-    }
 }
 
 impl DitArchitecture for SdxlModel {
@@ -2143,93 +2044,12 @@ impl DitArchitecture for SdxlModel {
         "unet"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["UNet2DConditionModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let stage = SdxlStageKind::ALL
-            .get(block_index)
-            .copied()
-            .unwrap_or(SdxlStageKind::Up2Conv);
-        let h_lat = (geom.height / SDXL_LATENT_SCALE).max(1) as usize;
-        let w_lat = (geom.width / SDXL_LATENT_SCALE).max(1) as usize;
-        let [_, c1, c2] = self.config.block_out_channels;
-
-        let (seq_len, channels, layers, est_ms) = match stage {
-            SdxlStageKind::Down0Conv | SdxlStageKind::Up2Conv => (h_lat * w_lat, 320usize, 0, 2.5),
-            SdxlStageKind::Down1Stage0
-            | SdxlStageKind::Down1Stage1
-            | SdxlStageKind::Up1Stage0
-            | SdxlStageKind::Up1Stage1
-            | SdxlStageKind::Up1Stage2 => (
-                (h_lat / 2).max(1) * (w_lat / 2).max(1),
-                c1 as usize,
-                self.config.transformer_layers_per_block[1],
-                5.5,
-            ),
-            SdxlStageKind::Down2Stage0
-            | SdxlStageKind::Down2Stage1
-            | SdxlStageKind::MidBlock
-            | SdxlStageKind::Up0Stage0
-            | SdxlStageKind::Up0Stage1
-            | SdxlStageKind::Up0Stage2 => (
-                (h_lat / 4).max(1) * (w_lat / 4).max(1),
-                c2 as usize,
-                self.config.transformer_layers_per_block[2],
-                12.0,
-            ),
-        };
-        let heads = channels / (self.config.head_dim as usize);
-        let mut ops = Vec::new();
-        for l in 0..layers {
-            ops.push(BlockKernelOp::Attention {
-                label: format!("{}.self_attn_{l}", stage.name()),
-                heads,
-                head_dim: self.config.head_dim as usize,
-                seq_len,
-            });
-            ops.push(BlockKernelOp::Attention {
-                label: format!("{}.cross_attn_{l}", stage.name()),
-                heads,
-                head_dim: self.config.head_dim as usize,
-                seq_len: geom.text_tokens as usize,
-            });
-            ops.push(BlockKernelOp::GatedMlpResidual {
-                label: format!("{}.geglu_{l}", stage.name()),
-                hidden_dim: channels,
-                ff_dim: channels * 4,
-            });
-        }
-        if ops.is_empty() {
-            ops.push(BlockKernelOp::Linear {
-                label: format!("{}.conv_stage", stage.name()),
-                weight_key: format!("{}.resnets.0.conv1.weight", stage.name()),
-                in_features: channels * 9,
-                out_features: channels,
-                lane,
-            });
-        }
-        BlockGraphSpec {
-            block_index,
-            name: stage.name().into(),
-            region_bytes: 0,
-            estimated_ms: est_ms,
-            ops,
-        }
     }
 }
 
@@ -2239,7 +2059,6 @@ mod tests {
     use std::io::Read;
 
     use flate2::read::ZlibDecoder;
-    use strassen::graph::ResidencyMode;
     use strassen::SmArch;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
@@ -2353,25 +2172,6 @@ mod tests {
 
         let flux2_vae_cfg = VaeConfig::from_component(&make_comp("AutoencoderKLFlux2", load_family_keys("flux-2", "vae"))).unwrap();
         assert_eq!((flux2_vae_cfg.variant, flux2_vae_cfg.latent_channels, flux2_vae_cfg.has_batch_norm), (VaeVariant::Flux2, 32, true));
-    }
-
-    #[test]
-    fn vmm_block_decomposition_verified_across_6g_to_180g_gpus() {
-        let model = SdxlModel::base_1_0();
-        for vram_gib in [4.5_f64, 6.0, 8.0, 24.0, 32.0, 141.0, 180.0] {
-            let plan = model.plan_for_vram_gib(vram_gib, 1024, 1024, 2, 20, QuantLane::Bf16).unwrap();
-            assert!(plan.verification.zero_budget_overflow);
-            assert!(plan.verification.zero_use_before_ready);
-            assert!(plan.verification.wddm_safe);
-            assert_eq!(plan.verification.blocks_launched, 13 * 20);
-            if vram_gib >= 8.0 {
-                assert_eq!(plan.schedule.mode, ResidencyMode::FullResident);
-                assert_eq!(plan.schedule.summary().evict_ops, 0);
-            } else if vram_gib <= 5.0 {
-                assert_eq!(plan.schedule.mode, ResidencyMode::DoubleBufferedStreaming);
-                assert!(plan.verification.overlapped_prefetches > 0);
-            }
-        }
     }
 
     #[test]
@@ -2837,74 +2637,5 @@ mod tests {
             assert_eq!(pred.len(), 4 * 12 * 12);
             assert!(pred.iter().all(|v| v.is_finite()));
         }
-    }
-
-    #[test]
-    fn sdxl_dry_run_tape_passes_live_step_verifier_and_catches_unbudgeted_alloc() {
-        use strassen::plan::{DevicePrepPlan, MapWorkspaceResolver, OfflineUnknownResolver, StepVerifier};
-        use strassen_model::{ModelPlugin, WeightSlots};
-
-        // 1. Canonical SdxlPlugin dry_run_step records real conv2d: and sdpa: ops with peak > 0.
-        let plugin = SdxlPlugin::new();
-        let canonical_tape = plugin
-            .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image_1024(), &WeightSlots::new())
-            .expect("SdxlPlugin::build_dry_run_tape");
-        assert!(!canonical_tape.ops.is_empty());
-        assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv2d:"))));
-        assert!(canonical_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let canonical_plan = DevicePrepPlan::prepare(&canonical_tape, &OfflineUnknownResolver, 1);
-        assert!(canonical_plan.activation_peak_bytes > 0);
-
-        // 2. Real anti-cheat StepVerifier proof on mini_sdxl_config: Engine::dry_run ->
-        //    DevicePrepPlan -> real Engine::cpu SdxlUnet::forward MUST pass!
-        let cfg = mini_sdxl_config();
-        let geom = DenoiseGeometry::image(32, 32).with_batch(2).with_text_tokens(3);
-        let mut weights = WeightSlots::new();
-        weights.insert_resource("unet_config", Arc::new(cfg.clone()));
-        let tape = plugin
-            .build_dry_run_tape(SmArch::Sm89, 1, 0, &geom, &weights)
-            .expect("mini SDXL dry-run tape");
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-        assert!(plan.activation_peak_bytes > 0 && !tape.ops.is_empty());
-
-        let cpu_eng = Engine::cpu(SmArch::Sm89);
-        let mut cpu_ctx = StepCtx::with_engine(Arc::clone(&cpu_eng), 32 * 1024 * 1024).unwrap();
-        let cpu_wl = WeightLoader::synthetic_on(cpu_eng, QuantLane::Bf16, 0).with_vram_budget(u64::MAX, 0);
-        let mut unet = SdxlUnet::load(cfg.clone(), &cpu_wl).unwrap();
-        let mut state = SdxlStepState::allocate(&cpu_ctx, &cfg, 2, 4, 4, 3).unwrap();
-        let sample = cpu_ctx.alloc_persistent([2, cfg.in_channels as usize, 4, 4], DType::Bf16).unwrap();
-
-        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        cpu_ctx.begin_step();
-        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).expect("real CPU SDXL forward");
-        let report = cpu_ctx
-            .finish_step_verification()
-            .expect("real SDXL CPU step must pass StepVerifier against dry-run tape");
-        assert_eq!(report.observed_op_fingerprint, report.expected_op_fingerprint);
-        assert!(report.observed_op_count > 50);
-        assert!(report.observed_bytes <= report.planned_bytes);
-
-        // 3. Anti-cheat negative proof: injecting an unbudgeted allocation (> planned peak) MUST fail loudly!
-        let overshoot_elems = (plan.max_rank_peak_bytes() as usize / 2) + 1024 * 1024;
-        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        cpu_ctx.begin_step();
-        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
-        cpu_ctx
-            .scope(|s| s.alloc([overshoot_elems], DType::Bf16).map(|_| ()))
-            .unwrap();
-        let err = cpu_ctx
-            .finish_step_verification()
-            .expect_err("extra unbudgeted allocation must fail StepVerifier");
-        assert!(err.observed_bytes > err.planned_bytes);
-
-        // 4. Anti-cheat structural proof: injecting an extra unbudgeted op MUST fail loudly!
-        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        cpu_ctx.begin_step();
-        let _ = unet.forward(&mut cpu_ctx, &mut state, None, &sample, 500.0).unwrap();
-        let _ = nn::silu(&cpu_ctx, &sample).unwrap();
-        let op_err = cpu_ctx
-            .finish_step_verification()
-            .expect_err("extra unbudgeted op must fail StepVerifier");
-        assert!(op_err.op_mismatch.is_some());
     }
 }

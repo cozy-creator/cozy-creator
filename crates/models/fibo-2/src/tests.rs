@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use serde_json::json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::models::{BlockGroupKind, DitArchitecture};
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};
 use strassen_media::image::RgbImage;
@@ -146,18 +146,6 @@ fn compute_gist_count_and_3d_rope_coords_match_diffusers() {
     assert_eq!(sigmas.len(), 50);
     assert!((sigmas[0] - 1.0).abs() < 1e-12);
     assert!(sigmas.windows(2).all(|w| w[0] > w[1]));
-    let model = Fibo2Model::dev();
-    let geom = DenoiseGeometry::image_1024();
-    assert_eq!(
-        model.block_graph_spec(0, &geom, QuantLane::Int8ConvRot).name,
-        "noise_refiner.0"
-    );
-    assert_eq!(
-        model
-            .block_graph_spec(2 + 6, &geom, QuantLane::Int8ConvRot)
-            .name,
-        "layers.6"
-    );
 }
 
 #[test]

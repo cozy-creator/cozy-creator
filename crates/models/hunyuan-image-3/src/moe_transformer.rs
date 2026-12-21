@@ -726,19 +726,6 @@ impl HunyuanDecoderLayerDense {
         let num_tokens = b * s;
         let num_experts = experts.experts_per_layer().max(1);
         let max_active_experts = num_tokens.saturating_mul(self.moe_topk).min(num_experts);
-        let avg_tokens = num_tokens
-            .saturating_mul(self.moe_topk)
-            .div_ceil(max_active_experts.max(1));
-        let inter = experts
-            .get(self.layer_idx, 0)
-            .map_or(self.shared_mlp.down_proj.in_features, |e| e.down_proj.in_features);
-        ctx.declare_dynamic_bound(strassen::plan::DynamicBound::MaxActiveExperts {
-            routed_experts: self.moe_topk,
-            max_active_experts,
-            bytes_per_expert: (avg_tokens as u64)
-                .saturating_mul((2 * inter + d) as u64)
-                .saturating_mul(2),
-        });
 
         let out = ctx.scoped_out([b, s, d], x.dtype(), |s_ctx, dst| {
             let shared = self.shared_mlp.forward(s_ctx, x)?;
@@ -796,7 +783,7 @@ impl HunyuanDecoderLayerDense {
                 return Ok(());
             }
 
-            // Streamed / quantized / tight-VRAM / CPU / DryRun fallback: routing, gather, and
+            // Streamed / quantized / tight-VRAM / CPU fallback: routing, gather, and
             // combine still run through the device-side MoE ops; only the compact `(E + 1) * 4`
             // expert offset schedule drives `ExpertBank::with_expert` streaming.
             let mut seen_active = vec![false; num_experts];
@@ -1143,44 +1130,6 @@ impl HunyuanImage3Transformer {
             .lm_head
             .with_pinned(ctx, |head| head.forward(ctx, &normed))?;
         ctx.to_host_f32(&logits)
-    }
-
-    /// Execute one real values-free Hunyuan-Image-3 MoE forward step on `Engine::dry_run` (`cr-415`),
-    /// recording real GQA attention, MoE routing/expert ops, and `DynamicBound::MaxActiveExperts`.
-    pub fn dry_run_step(
-        cfg: &HunyuanImage3Config,
-        ctx: &StepCtx,
-        batch: u32,
-        seq_tokens: usize,
-        loader: &WeightLoader,
-    ) -> Result<()> {
-        let b = batch.max(1) as usize;
-        let seq = seq_tokens.max(1);
-        let transformer = Self::load(loader, cfg)?;
-        let inputs = ctx.alloc_persistent([b, seq, cfg.hidden_size], DType::Bf16)?;
-        let mut kv_cache = HunyuanKvCache::allocate(
-            ctx,
-            cfg.num_hidden_layers,
-            b,
-            seq,
-            cfg.num_key_value_heads,
-            cfg.attention_head_dim,
-            DType::Bf16,
-        )?;
-        let rope = RopeTable::from_1d(
-            ctx,
-            seq,
-            cfg.attention_head_dim,
-            cfg.rope_theta,
-            RopeLayout::SplitHalf,
-        )?;
-        let segs = [AttnSegment {
-            start: 0,
-            end: seq,
-            bidirectional: true,
-        }];
-        let _ = transformer.forward_hidden(ctx, &inputs, &rope, Some(&mut kv_cache), 0, &segs, None)?;
-        Ok(())
     }
 
     /// Forward helper for `KvCacheOp::Append` reference check (no-op re-export).

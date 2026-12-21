@@ -2,9 +2,7 @@
 //! contract, and single-source-of-truth 834-tensor (`WanVSR`) / 200-tensor (`FlashVSR`) manifests.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::QuantLane;
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -827,10 +825,6 @@ impl DitArchitecture for RelayVsrModel {
         WAN_COMPONENT_NAME
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[ARCHITECTURE_NAME, "WanVSR", "FlashVSR"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config
             .wan
@@ -844,82 +838,5 @@ impl DitArchitecture for RelayVsrModel {
             .manifest()
             .expect("validated WanVsrConfig manifest")
             .to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let d = self.config.wan.dim;
-        let ff = self.config.wan.ffn_dim;
-        let heads = self.config.wan.num_heads;
-        let head_dim = self.config.wan.head_dim;
-        let ph = (geom.height as usize).div_ceil(32).max(1);
-        let pw = (geom.width as usize).div_ceil(32).max(1);
-        let seq_len = ph * pw;
-        let p = format!("blocks.{block_index}");
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            weight_key: format!("{p}.{suf}"),
-            in_features: inf,
-            out_features: outf,
-            lane,
-        };
-        let block_bytes = self
-            .config
-            .wan
-            .manifest()
-            .ok()
-            .and_then(|m| m.groups.iter().find(|g| g.name == p).map(|g| g.aligned_bytes))
-            .unwrap_or(0);
-        BlockGraphSpec {
-            block_index,
-            name: p.clone(),
-            region_bytes: block_bytes,
-            estimated_ms: 4.5,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "norm1_adaln".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("attn1_q", "attn1.to_q.weight", d, d),
-                lin("attn1_k", "attn1.to_k.weight", d, d),
-                lin("attn1_v", "attn1.to_v.weight", d, d),
-                BlockKernelOp::QkRmsNormRope {
-                    label: "attn1_qk_rms_3drope".into(),
-                    heads,
-                    head_dim,
-                    interleaved: true,
-                },
-                BlockKernelOp::Attention {
-                    label: "window_2d_ring_sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin("attn1_out", "attn1.to_out.0.weight", d, d),
-                lin("attn2_q", "attn2.to_q.weight", d, d),
-                lin("attn2_k", "attn2.to_k.weight", d, d),
-                lin("attn2_v", "attn2.to_v.weight", d, d),
-                BlockKernelOp::Attention {
-                    label: "cross_prompt_sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len: self.config.wan.text_tokens,
-                },
-                lin("attn2_out", "attn2.to_out.0.weight", d, d),
-                BlockKernelOp::ModulatedNorm {
-                    label: "norm3_adaln".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused,
-                },
-                lin("ffn_proj", "ffn.net.0.proj.weight", d, ff),
-                lin("ffn_out", "ffn.net.2.weight", ff, d),
-            ],
-        }
     }
 }

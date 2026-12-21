@@ -32,7 +32,7 @@ pub use config::{
     HUNYUAN_MAX_PICTURES, HUNYUAN_THINK_TEMPERATURE, HUNYUAN_THINK_TOP_K, HUNYUAN_THINK_TOP_P,
     HunyuanImage3Config, HunyuanImage3Model, LightProjectorConfig, Resolution, ResolutionGroup,
     SIGLIP2_UNUSED_HEAD_KEYS, Siglip2Config, UNUSED_VISION_HEAD_KEYS, Vae3dConfig,
-    build_hunyuan_step_tape, default_guidance, default_steps,
+    default_guidance, default_steps,
     looks_like_hunyuan_image_3_component, parse_aspect_ratio_wh, resolve_hunyuan_image_3_size,
 };
 pub use moe_transformer::{

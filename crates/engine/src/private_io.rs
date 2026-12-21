@@ -268,7 +268,7 @@ pub(crate) fn store(descriptor: &LocalPrivateStorage) -> io::Result<Arc<Store>> 
     if let Some(store) = held.as_ref() {
         return Ok(store.clone());
     }
-    let store = Arc::new(Store::open(path).map_err(io::Error::other)?);
+    let store = Arc::new(Store::shared(path).map_err(io::Error::other)?);
     *held = Some(store.clone());
     Ok(store)
 }

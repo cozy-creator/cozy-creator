@@ -66,7 +66,7 @@ use strassen_model::{
     Result, RunCtx, SlotPool, TextEncodeRequest, WeightSlots,
 };
 
-use crate::runner::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
+use crate::embed::{build_flux2_rope_tables, build_flux2_rope_tables_with_references};
 use crate::{
     EncodedReferences, FLUX2_KLEIN_DISTILLED_DEFAULT_GUIDANCE, FLUX2_KLEIN_DISTILLED_DEFAULT_STEPS,
     FLUX2_PATCH_PX, FLUX2_TURBO_DEFAULT_GUIDANCE, FLUX2_TURBO_DEFAULT_STEPS, FLUX2_TURBO_SIGMAS,
@@ -1356,8 +1356,8 @@ impl Flux2Plugin {
         meta_mut.prompt = effective_prompt;
         meta_mut.width = final_out_dims.0;
         meta_mut.height = final_out_dims.1;
-        meta_mut.steps = eff_steps;
-        meta_mut.guidance_scale = eff_guidance;
+        meta_mut.echo_input("steps", eff_steps);
+        meta_mut.echo_input("guidance", eff_guidance);
         meta_mut.seed = req.seed;
         meta_mut.format = req.output_format;
         meta_mut.references = bound_refs;
@@ -1408,32 +1408,6 @@ impl ModelPlugin for Flux2Plugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &FLUX2_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| Flux2Config::from_component(c).ok())
-            .or_else(|| {
-                weights
-                    .resource::<Flux2Config>("transformer_config")
-                    .map(|c| (*c).clone())
-            })
-            .unwrap_or_else(Flux2Config::klein_9b);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(Flux2Transformer::dry_run_step(&cfg, ctx, geom, &loader)?)
     }
 
     fn load_session(
@@ -1532,8 +1506,8 @@ impl ModelPlugin for Flux2Plugin {
             "generate_turbo" => {
                 let width = take_wire_field(&mut normalized_payload, "generate_turbo", "width", &[])?;
                 let height = take_wire_field(&mut normalized_payload, "generate_turbo", "height", &[])?;
-                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"])?;
-                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &["guidance_scale"])?;
+                let steps = take_wire_field(&mut normalized_payload, "generate_turbo", "steps", &[])?;
+                let guidance = take_wire_field(&mut normalized_payload, "generate_turbo", "guidance", &[])?;
                 let turbo = take_wire_field(&mut normalized_payload, "generate_turbo", "turbo", &[])?;
                 let GenerateTurboInputFields {
                     prompt, aspect_ratio, megapixels, seed, edit_frame,
@@ -2059,26 +2033,5 @@ mod tests {
             gaussian_latent_bf16(42, 32),
             f32_to_bf16_bytes(&Noise::torch_cpu(42).randn_f32(32)),
         );
-    }
-
-    #[test]
-    fn flux2_plugin_dry_run_tape_records_real_ops() {
-        let tape = Flux2Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("Flux2Plugin::build_dry_run_tape");
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
     }
 }

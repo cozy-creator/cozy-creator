@@ -15,12 +15,8 @@
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::QuantLane;
 use strassen::ctx::StepCtx;
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     self, AttnSpec, Attention, Conv3d, Conv3dConfig, LayerNorm, Linear, RMSNorm, RMSNorm2d,
     RopeTable, UlyssesMode,
@@ -521,10 +517,6 @@ impl DitArchitecture for Kandinsky6SRModel {
         crate::config::KANDINSKY6_TRANSFORMER_COMPONENT
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["Kandinsky6SRTransformer3DModel", "Kandinsky6SRPipeline"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config.expected_tensors()
     }
@@ -560,71 +552,6 @@ impl DitArchitecture for Kandinsky6SRModel {
             });
         }
         groups
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let lat_frames =
-            ((geom.frames.max(5) - 1) / KANDINSKY6_SR_VAE_TEMPORAL_STRIDE + 1) as usize;
-        let tokens = lat_frames * 32 * 48;
-        let d = self.config.model_dim;
-        let ff = self.config.ff_dim;
-        let p = format!("visual_transformer_blocks.{block_index}");
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            weight_key: format!("{p}.{suf}"),
-            in_features: inf,
-            out_features: outf,
-            lane,
-        };
-        let ops = vec![
-            lin("sa.q", "self_attention.to_query.weight", d, d),
-            lin("sa.k", "self_attention.to_key.weight", d, d),
-            lin("sa.v", "self_attention.to_value.weight", d, d),
-            BlockKernelOp::Attention {
-                label: "sa".into(),
-                seq_len: tokens,
-                heads: self.config.num_heads(),
-                head_dim: self.config.head_dim(),
-            },
-            lin("sa.out", "self_attention.out_layer.weight", d, d),
-            lin("ff.up", "feed_forward.net.0.proj.weight", d, ff),
-            lin("ff.down", "feed_forward.net.2.weight", ff, d),
-        ];
-        let block_prefix = format!("{p}.");
-        let region_bytes: u64 = self
-            .expected_tensors()
-            .into_iter()
-            .filter(|t| t.key.starts_with(&block_prefix))
-            .map(|t| {
-                let elems: u64 = t.shape.iter().product();
-                if t.quantizable {
-                    match lane {
-                        QuantLane::Bf16 | QuantLane::Fp16 => elems.saturating_mul(2),
-                        QuantLane::Fp8Rowwise
-                        | QuantLane::Fp8Tensorwise
-                        | QuantLane::Int8ConvRot => elems,
-                        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
-                            elems.div_ceil(2)
-                        }
-                    }
-                } else {
-                    elems.saturating_mul(2)
-                }
-            })
-            .sum::<u64>()
-            .max(256);
-        BlockGraphSpec {
-            block_index,
-            name: p,
-            region_bytes,
-            estimated_ms: 0.0,
-            ops,
-        }
     }
 }
 
@@ -2963,7 +2890,7 @@ impl Kandinsky6SRPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strassen::SmArch;
+    use strassen::{QuantLane, SmArch};
     use strassen::engine::Engine;
 
     #[test]

@@ -23,12 +23,13 @@ pub use host_cache::{
 };
 
 /// Deterministic 4-regime execution selector (`FullResident` / `DoubleBuffered` / `SingleBlock` /
-/// `TiledFallback`) and physical-fit check.
+/// `TiledFallback`), physical-fit check, and lookahead residency classes (`PinClass` /
+/// `PrefixPinSummary`).
 pub mod regime;
 pub use regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES,
-    PhysicalFloor, RegimeDecision, RegimeInput, check_physical_fit_against,
-    measured_usable_vram_bytes, select_regime,
+    PhysicalFloor, PinClass, PrefixPinSummary, RegimeDecision, RegimeInput, ResidencyPriority,
+    check_physical_fit_against, measured_usable_vram_bytes, select_regime,
 };
 
 /// External VRAM reclaim hook registry (`HookPriority::{ZeroCost, WarmCache, LastResort}`).

@@ -4,7 +4,7 @@
 //! Owns all face detection, reference face cropping/upscaling (`extract_faces`), face refinement
 //! (`refine_faces`), and identity-locked face swapping (`swap_face`) with strict
 //! `#![forbid(unsafe_code)]`, single-declaration `#[derive(ModelInputs)]` contracts,
-//! `DryRunTape` Stage-1 recording (`cr-415`), and `TapRecorder` oracle taps (`cr-420`).
+//! and `TapRecorder` oracle taps (`cr-420`).
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -26,18 +26,17 @@ use cozy_plugin_spec::{
 use face_detailer::{
     CompositeConfig, DetailerConfig, DetectedFace, FaceDetailerPipeline, FaceDetector,
     FaceEmbedder, FaceRefineRequest, FaceRefiner, FeatheredMask, HistogramGeometryEmbedder,
-    ReferenceAugmentConfig, ReferenceAugmentOutput, ReferenceCropConfig, YuNet, YuNetConfig,
+    ReferenceAugmentConfig, ReferenceAugmentOutput, ReferenceCropConfig, YuNetConfig,
     YuNetDetector, augment_references_with_face_crops, color_match_tile,
     infer_yunet_config_from_component, looks_like_yunet_component,
 };
+#[allow(unused_imports)]
+use face_detailer::YuNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 #[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
-use strassen::plan::DryRunTape;
-use strassen::tensor::{DType, Layout};
-use strassen::{DenoiseGeometry, SmArch, StepCtx};
 use strassen_media::image::decode_image_file_rgb;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
@@ -51,13 +50,17 @@ use crate::align::{
     AlignTemplate, SimilarityTransform, estimate_similarity_transform, landmarks_f32_to_f64,
     warp_affine_rgb_onto_base,
 };
-use crate::embedder::{ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
+use crate::embedder::{ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder};
+#[allow(unused_imports)]
+use crate::embedder::ArcFaceResNet;
 use crate::occluder::FaceOccluder;
 use crate::pipeline::{FaceSwapConfig, FaceSwapPipeline, SourceIdentity, VideoFrameSwapOutput};
 use crate::swapper::{
-    AdaInLatentSwapper, AdaInSwapperConfig, AdaInSwapperNet, AlignedDiffusionRefiner,
+    AdaInLatentSwapper, AdaInSwapperConfig, AlignedDiffusionRefiner,
     DiffusionFaceSwapBackend, FaceSwapBackend,
 };
+#[allow(unused_imports)]
+use crate::swapper::AdaInSwapperNet;
 use crate::FaceSwapError;
 
 /// Default blend strength for Phase 1 (`refine` / `refine_faces`).
@@ -1079,161 +1082,6 @@ fn consume_swap_inputs(inputs: SwapFaceInput) -> Result<NormalizedFaceIdentityRe
     })
 }
 
-fn canonical_adain_swapper_config() -> AdaInSwapperConfig {
-    AdaInSwapperConfig {
-        model_name: "cozy-adain-swap-256".into(),
-        input_size: 256,
-        align_template: AlignTemplate::HyperSwap256,
-        embedding_dim: 512,
-        base_channels: 64,
-        max_channels: 512,
-        num_downsamples: 3,
-        num_adain_blocks: 4,
-        adain_eps: 1e-5,
-    }
-}
-
-fn run_face_identity_dry_run_step(
-    ctx: &mut StepCtx,
-    width: usize,
-    height: usize,
-    entrypoint: FaceIdentityEntrypoint,
-    weights: &WeightSlots,
-) -> Result<()> {
-    let all_ckpts = weights.all_checkpoints();
-    let bindings = all_ckpts
-        .first()
-        .map(|primary| extract_face_identity_bindings(primary, weights.checkpoints()))
-        .unwrap_or_default();
-
-    let det_cfg = bindings
-        .face_detector
-        .as_ref()
-        .map(|b| b.config.clone())
-        .unwrap_or_default();
-    let div = det_cfg.spatial_divisor().max(1);
-    let det_h = height.max(div).div_ceil(div) * div;
-    let det_w = width.max(div).div_ceil(div) * div;
-
-    let det_loader = if let Some(b) = bindings.face_detector.as_ref() {
-        let base = strassen::weights::WeightLoader::dry_run_from_checkpoint(
-            &b.checkpoint,
-            &b.component_name,
-            ctx.engine(),
-        )?;
-        if b.key_prefix.is_empty() { base } else { base.pp(&b.key_prefix) }
-    } else {
-        strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["face_detector", "detector", "model"],
-            "face_detector",
-        )?
-    };
-    let yunet = YuNet::from_loader(&det_loader, det_cfg)
-        .map_err(|e| ModelError::Weights(format!("YuNet dry-run load failed: {e}")))?;
-    let det_in = ctx
-        .alloc_persistent([1, 3, det_h, det_w], DType::F32)?
-        .with_layout(Layout::Nchw);
-    ctx.scope(|s| {
-        let _ = yunet
-            .forward_raw(s, &det_in)
-            .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-        Ok(())
-    })?;
-
-    if matches!(
-        entrypoint,
-        FaceIdentityEntrypoint::RefineFaces | FaceIdentityEntrypoint::SwapFace
-    ) {
-        let emb_cfg = bindings
-            .face_embedder
-            .as_ref()
-            .map(|b| b.config.clone())
-            .unwrap_or_default();
-        let emb_size = emb_cfg.input_size;
-        let emb_loader = if let Some(b) = bindings.face_embedder.as_ref() {
-            let base = strassen::weights::WeightLoader::dry_run_from_checkpoint(
-                &b.checkpoint,
-                &b.component_name,
-                ctx.engine(),
-            )?;
-            if b.key_prefix.is_empty() { base } else { base.pp(&b.key_prefix) }
-        } else {
-            strassen_model::dry_run_weight_loader(
-                ctx.engine(),
-                weights,
-                &["face_embedder", "embedder"],
-                ARCFACE_COMPONENT_NAME,
-            )?
-        };
-        let arcface = ArcFaceResNet::from_loader(&emb_loader, emb_cfg)
-            .map_err(|e| ModelError::Weights(format!("ArcFace dry-run load failed: {e}")))?;
-        let crop_112 = ctx
-            .alloc_persistent([1, 3, emb_size, emb_size], DType::F32)?
-            .with_layout(Layout::Nchw);
-        ctx.scope(|s| {
-            let _ = arcface
-                .forward(s, &crop_112)
-                .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-            Ok(())
-        })?;
-    }
-
-    if entrypoint == FaceIdentityEntrypoint::SwapFace {
-        let swp_cfg = bindings
-            .face_swapper
-            .as_ref()
-            .map(|b| b.config.clone())
-            .unwrap_or_else(canonical_adain_swapper_config);
-        let swp_size = swp_cfg.input_size;
-        let emb_dim = swp_cfg.embedding_dim;
-        let swp_loader = if let Some(b) = bindings.face_swapper.as_ref() {
-            let base = strassen::weights::WeightLoader::dry_run_from_checkpoint(
-                &b.checkpoint,
-                &b.component_name,
-                ctx.engine(),
-            )?;
-            if b.key_prefix.is_empty() { base } else { base.pp(&b.key_prefix) }
-        } else {
-            strassen_model::dry_run_weight_loader(
-                ctx.engine(),
-                weights,
-                &["face_swapper", "swapper"],
-                "face_swapper",
-            )?
-        };
-        let swapper = AdaInSwapperNet::from_loader(&swp_loader, swp_cfg)
-            .map_err(|e| ModelError::Weights(format!("AdaInSwapper dry-run load failed: {e}")))?;
-        let crop_256 = ctx
-            .alloc_persistent([1, 3, swp_size, swp_size], DType::F32)?
-            .with_layout(Layout::Nchw);
-        let id_emb = ctx.alloc_persistent([1, emb_dim], DType::F32)?;
-        ctx.scope(|s| {
-            let _ = swapper
-                .forward(s, &crop_256, &id_emb)
-                .map_err(|e| strassen::Error::Kernel(e.to_string()))?;
-            Ok(())
-        })?;
-    }
-
-    Ok(())
-}
-
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running YuNet, ArcFace, and AdaInSwapper
-/// forward passes under `Engine::dry_run`.
-pub fn build_face_identity_dry_run_tape(
-    width: usize,
-    height: usize,
-    entrypoint: FaceIdentityEntrypoint,
-) -> DryRunTape {
-    let empty_weights = WeightSlots::new();
-    strassen_model::record_dry_run_tape("face-identity", SmArch::Sm89, 1, 0, |ctx| {
-        run_face_identity_dry_run_step(ctx, width, height, entrypoint, &empty_weights)
-    })
-    .expect("FaceIdentityPlugin Engine::dry_run step")
-}
-
 /// Resident warm GPU/CPU session for `face-identity` (`YuNet` + optional `ArcFace` + optional
 /// `AdaInLatentSwapper`).
 ///
@@ -1449,21 +1297,6 @@ impl ModelPlugin for FaceIdentityPlugin {
 
     fn spec(&self) -> &'static ModelSpec {
         &FACE_IDENTITY_SPEC
-    }
-
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        run_face_identity_dry_run_step(
-            ctx,
-            (geom.width as usize).max(32),
-            (geom.height as usize).max(32),
-            FaceIdentityEntrypoint::SwapFace,
-            weights,
-        )
     }
 
     fn wire_fields_for_entrypoint(
@@ -1711,7 +1544,7 @@ mod tests {
     }
 
     #[test]
-    fn face_identity_spec_inputs_parity_and_dry_run_tape() {
+    fn face_identity_spec_inputs_parity() {
         let plugin = FaceIdentityPlugin::new();
         let spec = plugin.spec();
         assert_eq!(spec.id, "_/face-identity");
@@ -1728,43 +1561,6 @@ mod tests {
                 );
             }
         }
-
-        let mut t1 = build_face_identity_dry_run_tape(512, 512, FaceIdentityEntrypoint::SwapFace);
-        let mut t2 = build_face_identity_dry_run_tape(512, 512, FaceIdentityEntrypoint::SwapFace);
-        t1.label = "face-identity".into();
-        t2.label = "renamed".into();
-        assert!(t1.ops.len() > 20, "real Engine::dry_run tape must record YuNet/ArcFace/AdaInSwapper ops");
-        assert!(t1.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv2d:"))));
-        assert_eq!(t1.op_sequence_fingerprint(), t2.op_sequence_fingerprint());
-
-        let plugin_tape = ModelPlugin::build_dry_run_tape(
-            &plugin,
-            SmArch::Sm89,
-            1,
-            0,
-            &DenoiseGeometry::image(512, 512),
-            &WeightSlots::new(),
-        )
-        .expect("FaceIdentityPlugin::build_dry_run_tape");
-        assert_eq!(plugin_tape.op_sequence_fingerprint(), t1.op_sequence_fingerprint());
-
-        let small_plan = strassen::plan::DevicePrepPlan::prepare(
-            &build_face_identity_dry_run_tape(256, 256, FaceIdentityEntrypoint::ExtractFaces),
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        let large_plan = strassen::plan::DevicePrepPlan::prepare(
-            &build_face_identity_dry_run_tape(1024, 1024, FaceIdentityEntrypoint::ExtractFaces),
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(small_plan.activation_peak_bytes > 0);
-        assert!(
-            large_plan.activation_peak_bytes > small_plan.activation_peak_bytes,
-            "Engine::dry_run activation peak must scale monotonically with input resolution ({} vs {})",
-            large_plan.activation_peak_bytes,
-            small_plan.activation_peak_bytes
-        );
     }
 
     #[test]

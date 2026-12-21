@@ -2,9 +2,7 @@
 //! canvas/audio geometry helpers, and [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::{BlockGraphSpec, BlockKernelOp};
-use strassen::models::{BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
-use strassen::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use tensorfs::format::Component;
 
 use crate::{Kandinsky6Error, Result};
@@ -822,15 +820,6 @@ impl DitArchitecture for Kandinsky6Model {
         KANDINSKY6_TRANSFORMER_COMPONENT
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[
-            "Kandinsky6Transformer3DModel",
-            "Kandinsky6TI2VAPipeline",
-            "DiffusionTransformer3D",
-            "PiFlowDiffusionTransformer3D",
-        ]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config.expected_tensors()
     }
@@ -868,109 +857,5 @@ impl DitArchitecture for Kandinsky6Model {
             });
         }
         groups
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let lat_frames = video_latent_frames(geom.frames.max(5));
-        let hp = (geom.height.max(KANDINSKY6_SPATIAL_STRIDE) / KANDINSKY6_SPATIAL_STRIDE) as usize;
-        let wp = (geom.width.max(KANDINSKY6_SPATIAL_STRIDE) / KANDINSKY6_SPATIAL_STRIDE) as usize;
-        let vis_tokens = lat_frames * hp * wp;
-        let aud_tokens = audio_latent_frames(lat_frames, KANDINSKY6_FPS);
-        let dv = self.config.model_dim;
-        let da = self.config.model_dim_a;
-        let ffv = self.config.ff_dim;
-        let ffa = self.config.ff_dim_a;
-        let p = format!("visual_transformer_blocks.{block_index}");
-
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            weight_key: format!("{p}.{suf}"),
-            in_features: inf,
-            out_features: outf,
-            lane,
-        };
-
-        let ops = vec![
-            lin("video_sa.q", "video_dec_block.self_attention.to_query.weight", dv, dv),
-            lin("video_sa.k", "video_dec_block.self_attention.to_key.weight", dv, dv),
-            lin("video_sa.v", "video_dec_block.self_attention.to_value.weight", dv, dv),
-            BlockKernelOp::Attention {
-                label: "video_sa".into(),
-                seq_len: vis_tokens,
-                heads: self.config.num_heads(),
-                head_dim: self.config.head_dim(),
-            },
-            lin("video_sa.out", "video_dec_block.self_attention.out_layer.weight", dv, dv),
-            lin("audio_sa.q", "audio_dec_block.self_attention.to_query.weight", da, da),
-            lin("audio_sa.k", "audio_dec_block.self_attention.to_key.weight", da, da),
-            lin("audio_sa.v", "audio_dec_block.self_attention.to_value.weight", da, da),
-            BlockKernelOp::Attention {
-                label: "audio_sa".into(),
-                seq_len: aud_tokens,
-                heads: self.config.num_heads_a(),
-                head_dim: self.config.head_dim_a(),
-            },
-            lin("audio_sa.out", "audio_dec_block.self_attention.out_layer.weight", da, da),
-            lin("va_ca.q", "va_cross_attention.to_query.weight", dv, dv),
-            lin("va_ca.k", "va_cross_attention.to_key.weight", da, dv),
-            lin("va_ca.v", "va_cross_attention.to_value.weight", da, dv),
-            BlockKernelOp::Attention {
-                label: "va_ca".into(),
-                seq_len: vis_tokens,
-                heads: self.config.num_heads(),
-                head_dim: self.config.head_dim(),
-            },
-            lin("va_ca.out", "va_cross_attention.out_layer.weight", dv, dv),
-            lin("av_ca.q", "av_cross_attention.to_query.weight", da, da),
-            lin("av_ca.k", "av_cross_attention.to_key.weight", dv, da),
-            lin("av_ca.v", "av_cross_attention.to_value.weight", dv, da),
-            BlockKernelOp::Attention {
-                label: "av_ca".into(),
-                seq_len: aud_tokens,
-                heads: self.config.num_heads_a(),
-                head_dim: self.config.head_dim_a(),
-            },
-            lin("av_ca.out", "av_cross_attention.out_layer.weight", da, da),
-            lin("video_ff.up", "video_dec_block.feed_forward.net.0.proj.weight", dv, ffv),
-            lin("video_ff.down", "video_dec_block.feed_forward.net.2.weight", ffv, dv),
-            lin("audio_ff.up", "audio_dec_block.feed_forward.net.0.proj.weight", da, ffa),
-            lin("audio_ff.down", "audio_dec_block.feed_forward.net.2.weight", ffa, da),
-        ];
-
-        let block_prefix = format!("{p}.");
-        let region_bytes: u64 = self
-            .expected_tensors()
-            .into_iter()
-            .filter(|t| t.key.starts_with(&block_prefix))
-            .map(|t| {
-                let elems: u64 = t.shape.iter().copied().product();
-                if t.quantizable {
-                    match lane {
-                        QuantLane::Bf16 | QuantLane::Fp16 => elems.saturating_mul(2),
-                        QuantLane::Fp8Rowwise
-                        | QuantLane::Fp8Tensorwise
-                        | QuantLane::Int8ConvRot => elems,
-                        QuantLane::Nvfp4 | QuantLane::SvdqNvfp4 | QuantLane::W4A8ConvRot => {
-                            elems.div_ceil(2)
-                        }
-                    }
-                } else {
-                    elems.saturating_mul(2)
-                }
-            })
-            .sum::<u64>()
-            .max(256);
-        BlockGraphSpec {
-            block_index,
-            name: p,
-            region_bytes,
-            estimated_ms: 0.0,
-            ops,
-        }
     }
 }

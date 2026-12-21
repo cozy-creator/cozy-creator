@@ -22,16 +22,27 @@ use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookGuard, HookPriority, HookRegistry, ReclaimHook};
 use crate::persistent::{PendingWaitEntry, PersistentPool, PersistentPoolStats};
 use crate::regime::{
-    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeDecision, RegimeInput,
-    select_regime as select_regime_pure,
+    FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, PinClass, PrefixPinSummary,
+    RegimeDecision, RegimeInput, select_regime as select_regime_pure,
 };
 use crate::scratch::{ScratchArena, ScratchArenaCore};
 use crate::weights::{
-    ActiveLoopPlan, AheadWorker, LoopPlan, RegionState, Source, WeightRegion,
+    ActiveLoopPlan, AheadWorker, LoopOrderTag, LoopPlan, RegionState, Source, WeightRegion,
 };
 
 /// Unique identifier for a [`WeightRegion`] on a [`GpuMemoryManager`].
 pub type RegionId = u64;
+
+/// Context describing which [`WeightRegion`] triggered a reclaim pass so `varena` can protect
+/// same-group [`PinClass::LoopPrefix`] blocks from intra-run `StreamTail` eviction while
+/// evicting `StreamTail` blocks in Belady cyclic / MRU ring order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReclaimRequestor {
+    pub(crate) region_id: RegionId,
+    pub(crate) pin_class: PinClass,
+    pub(crate) loop_group_id: Option<u64>,
+    pub(crate) loop_index: Option<usize>,
+}
 
 /// Category of GPU VRAM residing outside `varena`'s own VMM slabs that is accounted against
 /// the single device-level capacity table (`var-047`, `var-048`).
@@ -230,6 +241,17 @@ impl<'a> VramReservation<'a> {
         bytes: usize,
         protect: ReclaimProtect,
     ) -> Result<u64> {
+        self.allocate_physical_slab_for_region(bytes, protect, None)
+    }
+
+    /// Region-aware variant of [`Self::allocate_physical_slab`] propagating [`ReclaimRequestor`]
+    /// so driver-OOM reclaim preserves same-group [`PinClass::LoopPrefix`] blocks.
+    pub(crate) fn allocate_physical_slab_for_region(
+        &mut self,
+        bytes: usize,
+        protect: ReclaimProtect,
+        requestor: Option<ReclaimRequestor>,
+    ) -> Result<u64> {
         self.manager.check_not_poisoned()?;
         if self.manager.is_capturing_for_stream_opt(self.stream) {
             return Err(Error::CaptureMap {
@@ -246,9 +268,12 @@ impl<'a> VramReservation<'a> {
             Err(err) if err.is_oom() => {
                 // Reclaim own idle weights/ephemera FIRST before surfacing ForeignMemoryPressure
                 // on a shared GPU so we never stall while hoarding reclaimable local slabs.
-                let _ = self
-                    .manager
-                    .reclaim_on_stream_opt(bytes, protect, self.stream)?;
+                let _ = self.manager.reclaim_on_stream_opt_with_requestor(
+                    bytes,
+                    protect,
+                    self.stream,
+                    requestor,
+                )?;
                 match self.manager.backend.create_physical(bytes) {
                     Ok(h) => Ok(h),
                     Err(err2) if err2.is_oom() && self.manager.is_shared() => {
@@ -429,10 +454,16 @@ pub struct Stats {
     pub free_bytes: usize,
     pub reserved_bytes: usize,
     pub pinned_bytes: usize,
+    /// Total rounded physical bytes across live [`PinClass::LoopPrefix`] weight regions.
+    pub prefix_pinned_bytes: usize,
+    /// Total rounded physical bytes across live [`PinClass::StreamTail`] weight regions.
+    pub tail_streamed_bytes: usize,
     pub regions: usize,
     pub fills: u64,
     pub filled_bytes: u64,
     pub hits: u64,
+    /// Cumulative resident hits reusing an already-used weight region (across steps or warm requests).
+    pub warm_reuse_hits: u64,
     pub evictions: u64,
     pub reclaimed_bytes: u64,
     pub poisoned: bool,
@@ -446,6 +477,9 @@ pub(crate) struct ManagerState {
     /// Queue-level upcoming region priority hint (`region_id -> earliest_position`, where `0` is
     /// needed soonest and larger indices are further ahead and evicted first in Rung 2).
     pub(crate) upcoming_region_positions: HashMap<RegionId, usize>,
+    /// Persistent per-loop-group cursor (`group_id -> last_used_index`) updated on every region
+    /// use so Belady cyclic distance stays accurate even when no `LoopPlan` is actively armed.
+    pub(crate) last_group_cursor: HashMap<u64, usize>,
     pub(crate) vram_cap_bytes: Option<usize>,
 }
 
@@ -694,6 +728,7 @@ pub struct GpuMemoryManager {
     fills: AtomicU64,
     filled_bytes: AtomicU64,
     hits: AtomicU64,
+    warm_reuse_hits: AtomicU64,
     evictions: AtomicU64,
     reclaimed_bytes: AtomicU64,
     poisoned: AtomicBool,
@@ -794,6 +829,7 @@ impl GpuMemoryManager {
                     scratch_arenas: BTreeMap::new(),
                     active_plan: None,
                     upcoming_region_positions: HashMap::new(),
+                    last_group_cursor: HashMap::new(),
                     vram_cap_bytes: None,
                 }),
                 reserve_lock: Mutex::new(()),
@@ -817,6 +853,7 @@ impl GpuMemoryManager {
                 fills: AtomicU64::new(0),
                 filled_bytes: AtomicU64::new(0),
                 hits: AtomicU64::new(0),
+                warm_reuse_hits: AtomicU64::new(0),
                 evictions: AtomicU64::new(0),
                 reclaimed_bytes: AtomicU64::new(0),
                 poisoned: AtomicBool::new(false),
@@ -894,7 +931,7 @@ impl GpuMemoryManager {
 
     /// Returns `true` if ANY stream is capturing or draining in-flight maps to enter capture.
     #[inline]
-    pub(crate) fn is_any_stream_capturing_or_pending(&self) -> bool {
+    pub fn is_any_stream_capturing_or_pending(&self) -> bool {
         let st = self.capture_cv.0.lock().unwrap_or_else(|e| e.into_inner());
         !st.capturing_streams.is_empty() || !st.capture_pending_streams.is_empty()
     }
@@ -1080,8 +1117,11 @@ impl GpuMemoryManager {
     }
 
     #[inline]
-    pub(crate) fn record_weight_hit(&self) {
+    pub(crate) fn record_weight_hit(&self, is_warm_reuse: bool) {
         self.hits.fetch_add(1, Ordering::Relaxed);
+        if is_warm_reuse {
+            self.warm_reuse_hits.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     #[inline]
@@ -1488,6 +1528,179 @@ impl GpuMemoryManager {
     /// Clear any previously declared upcoming region order hint.
     pub fn clear_upcoming_region_order(&self) {
         self.set_upcoming_region_order(&[]);
+    }
+
+    /// Partition an ordered block sequence `regions` into a permanently resident
+    /// [`PinClass::LoopPrefix`] prefix (`0..K`) and ring-streamed [`PinClass::StreamTail`] tail
+    /// (`K..N`) against `budget_bytes` (reserving 1 streaming slot when `total > budget_bytes`).
+    ///
+    /// - If `sum(regions) <= budget_bytes`, ALL regions `0..N` are classified `LoopPrefix`
+    ///   (`full_resident = true`, `streamed_count = 0`).
+    /// - Otherwise, pins the maximum prefix `0..K` such that
+    ///   `sum(0..K) + max(K..N) <= budget_bytes`, classifying `K..N` as `StreamTail`.
+    /// - Persists directly on the [`WeightRegion`]s (independent of whether a [`LoopPlan`] is
+    ///   currently armed) so Belady-optimal prefix retention survives warmup, CUDA Graph capture,
+    ///   and warm Request #2 after downstream VAE decode.
+    pub fn pin_loop_prefix(&self, regions: &[RegionId], budget_bytes: usize) -> PrefixPinSummary {
+        self.pin_loop_prefix_with_stream_slots(regions, budget_bytes, 1)
+    }
+
+    /// Same as [`Self::pin_loop_prefix`], reserving `stream_slots` concurrent streaming window
+    /// slots (`>= 1`, e.g. `2` for double-buffered async prefetch) whenever the full sequence
+    /// exceeds `budget_bytes`.
+    pub fn pin_loop_prefix_with_stream_slots(
+        &self,
+        regions: &[RegionId],
+        budget_bytes: usize,
+        stream_slots: usize,
+    ) -> PrefixPinSummary {
+        let resolved: Vec<Arc<WeightRegion>> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut seen = HashSet::with_capacity(regions.len());
+            let mut out = Vec::with_capacity(regions.len());
+            for &id in regions {
+                if seen.insert(id)
+                    && let Some(reg) = st.regions.get(&id).and_then(Weak::upgrade)
+                {
+                    out.push(reg);
+                }
+            }
+            out
+        };
+        let group_id = next_id();
+        self.apply_loop_prefix_inner(group_id, &resolved, budget_bytes, stream_slots, true)
+    }
+
+    /// Convenience variant of [`Self::pin_loop_prefix`] deriving `budget_bytes` automatically from
+    /// this manager's current `usable_capacity_bytes() - reserve_activation_bytes`.
+    pub fn pin_loop_prefix_auto(
+        &self,
+        regions: &[RegionId],
+        reserve_activation_bytes: usize,
+    ) -> PrefixPinSummary {
+        let budget = self
+            .usable_capacity_bytes()
+            .saturating_sub(reserve_activation_bytes);
+        self.pin_loop_prefix(regions, budget)
+    }
+
+    /// Compute live weight budget available for automatic `LoopPlan` prefix partitioning:
+    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_or_prefix_weights`.
+    pub(crate) fn auto_prefix_weight_budget_for(&self, phase_regions: &[Arc<WeightRegion>]) -> usize {
+        let phase_ids: HashSet<RegionId> = phase_regions.iter().map(|r| r.id()).collect();
+        let other_protected_bytes: usize = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.regions
+                .values()
+                .filter_map(Weak::upgrade)
+                .filter(|r| {
+                    !phase_ids.contains(&r.id())
+                        && r.holds_contents()
+                        && (r.is_high() || r.pin_class() == PinClass::LoopPrefix)
+                })
+                .map(|r| r.rounded_bytes())
+                .fold(0usize, usize::saturating_add)
+        };
+        let scratch = self.scratch_mapped_bytes.load(Ordering::Acquire);
+        let persistent = self.persistent_mapped_bytes.load(Ordering::Acquire);
+        self.usable_capacity_bytes()
+            .saturating_sub(scratch)
+            .saturating_sub(persistent)
+            .saturating_sub(other_protected_bytes)
+    }
+
+    pub(crate) fn apply_loop_prefix_auto(
+        &self,
+        group_id: u64,
+        regions: &[Arc<WeightRegion>],
+        budget_bytes: usize,
+        stream_slots: usize,
+    ) -> PrefixPinSummary {
+        self.apply_loop_prefix_inner(group_id, regions, budget_bytes, stream_slots, false)
+    }
+
+    fn apply_loop_prefix_inner(
+        &self,
+        group_id: u64,
+        regions: &[Arc<WeightRegion>],
+        budget_bytes: usize,
+        stream_slots: usize,
+        explicit: bool,
+    ) -> PrefixPinSummary {
+        let n = regions.len();
+        if n == 0 {
+            return PrefixPinSummary::default();
+        }
+        let sizes: Vec<usize> = regions.iter().map(|r| r.rounded_bytes()).collect();
+        let total_bytes = sizes.iter().copied().fold(0usize, usize::saturating_add);
+
+        let (pinned_count, prefix_pinned_bytes, tail_streamed_bytes, reserved_window, full_resident) =
+            if total_bytes <= budget_bytes {
+                (n, total_bytes, 0usize, 0usize, true)
+            } else {
+                let slots = stream_slots.max(1);
+                // Precompute suffix maximum block size (`suffix_max[k] = max_{j >= k} sizes[j]`).
+                let mut suffix_max = vec![0usize; n + 1];
+                for i in (0..n).rev() {
+                    suffix_max[i] = suffix_max[i + 1].max(sizes[i]);
+                }
+                // Find maximum prefix `k < n` where `prefix_sum + slots * suffix_max[k] <= budget_bytes`.
+                let mut prefix_sum = 0usize;
+                let mut best_k = 0usize;
+                let mut best_prefix_bytes = 0usize;
+                let mut best_window = suffix_max[0].saturating_mul(slots);
+                for k in 0..n {
+                    let window = suffix_max[k].saturating_mul(slots);
+                    if prefix_sum.saturating_add(window) <= budget_bytes {
+                        best_k = k;
+                        best_prefix_bytes = prefix_sum;
+                        best_window = window;
+                    } else {
+                        break;
+                    }
+                    prefix_sum = prefix_sum.saturating_add(sizes[k]);
+                }
+                (
+                    best_k,
+                    best_prefix_bytes,
+                    total_bytes.saturating_sub(best_prefix_bytes),
+                    best_window,
+                    false,
+                )
+            };
+
+        for (idx, reg) in regions.iter().enumerate() {
+            let class = if idx < pinned_count {
+                PinClass::LoopPrefix
+            } else {
+                PinClass::StreamTail
+            };
+            if explicit {
+                reg.set_pin_class(class);
+                reg.set_loop_order(Some(LoopOrderTag {
+                    group_id,
+                    index: idx,
+                    total: n,
+                }));
+            } else {
+                reg.set_pin_class_auto(class);
+                reg.set_loop_order_if_unset(LoopOrderTag {
+                    group_id,
+                    index: idx,
+                    total: n,
+                });
+            }
+        }
+
+        PrefixPinSummary {
+            total_regions: n,
+            pinned_count,
+            streamed_count: n.saturating_sub(pinned_count),
+            prefix_pinned_bytes,
+            tail_streamed_bytes,
+            reserved_stream_window_bytes: reserved_window,
+            full_resident,
+        }
     }
 
     /// Measured usable VRAM capacity available for VMM slabs on this GPU:
@@ -2080,6 +2293,25 @@ impl GpuMemoryManager {
         protect: ReclaimProtect,
         stream: Option<u64>,
     ) -> Result<VramReservation<'_>> {
+        self.reserve_vram_with_reclaim_on_stream_for_region(bytes, protect, stream, None)
+    }
+
+    /// Region-aware variant of [`Self::reserve_vram_with_reclaim_on_stream`]:
+    /// 1. Attempts the zero-syscall fast path (`try_reserve_vram_no_reclaim_on_stream`).
+    /// 2. If fast-path admission fails with `Error::Exhausted`, FIRST refreshes the live device
+    ///    ceiling (`refresh_device_ceiling`) and retries once BEFORE running `reclaim()` so freed
+    ///    non-varena allocations (e.g. an unloaded `cozy-llama` sidecar or cuDNN/DeviceBuf
+    ///    ephemera that previously latched `unaccounted_external_bytes`) NEVER trigger unnecessary
+    ///    evictions when physical VRAM is free!
+    /// 3. Passes `requestor` into the 4-rung `reclaim()` ladder so `StreamTail` refills evict
+    ///    sibling `StreamTail` victims in ring order without touching same-group `LoopPrefix`!
+    pub(crate) fn reserve_vram_with_reclaim_on_stream_for_region(
+        &self,
+        bytes: usize,
+        protect: ReclaimProtect,
+        stream: Option<u64>,
+        requestor: Option<ReclaimRequestor>,
+    ) -> Result<VramReservation<'_>> {
         self.check_not_poisoned()?;
         if self.is_capturing_for_stream_opt(stream) {
             return Err(Error::CaptureMap {
@@ -2113,13 +2345,24 @@ impl GpuMemoryManager {
             }
         };
         const MAX_RECLAIM_PASSES: usize = 4;
-        let mut resident_before = self.tracked_resident_bytes();
-        let mut usable_before = self.usable_capacity_bytes();
         let mut last_err = match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
             Ok(res) => return Ok(res),
-            Err(err) if err.is_oom() || err.is_foreign_pressure() => err,
+            Err(err) if err.is_oom() => {
+                // Refresh live `unaccounted_external_bytes` strictly outside `reserve_lock`
+                // BEFORE evicting anything: recovers VRAM freed by external sidecars/caches
+                // with zero unnecessary weight evictions!
+                self.refresh_device_ceiling();
+                match self.try_reserve_vram_no_reclaim_on_stream(bytes, stream) {
+                    Ok(res) => return Ok(res),
+                    Err(err2) if err2.is_oom() || err2.is_foreign_pressure() => err2,
+                    Err(err2) => return Err(err2),
+                }
+            }
+            Err(err) if err.is_foreign_pressure() => err,
             Err(err) => return Err(err),
         };
+        let mut resident_before = self.tracked_resident_bytes();
+        let mut usable_before = self.usable_capacity_bytes();
         let mut foreign_reclaim_passes = 0usize;
         for _ in 0..MAX_RECLAIM_PASSES {
             if last_err.is_foreign_pressure() {
@@ -2131,7 +2374,9 @@ impl GpuMemoryManager {
             let resident_peak = resident_before.max(self.tracked_resident_bytes());
             let usable_floor = usable_before.min(self.usable_capacity_bytes());
             let shortfall = shortfall_for(&last_err);
-            let rep = self.reclaim_on_stream_opt(shortfall, protect, stream)?;
+            let rep = self.reclaim_on_stream_opt_with_requestor(
+                shortfall, protect, stream, requestor,
+            )?;
             let resident_after = self.tracked_resident_bytes();
             let usable_after = self.usable_capacity_bytes();
             let made_progress = rep.reclaimed_bytes > 0
@@ -2276,6 +2521,16 @@ impl GpuMemoryManager {
         protect: ReclaimProtect,
         stream: Option<u64>,
     ) -> Result<ReclaimReport> {
+        self.reclaim_on_stream_opt_with_requestor(target_bytes, protect, stream, None)
+    }
+
+    pub(crate) fn reclaim_on_stream_opt_with_requestor(
+        &self,
+        target_bytes: usize,
+        protect: ReclaimProtect,
+        stream: Option<u64>,
+        requestor: Option<ReclaimRequestor>,
+    ) -> Result<ReclaimReport> {
         self.check_not_poisoned()?;
         if self.is_capturing_for_stream_opt(stream) {
             return Err(Error::CaptureMap {
@@ -2312,16 +2567,19 @@ impl GpuMemoryManager {
         }
 
         // ------------------------------------------------------------------
-        // Rung 2 (ColdWeights, zero GPU sync):
-        //   - evict unpinned already-idle cold WeightRegions ordered furthest-ahead-in-queue
-        //     first (`upcoming_region_positions` / Belady `LoopPlan`, fallback LRU)
-        //   - skips NCCL-registered & pending-fence regions
-        //   - off-lock capture_before_evict into host RAM
-        //   - keeps live scratch, idle scratch, LoRA cache & cuDNN plans intact!
+        // Rung 2 (ColdWeights — persistent PinClass + Belady ring eviction):
+        //   - Pass 1 (zero sync): evict unpinned idle regions in strict tier order:
+        //       Evictable (unscheduled -> upcoming) -> StreamTail (ring/Belady/MRU) ->
+        //       active LoopPlan Evictable -> cross-model LoopPrefix (NEVER same-group LoopPrefix!)
+        //   - Pass 2 (StreamTail fence-pacing BEFORE Rung 3!): if still short and an unpinned
+        //       StreamTail victim has a pending consumer fence (fast CUDA Graph replay racing
+        //       ahead of GPU execution), sync ONLY that single StreamTail victim's event off-lock
+        //       and evict it — avoiding Rung 3 scratch/WarmCache graph invalidations and keeping
+        //       LoopPrefix (0..K) 100% resident!
         // ------------------------------------------------------------------
         report.rung_reached = 2;
         let rem2 = target_bytes.saturating_sub(report.reclaimed_bytes);
-        let (r2_bytes, evicted2) = self.run_rung2_cold_weights(rem2)?;
+        let (r2_bytes, evicted2) = self.run_rung2_cold_weights(rem2, requestor)?;
         report.rung2_bytes = r2_bytes;
         report.evicted_regions = report.evicted_regions.saturating_add(evicted2);
         report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(r2_bytes);
@@ -2357,6 +2615,7 @@ impl GpuMemoryManager {
         // Rung 4 (FenceWaitAndRetry — last resort, NEVER `ctx_synchronize()`):
         //   - sync ONLY individual pending fences of reclaimable PersistentPool slabs &
         //     candidate WeightRegions strictly OFF-LOCK (propagating fence errors -> quarantine!)
+        //   - allows last-resort emergency eviction of same-group LoopPrefix only if all else failed
         //   - invoke HookPriority::LastResort hooks strictly OFF-LOCK
         // ------------------------------------------------------------------
         report.rung_reached = 4;
@@ -2365,6 +2624,7 @@ impl GpuMemoryManager {
             rem4,
             protect,
             &excluded_streams,
+            requestor,
         )?;
         report.rung4_bytes = r4_bytes;
         report.evicted_regions = report.evicted_regions.saturating_add(evicted4);
@@ -2424,50 +2684,84 @@ impl GpuMemoryManager {
 
         if freed < target_bytes {
             let rem = target_bytes.saturating_sub(freed);
-            freed =
-                freed.saturating_add(self.run_hooks_off_lock(HookPriority::ZeroCost, rem, protect));
+            let hook_freed = self.run_hooks_off_lock(HookPriority::ZeroCost, rem, protect);
+            freed = freed.saturating_add(hook_freed);
+            if hook_freed > 0 {
+                self.refresh_device_ceiling();
+            }
         }
         Ok(freed)
     }
 
-    fn run_rung2_cold_weights(&self, target_bytes: usize) -> Result<(usize, usize)> {
+    fn evict_weight_victim(&self, region: &Arc<WeightRegion>) -> usize {
+        // Off-lock D2H capture into host RAM if `evict_capture_needed` is set.
+        if region.evict_capture_needed() {
+            let Some(temp_pin) = region.try_pin_for_evict_capture() else {
+                return 0;
+            };
+            let cap_res = region.source.capture_before_evict(&temp_pin);
+            drop(temp_pin);
+            match cap_res {
+                Ok(()) => {
+                    region.set_evict_capture_needed(false);
+                }
+                Err(_) => {
+                    // Preserve `evict_capture_needed` and keep resident; try next victim.
+                    return 0;
+                }
+            }
+        }
+        region.unmap_if_unpinned_and_clear()
+    }
+
+    fn run_rung2_cold_weights(
+        &self,
+        target_bytes: usize,
+        requestor: Option<ReclaimRequestor>,
+    ) -> Result<(usize, usize)> {
         let mut freed = 0usize;
         let mut evicted = 0usize;
         let mut skipped: BTreeSet<u64> = BTreeSet::new();
 
+        // Pass 1 (zero GPU sync): evict already-idle cold weights in strict 5-tier priority
+        // order (Evictable -> StreamTail -> active LoopPlan Evictable -> cross-model LoopPrefix),
+        // NEVER evicting same-group `LoopPrefix` blocks!
         while freed < target_bytes {
-            // Pick ONE already-idle unpinned cold weight victim (zero fence wait in Rung 2!).
-            let victim = self.pick_next_weight_victim(&skipped, false);
+            let victim = self.pick_next_weight_victim(&skipped, false, false, requestor, false);
             let Some(region) = victim else {
                 break;
             };
             skipped.insert(region.id());
 
-            // Off-lock D2H capture into host RAM if evict_capture_needed is set!
-            if region.evict_capture_needed() {
-                let Some(temp_pin) = region.try_pin_for_evict_capture() else {
-                    continue;
-                };
-                let cap_res = region.source.capture_before_evict(&temp_pin);
-                drop(temp_pin);
-                match cap_res {
-                    Ok(()) => {
-                        region.set_evict_capture_needed(false);
-                    }
-                    Err(_) => {
-                        // Preserve evict_capture_needed and keep resident; try next victim.
-                        continue;
-                    }
-                }
-            }
-
-            let released = region.unmap_if_unpinned_and_clear();
+            let released = self.evict_weight_victim(&region);
             if released > 0 {
                 freed = freed.saturating_add(released);
                 evicted += 1;
                 self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
+
+        // Pass 2 (StreamTail fence pacing BEFORE Rung 3): when rapid CUDA Graph replay races
+        // ahead of GPU execution so all `StreamTail` candidates still have pending consumer
+        // events, sync ONLY the furthest `StreamTail` victim's individual event off-lock and
+        // evict it rather than escalating into Rung 3 (which would trim ScratchArenas / fire
+        // WarmCache hooks and invalidate captured CUDA Graphs!).
+        while freed < target_bytes {
+            let victim = self.pick_next_weight_victim(&skipped, true, true, requestor, false);
+            let Some(region) = victim else {
+                break;
+            };
+            skipped.insert(region.id());
+
+            region.sync_pending_fences_off_lock()?;
+            let released = self.evict_weight_victim(&region);
+            if released > 0 {
+                freed = freed.saturating_add(released);
+                evicted += 1;
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
         Ok((freed, evicted))
     }
 
@@ -2527,6 +2821,9 @@ impl GpuMemoryManager {
             let rem = target_bytes.saturating_sub(freed);
             let hook_freed = self.run_hooks_off_lock(HookPriority::WarmCache, rem, protect);
             freed = freed.saturating_add(hook_freed);
+            if hook_freed > 0 {
+                self.refresh_device_ceiling();
+            }
 
             // Step C: non-blocking poll of any stream-fenced PersistentPool frees released by
             // WarmCache hooks (e.g. cuDNN scratch) so already-completed slabs unmap immediately
@@ -2552,6 +2849,7 @@ impl GpuMemoryManager {
         target_bytes: usize,
         protect: ReclaimProtect,
         excluded_streams: &HashSet<u64>,
+        requestor: Option<ReclaimRequestor>,
     ) -> Result<(usize, usize)> {
         let mut freed = 0usize;
         let mut evicted = 0usize;
@@ -2608,10 +2906,11 @@ impl GpuMemoryManager {
         }
 
         // Step C: if still short, sync ONLY individual pending fences of candidate unpinned
-        // WeightRegions (furthest-ahead / Belady / LRU order) and evict until satisfied.
+        // WeightRegions (5-tier priority; allows last-resort emergency eviction of same-group
+        // `LoopPrefix` only after all Evictable, StreamTail, and Rung-3 ephemera were exhausted).
         let mut skipped: BTreeSet<u64> = BTreeSet::new();
         while freed < target_bytes {
-            let victim = self.pick_next_weight_victim(&skipped, true);
+            let victim = self.pick_next_weight_victim(&skipped, true, false, requestor, true);
             let Some(region) = victim else {
                 break;
             };
@@ -2620,19 +2919,7 @@ impl GpuMemoryManager {
             // Sync ONLY this victim's pending fences strictly off-lock (`var-045`/`var-048`).
             region.sync_pending_fences_off_lock()?;
 
-            if region.evict_capture_needed() {
-                let Some(temp_pin) = region.try_pin_for_evict_capture() else {
-                    continue;
-                };
-                let cap_res = region.source.capture_before_evict(&temp_pin);
-                drop(temp_pin);
-                match cap_res {
-                    Ok(()) => region.set_evict_capture_needed(false),
-                    Err(_) => continue,
-                }
-            }
-
-            let released = region.unmap_if_unpinned_and_clear();
+            let released = self.evict_weight_victim(&region);
             if released > 0 {
                 freed = freed.saturating_add(released);
                 evicted += 1;
@@ -2666,23 +2953,40 @@ impl GpuMemoryManager {
         Ok((freed, evicted))
     }
 
-    /// Pick the single lowest-value evictable `WeightRegion` candidate:
-    /// - Skips `Pinned`, `Unmapped`, `filling`, `quarantined`, and NCCL-registered regions (`var-047`).
-    /// - When `allow_pending_fences == false` (Rung 2), skips regions with pending fences (zero sync).
-    /// - Eviction priority order (evicted FIRST -> LAST):
-    ///   1. Outside BOTH active `LoopPlan` and `upcoming_region_positions` (unscheduled) -> LRU
-    ///   2. In `upcoming_region_positions` (outside active `LoopPlan`) -> **furthest-ahead-in-queue first**
-    ///      (largest queue index first!)
-    ///   3. Inside active `LoopPlan` -> **furthest cyclic Belady distance first**
-    ///   Within each tier, normal priority beats `high_priority`, tie-broken by oldest `last_used_seq`.
+    /// Pick the single lowest-value evictable `WeightRegion` candidate using persistent
+    /// [`PinClass`] residency tiers so Belady-optimal prefix retention and tail ring eviction
+    /// hold even when no [`LoopPlan`] is actively armed:
+    /// - Skips `Pinned`, `Unmapped`, `filling`, `evicting`, `quarantined`, NCCL-registered
+    ///   regions (`var-047`), thread-local protected regions, and `requestor.region_id`.
+    /// - When `allow_pending_fences == false` (Rung 2 Pass 1), skips regions with pending fences.
+    /// - When `stream_tail_only == true` (Rung 2 Pass 2), selects ONLY `PinClass::StreamTail`.
+    /// - Eviction tier order (evicted FIRST -> LAST):
+    ///   0. Unscheduled `PinClass::Evictable` (outside active `LoopPlan` and
+    ///      `upcoming_region_positions`) -> normal before `high_priority`, oldest LRU first.
+    ///   1. Scheduled `PinClass::Evictable` in `upcoming_region_positions` -> furthest-ahead in
+    ///      queue first (largest index), tie-broken by oldest LRU.
+    ///   2. `PinClass::StreamTail` -> furthest cyclic Belady distance (from active `LoopPlan`,
+    ///      `requestor.loop_index`, or persistent `last_group_cursor`), fallback **MRU** (largest
+    ///      `last_used_seq` first — mathematically Belady-optimal on cyclic scans!).
+    ///   3. Active `LoopPlan` unclassified `PinClass::Evictable` -> furthest cyclic Belady
+    ///      distance first, tie-broken by oldest LRU.
+    ///   4. `PinClass::LoopPrefix` -> **IMMUNE** to intra-run eviction from a sibling
+    ///      `StreamTail` / same-group requestor unless `allow_same_group_prefix == true` (Rung 4
+    ///      last-resort emergency!). Cross-model switches and explicit `reclaim()` evict other
+    ///      groups' `LoopPrefix` back-to-front (highest `loop_index` first so `0, 1, 2...` stay
+    ///      resident longest).
     fn pick_next_weight_victim(
         &self,
         skipped: &BTreeSet<u64>,
         allow_pending_fences: bool,
+        stream_tail_only: bool,
+        requestor: Option<ReclaimRequestor>,
+        allow_same_group_prefix: bool,
     ) -> Option<Arc<WeightRegion>> {
-        let (plan_info, upcoming_positions, candidates): (
+        let (plan_info, upcoming_positions, group_cursors, candidates): (
             Option<(Arc<LoopPlan>, usize, usize)>,
             HashMap<RegionId, usize>,
+            HashMap<u64, usize>,
             Vec<Arc<WeightRegion>>,
         ) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -2691,6 +2995,7 @@ impl GpuMemoryManager {
                 .as_ref()
                 .and_then(|ap| ap.plan.upgrade().map(|p| (p, ap.phase_idx, ap.cursor)));
             let upcoming = st.upcoming_region_positions.clone();
+            let cursors = st.last_group_cursor.clone();
             let mut regs = Vec::new();
             st.regions.retain(|&id, w| match w.upgrade() {
                 Some(r) => {
@@ -2701,25 +3006,52 @@ impl GpuMemoryManager {
                 }
                 None => false,
             });
-            (plan_info, upcoming, regs)
+            (plan_info, upcoming, cursors, regs)
+        };
+
+        let cyclic_dist_from_order = |order: LoopOrderTag| -> Option<usize> {
+            if order.total == 0 {
+                return None;
+            }
+            let cur = requestor
+                .filter(|req| req.loop_group_id == Some(order.group_id))
+                .and_then(|req| req.loop_index)
+                .or_else(|| group_cursors.get(&order.group_id).copied())?;
+            let dist = if order.index > cur {
+                order.index - cur
+            } else {
+                order.total - cur + order.index
+            };
+            Some(dist)
         };
 
         let mut best_unscheduled: Option<(bool, u64, Arc<WeightRegion>)> = None;
         let mut best_upcoming: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
+        // (has_cyclic_dist, dist, lru_mru, reg)
+        let mut best_stream_tail: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
         let mut best_in_plan: Option<(bool, usize, u64, Arc<WeightRegion>)> = None;
+        // (same_group, high, loop_index_or_dist, lru, reg)
+        let mut best_loop_prefix: Option<(bool, bool, usize, u64, Arc<WeightRegion>)> = None;
 
         for reg in candidates {
+            if requestor.is_some_and(|req| req.region_id == reg.id()) {
+                continue;
+            }
             if reg.is_nccl_registered() || is_region_protected(reg.id()) {
                 continue;
             }
-            let (eligible, lru) = {
+            let pin_class = reg.pin_class();
+            if stream_tail_only && pin_class != PinClass::StreamTail {
+                continue;
+            }
+            let (eligible, lru, loop_order) = {
                 let inner = reg.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let basic = inner.state == RegionState::Mapped
                     && inner.pin_count == 0
                     && !inner.filling
                     && !inner.evicting
                     && !inner.quarantined;
-                (basic, inner.last_used_seq)
+                (basic, inner.last_used_seq, inner.loop_order)
             };
             if !eligible {
                 continue;
@@ -2728,42 +3060,105 @@ impl GpuMemoryManager {
                 continue;
             }
             let high = reg.is_high();
-            if let Some((ref plan, phase_idx, cursor)) = plan_info
-                && let Some(dist) = plan.cyclic_distance(phase_idx, cursor, reg.id())
-            {
-                let better = match &best_in_plan {
-                    None => true,
-                    Some((best_high, best_dist, best_lru, _)) => {
-                        (!high && *best_high)
-                            || (high == *best_high
-                                && (dist > *best_dist || (dist == *best_dist && lru < *best_lru)))
+
+            match pin_class {
+                PinClass::StreamTail => {
+                    let dist_opt = plan_info
+                        .as_ref()
+                        .and_then(|(plan, phase_idx, cursor)| {
+                            plan.cyclic_distance(*phase_idx, *cursor, reg.id())
+                        })
+                        .or_else(|| loop_order.and_then(&cyclic_dist_from_order));
+                    let (has_dist, dist) = match dist_opt {
+                        Some(d) => (true, d),
+                        None => (false, 0),
+                    };
+                    // Evict furthest cyclic next-use first; tie-break (or fallback without order)
+                    // by MRU (`lru > best_lru`), which is Belady-optimal on cyclic scans!
+                    let better = match &best_stream_tail {
+                        None => true,
+                        Some((best_has, best_dist, best_lru, _)) => {
+                            (has_dist && !*best_has)
+                                || (has_dist == *best_has
+                                    && (dist > *best_dist
+                                        || (dist == *best_dist && lru > *best_lru)))
+                        }
+                    };
+                    if better {
+                        best_stream_tail = Some((has_dist, dist, lru, reg));
                     }
-                };
-                if better {
-                    best_in_plan = Some((high, dist, lru, reg));
                 }
-            } else if let Some(&queue_pos) = upcoming_positions.get(&reg.id()) {
-                let better = match &best_upcoming {
-                    None => true,
-                    Some((best_high, best_pos, best_lru, _)) => {
-                        (!high && *best_high)
-                            || (high == *best_high
-                                && (queue_pos > *best_pos
-                                    || (queue_pos == *best_pos && lru < *best_lru)))
+                PinClass::LoopPrefix => {
+                    let same_group = requestor.is_some_and(|req| {
+                        let same_explicit_group = req.loop_group_id.is_some()
+                            && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
+                        let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
+                            && req.loop_group_id.is_none()
+                            && loop_order.is_none();
+                        same_explicit_group || manual_tail_vs_prefix
+                    });
+                    if same_group && !allow_same_group_prefix {
+                        continue;
                     }
-                };
-                if better {
-                    best_upcoming = Some((high, queue_pos, lru, reg));
+                    // Evict other groups first, then normal before `high_priority`, then highest
+                    // prefix index (back of prefix first so blocks `0, 1, 2...` survive longest!),
+                    // tie-broken by oldest LRU.
+                    let pref_idx = loop_order.map_or(0, |o| o.index);
+                    let better = match &best_loop_prefix {
+                        None => true,
+                        Some((best_same, best_high, best_idx, best_lru, _)) => {
+                            (!same_group && *best_same)
+                                || (same_group == *best_same
+                                    && ((!high && *best_high)
+                                        || (high == *best_high
+                                            && (pref_idx > *best_idx
+                                                || (pref_idx == *best_idx && lru < *best_lru)))))
+                        }
+                    };
+                    if better {
+                        best_loop_prefix = Some((same_group, high, pref_idx, lru, reg));
+                    }
                 }
-            } else {
-                let better = match &best_unscheduled {
-                    None => true,
-                    Some((best_high, best_lru, _)) => {
-                        (!high && *best_high) || (high == *best_high && lru < *best_lru)
+                PinClass::Evictable => {
+                    if let Some((ref plan, phase_idx, cursor)) = plan_info
+                        && let Some(dist) = plan.cyclic_distance(phase_idx, cursor, reg.id())
+                    {
+                        let better = match &best_in_plan {
+                            None => true,
+                            Some((best_high, best_dist, best_lru, _)) => {
+                                (!high && *best_high)
+                                    || (high == *best_high
+                                        && (dist > *best_dist
+                                            || (dist == *best_dist && lru < *best_lru)))
+                            }
+                        };
+                        if better {
+                            best_in_plan = Some((high, dist, lru, reg));
+                        }
+                    } else if let Some(&queue_pos) = upcoming_positions.get(&reg.id()) {
+                        let better = match &best_upcoming {
+                            None => true,
+                            Some((best_high, best_pos, best_lru, _)) => {
+                                (!high && *best_high)
+                                    || (high == *best_high
+                                        && (queue_pos > *best_pos
+                                            || (queue_pos == *best_pos && lru < *best_lru)))
+                            }
+                        };
+                        if better {
+                            best_upcoming = Some((high, queue_pos, lru, reg));
+                        }
+                    } else {
+                        let better = match &best_unscheduled {
+                            None => true,
+                            Some((best_high, best_lru, _)) => {
+                                (!high && *best_high) || (high == *best_high && lru < *best_lru)
+                            }
+                        };
+                        if better {
+                            best_unscheduled = Some((high, lru, reg));
+                        }
                     }
-                };
-                if better {
-                    best_unscheduled = Some((high, lru, reg));
                 }
             }
         }
@@ -2772,8 +3167,12 @@ impl GpuMemoryManager {
             Some(reg)
         } else if let Some((_, _, _, reg)) = best_upcoming {
             Some(reg)
+        } else if let Some((_, _, _, reg)) = best_stream_tail {
+            Some(reg)
+        } else if let Some((_, _, _, reg)) = best_in_plan {
+            Some(reg)
         } else {
-            best_in_plan.map(|(_, _, _, reg)| reg)
+            best_loop_prefix.map(|(_, _, _, _, reg)| reg)
         }
     }
 
@@ -2943,11 +3342,16 @@ impl GpuMemoryManager {
     }
 
     pub(crate) fn notify_region_used(&self, region: &Arc<WeightRegion>) -> Result<()> {
-        if self.is_any_stream_capturing_or_pending() {
-            return Ok(());
-        }
+        let loop_order = region.loop_order();
+        let capturing = self.is_any_stream_capturing_or_pending();
         let upcoming = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(order) = loop_order {
+                st.last_group_cursor.insert(order.group_id, order.index);
+            }
+            if capturing {
+                return Ok(());
+            }
             let Some(ref mut ap) = st.active_plan else {
                 return Ok(());
             };
@@ -2990,10 +3394,22 @@ impl GpuMemoryManager {
         };
         let mut reserved_bytes = 0usize;
         let mut pinned_bytes = 0usize;
+        let mut prefix_pinned_bytes = 0usize;
+        let mut tail_streamed_bytes = 0usize;
         for r in &live_regions {
-            reserved_bytes = reserved_bytes.saturating_add(r.rounded_bytes());
+            let rb = r.rounded_bytes();
+            reserved_bytes = reserved_bytes.saturating_add(rb);
             if r.state() == RegionState::Pinned || r.is_nccl_registered() {
-                pinned_bytes = pinned_bytes.saturating_add(r.rounded_bytes());
+                pinned_bytes = pinned_bytes.saturating_add(rb);
+            }
+            match r.pin_class() {
+                PinClass::LoopPrefix => {
+                    prefix_pinned_bytes = prefix_pinned_bytes.saturating_add(rb);
+                }
+                PinClass::StreamTail => {
+                    tail_streamed_bytes = tail_streamed_bytes.saturating_add(rb);
+                }
+                PinClass::Evictable => {}
             }
         }
         let weight_resident = self.weight_resident_bytes.load(Ordering::Acquire);
@@ -3020,10 +3436,13 @@ impl GpuMemoryManager {
             free_bytes: free,
             reserved_bytes,
             pinned_bytes,
+            prefix_pinned_bytes,
+            tail_streamed_bytes,
             regions: live_regions.len(),
             fills: self.fills.load(Ordering::Relaxed),
             filled_bytes: self.filled_bytes.load(Ordering::Relaxed),
             hits: self.hits.load(Ordering::Relaxed),
+            warm_reuse_hits: self.warm_reuse_hits.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
             reclaimed_bytes: self.reclaimed_bytes.load(Ordering::Relaxed),
             poisoned: self.poisoned.load(Ordering::Acquire),

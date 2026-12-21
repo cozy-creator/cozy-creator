@@ -3,7 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use strassen::{QuantLane, SmArch};
-use strassen::{DenoiseGeometry, DitArchitecture};
+use strassen::DitArchitecture;
 use strassen::adapter::QuantPolicy;
 use strassen::ctx::StepCtx;
 use strassen::tensor::{DType, Tensor};
@@ -292,28 +292,6 @@ fn wan_834_and_flash_200_manifests_biject_100_percent_against_relayvsr_headers()
         FlashVsrConfig::from_component(&flash_comp).unwrap(),
         FlashVsrConfig::canonical()
     );
-
-    // 4. Block graph spec & activation bytes smoke check.
-    let geom = DenoiseGeometry::image(1920, 1080);
-    let spec0 = model.block_graph_spec(0, &geom, QuantLane::Bf16);
-    assert_eq!(spec0.name, "blocks.0");
-    assert!(!spec0.ops.is_empty());
-    let tape = <crate::RelayVsrPlugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-        &crate::RelayVsrPlugin::new(),
-        SmArch::Sm89,
-        1,
-        0,
-        &geom,
-        &strassen_model::WeightSlots::new(),
-    )
-    .expect("relayvsr dry-run tape");
-    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
-    assert!(act_bytes >= 64 * 1024 * 1024);
 }
 
 #[test]

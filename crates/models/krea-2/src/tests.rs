@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use strassen::Error;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
+use strassen::models::{BlockGroupKind, DitArchitecture};
 use strassen::tensor::{DType, StorageRef};
 use strassen::weights::WeightLoader;
 use strassen::{QuantLane, SmArch};
@@ -165,7 +165,6 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     assert_eq!(inferred.family(), "krea2");
     assert_eq!(inferred.variant_name(), "krea-2-raw");
     assert_eq!(inferred.component_name(), "transformer");
-    assert_eq!(inferred.class_names(), &["Krea2Transformer2DModel"]);
     assert_eq!(inferred.config.dim, 6144);
     assert_eq!(inferred.config.num_heads, 48);
     assert_eq!(inferred.config.num_kv_heads, 12);
@@ -175,28 +174,6 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     assert_eq!(inferred.config.axes_dims_rope, [32, 48, 48]);
     assert_eq!(inferred.config.text_num_layers, 12);
     assert_eq!(inferred.config.text_dim, 2560);
-
-    let geom = DenoiseGeometry::image_1024();
-    let spec = inferred.block_graph_spec(0, &geom, QuantLane::Int8ConvRot);
-    assert_eq!(spec.block_index, 0);
-    assert_eq!(spec.name, "transformer_blocks.0");
-    assert!(spec.region_bytes > 0);
-    let tape = <crate::Krea2Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-        &crate::Krea2Plugin::new(),
-        SmArch::Sm89,
-        1,
-        0,
-        &geom,
-        &strassen_model::WeightSlots::new(),
-    )
-    .expect("krea2 dry-run tape");
-    let act_bytes = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
-    assert!(act_bytes > 0);
     assert!(inferred.pinned_bf16_bytes() > 0);
 
     // Non-Krea component must not match `looks_like_krea2_component`.

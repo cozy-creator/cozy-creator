@@ -122,16 +122,15 @@ pub use plugin::{
     LTX25_GEMMA_MAX_TOKENS, LTX25_GEMMA_NUM_LAYERS, LTX25_IC_LORA_META_RESOURCE_KEY,
     LTX25_NON_IC_LORAS_RESOURCE_KEY, Ltx25GenerateInputs, Ltx25GenerateInputsFields, Ltx25Plugin,
     Ltx25RedoMode, Ltx25RetakeInputs, Ltx25RetakeInputsFields, Ltx25Session,
-    build_ltx25_dry_run_tape, build_ltx25_graph_key, compose_lora_sets, decode_ltx25_audio_input,
+    build_ltx25_graph_key, compose_lora_sets, decode_ltx25_audio_input,
     is_ic_lora_adapter, is_ltx25_detailing_slot, left_pad_ltx25_hidden_states,
     ltx25_text_encode_request, resolve_ltx25_padded_seq_len,
 };
 
 use serde::{Deserialize, Serialize};
 use strassen::diffusion::rational_time_shift;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use tensorfs::format::Component;
 
@@ -1081,10 +1080,6 @@ impl Ltx25Model {
         "transformer"
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["LTX2VideoTransformer3DModel"]
-    }
-
     pub fn expected_tensors(&self) -> Vec<Ltx25ExpectedTensor> {
         self.manifest()
             .to_expected_tensors()
@@ -1112,71 +1107,12 @@ impl DitArchitecture for Ltx25Model {
         Ltx25Model::component_name(self)
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        Ltx25Model::class_names(self)
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(&self, block_index: usize, geom: &DenoiseGeometry, lane: QuantLane) -> BlockGraphSpec {
-        let pf = Ltx25LatentGrid::snap_frames_up(geom.frames.max(1));
-        let lf = ((pf - 1) / LTX25_VAE_TEMPORAL_STRIDE + 1) as usize;
-        let lh = (geom.height / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
-        let lw = (geom.width / LTX25_VAE_SPATIAL_STRIDE).max(1) as usize;
-        let video_tokens = lf * lh * lw;
-        let audio_tokens = audio_latent_frame_count(pf, LTX25_FPS);
-        let vd = self.config.video_dim() as usize;
-        let ad = self.config.audio_dim() as usize;
-        let (v_ff, a_ff) = (self.config.video_ff_dim() as usize, self.config.audio_ff_dim() as usize);
-        let (vh, vhd) = (self.config.num_attention_heads as usize, self.config.attention_head_dim as usize);
-        let (ah, ahd) = (self.config.audio_num_attention_heads as usize, self.config.audio_attention_head_dim as usize);
-        let p = format!("transformer_blocks.{block_index}");
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize| {
-            let key = format!("{p}.{suf}");
-            let eff = ltx25_tensor_lane(lane, &key);
-            BlockKernelOp::Linear { label: label.into(), weight_key: key, in_features: inf, out_features: outf, lane: eff }
-        };
-        BlockGraphSpec {
-            block_index,
-            name: p.clone(),
-            region_bytes: 0,
-            estimated_ms: 9.0,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm { label: "video_rms_adaln_attn1".into(), hidden_dim: vd, fused_with_quant: fused },
-                lin("video_attn1_q", "attn1.to_q.weight", vd, vd),
-                lin("video_attn1_k", "attn1.to_k.weight", vd, vd),
-                lin("video_attn1_v", "attn1.to_v.weight", vd, vd),
-                BlockKernelOp::QkRmsNormRope { label: "video_attn1_qk_rms_split_rope".into(), heads: vh, head_dim: vhd, interleaved: false },
-                BlockKernelOp::Attention { label: "video_self_attn".into(), heads: vh, head_dim: vhd, seq_len: video_tokens },
-                lin("video_attn1_out", "attn1.to_out.0.weight", vd, vd),
-                BlockKernelOp::ModulatedNorm { label: "audio_rms_adaln_attn1".into(), hidden_dim: ad, fused_with_quant: fused },
-                lin("audio_attn1_q", "audio_attn1.to_q.weight", ad, ad),
-                lin("audio_attn1_k", "audio_attn1.to_k.weight", ad, ad),
-                lin("audio_attn1_v", "audio_attn1.to_v.weight", ad, ad),
-                BlockKernelOp::QkRmsNormRope { label: "audio_attn1_qk_rms_split_rope".into(), heads: ah, head_dim: ahd, interleaved: false },
-                BlockKernelOp::Attention { label: "audio_self_attn".into(), heads: ah, head_dim: ahd, seq_len: audio_tokens },
-                lin("audio_attn1_out", "audio_attn1.to_out.0.weight", ad, ad),
-                lin("video_attn2_q", "attn2.to_q.weight", vd, vd),
-                lin("video_attn2_out", "attn2.to_out.0.weight", vd, vd),
-                lin("audio_attn2_q", "audio_attn2.to_q.weight", ad, ad),
-                lin("audio_attn2_out", "audio_attn2.to_out.0.weight", ad, ad),
-                lin("a2v_q", "audio_to_video_attn.to_q.weight", vd, ad),
-                lin("a2v_out", "audio_to_video_attn.to_out.0.weight", ad, vd),
-                lin("v2a_q", "video_to_audio_attn.to_q.weight", ad, ad),
-                lin("v2a_out", "video_to_audio_attn.to_out.0.weight", ad, ad),
-                lin("video_ff_in", "ff.net.0.proj.weight", vd, v_ff),
-                lin("video_ff_out", "ff.net.2.weight", v_ff, vd),
-                lin("audio_ff_in", "audio_ff.net.0.proj.weight", ad, a_ff),
-                lin("audio_ff_out", "audio_ff.net.2.weight", a_ff, ad),
-            ],
-        }
     }
 }
 

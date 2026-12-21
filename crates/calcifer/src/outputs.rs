@@ -2093,7 +2093,7 @@ mod security_tests {
         let area = view.join(".vault-machine");
         let objects_dir = area.join("objects");
         std::fs::create_dir_all(&objects_dir).unwrap();
-        let store = tensorfs::store::Store::open(&objects_dir).unwrap();
+        let store = tensorfs::store::Store::shared(&objects_dir).unwrap();
 
         // 1. Single-object resume from `.vault-machine/objects` with an existing `.part` + `.part.held`
         // prefix (left intact across a vault lock without `drop_partials`, `cl-1374` §6).

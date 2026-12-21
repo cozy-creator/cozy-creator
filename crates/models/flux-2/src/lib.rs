@@ -11,9 +11,9 @@
 #![deny(clippy::rest_pat_in_fully_bound_structs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
 
+pub mod embed;
 pub mod plugin;
 pub mod reference;
-pub mod runner;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -34,11 +34,8 @@ use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
 use strassen::ctx::StepCtx;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::nn::{
     self, AttnSpec, Attention, GateMode, LayerNorm, Linear, LinearPrologue, RMSNorm, RopeTable,
 };
@@ -136,15 +133,6 @@ pub struct Flux2BlockGroup {
     pub name: String,
     pub kind: Flux2BlockGroupKind,
     pub tensor_keys: Vec<String>,
-}
-
-/// Per-block kernel capture plan produced by [`Flux2Model::block_kernel_plan`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Flux2BlockPlan {
-    pub block_index: usize,
-    pub name: String,
-    pub estimated_ms: f64,
-    pub ops: Vec<BlockKernelOp>,
 }
 
 /// FLUX.2 model checkpoint variant.
@@ -1476,44 +1464,6 @@ impl Flux2Transformer {
         })
     }
 
-    /// Execute one real values-free FLUX.2 forward step on `Engine::dry_run` (`cr-415`).
-    pub fn dry_run_step(
-        cfg: &Flux2Config,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        loader: &WeightLoader,
-    ) -> strassen::Result<()> {
-        let img_tokens = geom.latent_tokens(FLUX2_PATCH_PX).max(1);
-        let ref_tokens = geom.reference_tokens as usize;
-        let txt_tokens = (geom.text_tokens as usize).max(1);
-        let rope = RopeTable::from_1d(
-            ctx,
-            txt_tokens + img_tokens + ref_tokens,
-            cfg.attention_head_dim as usize,
-            2000.0,
-            nn::RopeLayout::Interleaved,
-        )?;
-        let mut state = Flux2StepState::allocate_with_references(
-            ctx,
-            cfg,
-            img_tokens,
-            ref_tokens,
-            txt_tokens,
-            rope,
-        )?;
-        let mut dit = Self::load(cfg.clone(), loader)?;
-        dit.forward_velocity(
-            ctx,
-            &mut state,
-            None,
-            0.5,
-            cfg.guidance_embeds.then_some(4.0),
-            false,
-            0,
-            4,
-        )
-    }
-
     /// Execute one DiT forward pass predicting the target velocity into `state.pred_out`
     /// (`[:, :target_img_tokens]` sliced from `[txt_tokens; target_img_tokens; ref_0; ...; ref_{k-1}]`),
     /// leaving `state.latent_x` and `state.ref_latents` strictly untouched.
@@ -1559,10 +1509,10 @@ impl Flux2Transformer {
         ctx.begin_step();
 
         // 1. Pinned shared prefix: time/guidance embedders, shared AdaLN modulations, input projs.
-        let t_bytes = runner::timestep_sinusoidal_bf16(timestep, td);
+        let t_bytes = embed::timestep_sinusoidal_bf16(timestep, td);
         ctx.upload_bf16_into(&mut state.t_sin, &t_bytes)?;
         if let (Some(g), Some(g_sin)) = (guidance, state.g_sin.as_mut()) {
-            let g_bytes = runner::timestep_sinusoidal_bf16(g, td);
+            let g_bytes = embed::timestep_sinusoidal_bf16(g, td);
             ctx.upload_bf16_into(g_sin, &g_bytes)?;
         }
 
@@ -1832,10 +1782,10 @@ impl Flux2Transformer {
         ctx.begin_step();
 
         // 1. Pinned shared prefix: time/guidance embedders, shared AdaLN modulations, input projs.
-        let t_bytes = runner::timestep_sinusoidal_bf16(timestep, td);
+        let t_bytes = embed::timestep_sinusoidal_bf16(timestep, td);
         ctx.upload_bf16_into(&mut t_sin, &t_bytes)?;
         if let (Some(g), Some(g_slot)) = (guidance, g_sin.as_mut()) {
-            let g_bytes = runner::timestep_sinusoidal_bf16(g, td);
+            let g_bytes = embed::timestep_sinusoidal_bf16(g, td);
             ctx.upload_bf16_into(g_slot, &g_bytes)?;
         }
 
@@ -2120,10 +2070,6 @@ impl Flux2Model {
         "transformer"
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["Flux2Transformer2DModel"]
-    }
-
     /// Single-source-of-truth manifest derived directly from [`Flux2Transformer::load`].
     pub fn weight_manifest(&self) -> WeightManifest {
         let loader = WeightLoader::manifest();
@@ -2161,111 +2107,6 @@ impl Flux2Model {
             })
             .collect()
     }
-
-    /// Build the ordered kernel capture specification for streamed block `block_index`.
-    pub fn block_kernel_plan(
-        &self,
-        block_index: usize,
-        seq_len: usize,
-        lane: QuantLane,
-    ) -> Flux2BlockPlan {
-        let (d, ff) = (self.config.hidden_dim() as usize, self.config.ff_inner_dim() as usize);
-        let (heads, head_dim) = (
-            self.config.num_attention_heads as usize,
-            self.config.attention_head_dim as usize,
-        );
-        let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let lin = |label: &str, key: String, i: usize, o: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            lane: flux2_tensor_lane(lane, &key),
-            weight_key: key,
-            in_features: i,
-            out_features: o,
-        };
-        let norm = |label: &str| BlockKernelOp::ModulatedNorm {
-            label: label.into(),
-            hidden_dim: d,
-            fused_with_quant: fused_quant,
-        };
-
-        if block_index < self.config.num_layers {
-            let p = format!("transformer_blocks.{block_index}");
-            Flux2BlockPlan {
-                block_index,
-                name: p.clone(),
-                estimated_ms: 8.5,
-                ops: vec![
-                    norm("img_adaln_attn"),
-                    lin("img_q", format!("{p}.attn.to_q.weight"), d, d),
-                    lin("img_k", format!("{p}.attn.to_k.weight"), d, d),
-                    lin("img_v", format!("{p}.attn.to_v.weight"), d, d),
-                    norm("txt_adaln_attn"),
-                    lin("txt_q", format!("{p}.attn.add_q_proj.weight"), d, d),
-                    lin("txt_k", format!("{p}.attn.add_k_proj.weight"), d, d),
-                    lin("txt_v", format!("{p}.attn.add_v_proj.weight"), d, d),
-                    BlockKernelOp::QkRmsNormRope {
-                        label: "joint_qk_rms_rope".into(),
-                        heads,
-                        head_dim,
-                        interleaved: true,
-                    },
-                    BlockKernelOp::Attention {
-                        label: "joint_attn".into(),
-                        heads,
-                        head_dim,
-                        seq_len,
-                    },
-                    lin("img_out", format!("{p}.attn.to_out.0.weight"), d, d),
-                    lin("txt_out", format!("{p}.attn.to_add_out.weight"), d, d),
-                    norm("img_adaln_mlp"),
-                    lin("img_ff_in", format!("{p}.ff.linear_in.weight"), d, 2 * ff),
-                    BlockKernelOp::GatedMlpResidual {
-                        label: "img_swiglu".into(),
-                        hidden_dim: d,
-                        ff_dim: ff,
-                    },
-                    lin("img_ff_out", format!("{p}.ff.linear_out.weight"), ff, d),
-                    norm("txt_adaln_mlp"),
-                    lin("txt_ff_in", format!("{p}.ff_context.linear_in.weight"), d, 2 * ff),
-                    BlockKernelOp::GatedMlpResidual {
-                        label: "txt_swiglu".into(),
-                        hidden_dim: d,
-                        ff_dim: ff,
-                    },
-                    lin("txt_ff_out", format!("{p}.ff_context.linear_out.weight"), ff, d),
-                ],
-            }
-        } else {
-            let p = format!("single_transformer_blocks.{}", block_index - self.config.num_layers);
-            Flux2BlockPlan {
-                block_index,
-                name: p.clone(),
-                estimated_ms: 5.0,
-                ops: vec![
-                    norm("single_adaln"),
-                    lin("single_qkv_mlp", format!("{p}.attn.to_qkv_mlp_proj.weight"), d, 3 * d + 2 * ff),
-                    BlockKernelOp::QkRmsNormRope {
-                        label: "single_qk_rms_rope".into(),
-                        heads,
-                        head_dim,
-                        interleaved: true,
-                    },
-                    BlockKernelOp::Attention {
-                        label: "single_attn".into(),
-                        heads,
-                        head_dim,
-                        seq_len,
-                    },
-                    BlockKernelOp::GatedMlpResidual {
-                        label: "single_swiglu".into(),
-                        hidden_dim: d,
-                        ff_dim: ff,
-                    },
-                    lin("single_out", format!("{p}.attn.to_out.weight"), d + ff, d),
-                ],
-            }
-        }
-    }
 }
 
 impl DitArchitecture for Flux2Model {
@@ -2281,36 +2122,12 @@ impl DitArchitecture for Flux2Model {
         Flux2Model::component_name(self)
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        Flux2Model::class_names(self)
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let plan = self.block_kernel_plan(
-            block_index,
-            geom.total_sequence_tokens(FLUX2_PATCH_PX),
-            lane,
-        );
-        BlockGraphSpec {
-            block_index: plan.block_index,
-            name: plan.name,
-            region_bytes: 0,
-            estimated_ms: plan.estimated_ms,
-            ops: plan.ops,
-        }
     }
 }
 
@@ -2774,6 +2591,38 @@ mod tests {
                 entry.quantizable,
                 "FLUX.2 {key} must accept quantized checkpoints (e.g. flux-2-dev@0.1.0 Int8ConvRot)"
             );
+        }
+    }
+
+    #[test]
+    fn synthetic_bf16_weights_pack_all_variants_cleanly() {
+        use strassen::weights::CheckpointResolver;
+        for (config, expected_blocks, expected_tensors) in [
+            (Flux2Config::klein_4b(), 25, 9 + 5 * 16 + 20 * 4),
+            (Flux2Config::klein_9b(), 32, 9 + 8 * 16 + 24 * 4),
+            (Flux2Config::dev(), 56, 331),
+        ] {
+            let weights = CheckpointResolver::synthetic_bf16(&Flux2Model::new(config)).unwrap();
+            assert_eq!(weights.blocks.len(), expected_blocks);
+            assert_eq!(weights.total_tensors, expected_tensors);
+            assert_eq!(weights.pinned.aligned_bytes % 256, 0);
+            for b in &weights.blocks {
+                assert_eq!(b.aligned_bytes % 256, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn synthetic_int8_convrot_cuts_stored_weight_bytes_by_nearly_half() {
+        use strassen::weights::CheckpointResolver;
+        let model = Flux2Model::klein_4b();
+        let bf16 = CheckpointResolver::synthetic_bf16(&model).unwrap();
+        let int8 = CheckpointResolver::synthetic_int8_convrot(&model).unwrap();
+        assert_eq!(int8.blocks.len(), 25);
+        assert_eq!(int8.dominant_lane, strassen::QuantLane::Int8ConvRot);
+        assert!(int8.total_stored_bytes * 2 < bf16.total_stored_bytes * 11 / 10);
+        for b in &int8.blocks {
+            assert_eq!(b.aligned_bytes % 256, 0);
         }
     }
 }
