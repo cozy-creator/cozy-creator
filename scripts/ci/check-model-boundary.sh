@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Model-Crate Boundary Ratcheting CI Guard (HANDOFF.md §4 & BOUNDARY-FOR-GEMINI.md).
+# Model-Crate Boundary Ratcheting CI Guard (HANDOFF.md §4, BOUNDARY-FOR-GEMINI.md, GEMINI-NEXT-2.md §3.6).
 #
 # Owner decision (2026-12-20): "all model-specific expert-knowledge needs to live in the
 # model-crate, while all general purpose knowledge lives in the strassen-dev-core (platform).
@@ -10,9 +10,14 @@
 # crate, and have strassen-dev-api supply all the plumbing that gets re-used"
 #
 # Pure bash + grep + POSIX/mawk-compatible awk — ZERO Python!
-# Scans every crate under crates/models/*/src/**/*.rs (comments stripped) for 10 banned
-# platform-plumbing categories and compares per-(crate, category) counts against the
-# checked-in ratcheting baseline (scripts/ci/model-boundary-baseline.tsv).
+# Scans every crate under crates/models/*/src/**/*.rs (comments stripped) for 11 banned
+# platform-plumbing categories and compares per-(crate, category) counts against:
+#   1. The checked-in ratcheting baseline (scripts/ci/model-boundary-baseline.tsv), failing
+#      on BOTH regressions (live > baseline) AND unlowered drops (live < baseline, forcing
+#      `--update-baseline` so every reduction is permanently ratcheted down).
+#   2. On PRs (when GITHUB_BASE_REF is set or --base-ref <ref> is supplied), the authoritative
+#      baseline on origin/$GITHUB_BASE_REF, refusing any PR where either the live count OR
+#      the PR's checked-in baseline exceeds the base ref's baseline.
 set -euo pipefail
 export LC_ALL=C
 
@@ -21,14 +26,23 @@ REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 MODE="check"
 MODELS_DIR="${REPO_ROOT}/crates/models"
 BASELINE_FILE="${REPO_ROOT}/scripts/ci/model-boundary-baseline.tsv"
+BASE_REF=""
+NO_BASE_REF="0"
 SELF_TEST_TMP=""
+REF_BASELINE_TMP=""
+RESOLVED_BASE_FILE=""
+RESOLVED_BASE_LABEL=""
 
-cleanup_self_test() { [[ -n "$SELF_TEST_TMP" && -d "$SELF_TEST_TMP" ]] && rm -rf -- "$SELF_TEST_TMP"; }
+cleanup_tmps() {
+  if [[ -n "$REF_BASELINE_TMP" && -f "$REF_BASELINE_TMP" ]]; then rm -f -- "$REF_BASELINE_TMP"; fi
+  if [[ -n "$SELF_TEST_TMP" && -d "$SELF_TEST_TMP" ]]; then rm -rf -- "$SELF_TEST_TMP"; fi
+}
+trap cleanup_tmps EXIT
 
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  scripts/ci/check-model-boundary.sh [--check] [--models-dir DIR] [--baseline FILE]
+  scripts/ci/check-model-boundary.sh [--check] [--models-dir DIR] [--baseline FILE] [--base-ref REF | --no-base-ref]
   scripts/ci/check-model-boundary.sh --update-baseline [--models-dir DIR] [--baseline FILE]
   scripts/ci/check-model-boundary.sh --self-test
 EOF
@@ -41,21 +55,132 @@ while [[ $# -gt 0 ]]; do
     --self-test) MODE="self-test"; shift ;;
     --models-dir) [[ $# -ge 2 ]] || { echo "ERROR: --models-dir requires a path" >&2; exit 2; }; MODELS_DIR="$2"; shift 2 ;;
     --baseline) [[ $# -ge 2 ]] || { echo "ERROR: --baseline requires a path" >&2; exit 2; }; BASELINE_FILE="$2"; shift 2 ;;
+    --base-ref) [[ $# -ge 2 ]] || { echo "ERROR: --base-ref requires a git ref" >&2; exit 2; }; BASE_REF="$2"; NO_BASE_REF="0"; shift 2 ;;
+    --no-base-ref) BASE_REF=""; NO_BASE_REF="1"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "ERROR: unknown argument: $1" >&2; usage; exit 2 ;;
   esac
 done
 
 # Prefilter every line with block-comment delimiters (/* or */) or any trigger token for the
-# 10 banned categories; mathematically equivalent to full-file scanning at ~10x speed.
-PREFILTER_REGEX='(/\*|\*/|vram_budget|chunked|StepGraph|GraphKey|geometry_hash|block_graph_spec|resolve_lane|from_table_for_lane|prepare_int8_input|dry_run_step|is_dry_run|deactivate_vmm_plans|deactivate_plan|resume_plan|run_vae_with_oom_retry|reclaim|trim_|evict_|feature|std::env)'
+# 11 banned categories; mathematically equivalent to full-file scanning at ~10x speed.
+PREFILTER_REGEX='(/\*|\*/|vram_budget|chunked|StepGraph|GraphKey|geometry_hash|block_graph_spec|resolve_lane|from_table_for_lane|prepare_int8_input|dry_run_step|is_dry_run|deactivate_vmm_plans|deactivate_plan|resume_plan|run_vae_with_oom_retry|reclaim|trim_|evict_|release_ephemeral_buffers|release_idle_run_leases|release_cudnn_scratch|release_weight_group|feature|std::env)'
+
+resolve_base_baseline() {
+  local baseline_file="$1" explicit_base_ref="$2" no_base_ref="$3"
+  RESOLVED_BASE_FILE=""
+  RESOLVED_BASE_LABEL=""
+
+  if [[ "$no_base_ref" == "1" ]]; then
+    return 0
+  fi
+
+  local requested_ref="" is_explicit="0"
+  if [[ -n "$explicit_base_ref" ]]; then
+    requested_ref="$explicit_base_ref"
+    is_explicit="1"
+  elif [[ -n "${GITHUB_BASE_REF:-}" ]]; then
+    requested_ref="$GITHUB_BASE_REF"
+    is_explicit="0"
+  else
+    return 0
+  fi
+
+  local base_dir abs_base_dir abs_baseline git_root rel_baseline
+  base_dir="$(dirname "$baseline_file")"
+  abs_base_dir="$(cd "$base_dir" && pwd -P)"
+  abs_baseline="${abs_base_dir}/$(basename "$baseline_file")"
+
+  git_root="$(git -C "$abs_base_dir" rev-parse --show-toplevel 2>/dev/null || true)"
+  if [[ -z "$git_root" ]]; then
+    if [[ "$is_explicit" == "1" ]]; then
+      echo "ERROR: --base-ref '${requested_ref}' requested, but '${baseline_file}' is not inside a git repository" >&2
+      return 1
+    fi
+    return 0
+  fi
+  git_root="$(cd "$git_root" && pwd -P)"
+  if [[ "$abs_baseline" != "${git_root}/"* ]]; then
+    if [[ "$is_explicit" == "1" ]]; then
+      echo "ERROR: baseline '${abs_baseline}' is not under git root '${git_root}'" >&2
+      return 1
+    fi
+    return 0
+  fi
+  rel_baseline="${abs_baseline#"${git_root}/"}"
+
+  local commit_ref="" display_ref="" fetch_err=""
+  if [[ "$is_explicit" == "1" ]]; then
+    if git -C "$git_root" rev-parse --verify --quiet "${requested_ref}^{commit}" >/dev/null 2>&1; then
+      commit_ref="$requested_ref"
+      display_ref="$requested_ref"
+    elif git -C "$git_root" rev-parse --verify --quiet "refs/remotes/origin/${requested_ref}^{commit}" >/dev/null 2>&1; then
+      commit_ref="refs/remotes/origin/${requested_ref}"
+      display_ref="origin/${requested_ref}"
+    else
+      if git -C "$git_root" remote get-url origin >/dev/null 2>&1; then
+        fetch_err="$(git -C "$git_root" fetch --no-tags --depth=1 origin \
+          "+refs/heads/${requested_ref}:refs/remotes/origin/${requested_ref}" 2>&1 || true)"
+      fi
+      if git -C "$git_root" rev-parse --verify --quiet "refs/remotes/origin/${requested_ref}^{commit}" >/dev/null 2>&1; then
+        commit_ref="refs/remotes/origin/${requested_ref}"
+        display_ref="origin/${requested_ref}"
+      else
+        echo "ERROR: --base-ref '${requested_ref}' could not be resolved as a git commit in '${git_root}'${fetch_err:+ ($fetch_err)}" >&2
+        return 1
+      fi
+    fi
+  else
+    # PR context (GITHUB_BASE_REF): compare against origin/$GITHUB_BASE_REF.
+    if ! git -C "$git_root" rev-parse --verify --quiet "refs/remotes/origin/${requested_ref}^{commit}" >/dev/null 2>&1; then
+      if git -C "$git_root" remote get-url origin >/dev/null 2>&1; then
+        if ! fetch_err="$(git -C "$git_root" fetch --no-tags --depth=1 origin \
+            "+refs/heads/${requested_ref}:refs/remotes/origin/${requested_ref}" 2>&1)"; then
+          fetch_err="$(git -C "$git_root" fetch --no-tags --depth=1 origin \
+            "+refs/heads/${requested_ref}:refs/remotes/origin/${requested_ref}" 2>&1 || true)"
+        fi
+      fi
+    fi
+    if git -C "$git_root" rev-parse --verify --quiet "refs/remotes/origin/${requested_ref}^{commit}" >/dev/null 2>&1; then
+      commit_ref="refs/remotes/origin/${requested_ref}"
+      display_ref="origin/${requested_ref}"
+    else
+      if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+        echo "ERROR: GITHUB_BASE_REF='${requested_ref}' is set in GitHub Actions, but origin/${requested_ref} could not be resolved or fetched${fetch_err:+ ($fetch_err)}" >&2
+        return 1
+      fi
+      echo "WARNING: GITHUB_BASE_REF='${requested_ref}' is set, but origin/${requested_ref} is unavailable locally; falling back to checked-in baseline." >&2
+      return 0
+    fi
+  fi
+
+  if ! git -C "$git_root" cat-file -e "${commit_ref}:${rel_baseline}" 2>/dev/null; then
+    echo "Note: ${display_ref}:${rel_baseline} does not exist (base ref predates baseline file); enforcing checked-in baseline." >&2
+    return 0
+  fi
+
+  if [[ -n "$REF_BASELINE_TMP" && -f "$REF_BASELINE_TMP" ]]; then
+    rm -f -- "$REF_BASELINE_TMP"
+  fi
+  REF_BASELINE_TMP="$(mktemp)"
+  git -C "$git_root" show "${commit_ref}:${rel_baseline}" >"$REF_BASELINE_TMP"
+  RESOLVED_BASE_FILE="$REF_BASELINE_TMP"
+  RESOLVED_BASE_LABEL="$display_ref"
+}
 
 run_guard() {
-  local mode="$1" models_dir="$2" baseline_file="$3"
+  local mode="$1" models_dir="$2" baseline_file="$3" explicit_base_ref="${4:-}" no_base_ref="${5:-0}"
   [[ -d "$models_dir" ]] || { echo "ERROR: models directory does not exist: $models_dir" >&2; return 1; }
   if [[ "$mode" == "check" && ! -f "$baseline_file" ]]; then
     echo "ERROR: baseline file missing: $baseline_file (run --update-baseline)" >&2
     return 1
+  fi
+
+  local ref_baseline_file="" ref_baseline_label=""
+  if [[ "$mode" == "check" ]]; then
+    resolve_base_baseline "$baseline_file" "$explicit_base_ref" "$no_base_ref"
+    ref_baseline_file="$RESOLVED_BASE_FILE"
+    ref_baseline_label="$RESOLVED_BASE_LABEL"
   fi
 
   local abs_models known_crates="" d f rel
@@ -74,8 +199,15 @@ run_guard() {
   done < <(find "$abs_models" -mindepth 3 -type f -name '*.rs' | sort)
 
   local -a awk_inputs=(-)
-  [[ "$mode" == "check" ]] && awk_inputs=("$baseline_file" -)
+  if [[ "$mode" == "check" ]]; then
+    if [[ -n "$ref_baseline_file" ]]; then
+      awk_inputs=("$ref_baseline_file" "$baseline_file" -)
+    else
+      awk_inputs=("$baseline_file" -)
+    fi
+  fi
 
+  local rc=0
   {
     if [[ "${#rs_files[@]}" -gt 0 ]]; then
       local grep_rc=0
@@ -89,6 +221,9 @@ run_guard() {
     -v mode="$mode" \
     -v models_prefix="${abs_models}/" \
     -v known_crates="$known_crates" \
+    -v pr_file="$baseline_file" \
+    -v ref_file="$ref_baseline_file" \
+    -v ref_label="$ref_baseline_label" \
     '
     function sort_arr(arr, n,    i, j, key) {
       for (i = 2; i <= n; i++) {
@@ -168,44 +303,80 @@ run_guard() {
       cats[8]  = "engine_reclaim_trim"; desc["engine_reclaim_trim"] = ".reclaim*( / .trim_*( / .evict_*("
       cats[9]  = "cfg_backend";         desc["cfg_backend"]         = "#[cfg(feature = \"cuda\" | \"metal\")]"
       cats[10] = "std_env";             desc["std_env"]             = "std::env"
-      n_cats = 10
+      cats[11] = "engine_release";      desc["engine_release"]      = ".release_ephemeral_buffers*( / .release_idle_run_leases( / .release_cudnn_scratch( / .release_weight_group*("
+      n_cats = 11
       for (i = 1; i <= n_cats; i++) expected_cat[cats[i]] = 1
-      base_header_seen = 0; parse_err = 0; prev_rel = ""; block_depth = 0
+      ref_header_seen = 0; pr_header_seen = 0; parse_err = 0; prev_rel = ""; block_depth = 0
     }
 
-    # Parse baseline TSV when reading the baseline file (FILENAME != "-").
-    FILENAME != "-" {
+    # Parse authoritative base-ref baseline TSV (origin/$GITHUB_BASE_REF or --base-ref).
+    ref_file != "" && FILENAME == ref_file {
       if ($0 ~ /^[ \t]*#/ || $0 ~ /^[ \t]*$/) next
-      if (!base_header_seen) {
-        base_header_seen = 1
-        if ($1 != "crate") { printf "ERROR: baseline header must start with \"crate\"\n" > "/dev/stderr"; parse_err = 1; exit 1 }
-        base_nf = NF
+      if (!ref_header_seen) {
+        ref_header_seen = 1
+        if ($1 != "crate") { printf "ERROR: base-ref (%s) baseline header must start with \"crate\"\n", ref_label > "/dev/stderr"; parse_err = 1; exit 1 }
+        ref_nf = NF
         for (i = 2; i <= NF; i++) {
-          if (!($i in expected_cat) || ($i in seen_hdr)) {
+          if (!($i in expected_cat)) {
+            printf "ERROR: base-ref (%s) baseline category \"%s\" is missing from check-model-boundary.sh (categories cannot be deleted or renamed)\n", ref_label, $i > "/dev/stderr"
+            parse_err = 1; exit 1
+          }
+          if ($i in seen_ref_hdr) {
+            printf "ERROR: duplicate base-ref (%s) baseline category: %s\n", ref_label, $i > "/dev/stderr"
+            parse_err = 1; exit 1
+          }
+          seen_ref_hdr[$i] = 1; in_ref_cat[$i] = 1; ref_col[i] = $i
+        }
+        next
+      }
+      if (NF != ref_nf || ($1 in ref_crate)) {
+        printf "ERROR: malformed or duplicate base-ref (%s) baseline row: %s\n", ref_label, $1 > "/dev/stderr"
+        parse_err = 1; exit 1
+      }
+      cr = $1; ref_crate[cr] = 1; all_crates[cr] = 1
+      for (i = 2; i <= NF; i++) {
+        if ($i !~ /^[0-9]+$/) {
+          printf "ERROR: non-integer base-ref (%s) baseline count for %s/%s: %s\n", ref_label, cr, ref_col[i], $i > "/dev/stderr"
+          parse_err = 1; exit 1
+        }
+        ref_base[cr, ref_col[i]] = $i + 0
+      }
+      next
+    }
+
+    # Parse checked-in PR / working-tree baseline TSV.
+    FILENAME == pr_file {
+      if ($0 ~ /^[ \t]*#/ || $0 ~ /^[ \t]*$/) next
+      if (!pr_header_seen) {
+        pr_header_seen = 1
+        if ($1 != "crate") { printf "ERROR: baseline header must start with \"crate\"\n" > "/dev/stderr"; parse_err = 1; exit 1 }
+        pr_nf = NF
+        for (i = 2; i <= NF; i++) {
+          if (!($i in expected_cat) || ($i in seen_pr_hdr)) {
             printf "ERROR: invalid or duplicate baseline category: %s\n", $i > "/dev/stderr"
             parse_err = 1; exit 1
           }
-          seen_hdr[$i] = 1; base_col[i] = $i
+          seen_pr_hdr[$i] = 1; pr_col[i] = $i
         }
         for (i = 1; i <= n_cats; i++) {
-          if (!(cats[i] in seen_hdr)) {
-            printf "ERROR: baseline header missing category: %s\n", cats[i] > "/dev/stderr"
+          if (!(cats[i] in seen_pr_hdr)) {
+            printf "ERROR: baseline header missing category: %s (run --update-baseline)\n", cats[i] > "/dev/stderr"
             parse_err = 1; exit 1
           }
         }
         next
       }
-      if (NF != base_nf || ($1 in base_crate)) {
+      if (NF != pr_nf || ($1 in pr_crate)) {
         printf "ERROR: malformed or duplicate baseline row: %s\n", $1 > "/dev/stderr"
         parse_err = 1; exit 1
       }
-      cr = $1; base_crate[cr] = 1; all_crates[cr] = 1
+      cr = $1; pr_crate[cr] = 1; all_crates[cr] = 1
       for (i = 2; i <= NF; i++) {
         if ($i !~ /^[0-9]+$/) {
-          printf "ERROR: non-integer baseline count for %s/%s: %s\n", cr, base_col[i], $i > "/dev/stderr"
+          printf "ERROR: non-integer baseline count for %s/%s: %s\n", cr, pr_col[i], $i > "/dev/stderr"
           parse_err = 1; exit 1
         }
-        base[cr, base_col[i]] = $i + 0
+        pr_base[cr, pr_col[i]] = $i + 0
       }
       next
     }
@@ -251,6 +422,8 @@ run_guard() {
         act[crate, "cfg_backend"] += count_raw(code, "feature[ \t]*=[ \t]*\"(cuda|metal)\"")
       if (index(code, "std::env") > 0)
         act[crate, "std_env"] += count_ident(code, "std::env")
+      if (code ~ /(\.|::)(release_ephemeral_buffers|release_idle_run_leases|release_cudnn_scratch|release_weight_group)/)
+        act[crate, "engine_release"] += count_raw(code, "(\\.|::)(release_ephemeral_buffers_reporting|release_ephemeral_buffers|release_idle_run_leases|release_cudnn_scratch|release_weight_group_if_token|release_weight_group)[ \t]*\\(")
     }
 
     END {
@@ -270,24 +443,51 @@ run_guard() {
         exit 0
       }
 
-      if (!base_header_seen) { printf "ERROR: baseline file has no header row\n" > "/dev/stderr"; exit 1 }
+      if (!pr_header_seen) { printf "ERROR: baseline file has no header row\n" > "/dev/stderr"; exit 1 }
+      has_ref = (ref_file != "")
+      if (has_ref && !ref_header_seen) { printf "ERROR: base-ref (%s) baseline file has no header row\n", ref_label > "/dev/stderr"; exit 1 }
+
       n_all = 0
       for (cr in all_crates) { n_all++; sorted_all[n_all] = cr }
       sort_arr(sorted_all, n_all)
 
-      regressions = 0; reductions = 0; grand_total = 0
+      tampers = 0; regressions = 0; unlowered = 0; stale_crates = 0; ratcheted = 0; grand_total = 0
       for (j = 1; j <= n_all; j++) {
-        cr = sorted_all[j]; is_new = !(cr in base_crate)
+        cr = sorted_all[j]
+        if ((cr in pr_crate) && !(cr in act_crate)) {
+          stale_crates++
+          stale_msg[stale_crates] = sprintf("  FAIL (stale crate): %s is listed in baseline but no longer exists under crates/models/", cr)
+        }
         for (i = 1; i <= n_cats; i++) {
-          cat = cats[i]; a = act[cr, cat] + 0; b = base[cr, cat] + 0
+          cat = cats[i]
+          a = act[cr, cat] + 0
+          p = pr_base[cr, cat] + 0
+          b = ref_base[cr, cat] + 0
           cat_total[cat] += a; grand_total += a
-          if (a > b) {
+          ref_enforced = (has_ref && (cat in in_ref_cat))
+
+          if (ref_enforced && p > b) {
+            tampers++
+            note = !(cr in ref_crate) ? ", new crate must start at 0" : ""
+            tamper_msg[tampers] = sprintf("  FAIL (baseline raise): %s  %s: PR baseline %d > %s baseline %d (+%d%s) [%s]", cr, cat, p, ref_label, b, p - b, note, desc[cat])
+          }
+
+          if (ref_enforced && a > b) {
             regressions++
-            note = is_new ? ", new crate must start at 0" : ""
-            reg_msg[regressions] = sprintf("  FAIL: %s  %s: %d > baseline %d (+%d%s) [%s]", cr, cat, a, b, a - b, note, desc[cat])
-          } else if (a < b) {
-            reductions++
-            red_msg[reductions] = sprintf("  %s  %s: %d < baseline %d (-%d)", cr, cat, a, b, b - a)
+            note = !(cr in ref_crate) ? ", new crate must start at 0" : ""
+            reg_msg[regressions] = sprintf("  FAIL (regression vs %s): %s  %s: live %d > %s baseline %d (+%d%s) [%s]", ref_label, cr, cat, a, ref_label, b, a - b, note, desc[cat])
+          } else if (a > p) {
+            regressions++
+            note = !(cr in pr_crate) ? ", new crate must start at 0" : ""
+            reg_msg[regressions] = sprintf("  FAIL (regression): %s  %s: live %d > baseline %d (+%d%s) [%s]", cr, cat, a, p, a - p, note, desc[cat])
+          }
+
+          if (a < p) {
+            unlowered++
+            unlow_msg[unlowered] = sprintf("  FAIL (unlowered drop): %s  %s: live %d < baseline %d (-%d)", cr, cat, a, p, p - a)
+          } else if (ref_enforced && a == p && a < b) {
+            ratcheted++
+            ratch_msg[ratcheted] = sprintf("  %s  %s: %d -> %d (-%d vs %s)", cr, cat, b, a, b - a, ref_label)
           }
         }
       }
@@ -295,22 +495,51 @@ run_guard() {
       summary = ""
       for (i = 1; i <= n_cats; i++) summary = summary (i > 1 ? " " : "") cats[i] "=" (cat_total[cats[i]] + 0)
 
-      if (regressions > 0) {
-        printf "ERROR: Model-crate boundary regression(s) detected (HANDOFF.md §4 / BOUNDARY-FOR-GEMINI.md):\n" > "/dev/stderr"
-        for (r = 1; r <= regressions; r++) printf "%s\n", reg_msg[r] > "/dev/stderr"
+      if (tampers > 0 || regressions > 0 || unlowered > 0 || stale_crates > 0) {
+        if (tampers > 0) {
+          printf "ERROR: PR baseline exceeds authoritative %s baseline (GEMINI-NEXT-2.md §3.6):\n", ref_label > "/dev/stderr"
+          for (r = 1; r <= tampers; r++) printf "%s\n", tamper_msg[r] > "/dev/stderr"
+          printf "Baselines may only stay equal or decrease; PRs may never raise their own limits.\n" > "/dev/stderr"
+        }
+        if (regressions > 0) {
+          printf "ERROR: Model-crate boundary regression(s) detected (HANDOFF.md §4 / BOUNDARY-FOR-GEMINI.md):\n" > "/dev/stderr"
+          for (r = 1; r <= regressions; r++) printf "%s\n", reg_msg[r] > "/dev/stderr"
+          printf "Platform plumbing belongs in strassen-dev-core / strassen-dev-api, not crates/models/*.\n" > "/dev/stderr"
+        }
+        if (unlowered > 0 || stale_crates > 0) {
+          printf "ERROR: Unlowered debt drop(s) detected — ratchet baseline down with `bash scripts/ci/check-model-boundary.sh --update-baseline`:\n" > "/dev/stderr"
+          for (r = 1; r <= stale_crates; r++) printf "%s\n", stale_msg[r] > "/dev/stderr"
+          for (r = 1; r <= unlowered; r++) printf "%s\n", unlow_msg[r] > "/dev/stderr"
+        }
         printf "Total remaining debt: %d (%s)\n", grand_total, summary > "/dev/stderr"
-        printf "Platform plumbing belongs in strassen-dev-core / strassen-dev-api, not crates/models/*.\n" > "/dev/stderr"
         exit 1
       }
 
-      printf "Model-crate boundary check OK (0 regressions; %d crates scanned)\n", n_scanned + 0
+      if (has_ref) {
+        new_cats = ""
+        for (i = 1; i <= n_cats; i++) {
+          if (!(cats[i] in in_ref_cat)) new_cats = new_cats (new_cats != "" ? ", " : "") cats[i]
+        }
+        printf "Model-crate boundary check OK (0 regressions, 0 unlowered drops; %d crates scanned; base-ref: %s)\n", n_scanned + 0, ref_label
+        if (new_cats != "") {
+          printf "Note: new category column(s) absent in %s (%s); enforced strictly against checked-in baseline.\n", ref_label, new_cats
+        }
+      } else {
+        printf "Model-crate boundary check OK (0 regressions, 0 unlowered drops; %d crates scanned)\n", n_scanned + 0
+      }
       printf "Total remaining debt: %d (%s)\n", grand_total, summary
-      if (reductions > 0) {
-        printf "Ratchetable debt reductions (lower baseline with `bash scripts/ci/check-model-boundary.sh --update-baseline`):\n"
-        for (r = 1; r <= reductions; r++) printf "%s\n", red_msg[r]
+      if (ratcheted > 0) {
+        printf "Ratcheted debt reductions vs %s:\n", ref_label
+        for (r = 1; r <= ratcheted; r++) printf "%s\n", ratch_msg[r]
       }
     }
-    ' "${awk_inputs[@]}"
+    ' "${awk_inputs[@]}" || rc=$?
+
+  if [[ -n "$REF_BASELINE_TMP" && -f "$REF_BASELINE_TMP" ]]; then
+    rm -f -- "$REF_BASELINE_TMP"
+    REF_BASELINE_TMP=""
+  fi
+  return "$rc"
 }
 
 write_baseline() {
@@ -323,6 +552,7 @@ write_baseline() {
 #
 # Scope: every crate under crates/models/*/src/**/*.rs (comments stripped).
 # Ratchet rule: counts may only stay equal or decrease toward 0; new crates start at 0.
+# Both regressions AND unlowered drops fail CI; PRs are checked against origin/$GITHUB_BASE_REF.
 # Regenerate after lowering debt: bash scripts/ci/check-model-boundary.sh --update-baseline
 EOF
   printf '%s\n' "$scanned" >>"$baseline_file"
@@ -330,7 +560,6 @@ EOF
 
 run_self_test() {
   SELF_TEST_TMP="$(mktemp -d)"
-  trap cleanup_self_test EXIT
   local models="$SELF_TEST_TMP/crates/models" baseline="$SELF_TEST_TMP/baseline.tsv" out rc
   mkdir -p "$models/alpha/src" "$models/beta/src"
 
@@ -346,29 +575,43 @@ pub fn f() {
     let _ = engine.reclaim_own_vmm_weights();
     #[cfg(feature = "cuda")]
     let _ = std::env::var("X");
+    engine.release_ephemeral_buffers();
 }
 EOF
   printf 'pub fn clean_forward() -> usize { 42 }\n' >"$models/beta/src/lib.rs"
 
-  # 1. Generate baseline and verify unchanged counts pass via CLI entrypoint.
-  "$SCRIPT_PATH" --update-baseline --models-dir "$models" --baseline "$baseline" >/dev/null
-  rc=0; out="$("$SCRIPT_PATH" --check --models-dir "$models" --baseline "$baseline" 2>&1)" || rc=$?
+  # 1. Generate baseline and verify unchanged counts pass via CLI entrypoint (isolated from caller PR env).
+  GITHUB_BASE_REF="" GITHUB_ACTIONS="" "$SCRIPT_PATH" --update-baseline --models-dir "$models" --baseline "$baseline" >/dev/null
+  rc=0; out="$(GITHUB_BASE_REF="" GITHUB_ACTIONS="" "$SCRIPT_PATH" --check --models-dir "$models" --baseline "$baseline" 2>&1)" || rc=$?
   [[ "$rc" -eq 0 ]] || { echo "SELF-TEST FAIL (unchanged): rc=$rc out=$out" >&2; return 1; }
 
   # 2. Single-line, multi-line, and nested comments must not trigger false positives.
   cat >>"$models/beta/src/lib.rs" <<'EOF'
-// vram_budget_bytes is_dry_run StepGraph std::env #[cfg(feature = "cuda")]
+// vram_budget_bytes is_dry_run StepGraph std::env #[cfg(feature = "cuda")] .release_ephemeral_buffers()
 /* nested /*
    chunked( resolve_lane deactivate_plan run_vae_with_oom_retry .reclaim(
+   .release_idle_run_leases() .release_cudnn_scratch() .release_weight_group("x")
    */
    vram_budget_bytes
 */
 EOF
-  rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
+  rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
   [[ "$rc" -eq 0 ]] || { echo "SELF-TEST FAIL (comments): rc=$rc out=$out" >&2; return 1; }
 
-  # 3. Adding 1 occurrence of ANY banned category fails (exit 1) naming exact crate & category.
-  local -a cat_names=(vram_budget chunked graph_capture quant_lane dry_run plan_lifecycle oom_retry engine_reclaim_trim cfg_backend std_env)
+  # 3. Adding 1 occurrence of ANY of the 11 banned categories fails (exit 1) naming exact crate & category.
+  local -a cat_names=(
+    vram_budget
+    chunked
+    graph_capture
+    quant_lane
+    dry_run
+    plan_lifecycle
+    oom_retry
+    engine_reclaim_trim
+    cfg_backend
+    std_env
+    engine_release
+  )
   local -a cat_snippets=(
     'let _ = engine.vram_budget_bytes();'
     'ctx.chunked(4, 2, |_, _| {});'
@@ -380,42 +623,127 @@ EOF
     'let _ = engine.trim_for_vae();'
     '#[cfg(feature = "metal")] fn m() {}'
     'let _ = std::env::temp_dir();'
+    'engine.release_ephemeral_buffers();'
   )
   local idx cat
   for idx in "${!cat_names[@]}"; do
     cat="${cat_names[$idx]}"
     printf 'pub fn extra() { %s }\n' "${cat_snippets[$idx]}" >"$models/beta/src/extra.rs"
-    rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
+    rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
     rm -f "$models/beta/src/extra.rs"
     if [[ "$rc" -ne 1 || "$out" != *"beta"* || "$out" != *"$cat"* ]]; then
       echo "SELF-TEST FAIL (category $cat): rc=$rc out=$out" >&2; return 1
     fi
   done
 
-  # 4. Brand-new crate passes when clean (0 counts) and fails when >0.
+  # 4. All 4 new release_* platform calls (plus variants) are individually caught under engine_release.
+  local -a release_snippets=(
+    'engine.release_ephemeral_buffers();'
+    'let _ = engine.release_ephemeral_buffers_reporting();'
+    'let _ = ctx.release_idle_run_leases();'
+    'let _ = engine.release_cudnn_scratch();'
+    'let _ = engine.release_weight_group("vae");'
+    'let _ = engine.release_weight_group_if_token("vae", 7);'
+  )
+  local snip
+  for snip in "${release_snippets[@]}"; do
+    printf 'pub fn rel() { %s }\n' "$snip" >"$models/beta/src/rel.rs"
+    rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
+    rm -f "$models/beta/src/rel.rs"
+    if [[ "$rc" -ne 1 || "$out" != *"beta"* || "$out" != *"engine_release"* ]]; then
+      echo "SELF-TEST FAIL (release pattern '$snip'): rc=$rc out=$out" >&2; return 1
+    fi
+  done
+
+  # 5. Brand-new crate passes when clean (0 counts) and fails when >0.
   mkdir -p "$models/gamma/src"
   printf 'pub fn pure() -> i32 { 1 }\n' >"$models/gamma/src/lib.rs"
-  rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
+  rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
   [[ "$rc" -eq 0 ]] || { echo "SELF-TEST FAIL (clean new crate): rc=$rc out=$out" >&2; return 1; }
   printf 'pub fn bad() { let _ = engine.with_vram_budget(1, 0); }\n' >"$models/gamma/src/lib.rs"
-  rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
+  rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
   [[ "$rc" -eq 1 && "$out" == *"gamma"* && "$out" == *"vram_budget"* ]] || { echo "SELF-TEST FAIL (dirty new crate): rc=$rc out=$out" >&2; return 1; }
   rm -rf "$models/gamma"
 
-  # 5. Reducing a count passes and reports the reduction; --update-baseline ratchets it cleanly.
+  # 6. Leaving an unlowered drop FAILS loudly with --update-baseline instruction; ratcheting it PASSES.
   grep -v 'vram_budget_bytes' "$models/alpha/src/lib.rs" >"$models/alpha/src/lib.rs.tmp"
   mv "$models/alpha/src/lib.rs.tmp" "$models/alpha/src/lib.rs"
-  rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
-  [[ "$rc" -eq 0 && "$out" == *"alpha"* && "$out" == *"vram_budget"* && "$out" == *"--update-baseline"* ]] || { echo "SELF-TEST FAIL (reduction): rc=$rc out=$out" >&2; return 1; }
+  rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
+  [[ "$rc" -eq 1 && "$out" == *"alpha"* && "$out" == *"vram_budget"* && "$out" == *"--update-baseline"* ]] || {
+    echo "SELF-TEST FAIL (unlowered drop must fail): rc=$rc out=$out" >&2; return 1
+  }
   write_baseline "$models" "$baseline"
-  rc=0; out="$(run_guard check "$models" "$baseline" 2>&1)" || rc=$?
-  [[ "$rc" -eq 0 && "$out" != *"Ratchetable debt reductions"* ]] || { echo "SELF-TEST FAIL (post-ratchet): rc=$rc out=$out" >&2; return 1; }
+  rc=0; out="$(run_guard check "$models" "$baseline" "" 1 2>&1)" || rc=$?
+  [[ "$rc" -eq 0 ]] || { echo "SELF-TEST FAIL (post-ratchet): rc=$rc out=$out" >&2; return 1; }
 
-  echo "check-model-boundary --self-test OK (all 10 categories + unchanged/comments/new-crate/reduction/ratchet verified)."
+  # 7. Base-ref enforcement via real git repo (both --base-ref and shallow-clone GITHUB_BASE_REF):
+  #    - PR raising BOTH live count and checked-in baseline MUST FAIL.
+  #    - PR raising ONLY checked-in baseline MUST FAIL.
+  #    - PR legitimately lowering count and ratcheting baseline MUST PASS.
+  local bare="$SELF_TEST_TMP/origin.git" repo="$SELF_TEST_TMP/repo" shallow="$SELF_TEST_TMP/shallow"
+  git init --bare -q "$bare"
+  git -c init.defaultBranch=rc/0.30.0 init -q "$repo"
+  git -C "$repo" remote add origin "file://$bare"
+  mkdir -p "$repo/crates/models/alpha/src" "$repo/scripts/ci"
+  cat >"$repo/crates/models/alpha/src/lib.rs" <<'EOF'
+pub fn f() {
+    let _ = engine.vram_budget_bytes();
+    engine.release_ephemeral_buffers();
+}
+EOF
+  write_baseline "$repo/crates/models" "$repo/scripts/ci/model-boundary-baseline.tsv"
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -q -m "base"
+  git -C "$repo" push -q origin rc/0.30.0
+  git -C "$repo" checkout -q -b pr-branch
+
+  # 7a. PR raises live count AND regenerates its own baseline to match: --base-ref catches BOTH!
+  printf 'pub fn more() { let _ = engine.release_cudnn_scratch(); }\n' >"$repo/crates/models/alpha/src/more.rs"
+  write_baseline "$repo/crates/models" "$repo/scripts/ci/model-boundary-baseline.tsv"
+  rc=0; out="$(GITHUB_BASE_REF="" GITHUB_ACTIONS="" "$SCRIPT_PATH" --check \
+    --models-dir "$repo/crates/models" \
+    --baseline "$repo/scripts/ci/model-boundary-baseline.tsv" \
+    --base-ref origin/rc/0.30.0 2>&1)" || rc=$?
+  [[ "$rc" -eq 1 && "$out" == *"baseline raise"* && "$out" == *"alpha"* && "$out" == *"engine_release"* ]] || {
+    echo "SELF-TEST FAIL (base-ref raise count+baseline): rc=$rc out=$out" >&2; return 1
+  }
+
+  # 7b. Shallow clone (simulating actions/checkout fetch-depth: 1) + GITHUB_BASE_REF auto-fetches origin/$GITHUB_BASE_REF!
+  git -C "$repo" add .
+  git -C "$repo" -c user.name=Test -c user.email=test@example.com -c commit.gpgsign=false commit -q -m "sneaky raise"
+  git -C "$repo" push -q origin pr-branch
+  git clone -q --depth=1 --branch pr-branch "file://$bare" "$shallow"
+  rc=0; out="$(GITHUB_BASE_REF="rc/0.30.0" GITHUB_ACTIONS="true" "$SCRIPT_PATH" --check \
+    --models-dir "$shallow/crates/models" \
+    --baseline "$shallow/scripts/ci/model-boundary-baseline.tsv" 2>&1)" || rc=$?
+  [[ "$rc" -eq 1 && "$out" == *"baseline raise"* && "$out" == *"origin/rc/0.30.0"* ]] || {
+    echo "SELF-TEST FAIL (shallow GITHUB_BASE_REF auto-fetch tamper catch): rc=$rc out=$out" >&2; return 1
+  }
+
+  # 7c. PR keeps live code unchanged but manually pads baseline upward: MUST FAIL.
+  rm -f "$repo/crates/models/alpha/src/more.rs"
+  rc=0; out="$(GITHUB_BASE_REF="rc/0.30.0" GITHUB_ACTIONS="true" "$SCRIPT_PATH" --check \
+    --models-dir "$repo/crates/models" \
+    --baseline "$repo/scripts/ci/model-boundary-baseline.tsv" 2>&1)" || rc=$?
+  [[ "$rc" -eq 1 && "$out" == *"baseline raise"* && "$out" == *"unlowered drop"* ]] || {
+    echo "SELF-TEST FAIL (manual baseline pad): rc=$rc out=$out" >&2; return 1
+  }
+
+  # 7d. PR legitimately removes a call and ratchets its baseline down: MUST PASS against base-ref!
+  printf 'pub fn f() { engine.release_ephemeral_buffers(); }\n' >"$repo/crates/models/alpha/src/lib.rs"
+  write_baseline "$repo/crates/models" "$repo/scripts/ci/model-boundary-baseline.tsv"
+  rc=0; out="$(GITHUB_BASE_REF="rc/0.30.0" GITHUB_ACTIONS="true" "$SCRIPT_PATH" --check \
+    --models-dir "$repo/crates/models" \
+    --baseline "$repo/scripts/ci/model-boundary-baseline.tsv" 2>&1)" || rc=$?
+  [[ "$rc" -eq 0 && "$out" == *"Ratcheted debt reductions vs origin/rc/0.30.0"* && "$out" == *"vram_budget"* ]] || {
+    echo "SELF-TEST FAIL (base-ref legitimate ratchet): rc=$rc out=$out" >&2; return 1
+  }
+
+  echo "check-model-boundary --self-test OK (all 11 categories + release_* + base-ref + unlowered-drop + shallow-fetch verified)."
 }
 
 case "$MODE" in
-  check) run_guard check "$MODELS_DIR" "$BASELINE_FILE" ;;
+  check) run_guard check "$MODELS_DIR" "$BASELINE_FILE" "$BASE_REF" "$NO_BASE_REF" ;;
   update) write_baseline "$MODELS_DIR" "$BASELINE_FILE"; echo "Updated model-crate boundary baseline: $BASELINE_FILE" ;;
   self-test) run_self_test ;;
 esac

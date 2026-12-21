@@ -1,0 +1,96 @@
+name: metal-kernels
+# Compile Apple Silicon Metal shader kernels (`strassen_kernels_apple.metallib`) on macos-15
+# whenever Metal kernel sources, build_metallib.sh, or pinned llama.cpp inputs change (GEMINI-NEXT-2.md §3.9).
+on:
+  pull_request:
+    branches:
+      - master
+      - 'rc/*'
+    paths:
+      - 'crates/strassen-kernels/csrc/metal/**'
+      - 'crates/strassen-kernels/scripts/build_metallib.sh'
+      - 'crates/strassen-kernels/UPSTREAM-PINS.toml'
+      - 'crates/strassen-kernels/TOOLCHAIN-PINS.toml'
+      - 'crates/llm/llama.pin'
+      - '.github/workflows/metal-kernels.yaml'
+  push:
+    branches:
+      - 'rc/*'
+    paths:
+      - 'crates/strassen-kernels/csrc/metal/**'
+      - 'crates/strassen-kernels/scripts/build_metallib.sh'
+      - 'crates/strassen-kernels/UPSTREAM-PINS.toml'
+      - 'crates/strassen-kernels/TOOLCHAIN-PINS.toml'
+      - 'crates/llm/llama.pin'
+      - '.github/workflows/metal-kernels.yaml'
+  workflow_dispatch:
+
+concurrency:
+  group: metal-kernels-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-metal:
+    name: Metal kernels (macos-15 xcrun metal)
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - id: pins
+        name: Resolve pinned ggml-org llama.cpp commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          llama_cpp_ref="$(awk '/^\[pins\.llama_cpp\]/{s=1;next} /^\[/{s=0;next} s && /^[[:space:]]*commit[[:space:]]*=/{v=$0;sub(/^[^=]*=[[:space:]]*"/,"",v);sub(/".*$/,"",v);print tolower(v);exit}' crates/strassen-kernels/UPSTREAM-PINS.toml)"
+          if [[ ! "$llama_cpp_ref" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::[pins.llama_cpp].commit in crates/strassen-kernels/UPSTREAM-PINS.toml must pin a 40-hex SHA (got '${llama_cpp_ref:-<missing>}')"
+            exit 1
+          fi
+          llama_pin_commit="$(sed -nE 's/^[[:space:]]*commit=([0-9a-fA-F]{40})[[:space:]]*$/\1/p' crates/llm/llama.pin | head -n 1 | tr 'A-F' 'a-f')"
+          if [ "$llama_pin_commit" != "$llama_cpp_ref" ]; then
+            echo "::error::UPSTREAM-PINS.toml [pins.llama_cpp].commit ($llama_cpp_ref) != crates/llm/llama.pin commit (${llama_pin_commit:-<missing>})"
+            exit 1
+          fi
+          echo "llama_cpp_ref=${llama_cpp_ref}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache pinned ggml-org llama.cpp repository
+        id: llama-cpp-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: third_party/llama.cpp
+          key: kernel-llama-cpp-macos-${{ steps.pins.outputs.llama_cpp_ref }}
+
+      - name: Checkout pinned ggml-org llama.cpp (locked to crates/llm/llama.pin)
+        if: ${{ steps.llama-cpp-cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: ggml-org/llama.cpp
+          ref: ${{ steps.pins.outputs.llama_cpp_ref }}
+          path: third_party/llama.cpp
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Compile and verify Apple Silicon Metal shader library
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcrun -sdk macosx metal --version
+          rm -rf dist
+          mkdir -p dist
+          out="dist/strassen_kernels_apple.metallib"
+          bash ./crates/strassen-kernels/scripts/build_metallib.sh \
+            --llama-cpp-dir "$PWD/third_party/llama.cpp" \
+            "$out"
+          metallib_magic="$(head -c 4 "$out" || true)"
+          if [ "$metallib_magic" != "MTLB" ]; then
+            echo "::error::${out} missing MTLB header magic"
+            exit 1
+          fi
+          digest="$(shasum -a 256 "$out" | awk '{print tolower($1)}')"
+          echo "Compiled Apple Silicon metallib: ${out} (sha256=${digest})" | tee -a "$GITHUB_STEP_SUMMARY"
