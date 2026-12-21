@@ -1453,7 +1453,7 @@ impl<'p> Net<'p> {
     }
 
     /// Elementwise subtraction `a - b`.
-    pub fn sub(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+    pub fn subtract(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         self.binary_ew("sub", ElementwiseOp::Sub, a, b)
     }
 
