@@ -1009,6 +1009,7 @@ pub(super) async fn rewrite_prompt(
         &profile,
         max_tokens,
         request.supports_negative,
+        &api.registry.known(&api.calcifer).await,
     )
     .map_err(Refusal)?;
     // A native enhancer that reads Cozy's labelled draft keeps its labels too; one with its own dialect is checked by its maker's rules.
