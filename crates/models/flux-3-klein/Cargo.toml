@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[package.metadata.cozy]
+catalog = true
+
 [lib]
 name = "flux_3_klein"
 path = "src/lib.rs"

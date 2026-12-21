@@ -1,51 +1,41 @@
-//! Single-source-of-truth Rust catalog of Cozy's 27 built-in Strassen and native LLM models
-//! (`cr-402` S3).
+//! Static metadata for built-in Strassen and native LLM packages.
 //!
-//! Every built-in model declares its typed `#[derive(ModelInputs)]` request structs and static
-//! [`ModelSpec`] once in [`models`]. Downstream crates (`api`, `cli`, `calcifer`, `engine`,
-//! `cozy-runtime`, `cozy-eval`) project `cozy.package/1` manifests directly from [`CATALOG`]
-//! without any static JSON copies or GPU/network dependencies.
+//! The generated registry compiles model-owned declarations and the remaining central specs
+//! without linking model execution code. All consumers project manifests from [`CATALOG`].
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
 
-pub mod models;
 pub mod shared;
 #[path = "targets.gen.rs"]
 pub mod targets;
 
 pub use cozy_plugin_spec::{ModelSpec, RuntimeKind};
 
-/// Canonical ordered registry of all 27 built-in Cozy Strassen and native LLM models.
-pub const CATALOG: &[&ModelSpec] = &[
-    &models::anima::SPEC,
-    &models::birefnet::SPEC,
-    &models::face_identity::SPEC,
-    &models::fibo_2::SPEC,
-    &models::flux_2::SPEC,
-    &models::flux_3_klein::SPEC,
-    &models::hidream_o1::SPEC,
-    &models::hunyuan_image_3::SPEC,
-    &models::hy_nomas::SPEC,
-    &models::ideogram_4_6::SPEC,
-    &models::kandinsky_6::SPEC,
-    &models::krea_2::SPEC,
-    &models::ltx_2_5::SPEC,
-    &models::minimax_h3::SPEC,
-    &models::minimax_h3_image::SPEC,
-    &models::moss_image::SPEC,
-    &models::orbit::SPEC,
-    &models::p_h3_image::SPEC,
-    &models::qwen_image_2::SPEC,
-    &models::relayvsr::SPEC,
-    &models::rmbg_3::SPEC,
-    &models::sdxl::SPEC,
-    &models::upscale_models::SPEC,
-    &models::qwen3::SPEC,
-    &models::qwen3_5::SPEC,
-    &models::qwen3_6::SPEC,
-    &models::qwen4::SPEC,
-];
+// Preserve public order across the migration. Within each runtime the generator sorts by
+// module name, independently of directory enumeration and workspace member order.
+const fn ordered<const N: usize>(specs: [&'static ModelSpec; N]) -> [&'static ModelSpec; N] {
+    let mut result = specs;
+    let (mut next, mut i) = (0, 0);
+    while i < N {
+        if matches!(specs[i].runtime, RuntimeKind::Strassen) {
+            result[next] = specs[i];
+            next += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while i < N {
+        if matches!(specs[i].runtime, RuntimeKind::NativeLlm) {
+            result[next] = specs[i];
+            next += 1;
+        }
+        i += 1;
+    }
+    result
+}
+
+include!(concat!(env!("OUT_DIR"), "/catalog.rs"));
 
 /// Alias for [`CATALOG`] containing every built-in [`ModelSpec`].
 pub const ALL_SPECS: &[&ModelSpec] = CATALOG;
@@ -144,6 +134,55 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn every_lookup_has_a_single_owner_including_aliases() {
+        for spec in CATALOG {
+            for key in std::iter::once(&spec.id).chain(spec.aliases) {
+                let owners: Vec<_> = CATALOG
+                    .iter()
+                    .filter(|candidate| candidate.matches_id(key))
+                    .map(|candidate| candidate.id)
+                    .collect();
+                assert_eq!(owners, [spec.id], "ambiguous model key {key}");
+            }
+            assert_eq!(
+                find_spec_by_application(spec.application).map(|owner| owner.id),
+                Some(spec.id),
+                "ambiguous application {}",
+                spec.application
+            );
+        }
+    }
+
+    #[test]
+    fn klein_preserves_typed_inputs_and_component_specific_recipes() {
+        let spec = &models::flux_3_klein::SPEC;
+        let input = models::flux_3_klein::ImageInput::from_wire_value(json!({
+            "prompt": "A willow tree beside a canal"
+        }))
+        .unwrap();
+        assert_eq!(input.megapixels, 4);
+        assert!(input.turbo);
+        assert_eq!(spec.id, "_/flux.3-klein");
+        assert_eq!(spec.parallel_degrees, [1]);
+        let canvas = spec.canvas.unwrap();
+        assert_eq!(
+            (canvas.grid, canvas.min_side, canvas.max_side),
+            (16, 64, 4096)
+        );
+        assert_eq!((canvas.max_mp, canvas.default_mp), (4.0, 4.0));
+        let recipe = spec.recipes.iter().find(|r| r.name == "nvfp4").unwrap();
+        assert_eq!(recipe.plan.components, ["transformer", "text_encoder"]);
+        assert_eq!(recipe.plan.encoding, "int8.convrot");
+        assert_eq!(
+            recipe.plan.encodings,
+            [
+                ("text_encoder.*", "ggml.q8_0"),
+                ("transformer.*blocks.*", "nvfp4"),
+            ]
+        );
     }
 
     #[test]

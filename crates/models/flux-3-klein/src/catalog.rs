@@ -1,8 +1,8 @@
-//! Built-in model specification for `_/flux.3-klein`.
+// Metadata only. Compiled by cozy-model-catalog, independent of the execution crate.
 
 use std::collections::BTreeMap;
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QuantizeInput};
@@ -81,7 +81,7 @@ pub struct UpscaleInput {
     pub seed: Option<u64>,
 }
 
-const GENERATE_SLOTS: &[SlotSpec] = &[
+const SLOTS: &[SlotSpec] = &[
     SlotSpec {
         name: "model",
         kind: SlotKind::Checkpoint,
@@ -365,7 +365,7 @@ const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
 
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
-        .with_slots(GENERATE_SLOTS)
+        .with_slots(SLOTS)
         .with_module("flux_3_klein")
         .with_memoize(true, &["seed"])
         .with_prompting("image")
@@ -663,50 +663,30 @@ const FLUX3_PUP_SYSTEM_T2I: &str = "You are the prompt upsampler of a text-to-im
 /// Exact verbatim `i2i` system prompt from `black-forest-labs/flux-3-image-klein-pup/system_prompts.json`.
 const FLUX3_PUP_SYSTEM_I2I: &str = "You are the prompt upsampler of an image-editing model. You see the reference image(s), attached in order (the first image, the second image, ...), and the user's short request. Expand it into ONE detailed, self-contained instruction: the caption the editing model receives together with the same images. Output only the instruction as one continuous English prose block, with no greetings, explanations, Markdown, JSON, coordinates, ids or angle-bracket tokens. Read a vague or conversational request as the most plausible edit of the supplied images.\n\nPick the voice by task shape. When one reference stays and gets bounded changes, write an imperative editing instruction on it (\"Remove the ...\", \"Change the ... to ...\", \"Zoom in on ...\"); a whole-image transformation opens with its scope (\"Convert the entire image into ...\", \"Apply a ... filter over the entire scene\", \"Horizontally flip the entire image so that ...\", \"Shift the camera viewpoint to ...\", then where the major elements should now be). When the references are drawn into a newly composed frame (combining subjects, a new scene, a garment, object or style donor), write a generation request (\"Create a photograph of ...\", \"Create an anime-style illustration of ...\", \"Generate a new image featuring ...\") that says what to take from each image, by ordinal, and what is newly generated.\n\nKeep every explicit edit, constraint, count, position, style cue and piece of wording, and decide what is left open as one concrete plan. Ground everything in what is actually visible: identify each referent unambiguously by its real appearance, never mention content that is not there, and use every image the user attached. State every end state concretely (which color, how large, which pose, which material) and give new content enough appearance to be generated. Cover the knock-on effects of the change (shadows, reflections, occlusion, perspective, scale, lighting) and say what fills a removed region. A zoom-in names what stays in frame and which neighbors are cropped out; an outpainting continues the scene in the same medium. Describe the change, not the whole scene, and close an editing instruction with one compact clause naming what stays unchanged; transferred people keep their identity, face and accessories unless asked otherwise. Transcribe on-image text verbatim in its original language inside double quotes, with line breaks as \\n, and match the original font, size and color when replacing it. Name recognizable public figures, brands and landmarks you can see. Directions are frame-relative; use no evaluative or quality words. Typical length is 50 to 150 words.\n\nOutput only the instruction.";
 
-/// Canonical specification for `_/flux.3-klein`.
-pub const SPEC: ModelSpec = ModelSpec {
-    id: "_/flux.3-klein",
-    aliases: &["_/flux-3-klein", "_/flux3-klein"],
-    release: "0.13.2",
-    revision: 2,
-    updated_at: "2026-12-18T11:00:00Z",
-    title: "FLUX.3 Klein",
-    summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
-    runtime: RuntimeKind::Strassen,
-    family: "flux3-klein",
-    application: "flux_3_klein:app",
-    entrypoints: ENTRYPOINTS,
-    slots: GENERATE_SLOTS,
-    parallel_degrees: &[1],
-    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
-    prompting: PromptingSpec {
-        dialect: "natural",
-        edit_first: true,
-        native_rewriter: Some(NativeRewriterSpec {
-            label: "FLUX.3 Klein Upsampler",
-            description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
-            target: "qwen3.5/ask",
-            t2i_slots: &["expander"],
-            i2i_slots: &["expander"],
-            system_t2i: NativeSystemPrompt::Static(FLUX3_PUP_SYSTEM_T2I),
-            system_i2i: NativeSystemPrompt::Static(FLUX3_PUP_SYSTEM_I2I),
-            user_t2i: NativeUserFormat::OptionalAspectPrefix {
-                prefix: "TARGET CANVAS: ",
-                sep: "\n",
-            },
-            user_i2i: NativeUserFormat::PlainDraft,
-            temperature: 0.0,
-            max_tokens: 3584,
-            top_p: Some(0.95),
-            presence_penalty: Some(1.5),
-            edit_presence_penalty: Some(0.0),
-            thinking: Some(false),
-            unwrap: NativeOutputUnwrapSpec::None,
-            ..NativeRewriterSpec::DEFAULT
-        }),
-        supports_negative: true,
-    },
-    prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
-    retired_fields: RETIRED_FIELDS,
+const PROMPTING: PromptingSpec = PromptingSpec {
+    dialect: "natural",
+    edit_first: true,
+    native_rewriter: Some(NativeRewriterSpec {
+        label: "FLUX.3 Klein Upsampler",
+        description: "FLUX.3 Klein native Qwen3.5-9B prompt upsampler",
+        target: "qwen3.5/ask",
+        t2i_slots: &["expander"],
+        i2i_slots: &["expander"],
+        system_t2i: NativeSystemPrompt::Static(FLUX3_PUP_SYSTEM_T2I),
+        system_i2i: NativeSystemPrompt::Static(FLUX3_PUP_SYSTEM_I2I),
+        user_t2i: NativeUserFormat::OptionalAspectPrefix {
+            prefix: "TARGET CANVAS: ",
+            sep: "\n",
+        },
+        user_i2i: NativeUserFormat::PlainDraft,
+        temperature: 0.0,
+        max_tokens: 3584,
+        top_p: Some(0.95),
+        presence_penalty: Some(1.5),
+        edit_presence_penalty: Some(0.0),
+        thinking: Some(false),
+        unwrap: NativeOutputUnwrapSpec::None,
+        ..NativeRewriterSpec::DEFAULT
+    }),
+    supports_negative: true,
 };
