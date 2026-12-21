@@ -22,6 +22,7 @@ pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, Value, WeightMeta,
     WeightResolver, WeightSlot,
 };
+pub use pipeline::compile_plan_for;
 pub use pipeline::{
     CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule,
     DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec,

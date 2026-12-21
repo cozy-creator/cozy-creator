@@ -1336,18 +1336,27 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         ),
                     });
                 }
-                if legal.workspace_bytes > 0 {
+                // Zero-workspace kernels are known statically; prepared ones carry the queried bytes.
+                let required_workspace = legal
+                    .workspace_bytes
+                    .or(choice.workspace_bytes)
+                    .ok_or_else(|| CheckError::UnapprovedKernel {
+                        node_id: *node_id,
+                        kernel_id: kernel_id.clone(),
+                        detail: "workspace was never resolved by preparation".to_owned(),
+                    })?;
+                if required_workspace > 0 {
                     let Some(ws) = workspace_slice else {
                         return Err(CheckError::BackingOutOfBounds {
                             context: format!("{ctx} workspace"),
-                            required_bytes: legal.workspace_bytes,
+                            required_bytes: required_workspace,
                             reservation_bytes: 0,
                         });
                     };
-                    if ws.len < legal.workspace_bytes {
+                    if ws.len < required_workspace {
                         return Err(CheckError::BackingOutOfBounds {
                             context: format!("{ctx} workspace"),
-                            required_bytes: legal.workspace_bytes,
+                            required_bytes: required_workspace,
                             reservation_bytes: ws.len,
                         });
                     }

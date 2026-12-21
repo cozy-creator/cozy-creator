@@ -2150,10 +2150,22 @@ impl DeviceBuf {
 
     /// Synchronously download `out.len()` bytes from `self` starting at byte offset `0`.
     pub fn download_sync(&self, out: &mut [u8], stream: StreamHandle) -> Result<()> {
-        if out.len() > self.bytes {
+        self.download_at_sync(0, out, stream)
+    }
+
+    /// Synchronously download `out.len()` bytes from `self` starting at `byte_offset`.
+    pub fn download_at_sync(
+        &self,
+        byte_offset: usize,
+        out: &mut [u8],
+        stream: StreamHandle,
+    ) -> Result<()> {
+        let end = byte_offset
+            .checked_add(out.len())
+            .ok_or_else(|| Error::Kernel("DeviceBuf download offset overflow".into()))?;
+        if end > self.bytes {
             return Err(Error::Kernel(format!(
-                "DeviceBuf download {} exceeds allocation {}",
-                out.len(),
+                "DeviceBuf download [{byte_offset}..{end}] exceeds allocation {}",
                 self.bytes
             )));
         }
@@ -2163,8 +2175,12 @@ impl DeviceBuf {
         // SAFETY: Bounds verified above; `stream` is a live runtime-owned `StreamHandle`;
         // `stream_synchronize` completes before returning `out`.
         unsafe {
-            self.driver
-                .memcpy_dtoh_async(out.as_mut_ptr().cast(), self.ptr, out.len(), stream.raw())?;
+            self.driver.memcpy_dtoh_async(
+                out.as_mut_ptr().cast(),
+                self.ptr + byte_offset as u64,
+                out.len(),
+                stream.raw(),
+            )?;
             self.driver.stream_synchronize(stream.raw())?;
         }
         Ok(())
@@ -5201,6 +5217,49 @@ impl CublasLt {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Build (or reuse) the plan `linear_bf16` / `linear_fp16` / `linear_f32` launch for
+    /// `Y[M, N] = X[M, K] @ W[N, K]^T` with a `max_workspace_bytes` workspace, and return the
+    /// workspace its algorithm needs. Call during preparation so nothing is built while running.
+    pub fn linear_plan_workspace_bytes(
+        &self,
+        dtype: crate::tensor::DType,
+        m: usize,
+        n: usize,
+        k: usize,
+        max_workspace_bytes: usize,
+    ) -> Result<u64> {
+        let io = match dtype {
+            crate::tensor::DType::Bf16 => CublasDataType::Bf16,
+            crate::tensor::DType::Fp16 => CublasDataType::F16,
+            crate::tensor::DType::F32 => CublasDataType::F32,
+            other => return Err(Error::Unsupported(format!("cuBLASLt linear on {other}"))),
+        };
+        let key = CublasLtPlanKey {
+            a_type: io,
+            b_type: io,
+            out_type: io,
+            compute_type: CublasComputeType::F32,
+            scale_type: CublasDataType::F32,
+            trans_w: true,
+            has_bias: false,
+            scale_mode: CublasLtScaleMode::None,
+            m,
+            n,
+            k,
+            x_stride: k,
+            w_stride: k,
+            y_stride: n,
+            max_workspace_bytes,
+        };
+        let plan = self.get_or_build_plan(key, None, None, None)?;
+        if !plan.supported {
+            return Err(Error::Unsupported(format!(
+                "cuBLASLt has no plan for {m}x{n}x{k} {dtype}"
+            )));
+        }
+        Ok(plan.workspace_size as u64)
+    }
+
     fn linear_row_major(
         &self,
         a_type: CublasDataType,
@@ -6695,6 +6754,47 @@ impl StrassenKernelOps {
             )));
         }
         check_cu("cudnn_sdpa_prepare", rc)
+    }
+
+    /// Build (or reuse) the cuDNN SDPA plan `cudnn_sdpa_{bf16,f16}[_causal]_with_workspace`
+    /// launch for these shapes and return its workspace bytes. Call during preparation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cudnn_sdpa_plan_workspace_bytes(
+        &self,
+        is_f16: bool,
+        batch: i32,
+        heads: i32,
+        seq_q: i32,
+        seq_k: i32,
+        head_dim: i32,
+        q_seq_stride: i64,
+        k_seq_stride: i64,
+        v_seq_stride: i64,
+        o_seq_stride: i64,
+        causal: bool,
+    ) -> Result<u64> {
+        let Some(cudnn) = self.sidecar.cudnn() else {
+            return Err(Error::Kernel(
+                "cuDNN not loaded: sidecar lacks cuDNN symbols".into(),
+            ));
+        };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        query_cudnn_sdpa_ws_bytes(
+            cudnn,
+            is_f16,
+            batch,
+            heads,
+            seq_q,
+            seq_k,
+            head_dim,
+            q_seq_stride,
+            k_seq_stride,
+            v_seq_stride,
+            o_seq_stride,
+            causal,
+        )
+        .map(|b| b as u64)
+        .ok_or_else(|| Error::Unsupported("cuDNN SDPA has no plan for this shape".into()))
     }
 
     /// Query exact `cudnn-frontend` SDPA workspace bytes (zero GPU alloc) with eager-identical

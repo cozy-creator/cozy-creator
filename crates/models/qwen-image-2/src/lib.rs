@@ -1,11 +1,15 @@
-//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on `strassen` v1.
+//! Qwen-Image 2.1 (`QwenImage21Transformer2DModel`) 4 MP DiT built cleanly on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Architecture (`Qwen-Image 2.1`, bijective with `crates/tensorfs-tools/families/qwen-image-2.json`):
 //! - 32 uniform MMDiT blocks (`transformer_blocks.0..31`, 9 tensors each = 288) + 9 pinned
-//!   non-block tensors = **297** tensors total, declared once via [`WeightLoader`].
-//! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, `GateMode::Tanh` residuals, zero biases.
+//!   non-block tensors = **297** tensors total, derived directly from the single
+//!   `strassen::author::Net` forward (`forward_timestep` + `forward_prefix` + `forward_step`).
+//! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, `tanh` residual gating, zero biases.
 //! - Interleaved 3-axis M-RoPE `(frame, height, width)` with `axes_dims_rope = [16, 56, 56]`.
-//! - Step-0 prefix KV-cache extraction + Steps `1..N-1` `KvCacheOp::StaticPrefix` with `StepGraph`.
+//! - Step-invariant prefix-causal KV state (`forward_prefix` -> `StateOut(prefix_kv)`) reused by
+//!   per-step denoising (`forward_step` consuming `StateIn(prefix_kv)`), with all residency,
+//!   streaming, OOM step-down, and CUDA graph persistence owned by `strassen::exec`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -17,6 +21,14 @@ pub mod pdd;
 pub mod plugin;
 pub mod runner;
 
+pub use pdd::{
+    FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
+    QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
+    QWEN2_PDD_PROJ_OUT_SHAPE, QWEN2_RESTORE_LORA_DEFAULT_REF, Qwen2AdapterStack,
+    Qwen2LoraSiteSpec, RestoreLoraOverlay, build_synthetic_qwen2_lora,
+    load_composed_view_adapters, load_qwen2_lora_from_checkpoint, qwen2_lora_site_map,
+    qwen2_lora_sites,
+};
 pub use plugin::{
     QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
     QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QwenImage2Plugin, QwenImage2Session,
@@ -24,15 +36,12 @@ pub use plugin::{
     qwen_image_2_text_encode_request, resolve_qwen_image_2_size,
     wrap_qwen_image_2_transparent_prompt,
 };
-pub use strassen_media::edit_preserve::SourceImage;
-pub use pdd::{
-    BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
-    QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
-    QWEN2_PDD_PROJ_OUT_SHAPE, QWEN2_RESTORE_LORA_DEFAULT_REF, Qwen2AdapterStack, Qwen2LoraSiteSpec,
-    RestoreLoraOverlay, build_synthetic_qwen2_lora, load_composed_view_adapters,
-    load_qwen2_lora_from_checkpoint, pdd_euler_step_f32_in_place, qwen2_lora_site_map,
-    qwen2_lora_sites,
+pub use runner::{
+    ActiveNetAdapters, BlockModValues, EncodedReferences, PrefixCacheKey, Qwen2DenoiseHooks,
+    Qwen2DenoiseOptions, Qwen2DenoiseReceipt, Qwen2WeightStore, QwenImage2Pipeline,
+    forward_prefix, forward_step, forward_timestep, validate_canvas_dimensions,
 };
+pub use strassen::diffusion::{linear_seq_shift as calculate_shift, stretch_shift_to_terminal};
 pub use strassen_components::vae::qwen_image::{
     DecodedImage, PixelFormat, QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QWEN_IMAGE_RGB_LATENTS_MEAN,
     QWEN_IMAGE_RGB_LATENTS_STD, QWEN2_EXPECTED_VAE_TENSORS, QWEN2_VAE_ALPHA_NOISE_BAND,
@@ -44,17 +53,15 @@ pub use strassen_components::vae::qwen_image::{
     postprocess_decoded_nchw_f32, postprocess_decoded_tensor, preprocess_rgba8_to_nchw_f32,
     unpack_latents, validate_vae_dtype,
 };
+pub use strassen_media::edit_preserve::SourceImage;
 
 use serde::{Deserialize, Serialize};
-use strassen::kernels::QuantLane;
-use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
-use strassen::diffusion::quantize_bf16;
 #[cfg(test)]
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::weights::{WeightLoader, WeightManifest};
-pub use strassen::diffusion::{
-    linear_seq_shift as calculate_shift, stretch_shift_to_terminal,
-};
+use strassen::diffusion::quantize_bf16;
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
+use strassen::weights::WeightManifest;
 use tensorfs::format::Component;
 
 pub const QWEN2_SIZE_MULTIPLE: u32 = 32;
@@ -309,9 +316,7 @@ impl QwenImage2Config {
 }
 
 pub fn looks_like_qwen_image_2_component(component: &Component) -> bool {
-    let has = |k: &str| {
-        strassen::weights::resolve_component_tensor(component, k).is_some()
-    };
+    let has = |k: &str| strassen::weights::resolve_component_tensor(component, k).is_some();
     has("img_in.weight")
         && has("modulation.1.weight")
         && has("txt_in.text_norm.weight")
@@ -334,7 +339,8 @@ pub fn qwen2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
     }
 }
 
-/// Qwen-Image 2.1 DiT model topology (single source of truth via [`WeightLoader::manifest`]).
+/// Qwen-Image 2.1 DiT model topology (single source of truth derived directly from recording
+/// `strassen::author::Net` forwards).
 #[derive(Debug, Clone)]
 pub struct QwenImage2Model {
     pub config: QwenImage2Config,
@@ -353,12 +359,10 @@ impl QwenImage2Model {
         Ok(Self::new(QwenImage2Config::from_component(component)?))
     }
 
-    /// Single-source-of-truth weight manifest derived directly from `QwenImage2Weights::load`.
+    /// Single-source-of-truth weight manifest derived directly by recording `forward_timestep`,
+    /// `forward_prefix`, and `forward_step` through `strassen::author::Net`.
     pub fn manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        runner::QwenImage2Weights::load(&self.config, &loader)
-            .expect("valid QwenImage2Config manifest");
-        loader.finish_manifest()
+        runner::derive_manifest(&self.config).expect("valid QwenImage2Config manifest")
     }
 
     pub fn estimated_block_bytes(&self, lane: QuantLane) -> u64 {
@@ -618,8 +622,7 @@ pub fn build_qwen2_rope_tables(
     (cos_table, sin_table)
 }
 
-/// One contiguous source slice used to assemble the interleaved `[prefix_len, D]` hidden state
-/// without host round-trips (`nn::cat` over text and reference-image runs).
+/// One contiguous source slice used to assemble the interleaved `[prefix_len, D]` hidden state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PrefixScatterRun {
     /// Contiguous rows of `txt_in(prompt_embeds)[src_start..src_start + len]`.
@@ -628,8 +631,7 @@ pub enum PrefixScatterRun {
     ReferenceImage { src_start: usize, len: usize },
 }
 
-/// Complete `[prefix; target]` sequence layout derived once per request (mirrors
-/// `packages/qwen-image-2/qwen_image_2/_prepared.py::{_Layout, _Joint}`).
+/// Complete `[prefix; target]` sequence layout derived once per request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen2JointLayout {
     pub expanded_image_mask: Vec<bool>,
@@ -681,8 +683,6 @@ pub fn build_joint_layout(
                     mask.len()
                 )));
             }
-            // QD-4: validate each picture's contiguous `<|image_pad|>` run against its own VAE grid,
-            // not only the sum across all pictures.
             let mut slot_runs: Vec<usize> = Vec::new();
             let mut cursor = 0usize;
             while cursor < mask.len() {
@@ -766,7 +766,6 @@ pub fn build_joint_layout(
         ));
     }
 
-    // Build contiguous prefix scatter runs from `slots`.
     let mut prefix_runs = Vec::new();
     let mut i = 0usize;
     let mut ref_cursor = 0usize;
@@ -920,74 +919,6 @@ pub fn qwen2_model_timestep(sigma: f64) -> f32 {
     quantize_bf16(t_bf16 / (QWEN2_TIMESTEP_TIME_FACTOR as f32))
 }
 
-// ============================================================================
-// Prefix KV-Cache Spec, 16x VAE Metadata, and VMM Tier Planning
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrefixKvPlacement {
-    GpuResident,
-    HostOffloaded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixKvCacheSpec {
-    pub num_layers: usize,
-    pub prefix_len: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub elem_bytes: usize,
-    pub per_layer_bytes: u64,
-    pub total_bytes: u64,
-    pub placement: PrefixKvPlacement,
-}
-
-impl PrefixKvCacheSpec {
-    pub fn for_config(
-        cfg: &QwenImage2Config,
-        prefix_len: usize,
-        vram_limit_bytes: Option<u64>,
-    ) -> Self {
-        let elem_bytes = 2usize;
-        let per_layer_bytes = 2u64
-            * (prefix_len as u64)
-            * cfg.num_attention_heads
-            * cfg.attention_head_dim
-            * (elem_bytes as u64);
-        let total_bytes = per_layer_bytes * (cfg.num_layers as u64);
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-        let placement = match vram_limit_bytes {
-            Some(cap) if cap <= 10 * GIB => PrefixKvPlacement::HostOffloaded,
-            Some(cap) if cap >= 24 * GIB => {
-                let kv_budget = (cap / 5).max(512 * MIB);
-                if total_bytes > kv_budget {
-                    PrefixKvPlacement::HostOffloaded
-                } else {
-                    PrefixKvPlacement::GpuResident
-                }
-            }
-            Some(_) | None if total_bytes > 512 * MIB => PrefixKvPlacement::HostOffloaded,
-            Some(_) | None => PrefixKvPlacement::GpuResident,
-        };
-        Self {
-            num_layers: cfg.num_layers,
-            prefix_len,
-            num_heads: cfg.num_attention_heads as usize,
-            head_dim: cfg.attention_head_dim as usize,
-            elem_bytes,
-            per_layer_bytes,
-            total_bytes,
-            placement,
-        }
-    }
-}
-
-// ============================================================================
-// Exact Host Helpers (Timesteps & Causal Prefix SDPA Fallback)
-// ============================================================================
-
 pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
     strassen::diffusion::sinusoidal_timestep_embedding_bf16(
         values,
@@ -997,11 +928,7 @@ pub fn timestep_sinusoidal_bf16(values: &[f32], dim: usize) -> Vec<u8> {
     .expect("qwen-image-2 timestep_sinusoidal_bf16 requires finite timesteps and non-zero dim")
 }
 
-/// Exact BF16 segment SDPA (accumulated in F32) supporting:
-/// - **Causal text segments** (`is_causal = true`): query `start + q_rel` attends to keys
-///   `0..=(start + q_rel)`.
-/// - **Bidirectional image / target segments** (`is_causal = false`): every query in
-///   `start..end` attends to keys `0..key_end`.
+/// Exact BF16 segment SDPA reference (accumulated in F32) for test parity checks.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn block_causal_sdpa_segment_bf16(
@@ -1265,8 +1192,6 @@ mod tests {
             }
         }
 
-        // Composed `--lora` adapter view (`model_adapters.json`): targeted linears are renamed to
-        // `<path>.base_layer.weight` (`cr-398`). Both detection and config inference must succeed.
         let mut composed = build_comp(&QwenImage2Config::base_21(), false);
         for t in &mut composed.tensors {
             if matches!(
@@ -1389,13 +1314,11 @@ mod tests {
             build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&all_true), axes).is_ok()
         );
 
-        // Padded prompt masks (`false` entries) are refused loudly (QD-8).
         let with_pad = [true, true, true, true, true, false];
         assert!(
             build_joint_layout(6, (2, 2), &[(2, 2)], Some(&img_pad), Some(&with_pad), axes).is_err()
         );
 
-        // Per-picture mismatch with equal total tokens is refused loudly (QD-4).
         let two_pics = [false, true, true, false, true, false];
         let err = build_joint_layout(6, (2, 2), &[(2, 2), (2, 4)], Some(&two_pics), None, axes)
             .unwrap_err()

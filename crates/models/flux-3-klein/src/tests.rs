@@ -1,31 +1,58 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::thread;
 
+use cozy_plugin_spec::{ImageFormat, MediaKind, ModelOutput, ResolvedStagedMedia, SchemaError, StagedInputs};
+use serde_json::json;
+use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+use strassen::author::{AuthorError, decode_f32_slice, encode_f32_slice};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, NodeId,
+    OomStepDownRunner, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, WeightEncoding,
+    compile_plan_ladder, verify_schedule,
+};
 use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
 use strassen::nn::{RopeLayout, RopeTable};
 use strassen::weights::WeightLoader;
-use strassen::{Error, QuantLane, SmArch, inspect_header_with_architecture};
+use strassen::{
+    DType, Error, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome,
+    inspect_header_with_architecture,
+};
+use strassen_components::vae::{
+    SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle, VaeConfig, VaeDecoder, VaeEncoder,
+};
+use strassen_model::{
+    ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, ModelSession, PrepareMeta,
+    compare_against_oracle,
+};
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
 use crate::config::{
     FLUX3_BASE_DEFAULT_GUIDANCE, FLUX3_BASE_DEFAULT_STEPS, FLUX3_DEFAULT_ALPHA,
+    FLUX3_MAX_TEXT_TOKENS, FLUX3_PAD_MULTIPLE, FLUX3_TEXT_LAYERS, FLUX3_TEXT_MAX_LAYER,
     FLUX3_TURBO_DEFAULT_STEPS, Flux3AlphaSchedule, Flux3KleinConfig, Flux3KleinModel,
     Flux3KleinRegime, alpha_shift_schedule, flux3_klein_tensor_lane,
-    looks_like_flux3_klein_component, parse_family_manifest_json, resolve_sampling_plan,
-    truncate_schedule_for_denoise, verify_manifest_bijection,
+    looks_like_flux3_klein_component, padded_text_token_len, parse_family_manifest_json,
+    resolve_sampling_plan, truncate_schedule_for_denoise, verify_manifest_bijection,
 };
 use crate::layout::{
     canvas_box, detect_layout_table, is_finished_layout_caption, prepare_multi_reference_rgb,
     prepare_single_reference_rgb, reconcile_layout_table, reference_canvas,
+    resolve_flux3_klein_canvas_dimensions, resolve_flux3_klein_size,
 };
 use crate::model::{
-    Flux3StepLayout, Flux3Transformer2DModel, image_position_ids, joint_position_ids,
-    reference_position_ids, text_position_ids, timestep_sinusoidal_bf16,
+    compute_nd_rope_tables_f32, derive_manifest_from_author_forward, encode_rope_tables_f32,
+    image_position_ids, joint_position_ids, populate_synthetic_klein_weights,
+    record_flux3_cached_step_graph, record_flux3_conditions_graph, record_flux3_klein_graph,
+    reference_position_ids, synthetic_tensor_values, text_position_ids, timestep_sinusoidal_bf16,
+    timestep_sinusoidal_bytes,
 };
-use strassen_model::SlotPool;
+use crate::plugin::{Flux3KleinPlugin, Flux3KleinSession, flux3_klein_text_encode_request};
 
 const FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/flux-3-klein.json");
+const MIB: u64 = 1024 * 1024;
 
 fn tiny_config(flow_map: bool) -> Flux3KleinConfig {
     Flux3KleinConfig {
@@ -80,12 +107,11 @@ fn component_from_config(cfg: &Flux3KleinConfig, reverse_tensors: bool) -> Compo
 }
 
 // ============================================================================
-// 1. Exact 359/359 (flow_map=true) and 357/357 (flow_map=false) Bijection
+// 1. Single-Recording 359/359 & 357/357 Bijection + Record-Time Binding Check
 // ============================================================================
 
 #[test]
 fn flux3_klein_manifest_bijection_359_and_357_matches_tensorfs_family_100_percent() {
-    // flow_map = true -> exact 359/359 bijection
     let canonical_distilled = parse_family_manifest_json(FAMILY_JSON, true).expect("parse 359");
     assert_eq!(canonical_distilled.len(), 359);
 
@@ -139,6 +165,37 @@ fn flux3_klein_manifest_bijection_359_and_357_matches_tensorfs_family_100_percen
 }
 
 #[test]
+fn single_projection_shape_mismatch_refuses_at_record_time_before_launch() {
+    let cfg = tiny_config(true);
+    let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let mut resolver =
+        populate_synthetic_klein_weights(&cfg, 7, DType::F32, &mut backend).unwrap();
+    // Corrupt one projection shape (`single_transformer_blocks.0.attn.to_q.weight`): [32, 16] != [32, 32].
+    resolver
+        .insert_shaped(
+            "model",
+            "single_transformer_blocks.0.attn.to_q.weight",
+            vec![cfg.dim, cfg.dim / 2],
+            WeightEncoding::F32,
+        )
+        .unwrap();
+
+    let err = record_flux3_klein_graph(&cfg, 4, 2, 0, DType::F32, &resolver)
+        .expect_err("corrupted projection shape must refuse during Net::record");
+    assert!(matches!(
+        err,
+        AuthorError::WeightShapeMismatch {
+            ref key,
+            ref expected,
+            ref actual,
+            ..
+        } if key == "single_transformer_blocks.0.attn.to_q.weight"
+            && expected == &[cfg.dim, cfg.dim]
+            && actual == &[cfg.dim, cfg.dim / 2]
+    ));
+}
+
+#[test]
 fn from_component_and_detector_classify_base_distilled_and_custom_in_any_order() {
     let custom = tiny_config(true);
     for expected in [Flux3KleinConfig::distilled(), Flux3KleinConfig::base(), custom] {
@@ -150,7 +207,6 @@ fn from_component_and_detector_classify_base_distilled_and_custom_in_any_order()
         }
     }
 
-    // Negative detector check: empty component is not FLUX.3 Klein.
     let empty_comp = Component {
         name: "transformer".into(),
         class: ClassRef::new("diffusers", "0.37.0", "Flux2Transformer2DModel"),
@@ -213,7 +269,6 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
         QuantLane::W4A8ConvRot
     );
 
-    // Offline header inspection via DitArchitecture
     fn align_chunk(offset: u64) -> u64 {
         let align = tensorfs::format::ALIGN;
         (offset + align - 1) & !(align - 1)
@@ -317,11 +372,41 @@ fn quantize_policy_and_inspect_plan_work_across_all_lanes() {
 }
 
 // ============================================================================
-// 2. Exact 4D RoPE IDs (t, h, w, l) & Sampling Plan
+// 2. D8 4081 -> 4096 Padding, 4D RoPE Packing Parity & Alpha Schedule
 // ============================================================================
 
 #[test]
-fn rope_4d_position_ids_match_bfl_half_step_and_negative_ref_layers() {
+fn klein_4081_to_4096_padding_and_text_encode_request_semantics() {
+    assert_eq!(FLUX3_PAD_MULTIPLE, 80);
+    assert_eq!(FLUX3_MAX_TEXT_TOKENS, 4096);
+    assert_eq!(padded_text_token_len(0), 80);
+    assert_eq!(padded_text_token_len(1), 80);
+    assert_eq!(padded_text_token_len(80), 80);
+    assert_eq!(padded_text_token_len(81), 160);
+    assert_eq!(padded_text_token_len(4080), 4080);
+    // Exact D8 clamp: 4081 would round up to 4160, clamped to 4096!
+    assert_eq!(padded_text_token_len(4081), 4096);
+    assert_eq!(padded_text_token_len(4095), 4096);
+    assert_eq!(padded_text_token_len(4096), 4096);
+    assert_eq!(padded_text_token_len(5000), 4096);
+
+    let req = flux3_klein_text_encode_request("alpine sunrise", Some(20_480));
+    assert_eq!(req.max_tokens, 4096);
+    assert_eq!(req.pad_multiple, Some(80));
+    assert_eq!(req.max_layer, Some(FLUX3_TEXT_MAX_LAYER));
+    assert_eq!(
+        req.layer_indices,
+        FLUX3_TEXT_LAYERS.iter().map(|&l| l as i32).collect::<Vec<_>>()
+    );
+    assert_eq!(req.expected_hidden_dim, Some(20_480));
+    assert!(req.hf_hidden_state_index);
+    assert!(req.concat_layers);
+    assert!(!req.add_special_tokens);
+    assert!(req.parse_special);
+}
+
+#[test]
+fn rope_4d_position_ids_and_tables_match_bfl_half_step_and_multi_ref_packing() {
     let img = image_position_ids(2, 3);
     assert_eq!(
         img,
@@ -345,7 +430,6 @@ fn rope_4d_position_ids_match_bfl_half_step_and_negative_ref_layers() {
             [0.0, 0.5, 0.5, -1.0],
         ]
     );
-
     let ref1 = reference_position_ids(1, 2, 1);
     assert_eq!(ref1, vec![[0.0, 0.0, 0.0, -2.0], [0.0, 0.0, 0.5, -2.0]]);
 
@@ -372,6 +456,15 @@ fn rope_4d_position_ids_match_bfl_half_step_and_negative_ref_layers() {
             vec![0.0, 0.0, 0.0, -2.0],
         ]
     );
+
+    // Verify pure-Rust `compute_nd_rope_tables_f32` matches `RopeTable::from_nd_axes` bit-for-bit.
+    let axes = [2, 2, 2, 2];
+    let (cos_ours, sin_ours) = compute_nd_rope_tables_f32(&joint, &axes, 10_000.0).unwrap();
+    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1024 * 1024).unwrap();
+    let ref_rope =
+        RopeTable::from_nd_axes(&ctx, &joint, &axes, 10_000.0, RopeLayout::Interleaved).unwrap();
+    assert_eq!(cos_ours, ctx.to_host_f32(ref_rope.cos()).unwrap());
+    assert_eq!(sin_ours, ctx.to_host_f32(ref_rope.sin()).unwrap());
 }
 
 #[test]
@@ -420,83 +513,650 @@ fn sampling_plans_match_base_and_distilled_endpoints() {
 }
 
 // ============================================================================
-// 3. Structural GraphKey Sensitivity (`strassen::toolkit::graph_cache`)
+// 3. Independent Pure-Rust Eager Reference vs `strassen::author` + `LiveExecBackend`
+//    (Exact Numerical Parity for Base, Distilled, 0-Ref, Multi-Ref, & Cached Conditions)
 // ============================================================================
 
+fn ref_linear(x: &[f32], w: &[f32], rows: usize, in_f: usize, out_f: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows * out_f];
+    for r in 0..rows {
+        for c in 0..out_f {
+            let mut acc = 0.0_f32;
+            for k in 0..in_f {
+                acc += x[r * in_f + k] * w[c * in_f + k];
+            }
+            out[r * out_f + c] = acc;
+        }
+    }
+    out
+}
+
+fn ref_silu(x: &[f32]) -> Vec<f32> {
+    x.iter().map(|&v| v / (1.0_f32 + (-v).exp())).collect()
+}
+
+fn ref_ln_modulate(x: &[f32], shift: &[f32], scale: &[f32], seq: usize, d: usize, eps: f32) -> Vec<f32> {
+    let mut out = vec![0.0_f32; seq * d];
+    for s in 0..seq {
+        let base = s * d;
+        let mean: f32 = x[base..base + d].iter().sum::<f32>() / (d as f32);
+        let var: f32 = x[base..base + d].iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() / (d as f32);
+        let inv_std = 1.0_f32 / (var + eps).sqrt();
+        for c in 0..d {
+            let ln = (x[base + c] - mean) * inv_std;
+            out[base + c] = ln * (1.0_f32 + scale[c]) + shift[c];
+        }
+    }
+    out
+}
+
+fn ref_head_rmsnorm_rope(
+    x: &[f32],
+    w: &[f32],
+    cos: &[f32],
+    sin: &[f32],
+    seq: usize,
+    heads: usize,
+    hd: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let half = hd / 2;
+    let mut out = vec![0.0_f32; seq * heads * hd];
+    let mut normed = vec![0.0_f32; hd];
+    for s in 0..seq {
+        for h in 0..heads {
+            let base = (s * heads + h) * hd;
+            let sq: f32 = x[base..base + hd].iter().map(|&v| v * v).sum();
+            let inv = 1.0_f32 / (sq / (hd as f32) + eps).sqrt();
+            for d in 0..hd {
+                normed[d] = x[base + d] * inv * w[d];
+            }
+            for i in 0..half {
+                let cv = cos[s * half + i];
+                let sv = sin[s * half + i];
+                out[base + 2 * i] = normed[2 * i] * cv - normed[2 * i + 1] * sv;
+                out[base + 2 * i + 1] = normed[2 * i] * sv + normed[2 * i + 1] * cv;
+            }
+        }
+    }
+    out
+}
+
+fn ref_sdpa(q: &[f32], k: &[f32], v: &[f32], seq: usize, heads: usize, hd: usize) -> Vec<f32> {
+    let scale = 1.0_f32 / (hd as f32).sqrt();
+    let mut out = vec![0.0_f32; seq * heads * hd];
+    let mut scores = vec![0.0_f32; seq];
+    for h in 0..heads {
+        for qi in 0..seq {
+            let qb = (qi * heads + h) * hd;
+            let mut max_s = f32::NEG_INFINITY;
+            for ki in 0..seq {
+                let kb = (ki * heads + h) * hd;
+                let dot: f32 = (0..hd).map(|d| q[qb + d] * k[kb + d]).sum();
+                scores[ki] = dot * scale;
+                max_s = max_s.max(scores[ki]);
+            }
+            let mut sum_e = 0.0_f32;
+            for s in &mut scores {
+                *s = (*s - max_s).exp();
+                sum_e += *s;
+            }
+            for d in 0..hd {
+                let mut acc = 0.0_f32;
+                for ki in 0..seq {
+                    acc += (scores[ki] / sum_e) * v[(ki * heads + h) * hd + d];
+                }
+                out[qb + d] = acc;
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_klein_block(
+    w: &BTreeMap<String, Vec<f32>>,
+    prefix: &str,
+    x: &[f32],
+    segments: &[(usize, usize, &[f32])],
+    cos: &[f32],
+    sin: &[f32],
+    cfg: &Flux3KleinConfig,
+) -> Vec<f32> {
+    let d = cfg.dim;
+    let ff = cfg.ff_inner_dim();
+    let seq = x.len() / d;
+    let mut normed = vec![0.0_f32; seq * d];
+    for &(off, len, mod_row) in segments {
+        if len == 0 {
+            continue;
+        }
+        let n_seg = ref_ln_modulate(
+            &x[off * d..(off + len) * d],
+            &mod_row[0..d],
+            &mod_row[d..2 * d],
+            len,
+            d,
+            cfg.eps,
+        );
+        normed[off * d..(off + len) * d].copy_from_slice(&n_seg);
+    }
+
+    let q_raw = ref_linear(&normed, &w[&format!("{prefix}.attn.to_q.weight")], seq, d, d);
+    let k_raw = ref_linear(&normed, &w[&format!("{prefix}.attn.to_k.weight")], seq, d, d);
+    let v = ref_linear(&normed, &w[&format!("{prefix}.attn.to_v.weight")], seq, d, d);
+    let q = ref_head_rmsnorm_rope(
+        &q_raw,
+        &w[&format!("{prefix}.attn.norm_q.weight")],
+        cos,
+        sin,
+        seq,
+        cfg.num_heads,
+        cfg.head_dim,
+        cfg.eps,
+    );
+    let k = ref_head_rmsnorm_rope(
+        &k_raw,
+        &w[&format!("{prefix}.attn.norm_k.weight")],
+        cos,
+        sin,
+        seq,
+        cfg.num_heads,
+        cfg.head_dim,
+        cfg.eps,
+    );
+    let attn = ref_sdpa(&q, &k, &v, seq, cfg.num_heads, cfg.head_dim);
+    let attn_out = ref_linear(&attn, &w[&format!("{prefix}.attn.to_out.0.weight")], seq, d, d);
+
+    let h_ff = ref_linear(&normed, &w[&format!("{prefix}.ff.linear_in.weight")], seq, d, 2 * ff);
+    let mut act = vec![0.0_f32; seq * ff];
+    for s in 0..seq {
+        for i in 0..ff {
+            let g = h_ff[s * 2 * ff + i];
+            let u = h_ff[s * 2 * ff + ff + i];
+            act[s * ff + i] = (g / (1.0_f32 + (-g).exp())) * u;
+        }
+    }
+    let ff_out = ref_linear(&act, &w[&format!("{prefix}.ff.linear_out.weight")], seq, ff, d);
+
+    let mut out = x.to_vec();
+    for &(off, len, mod_row) in segments {
+        let gate = &mod_row[2 * d..3 * d];
+        for s in off..(off + len) {
+            for c in 0..d {
+                out[s * d + c] += gate[c] * (attn_out[s * d + c] + ff_out[s * d + c]);
+            }
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ref_klein_forward(
+    w: &BTreeMap<String, Vec<f32>>,
+    cfg: &Flux3KleinConfig,
+    latent: &[f32],
+    text: &[f32],
+    t_sin: &[f32],
+    t_zero_sin: &[f32],
+    t_target_sin: Option<&[f32]>,
+    ref_latents: Option<&[f32]>,
+    cos_joint: &[f32],
+    sin_joint: &[f32],
+) -> Vec<f32> {
+    let d = cfg.dim;
+    let td = cfg.timestep_channels;
+    let half = cfg.head_dim / 2;
+    let img_tokens = latent.len() / cfg.in_channels;
+    let txt_tokens = text.len() / cfg.joint_attention_dim;
+    let ref_tokens = ref_latents.map_or(0, |r| r.len() / cfg.cond_in_channels);
+
+    let embed_t = |t: &[f32]| -> Vec<f32> {
+        let h1 = ref_silu(&ref_linear(t, &w["timestep_embedder.linear_1.weight"], 1, td, d));
+        let mut emb = ref_linear(&h1, &w["timestep_embedder.linear_2.weight"], 1, d, d);
+        if let Some(tt) = t_target_sin {
+            let th1 = ref_silu(&ref_linear(
+                tt,
+                &w["target_timestep_embedder.linear_1.weight"],
+                1,
+                td,
+                d,
+            ));
+            let te = ref_linear(&th1, &w["target_timestep_embedder.linear_2.weight"], 1, d, d);
+            for (a, b) in emb.iter_mut().zip(te.iter()) {
+                *a += *b;
+            }
+        }
+        ref_silu(&emb)
+    };
+
+    let img_act = embed_t(t_sin);
+    let cond_act = embed_t(t_zero_sin);
+    let early_mod_img = ref_linear(&img_act, &w["early_stream_modulations.image.linear.weight"], 1, d, 3 * d);
+    let single_mod_img = ref_linear(&img_act, &w["single_stream_modulations.image.linear.weight"], 1, d, 3 * d);
+    let mod_final = ref_linear(&img_act, &w["norm_out.linear.weight"], 1, d, 2 * d);
+    let early_mod_txt = ref_linear(&cond_act, &w["early_stream_modulations.txt.linear.weight"], 1, d, 3 * d);
+    let single_mod_txt = ref_linear(&cond_act, &w["single_stream_modulations.txt.linear.weight"], 1, d, 3 * d);
+
+    let mut img_h = ref_linear(latent, &w["x_embedders.image.weight"], img_tokens, cfg.in_channels, d);
+    let mut txt_h = ref_linear(text, &w["context_embedder.weight"], txt_tokens, cfg.joint_attention_dim, d);
+
+    for i in 0..cfg.num_mode_blocks {
+        img_h = ref_klein_block(
+            w,
+            &format!("mode_blocks.image.{i}"),
+            &img_h,
+            &[(0, img_tokens, &early_mod_img)],
+            &cos_joint[0..img_tokens * half],
+            &sin_joint[0..img_tokens * half],
+            cfg,
+        );
+    }
+
+    let ref_bundle = if let Some(ref_lat) = ref_latents {
+        let early_mod_ref = ref_linear(
+            &cond_act,
+            &w["early_stream_modulations.image_cond.linear.weight"],
+            1,
+            d,
+            3 * d,
+        );
+        let single_mod_ref = ref_linear(
+            &cond_act,
+            &w["single_stream_modulations.image_cond.linear.weight"],
+            1,
+            d,
+            3 * d,
+        );
+        let mut ref_h = ref_linear(
+            ref_lat,
+            &w["x_embedders.image_cond.weight"],
+            ref_tokens,
+            cfg.cond_in_channels,
+            d,
+        );
+        let ref_start = (img_tokens + txt_tokens) * half;
+        let ref_end = ref_start + ref_tokens * half;
+        for i in 0..cfg.num_mode_blocks {
+            ref_h = ref_klein_block(
+                w,
+                &format!("mode_blocks.image_cond.{i}"),
+                &ref_h,
+                &[(0, ref_tokens, &early_mod_ref)],
+                &cos_joint[ref_start..ref_end],
+                &sin_joint[ref_start..ref_end],
+                cfg,
+            );
+        }
+        Some((ref_h, single_mod_ref))
+    } else {
+        None
+    };
+
+    let txt_start = img_tokens * half;
+    let txt_end = txt_start + txt_tokens * half;
+    for i in 0..cfg.num_mode_blocks {
+        txt_h = ref_klein_block(
+            w,
+            &format!("txt_mode_blocks.{i}"),
+            &txt_h,
+            &[(0, txt_tokens, &early_mod_txt)],
+            &cos_joint[txt_start..txt_end],
+            &sin_joint[txt_start..txt_end],
+            cfg,
+        );
+    }
+
+    let mut joint = Vec::with_capacity((img_tokens + txt_tokens + ref_tokens) * d);
+    joint.extend_from_slice(&img_h);
+    joint.extend_from_slice(&txt_h);
+    if let Some((ref rh, _)) = ref_bundle {
+        joint.extend_from_slice(rh);
+    }
+
+    for i in 0..cfg.num_single_blocks {
+        if let Some((_, ref single_mod_ref)) = ref_bundle {
+            joint = ref_klein_block(
+                w,
+                &format!("single_transformer_blocks.{i}"),
+                &joint,
+                &[
+                    (0, img_tokens, &single_mod_img),
+                    (img_tokens, txt_tokens, &single_mod_txt),
+                    (img_tokens + txt_tokens, ref_tokens, single_mod_ref),
+                ],
+                cos_joint,
+                sin_joint,
+                cfg,
+            );
+        } else {
+            joint = ref_klein_block(
+                w,
+                &format!("single_transformer_blocks.{i}"),
+                &joint,
+                &[
+                    (0, img_tokens, &single_mod_img),
+                    (img_tokens, txt_tokens, &single_mod_txt),
+                ],
+                cos_joint,
+                sin_joint,
+                cfg,
+            );
+        }
+    }
+
+    // Diffusers `AdaLayerNormContinuous`: (scale, shift).
+    let final_mod = ref_ln_modulate(
+        &joint[0..img_tokens * d],
+        &mod_final[d..2 * d],
+        &mod_final[0..d],
+        img_tokens,
+        d,
+        cfg.eps,
+    );
+    ref_linear(&final_mod, &w["proj_out.weight"], img_tokens, d, cfg.out_channels)
+}
+
+fn synthetic_f32_weight_map(cfg: &Flux3KleinConfig, seed: u64) -> BTreeMap<String, Vec<f32>> {
+    let (tensors, _) = derive_manifest_from_author_forward(cfg).unwrap();
+    tensors
+        .iter()
+        .enumerate()
+        .map(|(t_idx, exp)| {
+            let numel: usize = exp.shape.iter().map(|&d| d as usize).product();
+            (exp.key.clone(), synthetic_tensor_values(&exp.key, t_idx, numel, seed))
+        })
+        .collect()
+}
+
 #[test]
-fn flux3_structural_graph_key_distinguishes_flow_map_refs_cache_lora_and_cfg() {
-    let cfg = tiny_config(false);
-    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1024 * 1024).unwrap();
-    let rope = RopeTable::from_nd_axes(
-        &ctx,
-        &joint_position_ids(2, 2, 3, &[(1, 2)]),
-        &cfg.axes_dims_rope,
-        cfg.rope_theta,
-        RopeLayout::Interleaved,
-    )
-    .unwrap();
-    let mut slots = SlotPool::new();
-    let layout = Flux3StepLayout::prepare(
-        &ctx,
-        &mut slots,
-        &cfg,
-        4,
-        2,
-        1,
-        3,
-        Some(3),
-        rope,
-        None,
-        0,
-        11,
-        1,
-    )
-    .unwrap();
-    let mut layout_lora = Flux3StepLayout::prepare(
-        &ctx,
-        &mut slots,
-        &cfg,
-        4,
-        2,
-        1,
-        3,
-        Some(3),
-        layout.rope_joint.clone(),
-        None,
-        1,
-        11,
-        1,
-    )
-    .unwrap();
-    let h0 = layout.build_graph_key(&slots, false, true, false).fingerprint();
-    let h_flow = layout.build_graph_key(&slots, true, true, false).fingerprint();
-    let h_uncached = layout
-        .build_graph_key(&slots, false, false, false)
-        .fingerprint();
-    let h_uncond = layout
-        .build_graph_key(&slots, false, false, true)
-        .fingerprint();
-    let h_lora = layout_lora
-        .build_graph_key(&slots, false, true, false)
-        .fingerprint();
-    layout_lora.ref_count = 2;
-    let h_refc = layout_lora
-        .build_graph_key(&slots, false, true, false)
-        .fingerprint();
-    assert_ne!(h0, h_flow);
-    assert_ne!(h0, h_uncached);
-    assert_ne!(h_uncached, h_uncond);
-    assert_ne!(h0, h_lora);
-    assert_ne!(h_lora, h_refc);
+fn author_forward_matches_independent_eager_reference_base_distilled_and_multi_ref() {
+    for flow_map in [true, false] {
+        for ref_grids in [&[][..], &[(1u32, 2u32), (1u32, 1u32)][..]] {
+            let cfg = tiny_config(flow_map);
+            let (rows, cols) = (2u32, 2u32);
+            let img_tokens = (rows * cols) as usize;
+            let txt_tokens = 3usize;
+            let ref_tokens: usize = ref_grids.iter().map(|&(r, c)| (r * c) as usize).sum();
+
+            let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+            let resolver =
+                populate_synthetic_klein_weights(&cfg, 19, DType::F32, &mut backend).unwrap();
+            let ref_weights = synthetic_f32_weight_map(&cfg, 19);
+
+            let latent: Vec<f32> = (0..img_tokens * cfg.in_channels)
+                .map(|i| ((i as f32) * 0.13).sin() * 0.5)
+                .collect();
+            let text: Vec<f32> = (0..txt_tokens * cfg.joint_attention_dim)
+                .map(|i| ((i as f32) * 0.07).cos() * 0.4)
+                .collect();
+            let ref_lat: Option<Vec<f32>> = (ref_tokens > 0).then(|| {
+                (0..ref_tokens * cfg.cond_in_channels)
+                    .map(|i| ((i as f32) * 0.19).sin() * 0.3)
+                    .collect()
+            });
+
+            let positions = joint_position_ids(rows, cols, txt_tokens, ref_grids);
+            let (cos_f32, sin_f32) =
+                compute_nd_rope_tables_f32(&positions, &cfg.axes_dims_rope, cfg.rope_theta).unwrap();
+            let (cos_bytes, sin_bytes) =
+                encode_rope_tables_f32(&positions, &cfg.axes_dims_rope, cfg.rope_theta).unwrap();
+
+            let t_sin_bytes =
+                timestep_sinusoidal_bytes(0.75, cfg.timestep_channels, DType::F32).unwrap();
+            let t_zero_bytes =
+                timestep_sinusoidal_bytes(0.0, cfg.timestep_channels, DType::F32).unwrap();
+            let t_target_bytes = flow_map
+                .then(|| timestep_sinusoidal_bytes(0.5, cfg.timestep_channels, DType::F32).unwrap());
+
+            let t_sin_f32 = decode_f32_slice(&t_sin_bytes, DType::F32).unwrap();
+            let t_zero_f32 = decode_f32_slice(&t_zero_bytes, DType::F32).unwrap();
+            let t_target_f32 = t_target_bytes
+                .as_ref()
+                .map(|b| decode_f32_slice(b, DType::F32).unwrap());
+
+            let expected = ref_klein_forward(
+                &ref_weights,
+                &cfg,
+                &latent,
+                &text,
+                &t_sin_f32,
+                &t_zero_f32,
+                t_target_f32.as_deref(),
+                ref_lat.as_deref(),
+                &cos_f32,
+                &sin_f32,
+            );
+
+            let graph = record_flux3_klein_graph(
+                &cfg,
+                img_tokens,
+                txt_tokens,
+                ref_tokens,
+                DType::F32,
+                &resolver,
+            )
+            .unwrap();
+            let budget = HardwareBudget {
+                usable_vram_bytes: 256 * MIB,
+                vram_cap_bytes: None,
+                pcie_h2d_gbps: 25.0,
+                steps: 1,
+                block_compute_ms_hint: 5.0,
+            };
+            let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
+            verify_schedule(&graph, ladder.primary().unwrap()).unwrap();
+
+            let mut ordered = vec![
+                encode_f32_slice(&latent, DType::F32).unwrap(),
+                encode_f32_slice(&text, DType::F32).unwrap(),
+                t_sin_bytes.clone(),
+                t_zero_bytes.clone(),
+                cos_bytes.clone(),
+                sin_bytes.clone(),
+            ];
+            if let Some(tt) = t_target_bytes {
+                ordered.push(tt);
+            }
+            if let Some(ref rl) = ref_lat {
+                ordered.push(encode_f32_slice(rl, DType::F32).unwrap());
+            }
+            let mut inputs = BTreeMap::new();
+            for (&vid, b) in graph.inputs.iter().zip(ordered) {
+                inputs.insert(vid, b);
+            }
+            let (out, receipt) =
+                OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+            assert_eq!(out.allocations_during_run, 0);
+            assert_eq!(receipt.winning_mode, ResidencyMode::FullResident);
+            let actual = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
+
+            let max_err = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-4,
+                "flow_map={flow_map} ref_tokens={ref_tokens}: author forward diverged from eager ref (max_err={max_err})"
+            );
+
+            // For Base (`flow_map = false`), cached-condition split must match full forward bit-for-bit!
+            if !flow_map {
+                let half_bytes = (cfg.head_dim / 2) * 4;
+                let txt_start = img_tokens * half_bytes;
+                let txt_end = (img_tokens + txt_tokens) * half_bytes;
+                let ref_end = (img_tokens + txt_tokens + ref_tokens) * half_bytes;
+
+                let cond_g = record_flux3_conditions_graph(
+                    &cfg,
+                    txt_tokens,
+                    ref_tokens,
+                    DType::F32,
+                    &resolver,
+                )
+                .unwrap();
+                let cond_l = compile_plan_ladder(&cond_g, backend.target(), &budget).unwrap();
+                let mut cond_ord = vec![
+                    t_zero_bytes,
+                    encode_f32_slice(&text, DType::F32).unwrap(),
+                    cos_bytes[txt_start..txt_end].to_vec(),
+                    sin_bytes[txt_start..txt_end].to_vec(),
+                ];
+                if let Some(ref rl) = ref_lat {
+                    cond_ord.push(encode_f32_slice(rl, DType::F32).unwrap());
+                    cond_ord.push(cos_bytes[txt_end..ref_end].to_vec());
+                    cond_ord.push(sin_bytes[txt_end..ref_end].to_vec());
+                }
+                let mut cond_in = BTreeMap::new();
+                for (&vid, b) in cond_g.inputs.iter().zip(cond_ord) {
+                    cond_in.insert(vid, b);
+                }
+                let (cond_out, _) =
+                    OomStepDownRunner::run(&cond_g, &cond_l, &mut backend, &cond_in).unwrap();
+                assert_eq!(cond_out.allocations_during_run, 0);
+
+                let step_g = record_flux3_cached_step_graph(
+                    &cfg,
+                    img_tokens,
+                    txt_tokens,
+                    ref_tokens,
+                    DType::F32,
+                    &resolver,
+                )
+                .unwrap();
+                let step_l = compile_plan_ladder(&step_g, backend.target(), &budget).unwrap();
+                let mut step_ord = vec![
+                    encode_f32_slice(&latent, DType::F32).unwrap(),
+                    t_sin_bytes,
+                    cond_out.outputs[&cond_g.outputs[0]].clone(),
+                    cond_out.outputs[&cond_g.outputs[1]].clone(),
+                    cos_bytes,
+                    sin_bytes,
+                ];
+                if ref_tokens > 0 {
+                    step_ord.push(cond_out.outputs[&cond_g.outputs[2]].clone());
+                    step_ord.push(cond_out.outputs[&cond_g.outputs[3]].clone());
+                }
+                let mut step_in = BTreeMap::new();
+                for (&vid, b) in step_g.inputs.iter().zip(step_ord) {
+                    step_in.insert(vid, b);
+                }
+                let (step_out, _) =
+                    OomStepDownRunner::run(&step_g, &step_l, &mut backend, &step_in).unwrap();
+                assert_eq!(step_out.allocations_during_run, 0);
+                assert_eq!(
+                    step_out.outputs[&step_g.outputs[0]],
+                    out.outputs[&graph.outputs[0]],
+                    "Base cached-condition split must be bit-identical to full single-recording forward"
+                );
+            }
+        }
+    }
 }
 
 // ============================================================================
-// 4. Layout-Table Reconciler & Reference Prep
+// 4. Residency Regimes, Zero Unplanned Allocations, & OOM Step-Down Parity
+// ============================================================================
+
+#[test]
+fn author_residency_ladder_zero_allocs_and_oom_stepdown_bit_identical() {
+    // 2 mode blocks (2 img + 2 txt) + 2 single blocks = 6 streamed blocks + pinned shared.
+    let cfg = tiny_config(true);
+    let (img_tokens, txt_tokens) = (4usize, 2usize);
+    let positions = joint_position_ids(2, 2, txt_tokens, &[]);
+    let (cos_bytes, sin_bytes) =
+        encode_rope_tables_f32(&positions, &cfg.axes_dims_rope, cfg.rope_theta).unwrap();
+    let latent_bytes = encode_f32_slice(&vec![0.15_f32; img_tokens * cfg.in_channels], DType::Bf16).unwrap();
+    let text_bytes =
+        encode_f32_slice(&vec![0.05_f32; txt_tokens * cfg.joint_attention_dim], DType::Bf16).unwrap();
+    let t_sin = timestep_sinusoidal_bf16(0.8, cfg.timestep_channels).unwrap();
+    let t_zero = timestep_sinusoidal_bf16(0.0, cfg.timestep_channels).unwrap();
+    let t_target = timestep_sinusoidal_bf16(0.6, cfg.timestep_channels).unwrap();
+
+    let mut backend_full = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let resolver =
+        populate_synthetic_klein_weights(&cfg, 31, DType::Bf16, &mut backend_full).unwrap();
+    let graph = record_flux3_klein_graph(&cfg, img_tokens, txt_tokens, 0, DType::Bf16, &resolver).unwrap();
+    assert_eq!(graph.blocks.len(), 2 * cfg.num_mode_blocks + cfg.num_single_blocks);
+
+    let mut inputs = BTreeMap::new();
+    for (&vid, b) in graph.inputs.iter().zip([
+        latent_bytes,
+        text_bytes,
+        t_sin,
+        t_zero,
+        cos_bytes,
+        sin_bytes,
+        t_target,
+    ]) {
+        inputs.insert(vid, b);
+    }
+
+    // 1. Generous budget -> FullResident; warm 2nd call moves 0 B for pinned weights!
+    let open_budget = HardwareBudget {
+        usable_vram_bytes: 256 * MIB,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 4,
+        block_compute_ms_hint: 5.0,
+    };
+    let ladder = compile_plan_ladder(&graph, backend_full.target(), &open_budget).unwrap();
+    let (out_full, receipt_full) =
+        OomStepDownRunner::run(&graph, &ladder, &mut backend_full, &inputs).unwrap();
+    assert_eq!(receipt_full.winning_mode, ResidencyMode::FullResident);
+    assert_eq!(out_full.allocations_during_run, 0);
+    assert!(backend_full.stats().pinned_bytes_uploaded_total > 0);
+    let pinned_after_cold = backend_full.stats().pinned_bytes_uploaded_total;
+
+    let (out_warm, _) =
+        OomStepDownRunner::run(&graph, &ladder, &mut backend_full, &inputs).unwrap();
+    assert_eq!(out_warm.outputs, out_full.outputs);
+    assert_eq!(out_warm.allocations_during_run, 0);
+    assert_eq!(backend_full.stats().pinned_bytes_uploaded_last_run, 0);
+    assert_eq!(backend_full.stats().pinned_bytes_uploaded_total, pinned_after_cold);
+    assert!(backend_full.stats().warm_prepare_hits >= 1);
+
+    // 2. Tight injected OOM cap -> FullResident OOMs, drains cleanly, steps down to
+    //    PartialResidentPin / streaming, 0 unplanned allocs, and matches FullResident bit-for-bit!
+    //    6 blocks * 2 MiB + arena(2 MiB) + pinned(2 MiB) = 16 MiB FullResident; cap at 12 MiB!
+    let mut backend_oom = CudaExecBackend::with_config(
+        Engine::cpu(SmArch::Sm120),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: Some(6 * VMM_PAGE_GRANULARITY_BYTES), // 12 MiB
+        },
+    );
+    let _ = populate_synthetic_klein_weights(&cfg, 31, DType::Bf16, &mut backend_oom).unwrap();
+    let (out_oom, receipt_oom) =
+        OomStepDownRunner::run(&graph, &ladder, &mut backend_oom, &inputs).unwrap();
+    assert!(
+        receipt_oom.step_downs >= 1,
+        "expected OOM step-down from FullResident, got {receipt_oom:?}"
+    );
+    assert_ne!(receipt_oom.winning_mode, ResidencyMode::FullResident);
+    assert!(backend_oom.stats().drain_count >= 1);
+    assert_eq!(out_oom.allocations_during_run, 0);
+    assert_eq!(
+        out_oom.outputs, out_full.outputs,
+        "OOM step-down residency change must preserve bit-identical outputs"
+    );
+
+    // 3. Negative control: an injected unplanned allocation after Ready MUST fail loudly!
+    let mut backend_bad = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+    let _ = populate_synthetic_klein_weights(&cfg, 31, DType::Bf16, &mut backend_bad).unwrap();
+    backend_bad.inject_unplanned_alloc_at_node = Some(NodeId(0));
+    let err = OomStepDownRunner::run(&graph, &ladder, &mut backend_bad, &inputs)
+        .expect_err("unplanned allocation after Ready must fail loudly");
+    assert!(matches!(err, ExecError::UnplannedAllocation { count: 1 }));
+}
+
+// ============================================================================
+// 5. Layout-Table Reconciler, Reference Prep & Negative Config Tests
 // ============================================================================
 
 #[test]
 fn reference_prep_and_layout_table_reconciler_match_python_package() {
-    // Lone reference canvas (never upscaled, 16-px grid, <= 4 MiP)
     let (fit, canvas) = reference_canvas(500, 300).unwrap();
     assert_eq!(fit, (500, 300));
     assert_eq!(canvas, (512, 304));
@@ -511,7 +1171,6 @@ fn reference_prep_and_layout_table_reconciler_match_python_package() {
     assert_eq!((mw, mh), (48, 32));
     assert_eq!(multi_rgb.len(), 48 * 32 * 3);
 
-    // Layout box conversion & detection (including round_ties_even matching Python round())
     assert_eq!(canvas_box([0.1, 0.2, 0.5, 0.8]), [200, 100, 800, 500]);
     assert_eq!(canvas_box([0.0005, 0.0015, 0.5, 0.5]), [2, 0, 500, 500]);
 
@@ -521,7 +1180,6 @@ fn reference_prep_and_layout_table_reconciler_match_python_package() {
     assert_eq!(detected.0, "A red <obj_1> on a table");
     assert_eq!(detected.1.len(), 1);
 
-    // Reconcile: upsampler renamed locked box `obj_1` -> `item_a` (IoU >= 0.9) and added `obj_2`
     let locked: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(
         r#"[{"id":"obj_1","bbox":[100,200,400,500],"desc":"original"}]"#,
     )
@@ -538,17 +1196,12 @@ fn reference_prep_and_layout_table_reconciler_match_python_package() {
     assert_eq!(rows[0]["desc"], "ceramic mug");
     assert_eq!(rows[1]["id"], "obj_2");
 
-    // Reconcile when locked row omits `desc` and upsampler provides none -> emits `"desc": ""`
     let locked_no_desc: Vec<serde_json::Map<String, serde_json::Value>> =
         serde_json::from_str(r#"[{"id":"obj_1","bbox":[100,200,400,500]}]"#).unwrap();
     let rec_empty = reconcile_layout_table("A <obj_1> []", &locked_no_desc);
     let (_, rows_empty) = detect_layout_table(&rec_empty).expect("valid empty-desc table");
     assert_eq!(rows_empty[0].get("desc"), Some(&serde_json::json!("")));
 }
-
-// ============================================================================
-// 5. Negative Error::Config Tests (Zero Dims / Invalid Shapes)
-// ============================================================================
 
 #[test]
 fn invalid_configs_and_shapes_fail_with_error_config() {
@@ -562,7 +1215,7 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
 
     let mut bad = Flux3KleinConfig::distilled();
     bad.dim = 3072;
-    bad.num_heads = 16; // 16 * 128 != 3072
+    bad.num_heads = 16;
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
     let mut bad = Flux3KleinConfig::distilled();
@@ -582,7 +1235,7 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
     let mut bad = Flux3KleinConfig::distilled();
-    bad.timestep_channels = 15; // odd
+    bad.timestep_channels = 15;
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
     let mut bad = Flux3KleinConfig::distilled();
@@ -594,44 +1247,16 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
     let mut bad = Flux3KleinConfig::distilled();
-    bad.axes_dims_rope = [16, 16, 16, 16]; // sum 64 != head_dim 128
+    bad.axes_dims_rope = [16, 16, 16, 16];
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
     let mut bad = Flux3KleinConfig::distilled();
     bad.eps = -1e-6;
     assert!(matches!(bad.validate(), Err(Error::Config(_))));
 
+    assert!(matches!(Flux3KleinModel::new(bad.clone()), Err(Error::Config(_))));
     assert!(matches!(
-        Flux3KleinModel::new(bad.clone()),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        Flux3Transformer2DModel::load(bad, &WeightLoader::manifest()),
-        Err(Error::Config(_))
-    ));
-
-    // Invalid step layout & utility shapes
-    let cfg = tiny_config(false);
-    let ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 1024 * 1024).unwrap();
-    let rope = RopeTable::from_nd_axes(
-        &ctx,
-        &joint_position_ids(1, 2, 2, &[]),
-        &cfg.axes_dims_rope,
-        cfg.rope_theta,
-        RopeLayout::Interleaved,
-    )
-    .unwrap();
-    let mut slots = SlotPool::new();
-    assert!(matches!(
-        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 0, 0, 0, 2, None, rope.clone(), None, 0, 0, 1),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 3, 0, 0, 2, None, rope.clone(), None, 0, 0, 1),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        Flux3StepLayout::prepare(&ctx, &mut slots, &cfg, 2, 2, 0, 2, None, rope, None, 0, 0, 1),
+        derive_manifest_from_author_forward(&bad),
         Err(Error::Config(_))
     ));
     assert!(matches!(
@@ -646,14 +1271,12 @@ fn invalid_configs_and_shapes_fail_with_error_config() {
         truncate_schedule_for_denoise(&[1.0, 0.0], 0.0),
         Err(Error::Config(_))
     ));
-    assert!(matches!(
-        reference_canvas(0, 128),
-        Err(Error::Config(_))
-    ));
+    assert!(matches!(reference_canvas(0, 128), Err(Error::Config(_))));
 }
 
 // ============================================================================
-// 6. ModelPlugin End-to-End Execution, Taps, Preemption & Schema Enforcement
+// 6. End-to-End `Flux3KleinPlugin` Execution, Cold-Boot Stages, Taps,
+//    Warm Plan Persistence, Adapter Hot-Swap, Cancellation & Yield Gate
 // ============================================================================
 
 struct TinyMockTextEncoder {
@@ -685,7 +1308,6 @@ impl strassen_model::TextEncoderService for TinyMockTextEncoder {
 }
 
 fn build_tiny_flux2_vae(latent_channels: u64) -> crate::Flux2Vae {
-    use strassen_components::vae::{VaeConfig, VaeDecoder, VaeEncoder};
     let mut cfg = VaeConfig::flux2();
     cfg.latent_channels = latent_channels;
     cfg.block_out_channels = vec![8, 8, 8, 8];
@@ -701,31 +1323,18 @@ fn build_tiny_flux2_vae(latent_channels: u64) -> crate::Flux2Vae {
 }
 
 #[test]
-fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_end() {
-    use std::sync::Arc;
-    use std::thread;
-
-    use cozy_plugin_spec::{ImageFormat, ModelOutput, SchemaError};
-    use serde_json::json;
-    use strassen::{StepYieldGate, YieldWaitOutcome};
-    use strassen_components::vae::{SHARED_FLUX2_VAE_RESOURCE_KEY, SharedFlux2VaeHandle};
-    use strassen_model::{ErasedModelPlugin, LocalRunHarness, ModelError, ModelPlugin, compare_against_oracle};
-
-    use crate::{Flux3KleinPlugin, Flux3KleinSession};
-
+fn model_plugin_executes_author_dit_vae_stages_taps_lora_cancel_and_yield_gate_end_to_end() {
     for flow_map in [true, false] {
         let cfg = tiny_config(flow_map);
-        let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic(QuantLane::Bf16, 42);
-        let transformer = Flux3Transformer2DModel::load(cfg.clone(), &loader).expect("load tiny DiT");
-        // tiny_config has in_channels=16 => packed 2x2 patchify of latent_channels=4 -> 16 channels, patch_px=16
+        let engine = Engine::cpu(SmArch::Sm120);
         let vae = Arc::new(build_tiny_flux2_vae(4));
-        let session = Flux3KleinSession::new(Arc::clone(&engine), transformer, false);
+        let session =
+            Flux3KleinSession::synthetic(Arc::clone(&engine), cfg.clone(), 42, DType::Bf16, false)
+                .unwrap();
 
         let plugin = Flux3KleinPlugin::new().with_graphs(false);
         assert_eq!(plugin.spec().id, "_/flux.3-klein");
 
-        // Preempt between step 0 and step 1 via StepYieldGate.
         let gate = StepYieldGate::new_arc();
         let handle = gate.request_yield();
         let waiter = thread::spawn(move || {
@@ -783,6 +1392,13 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
             (out, report, emitted_len)
         };
 
+        // Explicit cold-boot stage attribution BEFORE denoising!
+        assert_eq!(
+            harness.sink.stages,
+            vec!["loading text encoder", "encoding prompt", "denoising", "decoding"],
+            "flow_map={flow_map} must emit explicit TE stages before denoising"
+        );
+
         let outcome = waiter.join().unwrap();
         assert!(matches!(outcome, YieldWaitOutcome::Yielded { step_idx: 0, .. }));
         assert_eq!(emitted_len, 1);
@@ -798,7 +1414,6 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
             other => panic!("expected ModelOutput::Image, got {other:?}"),
         }
 
-        // Verify all 4 required parity oracle taps were captured cleanly.
         let tap_names: Vec<&str> = report.taps.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(
             tap_names,
@@ -808,15 +1423,73 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
         assert!(report.decoded_rgb.is_some());
         assert!(report.output_digest.is_some());
 
-        // Second warm invocation on the same session must produce identical oracle taps (100% deterministic).
-        let report_warm = {
+        // Second warm invocation on the SAME session hits cached plans with 0 B pinned movement
+        // and reproduces bit-identical oracle taps!
+        let (report_warm, warm_plans, warm_pinned_last) = {
             let mut ctx = harness.ctx().unwrap();
-            let _ = plugin.run_wire(&mut ctx, ep, payload).unwrap();
-            ctx.oracle_report(plugin.spec().id, "f32", 7)
+            let _ = plugin.run_wire(&mut ctx, ep, payload.clone()).unwrap();
+            let rep = ctx.oracle_report(plugin.spec().id, "f32", 7);
+            let sess = ctx.session_as_mut::<Flux3KleinSession>().unwrap();
+            (
+                rep,
+                sess.cached_plan_count(),
+                sess.backend().stats().pinned_bytes_uploaded_last_run,
+            )
         };
+        assert!(warm_plans >= 1, "warm session must persist compiled plans");
+        assert_eq!(
+            warm_pinned_last, 0,
+            "warm second run must move 0 B for pinned prefix weights"
+        );
         let cmp = compare_against_oracle(&report, &report_warm, 0.9999, 60.0)
             .expect("warm re-run must match oracle bit-for-bit");
         assert!(cmp.passed);
+
+        // Adapter replacement (`set_loras`) must invalidate cached weights/conditions and alter output!
+        let lora_delta = LoraLayerDelta::new(
+            "proj_out",
+            cfg.dim,
+            cfg.out_channels,
+            2,
+            4.0,
+            vec![0.5_f32; 2 * cfg.dim],
+            vec![0.5_f32; cfg.out_channels * 2],
+            None,
+            LoraFormat::DiffusersLora,
+        )
+        .unwrap();
+        let lora_set = Arc::new(LoraSet::empty().with_adapter(LoraAdapter::from_layers(
+            "test-lora",
+            LoraFormat::DiffusersLora,
+            1.0,
+            vec![lora_delta],
+        )));
+        let report_lora = {
+            let mut ctx = harness.ctx().unwrap();
+            ctx.session_as_mut::<Flux3KleinSession>()
+                .unwrap()
+                .set_loras(lora_set)
+                .unwrap();
+            let _ = plugin.run_wire(&mut ctx, ep, payload.clone()).unwrap();
+            ctx.oracle_report(plugin.spec().id, "f32", 7)
+        };
+        assert_ne!(
+            report_lora.taps[1].sketch, report.taps[1].sketch,
+            "replacing LoRA adapter must measurably change step-0 velocity output"
+        );
+
+        // Cooperative cancellation must abort cleanly.
+        {
+            harness
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            let mut ctx = harness.ctx().unwrap();
+            let cancel_err = plugin.run_wire(&mut ctx, ep, payload).unwrap_err();
+            assert!(matches!(cancel_err, ModelError::Cancelled));
+            harness
+                .cancel
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
 
         // Retired field `keep_unchanged` and unknown keys must fail closed.
         {
@@ -841,14 +1514,6 @@ fn model_plugin_executes_real_dit_vae_denoise_loop_taps_and_yield_gate_end_to_en
 
 #[test]
 fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect_rules() {
-    use cozy_plugin_spec::{MediaKind, ResolvedStagedMedia, StagedInputs};
-    use serde_json::json;
-    use strassen_model::{ErasedModelPlugin, PrepareMeta};
-
-    use crate::{
-        Flux3KleinPlugin, resolve_flux3_klein_canvas_dimensions, resolve_flux3_klein_size,
-    };
-
     let plugin = Flux3KleinPlugin::new();
     let meta = PrepareMeta {
         application: String::new(),
@@ -859,7 +1524,6 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
         encode_only: false,
     };
 
-    // 1. Default generate (Base) vs generate_turbo vs image vs upscale.
     let p_base = plugin.prepare_wire("generate", json!({}), &meta).unwrap();
     assert!(!p_base.turbo);
     assert_eq!(p_base.features["steps"], json!(50));
@@ -887,11 +1551,8 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
     assert!(p_up.turbo);
     assert_eq!(p_up.features["upscale"], json!(true));
     assert_eq!(p_up.features["denoise"], json!(0.75));
-    // Unstaged file fails closed during resolve_staged_prepared.
     assert!(
-        plugin
-            .resolve_staged_prepared(&mut p_up, &StagedInputs::new())
-            .is_err()
+        ModelPlugin::resolve_staged_prepared(&plugin, &mut p_up, &StagedInputs::new()).is_err()
     );
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("lowres.png");
@@ -901,9 +1562,8 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
         MediaKind::Image,
         p,
     ));
-    plugin.resolve_staged_prepared(&mut p_up, &staged).unwrap();
+    ModelPlugin::resolve_staged_prepared(&plugin, &mut p_up, &staged).unwrap();
 
-    // 2. Edit target promotion + boxes/regions + raw path rejection (cr-359).
     let raw_path_err = plugin
         .prepare_wire(
             "generate_turbo",
@@ -939,13 +1599,8 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
     assert!(pre_prompt.contains("\"tgt_bbox\":[300,100,800,400]"));
     assert!(pre_prompt.contains("neon sign \\\"CAFE\\\""));
 
-    // 3. Rejects > 10 references, unknown box keys, degenerate boxes, and non-bool prompt_drafting.
     let eleven: Vec<serde_json::Value> = (0..11).map(|i| json!(format!("img-{i}.png"))).collect();
-    assert!(
-        plugin
-            .prepare_wire("generate", json!({"references": eleven}), &meta)
-            .is_err()
-    );
+    assert!(plugin.prepare_wire("generate", json!({"references": eleven}), &meta).is_err());
     assert!(
         plugin
             .prepare_wire("generate", json!({"boxes": {"ghost": [0.1, 0.1, 0.5, 0.5]}}), &meta)
@@ -960,13 +1615,8 @@ fn plugin_prepare_covers_all_entrypoints_boxes_regions_edit_promotion_and_aspect
             )
             .is_err()
     );
-    assert!(
-        plugin
-            .prepare_wire("generate", json!({"prompt_drafting": "yes"}), &meta)
-            .is_err()
-    );
+    assert!(plugin.prepare_wire("generate", json!({"prompt_drafting": "yes"}), &meta).is_err());
 
-    // 4. Canvas dimension inheritance rules (Owner decisions 2026-12-17 & 2026-12-18).
     assert_eq!(
         resolve_flux3_klein_canvas_dimensions(1024, 1024, false, false, false, None, Some((1920, 1080))).unwrap(),
         (1024, 1024)
