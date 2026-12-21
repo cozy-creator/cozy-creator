@@ -10,6 +10,7 @@ mod dtype;
 mod fit;
 pub mod json;
 mod model;
+mod operation_fit;
 mod role;
 pub mod tables;
 mod value;
@@ -28,6 +29,7 @@ pub use model::{
     check_file, label, model_name, newest_by, newest_first, Model, Release, ReleaseVisibility,
     Tree, CHUNKS_DIR, ROOT_ORG,
 };
+pub use operation_fit::{fit_operations, FitBinding, FitSource, OperationFit};
 pub use tables::{
     tensor_key_matches_pattern, TableEntry, TableIndex, TABLE_INDEX_FORMAT, TABLE_INDEX_PATH,
 };
