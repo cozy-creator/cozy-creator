@@ -1125,26 +1125,6 @@ impl<T: PinnedBackingPayload + 'static> SharedPinnedHostWeightCache<T> {
 /// ComfyUI NVFP4 with `nibble_order="high_first"` or `scale_layout="cublas_128x4"`, or
 /// compressed-tensors `global_scale="divide"`) fail loudly instead of silently corrupting inference.
 pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
-    if let Body::Encoded { encoding, parts } = &tensor.body
-        && encoding.scheme == "fp8.tensorwise"
-    {
-        if !encoding.params.is_empty() {
-            return Err(Error::Weights(format!(
-                "tensor {:?}: fp8.tensorwise forbids params, found {:?}",
-                tensor.key, encoding.params
-            )));
-        }
-        for req_role in ["weight", "scale"] {
-            if !parts.iter().any(|p| p.role == req_role) {
-                return Err(Error::Weights(format!(
-                    "tensor {:?}: encoding fp8.tensorwise missing required part role {req_role:?}",
-                    tensor.key
-                )));
-            }
-        }
-        return Ok(QuantLane::Fp8Tensorwise);
-    }
-
     match ExecLayout::validate_canonical(tensor).map_err(|e| Error::Weights(e.to_string()))? {
         ExecLayout::Plain(Dtype::BF16) => Ok(QuantLane::Bf16),
         ExecLayout::Plain(Dtype::F16) => Ok(QuantLane::Fp16),
@@ -1158,6 +1138,7 @@ pub fn quant_lane_from_tensor(tensor: &Tensor) -> Result<QuantLane> {
             tensor.key
         ))),
         ExecLayout::Int8ConvRot => Ok(QuantLane::Int8ConvRot),
+        ExecLayout::Fp8Tensorwise => Ok(QuantLane::Fp8Tensorwise),
         ExecLayout::Fp8Rowwise => Ok(QuantLane::Fp8Rowwise),
         ExecLayout::Nvfp4 => Ok(QuantLane::Nvfp4),
         ExecLayout::SvdqNvfp4 => Ok(QuantLane::SvdqNvfp4),
@@ -6559,7 +6540,8 @@ mod tests {
                     let w_len = rows * (cols / 2);
                     let w_part = Part {
                         role: "weight".into(),
-                        dtype: Dtype::U8,
+                        // Match the packed part emitted by the W4A8 encoder.
+                        dtype: Dtype::I8,
                         shape: w_shape,
                         chunk: 0,
                         offset: cursor,
@@ -6659,6 +6641,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn w4a8_rejects_an_unsigned_weight_part_before_binding() {
+        let model = TestDitArch { blocks: 1 };
+        let header = make_test_header_for_lane(&model, QuantLane::W4A8ConvRot);
+        let mut wire = header.tensor("transformer", "blocks.0.attn.to_q.weight").unwrap().clone();
+        assert_eq!(quant_lane_from_tensor(&wire).unwrap(), QuantLane::W4A8ConvRot);
+        let Body::Encoded { parts, .. } = &mut wire.body else { unreachable!() };
+        parts.iter_mut().find(|part| part.role == "weight").unwrap().dtype = Dtype::U8;
+        assert!(quant_lane_from_tensor(&wire).is_err());
     }
 
     #[test]
