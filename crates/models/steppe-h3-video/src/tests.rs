@@ -777,7 +777,7 @@ fn author_warm_plan_cache_zero_pinned_movement_and_oom_stepdown_parity() {
         record_steppe_blocks_and_head_graph(&cfg, 1, 2, 8, 8, DType::F32, &resolver).unwrap();
     let ladder = compile_plan_ladder_prepared(
         &body_graph,
-        ExecTarget::CpuFallback,
+        ExecTarget::CpuRef,
         &HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,

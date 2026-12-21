@@ -1000,7 +1000,7 @@ fn author_warm_plan_cache_zero_pinned_movement_and_oom_stepdown_parity() {
     .unwrap();
     let wan_ladder = compile_plan_ladder_prepared(
         &wan_graph,
-        ExecTarget::CpuFallback,
+        ExecTarget::CpuRef,
         &HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
@@ -1051,7 +1051,7 @@ fn author_warm_plan_cache_zero_pinned_movement_and_oom_stepdown_parity() {
     .unwrap();
     let flash_ladder = compile_plan_ladder_prepared(
         &flash_graph,
-        ExecTarget::CpuFallback,
+        ExecTarget::CpuRef,
         &HardwareBudget {
             usable_vram_bytes: 512 * 1024 * 1024,
             vram_cap_bytes: None,
