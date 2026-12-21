@@ -8,12 +8,12 @@
 //! content-addressed disk caches, the merged weights are baked once and reused via `mmap`
 //! on every subsequent reload with zero runtime LoRA overhead.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 
 use serde::Deserialize;
 use serde_json::Value;
-use tensorfs::format::{Body, Component, Dtype};
+use tensorfs::format::{Body, Component, Dtype, Tensor};
 use tensorfs::sha256::{Sha256, hex as sha256_hex};
 use tensorfs::store::{Checkpoint, component_weights_fingerprint};
 
@@ -189,7 +189,7 @@ pub fn normalize_lora_module_key(raw: &str) -> String {
     s.to_owned()
 }
 
-/// Parse a PEFT LoRA factor tensor key into `(normalized_module_key, kind)`.
+/// One role in a PEFT module. Alpha scales the pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoraFactorKind {
     A,
@@ -197,12 +197,12 @@ enum LoraFactorKind {
     Alpha,
 }
 
-fn parse_peft_factor_key(key: &str) -> Option<(String, LoraFactorKind)> {
-    if let Some(stem) = key.strip_suffix(".alpha") {
-        return Some((normalize_lora_module_key(stem), LoraFactorKind::Alpha));
-    }
-    if let Some(stem) = key.strip_suffix(".lora_alpha") {
-        return Some((normalize_lora_module_key(stem), LoraFactorKind::Alpha));
+fn parse_peft_factor_key(key: &str) -> Option<(String, LoraFactorKind, Option<&str>)> {
+    if let Some(stem) = key
+        .strip_suffix(".alpha")
+        .or_else(|| key.strip_suffix(".lora_alpha"))
+    {
+        return Some((normalize_lora_module_key(stem), LoraFactorKind::Alpha, None));
     }
     let without_weight = key.strip_suffix(".weight").unwrap_or(key);
     for (suffix, kind) in [
@@ -212,17 +212,61 @@ fn parse_peft_factor_key(key: &str) -> Option<(String, LoraFactorKind)> {
         (".lora_up", LoraFactorKind::B),
     ] {
         if let Some(stem) = without_weight.strip_suffix(suffix) {
-            return Some((normalize_lora_module_key(stem), kind));
+            return Some((normalize_lora_module_key(stem), kind, None));
         }
         // Named PEFT adapter spelling: `<module>.lora_A.<adapter_name>.weight`.
         if let Some((prefix, adapter_name)) = without_weight.rsplit_once('.')
             && !adapter_name.is_empty()
             && let Some(stem) = prefix.strip_suffix(suffix)
         {
-            return Some((normalize_lora_module_key(stem), kind));
+            return Some((normalize_lora_module_key(stem), kind, Some(adapter_name)));
         }
     }
     None
+}
+
+#[derive(Default)]
+struct PeftFactors<'a> {
+    a: Option<&'a Tensor>,
+    b: Option<&'a Tensor>,
+    alpha: Option<&'a Tensor>,
+    adapter: Option<&'a str>,
+}
+
+/// One direct adapter checkpoint contributes at most one pair per normalized module.
+/// Separate sources and explicit composed graphs can still stack their own pairs.
+fn index_peft_factors(comp: &Component) -> Result<BTreeMap<String, PeftFactors<'_>>> {
+    let mut modules = BTreeMap::<String, PeftFactors<'_>>::new();
+    for tensor in &comp.tensors {
+        let Some((name, kind, adapter)) = parse_peft_factor_key(&tensor.key) else {
+            continue;
+        };
+        let factors = modules.entry(name).or_default();
+        if kind != LoraFactorKind::Alpha {
+            if let Some(first) = factors.a.or(factors.b) {
+                if factors.adapter != adapter {
+                    return Err(LoraError::Metadata(format!(
+                        "LoRA factors `{}` and `{}` name different adapters in component {:?}",
+                        first.key, tensor.key, comp.name
+                    )));
+                }
+            } else {
+                factors.adapter = adapter;
+            }
+        }
+        let role = match kind {
+            LoraFactorKind::A => &mut factors.a,
+            LoraFactorKind::B => &mut factors.b,
+            LoraFactorKind::Alpha => &mut factors.alpha,
+        };
+        if let Some(previous) = role.replace(tensor) {
+            return Err(LoraError::Metadata(format!(
+                "duplicate LoRA {kind:?} in component {:?}: `{}` and `{}`",
+                comp.name, previous.key, tensor.key
+            )));
+        }
+    }
+    Ok(modules)
 }
 
 /// Read an optional JSON asset from `ck` (trying bare name and `<component>/<name>`).
@@ -238,23 +282,32 @@ fn read_adapter_config_json(ck: &Checkpoint, comp: &Component) -> Option<Value> 
     None
 }
 
-fn resolve_component_lora_config(
-    ck: &Checkpoint,
-    comp: &Component,
-) -> (Option<f64>, bool) {
-    let cfg_alpha = comp.config.get("lora_alpha").and_then(Value::as_f64);
+fn resolve_component_lora_config(ck: &Checkpoint, comp: &Component) -> Result<(Option<f64>, bool)> {
+    let alpha = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_f64().map(Some).ok_or_else(|| {
+            LoraError::Metadata(format!(
+                "LoRA component {:?} requires a scalar numeric lora_alpha",
+                comp.name
+            ))
+        }),
+    };
+    let cfg_alpha = alpha(comp.config.get("lora_alpha"))?;
     let cfg_rslora = comp.config.get("use_rslora").and_then(Value::as_bool);
     if cfg_alpha.is_some() && cfg_rslora.is_some() {
-        return (cfg_alpha, cfg_rslora.unwrap_or(false));
+        return Ok((cfg_alpha, cfg_rslora.unwrap_or(false)));
     }
     if let Some(asset) = read_adapter_config_json(ck, comp) {
-        let asset_alpha = cfg_alpha.or_else(|| asset.get("lora_alpha").and_then(Value::as_f64));
+        let asset_alpha = match cfg_alpha {
+            Some(a) => Some(a),
+            None => alpha(asset.get("lora_alpha"))?,
+        };
         let asset_rslora = cfg_rslora
             .or_else(|| asset.get("use_rslora").and_then(Value::as_bool))
             .unwrap_or(false);
-        return (asset_alpha, asset_rslora);
+        return Ok((asset_alpha, asset_rslora));
     }
-    (cfg_alpha, cfg_rslora.unwrap_or(false))
+    Ok((cfg_alpha, cfg_rslora.unwrap_or(false)))
 }
 
 fn wrap_lora_store_err(
@@ -326,14 +379,23 @@ fn decode_f32_bytes(dtype: &Dtype, raw: &[u8], tensor_name: &str) -> Result<Vec<
     }
 }
 
-fn read_scalar_f32(ck: &Checkpoint, comp: &str, key: &str, dtype: &Dtype) -> Result<f32> {
+fn read_scalar_f32(ck: &Checkpoint, comp: &str, tensor: &Tensor) -> Result<f32> {
+    let key = &tensor.key;
+    let invalid = || {
+        LoraError::Metadata(format!(
+            "LoRA alpha tensor `{key}` in component {comp:?} must have one element"
+        ))
+    };
+    if tensor.shape.iter().any(|&dim| dim != 1) {
+        return Err(invalid());
+    }
     let raw = ck
         .read(comp, key)
         .map_err(|e| wrap_lora_store_err(ck, comp, key, e))?;
-    let vals = decode_f32_bytes(dtype, &raw, key)?;
-    vals.first().copied().ok_or_else(|| {
-        LoraError::Metadata(format!("empty scalar alpha tensor `{key}` in component {comp:?}"))
-    })
+    match decode_f32_bytes(&tensor.dtype, &raw, key)?.as_slice() {
+        [value] => Ok(*value),
+        _ => Err(invalid()),
+    }
 }
 
 impl LoraOverlay {
@@ -375,7 +437,7 @@ impl LoraOverlay {
                     })?
             };
             let comp_name = comp.name.clone();
-            let (config_alpha, use_rslora) = resolve_component_lora_config(&ck, comp);
+            let (config_alpha, use_rslora) = resolve_component_lora_config(&ck, comp)?;
 
             let comp_fp = component_weights_fingerprint(&ck, &comp_name)
                 .unwrap_or_else(|_| ck.id().sha256.clone());
@@ -391,34 +453,17 @@ impl LoraOverlay {
             }
             fp_hasher.update(&[u8::from(use_rslora)]);
 
-            let mut a_tensors: HashMap<String, (String, Vec<u64>)> = HashMap::new();
-            let mut b_tensors: HashMap<String, (String, Vec<u64>)> = HashMap::new();
-            let mut alpha_tensors: HashMap<String, (String, Dtype)> = HashMap::new();
-
-            for t in &comp.tensors {
-                let Some((norm_mod, kind)) = parse_peft_factor_key(&t.key) else {
-                    continue;
+            let factors = index_peft_factors(comp)?;
+            let adapter_modules = factors.len();
+            for (norm_mod, pair) in factors {
+                let missing = |role: &str| {
+                    LoraError::Metadata(format!(
+                        "LoRA module `{norm_mod}` in component {comp_name:?} missing matching {role} tensor"
+                    ))
                 };
-                match kind {
-                    LoraFactorKind::A => {
-                        a_tensors.insert(norm_mod, (t.key.clone(), t.shape.clone()));
-                    }
-                    LoraFactorKind::B => {
-                        b_tensors.insert(norm_mod, (t.key.clone(), t.shape.clone()));
-                    }
-                    LoraFactorKind::Alpha => {
-                        alpha_tensors.insert(norm_mod, (t.key.clone(), t.dtype.clone()));
-                    }
-                }
-            }
-
-            let mut adapter_modules = 0usize;
-            for (norm_mod, (a_key, a_shape)) in a_tensors {
-                let Some((b_key, b_shape)) = b_tensors.remove(&norm_mod) else {
-                    return Err(LoraError::Metadata(format!(
-                        "LoRA module `{norm_mod}` has `{a_key}` without matching lora_B tensor"
-                    )));
-                };
+                let a = pair.a.ok_or_else(|| missing("lora_A"))?;
+                let b = pair.b.ok_or_else(|| missing("lora_B"))?;
+                let (a_shape, b_shape) = (&a.shape, &b.shape);
                 if a_shape.len() != 2 || b_shape.len() != 2 {
                     return Err(LoraError::Metadata(format!(
                         "LoRA module `{norm_mod}` requires 2D lora_A/lora_B tensors, got A={a_shape:?}, B={b_shape:?}"
@@ -442,8 +487,8 @@ impl LoraOverlay {
                     )));
                 }
 
-                let alpha = if let Some((alpha_key, alpha_dtype)) = alpha_tensors.get(&norm_mod) {
-                    f64::from(read_scalar_f32(&ck, &comp_name, alpha_key, alpha_dtype)?)
+                let alpha = if let Some(tensor) = pair.alpha {
+                    f64::from(read_scalar_f32(&ck, &comp_name, tensor)?)
                 } else if let Some(a) = config_alpha {
                     a
                 } else {
@@ -463,21 +508,13 @@ impl LoraOverlay {
 
                 modules.entry(norm_mod).or_default().push(LoraModuleEntry {
                     adapter_idx,
-                    a_key,
-                    b_key,
+                    a_key: a.key.clone(),
+                    b_key: b.key.clone(),
                     rank,
                     in_dim,
                     out_dim,
                     scale,
                 });
-                adapter_modules += 1;
-            }
-
-            if !b_tensors.is_empty() {
-                let first_orphan = b_tensors.keys().next().cloned().unwrap_or_default();
-                return Err(LoraError::Metadata(format!(
-                    "LoRA module `{first_orphan}` has lora_B without matching lora_A tensor"
-                )));
             }
             if adapter_modules == 0 {
                 return Err(LoraError::Metadata(format!(
@@ -1259,6 +1296,159 @@ mod tests {
             normalize_lora_module_key("model.visual.deepstack_merger_list.2.linear_fc2.weight"),
             "visual.deepstack_merger_list.2.linear_fc2"
         );
+    }
+
+    type Factor<'a> = (&'a str, &'a [u64], &'a [f32]);
+
+    fn raw_peft(store: &Store, factors: &[Factor<'_>], config: Config) -> Checkpoint {
+        let mut data = Vec::new();
+        let tensors = factors
+            .iter()
+            .map(|&(name, shape, values)| Tensor {
+                key: name.into(),
+                dtype: Dtype::F32,
+                shape: shape.to_vec(),
+                body: Body::Data(write_f32_tensor(&mut data, values)),
+            })
+            .collect();
+        // A zero-rank fixture still needs a backing object.
+        data.push(0);
+        let component = Component {
+            name: "model".into(),
+            config,
+            tensors,
+            ..Default::default()
+        };
+        let header = Header::new(
+            vec![store.put_bytes(&data).unwrap()],
+            None,
+            vec![component],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        let object = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        store.checkpoint(&object).unwrap()
+    }
+
+    const A_RED: Factor<'static> = ("proj.lora_A.red.weight", &[1, 1], &[2.]);
+    const B_RED: Factor<'static> = ("proj.lora_B.red.weight", &[1, 1], &[3.]);
+    const A_BLUE: Factor<'static> = ("proj.lora_A.blue.weight", &[1, 1], &[5.]);
+    const B_BLUE: Factor<'static> = ("proj.lora_B.blue.weight", &[1, 1], &[7.]);
+
+    #[test]
+    fn named_peft_collisions_never_select_the_last_factor_per_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        for factors in [
+            [A_RED, A_BLUE, B_BLUE, B_RED],
+            [B_RED, B_BLUE, A_BLUE, A_RED],
+            [A_RED, B_RED, A_BLUE, B_BLUE],
+        ] {
+            let ck = raw_peft(&store, &factors, Config::new());
+            match LoraOverlay::from_checkpoints(vec![(ck, None)]) {
+                Err(LoraError::Metadata(msg)) => assert!(msg.contains("proj"), "{msg}"),
+                Err(err) => panic!("unexpected refusal: {err}"),
+                Ok(overlay) => {
+                    let mut base = [0.0];
+                    overlay
+                        .apply_delta_f32("proj.weight", &[1, 1], &mut base)
+                        .unwrap();
+                    panic!("two adapters silently produced a delta of {}", base[0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn named_peft_mixed_identities_and_normalized_duplicate_roles_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let unnamed: Factor<'_> = ("proj.lora_up.weight", &[1, 1], &[3.]);
+        let duplicate_a: Factor<'_> = ("model.proj.lora_down.red.weight", &[1, 1], &[1.]);
+        let duplicate_b: Factor<'_> = ("base_model.model.proj.lora_B.red.weight", &[1, 1], &[1.]);
+        let alpha: Factor<'_> = ("proj.alpha", &[], &[0.5]);
+        let duplicate_alpha: Factor<'_> = ("model.proj.lora_alpha", &[1], &[2.]);
+        for factors in [
+            vec![A_RED, B_BLUE],
+            vec![A_RED, unnamed],
+            vec![A_RED, B_RED, duplicate_a],
+            vec![B_RED, duplicate_b, A_RED],
+            vec![alpha, B_RED, A_RED, duplicate_alpha],
+        ] {
+            let ck = raw_peft(&store, &factors, Config::new());
+            let err = LoraOverlay::from_checkpoints(vec![(ck, None)]).unwrap_err();
+            assert!(
+                matches!(err, LoraError::Metadata(ref msg) if msg.contains("proj")),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_peft_rejects_non_scalar_alpha_and_zero_rank() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let vector: Factor<'_> = ("proj.alpha", &[2], &[2.0, 4.0]);
+        let invalid_cfg = Config::from_iter([("lora_alpha".into(), serde_json::json!([2.0, 4.0]))]);
+        let zero_a: Factor<'_> = (A_RED.0, &[0, 1], &[]);
+        let zero_b: Factor<'_> = (B_RED.0, &[1, 0], &[]);
+        for ck in [
+            raw_peft(&store, &[A_RED, vector, B_RED], Config::new()),
+            raw_peft(&store, &[A_RED, B_RED], invalid_cfg),
+            raw_peft(&store, &[zero_a, zero_b], Config::new()),
+        ] {
+            assert!(matches!(
+                LoraOverlay::from_checkpoints(vec![(ck, None)]),
+                Err(LoraError::Metadata(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn named_peft_one_pair_is_order_independent_and_separate_sources_still_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let alpha: Factor<'_> = ("proj.alpha", &[1], &[0.5]);
+        for factors in [[A_RED, B_RED, alpha], [alpha, B_RED, A_RED]] {
+            let ck = raw_peft(&store, &factors, Config::new());
+            let mut value = [0.0];
+            let overlay = LoraOverlay::from_checkpoints(vec![(ck.clone(), None)]).unwrap();
+            assert!(
+                overlay
+                    .apply_delta_f32("proj.weight", &[1, 1], &mut value)
+                    .unwrap()
+            );
+            assert_eq!(value, [3.0]);
+            let other = raw_peft(&store, &[B_BLUE, A_BLUE], Config::new());
+            let stacked = LoraOverlay::from_checkpoints(vec![(ck, None), (other, None)]).unwrap();
+            let mut value = [0.0];
+            assert!(
+                stacked
+                    .apply_delta_f32("proj.weight", &[1, 1], &mut value)
+                    .unwrap()
+            );
+            assert_eq!(value, [38.0]);
+        }
+    }
+
+    #[test]
+    fn named_peft_identity_is_scoped_to_the_normalized_module() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let factors: [Factor<'_>; 5] = [
+            ("proj.lora_alpha", &[], &[0.5]),
+            ("other.lora_down.blue.weight", &[1, 1], &[5.]),
+            B_RED,
+            ("model.other.lora_up.blue.weight", &[1, 1], &[7.]),
+            A_RED,
+        ];
+        let ck = raw_peft(&store, &factors, Config::new());
+        let overlay = LoraOverlay::from_checkpoints(vec![(ck, None)]).unwrap();
+        for (key, expected) in [("proj.weight", 3.), ("other.weight", 35.)] {
+            let mut value = [0.0];
+            assert!(overlay.apply_delta_f32(key, &[1, 1], &mut value).unwrap());
+            assert_eq!(value, [expected]);
+        }
     }
 
     #[test]
