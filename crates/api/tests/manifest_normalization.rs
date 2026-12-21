@@ -60,8 +60,24 @@ fn contradictory_fields_and_slots_are_invalid() {
             PackageManifest::validate_for_publish(&doc).is_err(),
             "{doc}"
         );
-        assert!(Interface::parse(&doc).is_err(), "{doc}");
+        let parsed = Interface::parse(&doc).unwrap();
+        assert!(parsed.callables.is_empty(), "{doc}");
+        assert!(parsed.unavailable.iter().any(|(name, _)| name == "generate"), "{doc}");
     }
+}
+
+#[test]
+fn a_contradictory_function_is_unavailable_alone() {
+    let mut doc = manifest(json!({"name":"good","request":{"fields":[{"name":"x","type":"str"}]}}));
+    doc["functions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"bad","models":[{"class":"X"}]}));
+    let parsed = Interface::parse(&doc).unwrap();
+    let names: Vec<&str> = parsed.callables.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["good"]);
+    assert_eq!(parsed.unavailable.len(), 1);
+    assert_eq!(parsed.unavailable[0].0, "bad");
 }
 
 #[test]

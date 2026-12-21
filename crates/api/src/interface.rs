@@ -807,7 +807,13 @@ impl Interface {
         };
         for raw in entrypoints(document) {
             let name = name(raw).unwrap_or_default().to_owned();
-            let raw = normalized_function(raw)?;
+            let raw = match normalized_function(raw) {
+                Ok(raw) => raw,
+                Err(why) => {
+                    out.unavailable.push((name, why));
+                    continue;
+                }
+            };
             match Callable::deserialize(raw.as_ref()).map_err(|e| e.to_string()) {
                 Ok(mut callable) => {
                     // Inherit package-level retired fields when not overridden per-function.
