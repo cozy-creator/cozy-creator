@@ -1262,6 +1262,44 @@ fn resolve_weight_slice<'a>(
         })
 }
 
+/// Both CPU implementations expose execute_node directly. Validate the
+/// supplied views as well as the operation, before any slice is indexed.
+pub(super) fn cpu_elementwise_len(
+    node: &OpNode,
+    op: ElementwiseOp,
+    inputs: &[&TensorDesc],
+    input_slices: &[(ValId, ArenaSlice)],
+    outputs: &[&TensorDesc],
+    output_slices: &[(ValId, ArenaSlice)],
+    arena_bytes: usize,
+) -> Result<usize, ExecError> {
+    super::check::check_elementwise(
+        node.id, op, inputs.iter().copied().map(Some), outputs.iter().copied().map(Some),
+    )?;
+    let invalid = |detail: &str| ExecError::Backend {
+        context: node.name.clone(),
+        detail: detail.to_owned(),
+    };
+    let output = outputs[0];
+    let len = output.byte_len().map_err(|_| invalid("invalid elementwise byte length"))?;
+    for (ids, slices, count) in [
+        (&node.inputs, input_slices, inputs.len()),
+        (&node.outputs, output_slices, outputs.len()),
+    ] {
+        if ids.len() != count || slices.len() != count {
+            return Err(invalid("wrong elementwise slice count"));
+        }
+        for (&expected, &(id, slice)) in ids.iter().zip(slices) {
+            if id != expected || slice.len != len
+                || slice.offset.checked_add(len).is_none_or(|end| end > arena_bytes as u64)
+            {
+                return Err(invalid("invalid elementwise slice"));
+            }
+        }
+    }
+    output.numel().map_err(|_| invalid("invalid elementwise count"))
+}
+
 impl ExecBackend for CpuRefBackend {
     fn target(&self) -> ExecTarget {
         ExecTarget::CpuRef
@@ -1751,14 +1789,14 @@ impl ExecBackend for CpuRefBackend {
                 Ok(())
             }
             OpKind::Elementwise(ew) => {
+                let numel = cpu_elementwise_len(
+                    node, *ew, input_descs, input_slices, output_descs, output_slices,
+                    self.arena.len(),
+                )?;
                 let in0_desc = input_descs[0];
                 let in0_off = input_slices[0].1.offset as usize;
                 let out_desc = output_descs[0];
                 let out_off = output_slices[0].1.offset as usize;
-                let numel = out_desc.numel().map_err(|e| ExecError::Backend {
-                    context: node.name.clone(),
-                    detail: e.to_string(),
-                })?;
                 for i in 0..numel {
                     let a = read_elem_f32(&self.arena, in0_off, i, in0_desc.dtype)?;
                     let v = match ew {

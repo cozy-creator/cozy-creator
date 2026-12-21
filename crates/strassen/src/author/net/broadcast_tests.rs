@@ -8,6 +8,16 @@ use crate::exec::{
 };
 use crate::{DType, Engine, SmArch};
 
+fn budget() -> HardwareBudget {
+    HardwareBudget {
+        usable_vram_bytes: 64 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 1.0,
+    }
+}
+
 fn desc(shape: &[usize]) -> TensorDesc {
     TensorDesc::contiguous(shape.to_vec(), DType::F32)
 }
@@ -82,14 +92,8 @@ fn explicit_rows_and_scalar_scale_use_matching_operands_on_cpu() {
         }
     }
     let mut backend = LiveExecBackend::new(Engine::cpu(SmArch::Sm89));
-    let budget = HardwareBudget {
-        usable_vram_bytes: 64 * 1024 * 1024,
-        vram_cap_bytes: None,
-        pcie_h2d_gbps: 25.0,
-        steps: 1,
-        block_compute_ms_hint: 1.0,
-    };
-    let ladder = compile_plan_ladder(&graph, backend.target(), &budget).unwrap();
+
+    let ladder = compile_plan_ladder(&graph, backend.target(), &budget()).unwrap();
     let bytes = |data: &[f32]| encode_f32_slice(data, DType::F32).unwrap();
     let inputs = BTreeMap::from([
         (graph.inputs[0], bytes(&[1., 2., 3., 4., 5., 6.])),
@@ -113,4 +117,137 @@ fn identical_scalar_and_vector_operands_record_one_op() {
         assert_eq!(graph.nodes.len(), 1);
         assert_eq!(graph.value_desc(graph.outputs[0]), Some(&desc(shape)));
     }
+}
+
+// GraphBuilder bypasses Net. Both CPU backends must refuse malformed operand
+// descriptors before reading adjacent arena data or implicitly cycling input B.
+fn lower_binary<B: ExecBackend>(
+    backend: &mut B,
+    op: ElementwiseOp,
+    operands: &[TensorDesc],
+    output: TensorDesc,
+) -> Result<Vec<f32>, crate::exec::ExecError> {
+    use crate::exec::{GraphBuilder, PrecisionReq};
+    let mut g = GraphBuilder::new();
+    let mut input_data = BTreeMap::new();
+    let inputs = operands
+        .iter()
+        .enumerate()
+        .map(|(i, descriptor)| {
+            let id = g.input(format!("x{i}"), descriptor.clone());
+            let values: Vec<_> = (1..=descriptor.numel().unwrap())
+                .map(|x| x as f32 + 2.0 * i as f32)
+                .collect();
+            input_data.insert(id, encode_f32_slice(&values, descriptor.dtype).unwrap());
+            id
+        })
+        .collect();
+    let y = g.push_op(
+        "binary",
+        OpKind::Elementwise(op),
+        inputs,
+        vec![("y".into(), output)],
+        PrecisionReq::exact_dense(),
+        &[],
+        &[],
+    )[0];
+    g.mark_output(y);
+    let graph = g.finish().unwrap();
+
+    let ladder = compile_plan_ladder(&graph, backend.target(), &budget()).unwrap();
+    let out = execute_plan(&graph, ladder.primary().unwrap(), backend, &input_data)?;
+    Ok(decode_f32_slice(&out.outputs[&y], DType::F32).unwrap())
+}
+
+fn check_lower_binary(backend: &mut impl ExecBackend) {
+    use crate::exec::{CheckError, ExecError};
+    let full = desc(&[2, 3]);
+    for (op, expected) in [
+        (ElementwiseOp::Add, [4., 6., 8., 10., 12., 14.]),
+        (ElementwiseOp::Sub, [-2.; 6]),
+        (ElementwiseOp::Mul, [3., 8., 15., 24., 35., 48.]),
+    ] {
+        let both = [full.clone(), full.clone()];
+        for (inputs, output) in [
+            (vec![full.clone(), desc(&[2, 1])], full.clone()),
+            (vec![desc(&[3]), full.clone()], full.clone()),
+            (vec![full.clone(), desc(&[3, 2])], full.clone()),
+            (vec![full.clone(), desc(&[1, 2, 3])], full.clone()),
+            (
+                vec![full.clone(), TensorDesc::contiguous([2, 3], DType::Bf16)],
+                full.clone(),
+            ),
+            (both.to_vec(), desc(&[6])),
+            (vec![full.clone()], full.clone()),
+            (vec![full.clone(); 3], full.clone()),
+        ] {
+            let got = lower_binary(backend, op, &inputs, output.clone());
+            assert!(
+                matches!(&got,Err(ExecError::CheckFailed(CheckError::InvalidNodeBinding{detail,..})) if detail.contains("elementwise")),
+                "{op:?} accepted {inputs:?} -> {output:?} or returned the wrong error: {got:?}"
+            );
+        }
+        assert_eq!(
+            lower_binary(backend, op, &both, full.clone()).unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn cpu_reference_rejects_bad_elementwise_graphs_below_net() {
+    check_lower_binary(&mut crate::exec::CpuRefBackend::new());
+}
+
+#[test]
+fn cpu_live_rejects_bad_elementwise_graphs_below_net() {
+    check_lower_binary(&mut LiveExecBackend::new(Engine::cpu(SmArch::Sm89)));
+}
+
+#[test]
+fn direct_cpu_dispatch_refuses_mismatched_views_before_reading() {
+    fn check(backend: &mut impl ExecBackend) {
+        use crate::exec::{CheckError, ExecError};
+        let d = desc(&[2, 3]);
+        let graph = Net::record(
+            &[("a", d.clone()), ("b", d.clone())],
+            &MemoryWeightResolver::new(),
+            |net, x| net.add(x[0], x[1]),
+        )
+        .unwrap();
+        let ladder = compile_plan_ladder(&graph, backend.target(), &budget()).unwrap();
+        let plan = ladder.primary().unwrap();
+        backend.prepare(&graph, plan).unwrap();
+        let slice = |id| (id, plan.arena.value_slices[&id]);
+        let a = slice(graph.inputs[0]);
+        let b = slice(graph.inputs[1]);
+        let y = slice(graph.outputs[0]);
+        let mut run = |rhs: &TensorDesc, binding| {
+            backend.execute_node(
+                &graph.nodes[0],
+                "cpu_ref_elementwise",
+                &[&d, rhs],
+                &[a, binding],
+                &[&d],
+                &[y],
+                None,
+                None,
+            )
+        };
+        assert!(matches!(
+            run(&desc(&[3, 2]), b),
+            Err(ExecError::CheckFailed(
+                CheckError::InvalidNodeBinding { .. }
+            ))
+        ));
+        let mut short = b;
+        short.1.len -= 4;
+        assert!(
+            matches!(run(&d,short),Err(ExecError::Backend{detail,..}) if detail.contains("slice"))
+        );
+        assert!(run(&d, a).is_err());
+        run(&d, b).unwrap();
+    }
+    check(&mut crate::exec::CpuRefBackend::new());
+    check(&mut LiveExecBackend::new(Engine::cpu(SmArch::Sm89)));
 }
