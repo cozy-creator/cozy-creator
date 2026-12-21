@@ -3351,7 +3351,17 @@ mod tests {
                                 break;
                             }
                             if req_inv_cmd.lock().unwrap().remove(&g_cmd) {
-                                if !send_frame(&Frame { event: Some(WireEvent::Request), seq: 1, request_id: inv.request_id.clone(), ..Frame::default() }) {
+                                let req = serde_json::json!({
+                                    "event": "request",
+                                    "kind": "model_need",
+                                    "seq": 1,
+                                    "request_id": inv.request_id,
+                                    "manifest": "sha256:model-need-test",
+                                });
+                                let sent = serde_json::to_vec(&req)
+                                    .ok()
+                                    .is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
+                                if !sent {
                                     break;
                                 }
                                 match ans_rx.recv() {
@@ -3391,8 +3401,12 @@ mod tests {
                 let mut reader = seam::FrameReader::default();
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut peer_write.lock().unwrap(), &b).is_ok());
                 while let Ok(Some(raw)) = reader.read_body(&mut peer_read) {
-                    if let Ok(ans) = serde_json::from_slice::<Answer>(&raw) {
-                        if ans.event == "answer" {
+                    let is_answer = serde_json::from_slice::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| v.get("event").and_then(|e| e.as_str()).map(|s| s == "answer"))
+                        .unwrap_or(false);
+                    if is_answer {
+                        if let Ok(ans) = serde_json::from_slice::<Answer>(&raw) {
                             let _ = ans_tx.send(ans);
                             continue;
                         }
