@@ -242,6 +242,7 @@ fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
             let mut rec = kernel_record(&cache, id, version);
             rec.ref_paths = vec![input_path.clone()];
             rec.ref_sha256s = vec![input_sha.clone()];
+            rec.metadata.insert("edit_roles".into(), json!([true]));
             rec.output_sha256 = Some(sha);
             rec.output_blob = Some(path);
             rec.prompt_original = case.prompt.clone();
@@ -382,15 +383,6 @@ fn ev027_edit_role_controls_awards_fresh_and_cached() {
     // Both kernels copy the second input. Change only its role, reusing the same cache.
     let (a, first) = cache.put_blob_bytes(&make_test_png(55), "png").unwrap();
     let (b, second) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
-    for (id, seconds) in [("cudnn", 1.0), ("flash-attention", 0.25)] {
-        let mut rec = kernel_record(&cache, id, version);
-        rec.ref_paths = vec![first.clone(), second.clone()];
-        rec.ref_sha256s = vec![a.clone(), b.clone()];
-        rec.execution_s = Some(seconds);
-        rec.metadata.insert("warm_exec_times_s".into(), json!([seconds]));
-        cache.put_record(&rec).unwrap();
-    }
-
     for (role, wire_role, winner) in [
         ("ref", "reference", json!("flash-attention")),
         ("EDIT", "edit", Value::Null),
@@ -400,6 +392,15 @@ fn ev027_edit_role_controls_awards_fresh_and_cached() {
             "ref_paths":[first, second], "ref_roles":["ref", role]
         }))
         .unwrap();
+        for (id, seconds) in [("cudnn", 1.0), ("flash-attention", 0.25)] {
+            let mut rec = kernel_record(&cache, id, version);
+            rec.ref_paths = vec![first.clone(), second.clone()];
+            rec.ref_sha256s = vec![a.clone(), b.clone()];
+            rec.metadata.insert("edit_roles".into(), json!([false, wire_role == "edit"]));
+            rec.execution_s = Some(seconds);
+            rec.metadata.insert("warm_exec_times_s".into(), json!([seconds]));
+            cache.put_record(&rec).unwrap();
+        }
         let payload = build_cozy_bench_payload(&model, &case, "raw", &case.prompt);
         assert_eq!(payload["prompt"]["references"][1]["role"], wire_role);
         let cfg = BenchReportConfig {
@@ -417,6 +418,41 @@ fn ev027_edit_role_controls_awards_fresh_and_cached() {
             assert!(row["entries"][1]["ranked_s"].is_number());
         }
     }
+    let row = kernel_group(&cache, &dir.path().join("filtered"), version);
+    assert!(row["winner_exact_kernel"].is_null(), "missing case resurrected a copied winner");
+}
+
+#[test]
+fn ev027_render_cache_tracks_edit_roles_and_selection() {
+    use crate::bench::{runners::{CozyRunner, CozyRunnerConfig}, schema::find_model_spec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(dir.path().join("cache")).unwrap();
+    let (sha, path) = cache.put_blob_bytes(&make_test_png(17), "png").unwrap();
+    let model = find_model_spec("flux-2").unwrap();
+    let mut case: PromptCase = serde_json::from_value(json!({
+        "id":"case", "title":"cache check", "category":"multi_ref",
+        "prompt":"synthetic prompt", "ref_paths":[path], "ref_roles":["ref"]
+    })).unwrap();
+    let runner = CozyRunner::new(CozyRunnerConfig {
+        dry_run: true,
+        kernel_setting: Some("flash-attention".into()),
+        ..Default::default()
+    });
+    let run = |case: &PromptCase| runner.run_case(&cache, &model, case, "raw", None).unwrap();
+    let mut original = run(&case);
+    let key = original.cache_key.clone();
+    original.status = "ok".into();
+    original.metadata.insert("observed_steps".into(), json!(model.default_steps));
+    cache.put_record(&original).unwrap();
+    assert_eq!(run(&case).status, "ok");
+    case.ref_roles[0] = "edit".into();
+    let changed = run(&case);
+    assert_ne!(key, changed.cache_key);
+    assert_eq!(changed.status, "dry_run");
+    case.ref_roles[0] = "EDIT".into();
+    assert_eq!(changed.cache_key, run(&case).cache_key);
+    assert_eq!(changed.ref_sha256s, [sha]);
 }
 
 #[test]

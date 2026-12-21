@@ -927,6 +927,16 @@ pub fn generate_report(
             .chain(comfy_records.iter())
         {
             let case = case_map.get(&rec.case_id);
+            // A filtered suite still sees old records. Without the matching
+            // case and original roles, keep timing but withhold qualification.
+            if rec.kernel_setting.is_some() && !rec.media_kind.eq_ignore_ascii_case("video")
+                && (!rec.ref_paths.is_empty() || case.is_some_and(|c| !c.ref_paths.is_empty()))
+                && !case.is_some_and(|c| c.ref_paths.len() == rec.ref_paths.len()
+                    && rec.metadata.get("edit_roles") == Some(&json!(c.edit_roles())))
+            {
+                integrity_warnings.push(format!("{}: missing or mismatched reference roles", rec.cache_key));
+                continue;
+            }
             match score_record_if_needed(cache, rec, case, scorers, cfg.rescore) {
                 Ok(Some((score, fresh))) => {
                     evals_computed += usize::from(fresh);

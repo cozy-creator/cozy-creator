@@ -440,6 +440,10 @@ impl PromptCase {
             || self.ref_roles.get(index).is_some_and(|role| role.eq_ignore_ascii_case("edit"))
     }
 
+    pub(crate) fn edit_roles(&self) -> Vec<bool> {
+        (0..self.ref_paths.len()).map(|i| self.is_edit_reference(i)).collect()
+    }
+
     /// Map this case's category/media kind to the canonical [`EvalTrack`] used by `cozy-eval`.
     pub fn eval_track(&self) -> EvalTrack {
         if self.media_kind.eq_ignore_ascii_case("video")
@@ -1946,6 +1950,7 @@ impl CacheRecord {
             && self.prompt_sent == r.prompt_sent
             && self.prompt_original == r.prompt_original
             && self.ref_sha256s == r.ref_sha256s
+            && self.metadata.get("edit_roles") == r.metadata.get("edit_roles")
             && self.ref_paths.len() == self.ref_sha256s.len()
             && r.ref_paths.len() == r.ref_sha256s.len()
             && self
