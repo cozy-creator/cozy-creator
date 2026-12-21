@@ -2507,6 +2507,19 @@ impl GraphBuilder {
         // Sort blocks by BlockId for deterministic canonical order.
         self.blocks.sort_by_key(|b| b.id);
 
+        // `#5259` MF3: weights staged dynamically via explicit `OpKind::WeightH2D` are owned by
+        // their staging slot, never double-counted as pinned non-block weights.
+        let explicitly_staged_keys: BTreeSet<(String, String)> = self
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.op {
+                OpKind::WeightH2D { weight, .. } => Some((weight.slot.clone(), weight.key.clone())),
+                _ => None,
+            })
+            .collect();
+        self.pinned_weights
+            .retain(|k, _| !explicitly_staged_keys.contains(k));
+
         let pinned_weights: Vec<WeightRef> = self.pinned_weights.into_values().collect();
         let mut pinned_weight_bytes: u64 = 0;
         for w in &pinned_weights {

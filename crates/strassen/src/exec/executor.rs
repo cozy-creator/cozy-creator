@@ -687,20 +687,26 @@ fn resolve_weight_slice<'a>(
 ) -> Result<&'a [u8], ExecError> {
     let key = (weight.slot.clone(), weight.key.clone());
     if let Some(slot_ref) = weight_slot {
-        if let Some(staged) = staged_slots.get(&slot_ref.slot) {
-            if staged.generation != slot_ref.generation {
-                return Err(ExecError::Backend {
-                    context: format!("staged weight '{}'", weight.key),
-                    detail: format!(
-                        "slot {} generation mismatch: live={}, requested={}",
-                        slot_ref.slot, staged.generation, slot_ref.generation
-                    ),
-                });
-            }
-            if let Some(&(off, len)) = staged.offsets.get(&key) {
-                return Ok(&staged.storage[off..off + len]);
-            }
+        let staged = staged_slots
+            .get(&slot_ref.slot)
+            .ok_or_else(|| ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!("bound weight_slot {slot_ref} was never staged"),
+            })?;
+        if staged.generation != slot_ref.generation {
+            return Err(ExecError::Backend {
+                context: format!("staged weight '{}'", weight.key),
+                detail: format!(
+                    "slot {} generation mismatch: live={}, requested={}",
+                    slot_ref.slot, staged.generation, slot_ref.generation
+                ),
+            });
         }
+        if let Some(&(off, len)) = staged.offsets.get(&key) {
+            return Ok(&staged.storage[off..off + len]);
+        }
+        // Only companion non-staged weights (e.g. a pinned bias alongside a staged weight) live in
+        // `pinned_weights`; explicitly staged weights are never double-registered as pinned.
     }
     pinned_weights
         .get(&key)
@@ -737,27 +743,39 @@ impl ExecBackend for CpuRefBackend {
         self.arena = vec![0u8; arena_len];
         self.total_device_allocations = self.total_device_allocations.saturating_add(1);
 
-        // Provision pinned non-block weights + pinned prefix blocks.
+        // Provision pinned non-block weights + pinned prefix blocks, failing loudly before Ready
+        // if any required weight is absent (`#5259` MF3 / MF9).
         self.pinned_weights.clear();
         for w in &graph.pinned_weights {
             let key = (w.slot.clone(), w.key.clone());
-            if let Some(bytes) = self.host_weights.get(&key) {
-                self.pinned_weights.insert(key, bytes.clone());
-                self.total_device_allocations = self.total_device_allocations.saturating_add(1);
-            }
+            let bytes = self
+                .host_weights
+                .get(&key)
+                .ok_or_else(|| ExecError::MissingWeight {
+                    slot: w.slot.clone(),
+                    key: w.key.clone(),
+                })?;
+            self.pinned_weights.insert(key, bytes.clone());
+            self.total_device_allocations = self.total_device_allocations.saturating_add(1);
         }
         for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
             for w in &block.weights {
                 let key = (w.slot.clone(), w.key.clone());
-                if let Some(bytes) = self.host_weights.get(&key) {
-                    self.pinned_weights.insert(key, bytes.clone());
-                    self.total_device_allocations = self.total_device_allocations.saturating_add(1);
-                }
+                let bytes = self
+                    .host_weights
+                    .get(&key)
+                    .ok_or_else(|| ExecError::MissingWeight {
+                        slot: w.slot.clone(),
+                        key: w.key.clone(),
+                    })?;
+                self.pinned_weights.insert(key, bytes.clone());
+                self.total_device_allocations = self.total_device_allocations.saturating_add(1);
             }
         }
 
         // Pre-allocate every staging/ring slot buffer to its maximum planned H2D payload so
-        // weight_h2d performs zero allocations during Ready -> Running!
+        // weight_h2d performs zero allocations during Ready -> Running, verifying every scheduled
+        // weight exists before Ready!
         self.staged_slots.clear();
         let mut slot_max_bytes: BTreeMap<SlotId, usize> = BTreeMap::new();
         for op in &plan.schedule {
@@ -767,8 +785,11 @@ impl ExecBackend for CpuRefBackend {
                     let actual_len = self
                         .host_weights
                         .get(&(w.slot.clone(), w.key.clone()))
-                        .map(Vec::len)
-                        .unwrap_or(w.bytes as usize);
+                        .ok_or_else(|| ExecError::MissingWeight {
+                            slot: w.slot.clone(),
+                            key: w.key.clone(),
+                        })?
+                        .len();
                     payload_len = payload_len.saturating_add(actual_len);
                 }
                 let entry = slot_max_bytes.entry(slot.slot).or_insert(0);
