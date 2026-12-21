@@ -35,6 +35,7 @@ use crate::exec::graph::{
 use crate::exec::kernels::{
     ExecTarget, KernelChoice, PlanError, resolve_workspaces, select_kernels_for_graph,
 };
+use crate::exec::ulysses::{UlyssesGraphPlan, plan_graph_ulysses};
 
 /// Default byte alignment for activation and workspace slices inside the arena (CUDA 256-byte).
 pub const DEFAULT_TENSOR_ALIGN_BYTES: u64 = 256;
@@ -522,6 +523,8 @@ pub enum VmmHandleRole {
     PinnedNonBlockWeights,
     PinnedBlock(BlockId),
     RingSlot(SlotId),
+    /// Per-rank NCCL All-to-All staging & head-sharded scratch buffers for Ulysses SP (`world_size > 1`).
+    UlyssesCommScratch,
 }
 
 /// One coarse contiguous physical VMM reservation declared by a [`CompiledPlan`].
@@ -546,6 +549,9 @@ pub struct CompiledPlan {
     pub peak_total_vram_bytes: u64,
     pub pinned_prefix_blocks: usize,
     pub ring_slots: usize,
+    /// Per-rank Ulysses SP collective & comm-scratch accounting (`None` when `world_size == 1` or no SP ops).
+    #[serde(default)]
+    pub ulysses_plan: Option<UlyssesGraphPlan>,
     pub schedule: Vec<ScheduleOp>,
 }
 
@@ -1024,6 +1030,16 @@ pub fn plan_residency_ladder_with_policy(
             checked_add_u64(explicit_slots_total_vmm, aligned, "explicit WeightH2D slot VMM")?;
     }
 
+    // Account for runtime-owned Ulysses Sequence Parallelism NCCL All-to-All scratch (`world_size > 1`)
+    // so multi-GPU plans never under-reserve VMM headroom (cr-422).
+    let ulysses_plan = plan_graph_ulysses(graph)?;
+    let ulysses_comm_vmm = ulysses_plan.comm_scratch_vmm_bytes;
+    let fixed_extra_vmm = checked_add_u64(
+        explicit_slots_total_vmm,
+        ulysses_comm_vmm,
+        "explicit slots + ulysses comm scratch VMM",
+    )?;
+
     // Build REAL physically-tiled `ArenaLayout` candidates (never divide the untiled estimate).
     let mut tiled_candidates: Vec<(usize, ArenaLayout, Vec<RowTile>)> = Vec::new();
     let mut min_activation_vmm = arena.vmm_window_bytes;
@@ -1038,10 +1054,15 @@ pub fn plan_residency_ladder_with_policy(
         }
     }
 
+    let min_activation_with_comm = checked_add_u64(
+        min_activation_vmm,
+        ulysses_comm_vmm,
+        "min_activations + ulysses comm scratch",
+    )?;
     let min_floor_bytes = checked_add_u64(
         checked_add_u64(
             checked_add_u64(
-                min_activation_vmm,
+                min_activation_with_comm,
                 largest_single_block_vmm,
                 "min_activations + largest_block",
             )?,
@@ -1056,7 +1077,7 @@ pub fn plan_residency_ladder_with_policy(
         return Err(PlanError::InfeasibleFloor {
             min_floor_bytes,
             cap_bytes: cap,
-            min_activation_bytes: min_activation_vmm,
+            min_activation_bytes: min_activation_with_comm,
             largest_block_bytes: largest_single_block_vmm,
             pinned_bytes: pinned_non_block_vmm,
         });
@@ -1065,8 +1086,8 @@ pub fn plan_residency_ladder_with_policy(
     let num_blocks = graph.blocks.len();
     let base_fixed_unstriped = checked_add_u64(
         checked_add_u64(arena.vmm_window_bytes, pinned_non_block_vmm, "arena + pinned")?,
-        explicit_slots_total_vmm,
-        "arena + pinned + explicit_slots",
+        fixed_extra_vmm,
+        "arena + pinned + explicit_slots + ulysses_comm",
     )?;
 
     let mut plans: Vec<CompiledPlan> = Vec::new();
@@ -1115,7 +1136,7 @@ pub fn plan_residency_ladder_with_policy(
         let peak_total = compute_tier_peak_vram(
             tier_arena.vmm_window_bytes,
             pinned_non_block_vmm,
-            explicit_slots_total_vmm,
+            fixed_extra_vmm,
             &block_vmm_bytes,
             pinned_prefix,
             effective_ring_slots,
@@ -1144,6 +1165,7 @@ pub fn plan_residency_ladder_with_policy(
             &block_vmm_bytes,
             max_tail_vmm,
             peak_total,
+            &ulysses_plan,
             tiles,
         )?;
         plans.push(compiled);
@@ -1326,6 +1348,7 @@ fn build_compiled_plan(
     block_vmm_bytes: &[u64],
     max_tail_vmm: u64,
     peak_total_vram_bytes: u64,
+    ulysses_plan: &UlyssesGraphPlan,
     tiles: Option<&[RowTile]>,
 ) -> Result<CompiledPlan, PlanError> {
     let num_blocks = graph.blocks.len();
@@ -1466,6 +1489,13 @@ fn build_compiled_plan(
             next_handle += 1;
         }
     }
+    if ulysses_plan.comm_scratch_vmm_bytes > 0 {
+        vmm_reservations.push(VmmReservation {
+            handle_id: next_handle,
+            role: VmmHandleRole::UlyssesCommScratch,
+            aligned_bytes: ulysses_plan.comm_scratch_vmm_bytes,
+        });
+    }
 
     // 3. Emit explicit two-stream schedule (Compute + Copy with ready/free events & generations).
     let schedule = match tiles {
@@ -1500,6 +1530,7 @@ fn build_compiled_plan(
         peak_total_vram_bytes,
         pinned_prefix_blocks,
         ring_slots,
+        ulysses_plan: (!ulysses_plan.is_empty()).then_some(ulysses_plan.clone()),
         schedule,
     })
 }

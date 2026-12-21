@@ -37,6 +37,7 @@ use crate::exec::planner::{
     ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
     VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
 };
+use crate::exec::ulysses::plan_graph_ulysses;
 
 /// Classification of an overlapping arena byte-range hazard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -371,6 +372,8 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut has_pinned_non_block_res = false;
     let mut pinned_block_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
     let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
+    let mut ulysses_comm_backing: u64 = 0;
+    let mut has_ulysses_comm_res = false;
 
     for res in &plan.vmm_reservations {
         if !seen_handles.insert(res.handle_id) {
@@ -425,7 +428,31 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     });
                 }
             }
+            VmmHandleRole::UlyssesCommScratch => {
+                if has_ulysses_comm_res {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: "duplicate UlyssesCommScratch reservation".to_owned(),
+                    });
+                }
+                has_ulysses_comm_res = true;
+                ulysses_comm_backing = res.aligned_bytes;
+            }
         }
+    }
+
+    // Verify per-rank Ulysses SP NCCL comm scratch fits inside its UlyssesCommScratch reservation.
+    let expected_ulysses = plan_graph_ulysses(graph).map_err(|e| CheckError::InvalidVmmReservation {
+        context: format!("invalid Ulysses graph plan: {e}"),
+    })?;
+    let required_ulysses_comm = expected_ulysses
+        .comm_scratch_vmm_bytes
+        .max(plan.ulysses_plan.as_ref().map_or(0, |p| p.comm_scratch_vmm_bytes));
+    if required_ulysses_comm > ulysses_comm_backing {
+        return Err(CheckError::BackingOutOfBounds {
+            context: "ulysses_comm_scratch".to_owned(),
+            required_bytes: required_ulysses_comm,
+            reservation_bytes: ulysses_comm_backing,
+        });
     }
 
     // Verify declared arena total and all planned arena slices fit strictly inside ActivationArena.

@@ -12,6 +12,7 @@ use crate::exec::graph::{
     OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
+use crate::exec::ulysses::{UlyssesRankConfig, UlyssesShardPlan};
 
 const BF16: &[DType] = &[DType::Bf16];
 const FP16: &[DType] = &[DType::Fp16];
@@ -112,8 +113,15 @@ pub fn bind_cuda_plan(graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecEr
         else {
             return Err(refuse(node.name.clone(), "operand has no desc".to_owned()));
         };
-        bind_node(node, kernel_id, &ins, &outs, workspace_slice.is_some())
-            .map_err(|detail| refuse(node.name.clone(), detail))?;
+        bind_node(
+            node,
+            kernel_id,
+            &ins,
+            &outs,
+            workspace_slice.is_some(),
+            graph.ulysses_rank,
+        )
+        .map_err(|detail| refuse(node.name.clone(), detail))?;
     }
     Ok(())
 }
@@ -132,6 +140,7 @@ fn bind_node(
     ins: &[&TensorDesc],
     outs: &[&TensorDesc],
     has_workspace: bool,
+    ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     let (tag, dtypes) = kernel_domain(kernel_id, node.op.tag())
         .ok_or("kernel id is not implemented by the CUDA backend")?;
@@ -146,7 +155,7 @@ fn bind_node(
     if let Some(d) = ins.iter().chain(outs).find(|d| d.layout == Layout::Strided) {
         return Err(format!("strided operand {:?} is not supported", d.shape));
     }
-    check_operands(node, kernel_id, ins, outs, has_workspace)
+    check_operands(node, kernel_id, ins, outs, has_workspace, ulysses_rank)
 }
 
 fn arity(
@@ -341,6 +350,7 @@ fn check_operands(
     ins: &[&TensorDesc],
     outs: &[&TensorDesc],
     has_workspace: bool,
+    ulysses_rank: UlyssesRankConfig,
 ) -> Result<(), String> {
     match &node.op {
         OpKind::RmsNorm { weight, .. } | OpKind::LayerNorm { weight, .. } => {
@@ -534,7 +544,10 @@ fn check_operands(
             )?;
             if kernel_id.starts_with("cudnn_sdpa") {
                 ensure(p.heads.is_multiple_of(p.kv_heads), || {
-                    format!("heads {} not divisible by kv_heads {} (invalid GQA)", p.heads, p.kv_heads)
+                    format!(
+                        "heads {} not divisible by kv_heads {} (invalid GQA)",
+                        p.heads, p.kv_heads
+                    )
                 })?;
                 let single_head_dense =
                     p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense;
@@ -544,10 +557,13 @@ fn check_operands(
                 })?;
                 ensure(!single_head_dense || hd <= 256 || has_workspace, || {
                     format!("single-head SDPA at head_dim={hd} needs a score-tile workspace")
-                })
+                })?;
             } else {
                 ensure(kh == p.heads && p.kv_heads == p.heads, || {
-                    format!("kv_heads {kh} != heads {} (GQA) is not supported by {kernel_id}", p.heads)
+                    format!(
+                        "kv_heads {kh} != heads {} (GQA) is not supported by {kernel_id}",
+                        p.heads
+                    )
                 })?;
                 ensure(
                     !kernel_id.starts_with("flash_attention") || hd == 128,
@@ -558,8 +574,23 @@ fn check_operands(
                     kernel_id != "attention_int8_mma"
                         || (has_workspace && matches!(hd, 64 | 128 | 256)),
                     || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
-                )
+                )?;
             }
+            if node.sequence_parallel && ulysses_rank.is_distributed() {
+                ensure(b == 1, || {
+                    format!("Ulysses sequence-parallel attention requires batch=1, got {b}")
+                })?;
+                UlyssesShardPlan::from_local_attention(
+                    ulysses_rank,
+                    ins[0].shape[1],
+                    ins[1].shape[1],
+                    p.heads,
+                    p.kv_heads,
+                    p.head_dim,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            Ok(())
         }
         OpKind::RoPE { head_dim, .. } => {
             arity(ins, outs, 3, 1)?;
