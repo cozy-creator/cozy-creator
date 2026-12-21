@@ -123,11 +123,11 @@ Before Strassen v1, a single model parameter was duplicated across Rust parsers,
 
 #### Model-owned catalog declarations (cr-423)
 
-[FLUX.3 Klein](../crates/models/flux-3-klein/) is the first package to own its catalog sources. A workspace member under `crates/models` opts in with `catalog = true` in `[package.metadata.cozy]`. The catalog build reads the member's `model.toml` for package identity and `requirements.toml` for supported parallel degrees and canvas limits. Its `src/catalog.rs` supplies the typed inputs and the constants `ENTRYPOINTS`, `SLOTS`, `PROMPTING`, `PROMPTING_PROFILES`, `RECIPES` and `RETIRED_FIELDS`. Only the metadata crate compiles this module. The implementation imports the same public Rust types as other consumers.
+[FLUX.3 Klein](../crates/models/flux-3-klein/) is the first package to own its catalog sources. A workspace member under `crates/models` opts in with `catalog = true` in `[package.metadata.cozy]`. The catalog build reads the member's `model.toml` for package identity and `requirements.toml` for supported parallel degrees and canvas limits. Its `src/catalog.rs` supplies the typed inputs and the constants `ENTRYPOINTS`, `SLOTS`, `PROMPTING`, `PROMPTING_PROFILES` and `RETIRED_FIELDS`. Only the metadata crate compiles this module. The implementation imports the same public Rust types as other consumers.
 
 Move a declaration and remove its central source together. The generator combines remaining central specs with opted-in owners in `OUT_DIR`, preserving runtime group and module order. Run `cargo test --locked -p cozy-model-catalog` and `cargo run --locked -p cozy-codegen -- --check` after moving a package. Compare the emitted manifests against the pre-move build before accepting it.
 
-Published quantization recipes describe how to produce specific artifacts. Numerical constraints require separate evidence. Neither a recipe nor a layer's eligibility for compression determines which LoRA targets to train. The adapter supplies the actual target paths for inference.
+First-party conversion recipes live outside models in [`recipes/quantization`](../recipes/quantization/). The catalog joins optional conversion metadata at package assembly to preserve the existing public manifest. The caller chooses the recipe. A model without any recipe is valid. The checkpoint determines stored formats and the adapter supplies its trained target paths. Keep training strategies outside inference packages.
 
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 

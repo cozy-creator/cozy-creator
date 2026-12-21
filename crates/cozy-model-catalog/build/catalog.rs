@@ -50,7 +50,7 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
     toml::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-fn declaration(dir: &Path) -> Result<(String, String), String> {
+fn declaration(dir: &Path, conversions: &Path) -> Result<(String, String), String> {
     let Package {
         module,
         id,
@@ -101,18 +101,30 @@ fn declaration(dir: &Path) -> Result<(String, String), String> {
     if !source.is_file() {
         return Err(format!("missing {}", source.display()));
     }
+    // Preserve the original package surface without requiring model authors to ship recipes.
+    let path = conversions.join(format!("{module}.rs"));
+    let (conversion_module, entrypoints, recipes) = if path.is_file() {
+        (
+            format!("#[path = {path:?}] mod conversion;"),
+            "&crate::with_conversion::<{ ENTRYPOINTS.len() + 1 }>(ENTRYPOINTS, conversion::POSITION, conversion::QUANTIZE)",
+            "conversion::RECIPES",
+        )
+    } else {
+        (String::new(), "ENTRYPOINTS", "&[]")
+    };
     // Only the checked module identifier goes into Rust syntax. Strings use escaped literals.
     let body = format!(
         r#"
         pub mod {module} {{
             include!({source:?});
+            {conversion_module}
             pub const SPEC: crate::ModelSpec = crate::ModelSpec {{
                 id: {id:?}, aliases: &{aliases:?}, release: {release:?}, revision: {revision},
                 updated_at: {updated_at:?}, title: {title:?}, summary: {summary:?},
                 runtime: crate::RuntimeKind::{runtime:?}, family: {family:?}, application: {application:?},
                 parallel_degrees: &{parallel_degrees:?}, canvas: {canvas},
-                entrypoints: ENTRYPOINTS, slots: SLOTS, prompting: PROMPTING,
-                prompting_profiles: PROMPTING_PROFILES, recipes: RECIPES, retired_fields: RETIRED_FIELDS,
+                entrypoints: {entrypoints}, slots: SLOTS, prompting: PROMPTING,
+                prompting_profiles: PROMPTING_PROFILES, recipes: {recipes}, retired_fields: RETIRED_FIELDS,
             }};
         }}
     "#
@@ -158,6 +170,8 @@ pub(crate) fn generate(root: &Path) -> Result<String, String> {
     // Watch membership and opt-ins, never the implementation trees. A new workspace member
     // or a change to a model's Cargo.toml invalidates discovery on incremental builds.
     let workspace = root.join("../..");
+    let conversions = workspace.join("recipes/quantization");
+    println!("cargo:rerun-if-changed={}", conversions.display());
     let manifest: toml::Value = read(&workspace.join("Cargo.toml"))?;
     let members = manifest["workspace"]["members"]
         .as_array()
@@ -175,7 +189,7 @@ pub(crate) fn generate(root: &Path) -> Result<String, String> {
             .and_then(|m| m.get("catalog"));
         match opt_in {
             Some(toml::Value::Boolean(true)) => {
-                let (name, body) = declaration(&dir)?;
+                let (name, body) = declaration(&dir, &conversions)?;
                 insert(&mut modules, name, body)?;
             }
             Some(_) => {

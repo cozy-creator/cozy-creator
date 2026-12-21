@@ -12,6 +12,22 @@ pub mod targets;
 
 pub use cozy_plugin_spec::{ModelSpec, RuntimeKind};
 
+// Existing clients see the same entrypoint order even when the conversion is authored separately.
+const fn with_conversion<const N: usize>(
+    entries: &[cozy_plugin_spec::EntrypointSpec],
+    position: usize,
+    conversion: cozy_plugin_spec::EntrypointSpec,
+) -> [cozy_plugin_spec::EntrypointSpec; N] {
+    assert!(N == entries.len() + 1 && position < N);
+    let mut result = [conversion; N];
+    let mut i = 0;
+    while i < entries.len() {
+        result[if i < position { i } else { i + 1 }] = entries[i];
+        i += 1;
+    }
+    result
+}
+
 // Preserve public order across the migration. Within each runtime the generator sorts by
 // module name, independently of directory enumeration and workspace member order.
 const fn ordered<const N: usize>(specs: [&'static ModelSpec; N]) -> [&'static ModelSpec; N] {
@@ -166,6 +182,7 @@ mod tests {
         assert_eq!(input.megapixels, 4);
         assert!(input.turbo);
         assert_eq!(spec.id, "_/flux.3-klein");
+        assert_eq!(spec.release, "0.13.2");
         assert_eq!(spec.parallel_degrees, [1]);
         let canvas = spec.canvas.unwrap();
         assert_eq!(

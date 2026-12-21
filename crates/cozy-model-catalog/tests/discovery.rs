@@ -53,6 +53,16 @@ fn only_explicit_members_contribute_public_models() {
     let dir = root.path();
     let before = generate(dir).unwrap();
     assert_eq!(before.matches("&models::sample::SPEC").count(), 1);
+    assert!(before.contains("recipes: &[]"));
+    assert!(!before.contains("mod conversion"));
+    let recipes = dir.join("recipes/quantization");
+    fs::create_dir_all(&recipes).unwrap();
+    fs::write(recipes.join("sample.rs"), "").unwrap();
+    let published = generate(dir).unwrap();
+    assert!(published.contains("mod conversion"));
+    assert!(published.contains("recipes: conversion::RECIPES"));
+    fs::remove_file(recipes.join("sample.rs")).unwrap();
+    assert_eq!(generate(dir).unwrap(), before);
     assert!(before.contains(r#"title: "A \"quoted\" model""#));
     fs::write(dir.join("crates/models/sample/Cargo.toml"), "[package]").unwrap();
     assert!(!generate(dir).unwrap().contains("sample::SPEC"));
