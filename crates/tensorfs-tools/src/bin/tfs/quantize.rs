@@ -17,7 +17,7 @@ mod enabled {
     use tensorfs::format::{label, Value};
     use tensorfs::{Checkpoint, Client, Failure, Kind, Open, Ref, Result};
     use tensorfs_tools::quantize::{
-        effective_excludes, select_tensors as select_quantize_tensors, SchemeSpec, SelectionOptions,
+        effective_excludes, select_with_observer, SchemeSpec, SelectionOptions,
     };
     use tensorfs_tools::{
         open_writer, quantization_implementation, ConversionControl, Quantization, QuantizeTensor,
@@ -125,8 +125,9 @@ mod enabled {
         components: &[&str],
         includes: &[&str],
         excludes: &[&str],
+        mut excluded: Option<&mut Vec<serde_json::Value>>,
     ) -> Result<Vec<QuantizeTensor>> {
-        let selected = select_quantize_tensors(
+        let selected = select_with_observer(
             source,
             &SelectionOptions {
                 default_scheme: scheme,
@@ -139,11 +140,76 @@ mod enabled {
                 always_apply_scheme_default_excludes: false,
                 require_all_components: true,
             },
+            |_, _, _| Ok(()),
+            |component, tensor, reason| {
+                if let Some(rows) = excluded.as_mut() {
+                    rows.push(json!({
+                        "component": component.name(),
+                        "key": tensor.key,
+                        "shape": tensor.shape,
+                        "dtype": tensor.dtype.name(),
+                        "reason": reason
+                    }));
+                }
+            },
         )?;
         if selected.tensors.is_empty() {
             return fail(Kind::Invalid, "no tensors matched quantization selection");
         }
         Ok(selected.tensors)
+    }
+
+    async fn preview(
+        verb: &str,
+        source: &Checkpoint,
+        scheme: &SchemeSpec,
+        lane: &str,
+        options: &Quantization<'_>,
+        excluded: Vec<serde_json::Value>,
+    ) -> Done {
+        let preview =
+            tensorfs_tools::session::preview_quantization(source, options, verb == "measure")
+                .await?;
+        let mut worst: Option<f64> = None;
+        let (read, written_tensors, written_bytes) = options.control.progress();
+        if written_tensors != 0 || written_bytes != 0 {
+            return fail(Kind::Integrity, "quantization preview wrote output");
+        }
+        let mut measurements = Vec::with_capacity(preview.measurements.len());
+        for (plan, measured) in preview.selected.iter().zip(&preview.measurements) {
+            let row = &measured.tensor;
+            worst = Some(worst.unwrap_or_default().max(row.relative_frobenius));
+            let stats = &row.measured;
+            let rms = (stats.energy / plan.spec.shape.iter().product::<u64>() as f64).sqrt();
+            measurements.push(json!({
+                "component": row.component, "key": row.key,
+                "source_bytes_read": row.source_bytes_read,
+                "energy": stats.energy, "sse": stats.sse,
+                "amax": stats.amax, "rms": rms,
+                "peak_to_rms": (rms > 0.0).then(|| stats.amax / rms),
+                "largest_row_outlier": measured.largest_row_outlier,
+                "relative_frobenius": row.relative_frobenius,
+                "max_abs_error": stats.max_abs_error,
+                "saturated_elements": (!scheme.is_ggml()).then_some(stats.saturated),
+            }));
+        }
+        let human = format!(
+            "{verb} {}: selected={} excluded={} payload={}B read={read}B worst_rel_frob={} (see --json for tensors)",
+            scheme.name, preview.selected.len(), excluded.len(), preview.encoded_payload_bytes,
+            worst.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.6}")),
+        );
+        let doc = json!({
+            "schema": "tensorfs.quantization-preview/1", "mode": verb,
+            "source_header": source.id().id(), "identity": preview.identity,
+            "implementation": quantization_implementation(), "lane": lane,
+            "scheme": scheme.name, "selected_keys": preview.selected.len(),
+            "selected": preview.selected, "excluded": excluded,
+            "encoded_payload_bytes": preview.encoded_payload_bytes,
+            "source_bytes_read": read, "new_bytes_written": written_bytes,
+            "written_tensors": written_tensors,
+            "worst_relative_frobenius": worst, "measurements": measurements,
+        });
+        Ok(Some((doc, human)))
     }
 
     fn provenance_metadata(
@@ -227,7 +293,17 @@ mod enabled {
                 format!("--lane {lane:?}: invalid lane label"),
             );
         }
-        let output = Output::parse(args)?;
+        let verb = args.pos[0].as_str();
+        let output = if matches!(verb, "plan" | "measure") {
+            for flag in ["upload", "name", "dest", "resume", "report", "write"] {
+                if args.get(flag).is_some() {
+                    return fail(Kind::Invalid, format!("{verb} does not accept --{flag}"));
+                }
+            }
+            None
+        } else {
+            Some(Output::parse(args)?)
+        };
         let max_buffer_mib = args.number("max-buffer-mib", 64)?;
         if max_buffer_mib == 0 {
             return fail(Kind::Invalid, "--max-buffer-mib must be at least 1");
@@ -246,18 +322,44 @@ mod enabled {
         let excludes = args.all("exclude");
 
         // Open source without passing destination --lane so the source defaults to its base lane.
-        let source = client
-            .open(
-                source_ref,
-                &Open {
-                    lane: None,
-                    gpus: Some(vec![]),
-                    ..Open::default()
-                },
-            )
-            .await?;
+        let open = Open {
+            lane: None,
+            gpus: Some(vec![]),
+            lazy: true,
+            ..Open::default()
+        };
+        // Client::open admits a complete portable file (including all its
+        // chunks). Planning must only read its header, even on a cold store.
+        let path = Path::new(source_ref);
+        let source = if verb == "plan" && path.is_file() {
+            let (_, header, _) = tensorfs::store::file::header(path)?;
+            client.view(&header, &[], &open)?
+        } else {
+            client.open(source_ref, &open).await?
+        };
 
-        let selected = select_tensors(&source, &scheme, &components, &includes, &excludes)?;
+        let mut excluded = Vec::new();
+        let selected = select_tensors(
+            &source,
+            &scheme,
+            &components,
+            &includes,
+            &excludes,
+            output.is_none().then_some(&mut excluded),
+        )?;
+        let Some(output) = output else {
+            let control = ConversionControl::default();
+            let options = Quantization {
+                tensors: &selected,
+                calibration: None,
+                component: None,
+                max_buffer_bytes,
+                max_new_bytes: u64::MAX,
+                max_relative_frobenius,
+                control: &control,
+            };
+            return preview(verb, &source, &scheme, lane, &options, excluded).await;
+        };
         let recorded_excludes = effective_excludes(&scheme, &includes, &excludes);
         let evidence = ReportFile::reserve(args, &output)?;
 

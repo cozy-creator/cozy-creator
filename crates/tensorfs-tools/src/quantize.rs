@@ -167,7 +167,7 @@ impl SchemeSpec {
             other => fail(
                 Kind::Invalid,
                 format!(
-                    "unknown quantization scheme {other:?}: expected int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot, ggml.q8_0, ggml.q4_k, ggml.q5_k or ggml.q6_k"
+                    "unknown quantization scheme {other:?}: expected int8.convrot, fp8.rowwise, nvfp4, w4a8.convrot, ggml.q8_0, ggml.q4_k, ggml.q5_k, ggml.q6_k, ggml.q5_0 or ggml.q5_1"
                 ),
             ),
         }
@@ -393,7 +393,18 @@ pub fn select_tensors(source: &Checkpoint, opts: &SelectionOptions<'_>) -> Resul
 pub fn select_tensors_with_policy(
     source: &Checkpoint,
     opts: &SelectionOptions<'_>,
+    validate: impl FnMut(&Component, &Tensor, &SchemeSpec) -> Result<()>,
+) -> Result<SelectedTensors> {
+    select_with_observer(source, opts, validate, |_, _, _| {})
+}
+
+/// Run production selection and report the first reason each key was skipped.
+/// An explicit invalid include retains the same error as a real conversion.
+pub fn select_with_observer(
+    source: &Checkpoint,
+    opts: &SelectionOptions<'_>,
     mut validate: impl FnMut(&Component, &Tensor, &SchemeSpec) -> Result<()>,
+    mut skipped: impl FnMut(&Component, &Tensor, &'static str),
 ) -> Result<SelectedTensors> {
     let known_components: BTreeSet<&str> = source.components().iter().map(|c| c.name()).collect();
     if opts.require_all_components {
@@ -415,6 +426,9 @@ pub fn select_tensors_with_policy(
     for comp in source.components() {
         if let Some(filter) = &component_filter {
             if !filter.contains(comp.name()) {
+                for tensor in comp.tensors() {
+                    skipped(comp, tensor, "component");
+                }
                 continue;
             }
         }
@@ -425,6 +439,7 @@ pub fn select_tensors_with_policy(
                 .iter()
                 .any(|g| matches_key(g, &full_key, &tensor.key))
             {
+                skipped(comp, tensor, "exclude");
                 continue;
             }
             let scheme = opts
@@ -439,6 +454,7 @@ pub fn select_tensors_with_policy(
                     .iter()
                     .any(|g| matches_key(g, &full_key, &tensor.key))
                 {
+                    skipped(comp, tensor, "include");
                     continue;
                 }
             }
@@ -446,6 +462,7 @@ pub fn select_tensors_with_policy(
             let apply_default_excludes =
                 opts.always_apply_scheme_default_excludes || opts.includes.is_empty();
             if apply_default_excludes && scheme.matches_default_exclude(&full_key, &tensor.key) {
+                skipped(comp, tensor, "scheme_default");
                 continue;
             }
 
@@ -458,6 +475,7 @@ pub fn select_tensors_with_policy(
                         ),
                     );
                 }
+                skipped(comp, tensor, "encoded");
                 continue;
             }
             if !matches!(tensor.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
@@ -470,6 +488,7 @@ pub fn select_tensors_with_policy(
                         ),
                     );
                 }
+                skipped(comp, tensor, "dtype");
                 continue;
             }
             let [rows, cols] = tensor.shape.as_slice() else {
@@ -482,6 +501,7 @@ pub fn select_tensors_with_policy(
                         ),
                     );
                 }
+                skipped(comp, tensor, "rank");
                 continue;
             };
 
@@ -497,6 +517,7 @@ pub fn select_tensors_with_policy(
                         ),
                     );
                 }
+                skipped(comp, tensor, "block_alignment");
                 continue;
             }
 
