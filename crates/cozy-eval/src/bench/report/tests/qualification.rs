@@ -7,6 +7,7 @@ fn kernel_record(cache: &BenchCache, id: &str, version: &str) -> CacheRecord {
     rec.output_blob = Some(path);
     rec.kernel_setting = Some(id.into());
     rec.worker_sha = Some("abcd1234".into());
+    rec.gpu_sku = Some("rtx-5090".into());
     rec.steps = Some(20);
     rec.lane = Some("bf16".into());
     rec.telemetry.observability_complete = true;
@@ -91,8 +92,8 @@ fn ev027_structural_only_result_is_not_quality_evidence() {
     let cache = BenchCache::open(tmp.path()).unwrap();
     let version = "0.30.0-rc.1";
     let reference = kernel_record(&cache, "cudnn", version);
-    let candidate = kernel_record(&cache, "int8-fp8-wgmma", version);
-    let spec = find_kernel_setting("int8-fp8-wgmma");
+    let candidate = kernel_record(&cache, "int8-mma", version);
+    let spec = find_kernel_setting("int8-mma");
     let compare = |r: &CacheRecord, c: &CacheRecord, base, cand| {
         compute_kernel_ref_comparison(&cache, r, c, spec, base, cand, false)
             .unwrap()
@@ -134,6 +135,9 @@ fn ev027_winner_requires_current_reference_and_positive_pin_evidence() {
     reference.cozy_version = Some(version.into());
     cache.put_record(&reference).unwrap();
     assert_eq!(group()["winner_exact_kernel"], "flash-attention");
+    let mut unsupported = cand.clone();
+    unsupported.gpu_sku = Some("h100-sxm5-80gb".into());
+    assert!(!unsupported.verified_pin());
     cand.telemetry.attention_selected.clear();
     cand.telemetry.attention_applied = vec!["applied".into()];
     cache.put_record(&cand).unwrap();
@@ -162,4 +166,38 @@ fn ev027_no_speedup_from_mixed_clocks_or_mismatched_workloads() {
     let group = kernel_group(&cache, tmp.path(), version);
     assert_eq!(group["winner_exact_kernel"], "cudnn");
     assert_eq!(group["entries"][1]["speedup_vs_cudnn9"], Value::Null);
+}
+
+#[test]
+fn ev027_actual_media_geometry_is_checked_before_resize() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(tmp.path()).unwrap();
+    let r = kernel_record(&cache, "cudnn", "0.30.0-rc.1");
+    let mut c = kernel_record(&cache, "flash-attention", "0.30.0-rc.1");
+    let bytes = strassen_media::encode_png_rgb(&[0; 16 * 16 * 3], 16, 16).unwrap();
+    let (sha, path) = cache.put_blob_bytes(&bytes, "png").unwrap();
+    c.output_blob = Some(path);
+    c.output_sha256 = Some(sha);
+    let spec = find_kernel_setting("flash-attention");
+    assert!(
+        compute_kernel_ref_comparison(&cache, &r, &c, spec, None, None, false)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn ev027_native_input_keys_track_content_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("weights");
+    let tag = || {
+        BenchScorers::none()
+            .with_native(None, None, None, &[&path], false)
+            .unwrap()
+            .judge_tag()
+    };
+    fs::write(&path, b"first").unwrap();
+    let first = tag();
+    fs::write(&path, b"other").unwrap();
+    assert_ne!(first, tag());
 }

@@ -1674,8 +1674,10 @@ pub struct KernelRefComparison {
     /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`).
     #[serde(default)]
     pub exact_drift_flagged: bool,
-    /// `true` if this kernel meets the quality floor (`SSIM >= 0.85` and, when VIEScore is
-    /// present, `VIEScore O delta >= -0.3`).
+    /// Missing inputs keep diagnostics visible without implying qualification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_reason: Option<String>,
+    /// Comparable lossy pair with structural and semantic evidence.
     #[serde(default)]
     pub meets_quality_floor: bool,
 }
@@ -1874,6 +1876,109 @@ fn default_status() -> String {
 }
 
 impl CacheRecord {
+    /// Boolean-only receipts cannot identify the requested kernel.
+    pub fn verified_pin(&self) -> bool {
+        let Some(spec) = self.kernel_setting.as_deref().and_then(find_kernel_setting) else {
+            return false;
+        };
+        self.gpu_sku
+            .as_deref()
+            .and_then(gpu_profile)
+            .is_some_and(|g| spec.supports_arch(g.arch))
+            && self.telemetry.observability_complete
+            && !self.telemetry.observed_attention_kernels().is_empty()
+            && self.telemetry.pin_matches_setting(spec)
+            && !self
+                .telemetry
+                .warnings
+                .iter()
+                .any(|w| w.to_ascii_lowercase().contains("unapplied_pin"))
+            && self
+                .metadata
+                .get("unapplied_pin")
+                .is_none_or(|v| v.as_bool() == Some(false))
+    }
+
+    /// For kernel selection only the requested attention kernel may differ.
+    pub fn matches_kernel_reference(&self, r: &Self) -> bool {
+        self.verified_pin()
+            && r.verified_pin()
+            && r.kernel_setting
+                .as_deref()
+                .map(normalize_kernel_setting_id)
+                .as_deref()
+                == Some(EXACT_REF_KERNEL_ID)
+            && self.status == "ok"
+            && r.status == "ok"
+            && self.source == "live"
+            && r.source == "live"
+            && self.track == "cozy"
+            && r.track == "cozy"
+            && self
+                .cozy_version
+                .as_deref()
+                .is_some_and(|v| !matches!(v.trim(), "" | "current" | "unknown" | "none"))
+            && self.cozy_version == r.cozy_version
+            && self
+                .worker_sha
+                .as_deref()
+                .is_some_and(|v| v.len() >= 7 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.worker_sha == r.worker_sha
+            && self.gpu_sku == r.gpu_sku
+            && self.model == r.model
+            && self.case_id == r.case_id
+            && self.arm == r.arm
+            && self.media_kind == r.media_kind
+            && !self.prompt_sent.is_empty()
+            && self.prompt_sent == r.prompt_sent
+            && self.prompt_original == r.prompt_original
+            && self.ref_sha256s == r.ref_sha256s
+            && self.ref_paths.len() == self.ref_sha256s.len()
+            && r.ref_paths.len() == r.ref_sha256s.len()
+            && self
+                .ref_sha256s
+                .iter()
+                .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.seed.is_some()
+            && self.seed == r.seed
+            && self.width == r.width
+            && self.height == r.height
+            && self.steps == r.steps
+            && self.metadata.get("observed_steps") == r.metadata.get("observed_steps")
+            && self.lane == r.lane
+            && self.precision == r.precision
+    }
+
+    /// The reference fixes one leaderboard clock for all contenders. Never
+    /// substitute wall time for missing execution time, or cold for warm.
+    pub fn kernel_time_against(&self, r: &Self) -> Option<f64> {
+        if !self.matches_kernel_reference(r) {
+            return None;
+        }
+        let t = if r.execution_s.is_some() {
+            let count = |row: &Self| {
+                row.metadata
+                    .get("warm_exec_times_s")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len)
+            };
+            if count(self) != count(r) {
+                return None;
+            }
+            self.execution_s
+        } else if r.warm_median_s.is_some() {
+            if self.warm_times_s.len() != r.warm_times_s.len() {
+                return None;
+            }
+            self.warm_median_s
+        } else if self.warm_median_s.is_none() {
+            self.wall_s
+        } else {
+            None
+        };
+        t.filter(|v| v.is_finite() && *v > 0.0)
+    }
+
     /// Primary representative latency in seconds: prefers `warm_median_s`, then `wall_s`,
     /// then `execution_s`.
     pub fn primary_time_s(&self) -> Option<f64> {

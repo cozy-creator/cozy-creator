@@ -16,6 +16,27 @@ use super::schema::{
 };
 use crate::Result;
 
+// The dev RC version can stay fixed across scorer changes. Bind local
+// measurements to the exact rubric, preprocessing and metric implementation.
+static METRIC_REVISION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let mut hash = Sha256::new();
+    for source in [
+        include_str!("report.rs"),
+        include_str!("../protocols.rs"),
+        include_str!("../metrics/clip.rs"),
+        include_str!("../metrics/dinov2.rs"),
+        include_str!("../metrics/edit_probe.rs"),
+        include_str!("../metrics/face_id.rs"),
+        include_str!("../metrics/similarity.rs"),
+        include_str!("../metrics/ssim.rs"),
+        include_str!("../metrics/video.rs"),
+        include_str!("../metrics/vlm_judge.rs"),
+    ] {
+        hash.update(source.as_bytes());
+    }
+    hex::encode(hash.finalize())
+});
+
 /// Summary counts for each bucket in [`BenchCache`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheCounts {
@@ -122,10 +143,25 @@ impl BenchCache {
         self.put_blob_bytes(&bytes, ext)
     }
 
+    /// Bound memory when identifying multi-GB scorer weights and video inputs.
+    pub fn input_digest(path: &Path) -> Result<String> {
+        use std::io::Read;
+        let mut f = fs::File::open(path)?;
+        let mut h = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                return Ok(hex::encode(h.finalize()));
+            }
+            h.update(&buf[..n]);
+        }
+    }
+
     /// Compute a file's SHA-256 hex digest, or `"missing:<filename>"` if the file is absent.
     pub fn file_sha256(path: &Path) -> String {
-        match fs::read(path) {
-            Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
+        match Self::input_digest(path) {
+            Ok(sha) => sha,
             Err(_) => {
                 let name = path
                     .file_name()
@@ -816,6 +852,8 @@ pub fn kernel_ref_cache_key(
     canonical_prefixed_key(
         "kref",
         &json!({
+            "implementation": METRIC_REVISION.as_str(),
+            "frames": crate::metrics::video::DEFAULT_VIDEO_KEYFRAMES,
             "ref_output_sha256": ref_output_sha256,
             "cand_output_sha256": cand_output_sha256,
             "ref_kernel": normalize_kernel_setting_id(ref_kernel),
@@ -872,6 +910,7 @@ pub fn eval_cache_key(
             "case_id": case_id,
             "prompt_original": prompt_original,
             "ref_sha256s": ref_sha256s,
+            "implementation": METRIC_REVISION.as_str(),
             "judge_tag": judge_tag,
         }),
     )
