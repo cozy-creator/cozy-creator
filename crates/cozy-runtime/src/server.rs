@@ -93,7 +93,7 @@ use strassen::plan::MetalWorkspaceResolver;
 use strassen::plan::TapeOp;
 use strassen::plan::{
     AdmissionError, AdmissionReservation, DevicePrepPlan, DryRunTape, OfflineUnknownResolver,
-    WorkspaceResolver,
+    PlanUnknown, WorkspaceResolver,
 };
 use strassen::{Error, Result};
 
@@ -3250,13 +3250,28 @@ impl ExecutorSession {
         }
     }
 
-    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` from the sidecar actually
-    /// loaded into this worker process (loading and pinning the verified sidecar handle on first
-    /// `Hello` under `--features cuda` using the same search order as invoke, so subsequent
-    /// on-disk replacements never drift the reported digest), falling back to on-disk inspection
-    /// only when no sidecar handle could be loaded (`#5031`, `cl-1446`). NEVER fabricates
-    /// compile-time `SIDECAR_SCHEMA_HASH`.
+    /// Resolve `(sidecar_sha256, sidecar_schema_hash)` for `Hello` strictly from the live
+    /// in-process loaded sidecar handle under `--features cuda` (preferring the most recently
+    /// loaded handle matching this session's configured path so `Engine::cuda` reloads after an
+    /// atomic on-disk swap are reflected accurately, and NEVER returning an unverified disk-only
+    /// digest as a loaded sidecar after a load failure). On non-CUDA builds (e.g. macOS
+    /// `.metallib`), falls back to explicit disk-only digest inspection (`SidecarIdentitySource::DiskProbe`)
+    /// with `sidecar_schema_hash: None`. NEVER fabricates compile-time `SIDECAR_SCHEMA_HASH`
+    /// (`#5031`, `#5159`, `cl-1446`).
     fn resolve_hello_sidecar_identity(&self) -> (Option<String>, Option<String>) {
+        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity()
+            && loaded.is_loaded_handle()
+            && loaded_sidecar_identity_matches_configured_path(
+                &loaded.path,
+                self.config.sidecar_path.as_deref(),
+                self.config.isolated_custom_gpu_kernel_worker,
+            )
+        {
+            return (
+                Some(loaded.sha256),
+                loaded.schema_hash.map(|h| format!("0x{h:016x}")),
+            );
+        }
         #[cfg(feature = "cuda")]
         if let Some(bundle) = self
             .loaded_sidecar
@@ -3267,18 +3282,6 @@ impl ExecutorSession {
             return (
                 Some(bundle.sha256().to_owned()),
                 Some(format!("0x{:016x}", bundle.schema_hash())),
-            );
-        }
-        if let Some(loaded) = strassen::internal::kernels::loaded_sidecar_identity()
-            && loaded_sidecar_identity_matches_configured_path(
-                &loaded.path,
-                self.config.sidecar_path.as_deref(),
-                self.config.isolated_custom_gpu_kernel_worker,
-            )
-        {
-            return (
-                Some(loaded.sha256),
-                loaded.schema_hash.map(|h| format!("0x{h:016x}")),
             );
         }
         let live_arch = if self.config.target_arch_explicit {
@@ -3358,32 +3361,46 @@ impl ExecutorSession {
             return (None, None);
         };
         #[cfg(feature = "cuda")]
-        match strassen::internal::kernels::abi::KernelSidecarBundle::load_for_arch(&path, arch) {
-            Ok(bundle) => {
-                let sha256 = bundle.sha256().to_owned();
-                let schema_hash = Some(format!("0x{:016x}", bundle.schema_hash()));
-                *self
-                    .loaded_sidecar
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(bundle));
-                return (Some(sha256), schema_hash);
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %err,
-                    "sidecar load failed during Hello; falling back to unverified on-disk digest probe"
-                );
+        {
+            match strassen::internal::kernels::abi::KernelSidecarBundle::load_for_arch(&path, arch) {
+                Ok(bundle) => {
+                    let sha256 = bundle.sha256().to_owned();
+                    let schema_hash = Some(format!("0x{:016x}", bundle.schema_hash()));
+                    *self
+                        .loaded_sidecar
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(bundle));
+                    (Some(sha256), schema_hash)
+                }
+                Err(err) => {
+                    // Never report an unverified on-disk SHA-256 as a loaded CUDA sidecar after
+                    // `dlopen`/pin/ABI verification failed (`#5159`, `cl-1446`).
+                    let disk_only_sha256 =
+                        strassen::internal::kernels::probe_sidecar_identity(&path, arch)
+                            .ok()
+                            .map(|info| info.sha256);
+                    tracing::warn!(
+                        path = %path.display(),
+                        disk_only_sha256 = disk_only_sha256.as_deref().unwrap_or("<unreadable>"),
+                        error = %err,
+                        "CUDA sidecar load failed during Hello; refusing to report disk-only digest as loaded sidecar"
+                    );
+                    (None, None)
+                }
             }
         }
-        strassen::internal::kernels::probe_sidecar_identity(&path, arch)
-            .map(|info| {
-                (
-                    Some(info.sha256),
-                    info.schema_hash.map(|h| format!("0x{h:016x}")),
-                )
-            })
-            .unwrap_or((None, None))
+        #[cfg(not(feature = "cuda"))]
+        {
+            strassen::internal::kernels::probe_sidecar_identity(&path, arch)
+                .map(|info| {
+                    debug_assert_eq!(
+                        info.source,
+                        strassen::internal::kernels::SidecarIdentitySource::DiskProbe
+                    );
+                    (Some(info.sha256), None)
+                })
+                .unwrap_or((None, None))
+        }
     }
 
     /// Returns `true` only when the active runtime/module actually emits live preview frames
@@ -6546,6 +6563,12 @@ impl ExecutorSession {
                     Some((plan, primary_regime, guard))
                 }
                 Err((err, full_plan, local_plan)) => {
+                    let unresolved_summary = match &err.kind {
+                        AdmissionError::UnresolvedUnknowns { unknowns } => {
+                            Some(summarize_plan_unknowns(unknowns, Some(&tape)))
+                        }
+                        _ => None,
+                    };
                     #[cfg(test)]
                     {
                         self.test_hooks.last_invoke_admission = Some(tests::InvokeAdmissionSnapshot {
@@ -6558,12 +6581,47 @@ impl ExecutorSession {
                     let _ = (full_plan, local_plan);
                     let (variant_name, block_count, peak) = construction_meta(self);
                     clear_cancel_flag(&self.cancelled_ids, &invoke.request_id);
-                    #[cfg(not(any(feature = "cuda", feature = "metal")))]
-                    if matches!(err.kind, AdmissionError::UnresolvedUnknowns { .. }) {
-                        return invoke_error_to_frame(InvokeError::CudaUnavailable(format!("cannot resolve vendor workspace plans without a compiled CUDA/Metal backend: {err}")), invoke.request_id, &variant_name, block_count, peak, t0);
+                    let detail = format_admission_error_detail(&err, unresolved_summary.as_deref());
+                    if let AdmissionError::UnresolvedUnknowns { unknowns } = &err.kind {
+                        let summary = unresolved_summary.as_deref().unwrap_or_default();
+                        tracing::error!(
+                            construction = %invoke.construction,
+                            request_id = %invoke.request_id,
+                            code = err.error_code(),
+                            unresolved_count = unknowns.len(),
+                            unresolved_summary = %summary,
+                            error = %detail,
+                            "DevicePrepPlan admission refused invoke"
+                        );
+                        #[cfg(not(any(feature = "cuda", feature = "metal")))]
+                        return invoke_error_to_frame(
+                            InvokeError::CudaUnavailable(format!(
+                                "cannot resolve vendor workspace plans without a compiled CUDA/Metal backend: {detail}"
+                            )),
+                            invoke.request_id,
+                            &variant_name,
+                            block_count,
+                            peak,
+                            t0,
+                        );
+                    } else {
+                        tracing::error!(
+                            construction = %invoke.construction,
+                            request_id = %invoke.request_id,
+                            code = err.error_code(),
+                            error = %detail,
+                            "DevicePrepPlan admission refused invoke"
+                        );
                     }
-                    tracing::error!(construction = %invoke.construction, request_id = %invoke.request_id, code = err.error_code(), error = %err, "DevicePrepPlan admission refused invoke");
-                    return invoke_admission_error_to_frame(err, invoke.request_id, &variant_name, block_count, peak, t0);
+                    return invoke_admission_error_to_frame_with_summary(
+                        err,
+                        unresolved_summary.as_deref(),
+                        invoke.request_id,
+                        &variant_name,
+                        block_count,
+                        peak,
+                        t0,
+                    );
                 }
             }
         } else {
@@ -7402,10 +7460,128 @@ fn record_device_uuid_on_ctx(ctx: &GpuDeviceResidency, dev: i32, worker_state: &
     }
 }
 
-fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String, variant_name: &str, block_count: usize, verified_peak: u64, t0: Instant) -> io::Result<Frame> {
+/// Maximum number of distinct unresolved `PlanUnknown` causes included in admission logs/frames.
+const MAX_PLAN_UNKNOWN_SUMMARY_CAUSES: usize = 3;
+
+/// Group distinct `(category, op_name, descriptor, reason)` entries from
+/// [`AdmissionError::UnresolvedUnknowns`] with occurrence counts and earliest `op_index` (top 3
+/// distinct causes; strictly plan metadata: op index, op name, descriptor tag, shapes/dtypes —
+/// zero user prompts or filesystem paths).
+fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) -> String {
+    if unknowns.is_empty() {
+        return String::new();
+    }
+    struct Group<'a> {
+        category: &'a str,
+        op_name: Option<&'a str>,
+        descriptor: Option<&'a str>,
+        reason: &'a str,
+        count: usize,
+        first_op_index: Option<usize>,
+        first_seen: usize,
+    }
+    let mut index_by_key: HashMap<(&str, Option<&str>, Option<&str>, &str), usize> = HashMap::new();
+    let mut groups: Vec<Group<'_>> = Vec::new();
+    for (seen_idx, unk) in unknowns.iter().enumerate() {
+        let tape_op = tape.and_then(|t| unk.op_index.and_then(|idx| t.ops.get(idx)));
+        let op_name = tape_op.map(|o| o.op_name.as_str()).filter(|s| !s.is_empty());
+        let descriptor = tape_op
+            .and_then(|o| o.vendor_plan_tag.as_deref())
+            .filter(|s| !s.is_empty());
+        let key = (unk.category.as_str(), op_name, descriptor, unk.reason.as_str());
+        if let Some(&gi) = index_by_key.get(&key) {
+            let g = &mut groups[gi];
+            g.count += 1;
+            if g.first_op_index.is_none() {
+                g.first_op_index = unk.op_index;
+            }
+        } else {
+            let gi = groups.len();
+            index_by_key.insert(key, gi);
+            groups.push(Group {
+                category: unk.category.as_str(),
+                op_name,
+                descriptor,
+                reason: unk.reason.as_str(),
+                count: 1,
+                first_op_index: unk.op_index,
+                first_seen: seen_idx,
+            });
+        }
+    }
+    groups.sort_by_key(|g| (std::cmp::Reverse(g.count), g.first_seen));
+    let mut parts = Vec::with_capacity(groups.len().min(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES));
+    for g in groups.iter().take(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES) {
+        let mut meta = vec![g.category.to_owned()];
+        if let Some(op_idx) = g.first_op_index {
+            meta.push(format!("op_index={op_idx}"));
+        }
+        if let Some(op_name) = g.op_name {
+            meta.push(format!("op={op_name}"));
+        }
+        if let Some(desc) = g.descriptor {
+            meta.push(format!("descriptor={desc}"));
+        }
+        parts.push(format!("{}x [{}] {}", g.count, meta.join(" "), g.reason));
+    }
+    let remaining = groups.len().saturating_sub(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES);
+    let mut summary = parts.join("; ");
+    if remaining > 0 {
+        summary.push_str(&format!("; ... (+{remaining} more distinct cause(s))"));
+    }
+    summary
+}
+
+fn format_admission_error_detail(
+    err: &DeviceAdmissionError,
+    precomputed_summary: Option<&str>,
+) -> String {
+    match &err.kind {
+        AdmissionError::UnresolvedUnknowns { unknowns } if !unknowns.is_empty() => {
+            let summary = precomputed_summary
+                .map(std::borrow::Cow::Borrowed)
+                .unwrap_or_else(|| {
+                    std::borrow::Cow::Owned(summarize_plan_unknowns(unknowns, None))
+                });
+            format!("{err}: {summary}")
+        }
+        _ => err.to_string(),
+    }
+}
+
+#[cfg(test)]
+fn invoke_admission_error_to_frame(
+    err: DeviceAdmissionError,
+    request_id: String,
+    variant_name: &str,
+    block_count: usize,
+    verified_peak: u64,
+    t0: Instant,
+) -> io::Result<Frame> {
+    invoke_admission_error_to_frame_with_summary(
+        err,
+        None,
+        request_id,
+        variant_name,
+        block_count,
+        verified_peak,
+        t0,
+    )
+}
+
+fn invoke_admission_error_to_frame_with_summary(
+    err: DeviceAdmissionError,
+    unresolved_summary: Option<&str>,
+    request_id: String,
+    variant_name: &str,
+    block_count: usize,
+    verified_peak: u64,
+    t0: Instant,
+) -> io::Result<Frame> {
     if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) {
         return invoke_error_to_frame(map_strassen_invoke_err(Error::OutOfMemory(err.to_string())), request_id, variant_name, block_count, verified_peak, t0);
     }
+    let message = format_admission_error_detail(&err, unresolved_summary);
     let fields = match &err.kind {
         AdmissionError::DeviceBusy { required_bytes, usable_bytes, total_bytes, .. } => json!({
             "retryable": true,
@@ -7413,6 +7589,15 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
             "usable_vram_bytes": usable_bytes,
             "total_vram_bytes": total_bytes,
         }),
+        AdmissionError::UnresolvedUnknowns { unknowns } => {
+            let summary = unresolved_summary
+                .map(str::to_owned)
+                .unwrap_or_else(|| summarize_plan_unknowns(unknowns, None));
+            json!({
+                "unresolved_count": unknowns.len(),
+                "unresolved_summary": summary,
+            })
+        }
         _ => Value::Null,
     };
     Ok(Frame {
@@ -7420,7 +7605,7 @@ fn invoke_admission_error_to_frame(err: DeviceAdmissionError, request_id: String
         ok: true,
         request_id,
         quiescent: true,
-        outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: err.error_code().into(), message: err.to_string(), traceback: String::new() }),
+        outcome: Some(Outcome { terminal: "refused".into(), origin: "runtime".into(), code: err.error_code().into(), message, traceback: String::new() }),
         metrics: Some(Metrics { handler_ms: Some(t0.elapsed().as_secs_f64() * 1000.0), peak_vram_bytes: Some(verified_peak as i64), ..Default::default() }),
         fields,
         ..Frame::default()
@@ -16992,21 +17177,95 @@ mod tests {
         };
         let file = dir.path().join(name);
         fs::write(&file, b"authentic-sidecar-bytes-v1").expect("write v1");
-        let sha_v1 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v1");
         let session = ExecutorSession::new(ServerConfig {
             sidecar_path: Some(dir.path().to_path_buf()),
             ..ServerConfig::default()
         });
         let h1 = session.on_hello();
-        assert!(h1.ok);
-        assert_eq!(h1.hello.sidecar_sha256.as_deref(), Some(sha_v1.as_str()));
-        assert_eq!(h1.hello.sidecar_schema_hash, None);
+        assert!(h1.ok && h1.hello.sidecar_schema_hash.is_none());
+        #[cfg(feature = "cuda")]
+        {
+            // Under `--features cuda`, ASCII bytes fail `dlopen`/ABI verification; `Hello` MUST NOT
+            // report an unloaded/failed on-disk file's digest as a loaded sidecar (`#5159`).
+            assert_eq!(h1.hello.sidecar_sha256, None);
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let sha_v1 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v1");
+            assert_eq!(h1.hello.sidecar_sha256.as_deref(), Some(sha_v1.as_str()));
+            fs::write(&file, b"tampered-or-stale-sidecar-bytes-v2").expect("write v2");
+            let sha_v2 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v2");
+            assert_ne!(sha_v1, sha_v2);
+            let h2 = session.on_hello();
+            assert_eq!(h2.hello.sidecar_sha256.as_deref(), Some(sha_v2.as_str()));
+            assert_eq!(h2.hello.sidecar_schema_hash, None);
+        }
+    }
 
-        fs::write(&file, b"tampered-or-stale-sidecar-bytes-v2").expect("write v2");
-        let sha_v2 = strassen::internal::kernels::pins::sha256_file(&file).expect("sha v2");
-        assert_ne!(sha_v1, sha_v2);
-        let h2 = session.on_hello();
-        assert_eq!(h2.hello.sidecar_sha256.as_deref(), Some(sha_v2.as_str()));
+    #[test]
+    fn summarize_plan_unknowns_groups_distinct_causes_and_surfaces_in_admission_frame() {
+        assert_eq!(summarize_plan_unknowns(&[], None), "");
+        let mut tape = DryRunTape::new("diag-test");
+        let sdpa_tag = "sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16";
+        let conv_tag = "conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3";
+        let mk = |op: usize, r: &str| PlanUnknown {
+            op_index: Some(op),
+            category: "vendor_workspace".into(),
+            reason: r.into(),
+        };
+        let mut unknowns = Vec::new();
+        for _ in 0..40 {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new("sdpa", vec![vec![1, 24, 4096, 128]], vec![vec![1, 24, 4096, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(sdpa_tag));
+            unknowns.push(mk(idx, "cuDNN declined shape"));
+        }
+        for _ in 0..20 {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new("conv2d", vec![vec![1, 128, 128, 128]], vec![vec![1, 128, 128, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(conv_tag));
+            unknowns.push(mk(idx, "cuDNN conv declined"));
+        }
+        for (op_name, tag, r) in [
+            ("conv3d", "conv3d:n=1", "cause-c"),
+            ("conv3d", "conv3d:n=1", "cause-c"),
+            ("sdpa_causal", "sdpa:causal=1", "cause-d"),
+            ("conv2d_f16", "conv2d:dtype=f16", "cause-e"),
+        ] {
+            let idx = tape.ops.len();
+            tape.record_op(TapeOp::new(op_name, vec![vec![1]], vec![vec![1]], strassen::tensor::DType::Bf16).with_vendor_plan(tag));
+            unknowns.push(mk(idx, r));
+        }
+
+        let summary = summarize_plan_unknowns(&unknowns, Some(&tape));
+        assert_eq!(
+            summary,
+            format!(
+                "40x [vendor_workspace op_index=0 op=sdpa descriptor={sdpa_tag}] cuDNN declined shape; \
+                 20x [vendor_workspace op_index=40 op=conv2d descriptor={conv_tag}] cuDNN conv declined; \
+                 2x [vendor_workspace op_index=60 op=conv3d descriptor=conv3d:n=1] cause-c; \
+                 ... (+2 more distinct cause(s))"
+            )
+        );
+
+        let err = DeviceAdmissionError {
+            kind: AdmissionError::UnresolvedUnknowns { unknowns },
+            gpu_id: Some(0),
+            gpu_uuid: None,
+        };
+        let frame = invoke_admission_error_to_frame_with_summary(
+            err,
+            Some(&summary),
+            "req-unk-diag".into(),
+            "qwen-image-2",
+            60,
+            0,
+            Instant::now(),
+        )
+        .unwrap();
+        let outcome = frame.outcome.as_ref().expect("outcome");
+        assert_eq!(outcome.code, "unresolved_plan_unknowns");
+        assert!(outcome.message.contains("64 unresolved unknown(s)") && outcome.message.contains("op_index=0 op=sdpa") && outcome.message.contains(sdpa_tag) && outcome.message.contains("20x [vendor_workspace op_index=40 op=conv2d"));
+        assert_eq!(frame.fields["unresolved_count"], json!(64));
+        assert_eq!(frame.fields["unresolved_summary"], json!(summary));
     }
 
     #[test]
@@ -17030,13 +17289,14 @@ mod tests {
             SIDECAR_TARGET_OS_LINUX,
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let src = dir.path().join("mock_sm89.c");
         let so_path = dir.path().join(SmArch::Sm89.sidecar_filename());
         let struct_size = std::mem::size_of::<RawKernelTable>();
-        let code = format!(
-            r#"
+        let compile_mock = |out: &Path, build_tag: u32, schema_hash: u64| {
+            let src = dir.path().join(format!("mock_sm89_{build_tag}.c"));
+            let code = format!(
+                r#"
 #include <stdint.h>
-static int dummy_fn(void) {{ return 0; }}
+static int dummy_fn(void) {{ return {build_tag}; }}
 typedef struct {{
     uint32_t abi_version;
     uint32_t struct_size;
@@ -17050,7 +17310,7 @@ static FakeKernelTable kTable;
 __attribute__((constructor)) static void init_table(void) {{
     kTable.abi_version = {SIDECAR_ABI_VERSION}u;
     kTable.struct_size = {struct_size}u;
-    kTable.schema_hash = 0x{SIDECAR_SCHEMA_HASH:016x}ULL;
+    kTable.schema_hash = 0x{schema_hash:016x}ULL;
     kTable.built_sm = 89u;
     kTable.built_os = {SIDECAR_TARGET_OS_LINUX}u;
     for (unsigned i = 0; i < {KERNEL_TABLE_SLOT_COUNT}u; ++i) {{
@@ -17059,15 +17319,17 @@ __attribute__((constructor)) static void init_table(void) {{
 }}
 const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 "#
-        );
-        fs::write(&src, code).expect("write mock C source");
-        let status = std::process::Command::new("cc")
-            .args(["-shared", "-fPIC", "-o"])
-            .arg(&so_path)
-            .arg(&src)
-            .status()
-            .expect("invoke cc");
-        assert!(status.success(), "cc failed compiling mock sidecar");
+            );
+            fs::write(&src, code).expect("write mock C source");
+            let status = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC", "-o"])
+                .arg(out)
+                .arg(&src)
+                .status()
+                .expect("invoke cc");
+            assert!(status.success(), "cc failed compiling mock sidecar");
+        };
+        compile_mock(&so_path, 1, SIDECAR_SCHEMA_HASH);
 
         let sha_loaded =
             strassen::internal::kernels::pins::sha256_file(&so_path).expect("hash loaded so");
@@ -17103,6 +17365,46 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             h2.hello.sidecar_schema_hash.as_deref(),
             Some(expected_schema.as_str())
         );
+
+        // Atomic replacement on disk + fresh Engine/runtime sidecar load (`v2`): Hello must report
+        // the handle actually loaded for dispatch (`v2`), not the stale Hello-stage `v1` handle.
+        let staged_v2 = dir.path().join("staged_v2.so");
+        compile_mock(&staged_v2, 2, SIDECAR_SCHEMA_HASH);
+        fs::rename(&staged_v2, &so_path).expect("atomic replace with v2");
+        let sha_v2 = strassen::internal::kernels::pins::sha256_file(&so_path).expect("hash v2");
+        assert_ne!(sha_loaded, sha_v2);
+        let _engine_bundle = strassen::internal::kernels::abi::KernelSidecarBundle::load_for_arch(
+            &so_path,
+            Some(SmArch::Sm89),
+        )
+        .expect("engine reload of v2 must succeed");
+        let h3 = session.on_hello();
+        assert!(h3.ok);
+        assert_eq!(
+            h3.hello.sidecar_sha256.as_deref(),
+            Some(sha_v2.as_str()),
+            "Hello must track the live sidecar handle reloaded by Engine for dispatch"
+        );
+        assert_eq!(
+            h3.hello.sidecar_schema_hash.as_deref(),
+            Some(expected_schema.as_str())
+        );
+
+        // Separate session pointing at an invalid-schema sidecar: load fails and Hello MUST NOT
+        // return a disk-only digest or fake verified schema hash.
+        let bad_dir = tempfile::tempdir().expect("bad tempdir");
+        let bad_so = bad_dir.path().join(SmArch::Sm89.sidecar_filename());
+        compile_mock(&bad_so, 3, SIDECAR_SCHEMA_HASH ^ 1);
+        let bad_session = ExecutorSession::new(ServerConfig {
+            sidecar_path: Some(bad_so),
+            target_arch: SmArch::Sm89,
+            target_arch_explicit: true,
+            ..ServerConfig::default()
+        });
+        let h_bad = bad_session.on_hello();
+        assert!(h_bad.ok);
+        assert_eq!(h_bad.hello.sidecar_sha256, None);
+        assert_eq!(h_bad.hello.sidecar_schema_hash, None);
     }
 
     #[test]
