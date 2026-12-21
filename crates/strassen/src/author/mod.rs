@@ -17,6 +17,9 @@
 pub mod net;
 pub mod pipeline;
 pub mod tiling;
+pub mod host_tensor;
+pub mod session;
+pub mod weights;
 
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
@@ -33,6 +36,16 @@ pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
     extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
     normalize_accumulated_nchw_f32, tile_spans_1d,
+};
+pub use host_tensor::{
+    HostTensor, NdRopeTables, decode_graph_outputs, validate_graph_inputs,
+    validate_graph_inputs_map,
+};
+pub use session::{AuthorSession, CompiledForward, ExecReceipt, TargetInfo};
+pub use weights::{
+    AdapterOverlay, CheckpointMount, CheckpointWeightStore, EncodedWeightMeta, EncodedWeightPart,
+    ProbeWeightResolver, apply_adapter_overlay_bytes, derive_manifest_from_graph,
+    derive_manifest_from_graphs,
 };
 
 #[cfg(test)]

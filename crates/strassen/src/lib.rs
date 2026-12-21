@@ -31,9 +31,11 @@ pub mod author;
 pub mod exec;
 pub mod toolkit;
 pub use author::{
-    AuthorError, AuthorResult, ComputeHost, DiffusionRunConfig, LocalComputeHost,
-    MemoryWeightResolver, Net, Request, RequestSpec, Tiled2dConfig, Value, WeightMeta,
-    WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
+    AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CheckpointMount,
+    CheckpointWeightStore, CompiledForward, ComputeHost, DiffusionRunConfig, ExecReceipt,
+    HostTensor, LocalComputeHost, MemoryWeightResolver, NdRopeTables, Net, Request, RequestSpec,
+    TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot, run_diffusion_loop,
+    run_tiled_2d,
 };
 pub use exec::{
     CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
