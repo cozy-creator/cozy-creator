@@ -1792,7 +1792,7 @@ mod noise_unit_tests {
     fn moss_dit_block_prequantized_int8_norm1_and_norm2_match_bf16_reference() {
         use strassen::QuantLane;
 
-        let mut cfg = MossImageConfig::moss_image();
+        let mut cfg = MossImageConfig::production();
         cfg.dim = 256;
         cfg.num_heads = 4;
         cfg.head_dim = 64;

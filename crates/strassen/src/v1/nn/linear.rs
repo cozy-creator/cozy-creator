@@ -926,8 +926,7 @@ impl Linear {
             for (dst, &qb) in x_hat.iter_mut().zip(q_row.iter()) {
                 *dst = f64::from(qb as i8) * s_val;
             }
-            for chunk in x_hat.chunks_exact_mut(256) {
-                let block: &mut [f64; 256] = chunk.try_into().expect("256-element H256 chunk");
+            for block in x_hat.as_chunks_mut::<256>().0 {
                 hadamard256_f64(block);
             }
             for v in &mut x_hat {

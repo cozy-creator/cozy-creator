@@ -3397,8 +3397,8 @@ impl AutoencoderKLLTX2Video {
                         let count = emit_t * px_hw;
                         let src_bytes = &raw[src_elem_off * 2..(src_elem_off + count) * 2];
                         let dst_slice = &mut out_host[dst_off..dst_off + count];
-                        for (dst, pair) in dst_slice.iter_mut().zip(src_bytes.chunks_exact(2)) {
-                            let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                        for (dst, pair) in dst_slice.iter_mut().zip(src_bytes.as_chunks::<2>().0) {
+                            let bits = u16::from_le_bytes(*pair);
                             *dst = f32::from_bits(u32::from(bits) << 16);
                         }
                     }
@@ -3412,8 +3412,8 @@ impl AutoencoderKLLTX2Video {
                         let count = emit_t * px_hw;
                         let src_bytes = &raw[src_elem_off * 4..(src_elem_off + count) * 4];
                         let dst_slice = &mut out_host[dst_off..dst_off + count];
-                        for (dst, quad) in dst_slice.iter_mut().zip(src_bytes.chunks_exact(4)) {
-                            *dst = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                        for (dst, quad) in dst_slice.iter_mut().zip(src_bytes.as_chunks::<4>().0) {
+                            *dst = f32::from_le_bytes(*quad);
                         }
                     }
                 }
@@ -3467,8 +3467,8 @@ impl AutoencoderKLLTX2Video {
                         for ci in 0..out_c {
                             let src_plane = ((bi * out_c + ci) * emit_t + ti) * px_hw;
                             let src_bytes = &raw[src_plane * 2..(src_plane + px_hw) * 2];
-                            for (p, pair) in src_bytes.chunks_exact(2).enumerate() {
-                                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                            for (p, pair) in src_bytes.as_chunks::<2>().0.iter().enumerate() {
+                                let bits = u16::from_le_bytes(*pair);
                                 let v = f32::from_bits(u32::from(bits) << 16);
                                 rgb8_out[dst_frame + p * out_c + ci] =
                                     Self::norm_neg1_pos1_to_u8(v);
@@ -3484,8 +3484,8 @@ impl AutoencoderKLLTX2Video {
                         for ci in 0..out_c {
                             let src_plane = ((bi * out_c + ci) * emit_t + ti) * px_hw;
                             let src_bytes = &raw[src_plane * 4..(src_plane + px_hw) * 4];
-                            for (p, quad) in src_bytes.chunks_exact(4).enumerate() {
-                                let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                            for (p, quad) in src_bytes.as_chunks::<4>().0.iter().enumerate() {
+                                let v = f32::from_le_bytes(*quad);
                                 rgb8_out[dst_frame + p * out_c + ci] =
                                     Self::norm_neg1_pos1_to_u8(v);
                             }

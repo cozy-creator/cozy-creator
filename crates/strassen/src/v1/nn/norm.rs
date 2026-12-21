@@ -3428,8 +3428,7 @@ fn quantize_int8_h256_cpu(vals: &[f32], rows: usize, cols: usize) -> (Vec<u8>, V
         for (dst, &src) in rotated.iter_mut().zip(row.iter()) {
             *dst = f64::from(src);
         }
-        for chunk in rotated.chunks_exact_mut(256) {
-            let block: &mut [f64; 256] = chunk.try_into().expect("256-element H256 chunk");
+        for block in rotated.as_chunks_mut::<256>().0 {
             hadamard256_f64(block);
         }
         let mut amax = 0.0f64;
@@ -3667,8 +3666,7 @@ mod tests {
                     .iter()
                     .map(|&b| f64::from(b as i8) * f64::from(scales[r]))
                     .collect();
-                for chunk in row_f64.chunks_exact_mut(256) {
-                    let block: &mut [f64; 256] = chunk.try_into().unwrap();
+                for block in row_f64.as_chunks_mut::<256>().0 {
                     hadamard256_f64(block);
                 }
                 for c in 0..cols {
