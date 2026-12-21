@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::kernels::SmArch;
+use crate::v1::adapter::AttentionBackend;
 use crate::v1::tensor::DType;
 
 /// CUDA VMM physical allocation granularity (2 MiB).
@@ -412,10 +414,50 @@ pub enum WorkspaceResolution {
     Unknown { reason: String },
 }
 
+/// Detailed Stage 2 vendor workspace resolution carrying the chosen/attempted kernel name
+/// alongside exact workspace bytes (or refusal reason) for plan provenance & diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkspaceResolutionDetail {
+    Resolved {
+        workspace_bytes: u64,
+        kernel: Option<String>,
+    },
+    Unknown {
+        reason: String,
+        kernel: Option<String>,
+        workspace_bytes: Option<u64>,
+    },
+}
+
+impl WorkspaceResolutionDetail {
+    #[inline]
+    pub fn into_resolution(self) -> WorkspaceResolution {
+        match self {
+            Self::Resolved { workspace_bytes, .. } => WorkspaceResolution::Resolved(workspace_bytes),
+            Self::Unknown { reason, .. } => WorkspaceResolution::Unknown { reason },
+        }
+    }
+}
+
 /// Stage 2 vendor workspace resolver bound to real device plans (`prepare_sdpa(&desc)` /
 /// `plan.workspace()`) or offline unknown reporting.
 pub trait WorkspaceResolver {
     fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution;
+
+    /// Detailed resolution returning both workspace bytes and the selected/attempted kernel name.
+    fn resolve_workspace_detail(&self, query: &WorkspaceQuery) -> WorkspaceResolutionDetail {
+        match self.resolve_workspace(query) {
+            WorkspaceResolution::Resolved(workspace_bytes) => WorkspaceResolutionDetail::Resolved {
+                workspace_bytes,
+                kernel: None,
+            },
+            WorkspaceResolution::Unknown { reason } => WorkspaceResolutionDetail::Unknown {
+                reason,
+                kernel: None,
+                workspace_bytes: None,
+            },
+        }
+    }
 }
 
 /// Offline resolver that reports every vendor workspace plan as explicitly unknown rather than
@@ -466,11 +508,462 @@ impl WorkspaceResolver for MapWorkspaceResolver {
     }
 }
 
+/// Canonical CUDA SDPA kernel selected by [`select_cuda_sdpa_kernel`] and shared by BOTH
+/// Stage-2 planning ([`DevicePrepPlan`]) and live eager execution (`Attention::forward_cuda*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SdpaKernelChoice {
+    CudnnSdpa,
+    CudnnSdpaCausal,
+    CudnnSdpaGqa,
+    CudnnSdpaExBias,
+    FlashAttentionD128,
+    FlashAttentionD128Causal,
+    FlashAttentionFp16Acc,
+    FlashAttentionBf16,
+    FlashAttentionF16,
+    FlashAttentionD512,
+    TiledSingleHeadD512,
+    Int8Mma,
+    CkSageInt8Gqa,
+    Int8Fp8Wgmma,
+    Fp8Tcgen05,
+    SolInt8,
+    SolWgmma,
+    SolFp8,
+}
+
+impl SdpaKernelChoice {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CudnnSdpa => "cudnn_sdpa",
+            Self::CudnnSdpaCausal => "cudnn_sdpa_causal",
+            Self::CudnnSdpaGqa => "cudnn_sdpa_gqa",
+            Self::CudnnSdpaExBias => "cudnn_sdpa_ex_bias",
+            Self::FlashAttentionD128 => "flash_attention_d128",
+            Self::FlashAttentionD128Causal => "flash_attention_d128_causal",
+            Self::FlashAttentionFp16Acc => "flash_attention_fp16acc",
+            Self::FlashAttentionBf16 => "flash_attention_bf16",
+            Self::FlashAttentionF16 => "flash_attention_f16",
+            Self::FlashAttentionD512 => "flash_attention_d512",
+            Self::TiledSingleHeadD512 => "tiled_single_head_d512",
+            Self::Int8Mma => "int8_mma",
+            Self::CkSageInt8Gqa => "ck_sage_int8_gqa",
+            Self::Int8Fp8Wgmma => "int8_fp8_wgmma",
+            Self::Fp8Tcgen05 => "fp8_tcgen05",
+            Self::SolInt8 => "sol_int8",
+            Self::SolWgmma => "sol_wgmma",
+            Self::SolFp8 => "sol_fp8",
+        }
+    }
+
+    /// Whether executing this kernel requires querying/invoking cuDNN 9.
+    #[inline]
+    pub const fn uses_cudnn(self) -> bool {
+        matches!(
+            self,
+            Self::CudnnSdpa | Self::CudnnSdpaCausal | Self::CudnnSdpaGqa | Self::CudnnSdpaExBias
+        )
+    }
+
+    /// Canonical [`crate::telemetry::DispatchSnapshot::attention_counts`] telemetry label.
+    #[inline]
+    pub const fn telemetry_key(self) -> &'static str {
+        match self {
+            Self::CudnnSdpa => "cudnn",
+            Self::CudnnSdpaCausal => "cudnn-causal",
+            Self::CudnnSdpaGqa | Self::CudnnSdpaExBias => "cudnn-gqa",
+            Self::FlashAttentionD128 => "flash-attention",
+            Self::FlashAttentionD128Causal => "flash-attention-d128-causal",
+            Self::FlashAttentionFp16Acc => "fp16-accum",
+            Self::FlashAttentionBf16 | Self::FlashAttentionF16 => "flash-attention-scalar",
+            Self::FlashAttentionD512 => "conv-vae-sdpa",
+            Self::TiledSingleHeadD512 => "tiled-single-head",
+            Self::Int8Mma | Self::CkSageInt8Gqa => "int8-mma",
+            Self::Int8Fp8Wgmma => "int8-fp8-wgmma",
+            Self::Fp8Tcgen05 => "fp8-tcgen05",
+            Self::SolInt8 => "block-sparse-int8-mma",
+            Self::SolWgmma => "block-sparse-int8-fp8-wgmma",
+            Self::SolFp8 => "block-sparse-fp8-tcgen05",
+        }
+    }
+}
+
+/// Complete shape/policy descriptor consumed by [`select_cuda_sdpa_kernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SdpaKernelDesc {
+    pub b: i32,
+    pub sq: i32,
+    pub sk: i32,
+    pub hq: i32,
+    pub hkv: i32,
+    pub d: i32,
+    pub causal: bool,
+    pub has_bias: bool,
+    pub dtype: DType,
+    pub backend: AttentionBackend,
+    pub arch: SmArch,
+}
+
+/// Loaded CUDA sidecar + cuDNN capability flags consumed by [`select_cuda_sdpa_kernel`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CudaSdpaCaps {
+    pub cudnn_sdpa: bool,
+    pub cudnn_sdpa_causal: bool,
+    pub flash_d128_causal: bool,
+    pub flash_fp16acc: bool,
+    pub row_softmax_bf16: bool,
+    pub row_softmax_f16: bool,
+    pub conv_vae_sdpa: bool,
+    pub attn_fwd: bool,
+    pub int8_attn: bool,
+    pub sol_attn: bool,
+    pub ck_sage_int8: bool,
+}
+
+impl CudaSdpaCaps {
+    /// Full sidecar capability preset for `(arch, cudnn_available)`.
+    pub const fn for_arch(arch: SmArch, cudnn_available: bool) -> Self {
+        let has_int8 = arch.spec().has_int8_tc;
+        Self {
+            cudnn_sdpa: cudnn_available,
+            cudnn_sdpa_causal: cudnn_available,
+            flash_d128_causal: true,
+            flash_fp16acc: true,
+            row_softmax_bf16: true,
+            row_softmax_f16: true,
+            conv_vae_sdpa: true,
+            attn_fwd: true,
+            int8_attn: has_int8,
+            sol_attn: has_int8,
+            ck_sage_int8: has_int8,
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    pub(crate) fn from_ops(ops: &crate::cuda_ffi::StrassenKernelOps, has_conv_vae: bool) -> Self {
+        Self {
+            cudnn_sdpa: ops.cudnn_sdpa_available(),
+            cudnn_sdpa_causal: ops.cudnn_sdpa_causal_available(),
+            flash_d128_causal: ops.has_flash_sdpa_d128_causal(),
+            flash_fp16acc: ops.has_flash_sdpa_bf16_fp16acc(),
+            row_softmax_bf16: ops.has_row_softmax_bf16(),
+            row_softmax_f16: ops.has_row_softmax_f16(),
+            conv_vae_sdpa: has_conv_vae,
+            attn_fwd: ops.has_attn_fwd(),
+            int8_attn: ops.has_int8_attn(),
+            sol_attn: ops.has_sol_attn(),
+            ck_sage_int8: ops.has_ck_sage_int8_attn(),
+        }
+    }
+}
+
+/// Deterministic native CUDA fallback when a cuDNN kernel is selected and declines (`Ok(None)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedCudaSdpaFallback {
+    pub kernel: SdpaKernelChoice,
+    pub workspace_bytes: u64,
+}
+
+/// Single-source-of-truth CUDA SDPA selection result shared by Stage-2 planning and eager run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SelectedCudaSdpaKernel {
+    pub kernel: SdpaKernelChoice,
+    /// Deterministic extra device workspace bytes for native kernels (`None` when
+    /// `kernel.uses_cudnn()` because cuDNN must be queried for workspace bytes).
+    pub workspace_bytes: Option<u64>,
+    /// Deterministic native fallback `(kernel, workspace_bytes)` to rebind to if cuDNN declines
+    /// with `CUDA_ERROR_NOT_SUPPORTED` (`None` = fail closed).
+    pub fallback: Option<SelectedCudaSdpaFallback>,
+}
+
+/// Single shared table-shaped CUDA SDPA kernel-selection function used by BOTH Stage-2 planning
+/// ([`CudaWorkspaceResolver`]) AND eager execution (`Attention::forward_cuda*`).
+pub fn select_cuda_sdpa_kernel(
+    desc: &SdpaKernelDesc,
+    caps: &CudaSdpaCaps,
+) -> std::result::Result<SelectedCudaSdpaKernel, String> {
+    if desc.b <= 0 || desc.sq <= 0 || desc.sk <= 0 || desc.hq <= 0 || desc.hkv <= 0 || desc.d <= 0 || desc.hq % desc.hkv != 0 {
+        return Err("invalid SDPA dims".into());
+    }
+    if !matches!(desc.dtype, DType::Bf16 | DType::Fp16) {
+        return Err(format!("CUDA SDPA requires bf16 or fp16, got `{}`", desc.dtype));
+    }
+    let elem = desc.dtype.byte_size() as u64;
+    let gqa_expand_ws = if desc.hq != desc.hkv {
+        (desc.b as u64)
+            .checked_mul(desc.sk as u64)
+            .and_then(|v| v.checked_mul(desc.hq as u64))
+            .and_then(|v| v.checked_mul(desc.d as u64))
+            .and_then(|v| v.checked_mul(elem))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| "CUDA GQA SDPA K/V expansion workspace overflow".to_owned())?
+    } else {
+        0
+    };
+
+    let native_fallback = if desc.has_bias || desc.d > 512 {
+        None
+    } else if desc.causal {
+        if desc.dtype == DType::Bf16 && desc.d == 128 && caps.flash_d128_causal {
+            Some(SelectedCudaSdpaFallback {
+                kernel: SdpaKernelChoice::FlashAttentionD128Causal,
+                workspace_bytes: gqa_expand_ws,
+            })
+        } else {
+            None
+        }
+    } else if desc.d > 256 {
+        let has_row_sm = if desc.dtype == DType::Bf16 { caps.row_softmax_bf16 } else { caps.row_softmax_f16 };
+        if crate::v1::nn::attention::should_use_tiled_single_head_sdpa(
+            desc.hq as usize, desc.hkv as usize, desc.d as usize, false, has_row_sm,
+        ) {
+            let ws = (desc.sq as u64)
+                .min(2048)
+                .checked_mul(desc.sk as u64)
+                .and_then(|v| v.checked_mul(elem))
+                .ok_or_else(|| "CUDA tiled single-head SDPA workspace overflow".to_owned())?;
+            Some(SelectedCudaSdpaFallback { kernel: SdpaKernelChoice::TiledSingleHeadD512, workspace_bytes: ws })
+        } else if caps.conv_vae_sdpa {
+            Some(SelectedCudaSdpaFallback { kernel: SdpaKernelChoice::FlashAttentionD512, workspace_bytes: gqa_expand_ws })
+        } else {
+            None
+        }
+    } else if desc.dtype == DType::Fp16 {
+        Some(SelectedCudaSdpaFallback { kernel: SdpaKernelChoice::FlashAttentionF16, workspace_bytes: gqa_expand_ws })
+    } else if desc.d == 128 {
+        Some(SelectedCudaSdpaFallback { kernel: SdpaKernelChoice::FlashAttentionD128, workspace_bytes: gqa_expand_ws })
+    } else {
+        Some(SelectedCudaSdpaFallback { kernel: SdpaKernelChoice::FlashAttentionBf16, workspace_bytes: gqa_expand_ws })
+    };
+
+    // Row 1: additive row_bias strictly requires cuDNN 9 Composite Flash SDPA (no native fallback).
+    if desc.has_bias {
+        if desc.causal && desc.sq > desc.sk {
+            return Err("CUDA causal SDPA with row_bias requires seq_q <= seq_k".into());
+        }
+        if !caps.cudnn_sdpa {
+            return Err("CUDA SDPA with row_bias requires cuDNN 9 Composite Flash SDPA (cuDNN unavailable)".into());
+        }
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: SdpaKernelChoice::CudnnSdpaExBias,
+            workspace_bytes: None,
+            fallback: None,
+        });
+    }
+
+    // Row 2: large head_dim (257..=512) always runs native tiled / conv_vae SDPA (never queries cuDNN).
+    if desc.d > 256 {
+        if desc.causal {
+            return Err(format!("CUDA causal SDPA requires head_dim <= 256, got {}", desc.d));
+        }
+        let fb = native_fallback.ok_or_else(|| {
+            format!("CUDA SDPA head_dim={} (>256) requires d <= 512 and native tiled/conv_vae SDPA", desc.d)
+        })?;
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: fb.kernel,
+            workspace_bytes: Some(fb.workspace_bytes),
+            fallback: None,
+        });
+    }
+
+    // Row 3: FP16 unbiased (d <= 256).
+    if desc.dtype == DType::Fp16 {
+        if desc.hq != desc.hkv && (!desc.causal || desc.sq <= desc.sk) && caps.cudnn_sdpa
+            && desc.backend != AttentionBackend::FlashAttention
+        {
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: SdpaKernelChoice::CudnnSdpaGqa,
+                workspace_bytes: None,
+                fallback: native_fallback,
+            });
+        }
+        if desc.causal {
+            if !caps.cudnn_sdpa_causal {
+                return Err("CUDA FP16 causal SDPA requires cuDNN 9 (no native FP16 causal fallback)".into());
+            }
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: SdpaKernelChoice::CudnnSdpaCausal,
+                workspace_bytes: None,
+                fallback: None,
+            });
+        }
+        if caps.cudnn_sdpa && desc.backend != AttentionBackend::FlashAttention {
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: SdpaKernelChoice::CudnnSdpa,
+                workspace_bytes: None,
+                fallback: native_fallback,
+            });
+        }
+        let fb = native_fallback.ok_or_else(|| "CUDA FP16 SDPA has no native kernel".to_owned())?;
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: fb.kernel,
+            workspace_bytes: Some(fb.workspace_bytes),
+            fallback: None,
+        });
+    }
+
+    // Row 4: BF16 unbiased (d <= 256).
+    let (hq_u, hkv_u, d_u, sq_u, sk_u) = (desc.hq as usize, desc.hkv as usize, desc.d as usize, desc.sq as usize, desc.sk as usize);
+    if crate::v1::nn::attention::should_try_native_cudnn_gqa(
+        hq_u, hkv_u, d_u, sq_u, sk_u, desc.causal, desc.backend, caps.cudnn_sdpa,
+    ) {
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: SdpaKernelChoice::CudnnSdpaGqa,
+            workspace_bytes: None,
+            fallback: native_fallback,
+        });
+    }
+
+    if desc.causal {
+        if crate::v1::nn::attention::use_cudnn_for_dense_sdpa(
+            desc.backend, desc.arch, d_u, caps.cudnn_sdpa_causal,
+        ) {
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: SdpaKernelChoice::CudnnSdpaCausal,
+                workspace_bytes: None,
+                fallback: native_fallback,
+            });
+        }
+        if let Some(fb) = native_fallback {
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: fb.kernel,
+                workspace_bytes: Some(fb.workspace_bytes),
+                fallback: None,
+            });
+        }
+        if desc.backend != AttentionBackend::FlashAttention && caps.cudnn_sdpa_causal {
+            return Ok(SelectedCudaSdpaKernel {
+                kernel: SdpaKernelChoice::CudnnSdpaCausal,
+                workspace_bytes: None,
+                fallback: None,
+            });
+        }
+        return Err(format!(
+            "CUDA causal BF16 SDPA (d={}) requires cuDNN 9 causal SDPA or head_dim=128 flash_attention_d128_causal",
+            desc.d
+        ));
+    }
+
+    // Non-causal BF16 compact GQA INT8 (never queries cuDNN; scratch budgeted in dry_run_attn_workspace_bytes).
+    if desc.hq > desc.hkv
+        && desc.backend == AttentionBackend::Int8Mma
+        && caps.ck_sage_int8
+        && desc.arch.spec().has_int8_tc
+        && matches!(desc.d, 64 | 128 | 256)
+    {
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: SdpaKernelChoice::CkSageInt8Gqa,
+            workspace_bytes: Some(0),
+            fallback: None,
+        });
+    }
+
+    // Non-causal BF16 Category-B quantized / block-sparse kernels (never query cuDNN).
+    let cat_b = match desc.backend {
+        AttentionBackend::Int8Mma
+            if desc.arch.spec().has_int8_tc
+                && ((desc.d == 128 && (caps.attn_fwd || caps.int8_attn))
+                    || (matches!(desc.d, 64 | 256) && caps.ck_sage_int8 && caps.attn_fwd)) =>
+        {
+            Some(SdpaKernelChoice::Int8Mma)
+        }
+        AttentionBackend::Int8Fp8Wgmma
+            if desc.arch.spec().has_wgmma && desc.d == 128 && caps.attn_fwd =>
+        {
+            Some(SdpaKernelChoice::Int8Fp8Wgmma)
+        }
+        AttentionBackend::Fp8Tcgen05
+            if desc.arch.spec().has_tcgen05 && desc.d == 128 && caps.attn_fwd =>
+        {
+            Some(SdpaKernelChoice::Fp8Tcgen05)
+        }
+        AttentionBackend::BlockSparseInt8Mma
+            if desc.arch.spec().has_int8_tc
+                && desc.b == 1
+                && desc.sq == desc.sk
+                && desc.d == 128
+                && (caps.attn_fwd || caps.sol_attn) =>
+        {
+            Some(SdpaKernelChoice::SolInt8)
+        }
+        AttentionBackend::BlockSparseInt8Fp8Wgmma
+            if desc.arch.spec().has_wgmma
+                && desc.b == 1
+                && desc.sq == desc.sk
+                && desc.d == 128
+                && caps.attn_fwd =>
+        {
+            Some(SdpaKernelChoice::SolWgmma)
+        }
+        AttentionBackend::BlockSparseFp8Tcgen05
+            if desc.arch.spec().has_tcgen05
+                && desc.b == 1
+                && desc.sq == desc.sk
+                && desc.d == 128
+                && caps.attn_fwd =>
+        {
+            Some(SdpaKernelChoice::SolFp8)
+        }
+        _ => None,
+    };
+    if let Some(kernel) = cat_b {
+        return Ok(SelectedCudaSdpaKernel {
+            kernel,
+            workspace_bytes: Some(gqa_expand_ws),
+            fallback: None,
+        });
+    }
+
+    // Consumer GeForce FP16-accum FlashAttention-2 (never queries cuDNN).
+    if crate::v1::nn::attention::should_use_fp16_accum_sdpa(
+        desc.arch, d_u, false, false, desc.backend, caps.flash_fp16acc,
+    ) {
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: SdpaKernelChoice::FlashAttentionFp16Acc,
+            workspace_bytes: Some(gqa_expand_ws),
+            fallback: None,
+        });
+    }
+
+    // Dense BF16 cuDNN vs native FlashAttention.
+    if crate::v1::nn::attention::use_cudnn_for_dense_sdpa(
+        desc.backend, desc.arch, d_u, caps.cudnn_sdpa,
+    ) {
+        return Ok(SelectedCudaSdpaKernel {
+            kernel: SdpaKernelChoice::CudnnSdpa,
+            workspace_bytes: None,
+            fallback: native_fallback,
+        });
+    }
+    let fb = native_fallback.ok_or_else(|| {
+        format!("no native CUDA BF16 SDPA kernel for head_dim={}", desc.d)
+    })?;
+    Ok(SelectedCudaSdpaKernel {
+        kernel: fb.kernel,
+        workspace_bytes: Some(fb.workspace_bytes),
+        fallback: None,
+    })
+}
+
 /// Parsed descriptor for `sdpa:` / `conv2d:` / `conv3d:` `vendor_plan_tag` strings emitted by
 /// `StepCtx` dry runs (`#5083`) and resolved by [`CudaWorkspaceResolver`] / [`MetalWorkspaceResolver`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParsedVendorPlanTag {
-    Sdpa { b: i32, sq: i32, sk: i32, hq: i32, hkv: i32, d: i32, causal: bool, dtype: DType },
+    Sdpa {
+        b: i32,
+        sq: i32,
+        sk: i32,
+        hq: i32,
+        hkv: i32,
+        d: i32,
+        causal: bool,
+        has_bias: bool,
+        dtype: DType,
+        backend: AttentionBackend,
+        arch: Option<SmArch>,
+    },
     Conv2d {
         n: i32, ci: i32, hi: i32, wi: i32, co: i32, kh: i32, kw: i32,
         sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, groups: i32, is_nhwc: bool, dtype: DType,
@@ -480,6 +973,22 @@ pub(crate) enum ParsedVendorPlanTag {
         st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32,
         dlt: i32, dlh: i32, dlw: i32, dtype: DType, is_ndhwc: bool,
     },
+}
+
+fn parse_plan_sdpa_backend(raw: &str) -> std::result::Result<AttentionBackend, String> {
+    match raw {
+        "auto" => Ok(AttentionBackend::Auto),
+        "cudnn" => Ok(AttentionBackend::Cudnn),
+        "flash-attention" | "fa2" => Ok(AttentionBackend::FlashAttention),
+        "fp16-accum" | "fp16acc" => Ok(AttentionBackend::Fp16Accum),
+        "int8-mma" | "int8" => Ok(AttentionBackend::Int8Mma),
+        "int8-fp8-wgmma" | "sage2-fp8" => Ok(AttentionBackend::Int8Fp8Wgmma),
+        "fp8-tcgen05" => Ok(AttentionBackend::Fp8Tcgen05),
+        "block-sparse-int8-mma" | "sol-int8" => Ok(AttentionBackend::BlockSparseInt8Mma),
+        "block-sparse-int8-fp8-wgmma" | "sol-wgmma" => Ok(AttentionBackend::BlockSparseInt8Fp8Wgmma),
+        "block-sparse-fp8-tcgen05" | "sol-fp8" => Ok(AttentionBackend::BlockSparseFp8Tcgen05),
+        other => Err(format!("invalid sdpa backend `{other}`")),
+    }
 }
 
 fn parse_plan_dtype(raw: &str, kind: &str) -> std::result::Result<DType, String> {
@@ -528,8 +1037,21 @@ pub(crate) fn parse_vendor_plan_tag(tag: &str) -> std::result::Result<ParsedVend
                 return Err(format!("invalid sdpa dims in `{tag}`"));
             }
             let causal = match req("causal")? { "0" => false, "1" => true, o => return Err(format!("invalid causal `{o}`")) };
+            let has_bias = match kv.get("bias").copied() {
+                None | Some("0") => false,
+                Some("1") => true,
+                Some(o) => return Err(format!("invalid bias `{o}`")),
+            };
+            let backend = match kv.get("backend").copied() {
+                None => AttentionBackend::Auto,
+                Some(raw) => parse_plan_sdpa_backend(raw)?,
+            };
+            let arch = match kv.get("arch").copied() {
+                None => None,
+                Some(raw) => Some(SmArch::parse(raw).map_err(|e| e.to_string())?),
+            };
             let dtype = parse_plan_dtype(req("dtype")?, "sdpa")?;
-            Ok(ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, dtype })
+            Ok(ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, dtype, backend, arch })
         }
         "conv2d" => {
             let is_nhwc = match req("layout")? { "nhwc" => true, "nchw" => false, o => return Err(format!("invalid layout `{o}`")) };
@@ -690,54 +1212,101 @@ pub(crate) fn metal_conv2d_workspace_bytes(tag: &ParsedVendorPlanTag) -> std::re
     col_bytes.checked_add(layout_bytes).ok_or_else(|| "metal conv2d workspace overflow".into())
 }
 
-/// Shared CUDA workspace decision tree used by [`CudaWorkspaceResolver`] and deterministic tests:
+/// Shared CUDA workspace & kernel-selection decision tree used by [`CudaWorkspaceResolver`] and
+/// deterministic unit tests:
 /// - `conv2d:` with `dtype=f32` or `groups != 1`: resolves deterministically via Strassen's
-///   `depthwise_conv2d` / strip-tiled `im2col` formula (never calls cuDNN, never returns `Unknown`).
+///   `depthwise_conv2d` / strip-tiled `im2col` formula (never calls cuDNN).
 /// - `conv2d:` with `bf16`/`fp16` and `groups == 1`: queries cuDNN first and falls back to
-///   strip-tiled `im2col` workspace when cuDNN declines (`Ok(None)` / `Err`).
+///   strip-tiled `im2col` workspace when cuDNN declines.
 /// - `conv3d:`: queries cuDNN first and falls back to direct/temporal-unroll workspace on decline.
-/// - `sdpa:`: queries cuDNN for `bf16`/`fp16` (fail-closed: never fabricates `0`; rejects `f32`).
-pub(crate) fn resolve_cuda_vendor_workspace_with<F>(
+/// - `sdpa:`: runs the SINGLE shared [`select_cuda_sdpa_kernel`] table. cuDNN is queried ONLY when
+///   `select_cuda_sdpa_kernel` chooses a cuDNN kernel; native kernels (`Int8Mma`, `SolInt8`,
+///   `FlashAttentionFp16Acc`, `FlashAttentionD128*`, `TiledSingleHeadD512`, `FlashAttentionD512`)
+///   resolve directly without querying cuDNN. On cuDNN decline (`Ok(None)`), rebinds to
+///   `selected.fallback` or fails closed with the attempted kernel name and `workspace=unknown`.
+///   Real cuDNN errors (`Err`) NEVER fall back.
+pub(crate) fn resolve_cuda_vendor_workspace_detail_with<F>(
     query: &WorkspaceQuery,
+    default_arch: SmArch,
+    caps: CudaSdpaCaps,
+    allow_sdpa_resolution: bool,
     query_cudnn: F,
-) -> WorkspaceResolution
+) -> WorkspaceResolutionDetail
 where
     F: FnOnce(&ParsedVendorPlanTag) -> std::result::Result<Option<u64>, String>,
 {
-    let unk = |reason: String| WorkspaceResolution::Unknown { reason };
+    let unk = |reason: String, kernel: Option<&str>| WorkspaceResolutionDetail::Unknown {
+        reason,
+        kernel: kernel.map(str::to_owned),
+        workspace_bytes: None,
+    };
     let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
         Ok(p) => p,
-        Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
+        Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag), None),
     };
     match parsed {
-        ParsedVendorPlanTag::Conv2d { groups, dtype, .. } if groups != 1 || dtype == DType::F32 => {
+        ParsedVendorPlanTag::Conv2d { ci, co, groups, dtype, .. } if groups != 1 || dtype == DType::F32 => {
+            let k = if groups > 1 && groups == ci && groups == co { "depthwise_conv2d" } else { "conv2d_im2col_cublaslt" };
             match cuda_conv2d_fallback_workspace_bytes(&parsed) {
-                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
-                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+                Ok(workspace_bytes) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some(k.to_owned()) },
+                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag), Some(k)),
             }
         }
         ParsedVendorPlanTag::Conv2d { .. } => match query_cudnn(&parsed) {
-            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+            Ok(Some(workspace_bytes)) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some("cudnn_conv2d".to_owned()) },
             Ok(None) | Err(_) => match cuda_conv2d_fallback_workspace_bytes(&parsed) {
-                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
-                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+                Ok(workspace_bytes) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some("conv2d_im2col_cublaslt".to_owned()) },
+                Err(err) => unk(format!("CUDA Conv2d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag), Some("conv2d_im2col_cublaslt")),
             },
         },
         ParsedVendorPlanTag::Conv3d { .. } => match query_cudnn(&parsed) {
-            Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
+            Ok(Some(workspace_bytes)) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some("cudnn_conv3d".to_owned()) },
             Ok(None) | Err(_) => match cuda_conv3d_fallback_workspace_bytes(&parsed) {
-                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
-                Err(err) => unk(format!("CUDA Conv3d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag)),
+                Ok(workspace_bytes) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some("conv3d_native".to_owned()) },
+                Err(err) => unk(format!("CUDA Conv3d fallback workspace failed for `{}`: {err}", query.vendor_plan_tag), Some("conv3d_native")),
             },
         },
-        ParsedVendorPlanTag::Sdpa { dtype, .. } => {
-            if !matches!(dtype, DType::Bf16 | DType::Fp16) {
-                return unk(format!("CUDA SDPA requires bf16 or fp16, got `{dtype}` in `{}`", query.vendor_plan_tag));
+        ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, dtype, backend, arch } => {
+            if !allow_sdpa_resolution {
+                return unk(
+                    format!("cuDNN unavailable or no live CUDA Engine to resolve `{}`", query.vendor_plan_tag),
+                    None,
+                );
             }
+            let desc = SdpaKernelDesc {
+                b, sq, sk, hq, hkv, d, causal, has_bias, dtype, backend,
+                arch: arch.unwrap_or(default_arch),
+            };
+            let selected = match select_cuda_sdpa_kernel(&desc, &caps) {
+                Ok(s) => s,
+                Err(err) => return unk(format!("CUDA SDPA unsupported for `{}`: {err}", query.vendor_plan_tag), None),
+            };
+            if !selected.kernel.uses_cudnn() {
+                return WorkspaceResolutionDetail::Resolved {
+                    workspace_bytes: selected.workspace_bytes.unwrap_or(0),
+                    kernel: Some(selected.kernel.as_str().to_owned()),
+                };
+            }
+            let attempted = selected.kernel.as_str();
             match query_cudnn(&parsed) {
-                Ok(Some(bytes)) => WorkspaceResolution::Resolved(bytes),
-                Ok(None) => unk(format!("cuDNN unavailable or declined `{}`", query.vendor_plan_tag)),
-                Err(err) => unk(format!("cuDNN query failed for `{}`: {err}", query.vendor_plan_tag)),
+                Ok(Some(workspace_bytes)) => WorkspaceResolutionDetail::Resolved {
+                    workspace_bytes,
+                    kernel: Some(attempted.to_owned()),
+                },
+                Ok(None) => match selected.fallback {
+                    Some(fb) => WorkspaceResolutionDetail::Resolved {
+                        workspace_bytes: fb.workspace_bytes,
+                        kernel: Some(fb.kernel.as_str().to_owned()),
+                    },
+                    None => unk(
+                        format!("cuDNN unavailable or declined `{}` (no native CUDA fallback)", query.vendor_plan_tag),
+                        Some(attempted),
+                    ),
+                },
+                Err(err) => unk(
+                    format!("cuDNN query failed for `{}`: {err}", query.vendor_plan_tag),
+                    Some(attempted),
+                ),
             }
         }
     }
@@ -745,7 +1314,7 @@ where
 
 /// Deterministic CUDA fallback [`WorkspaceResolver`] for tapes whose ops run strictly on
 /// Strassen's non-cuDNN CUDA fallback kernels (e.g. FP32 / depthwise `Conv2d` in `upscale-dat2`
-/// and `face-swap`), failing closed (`Unknown`) on `sdpa:` or any tag requiring live cuDNN.
+/// and `face-swap`), failing closed (`Unknown`) on `sdpa:` or any tag requiring a live CUDA Engine.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CudaFallbackWorkspaceResolver;
 
@@ -770,44 +1339,56 @@ impl CudaFallbackWorkspaceResolver {
 
 impl WorkspaceResolver for CudaFallbackWorkspaceResolver {
     fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
-        resolve_cuda_vendor_workspace_with(query, |_| Ok(None))
+        self.resolve_workspace_detail(query).into_resolution()
+    }
+
+    fn resolve_workspace_detail(&self, query: &WorkspaceQuery) -> WorkspaceResolutionDetail {
+        resolve_cuda_vendor_workspace_detail_with(query, SmArch::Sm89, CudaSdpaCaps::default(), false, |_| Ok(None))
     }
 }
 
 /// Deterministic Apple Metal [`WorkspaceResolver`] (`d1-tape-verifier.md` N7): resolves Metal
-/// tiled threadgroup `sdpa:` (`0 B`, `d <= 256`, `bf16`/`fp16`/`f32`), Metal `im2col` + layout
-/// `conv2d:`, and `conv3d:` without refusing valid Metal tapes via [`OfflineUnknownResolver`].
+/// tiled threadgroup `sdpa:` (`0 B`, `d <= 256`, unbiased, `bf16`/`fp16`/`f32`), Metal `im2col`
+/// + layout `conv2d:`, and `conv3d:` without refusing valid Metal tapes via [`OfflineUnknownResolver`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MetalWorkspaceResolver;
 
 impl WorkspaceResolver for MetalWorkspaceResolver {
     fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
-        let unk = |reason: String| WorkspaceResolution::Unknown { reason };
+        self.resolve_workspace_detail(query).into_resolution()
+    }
+
+    fn resolve_workspace_detail(&self, query: &WorkspaceQuery) -> WorkspaceResolutionDetail {
+        let unk = |reason: String, kernel: Option<&str>| WorkspaceResolutionDetail::Unknown {
+            reason,
+            kernel: kernel.map(str::to_owned),
+            workspace_bytes: None,
+        };
         let parsed = match parse_vendor_plan_tag(&query.vendor_plan_tag) {
             Ok(p) => p,
-            Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag)),
+            Err(err) => return unk(format!("invalid vendor plan `{}`: {err}", query.vendor_plan_tag), None),
         };
         match parsed {
-            ParsedVendorPlanTag::Sdpa { d, .. } => {
-                if d > 256 {
-                    unk(format!("Metal SDPA supports head_dim <= 256, got {d} in `{}`", query.vendor_plan_tag))
+            ParsedVendorPlanTag::Sdpa { d, has_bias, .. } => {
+                if has_bias {
+                    unk(format!("Metal SDPA does not support row_bias in `{}`", query.vendor_plan_tag), Some("metal_sdpa"))
+                } else if d > 256 {
+                    unk(format!("Metal SDPA supports head_dim <= 256, got {d} in `{}`", query.vendor_plan_tag), Some("metal_sdpa"))
                 } else {
-                    // Metal flash/tiled SDPA uses threadgroup memory (0 B extra device workspace).
-                    WorkspaceResolution::Resolved(0)
+                    WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("metal_sdpa".to_owned()) }
                 }
             }
             ParsedVendorPlanTag::Conv2d { .. } => match metal_conv2d_workspace_bytes(&parsed) {
-                Ok(bytes) => WorkspaceResolution::Resolved(bytes),
-                Err(err) => unk(format!("Metal Conv2d workspace calculation failed for `{}`: {err}", query.vendor_plan_tag)),
+                Ok(workspace_bytes) => WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel: Some("metal_conv2d_im2col".to_owned()) },
+                Err(err) => unk(format!("Metal Conv2d workspace calculation failed for `{}`: {err}", query.vendor_plan_tag), Some("metal_conv2d_im2col")),
             },
-            ParsedVendorPlanTag::Conv3d { .. } => WorkspaceResolution::Resolved(0),
+            ParsedVendorPlanTag::Conv3d { .. } => WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("metal_conv3d".to_owned()) },
         }
     }
 }
 
-/// Live Stage 2 [`WorkspaceResolver`] querying real `cudnn-frontend` workspace bytes from a CUDA
-/// [`crate::v1::engine::Engine`] with zero GPU allocation, falling back to Strassen's exact
-/// `im2col` / depthwise scratch formula for F32/grouped/declined convs (fail-closed on SDPA).
+/// Live Stage 2 [`WorkspaceResolver`] using [`select_cuda_sdpa_kernel`] and real `cudnn-frontend`
+/// workspace queries from a live CUDA [`crate::v1::engine::Engine`] with zero GPU allocation.
 #[cfg(feature = "cuda")]
 #[derive(Debug, Clone)]
 pub struct CudaWorkspaceResolver { engine: std::sync::Arc<crate::v1::engine::Engine> }
@@ -820,12 +1401,25 @@ impl CudaWorkspaceResolver {
 #[cfg(feature = "cuda")]
 impl WorkspaceResolver for CudaWorkspaceResolver {
     fn resolve_workspace(&self, query: &WorkspaceQuery) -> WorkspaceResolution {
+        self.resolve_workspace_detail(query).into_resolution()
+    }
+
+    fn resolve_workspace_detail(&self, query: &WorkspaceQuery) -> WorkspaceResolutionDetail {
         if !self.engine.is_cuda() {
-            return WorkspaceResolution::Unknown {
+            return WorkspaceResolutionDetail::Unknown {
                 reason: format!("CudaWorkspaceResolver requires a live CUDA Engine for `{}` (op `{}`)", query.vendor_plan_tag, query.op_name),
+                kernel: None,
+                workspace_bytes: None,
             };
         }
-        resolve_cuda_vendor_workspace_with(query, |parsed| self.engine.query_vendor_plan_workspace(parsed))
+        let caps = self.engine.cuda_sdpa_caps();
+        resolve_cuda_vendor_workspace_detail_with(
+            query,
+            self.engine.arch(),
+            caps,
+            true,
+            |parsed| self.engine.query_vendor_plan_workspace(parsed),
+        )
     }
 }
 
@@ -835,6 +1429,24 @@ pub struct PlanUnknown {
     pub op_index: Option<usize>,
     pub category: String,
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub op_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub descriptor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_bytes: Option<u64>,
+}
+
+/// Per-op resolved vendor kernel and workspace provenance recorded during Stage 2 planning (`B1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedVendorOp {
+    pub op_index: usize,
+    pub op_name: String,
+    pub descriptor: String,
+    pub kernel: String,
+    pub workspace_bytes: u64,
 }
 
 /// Offline quote produced from Stage 2 without requiring a live GPU.
@@ -915,6 +1527,12 @@ pub struct DevicePrepPlan {
     pub persistent_state_bytes: u64,
     pub per_rank_total_bytes: Vec<u64>,
     pub unknowns: Vec<PlanUnknown>,
+    /// Per-op resolved kernel & workspace provenance for every resolved vendor-plan op (`B1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolved_vendor_ops: Vec<ResolvedVendorOp>,
+    /// Aggregated counts of planned vendor/SDPA kernels keyed by canonical kernel name (`B1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub planned_kernel_counts: BTreeMap<String, usize>,
 }
 
 impl DevicePrepPlan {
@@ -930,6 +1548,8 @@ impl DevicePrepPlan {
         let ranks = world_size.max(1);
         let op_count = tape.ops.len();
         let mut unknowns = Vec::new();
+        let mut resolved_vendor_ops = Vec::new();
+        let mut planned_kernel_counts: BTreeMap<String, usize> = BTreeMap::new();
 
         // 1. Track physical extents across op timeline (aliased views share ONE physical extent
         //    sized to the max extent within their `alias_group`, alive from first op to last
@@ -995,15 +1615,29 @@ impl DevicePrepPlan {
                     output_shapes: op.output_shapes.clone(),
                     dtype: op.dtype,
                 };
-                match resolver.resolve_workspace(&query) {
-                    WorkspaceResolution::Resolved(ws) => {
-                        vendor_workspace_peak = vendor_workspace_peak.max(round_up_vmm_page(ws));
+                match resolver.resolve_workspace_detail(&query) {
+                    WorkspaceResolutionDetail::Resolved { workspace_bytes, kernel } => {
+                        vendor_workspace_peak = vendor_workspace_peak.max(round_up_vmm_page(workspace_bytes));
+                        if let Some(k) = kernel {
+                            *planned_kernel_counts.entry(k.clone()).or_insert(0) += 1;
+                            resolved_vendor_ops.push(ResolvedVendorOp {
+                                op_index: idx,
+                                op_name: op.op_name.clone(),
+                                descriptor: tag.clone(),
+                                kernel: k,
+                                workspace_bytes,
+                            });
+                        }
                     }
-                    WorkspaceResolution::Unknown { reason } => {
+                    WorkspaceResolutionDetail::Unknown { reason, kernel, workspace_bytes } => {
                         unknowns.push(PlanUnknown {
                             op_index: Some(idx),
                             category: "vendor_workspace".to_owned(),
                             reason,
+                            op_name: Some(op.op_name.clone()),
+                            descriptor: Some(tag.clone()),
+                            kernel,
+                            workspace_bytes,
                         });
                     }
                 }
@@ -1066,6 +1700,8 @@ impl DevicePrepPlan {
             persistent_state_bytes,
             per_rank_total_bytes,
             unknowns,
+            resolved_vendor_ops,
+            planned_kernel_counts,
         }
     }
 
@@ -1992,9 +2628,78 @@ mod tests {
         );
         // BF16 Conv2d falls back to exact strip-tiled im2col when cuDNN declines (Ok(None)).
         let bf16_tag = "conv2d:n=1,ci=3,hi=64,wi=64,co=128,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nchw,dtype=bf16";
-        let resolved_bf16 = resolve_cuda_vendor_workspace_with(&q("conv2d", bf16_tag, DType::Bf16), |_| Ok(None));
+        let resolved_bf16 = resolve_cuda_vendor_workspace_detail_with(
+            &q("conv2d", bf16_tag, DType::Bf16), SmArch::Sm89, CudaSdpaCaps::for_arch(SmArch::Sm89, true), true, |_| Ok(None),
+        ).into_resolution();
         let (min_col, min_out) = conv2d_f16_im2col_fallback_scratch(1, 3, 128, 3, 3, 64).unwrap();
         assert_eq!(resolved_bf16, WorkspaceResolution::Resolved(min_col + min_out));
+
+        // B1 unified CUDA SDPA selector: non-cuDNN ops NEVER call cuDNN; cuDNN ops rebind to native
+        // fallbacks (including causal d=128 -> flash_attention_d128_causal) on Ok(None) and fail
+        // closed with named kernel & workspace=unknown on bias=1, causal d!=128, d>512, or real Err.
+        let caps_sm120 = CudaSdpaCaps::for_arch(SmArch::Sm120, true);
+        let run_sdpa = |tag: &str, dtype: DType, caps: CudaSdpaCaps, cudnn_res: std::result::Result<Option<u64>, String>| {
+            let mut called = 0usize;
+            let res = resolve_cuda_vendor_workspace_detail_with(&q("sdpa", tag, dtype), SmArch::Sm120, caps, true, |_| {
+                called += 1;
+                cudnn_res.clone()
+            });
+            (res, called)
+        };
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16,backend=int8-mma", DType::Bf16, caps_sm120, Ok(Some(999))),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("int8_mma".into()) }, 0)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16,backend=fp16-accum", DType::Bf16, caps_sm120, Ok(Some(999))),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("flash_attention_fp16acc".into()) }, 0)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=1024,sk=1024,hq=1,hkv=1,d=512,causal=0,dtype=bf16,backend=auto", DType::Bf16, caps_sm120, Ok(Some(999))),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 1024 * 1024 * 2, kernel: Some("tiled_single_head_d512".into()) }, 0)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16,backend=cudnn", DType::Bf16, caps_sm120, Ok(Some(4096))),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 4096, kernel: Some("cudnn_sdpa".into()) }, 1)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16,backend=cudnn", DType::Bf16, caps_sm120, Ok(None)),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("flash_attention_d128".into()) }, 1)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=512,sk=1024,hq=24,hkv=24,d=128,causal=1,dtype=bf16,backend=auto", DType::Bf16, caps_sm120, Ok(None)),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 0, kernel: Some("flash_attention_d128_causal".into()) }, 1)
+        );
+        assert_eq!(
+            run_sdpa("sdpa:b=1,sq=512,sk=1024,hq=16,hkv=4,d=128,causal=0,dtype=bf16,backend=auto", DType::Bf16, caps_sm120, Ok(None)),
+            (WorkspaceResolutionDetail::Resolved { workspace_bytes: 2 * 1024 * 16 * 128 * 2, kernel: Some("flash_attention_d128".into()) }, 1)
+        );
+        for (tag, exp_k, res) in [
+            ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16,bias=1,backend=auto", Some("cudnn_sdpa_ex_bias"), Ok(None)),
+            ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=1,dtype=bf16,backend=auto", Some("cudnn_sdpa_causal"), Ok(None)),
+            ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16,backend=cudnn", Some("cudnn_sdpa"), Err("cuda OOM".into())),
+            ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=640,causal=0,dtype=bf16,backend=auto", None, Ok(None)),
+        ] {
+            let (out, _) = run_sdpa(tag, DType::Bf16, caps_sm120, res);
+            assert!(matches!(out, WorkspaceResolutionDetail::Unknown { ref kernel, workspace_bytes: None, .. } if kernel.as_deref() == exp_k), "tag={tag} out={out:?}");
+        }
+
+        // DevicePrepPlan records chosen kernels in `planned_kernel_counts` & `resolved_vendor_ops`.
+        struct MockCudaResolver(CudaSdpaCaps);
+        impl WorkspaceResolver for MockCudaResolver {
+            fn resolve_workspace(&self, q: &WorkspaceQuery) -> WorkspaceResolution { self.resolve_workspace_detail(q).into_resolution() }
+            fn resolve_workspace_detail(&self, q: &WorkspaceQuery) -> WorkspaceResolutionDetail {
+                resolve_cuda_vendor_workspace_detail_with(q, SmArch::Sm120, self.0, true, |_| Ok(None))
+            }
+        }
+        let mut ktape = DryRunTape::new("qwen-plan-counts");
+        ktape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 512, 24, 128]], DType::Bf16).with_vendor_plan("sdpa:b=1,sq=512,sk=512,hq=24,hkv=24,d=128,causal=1,dtype=bf16,backend=auto"));
+        ktape.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 4096, 24, 128]], DType::Bf16).with_vendor_plan("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16,backend=auto"));
+        let kplan = DevicePrepPlan::prepare(&ktape, &MockCudaResolver(caps_sm120), 1);
+        assert!(kplan.unknowns.is_empty());
+        assert_eq!(kplan.planned_kernel_counts.get("flash_attention_d128_causal"), Some(&1));
+        assert_eq!(kplan.planned_kernel_counts.get("flash_attention_d128"), Some(&1));
+        assert_eq!(kplan.resolved_vendor_ops.len(), 2);
         #[cfg(feature = "cuda")]
         {
             // Verify bit-exact parity with cuda_ffi's strip-tiled im2col scratch helpers!

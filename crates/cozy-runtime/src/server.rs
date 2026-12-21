@@ -7347,6 +7347,7 @@ impl ExecutorSession {
             struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
             impl WorkspaceResolver for ArcResolver {
                 fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
+                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
             }
             return Box::new(ArcResolver(Arc::clone(resolver)));
         }
@@ -7463,10 +7464,10 @@ fn record_device_uuid_on_ctx(ctx: &GpuDeviceResidency, dev: i32, worker_state: &
 /// Maximum number of distinct unresolved `PlanUnknown` causes included in admission logs/frames.
 const MAX_PLAN_UNKNOWN_SUMMARY_CAUSES: usize = 3;
 
-/// Group distinct `(category, op_name, descriptor, reason)` entries from
+/// Group distinct `(category, op_name, descriptor, kernel, workspace, reason)` entries from
 /// [`AdmissionError::UnresolvedUnknowns`] with occurrence counts and earliest `op_index` (top 3
-/// distinct causes; strictly plan metadata: op index, op name, descriptor tag, shapes/dtypes —
-/// zero user prompts or filesystem paths).
+/// distinct causes; strictly plan metadata: op index, op name, descriptor tag, attempted kernel,
+/// workspace or `unknown`, shapes/dtypes — zero user prompts or filesystem paths).
 fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) -> String {
     if unknowns.is_empty() {
         return String::new();
@@ -7475,20 +7476,30 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) 
         category: &'a str,
         op_name: Option<&'a str>,
         descriptor: Option<&'a str>,
+        kernel: Option<&'a str>,
+        workspace_bytes: Option<u64>,
         reason: &'a str,
         count: usize,
         first_op_index: Option<usize>,
         first_seen: usize,
     }
-    let mut index_by_key: HashMap<(&str, Option<&str>, Option<&str>, &str), usize> = HashMap::new();
+    let mut index_by_key: HashMap<(&str, Option<&str>, Option<&str>, Option<&str>, Option<u64>, &str), usize> = HashMap::new();
     let mut groups: Vec<Group<'_>> = Vec::new();
     for (seen_idx, unk) in unknowns.iter().enumerate() {
         let tape_op = tape.and_then(|t| unk.op_index.and_then(|idx| t.ops.get(idx)));
-        let op_name = tape_op.map(|o| o.op_name.as_str()).filter(|s| !s.is_empty());
-        let descriptor = tape_op
-            .and_then(|o| o.vendor_plan_tag.as_deref())
+        let op_name = unk
+            .op_name
+            .as_deref()
+            .or_else(|| tape_op.map(|o| o.op_name.as_str()))
             .filter(|s| !s.is_empty());
-        let key = (unk.category.as_str(), op_name, descriptor, unk.reason.as_str());
+        let descriptor = unk
+            .descriptor
+            .as_deref()
+            .or_else(|| tape_op.and_then(|o| o.vendor_plan_tag.as_deref()))
+            .filter(|s| !s.is_empty());
+        let kernel = unk.kernel.as_deref().filter(|s| !s.is_empty());
+        let workspace_bytes = unk.workspace_bytes;
+        let key = (unk.category.as_str(), op_name, descriptor, kernel, workspace_bytes, unk.reason.as_str());
         if let Some(&gi) = index_by_key.get(&key) {
             let g = &mut groups[gi];
             g.count += 1;
@@ -7502,6 +7513,8 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) 
                 category: unk.category.as_str(),
                 op_name,
                 descriptor,
+                kernel,
+                workspace_bytes,
                 reason: unk.reason.as_str(),
                 count: 1,
                 first_op_index: unk.op_index,
@@ -7522,6 +7535,11 @@ fn summarize_plan_unknowns(unknowns: &[PlanUnknown], tape: Option<&DryRunTape>) 
         if let Some(desc) = g.descriptor {
             meta.push(format!("descriptor={desc}"));
         }
+        meta.push(format!("kernel={}", g.kernel.unwrap_or("none")));
+        meta.push(match g.workspace_bytes {
+            Some(ws) => format!("workspace={ws}B"),
+            None => "workspace=unknown".to_owned(),
+        });
         parts.push(format!("{}x [{}] {}", g.count, meta.join(" "), g.reason));
     }
     let remaining = groups.len().saturating_sub(MAX_PLAN_UNKNOWN_SUMMARY_CAUSES);
@@ -17208,40 +17226,44 @@ mod tests {
         let mut tape = DryRunTape::new("diag-test");
         let sdpa_tag = "sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=24,d=128,causal=0,dtype=bf16";
         let conv_tag = "conv2d:n=1,ci=128,hi=128,wi=128,co=128,kh=3,kw=3";
-        let mk = |op: usize, r: &str| PlanUnknown {
+        let mk = |op: usize, kernel: Option<&str>, ws: Option<u64>, r: &str| PlanUnknown {
             op_index: Some(op),
             category: "vendor_workspace".into(),
             reason: r.into(),
+            op_name: None,
+            descriptor: None,
+            kernel: kernel.map(str::to_owned),
+            workspace_bytes: ws,
         };
         let mut unknowns = Vec::new();
         for _ in 0..40 {
             let idx = tape.ops.len();
             tape.record_op(TapeOp::new("sdpa", vec![vec![1, 24, 4096, 128]], vec![vec![1, 24, 4096, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(sdpa_tag));
-            unknowns.push(mk(idx, "cuDNN declined shape"));
+            unknowns.push(mk(idx, Some("cudnn_sdpa"), None, "cuDNN declined shape"));
         }
         for _ in 0..20 {
             let idx = tape.ops.len();
             tape.record_op(TapeOp::new("conv2d", vec![vec![1, 128, 128, 128]], vec![vec![1, 128, 128, 128]], strassen::tensor::DType::Bf16).with_vendor_plan(conv_tag));
-            unknowns.push(mk(idx, "cuDNN conv declined"));
+            unknowns.push(mk(idx, Some("cudnn_conv2d"), Some(4096), "cuDNN conv declined"));
         }
-        for (op_name, tag, r) in [
-            ("conv3d", "conv3d:n=1", "cause-c"),
-            ("conv3d", "conv3d:n=1", "cause-c"),
-            ("sdpa_causal", "sdpa:causal=1", "cause-d"),
-            ("conv2d_f16", "conv2d:dtype=f16", "cause-e"),
+        for (op_name, tag, kernel, r) in [
+            ("conv3d", "conv3d:n=1", Some("cudnn_conv3d"), "cause-c"),
+            ("conv3d", "conv3d:n=1", Some("cudnn_conv3d"), "cause-c"),
+            ("sdpa_causal", "sdpa:causal=1", Some("cudnn_sdpa_causal"), "cause-d"),
+            ("conv2d_f16", "conv2d:dtype=f16", None, "cause-e"),
         ] {
             let idx = tape.ops.len();
             tape.record_op(TapeOp::new(op_name, vec![vec![1]], vec![vec![1]], strassen::tensor::DType::Bf16).with_vendor_plan(tag));
-            unknowns.push(mk(idx, r));
+            unknowns.push(mk(idx, kernel, None, r));
         }
 
         let summary = summarize_plan_unknowns(&unknowns, Some(&tape));
         assert_eq!(
             summary,
             format!(
-                "40x [vendor_workspace op_index=0 op=sdpa descriptor={sdpa_tag}] cuDNN declined shape; \
-                 20x [vendor_workspace op_index=40 op=conv2d descriptor={conv_tag}] cuDNN conv declined; \
-                 2x [vendor_workspace op_index=60 op=conv3d descriptor=conv3d:n=1] cause-c; \
+                "40x [vendor_workspace op_index=0 op=sdpa descriptor={sdpa_tag} kernel=cudnn_sdpa workspace=unknown] cuDNN declined shape; \
+                 20x [vendor_workspace op_index=40 op=conv2d descriptor={conv_tag} kernel=cudnn_conv2d workspace=4096B] cuDNN conv declined; \
+                 2x [vendor_workspace op_index=60 op=conv3d descriptor=conv3d:n=1 kernel=cudnn_conv3d workspace=unknown] cause-c; \
                  ... (+2 more distinct cause(s))"
             )
         );
@@ -17263,7 +17285,14 @@ mod tests {
         .unwrap();
         let outcome = frame.outcome.as_ref().expect("outcome");
         assert_eq!(outcome.code, "unresolved_plan_unknowns");
-        assert!(outcome.message.contains("64 unresolved unknown(s)") && outcome.message.contains("op_index=0 op=sdpa") && outcome.message.contains(sdpa_tag) && outcome.message.contains("20x [vendor_workspace op_index=40 op=conv2d"));
+        assert!(
+            outcome.message.contains("64 unresolved unknown(s)")
+                && outcome.message.contains("op_index=0 op=sdpa")
+                && outcome.message.contains(sdpa_tag)
+                && outcome.message.contains("kernel=cudnn_sdpa workspace=unknown")
+                && outcome.message.contains("20x [vendor_workspace op_index=40 op=conv2d")
+                && outcome.message.contains("kernel=cudnn_conv2d workspace=4096B")
+        );
         assert_eq!(frame.fields["unresolved_count"], json!(64));
         assert_eq!(frame.fields["unresolved_summary"], json!(summary));
     }

@@ -2337,13 +2337,13 @@ impl Engine {
         let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
         use crate::toolkit::plan::{ParsedVendorPlanTag, cuda_conv2d_fallback_workspace_bytes, cuda_conv3d_fallback_workspace_bytes};
         match *tag {
-            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, dtype } => {
+            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, dtype, .. } => {
                 let is_f16 = match dtype {
                     DType::Bf16 => false,
                     DType::Fp16 => true,
                     other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")),
                 };
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, false, is_f16).map_err(|e| e.to_string())
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, has_bias, is_f16).map_err(|e| e.to_string())
             }
             ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
                 if groups != 1 || dtype == DType::F32 {
@@ -2512,6 +2512,17 @@ impl Engine {
             return cuda.ops.cudnn_sdpa_causal_available() || cuda.ops.has_flash_sdpa_d128_causal();
         }
         true
+    }
+
+    /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::toolkit::plan::select_cuda_sdpa_kernel`].
+    #[cfg(feature = "cuda")]
+    pub(crate) fn cuda_sdpa_caps(&self) -> crate::toolkit::plan::CudaSdpaCaps {
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ = self.bind_current_thread_context();
+            crate::toolkit::plan::CudaSdpaCaps::from_ops(&cuda.ops, cuda.conv_vae_ops.is_some())
+        } else {
+            crate::toolkit::plan::CudaSdpaCaps::default()
+        }
     }
 
     /// Whether the active CUDA sidecar exports `strassen_row_softmax_bf16`.
