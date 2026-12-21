@@ -1347,6 +1347,8 @@ impl ExecBackend for LiveExecBackend {
             staged.offsets.clear();
             let mut cursor = 0usize;
             for (key, data) in payloads {
+                // Kernels load weights (quantized parts included) with 16-byte vector reads.
+                cursor = cursor.next_multiple_of(crate::exec::graph::QUANT_PART_ALIGN as usize);
                 let end = cursor + data.len();
                 if end > staged.capacity_bytes {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
@@ -1732,6 +1734,17 @@ impl LiveExecBackend {
                     )
                     .map(|_| x_bytes)
             }
+            // The quantized activation `quantize_int8_hadamard` / `quantize_fp8_rowwise` writes.
+            (
+                "quantize_int8_hadamard" | "quantize_fp8_rowwise",
+                OpKind::Linear { in_features, .. },
+            ) => {
+                let rows = input(0, 1)?.numel().map_err(|e| refuse(e.to_string()))?
+                    / (*in_features).max(1);
+                act_quant_layout(rows, *in_features)
+                    .map(|(_, total)| total)
+                    .ok_or_else(|| Error::Config("quantized activation size overflows".into()))
+            }
             ("cudnn_sdpa_workspace_bytes", OpKind::Attention(p)) => {
                 let (q, k) = (input(0, 4)?, input(1, 4)?);
                 let q_stride = i64::from(as_i32(p.heads * p.head_dim)?);
@@ -1841,6 +1854,28 @@ impl LiveExecBackend {
             .engine
             .cuda_inner()
             .map_err(|e| map_strassen_err("prepare_cuda", plan.peak_total_vram_bytes, e))?;
+        // Quantized GEMMs are optional sidecar builds: a missing one is refused before Ready.
+        for op in &plan.schedule {
+            let ScheduleOp::ComputeNode {
+                node_id, kernel_id, ..
+            } = op
+            else {
+                continue;
+            };
+            let built = match kernel_id.as_str() {
+                "gemm_int8_mma" => cuda.ops().has_int8_convrot(),
+                "gemm_fp8_tma" => cuda.ops().has_fp8_gemm(),
+                "gemm_nvfp4" => cuda.ops().has_nvfp4(),
+                _ => true,
+            };
+            if !built {
+                return Err(ExecError::KernelRefused {
+                    node: format!("{node_id}"),
+                    kernel_id: kernel_id.clone(),
+                    detail: "the loaded kernel sidecar does not export it".to_owned(),
+                });
+            }
+        }
         let driver = cuda.driver_arc();
         let device = cuda.device();
         let context = cuda.context_handle();
@@ -2232,6 +2267,25 @@ impl LiveExecBackend {
                     Some(b) => Some(resolve_cuda_weight_ptr(state, b, weight_slot)?),
                     None => None,
                 };
+                if matches!(kernel_id, "gemm_int8_mma" | "gemm_fp8_tma" | "gemm_nvfp4") {
+                    let ws = match workspace_slice {
+                        Some(s) => Some((ptr_of(s)?, s.len)),
+                        None => None,
+                    };
+                    return dispatch_cuda_quant_linear(
+                        cuda,
+                        kernel_id,
+                        weight,
+                        in_desc.dtype,
+                        [x_ptr, w_ptr, out_ptr],
+                        b_ptr,
+                        [rows, *out_features, *in_features],
+                        ws,
+                        self.engine.sm_count(),
+                        stream,
+                    )
+                    .map_err(|e| map_strassen_err(&node.name, 0, e));
+                }
                 dispatch_cuda_linear(
                     cuda,
                     in_desc.dtype,
@@ -3751,6 +3805,115 @@ fn dtype_to_cast_code(dtype: DType) -> Result<i32, ExecError> {
             context: "cast_dtype".to_owned(),
             detail: format!("unsupported CUDA cast dtype {other}"),
         }),
+    }
+}
+
+/// An int8 or fp8 linear's workspace: the quantized activation `[m, k]` (one byte each), then its
+/// F32 row scales. Returns `(scale offset, total bytes)`.
+#[cfg(feature = "cuda")]
+fn act_quant_layout(m: usize, k: usize) -> Option<(u64, u64)> {
+    let q = (m as u64)
+        .checked_mul(k as u64)?
+        .checked_next_multiple_of(crate::exec::graph::QUANT_PART_ALIGN)?;
+    Some((q, q.checked_add((m as u64).checked_mul(4)?)?))
+}
+
+/// `gemm_int8_mma`, `gemm_fp8_tma` or `gemm_nvfp4` over a weight packed per
+/// [`WeightEncoding::quant_layout`]. Int8 and fp8 first quantize `x` per row into `ws`, as the
+/// v1 `linear_int8_best` / `linear_fp8` did; the GEMM's own scratch is the engine's workspace.
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_cuda_quant_linear(
+    cuda: &CudaEngineInner,
+    kernel_id: &str,
+    weight: &WeightRef,
+    dtype: DType,
+    [x, w_base, out]: [CuDevicePtr; 3],
+    bias: Option<CuDevicePtr>,
+    [m, n, k]: [usize; 3],
+    ws: Option<(CuDevicePtr, u64)>,
+    sms: i32,
+    stream: crate::cuda_ffi::StreamHandle,
+) -> Result<(), Error> {
+    let fail = |detail: String| Error::Config(format!("{kernel_id} '{}': {detail}", weight.key));
+    let layout = weight
+        .encoding
+        .quant_layout(&[n, k])
+        .ok_or_else(|| fail(format!("{} has no [{n}, {k}] layout", weight.encoding)))?;
+    let part = |role: &str| {
+        layout
+            .offset(role)
+            .map(|off| w_base + off)
+            .ok_or_else(|| fail(format!("{} has no '{role}' part", weight.encoding)))
+    };
+    if dtype != DType::Bf16 {
+        return Err(fail(format!("reads bf16 activations, got {dtype}")));
+    }
+    // BF16 in and out: the kernels' `x_half` / `out_half` flags select FP16.
+    let half = false;
+    let dim = |v: usize| i32::try_from(v).map_err(|_| fail(format!("{v} exceeds i32")));
+    let (mi, ni, ki) = (dim(m)?, dim(n)?, dim(k)?);
+    let ops = cuda.ops();
+    if kernel_id == "gemm_nvfp4" {
+        let (w, scale, scale_2) = (part("weight")?, part("scale")?, part("scale_2")?);
+        return ops.nvfp4_gemm(
+            x, half, w, scale, scale_2, bias, out, half, mi, ni, ki, stream,
+        );
+    }
+    let (scales_at, need) =
+        act_quant_layout(m, k).ok_or_else(|| fail("activation size overflows".into()))?;
+    let (q, scales) = match ws {
+        Some((ptr, len)) if len >= need => (ptr, ptr + scales_at),
+        _ => return Err(fail(format!("needs a {need} B workspace, got {ws:?}"))),
+    };
+    let (w, w_scale) = (part("weight")?, part("scale")?);
+    let gemm_ws = cuda.cublas_workspace();
+    // Auto tile selection, as `DEFAULT_AUTO_GEMM_CONFIG`.
+    let config = -1;
+    match kernel_id {
+        "gemm_int8_mma" => {
+            ops.int8_rotate_quantize(x, q, scales, mi, ki, None, stream)?;
+            ops.int8_mma_sync_gemm_with_bias(
+                q,
+                w,
+                scales,
+                w_scale,
+                bias,
+                out,
+                i64::from(ni),
+                half,
+                mi,
+                ni,
+                ki,
+                sms,
+                config,
+                gemm_ws,
+                stream,
+            )
+        }
+        "gemm_fp8_tma" => {
+            ops.fp8_quantize(x, half, q, scales, mi, ki, None, stream)?;
+            ops.fp8_gemm(
+                q,
+                w,
+                scales,
+                w_scale,
+                bias,
+                out,
+                i64::from(ni),
+                half,
+                mi,
+                ni,
+                ki,
+                sms,
+                config,
+                gemm_ws,
+                stream,
+            )
+        }
+        other => Err(Error::Unsupported(format!(
+            "{other} is not a quantized linear kernel"
+        ))),
     }
 }
 

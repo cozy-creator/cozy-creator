@@ -16,7 +16,6 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Dtype as CozyDtype, Header};
 
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
@@ -26,8 +25,6 @@ use crate::exec::graph::{
     WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::PlanError;
-use crate::raw_weights::quant_lane_from_tensor;
-use crate::kernels::QuantLane;
 
 #[cfg(test)]
 mod f32_tests;
@@ -135,11 +132,15 @@ impl WeightMeta {
         self
     }
 
-    /// Compute exact encoded byte size for a dense logical `shape` and `encoding`.
+    /// Device byte size of a logical `shape` in `encoding` ([`WeightEncoding::device_bytes`]).
     pub fn from_shape(shape: impl Into<Vec<usize>>, encoding: WeightEncoding) -> AuthorResult<Self> {
         let shape = shape.into();
-        let numel = checked_shape_numel(&shape, "weight_meta")?;
-        let bytes = encoded_bytes_for_numel(numel, encoding)?;
+        let bytes = encoding
+            .device_bytes(&shape)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: "weight_bytes".to_owned(),
+                detail: format!("no {encoding} device layout for shape {shape:?}"),
+            })?;
         Ok(Self {
             bytes,
             encoding,
@@ -165,8 +166,7 @@ pub trait WeightResolver {
     }
 }
 
-/// In-memory [`WeightResolver`] supporting both direct registration and zero-copy binding from a
-/// parsed TensorFS `cozytensors/1` [`Header`].
+/// In-memory [`WeightResolver`] of registered weight metadata.
 #[derive(Debug, Clone, Default)]
 pub struct MemoryWeightResolver {
     weights: BTreeMap<(String, String), WeightMeta>,
@@ -244,52 +244,6 @@ impl MemoryWeightResolver {
         shape: impl Into<Vec<usize>>,
     ) -> AuthorResult<&mut Self> {
         self.insert_shaped(slot, key, shape, WeightEncoding::F16)
-    }
-
-    /// Populate weight metadata for `slot` directly from a parsed `cozytensors/1` [`Header`].
-    pub fn insert_from_header(
-        &mut self,
-        slot: impl Into<String>,
-        header: &Header,
-        component: &str,
-    ) -> AuthorResult<&mut Self> {
-        let slot = slot.into();
-        let comp = header.component(component).ok_or_else(|| {
-            AuthorError::InvalidOp {
-                op: "from_header".to_owned(),
-                detail: format!("checkpoint header missing component '{component}'"),
-            }
-        })?;
-        self.slots.insert(slot.clone());
-        for t in &comp.tensors {
-            let bytes = match &t.body {
-                Body::Data(loc) => loc.length,
-                Body::Encoded { parts, .. } => parts.iter().fold(0u64, |acc, p| acc.saturating_add(p.length)),
-            };
-            let encoding = match quant_lane_from_tensor(t) {
-                Ok(QuantLane::Bf16) => match t.dtype {
-                    CozyDtype::F32 => WeightEncoding::F32,
-                    CozyDtype::F16 => WeightEncoding::F16,
-                    _ => WeightEncoding::Bf16,
-                },
-                Ok(QuantLane::Fp16) => WeightEncoding::F16,
-                Ok(QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot) => WeightEncoding::Int8,
-                Ok(QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise) => WeightEncoding::Fp8,
-                Ok(QuantLane::Nvfp4 | QuantLane::SvdqNvfp4) => WeightEncoding::NvFp4,
-                Err(_) => match t.dtype {
-                    CozyDtype::F32 => WeightEncoding::F32,
-                    CozyDtype::F16 => WeightEncoding::F16,
-                    CozyDtype::BF16 => WeightEncoding::Bf16,
-                    _ => continue,
-                },
-            };
-            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
-            self.weights.insert(
-                (slot.clone(), t.key.clone()),
-                WeightMeta::new(bytes, encoding).with_shape(shape),
-            );
-        }
-        Ok(self)
     }
 
     /// Total number of registered weight entries.
@@ -2680,22 +2634,6 @@ fn checked_shape_numel(shape: &[usize], op: &str) -> AuthorResult<usize> {
             op: op.to_owned(),
             detail: format!("shape {shape:?} element count overflow"),
         })
-}
-
-fn encoded_bytes_for_numel(numel: usize, encoding: WeightEncoding) -> AuthorResult<u64> {
-    let n = numel as u64;
-    let bytes = match encoding {
-        WeightEncoding::F32 => n.checked_mul(4),
-        WeightEncoding::Bf16 | WeightEncoding::F16 => n.checked_mul(2),
-        WeightEncoding::Int8 | WeightEncoding::Fp8 => Some(n),
-        WeightEncoding::NvFp4 => Some(n.div_ceil(2)),
-        WeightEncoding::GgmlQ8_0 => n.div_ceil(32).checked_mul(34),
-        WeightEncoding::GgmlQ4K => n.div_ceil(256).checked_mul(144),
-    };
-    bytes.ok_or_else(|| AuthorError::InvalidShape {
-        op: "weight_bytes".to_owned(),
-        detail: format!("byte size overflow for {numel} elements ({encoding})"),
-    })
 }
 
 fn conv_out_dim(

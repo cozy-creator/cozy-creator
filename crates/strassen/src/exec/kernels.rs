@@ -14,8 +14,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, PrecisionEffects,
-    PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    WeightFidelity,
 };
 use crate::kernels::SmArch;
 
@@ -129,6 +130,11 @@ impl SmMask {
     pub const ALL: Self = Self(Self::ALL_CUDA.0 | Self::CPU_REF.0);
     /// `kernels.toml` SM list of the INT8 `mma.sync` kernels (no INT8 tensor cores on sm103).
     pub const INT8_MMA: Self = Self(Self::ALL_CUDA.0 & !Self::SM103.0);
+    /// `kernels.toml` SM list of `gemm_fp8_tma`.
+    pub const FP8_TMA: Self =
+        Self(Self::SM90.0 | Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
+    /// `kernels.toml` SM list of `gemm_nvfp4` (Blackwell).
+    pub const NVFP4: Self = Self(Self::SM100.0 | Self::SM103.0 | Self::SM120.0 | Self::SM121.0);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -364,6 +370,20 @@ const fn int8_attention(sparsity: Sparsity) -> PrecisionEffects {
     }
 }
 
+/// A quantized-weight GEMM: `operand` is what it quantizes the activation to.
+const fn quant_linear(
+    operand_quant: OperandQuant,
+    weight_fidelity: WeightFidelity,
+    accumulation: Accumulation,
+) -> PrecisionEffects {
+    PrecisionEffects {
+        operand_quant,
+        weight_fidelity,
+        accumulation,
+        ..EXACT
+    }
+}
+
 const CUBLASLT_WORKSPACE: WorkspaceRule = WorkspaceRule::Prepared {
     query: "cublasLtMatmulAlgoGetHeuristic",
 };
@@ -397,6 +417,23 @@ const fn attention(kernel_id: &'static str, sm_mask: SmMask, activation: DTypeMa
 #[rustfmt::skip]
 const fn cublaslt(kernel_id: &'static str, activation: DTypeMask, w: WeightEncoding) -> KernelRow {
     KernelRow { kernel_id, source: KernelSource::CublasLt, op_tag: OpTag::Linear, activation, encoding: EncodingMatch::Exact(w), workspace: CUBLASLT_WORKSPACE, ..BASE }
+}
+
+/// Linear of a BF16 activation over a weight packed per [`WeightEncoding::quant_layout`].
+#[rustfmt::skip]
+const fn quant_gemm(kernel_id: &'static str, sm_mask: SmMask, w: WeightEncoding, effects: PrecisionEffects, workspace: WorkspaceRule) -> KernelRow {
+    KernelRow { kernel_id, op_tag: OpTag::Linear, sm_mask, activation: DTypeMask::BF16, encoding: EncodingMatch::Exact(w), effects, workspace, ..BASE }
+}
+
+/// The registry kernel the CUDA backend runs first to quantize a quantized GEMM's activation into
+/// the row's workspace (`Prepared { query }` names it): `gemm_int8_mma` and `gemm_fp8_tma` read
+/// the quantized activation, `gemm_nvfp4` quantizes inside.
+pub fn input_quantizer(kernel_id: &str) -> Option<&'static str> {
+    match kernel_id {
+        "gemm_int8_mma" => Some("quantize_int8_hadamard"),
+        "gemm_fp8_tma" => Some("quantize_fp8_rowwise"),
+        _ => None,
+    }
 }
 
 #[rustfmt::skip]
@@ -442,6 +479,10 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
+    // Quantized lanes, W8A8 and (on sm_120/121) W4A4; `gemm_nvfp4` keeps BF16 activations on sm_100/103.
+    quant_gemm("gemm_int8_mma", SmMask::INT8_MMA, WeightEncoding::Int8, quant_linear(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32), WorkspaceRule::Prepared { query: "quantize_int8_hadamard" }),
+    quant_gemm("gemm_fp8_tma", SmMask::FP8_TMA, WeightEncoding::Fp8, quant_linear(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32), WorkspaceRule::Prepared { query: "quantize_fp8_rowwise" }),
+    quant_gemm("gemm_nvfp4", SmMask::NVFP4, WeightEncoding::NvFp4, quant_linear(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32), ZERO),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
     // The CUDA backend launches the FA2 kernels at head_dim 128 only; other head dims go to cuDNN.
     attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
@@ -842,14 +883,24 @@ mod tests {
                         .into_iter()
                         .filter(|&dt| row.activation.contains(dt))
                         .collect();
+                    // An int8/fp8 GEMM reads the activation its quantizer writes into the row's
+                    // workspace, so the row's input is the quantizer's.
+                    let input = match input_quantizer(id) {
+                        Some(quantizer) => {
+                            let query = WorkspaceRule::Prepared { query: quantizer };
+                            assert_eq!(row.workspace, query, "'{id}' workspace");
+                            &reg[quantizer]
+                        }
+                        None => e,
+                    };
                     if !floats.is_empty() {
                         let ok = inputs.iter().all(|dt| floats.contains(dt));
                         assert!(ok, "'{id}' reads {inputs:?}, registry domain {floats:?}");
-                    } else if !e.domain.is_empty() {
+                    } else if !input.domain.is_empty() {
                         let [dt] = inputs[..] else {
                             panic!("'{id}' must declare one input dtype, got {inputs:?}");
                         };
-                        match (e.first_arg.as_deref(), dt) {
+                        match (input.first_arg.as_deref(), dt) {
                             (Some("*const c_void"), _) => {
                                 let c_type = match dt {
                                     DType::Bf16 => "__nv_bfloat16",
@@ -859,7 +910,7 @@ mod tests {
                                 let path = format!(
                                     "{}/../strassen-kernels/csrc/{}",
                                     env!("CARGO_MANIFEST_DIR"),
-                                    e.unit
+                                    input.unit
                                 );
                                 let src = std::fs::read_to_string(&path)
                                     .unwrap_or_else(|err| panic!("{path}: {err}"));

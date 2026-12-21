@@ -301,6 +301,95 @@ impl WeightEncoding {
             Self::GgmlQ4K => WeightFidelity::GgmlQ4K,
         }
     }
+
+    /// `bf16`, `f16` or `f32`: one stored element per logical element.
+    #[inline]
+    pub const fn is_dense(self) -> bool {
+        matches!(self, Self::Bf16 | Self::F16 | Self::F32)
+    }
+
+    /// Device layout of a quantized `[n, k]` linear weight, the `cozytensors` parts its GEMM reads:
+    /// `Int8` is `int8.convrot` (rotation 256) and `Fp8` is `fp8.rowwise` (E4M3), each `weight`
+    /// `[n, k]` plus an F32 `scale` per row; `NvFp4` is `weight` `[n, k/2]`, E4M3 `scale`
+    /// `[n, k/16]` and F32 `scale_2`. `None` for other encodings or a shape that is not `[n, k]`.
+    pub fn quant_layout(self, shape: &[usize]) -> Option<QuantLayout> {
+        let &[n, k] = shape else { return None };
+        let (n, k) = (n as u64, k as u64);
+        let sizes = match self {
+            Self::Int8 | Self::Fp8 => [("weight", n.checked_mul(k)), ("scale", n.checked_mul(4))],
+            Self::NvFp4 => [
+                ("weight", n.checked_mul(k.div_ceil(2))),
+                ("scale", n.checked_mul(k.div_ceil(16))),
+            ],
+            _ => return None,
+        };
+        let tail = (self == Self::NvFp4).then_some(("scale_2", Some(4)));
+        let mut layout = QuantLayout {
+            parts: [QuantPart::default(); 3],
+            count: 0,
+            bytes: 0,
+        };
+        for (role, bytes) in sizes.into_iter().chain(tail) {
+            let offset = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+            let bytes = bytes?;
+            layout.parts[layout.count] = QuantPart {
+                role,
+                offset,
+                bytes,
+            };
+            layout.count += 1;
+            layout.bytes = offset.checked_add(bytes)?;
+        }
+        layout.bytes = layout.bytes.checked_next_multiple_of(QUANT_PART_ALIGN)?;
+        Some(layout)
+    }
+
+    /// Device bytes of a weight of `shape`: dense elements, GGML blocks, or a [`QuantLayout`].
+    pub fn device_bytes(self, shape: &[usize]) -> Option<u64> {
+        let numel = shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))?;
+        match self {
+            Self::F32 => numel.checked_mul(4),
+            Self::Bf16 | Self::F16 => numel.checked_mul(2),
+            Self::Int8 | Self::Fp8 | Self::NvFp4 => self.quant_layout(shape).map(|l| l.bytes),
+            Self::GgmlQ8_0 => numel.div_ceil(32).checked_mul(34),
+            Self::GgmlQ4K => numel.div_ceil(256).checked_mul(144),
+        }
+    }
+}
+
+/// Alignment of every part, and of the total, in a quantized weight's device buffer.
+pub const QUANT_PART_ALIGN: u64 = 256;
+
+/// One part of a quantized weight in its device buffer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QuantPart {
+    pub role: &'static str,
+    pub offset: u64,
+    pub bytes: u64,
+}
+
+/// Packed device layout of a quantized linear weight ([`WeightEncoding::quant_layout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantLayout {
+    parts: [QuantPart; 3],
+    count: usize,
+    /// Buffer length, a multiple of [`QUANT_PART_ALIGN`].
+    pub bytes: u64,
+}
+
+impl QuantLayout {
+    pub fn parts(&self) -> &[QuantPart] {
+        &self.parts[..self.count]
+    }
+
+    pub fn offset(&self, role: &str) -> Option<u64> {
+        self.parts()
+            .iter()
+            .find(|p| p.role == role)
+            .map(|p| p.offset)
+    }
 }
 
 impl fmt::Display for WeightEncoding {

@@ -26,9 +26,9 @@ pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
     BlockSummary, CanonicalF32, Determinism, ElementwiseOp, GraphBuilder, GraphError,
     GraphFingerprint, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, OperandQuantMask,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, SlotId, Sparsity, SparsityMask, StateDecl,
-    StateId, StateKind, StateUse, TensorDesc, ValId, ValueInfo, WeightEncoding, WeightFidelity,
-    WeightFidelityMask, WeightRef,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, QUANT_PART_ALIGN, QuantLayout, QuantPart,
+    SlotId, Sparsity, SparsityMask, StateDecl, StateId, StateKind, StateUse, TensorDesc, ValId,
+    ValueInfo, WeightEncoding, WeightFidelity, WeightFidelityMask, WeightRef,
 };
 pub use kernels::{
     CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,
