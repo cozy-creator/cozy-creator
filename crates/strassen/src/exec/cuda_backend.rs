@@ -1622,6 +1622,32 @@ impl ExecBackend for LiveExecBackend {
 // CUDA Prepare + Per-Op Kernel Dispatch (`--features cuda`, zero `unsafe`)
 // ============================================================================
 
+/// One planned slice serves a BF16 conv2d either way it runs: cuDNN's NHWC scratch then its
+/// workspace (`cudnn = Some((scratch, workspace))` when cuDNN takes the shape), or two aligned
+/// halves of at least `im2col_half` for the im2col + cuBLASLt fallback.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn bf16_conv2d_workspace_bytes(cudnn: Option<(usize, usize)>, im2col_half: usize) -> usize {
+    let cudnn = cudnn.map_or(0, |(scratch, ws)| scratch.next_multiple_of(256) + ws);
+    cudnn.max(2 * im2col_half.next_multiple_of(256))
+}
+
+/// `(offset, bytes)` of cuDNN's scratch and workspace inside a planned slice of `len` bytes.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn bf16_conv2d_cudnn_spans(
+    (scratch, ws): (usize, usize),
+    len: usize,
+) -> Option<((usize, usize), (usize, usize))> {
+    let at = scratch.next_multiple_of(256);
+    (at + ws <= len).then_some(((0, at), (at, len - at)))
+}
+
+/// `(offset, bytes)` of the im2col and output halves of a planned slice of `len` bytes.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn conv2d_im2col_halves(len: usize) -> ((usize, usize), (usize, usize)) {
+    let half = (len / 2) & !255;
+    ((0, half), (half, len - half))
+}
+
 #[cfg(test)]
 mod workspace_query_tests {
     use super::*;
@@ -1658,6 +1684,31 @@ mod workspace_query_tests {
             asked,
             vec![Some("cublasLtMatmulAlgoGetHeuristic".to_owned())]
         );
+    }
+
+    /// The prepare-time size of a BF16 conv2d workspace holds whichever way the arm runs: cuDNN's
+    /// aligned scratch and workspace, or both im2col halves, without allocating at run time.
+    #[test]
+    fn bf16_conv2d_workspace_fits_cudnn_and_the_im2col_fallback() {
+        for cudnn in [
+            None,
+            Some((0, 4096)),
+            Some((3000, 1 << 20)),
+            Some((1 << 22, 100)),
+        ] {
+            for half in [1, 255, 256, 70_000, 3 << 20] {
+                let len = bf16_conv2d_workspace_bytes(cudnn, half);
+                let ((col_at, col), (out_at, out)) = conv2d_im2col_halves(len);
+                assert!(col_at == 0 && out_at == col && col >= half && out >= half);
+                assert_eq!(out_at % 256, 0);
+                if let Some(need) = cudnn {
+                    let ((_, s), (ws_at, ws)) = bf16_conv2d_cudnn_spans(need, len).unwrap();
+                    assert!(s >= need.0 && ws >= need.1 && ws_at == s && ws_at + ws == len);
+                    assert_eq!(ws_at % 256, 0);
+                }
+            }
+        }
+        assert_eq!(bf16_conv2d_cudnn_spans((300, 1000), 1279), None);
     }
 }
 
@@ -1789,6 +1840,36 @@ impl LiveExecBackend {
                     w_out,
                 )
                 .map(|(col, out)| 2 * (col.max(out) as u64))
+            }
+            (
+                "cudnn_conv2d_workspace_bytes",
+                OpKind::Conv2d {
+                    in_channels,
+                    out_channels,
+                    kernel,
+                    stride,
+                    padding,
+                    ..
+                },
+            ) if choice.kernel_id == "cudnn_conv2d_bf16" => {
+                let x = input(0, 4)?;
+                let w_out = node
+                    .outputs
+                    .first()
+                    .and_then(|&v| graph.value_desc(v))
+                    .and_then(|d| d.shape.get(3).copied())
+                    .ok_or_else(|| refuse("output is not NCHW".to_owned()))?;
+                let cv = cuda
+                    .conv_vae_ops()
+                    .ok_or_else(|| refuse("conv_vae sidecar ops are not loaded".to_owned()))?;
+                let (b, c_in, c_out) = (x.shape[0], *in_channels, *out_channels);
+                let cudnn = cv.conv2d_bf16_cudnn_bytes(
+                    b, c_in, x.shape[2], x.shape[3], c_out, *kernel, *stride, *padding,
+                );
+                crate::cuda_ffi::conv2d_im2col_min_scratch_bytes(
+                    b, c_in, c_out, kernel[0], kernel[1], w_out,
+                )
+                .map(|(col, out)| bf16_conv2d_workspace_bytes(cudnn, col.max(out)) as u64)
             }
             (
                 "cudnn_conv2d_workspace_bytes" | "cudnn_conv2d_f16_workspace_bytes",
@@ -2715,43 +2796,79 @@ impl LiveExecBackend {
                         .map_err(|e| map_strassen_err(&node.name, 0, e));
                 }
                 match in_desc.dtype {
+                    // cuDNN in the planned slice; im2col + cuBLASLt in its halves when cuDNN
+                    // declines. Nothing is allocated after Ready.
                     DType::Bf16 => {
-                        cuda.ops()
-                            .cudnn_conv2d_bf16(
-                                x_ptr,
-                                w_ptr,
-                                out_ptr,
-                                batch as i32,
-                                *in_channels as i32,
-                                h_in as i32,
-                                w_in as i32,
-                                *out_channels as i32,
-                                kernel[0] as i32,
-                                kernel[1] as i32,
-                                stride[0] as i32,
-                                stride[1] as i32,
-                                padding[0] as i32,
-                                padding[1] as i32,
-                                1,
-                                1,
-                                cuda.cublas_workspace(),
-                                stream,
+                        let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA BF16 Conv2d requires conv_vae sidecar ops".to_owned(),
+                        })?;
+                        let ws = workspace_slice.ok_or_else(|| ExecError::Backend {
+                            context: node.name.clone(),
+                            detail: "CUDA BF16 Conv2d requires workspace slice".to_owned(),
+                        })?;
+                        let (base, len) = (ptr_of(ws)?, ws.len as usize);
+                        let view = |(at, bytes): (usize, usize)| ArenaSliceMemView {
+                            ptr: base + at as u64,
+                            bytes,
+                        };
+                        let (c_in, c_out) = (*in_channels, *out_channels);
+                        let spans = cv
+                            .conv2d_bf16_cudnn_bytes(
+                                batch, c_in, h_in, w_in, c_out, *kernel, *stride, *padding,
                             )
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            .and_then(|need| bf16_conv2d_cudnn_spans(need, len));
+                        let ran = match spans {
+                            Some((scratch, workspace)) => cv
+                                .conv2d_bf16_cudnn_planned(
+                                    x_ptr,
+                                    w_ptr,
+                                    out_ptr,
+                                    batch,
+                                    c_in,
+                                    h_in,
+                                    w_in,
+                                    c_out,
+                                    *kernel,
+                                    *stride,
+                                    *padding,
+                                    &view(scratch),
+                                    &view(workspace),
+                                    stream,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?,
+                            None => false,
+                        };
+                        if !ran {
+                            let (col, conv_out) = conv2d_im2col_halves(len);
+                            return cv
+                                .conv2d_bf16_im2col(
+                                    cuda.cublas(),
+                                    x_ptr,
+                                    w_ptr,
+                                    b_ptr,
+                                    out_ptr,
+                                    batch,
+                                    c_in,
+                                    h_in,
+                                    w_in,
+                                    c_out,
+                                    kernel[0],
+                                    kernel[1],
+                                    padding[0],
+                                    padding[1],
+                                    stride[0],
+                                    stride[1],
+                                    &view(col),
+                                    &view(conv_out),
+                                    cuda.cublas_workspace(),
+                                    stream,
+                                )
+                                .map_err(|e| map_strassen_err(&node.name, 0, e));
+                        }
                         if let Some(bp) = b_ptr {
-                            let cv = cuda.conv_vae_ops().ok_or_else(|| ExecError::Backend {
-                                context: node.name.clone(),
-                                detail: "CUDA Conv2d bias requires conv_vae sidecar ops".to_owned(),
-                            })?;
-                            cv.add_nchw_bias_bf16(
-                                out_ptr,
-                                bp,
-                                batch,
-                                *out_channels,
-                                h_out * w_out,
-                                stream,
-                            )
-                            .map_err(|e| map_strassen_err(&node.name, 0, e))?;
+                            cv.add_nchw_bias_bf16(out_ptr, bp, batch, c_out, h_out * w_out, stream)
+                                .map_err(|e| map_strassen_err(&node.name, 0, e))?;
                         }
                         Ok(())
                     }

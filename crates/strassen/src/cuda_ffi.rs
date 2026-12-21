@@ -14802,6 +14802,74 @@ impl StrassenConvVaeOps {
         Ok(())
     }
 
+    /// `(nhwc_scratch, workspace)` bytes cuDNN 9 needs for this BF16 NCHW Conv2d, or `None` when
+    /// cuDNN is not loaded or declines the shape. Builds (then reuses) the cached cuDNN plan and
+    /// allocates nothing, so preparation can size a planned workspace with it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_cudnn_bytes(
+        &self,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+    ) -> Option<(usize, usize)> {
+        let cudnn = self.sidecar.cudnn().filter(|_| self.cudnn_conv2d_ready)?;
+        cudnn.conv2d_bf16_ex?;
+        let i = |v: usize| c_int::try_from(v).ok();
+        let (ws, scratch) = query_cudnn_conv2d_ws_bytes(
+            cudnn, false, i(n)?, i(c_in)?, i(h_in)?, i(w_in)?, i(c_out)?, i(kernel[0])?,
+            i(kernel[1])?, i(stride[0])?, i(stride[1])?, i(pad[0])?, i(pad[1])?, 1, 1, false,
+        )?;
+        Some((scratch, ws))
+    }
+
+    /// One cuDNN 9 BF16 NCHW Conv2d launch on caller-planned scratch and workspace (sized by
+    /// [`Self::conv2d_bf16_cudnn_bytes`]); never allocates. `Ok(false)` when cuDNN is absent or
+    /// declines the shape, so the caller can fall back; buffers found too small are an error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_bf16_cudnn_planned(
+        &self,
+        x: CuDevicePtr,
+        weight: CuDevicePtr,
+        out: CuDevicePtr,
+        n: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        c_out: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        pad: [usize; 2],
+        scratch: &impl DeviceMemView,
+        workspace: &impl DeviceMemView,
+        stream: StreamHandle,
+    ) -> Result<bool> {
+        let Some(cudnn) = self.sidecar.cudnn().filter(|_| self.cudnn_conv2d_ready) else {
+            return Ok(false);
+        };
+        let Some(func_ex) = cudnn.conv2d_bf16_ex else {
+            return Ok(false);
+        };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
+        // SAFETY: Caller supplies valid NCHW BF16 buffers and live, disjoint scratch and
+        // workspace slices on `stream`; the sidecar checks both sizes before launching.
+        let rc = unsafe {
+            func_ex(
+                x as *const c_void, weight as *const c_void, out as *mut c_void,
+                n as c_int, c_in as c_int, h_in as c_int, w_in as c_int, c_out as c_int,
+                kernel[0] as c_int, kernel[1] as c_int, stride[0] as c_int, stride[1] as c_int,
+                pad[0] as c_int, pad[1] as c_int, 1, 1,
+                scratch.ptr() as *mut c_void, scratch.bytes(),
+                workspace.ptr() as *mut c_void, workspace.bytes(), stream.raw(),
+            )
+        };
+        classify_cudnn_try_outcome("cudnn_conv2d_bf16_ex", CudnnLaunchResult::Status(rc))
+    }
+
     /// BF16 2D convolution on NCHW tensors: uses cuDNN 9 Tensor Core Conv2d whenever available,
     /// falling back seamlessly to strip-tiled `im2col` + `cuBLASLt`.
     #[allow(clippy::too_many_arguments)]
