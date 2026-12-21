@@ -169,10 +169,10 @@ inline bool kv_scatter_locate(const device int* d_pos, constant KvScatterParams&
 }
 kernel void strassen_ggml_kv_scatter_dense(const device float* k_src [[buffer(0)]], const device float* v_src [[buffer(1)]],
     const device int* d_pos [[buffer(2)]], device uchar* k_cache [[buffer(3)]], device uchar* v_cache [[buffer(4)]],
-    constant KvScatterParams& p [[buffer(5)]], uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
+    constant KvScatterParams& p [[buffer(5)]], uint3 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint3 tg_size [[threads_per_threadgroup]]) {
     int is_v; ulong src_off, dst_row; if (!kv_scatter_locate(d_pos, p, tgid, is_v, src_off, dst_row)) return;
     const device float* src = (is_v ? v_src : k_src) + src_off; device uchar* base = is_v ? v_cache : k_cache;
-    for (int i = int(tid); i < p.head_dim; i += int(tg_size)) {
+    for (int i = int(tid); i < p.head_dim; i += int(tg_size.x)) {
         float v = src[i]; ulong off = dst_row * ulong(p.head_dim) + ulong(i);
         if (uint(p.kv_type) == DTYPE_F16)       reinterpret_cast<device half*>(base)[off] = half(v);
         else if (uint(p.kv_type) == DTYPE_BF16) reinterpret_cast<device ushort*>(base)[off] = f32_to_bf16(v);
@@ -258,8 +258,8 @@ kernel void strassen_ggml_qsa_sparse_mask(const device float* iq [[buffer(0)]], 
 // ---- 3. Fused SSM conv1d + state shift + SiLU ----
 kernel void strassen_ggml_ssm_conv_state_f32(const device float* state [[buffer(0)]], const device int* cols [[buffer(1)]],
     const device float* x [[buffer(2)]], const device float* conv_w [[buffer(3)]], device float* store [[buffer(4)]], device float* silu_dst [[buffer(5)]],
-    constant SsmConvStateParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint tg_size [[threads_per_threadgroup]]) {
-    int64_t s = int64_t(tgid.x), c = int64_t(tgid.y) * int64_t(tg_size) + int64_t(tid);
+    constant SsmConvStateParams& p [[buffer(6)]], uint2 tgid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], uint2 tg_size [[threads_per_threadgroup]]) {
+    int64_t s = int64_t(tgid.x), c = int64_t(tgid.y) * int64_t(tg_size.x) + int64_t(tid);
     if (s >= int64_t(p.n_s) || c >= int64_t(p.nr) || p.d_conv < 2 || p.d_conv > 8) return;
     int64_t sw = p.conv_w_nb1 / 4, sy = p.silu_dst_nb1 / 4, dm1 = int64_t(p.d_conv - 1);
     const device float* w_row = conv_w + c * sw, * s_seq = state + s * p.state_ss + c * p.state_sc, * x_seq = x + s * p.x_ss + c;
