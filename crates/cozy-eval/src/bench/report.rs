@@ -440,6 +440,7 @@ pub fn score_record_if_needed(
             score.psnr_db = Some(round2(cp.psnr_db));
             if check_copy_paste_guard {
                 let verbatim_copy = verbatim_input_copy(&ref_imgs, &out_img);
+                score.verbatim_input_copy = verbatim_copy;
                 score.copy_paste_detected = Some(verbatim_copy);
                 if verbatim_copy
                     && !score
@@ -805,6 +806,10 @@ pub fn compute_kernel_ref_comparison(
         Some("unverified dispatch or incomparable runs")
     } else if ssim.is_none() {
         Some("no structural comparison")
+    } else if ref_eval.is_some_and(invalid_kernel_output) {
+        Some("invalid reference output")
+    } else if cand_eval.is_some_and(invalid_kernel_output) {
+        Some("invalid candidate output")
     } else if is_lossy && viescore_o_delta.is_none() {
         Some("structural only")
     } else {
@@ -852,6 +857,16 @@ pub fn compute_kernel_ref_comparison(
         })?;
     }
     Ok(Some(cmp))
+}
+
+/// Only measured hard failures disqualify a render. The scorer emits `missing_face` only
+/// for identity cases with references and an enabled FaceID scorer. Motion heuristics and
+/// a VLM's copy suspicion remain diagnostics, even when surfaced as failure flags.
+fn invalid_kernel_output(score: &BenchEvalScore) -> bool {
+    score.verbatim_input_copy
+        || score.failure_flags.iter().any(|flag| {
+            matches!(flag.as_str(), "degenerate_signal" | "missing_face")
+        })
 }
 
 /// Generate the complete self-contained 5-tab HTML report bundle (`index.html`, `report-data.json`,
@@ -1383,7 +1398,19 @@ pub fn generate_report(
             });
         }
 
+        // Keep timings and structural comparisons for diagnostics. The baseline has no
+        // paired comparison of its own, so gate the entire group before ranking.
+        let excluded = if cfg.skip_eval {
+            Some("scoring skipped")
+        } else if ref_eval.is_some_and(invalid_kernel_output) {
+            Some("invalid reference output")
+        } else {
+            None
+        };
         let winner = |lossy: bool| {
+            if excluded.is_some() {
+                return None;
+            }
             evaluated
                 .iter()
                 .filter_map(|e| {
@@ -1425,6 +1452,7 @@ pub fn generate_report(
                     "notes": notes,
                     "is_lossy": e.is_lossy,
                     "is_ref": e.is_ref,
+                    "group_exclusion": excluded,
                     "ranked_s": e.ranked_s,
                     "exec_s": e.exec_s,
                     "e2e_s": e.e2e_s,
@@ -2093,6 +2121,7 @@ function renderArmCard(label, rec) {
   }
 
   function renderQualityCell(entry) {
+    if (entry.group_exclusion) return '<span class="badge warn">' + esc(entry.group_exclusion) + '</span>';
     if (entry.is_ref && entry.ranked_s == null) return "Incomplete reference";
     if (entry.is_ref) return `<span class="badge accent">EXACT REF</span>`;
     const c = entry.ref_comparison;

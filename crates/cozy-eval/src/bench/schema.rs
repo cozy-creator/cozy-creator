@@ -1674,7 +1674,7 @@ pub struct KernelRefComparison {
     /// below [`EXACT_KERNEL_MIN_SSIM`] (`0.995`).
     #[serde(default)]
     pub exact_drift_flagged: bool,
-    /// Missing inputs keep diagnostics visible without implying qualification.
+    /// Missing evidence or invalid outputs keep diagnostics visible without implying qualification.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
     /// Comparable lossy pair with structural and semantic evidence.
@@ -1739,7 +1739,10 @@ pub struct BenchEvalScore {
     /// Raw extracted OCR text.
     #[serde(default)]
     pub ocr_text: Option<String>,
-    /// Whether the VLM judge detected verbatim-copy / ignored-edit collapse.
+    /// Direct pixel equality for a case requiring an edit or scene change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verbatim_input_copy: bool,
+    /// A copy detected by pixel equality or suspected by the optional VLM.
     #[serde(default)]
     pub copy_paste_detected: Option<bool>,
     /// Failure flags raised by `cozy-eval` (e.g. `"degenerate_signal"`, `"copy_paste_detected"`).

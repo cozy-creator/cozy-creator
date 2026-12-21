@@ -289,3 +289,66 @@ fn ev027_exact_winner_requires_valid_edits_fresh_and_cached() {
     }
     assert!(verdicts.is_empty(), "incorrect kernel awards: {verdicts:?}");
 }
+
+#[test]
+fn ev027_hard_failures_disqualify_lossy_pairs_without_poisoning_the_structural_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(tmp.path()).unwrap();
+    let version = "0.30.0-rc.1";
+    let reference = kernel_record(&cache, "cudnn", version);
+    let candidate = kernel_record(&cache, "int8-mma", version);
+    let compare = |r, c| {
+        compute_kernel_ref_comparison(
+            &cache,
+            &reference,
+            &candidate,
+            find_kernel_setting("int8-mma"),
+            Some(r),
+            Some(c),
+            false,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let valid = BenchEvalScore {
+        viescore_o: Some(8.0),
+        viescore_sc: Some(8.0),
+        ..Default::default()
+    };
+    let mut invalid = valid.clone();
+    invalid.failure_flags.push("missing_face".into());
+    for (r, c) in [(&invalid, &valid), (&valid, &invalid)] {
+        let cmp = compare(r, c);
+        assert_eq!(cmp.ssim, Some(1.0));
+        assert!(!cmp.meets_quality_floor);
+        assert!(cmp.incomplete_reason.unwrap().contains("invalid"));
+    }
+    // The same media pair with diagnostic signals only remains eligible.
+    let advisory = BenchEvalScore {
+        copy_paste_detected: Some(true),
+        failure_flags: vec!["copy_paste_detected".into(), "static_video".into()],
+        ..valid.clone()
+    };
+    assert!(compare(&valid, &advisory).meets_quality_floor);
+}
+
+#[test]
+fn ev027_skip_eval_is_timing_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cache = BenchCache::open(tmp.path()).unwrap();
+    let version = "0.30.0-rc.1";
+    for kernel in ["cudnn", "flash-attention"] {
+        cache.put_record(&kernel_record(&cache, kernel, version)).unwrap();
+    }
+    let cfg = BenchReportConfig {
+        current_version: Some(version.into()),
+        skip_eval: true,
+        ..BenchReportConfig::default()
+    };
+    let report = generate_report(&cache, tmp.path(), &cfg, &BenchScorers::none()).unwrap();
+    let doc: Value = serde_json::from_slice(&fs::read(report.data_json).unwrap()).unwrap();
+    let row = &doc["kernel_rows"][0];
+    assert!(row["winner_exact_kernel"].is_null());
+    assert!(row["entries"][0]["ranked_s"].is_number());
+    assert_eq!(row["entries"][0]["group_exclusion"], "scoring skipped");
+}
