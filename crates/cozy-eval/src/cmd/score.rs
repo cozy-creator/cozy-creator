@@ -11,7 +11,7 @@ use cozy_eval::metrics::MetricRegistry;
 use cozy_eval::metrics::clip::{NativeClipScorer, clip_cosine_similarity};
 use cozy_eval::metrics::dinov2::NativeDinov2Scorer;
 use cozy_eval::metrics::similarity::{
-    ColorHistogramScorer, SubjectSimilarityScorer, compute_set_diversity,
+    ColorHistogramScorer, DiversityAccumulator, SubjectSimilarityScorer,
 };
 use cozy_eval::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
@@ -365,7 +365,7 @@ impl ScoreArgs {
         let mut warned_missing_ffmpeg = false;
 
         let mut rows = Vec::new();
-        let mut decoded_outputs_by_model: BTreeMap<String, Vec<RgbImage>> = BTreeMap::new();
+        let mut diversity: BTreeMap<String, DiversityAccumulator> = BTreeMap::new();
         let mut pending_vlm: Vec<PendingVlmJob<'_>> = Vec::new();
 
         for model in &selected_models {
@@ -591,6 +591,7 @@ impl ScoreArgs {
                         match decode_image_file_rgb(&out_png) {
                             Ok((ow, oh, odata)) => {
                                 let out_img = RgbImage::new(ow as usize, oh as usize, odata)?;
+                                diversity.entry(model.clone()).or_default().observe(&out_img)?;
                                 row.signal = Some(compute_image_signal_stats(&out_img)?);
 
                                 if lane == EvalLane::PairedParity {
@@ -704,13 +705,8 @@ impl ScoreArgs {
                                         }
                                     }
                                     vlm_media_for_row =
-                                        Some((PendingVlmMedia::Image(out_img.clone()), ref_imgs));
+                                        Some((PendingVlmMedia::Image(out_img), ref_imgs));
                                 }
-
-                                decoded_outputs_by_model
-                                    .entry(model.clone())
-                                    .or_default()
-                                    .push(out_img);
                             }
                             Err(_) => {
                                 row.status = "decode_error".to_owned();
@@ -742,13 +738,10 @@ impl ScoreArgs {
             }
         }
 
-        let mut diversity_by_model = BTreeMap::new();
-        for (model, imgs) in &decoded_outputs_by_model {
-            if imgs.len() >= 2 {
-                let refs: Vec<&RgbImage> = imgs.iter().collect();
-                diversity_by_model.insert(model.clone(), compute_set_diversity(&refs)?);
-            }
-        }
+        let diversity_by_model = diversity.into_iter().filter_map(|(model, set)| {
+            let report = set.report();
+            (report.sample_count >= 2).then_some((model, report))
+        }).collect();
 
         let changes = match lane {
             EvalLane::PairedParity => vec![ChangeKind::PostLatent],
