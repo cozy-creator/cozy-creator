@@ -4475,6 +4475,24 @@ impl Engine {
                         return Ok(Vec::new());
                     }
                     let src_va = cuda.resolve_va(tensor)?;
+                    // A full, contiguous buffer owned by this engine is already a valid download
+                    // source. All preceding writes (including a copy into a staging tensor) and
+                    // this synchronous read use the same compute stream. Keep the span checks
+                    // above and StepCtx's transfer accounting and capture guard on both paths.
+                    if let StorageRef::Persistent(handle) = tensor.storage()
+                        && tensor.view_byte_offset() == 0
+                        && byte_len == handle.byte_len()
+                        && handle.owner_engine().is_some_and(|owner| std::ptr::eq(&**owner, self))
+                        && let Some(buf) = handle.cuda_buf()
+                    {
+                        let mut out = Vec::new();
+                        out.try_reserve_exact(byte_len).map_err(|e| {
+                            Error::Runtime(format!("cannot reserve {byte_len} host bytes for download: {e}"))
+                        })?;
+                        out.resize(byte_len, 0);
+                        buf.download_sync(&mut out, cuda.compute_stream)?;
+                        return Ok(out);
+                    }
                     let tmp = DeviceBuf::alloc_on_stream(
                         Arc::clone(&cuda.driver),
                         cuda.device,

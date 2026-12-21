@@ -5,7 +5,7 @@
 //!   non-block tensors = **297** tensors total, declared once via [`WeightLoader`].
 //! - Hidden dim `4096` (`32 × 128`), SwiGLU MLP `12288`, `GateMode::Tanh` residuals, zero biases.
 //! - Interleaved 3-axis M-RoPE `(frame, height, width)` with `axes_dims_rope = [16, 56, 56]`.
-//! - Step-0 prefix KV-cache extraction + Steps `1..N-1` `KvCacheOp::StaticPrefix` with `StepGraph`.
+//! - Step-0 prefix KV extraction and `KvCacheOp::StaticPrefix` on later steps.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -25,6 +25,7 @@ pub use plugin::{
     wrap_qwen_image_2_transparent_prompt,
 };
 pub use strassen_media::edit_preserve::SourceImage;
+pub use strassen::nn::{PrefixKvCacheSpec, PrefixKvPlacement};
 pub use pdd::{
     BoundPddOutputHeads, FunAccPddOverlay, PddOutputHeads, PeftLoraConfig, QWEN2_FUN_ACC_DEFAULT_REF,
     QWEN2_FUN_ACC_LORA_RANK, QWEN2_FUN_ACC_SITE_COUNT, QWEN2_PDD_HEADS_KEY,
@@ -918,70 +919,6 @@ pub fn read_pdd_plan(raw_json: &[u8]) -> Result<PddPlan> {
 pub fn qwen2_model_timestep(sigma: f64) -> f32 {
     let t_bf16 = quantize_bf16((sigma * QWEN2_TIMESTEP_TIME_FACTOR) as f32);
     quantize_bf16(t_bf16 / (QWEN2_TIMESTEP_TIME_FACTOR as f32))
-}
-
-// ============================================================================
-// Prefix KV-Cache Spec, 16x VAE Metadata, and VMM Tier Planning
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PrefixKvPlacement {
-    GpuResident,
-    HostOffloaded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PrefixKvCacheSpec {
-    pub num_layers: usize,
-    pub prefix_len: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub elem_bytes: usize,
-    pub per_layer_bytes: u64,
-    pub total_bytes: u64,
-    pub placement: PrefixKvPlacement,
-}
-
-impl PrefixKvCacheSpec {
-    pub fn for_config(
-        cfg: &QwenImage2Config,
-        prefix_len: usize,
-        vram_limit_bytes: Option<u64>,
-    ) -> Self {
-        let elem_bytes = 2usize;
-        let per_layer_bytes = 2u64
-            * (prefix_len as u64)
-            * cfg.num_attention_heads
-            * cfg.attention_head_dim
-            * (elem_bytes as u64);
-        let total_bytes = per_layer_bytes * (cfg.num_layers as u64);
-        const MIB: u64 = 1024 * 1024;
-        const GIB: u64 = 1024 * MIB;
-        let placement = match vram_limit_bytes {
-            Some(cap) if cap <= 10 * GIB => PrefixKvPlacement::HostOffloaded,
-            Some(cap) if cap >= 24 * GIB => {
-                let kv_budget = (cap / 5).max(512 * MIB);
-                if total_bytes > kv_budget {
-                    PrefixKvPlacement::HostOffloaded
-                } else {
-                    PrefixKvPlacement::GpuResident
-                }
-            }
-            Some(_) | None if total_bytes > 512 * MIB => PrefixKvPlacement::HostOffloaded,
-            Some(_) | None => PrefixKvPlacement::GpuResident,
-        };
-        Self {
-            num_layers: cfg.num_layers,
-            prefix_len,
-            num_heads: cfg.num_attention_heads as usize,
-            head_dim: cfg.attention_head_dim as usize,
-            elem_bytes,
-            per_layer_bytes,
-            total_bytes,
-            placement,
-        }
-    }
 }
 
 // ============================================================================

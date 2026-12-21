@@ -39,6 +39,22 @@ pub struct PrefixKvCacheSpec {
 }
 
 impl PrefixKvCacheSpec {
+    /// Plan without materializing storage, for schedules that may have no prefix readers.
+    pub fn for_ctx(
+        ctx: &StepCtx, num_layers: usize, kv_len: usize, num_kv_heads: usize,
+        head_dim: usize, dtype: DType,
+    ) -> Result<Self> {
+        ctx.check_cancelled()?;
+        let mut available = ctx.vram_budget_bytes();
+        if ctx.engine().is_cuda() {
+            let (used, total) = ctx.engine().mem_info().ok_or_else(|| {
+                Error::Schedule("cannot query live device memory for prefix cache".into())
+            })?;
+            available = available.min(total.saturating_sub(used).saturating_sub(LIVE_VRAM_HEADROOM_BYTES));
+        }
+        Self::plan(num_layers, kv_len, num_kv_heads, head_dim, dtype, available)
+    }
+
     /// Plan a [`PrefixKvCacheSpec`] and choose [`PrefixKvPlacement`] automatically from cache
     /// geometry, `dtype`, and `available_vram_bytes`.
     pub fn plan(
@@ -103,15 +119,30 @@ impl PrefixKvCache {
 
     /// Allocate a [`PrefixKvCache`] inspecting `ctx.vram_budget_bytes()` and live CUDA free VRAM.
     pub fn auto(ctx: &StepCtx, num_layers: usize, kv_len: usize, num_kv_heads: usize, head_dim: usize, dtype: DType) -> Result<Self> {
-        let mut available = ctx.vram_budget_bytes();
-        if ctx.engine().is_cuda() && let Some((used, total)) = ctx.engine().mem_info() {
-            available = available.min(total.saturating_sub(used).saturating_sub(LIVE_VRAM_HEADROOM_BYTES));
-        }
-        Self::new(ctx, num_layers, kv_len, num_kv_heads, head_dim, dtype, available)
+        Self::with_spec(ctx, PrefixKvCacheSpec::for_ctx(ctx, num_layers, kv_len, num_kv_heads, head_dim, dtype)?)
     }
 
     /// Allocate a [`PrefixKvCache`] from an explicit [`PrefixKvCacheSpec`].
     pub fn with_spec(ctx: &StepCtx, spec: PrefixKvCacheSpec) -> Result<Self> {
+        ctx.check_cancelled()?;
+        // A caller can override placement or deserialize a spec. Recheck extents against the
+        // actual geometry before allocating. The allocator still arbitrates concurrent demand.
+        let budget = ctx.vram_budget_bytes();
+        let checked = PrefixKvCacheSpec::plan(
+            spec.num_layers, spec.kv_len, spec.num_kv_heads, spec.head_dim, spec.dtype, budget,
+        )?.with_placement(spec.placement);
+        if spec != checked {
+            return Err(Error::Config("prefix cache byte counts disagree with geometry".into()));
+        }
+        let required = match spec.placement {
+            PrefixKvPlacement::GpuResident => spec.total_bytes,
+            PrefixKvPlacement::HostOffloaded => spec.per_layer_bytes,
+        };
+        if required > budget {
+            return Err(Error::OutOfMemory(format!(
+                "prefix cache {:?} needs at least {required} device bytes, budget {budget}", spec.placement
+            )));
+        }
         let shape = spec.layer_shape();
         let storage = match spec.placement {
             PrefixKvPlacement::GpuResident => PrefixKvStorage::GpuResident {
@@ -134,27 +165,60 @@ impl PrefixKvCache {
     #[inline] pub const fn num_layers(&self) -> usize { self.spec.num_layers }
     #[inline] pub fn is_layer_populated(&self, layer_idx: usize) -> bool { self.populated.get(layer_idx).copied().unwrap_or(false) }
 
+    /// Begin a step consuming the complete prefix. Staged copies must run on every layer
+    /// of every step, so they cannot live inside a replayable block. Resident blocks can
+    /// replay when their bindings and attention schedule agree.
+    pub fn begin_cached_step(
+        &self, ctx: &mut StepCtx, step: usize, steps: usize, inputs: &[&Tensor],
+    ) -> Result<()> {
+        ctx.check_cancelled()?;
+        if step >= steps {
+            return Err(Error::Schedule(format!("prefix read step {step} outside {steps} steps")));
+        }
+        if let Some(i) = self.populated.iter().position(|&ready| !ready) {
+            return Err(Error::Schedule(format!("prefix cache layer {i} is unpopulated")));
+        }
+        if self.placement() == PrefixKvPlacement::HostOffloaded || !ctx.cuda_graphs_enabled() {
+            ctx.begin_step();
+        } else {
+            let policy = ctx.attn_policy();
+            let dense = step < policy.dense_first_steps || steps - step <= policy.dense_last_steps;
+            let regime = if dense { "static_prefix_dense" } else { "static_prefix" };
+            let mut bindings = self.io_tensors();
+            bindings.extend_from_slice(inputs);
+            ctx.begin_step_with(regime, &bindings);
+        }
+        Ok(())
+    }
+
     /// Store one layer's prefix `(k, v)` tensors (`[1, kv_len, num_kv_heads, head_dim]` or `[kv_len, num_kv_heads, head_dim]`).
     pub fn store_layer(&mut self, ctx: &StepCtx, layer_idx: usize, k: &Tensor, v: &Tensor) -> Result<()> {
+        ctx.check_cancelled()?;
         self.check_layer(layer_idx)?;
         let (k_4d, v_4d) = (self.normalize_tensor(k, "k")?, self.normalize_tensor(v, "v")?);
+        // Neither half of a failed rewrite may be published, including on cancellation.
+        self.populated[layer_idx] = false;
         match &mut self.storage {
             PrefixKvStorage::GpuResident { k: k_slots, v: v_slots } => {
                 copy_into(ctx, &k_4d, &mut k_slots[layer_idx])?;
+                ctx.check_cancelled()?;
                 copy_into(ctx, &v_4d, &mut v_slots[layer_idx])?;
             }
-            PrefixKvStorage::HostOffloaded { k_host, v_host, staged_layer, .. } => {
-                k_host[layer_idx] = download_contiguous_bytes(ctx, &k_4d)?;
-                v_host[layer_idx] = download_contiguous_bytes(ctx, &v_4d)?;
-                if *staged_layer == Some(layer_idx) { *staged_layer = None; }
+            PrefixKvStorage::HostOffloaded { k_host, v_host, k_staging, v_staging, staged_layer } => {
+                *staged_layer = None;
+                k_host[layer_idx] = download_layer(ctx, &k_4d, k_staging)?;
+                ctx.check_cancelled()?;
+                v_host[layer_idx] = download_layer(ctx, &v_4d, v_staging)?;
             }
         }
+        ctx.check_cancelled()?;
         self.populated[layer_idx] = true;
         Ok(())
     }
 
     /// Load one layer's prefix `(k, v)` tensors (GPU-resident directly, or staged into fixed-VA buffers).
     pub fn load_layer(&mut self, ctx: &StepCtx, layer_idx: usize) -> Result<(&Tensor, &Tensor)> {
+        ctx.check_cancelled()?;
         self.check_layer(layer_idx)?;
         if !self.populated[layer_idx] {
             return Err(Error::Config(format!("PrefixKvCache::load_layer called for unpopulated layer {layer_idx}")));
@@ -163,8 +227,11 @@ impl PrefixKvCache {
             PrefixKvStorage::GpuResident { k, v } => Ok((&k[layer_idx], &v[layer_idx])),
             PrefixKvStorage::HostOffloaded { k_host, v_host, k_staging, v_staging, staged_layer } => {
                 if *staged_layer != Some(layer_idx) {
+                    *staged_layer = None;
                     ctx.upload_bytes_into(k_staging, &k_host[layer_idx])?;
+                    ctx.check_cancelled()?;
                     ctx.upload_bytes_into(v_staging, &v_host[layer_idx])?;
+                    ctx.check_cancelled()?;
                     *staged_layer = Some(layer_idx);
                 }
                 Ok((&**k_staging, &**v_staging))
@@ -200,7 +267,14 @@ impl PrefixKvCache {
     }
 }
 
-fn download_contiguous_bytes(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<u8>> {
+fn download_layer(ctx: &StepCtx, tensor: &Tensor, staging: &mut Tensor) -> Result<Vec<u8>> {
+    if ctx.engine().is_cuda() {
+        // Copy scratch views into our full persistent buffer on the compute stream. The
+        // synchronous download can then read it directly without a temporary device allocation.
+        copy_into(ctx, tensor, staging)?;
+        ctx.check_cancelled()?;
+        return ctx.to_host_bytes(staging);
+    }
     if tensor.is_contiguous() { return ctx.to_host_bytes(tensor); }
     ctx.scope(|s| s.to_host_bytes(&tensor.contiguous(s)?))
 }
@@ -208,6 +282,112 @@ fn download_contiguous_bytes(ctx: &StepCtx, tensor: &Tensor) -> Result<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_forged_sizes_and_insufficient_space_even_for_one_staged_layer() {
+        let ctx = StepCtx::new(4096).with_vram_budget_bytes(32);
+        let spec = PrefixKvCacheSpec::for_ctx(&ctx, 3, 4, 1, 2, DType::Bf16).unwrap();
+        assert_eq!(spec.per_layer_bytes, 32);
+        assert_eq!(PrefixKvCache::with_spec(&ctx, spec).unwrap().io_tensors().len(), 2);
+        let forced = spec.with_placement(PrefixKvPlacement::GpuResident);
+        assert!(PrefixKvCache::with_spec(&ctx, forced).unwrap_err().is_oom());
+        let forged = PrefixKvCacheSpec { total_bytes: 1, ..forced };
+        assert!(matches!(PrefixKvCache::with_spec(&ctx, forged), Err(Error::Config(_))));
+        assert!(PrefixKvCache::auto(&ctx, 3, 5, 1, 2, DType::Bf16).unwrap_err().is_oom());
+        assert!(PrefixKvCache::auto(&ctx, 3, usize::MAX, 8, 128, DType::F32).is_err());
+    }
+
+    #[test]
+    fn resident_replay_tracks_bindings_and_dense_windows_while_offload_stages_every_layer() {
+        use crate::v1::adapter::AttentionPolicy;
+        use crate::v1::weights::WeightLoader;
+        let mut ctx = StepCtx::new(4096)
+            .with_cuda_graphs(true)
+            .with_attn_policy(AttentionPolicy::auto().with_dense_windows(0, 1));
+        let mut blocks = WeightLoader::synthetic(crate::QuantLane::Bf16, 42)
+            .streamed_blocks(2, |i| format!("block_{i}"), |i, _| Ok(i)).unwrap();
+        let input = ctx.alloc_persistent([2], DType::F32).unwrap();
+        let replacement = ctx.alloc_persistent([2], DType::F32).unwrap();
+        for budget in [24 * GIB, 6 * GIB] {
+            let mut cache = PrefixKvCache::new(&ctx, 2, 1, 1, 1, DType::F32, budget).unwrap();
+            assert!(cache.begin_cached_step(&mut ctx, 1, 6, &[&input]).is_err());
+            for i in 0..2 {
+                let kv = ctx.from_host_f32(&[i as f32], [1, 1, 1]).unwrap();
+                cache.store_layer(&ctx, i, &kv, &kv).unwrap();
+            }
+            let mut calls = Vec::new();
+            let before = ctx.telemetry().host_transfers;
+            for step in 1..6 {
+                let binding = if step < 4 { &input } else { &replacement };
+                cache.begin_cached_step(&mut ctx, step, 6, &[binding]).unwrap();
+                blocks.for_each_auto(&mut ctx, |c, i, _| {
+                    cache.load_layer(c, i)?;
+                    calls.push((step, i));
+                    Ok(())
+                }).unwrap();
+            }
+            let transfers = ctx.telemetry().host_transfers - before;
+            if cache.placement() == PrefixKvPlacement::GpuResident {
+                // Step 3 replays. Replacing a binding and entering a dense window each re-warm.
+                assert_eq!(calls, [(1,0),(1,1),(2,0),(2,1),(4,0),(4,1),(5,0),(5,1)]);
+                let stats = ctx.graph_stats().unwrap();
+                assert_eq!((stats.captures, stats.replays, stats.invalidations), (2, 2, 4));
+                assert_eq!(transfers, 0);
+            } else {
+                assert_eq!(calls.len(), 10);
+                assert_eq!(transfers, 20);
+                assert!(ctx.active_step_geom_hash().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_staging_aborts_reads_and_a_fresh_request_has_no_values() {
+        use std::sync::atomic::Ordering;
+        let ctx = StepCtx::new(4096);
+        let allocate = || PrefixKvCache::auto(&ctx, 2, 1, 1, 1, DType::F32).unwrap();
+        let mut cache = allocate();
+        let kv = ctx.from_host_f32(&[1.0], [1, 1, 1]).unwrap();
+        for i in 0..2 {
+            cache.store_layer(&ctx, i, &kv, &kv).unwrap();
+        }
+        cache.load_layer(&ctx, 0).unwrap();
+        let before = ctx.telemetry().host_transfers;
+        ctx.cancel_token().store(true, Ordering::Relaxed);
+        assert!(cache.load_layer(&ctx, 1).is_err());
+        assert!(cache.store_layer(&ctx, 0, &kv, &kv).is_err());
+        assert_eq!(ctx.telemetry().host_transfers, before);
+        drop(cache);
+        ctx.cancel_token().store(false, Ordering::Relaxed);
+        let mut next = allocate();
+        assert!(next.load_layer(&ctx, 0).is_err());
+        let new = ctx.from_host_f32(&[2.0], [1, 1, 1]).unwrap();
+        next.store_layer(&ctx, 0, &new, &new).unwrap();
+        let (k, v) = next.load_layer(&ctx, 0).unwrap();
+        assert_eq!(ctx.to_host_f32(k).unwrap(), [2.0]);
+        assert_eq!(ctx.to_host_f32(v).unwrap(), [2.0]);
+    }
+
+    #[test]
+    fn failed_second_upload_cannot_leave_a_mixed_staged_pair() {
+        let ctx = StepCtx::new(4096);
+        let mut cache = PrefixKvCache::new(&ctx, 2, 1, 1, 1, DType::F32, 6 * GIB).unwrap();
+        for i in 0..2 {
+            let k = ctx.from_host_f32(&[i as f32], [1, 1, 1]).unwrap();
+            let v = ctx.from_host_f32(&[10.0 + i as f32], [1, 1, 1]).unwrap();
+            cache.store_layer(&ctx, i, &k, &v).unwrap();
+        }
+        cache.load_layer(&ctx, 0).unwrap();
+        // Let K overwrite the shared slot, then make V fail its byte-length check.
+        let PrefixKvStorage::HostOffloaded { v_host, .. } = &mut cache.storage else {
+            panic!("expected staging");
+        };
+        v_host[1].clear();
+        assert!(cache.load_layer(&ctx, 1).is_err());
+        let (k, v) = cache.load_layer(&ctx, 0).unwrap();
+        assert_eq!(ctx.to_host_f32(k).unwrap(), [0.0]);
+        assert_eq!(ctx.to_host_f32(v).unwrap(), [10.0]);
+    }
 
     #[test]
     fn prefix_kv_cache_placement_policy_and_validation() {
