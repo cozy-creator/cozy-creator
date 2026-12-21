@@ -198,17 +198,31 @@ fn should_vouch_frame(frame: &v1::StatusFrame, mut is_stalled: impl FnMut(&str) 
 }
 
 impl Machines {
+    /// Starts the primary serving Calcifer daemon's machine controller: defers ask resumption
+    /// until unlocked projects have claimed their boot orders (`serve.rs`), and publishes its
+    /// local in-process Engine's [`engine::in_process::SharedStoreWriter`] into the
+    /// process-global file store (`runs::files::SHARED_WRITER`) while live.
+    pub(crate) fn start_serving(
+        calcifer: Arc<Calcifer>,
+        home: Home,
+        user_home: &Path,
+        config: &config::Config,
+    ) -> Arc<Self> {
+        Self::start_inner(calcifer, home, user_home, config, false, true)
+    }
+
     /// Watches every machine Calcifer holds, follows booting rentals, asks again what it asked
     /// a Hub and was not answered, and places unplaced runs. The config names the Hub listed (a
     /// rental's own Hub is always read), this computer's machine root and the model-source
-    /// tokens runs carry.
+    /// tokens runs carry. Does not publish into process-global `runs::files::SHARED_WRITER`;
+    /// use [`Self::start_serving`] for the primary Calcifer daemon.
     pub(crate) fn start(
         calcifer: Arc<Calcifer>,
         home: Home,
         user_home: &Path,
         config: &config::Config,
     ) -> Arc<Self> {
-        Self::start_with_resume(calcifer, home, user_home, config, true)
+        Self::start_inner(calcifer, home, user_home, config, true, false)
     }
 
     pub(crate) fn start_with_resume(
@@ -217,6 +231,17 @@ impl Machines {
         user_home: &Path,
         config: &config::Config,
         resume: bool,
+    ) -> Arc<Self> {
+        Self::start_inner(calcifer, home, user_home, config, resume, false)
+    }
+
+    fn start_inner(
+        calcifer: Arc<Calcifer>,
+        home: Home,
+        user_home: &Path,
+        config: &config::Config,
+        resume: bool,
+        attach_shared_writer: bool,
     ) -> Arc<Self> {
         let token = |secret: &Option<config::Secret>| {
             secret
@@ -228,7 +253,8 @@ impl Machines {
             huggingface: token(&config.huggingface_token),
             civitai: token(&config.civitai_token),
         };
-        let local = crate::local::Local::new(&home, user_home, config);
+        let local = crate::local::Local::new(&home, user_home, config)
+            .with_shared_writer(attach_shared_writer);
         let reports = crate::reports::Reports::new(config, &home);
         let me = Arc::new(Self {
             hubs: Hubs::new(&home, config.hub_url.clone()),
