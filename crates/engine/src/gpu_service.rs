@@ -642,6 +642,7 @@ struct StandaloneWorker {
     start: usize,
     generation: String,
     degree: u32,
+    lease_incarnation: u64,
     started: bool,
     touched_projects: BTreeSet<String>,
     loaded: BTreeMap<String, Level>,
@@ -5440,12 +5441,13 @@ impl Pool {
                 ..Default::default()
             },
         );
+        let lease_incarnation = self.worker_leases.next_standalone_incarnation();
         executor.retain_until_exit(ModelsEntry {
             models: Arc::downgrade(&self.models),
             pid: executor.birth.pid,
             owner: WorkerLeaseOwner::Standalone {
                 pid: executor.birth.pid,
-                incarnation: executor.hello.worker_incarnation,
+                incarnation: lease_incarnation,
             },
             leases: Arc::clone(&self.worker_leases),
         });
@@ -5476,6 +5478,7 @@ impl Pool {
             start,
             generation: plan.generation.clone(),
             degree,
+            lease_incarnation,
             started: false,
             touched_projects: BTreeSet::new(),
             loaded: BTreeMap::new(),
@@ -5563,7 +5566,7 @@ impl Pool {
         let construction = plan.construction.clone();
         let standalone_owner = WorkerLeaseOwner::Standalone {
             pid: worker.executor.birth.pid,
-            incarnation: worker.executor.hello.worker_incarnation,
+            incarnation: worker.lease_incarnation,
         };
         let load_sel: Vec<_> = plan
             .selections()

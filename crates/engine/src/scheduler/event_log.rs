@@ -2,10 +2,11 @@
 //! Owned exclusively inside [`super::shell::NodeScheduler`]'s single-threaded reactor so every
 //! `Core::apply(tick, event)` and WAL append execute atomically (zero two-mutex races).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 
+use executor_api::{JobId, PhysicalGpuId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
@@ -35,6 +36,10 @@ pub struct SchedulerEventLog {
     backend: Backend,
     max_events: usize,
     snapshot_interval: usize,
+    /// Ephemeral in-memory map of `(redacted_reason, raw_reason)` for currently-running jobs whose
+    /// `Event::CancelJob` stored a redacted `RunningJob.canceling` in `Core` state. Never persisted
+    /// to SQLite, `snapshots.core_json`, or `Core::state_hash()`; cleared on job termination or boot.
+    pending_cancel_reasons: BTreeMap<JobId, (String, String)>,
     #[cfg(test)]
     fail_next_matching: Option<Box<dyn FnMut(&Event) -> bool + Send>>,
 }
@@ -116,15 +121,71 @@ fn redact_event_for_wal(ev: &Event) -> Event {
     out
 }
 
-/// For events whose reason string is persisted inside `Core` state (`GpuState::Out`, `RunningJob.canceling`),
-/// apply the redacted event so snapshots (`snapshots.core_json`) and `Core::state_hash()` never retain
-/// freeform private text and replay matches bit-for-bit. For events whose detail/reason is only echoed
-/// into emitted `Command`s (`JobFinished`, `PlanFailed`, `Nccl*`, `AckNotYieldable`), preserve the raw
-/// string in the returned commands while keeping `Core::state_hash()` identical to the redacted WAL event.
-fn event_for_core_apply(raw: Event, wal_ev: &Event) -> Event {
+enum RawReasonRestore { None, ClearPending, CancelJob { job_id: JobId, raw_reason: String }, GpuDown { gpu: PhysicalGpuId, raw_reason: String } }
+
+/// Apply redacted `wal_ev` for events persisted in `Core` state (`GpuState::Out`, `RunningJob.canceling`)
+/// so `snapshots.core_json` and `Core::state_hash()` stay private-text-free and replay-identical,
+/// while returning the raw diagnostic reason to restore onto emitted commands.
+fn split_event_for_core_apply(raw: Event, wal_ev: &Event) -> (Event, RawReasonRestore) {
     match raw {
-        Event::CancelJob { .. } | Event::WorkerExited { .. } | Event::GpuFault { .. } => wal_ev.clone(),
-        other => other,
+        Event::BootTopology { .. } => (raw, RawReasonRestore::ClearPending),
+        Event::CancelJob { job_id, reason } => (wal_ev.clone(), RawReasonRestore::CancelJob { job_id, raw_reason: reason }),
+        Event::WorkerExited { gpu, reason, .. } | Event::GpuFault { gpu, reason } => (wal_ev.clone(), RawReasonRestore::GpuDown { gpu, raw_reason: reason }),
+        other => (other, RawReasonRestore::None),
+    }
+}
+
+fn restore_raw_command_reasons(restore: RawReasonRestore, wal_ev: &Event, core: &Core, pending_cancel: &mut BTreeMap<JobId, (String, String)>, cmds: &mut [Command]) {
+    match restore {
+        RawReasonRestore::ClearPending => { pending_cancel.clear(); return; }
+        RawReasonRestore::CancelJob { job_id, raw_reason } => {
+            let Event::CancelJob { reason: redacted, .. } = wal_ev else { return };
+            for cmd in cmds.iter_mut() {
+                match cmd {
+                    Command::FailJob { job_id: j, reason } | Command::CancelWorkerJob { job_id: j, reason, .. } if *j == job_id && reason.as_str() == redacted.as_str() => *reason = raw_reason.clone(),
+                    Command::AbortNcclComm { reason, .. } if reason.as_str() == redacted.as_str() => *reason = raw_reason.clone(),
+                    _ => {}
+                }
+            }
+            if core.running.get(&job_id).is_some_and(|r| r.canceling.is_some()) {
+                pending_cancel.insert(job_id, (redacted.clone(), raw_reason));
+            } else {
+                pending_cancel.remove(&job_id);
+            }
+            return;
+        }
+        RawReasonRestore::GpuDown { gpu, raw_reason } => {
+            let redacted = match wal_ev {
+                Event::WorkerExited { reason, .. } | Event::GpuFault { reason, .. } => reason.as_str(),
+                _ => return,
+            };
+            let (redacted_msg, raw_msg) = (format!("gpu {gpu} fault: {redacted}"), format!("gpu {gpu} fault: {raw_reason}"));
+            for cmd in cmds.iter_mut() {
+                match cmd {
+                    Command::FailJob { job_id, reason } => {
+                        if reason.as_str() == redacted_msg.as_str() { *reason = raw_msg.clone(); }
+                        pending_cancel.remove(&*job_id);
+                    }
+                    Command::CancelWorkerJob { reason, .. } if reason.as_str() == redacted_msg.as_str() => *reason = raw_msg.clone(),
+                    Command::AbortNcclComm { reason, .. } if reason.as_str() == redacted_msg.as_str() => *reason = raw_msg.clone(),
+                    Command::AbortNcclComm { reason, .. } if reason.as_str() == redacted => *reason = raw_reason.clone(),
+                    Command::CompleteJob { job_id } => { pending_cancel.remove(&*job_id); }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        RawReasonRestore::None => {}
+    }
+    for cmd in cmds.iter_mut() {
+        if let Command::FailJob { job_id, reason } | Command::CancelWorkerJob { job_id, reason, .. } = cmd {
+            if let Some((_, raw_cancel)) = pending_cancel.get(&*job_id).filter(|(r, _)| reason.as_str() == r.as_str()) {
+                *reason = raw_cancel.clone();
+            }
+        }
+    }
+    for cmd in cmds.iter() {
+        if let Command::FailJob { job_id, .. } | Command::CompleteJob { job_id } = cmd { pending_cancel.remove(job_id); }
     }
 }
 
@@ -174,6 +235,7 @@ impl SchedulerEventLog {
             backend,
             max_events,
             snapshot_interval,
+            pending_cancel_reasons: BTreeMap::new(),
             #[cfg(test)]
             fail_next_matching: None,
         })
@@ -199,9 +261,9 @@ impl SchedulerEventLog {
         }
         let wal_event = redact_event_for_wal(&event);
         let event_json = serde_json::to_string(&wal_event).map_err(json_io)?;
-        let core_event = event_for_core_apply(event, &wal_event);
+        let (core_event, restore) = split_event_for_core_apply(event, &wal_event);
         let (max_events, snap_int) = (self.max_events, self.snapshot_interval);
-        match &mut self.backend {
+        let mut cmds = match &mut self.backend {
             Backend::Memory { boots, records, snapshots, active_boot_id, next_seq, since_snap } => {
                 let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
                 let (cmds, post_hash, seq) = (core.apply(tick, core_event), core.state_hash(), *next_seq);
@@ -224,7 +286,7 @@ impl SchedulerEventLog {
                 while snapshots.len() > 3 {
                     if records.front().is_some_and(|first| snapshots.front().is_some_and(|s| s.seq < first.seq)) { snapshots.remove(1); } else { snapshots.pop_front(); }
                 }
-                Ok(cmds)
+                cmds
             }
             Backend::Sqlite { conn, active_boot_id, next_seq, since_snap } => {
                 let (boot_id, new_boot) = resolve_boot(&core_event, *active_boot_id)?;
@@ -243,9 +305,11 @@ impl SchedulerEventLog {
                 tx.commit().map_err(db_io)?;
                 if compacted { let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())); }
                 (*core, *active_boot_id, *next_seq, *since_snap) = (next_core, boot_id, seq.saturating_add(1), next_since);
-                Ok(cmds)
+                cmds
             }
-        }
+        };
+        restore_raw_command_reasons(restore, &wal_event, core, &mut self.pending_cancel_reasons, &mut cmds);
+        Ok(cmds)
     }
 
     pub fn replay(&self, from_seq: Option<u64>) -> io::Result<ReplayReport> { self.replay_boot(None, from_seq) }
@@ -349,8 +413,7 @@ fn replay_with_snapshot(boot_id: u64, base_snap: Option<&CoreSnapshot>, boot_rec
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheduler::types::{GpuDeviceInfo, JobPriority, JobSpec};
-    use executor_api::{JobId, PhysicalGpuId};
+    use crate::scheduler::types::{GpuDeviceInfo, GpuState, JobPriority, JobSpec};
 
     fn gpu(i: u32) -> PhysicalGpuId { PhysicalGpuId::new(format!("GPU-wal-{i}")) }
     fn boot_ev(n: u32) -> Event { Event::BootTopology { gpus: (0..n).map(|i| GpuDeviceInfo { gpu: gpu(i), ordinal: i, total_vram_bytes: 24 << 30 }).collect(), topology: if n > 1 { PairwiseTopology::NvSwitchFull } else { PairwiseTopology::SingleGpu }, host_budget_limit_bytes: 64 << 30 } }
@@ -512,5 +575,84 @@ mod tests {
             }
         }
         assert!(scanned_files >= 1, "expected scheduler-wal.sqlite3 on disk");
+    }
+
+    #[test]
+    fn wal_preserves_user_visible_reasons_on_cancel_fault_and_exit_while_keeping_disk_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(SCHEDULER_WAL_FILE);
+        let (mut core, mut log) = (Core::new(), SchedulerEventLog::open_with_limits(Some(&db), false, 64, 2).unwrap());
+        let sentinels = ["PRIVATE_QUEUED_CANCEL_101", "PRIVATE_CUDA_XID_202", "PRIVATE_STDERR_303", "PRIVATE_RUNNING_CANCEL_404"];
+        let start_gang = |log: &mut SchedulerEventLog, core: &mut Core, id: u64, t: u64| -> (u64, u64) {
+            let spec = JobSpec { id: JobId(id), priority: JobPriority::Normal, model_key: "minimax-h3".into(), allowed_widths: vec![2], is_gang_capable: true, per_rank_vram_bytes: 8 << 30, per_rank_host_ram_bytes: 2 << 30, ..JobSpec::default() };
+            let mint = log.apply_and_record(core, Tick(t), Event::SubmitJob(spec)).unwrap();
+            let (cid, cgen) = mint.iter().find_map(|c| match c { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => Some((*comm_id, *comm_generation)), _ => None }).expect("mint");
+            let gpus = vec![gpu(0), gpu(1)];
+            log.apply_and_record(core, Tick(t + 1), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), unique_id_b64: "uid".into(), worker_incarnation: 1 }).unwrap();
+            for i in 0..2 { log.apply_and_record(core, Tick(t + 2 + u64::from(i)), Event::NcclCommReady { comm_id: cid, comm_generation: cgen, gang_gpus: gpus.clone(), gpu: gpu(i), worker_incarnation: 1, comm_vram_bytes: 64 << 20 }).unwrap(); }
+            (cid, cgen)
+        };
+
+        for (t, ev) in [(0, boot_ev(2)), (1, reg_ev(0)), (2, reg_ev(1))] { log.apply_and_record(&mut core, Tick(t), ev).unwrap(); }
+
+        // 1. Queued CancelJob preserves raw reason on FailJob.
+        let (cid1, cgen1) = start_gang(&mut log, &mut core, 10, 3);
+        log.apply_and_record(&mut core, Tick(8), Event::SubmitJob(job_spec(11))).unwrap();
+        let raw_q_cancel = format!("user canceled queued job {}", sentinels[0]);
+        let q_cmds = log.apply_and_record(&mut core, Tick(9), Event::CancelJob { job_id: JobId(11), reason: raw_q_cancel.clone() }).unwrap();
+        assert!(q_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(11), reason } if *reason == raw_q_cancel)));
+
+        // 2. GpuFault preserves raw CUDA Xid on FailJob + surviving-rank CancelWorkerJob + AbortNcclComm, keeping Core redacted.
+        let raw_fault = format!("CUDA Xid 79 fallen off bus ({})", sentinels[1]);
+        let fault_msg = format!("gpu {} fault: {raw_fault}", gpu(0));
+        let f_cmds = log.apply_and_record(&mut core, Tick(10), Event::GpuFault { gpu: gpu(0), reason: raw_fault.clone() }).unwrap();
+        assert!(f_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(10), reason } if *reason == fault_msg)));
+        assert!(f_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(10), gpu: g, reason, .. } if *g == gpu(1) && *reason == fault_msg)));
+        assert!(f_cmds.iter().any(|c| matches!(c, Command::AbortNcclComm { gpu: g, reason, .. } if *g == gpu(1) && *reason == raw_fault)));
+        assert!(matches!(core.gpu_state(&gpu(0)), Some(GpuState::Out { reason }) if reason == "gpu_hardware_fault"));
+
+        log.apply_and_record(&mut core, Tick(11), Event::NcclCommAborted { comm_id: cid1, comm_generation: cgen1, gang_gpus: vec![gpu(0), gpu(1)], gpu: gpu(1), worker_incarnation: 1 }).unwrap();
+        log.apply_and_record(&mut core, Tick(12), Event::GpuRecovered { gpu: gpu(0) }).unwrap();
+
+        // 3. WorkerExited preserves raw stderr crash on FailJob + surviving-rank CancelWorkerJob + AbortNcclComm, keeping Core redacted.
+        let _ = start_gang(&mut log, &mut core, 12, 13);
+        let raw_exit = format!("worker exited with SIGSEGV: stderr {}", sentinels[2]);
+        let exit_msg = format!("gpu {} fault: {raw_exit}", gpu(1));
+        let e_cmds = log.apply_and_record(&mut core, Tick(20), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: raw_exit.clone() }).unwrap();
+        assert!(e_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(12), reason } if *reason == exit_msg)));
+        assert!(e_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(12), gpu: g, reason, .. } if *g == gpu(0) && *reason == exit_msg)));
+        assert!(e_cmds.iter().any(|c| matches!(c, Command::AbortNcclComm { gpu: g, reason, .. } if *g == gpu(0) && *reason == raw_exit)));
+        assert!(matches!(core.gpu_state(&gpu(1)), Some(GpuState::Out { reason }) if reason == "worker_exited"));
+
+        // 4. Running CancelJob + JobFinished preserve raw cancel reason on CancelWorkerJob & FailJob while Core.canceling stays redacted.
+        log.apply_and_record(&mut core, Tick(21), Event::SubmitJob(job_spec(13))).unwrap();
+        let raw_run_cancel = format!("user canceled active job {}", sentinels[3]);
+        let rc_cmds = log.apply_and_record(&mut core, Tick(22), Event::CancelJob { job_id: JobId(13), reason: raw_run_cancel.clone() }).unwrap();
+        assert!(rc_cmds.iter().any(|c| matches!(c, Command::CancelWorkerJob { job_id: JobId(13), gpu: g, reason, .. } if *g == gpu(0) && *reason == raw_run_cancel)));
+        assert_eq!(core.running.get(&JobId(13)).and_then(|r| r.canceling.as_deref()), Some("canceled"));
+        let fin_cmds = log.apply_and_record(&mut core, Tick(23), Event::JobFinished { job_id: JobId(13), ok: false, detail: "worker stopped".into() }).unwrap();
+        assert!(fin_cmds.iter().any(|c| matches!(c, Command::FailJob { job_id: JobId(13), reason } if *reason == raw_run_cancel)));
+        assert!(log.pending_cancel_reasons.is_empty());
+
+        // 5. Replay matches Core::state_hash() bit-for-bit, and SQLite rows + raw disk files leak ZERO sentinels.
+        let report = log.replay(None).unwrap();
+        assert_eq!((report.boot_id, report.hash_matches, report.final_state_hash, report.expected_state_hash, report.mismatches.len()), (1, true, core.state_hash(), core.state_hash(), 0));
+        drop(log);
+
+        let conn = Connection::open(&db).unwrap();
+        assert!(conn.query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get::<_, i64>(0)).unwrap() >= 1);
+        for sql in ["SELECT event_json FROM events", "SELECT core_json FROM snapshots"] {
+            let mut stmt = conn.prepare(sql).unwrap();
+            for row in stmt.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap) {
+                for s in sentinels { assert!(!row.contains(s), "sentinel {s:?} leaked into {sql}"); }
+            }
+        }
+        drop(conn);
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() { continue; }
+            let raw = std::fs::read(&path).unwrap();
+            for s in sentinels { assert!(!raw.windows(s.len()).any(|w| w == s.as_bytes()), "sentinel {s:?} leaked into {}", path.display()); }
+        }
     }
 }

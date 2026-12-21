@@ -11,8 +11,9 @@
 //! - Worker exit, kill, retirement, or incarnation advance marks that incarnation retired and
 //!   releases all resident & unloading leases, rejecting any racing late `Load` commit.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use executor_api::PhysicalGpuId;
 use crate::storage::SharedStoreWriter;
@@ -83,12 +84,16 @@ impl LoadLeaseAttempt {
     }
 }
 
+/// Bounded cap on retained `(pid, incarnation)` tombstones for exited standalone executors.
+const MAX_RETIRED_STANDALONE: usize = 4_096;
+
 #[derive(Default)]
 struct LeaseTableState {
     resident: BTreeMap<(WorkerLeaseOwner, String), ResidentLease>,
     unloading: BTreeMap<WorkerLeaseOwner, BTreeMap<String, ResidentLease>>,
     retired_permanent: BTreeMap<PhysicalGpuId, u64>,
     retired_standalone: BTreeSet<(u32, u64)>,
+    retired_standalone_order: VecDeque<(u32, u64)>,
 }
 impl LeaseTableState {
     fn is_retired(&self, owner: &WorkerLeaseOwner) -> bool {
@@ -103,7 +108,16 @@ impl LeaseTableState {
                 let entry = self.retired_permanent.entry(gpu.clone()).or_insert(0);
                 *entry = (*entry).max(*incarnation);
             }
-            WorkerLeaseOwner::Standalone { pid, incarnation } => { self.retired_standalone.insert((*pid, *incarnation)); }
+            WorkerLeaseOwner::Standalone { pid, incarnation } => {
+                let key = (*pid, *incarnation);
+                if self.retired_standalone.insert(key) {
+                    self.retired_standalone_order.push_back(key);
+                    while self.retired_standalone.len() > MAX_RETIRED_STANDALONE {
+                        let Some(evicted) = self.retired_standalone_order.pop_front() else { break };
+                        self.retired_standalone.remove(&evicted);
+                    }
+                }
+            }
         }
     }
     fn take_resident_where(&mut self, pred: impl Fn(&WorkerLeaseOwner, &str) -> bool) -> Vec<String> {
@@ -116,6 +130,7 @@ impl LeaseTableState {
 /// Lock order: NEVER lock `writer` / `StoreWriter` while holding `state`.
 pub(crate) struct WorkerLeaseTable {
     writer: Arc<Mutex<Option<SharedStoreWriter>>>,
+    next_standalone_incarnation: AtomicU64,
     state: Mutex<LeaseTableState>,
 }
 impl Default for WorkerLeaseTable {
@@ -123,7 +138,12 @@ impl Default for WorkerLeaseTable {
 }
 impl WorkerLeaseTable {
     pub(crate) fn new(writer: Arc<Mutex<Option<SharedStoreWriter>>>) -> Self {
-        Self { writer, state: Mutex::new(LeaseTableState::default()) }
+        Self { writer, next_standalone_incarnation: AtomicU64::new(1), state: Mutex::new(LeaseTableState::default()) }
+    }
+    /// Allocate a strictly monotonic non-zero incarnation for a standalone executor (`cozy-llama`,
+    /// CPU, `.wasm`) so OS PID reuse never collides with a retired `(pid, old_incarnation)`.
+    pub(crate) fn next_standalone_incarnation(&self) -> u64 {
+        self.next_standalone_incarnation.fetch_add(1, Ordering::Relaxed)
     }
     fn state(&self) -> MutexGuard<'_, LeaseTableState> { self.state.lock().unwrap_or_else(PoisonError::into_inner) }
     pub(crate) fn set_store_writer(&self, writer: SharedStoreWriter) { *self.writer.lock().unwrap_or_else(PoisonError::into_inner) = Some(writer); }
@@ -387,5 +407,57 @@ mod tests {
         let gc = writer.lock().unwrap().gc(u64::MAX, Duration::ZERO).expect("gc");
         assert_eq!(gc.bytes, 12288);
         assert_eq!(writer.lock().unwrap().disk_budget().expect("budget").model_bytes, 0);
+    }
+
+    #[test]
+    fn standalone_reused_pid_with_fresh_incarnation_succeeds_and_retired_set_is_bounded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let handle = writer.lock().unwrap().handle();
+        let obj_a = handle.put_bytes(&vec![0x33u8; 4096]).expect("put a");
+        let obj_b = handle.put_bytes(&vec![0x44u8; 8192]).expect("put b");
+        let (digests_a, digests_b) = (BTreeSet::from([obj_a.sha256]), BTreeSet::from([obj_b.sha256]));
+        let table = Arc::new(WorkerLeaseTable::default());
+        table.set_store_writer(Arc::clone(&writer));
+
+        let inc1 = table.next_standalone_incarnation();
+        assert_eq!(inc1, 1);
+        let old_owner = WorkerLeaseOwner::Standalone { pid: 4242, incarnation: inc1 };
+        let id1 = table.prepare_load_lease(&old_owner, Some(4242), "c-llama", &digests_a).expect("old").commit().expect("id1");
+        assert_eq!(lease_snapshot(&writer), (BTreeSet::from([id1]), 4096));
+
+        let racing = table.prepare_load_lease(&old_owner, Some(4242), "c-race", &digests_b).expect("race");
+        table.release_owner(&old_owner);
+        assert!(racing.commit().is_none());
+        assert_eq!(lease_counts(&writer), (0, 0));
+        assert_eq!(table.prepare_load_lease(&old_owner, Some(4242), "c-llama", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+
+        // OS reuses PID 4242 for a new standalone child: fresh monotonic incarnation succeeds.
+        let inc2 = table.next_standalone_incarnation();
+        assert_eq!(inc2, 2);
+        let new_owner = WorkerLeaseOwner::Standalone { pid: 4242, incarnation: inc2 };
+        let id2 = table.prepare_load_lease(&new_owner, Some(4242), "c-llama", &digests_a).expect("new").commit().expect("id2");
+        let scoped = table.acquire_scoped_lease(&new_owner, Some(4242), "invoke-2", &digests_b).expect("scoped");
+        assert_eq!(lease_counts(&writer), (2, 12288));
+        drop(scoped);
+        assert_eq!(lease_snapshot(&writer), (BTreeSet::from([id2]), 4096));
+
+        // Old incarnation stays retired and duplicate retirement leaves new_owner intact.
+        assert_eq!(table.acquire_scoped_lease(&old_owner, Some(4242), "stale", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
+        assert!(table.release_owner(&old_owner).is_empty() && table.has_resident(&new_owner, "c-llama"));
+        table.release_owner(&new_owner);
+        assert_eq!(lease_counts(&writer), (0, 0));
+
+        // Bounding check: retiring beyond MAX_RETIRED_STANDALONE stays capped via FIFO eviction.
+        let mut last_owner = None;
+        for i in 0..(MAX_RETIRED_STANDALONE + 256) {
+            let owner = WorkerLeaseOwner::Standalone { pid: 10_000 + (i as u32), incarnation: table.next_standalone_incarnation() };
+            table.release_owner(&owner);
+            last_owner = Some(owner);
+        }
+        let counts = { let st = table.state(); (st.retired_standalone.len(), st.retired_standalone_order.len()) };
+        assert_eq!(counts, (MAX_RETIRED_STANDALONE, MAX_RETIRED_STANDALONE));
+        let last_owner = last_owner.expect("last_owner");
+        assert_eq!(table.prepare_load_lease(&last_owner, Some(99_999), "c-llama", &digests_a).err().map(|e| e.kind()), Some(io::ErrorKind::BrokenPipe));
     }
 }
