@@ -476,38 +476,64 @@ fn transformer_loader(source: TransformerSource<'_>) -> Option<TransformerLoader
 /// Use the same binding at prewarm and load. The component list is essential: a LoRA,
 /// a control net or an encoder may contain tensors under a transformer prefix too.
 pub(crate) struct DeclaredTransformer {
-    pub(crate) index: usize,
     spec: &'static ModelSpec,
     load: TransformerLoader,
     component: &'static str,
 }
 
 impl DeclaredTransformer {
-    pub(crate) fn primary(bindings: &[&executor_api::Binding], fallback_app: &str) -> Option<Self> {
-        bindings.iter().enumerate().find_map(|(index, binding)| {
+    /// Keep every declared main slot. Canvas can switch between full and turbo
+    /// after load, so the second slot must be validated even when it is idle.
+    pub(crate) fn selections(
+        bindings: &[&executor_api::Binding],
+        fallback_app: &str,
+    ) -> BTreeMap<usize, Self> {
+        bindings.iter().enumerate().filter_map(|(index, binding)| {
             let app = if binding.application.is_empty() { fallback_app } else { &binding.application };
             let spec = cozy_model_catalog::find_spec_by_application(app)?;
             let load = transformer_loader(TransformerSource::Package(spec))?;
             let (function, name) = binding.model_binding_path.rsplit_once(".models.")?;
             let entry = spec.entrypoint(function)?;
-            let slot = entry.slots.unwrap_or(spec.slots).iter().find(|s| s.name == name)?;
-            if slot.kind != cozy_plugin_spec::SlotKind::Checkpoint || slot.weights {
-                return None;
-            }
-            // The package declares the primary role. An explicit component subset is a
-            // constraint on that role, never a reason to fall back to inspecting other code.
-            let component = if slot.components.contains(&"transformer")
-                || (slot.components.is_empty() && slot.component_use.iter()
-                    .any(|(_, names)| names.contains(&"transformer")))
-            {
-                "transformer"
-            } else if slot.components == ["model"] {
-                "model"
+            let direct = entry.slots.unwrap_or(spec.slots).iter().find(|s| s.name == name);
+            let component = if let Some(slot) = direct {
+                slot.primary_transformer_component()?
             } else {
-                return None;
+                // Engine can promote a same-package child slot onto the parent.
+                // Accept only a role shared by all matching declarations.
+                let mut promoted = entry.calls.iter()
+                    .filter(|call| spec.matches_id(call.package))
+                    .flat_map(|call| call.models)
+                    .filter(|slot| slot.name == name);
+                let first = promoted.next()?;
+                let component = first.primary_transformer_component()?;
+                if !promoted.all(|slot| slot.class == first.class
+                    && slot.primary_transformer_component() == Some(component)) {
+                    return None;
+                }
+                component
             };
-            Some(Self { index, spec, load, component })
-        })
+            Some((index, Self { spec, load, component }))
+        }).collect()
+    }
+
+    /// The primary layout is resolved by the caller for admission. Validate
+    /// all additional denoisers here without retaining a second layout.
+    pub(crate) fn bind(
+        &self,
+        header: &Header,
+        components: &[String],
+        have_primary: bool,
+    ) -> Result<Option<ResolvedCheckpoint>> {
+        let resolved = self.resolve(header, components)?;
+        if have_primary {
+            let arch = resolved.as_dit().ok_or_else(|| Error::Weights(
+                format!("{} requires a transformer", self.spec.id)
+            ))?;
+            strassen::weights::CheckpointResolver::resolve(header, arch)?;
+            Ok(None)
+        } else {
+            Ok(Some(resolved))
+        }
     }
 
     pub(crate) fn resolve(&self, header: &Header, components: &[String]) -> Result<ResolvedCheckpoint> {
@@ -4509,9 +4535,10 @@ mod tests {
                 };
                 let mut companion = binding.clone();
                 companion.model_binding_path = format!("{}.models.turbo_lora", call.name);
-                assert!(DeclaredTransformer::primary(&[&companion], "").is_none());
-                let direct = DeclaredTransformer::primary(&[&companion, &binding], "").unwrap();
-                assert_eq!(direct.index, 1);
+                assert!(DeclaredTransformer::selections(&[&companion], "").is_empty());
+                let selections = DeclaredTransformer::selections(&[&companion, &binding], "");
+                assert_eq!(selections.len(), 1);
+                let direct = &selections[&1];
                 let mut components = header.components().to_vec();
                 let first = &mut components[0];
                 first.class = if expected_family == "moss-image" {
