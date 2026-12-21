@@ -18,6 +18,7 @@ use cozy_eval::metrics::similarity::{
 use cozy_eval::metrics::ssim::{
     CopyPasteConfig, CopyPasteReport, compute_copy_paste_report, compute_image_signal_stats,
 };
+use cozy_eval::metrics::video::motion::MotionCheck;
 use cozy_eval::metrics::video::{
     DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
     evaluate_video_file, paired_video_psnr, save_filmstrip_png,
@@ -515,6 +516,7 @@ impl ScoreArgs {
                     category: item.category.clone(),
                     is_human: item.is_human,
                     expect_audio: item.expect_audio,
+                    motion: item.required_motion.map(MotionCheck::unavailable),
                     expect_scene_change: item.expect_scene_change,
                     status: if media_present {
                         "ok".to_owned()
@@ -570,6 +572,9 @@ impl ScoreArgs {
                     if is_video_track {
                         match evaluate_video_file(&out_mp4, &video_cfg) {
                             Ok(Some((mut vmetrics, keyframes))) => {
+                                if let Some(direction) = item.required_motion {
+                                    row.motion = Some(MotionCheck::measure(direction, &keyframes)?);
+                                }
                                 if let Some(first) = keyframes.first() {
                                     row.signal = Some(compute_image_signal_stats(first)?);
                                 }
@@ -888,6 +893,22 @@ impl ScoreArgs {
             protocol.dinov2_backend = dinov2.backend_label().to_owned();
         }
         protocol.metric_impls = registry.impl_versions();
+        let required_motion: BTreeMap<_, _> = filtered
+            .iter()
+            .filter_map(|item| Some((&item.id, item.required_motion?)))
+            .collect();
+        if !required_motion.is_empty() {
+            let settings = (
+                required_motion,
+                video_cfg.keyframe_count,
+                video_cfg.max_frame_side,
+            );
+            let digest = Sha256::digest(serde_json::to_vec(&settings)?);
+            protocol.metric_impls.insert(
+                "required_motion".into(),
+                format!("corner-tracks@1/{}", hex::encode(digest)),
+            );
+        }
         protocol.metric_impls.insert("edit_copy".into(), "exact-rgb-or-judge@1".into());
         protocol.metric_impls.insert("ocr_exact".into(), "disjoint-spans@1".into());
         if dinov2_scorer.is_some() {

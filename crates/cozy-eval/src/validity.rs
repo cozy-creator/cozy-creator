@@ -13,6 +13,7 @@ use crate::metrics::face_id::{FaceIdScore, FaceIdStatus};
 use crate::metrics::similarity::PairwiseDiversityReport;
 use crate::metrics::ssim::{CopyPasteReport, ImageSignalStats};
 use crate::metrics::video::VideoQualityMetrics;
+use crate::metrics::video::motion::{MotionCheck, Observation};
 use crate::metrics::vlm_judge::VieScore;
 use crate::protocols::{DpgItemResult, GenEvalItemResult, OcrItemResult};
 use crate::{EvalError, Result};
@@ -218,6 +219,10 @@ pub enum FailureFlag {
     AudioEvidenceUnavailable,
     /// Audio could not be inspected or yielded no usable measurements.
     AudioInspectionError,
+    /// Measured movement is opposite, perpendicular or stationary.
+    WrongMotionDirection,
+    /// Required direction could not be established.
+    MotionEvidenceUnavailable,
     /// VLM judge failed or returned an unparseable response for this item.
     JudgeError,
     /// Population outputs collapsed into near-identical structure/color across prompts.
@@ -239,6 +244,8 @@ pub struct ItemEvalScore {
     pub expect_scene_change: bool,
     #[serde(default)]
     pub expect_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion: Option<MotionCheck>,
     /// `"ok"`, `"missing"`, `"failed"`, `"timeout"`, etc.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,6 +316,17 @@ impl ItemEvalScore {
         };
         if is_degenerate {
             flags.insert(FailureFlag::DegenerateOutput);
+        }
+        if let Some(check) = &self.motion {
+            match check.observation {
+                Observation::Measured { observed } if observed == check.required => {}
+                Observation::Measured { .. } | Observation::Stationary => {
+                    flags.insert(FailureFlag::WrongMotionDirection);
+                }
+                _ => {
+                    flags.insert(FailureFlag::MotionEvidenceUnavailable);
+                }
+            }
         }
         if self.expect_audio && self.track == EvalTrack::VideoGeneration {
             if matches!(self.status.as_str(), "video_uninspectable" | "decode_error") {
@@ -1176,7 +1194,21 @@ pub fn evaluate_gate(
             ));
         }
 
-        if agg.pass_rate < thresholds.min_pass_rate {
+        let unknown = agg
+            .flag_counts
+            .get(&FailureFlag::MotionEvidenceUnavailable)
+            .copied()
+            .unwrap_or(0);
+        if unknown > 0 {
+            any_indeterminate = true;
+            reasons.push(format!(
+                "{model}: insufficient motion evidence on {unknown} video item(s)"
+            ));
+        }
+        // Abstentions cannot earn a pass or, on their own, a measured failure.
+        let only_abstentions =
+            unknown > 0 && agg.flag_counts.len() == 1 && agg.passed + unknown == agg.total;
+        if agg.pass_rate < thresholds.min_pass_rate && !only_abstentions {
             any_fail = true;
             reasons.push(format!(
                 "{model}: pass rate {:.3} < min {:.3}",
@@ -1185,7 +1217,14 @@ pub fn evaluate_gate(
         }
 
         for (kind, reason) in [
-            (FailureFlag::MissingRequiredAudio, "no required audio stream"),
+            (
+                FailureFlag::WrongMotionDirection,
+                "required movement absent or in the wrong direction",
+            ),
+            (
+                FailureFlag::MissingRequiredAudio,
+                "no required audio stream",
+            ),
             (
                 FailureFlag::SilentRequiredAudio,
                 "entire required audio stream silent",

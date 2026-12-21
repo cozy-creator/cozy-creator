@@ -453,6 +453,41 @@ pub fn render_markdown_scorecard(report: &EvalReport) -> String {
         render_protocol_sections(protos, &models_sorted, &mut lines);
     }
 
+    let mut motion = report
+        .items
+        .iter()
+        .filter_map(|row| Some((row, row.motion.as_ref()?)))
+        .peekable();
+    if motion.peek().is_some() {
+        use crate::metrics::video::motion::Observation;
+        lines.push(String::new());
+        lines.push("## Motion direction".into());
+        lines.push(String::new());
+        lines.push("Image-plane motion across sampled keyframes. Camera and subject movement can both contribute.".into());
+        lines.push(String::new());
+        lines.push("| Model | Item | Required | Observed | Intervals with tracks |".into());
+        lines.push("|---|---|---|---|---:|".into());
+        for (row, check) in motion {
+            let observed = match check.observation {
+                Observation::Measured { observed } => format!("{observed:?}"),
+                Observation::Stationary => "Stationary".into(),
+                Observation::InsufficientFrames => "Too few frames".into(),
+                Observation::InsufficientTracks => "Too few reliable matches".into(),
+                Observation::ConflictingMotion => "Conflicting or diagonal movement".into(),
+                Observation::Unavailable => "Unavailable".into(),
+            };
+            lines.push(format!(
+                "| {} | {} | {:?} | {} | {}/{} |",
+                md_cell(&row.model),
+                md_cell(&row.item_id),
+                check.required,
+                observed,
+                check.tracked_intervals(),
+                check.intervals.len()
+            ));
+        }
+    }
+
     let cp_rows: Vec<&ItemEvalScore> = report
         .items
         .iter()

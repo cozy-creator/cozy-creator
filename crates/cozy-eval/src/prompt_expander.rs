@@ -1186,6 +1186,7 @@ impl PromptExpanderItem {
             aspect_ratio: self.aspect_ratio.clone(),
             duration_s: self.duration_s,
             expect_audio: self.expect_audio,
+            required_motion: None,
             audio_prompt: None,
             seed: Some(self.seed),
             is_human: self.is_human,

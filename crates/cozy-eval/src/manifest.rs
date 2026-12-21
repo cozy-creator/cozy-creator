@@ -391,6 +391,16 @@ impl GenEvalConstraint {
     }
 }
 
+/// Dominant translation in the image plane of a single-motion video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotionDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
 /// Single curated evaluation item inside a [`BenchmarkSuite`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvalItem {
@@ -427,6 +437,9 @@ pub struct EvalItem {
     /// Whether this video item expects synchronized audio output (AV benchmark items).
     #[serde(default, skip_serializing_if = "is_false")]
     pub expect_audio: bool,
+    /// Opt-in cardinal motion requirement. Camera and subject are not disambiguated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_motion: Option<MotionDirection>,
     /// Optional separate soundscape/audio prompt cue (folded into single-field `prompt` as `overall_soundscape:` for MiniMax-H3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_prompt: Option<String>,
@@ -738,6 +751,12 @@ impl BenchmarkSuite {
             crate::runner::validate_target_label(&item.id).map_err(|e| {
                 EvalError::Manifest(format!("invalid item id `{}`: {e}", item.id))
             })?;
+            if item.required_motion.is_some() && item.track != EvalTrack::VideoGeneration {
+                return Err(EvalError::Manifest(format!(
+                    "item {} declares required_motion outside the video track",
+                    item.id
+                )));
+            }
             if !seen.insert(item.id.as_str()) {
                 return Err(EvalError::Manifest(format!(
                     "duplicate item id `{}` in suite `{}`",

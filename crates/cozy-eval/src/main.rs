@@ -228,6 +228,7 @@ mod tests {
             aspect_ratio: Some("1:1".to_owned()),
             duration_s: None,
             expect_audio: false,
+            required_motion: None,
             audio_prompt: None,
             seed: Some(42),
             is_human: false,

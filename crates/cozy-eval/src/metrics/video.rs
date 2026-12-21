@@ -12,6 +12,8 @@
 //! - Renders horizontal N-frame filmstrip images ([`render_filmstrip`]) consumed by both contact
 //!   sheets (`sheet.rs`) and VIEScore VLM judging (`vlm_judge.rs`).
 
+pub mod motion;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{ErrorKind, Read};

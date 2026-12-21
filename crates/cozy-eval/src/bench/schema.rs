@@ -489,6 +489,7 @@ impl PromptCase {
             aspect_ratio: self.aspect_ratio.clone(),
             duration_s: self.duration_s.map(|d| d.round().max(0.0) as u32),
             expect_audio: self.expect_audio,
+            required_motion: None,
             audio_prompt: None,
             seed: Some(self.seed),
             is_human: self.is_human,
