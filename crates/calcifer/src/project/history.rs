@@ -573,15 +573,25 @@ pub(super) fn committed(folder: &Folder, entries: Option<Vec<Entry>>) {
     tell(folder, &book);
 }
 
-/// Whether the project's history already contains an entry tagged with `edit_tag`
-/// (whether standing or undone).
-pub(super) fn has_edit_tag(folder: &Folder, edit_tag: &str) -> bool {
-    book(folder)
-        .entries
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+/// Whether the latest history entry tagged with `edit_tag` is currently undone and has not
+/// been superseded by any newer standing edit (so an active Undo stays respected while Redo
+/// remains available, without permanently disabling future project-open migrations).
+pub(super) fn has_active_undone_tag(folder: &Folder, edit_tag: &str) -> bool {
+    let book = book(folder);
+    let entries = book.entries.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(latest) = entries
         .iter()
-        .any(|entry| entry.edits.iter().any(|tag| tag == edit_tag))
+        .rev()
+        .find(|entry| entry.edits.iter().any(|tag| tag == edit_tag))
+    else {
+        return false;
+    };
+    let Some(undone) = &latest.undone else {
+        return false;
+    };
+    !entries
+        .iter()
+        .any(|other| other.undone.is_none() && other.id > latest.id && other.at_ms >= undone.at_ms)
 }
 
 /// Prepares a single undoable history entry for a system-initiated edit (such as a one-shot
