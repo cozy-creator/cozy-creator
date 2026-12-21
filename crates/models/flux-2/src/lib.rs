@@ -33,8 +33,6 @@ use strassen_model::SlotPool;
 use tensorfs::format::Component;
 use tensorfs::store::Checkpoint;
 
-#[cfg(any(feature = "cuda", feature = "metal"))]
-use strassen::adapter::AttentionBackend;
 use strassen::ctx::StepCtx;
 use strassen::graph::BlockGraphSpec;
 use strassen::kernels::{BlockKernelOp, QuantLane};
@@ -2070,17 +2068,6 @@ mod noise_unit_tests {
             max_abs > 2.0,
             "expected Gaussian tails > 2.0 (not bounded to [-0.5, 0.5]), got max_abs={max_abs}"
         );
-    }
-}
-
-#[cfg(any(feature = "cuda", feature = "metal"))]
-pub(crate) fn attn_backend_to_v1(b: runner::AttnBackend) -> AttentionBackend {
-    match b {
-        runner::AttnBackend::Auto => AttentionBackend::Auto,
-        runner::AttnBackend::Cudnn => AttentionBackend::Cudnn,
-        runner::AttnBackend::FlashAttention | runner::AttnBackend::Scalar => {
-            AttentionBackend::FlashAttention
-        }
     }
 }
 
