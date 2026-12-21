@@ -10205,6 +10205,7 @@ if __name__ == "__main__":
         // 1. Live Option B permanent worker settles immediately; standalone live process & dying permanent worker (`alive == false`) still defer!
         let run_settle = |id: &str, birth: &Birth| -> crate::journal::Execution {
             let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 2, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            engine.bind_prepared(&rec.id, rec.invocation, "", crate::journal::CallMemo::default(), None).unwrap();
             let ((done_tx, done_rx), pool_s, b_reg) = (std::sync::mpsc::channel(), Arc::clone(&pool), birth.clone());
             assert!(engine.dispatch_managed(&rec.id, 2, move |eng, rid| {
                 eng.register_managed(&rid, b_reg, Arc::new(|| Ok(())))?;
