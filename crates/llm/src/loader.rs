@@ -6820,10 +6820,11 @@ fn acquire_pageable_buf(st: &mut PrefetchState, nbytes: usize) -> Option<Vec<u8>
     let mut best_idx: Option<(usize, usize)> = None;
     for (i, b) in st.free_bufs.iter().enumerate() {
         let cap = b.capacity();
-        if cap >= nbytes && cap <= max_reuse_cap {
-            if best_idx.is_none_or(|(_, best_cap)| cap < best_cap) {
-                best_idx = Some((i, cap));
-            }
+        if cap >= nbytes
+            && cap <= max_reuse_cap
+            && best_idx.is_none_or(|(_, best_cap)| cap < best_cap)
+        {
+            best_idx = Some((i, cap));
         }
     }
     if let Some((idx, _)) = best_idx {
@@ -13587,7 +13588,7 @@ mod tests {
         let mut expected_bytes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
         for idx in 0..12usize {
-            let len = if idx % 3 == 0 { 65_536 } else { 16_384 };
+            let len: usize = if idx % 3 == 0 { 65_536 } else { 16_384 };
             let payload: Vec<u8> = (0..len)
                 .map(|j| ((idx.wrapping_mul(53) ^ j.wrapping_mul(17) ^ (j >> 5)) & 0xFF) as u8)
                 .collect();
