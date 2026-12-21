@@ -669,7 +669,9 @@ fn hidream_author_warm_cache_oom_stepdown_and_plugin_cancellation() {
         "warm repeat run must move 0 B of pinned weights"
     );
     assert_eq!(pipe.backend_stats().pinned_bytes_uploaded_last_run, 0);
-    assert!(pipe.last_plan_cache_hits() >= 3);
+    // Warm repeat hits content-addressed prefix cache (skipping prefix pass) and reuses the
+    // compiled denoise plan ladder on both steps.
+    assert_eq!(pipe.last_plan_cache_hits(), 2);
 
     // 2. OOM step-down parity: force tier 0 (`FullResident`) OOM via `oom_limit_bytes` and
     //    verify `OomStepDownRunner` steps down to a lower-VRAM tier with bit-identical `x0`!

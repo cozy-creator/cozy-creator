@@ -33,6 +33,7 @@ use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_media::image::{RgbImage, encode_png_rgb};
 use tensorfs::format::{Body, Dtype as CozyDtype, Location};
+use tensorfs::sha256::hex_digest;
 use tensorfs::store::Checkpoint;
 
 use crate::config::{
@@ -57,6 +58,7 @@ use crate::vision::{
 
 const CANCELLED_DURING_H2D_CONTEXT: &str = "hidream_weight_h2d_cancelled";
 const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 24 * 1024 * 1024 * 1024;
+const MAX_CACHED_PREFIX_ENTRIES: usize = 4;
 const EMBED_TOKENS_KEY: &str = "model.language_model.embed_tokens.weight";
 const VISUAL_POS_EMBED_KEY: &str = "model.visual.pos_embed.weight";
 const VISUAL_PATCH_PROJ_WEIGHT_KEY: &str = "model.visual.patch_embed.proj.weight";
@@ -141,7 +143,45 @@ pub struct HiDreamParityTaps {
     pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
 }
 
+/// Content-addressed key authorizing reuse of step-invariant causal prefix K/V across warm runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PrefixCacheKey {
+    prefix_ids: Vec<u32>,
+    positions: [Vec<i64>; 3],
+    image_pad_runs: Vec<(usize, usize)>,
+    vision_digest: String,
+}
+
+impl PrefixCacheKey {
+    fn build(seq: &HiDreamSequence, vision: Option<&VisionOutputBytes>) -> Self {
+        let vision_digest = match vision {
+            None => String::new(),
+            Some(vis) => {
+                let mut buf = Vec::with_capacity(
+                    vis.pooler_bytes.len()
+                        + vis.deepstack_bytes.iter().map(|d| d.len() + 8).sum::<usize>()
+                        + 8,
+                );
+                buf.extend_from_slice(&(vis.pooler_bytes.len() as u64).to_le_bytes());
+                buf.extend_from_slice(&vis.pooler_bytes);
+                for ds in &vis.deepstack_bytes {
+                    buf.extend_from_slice(&(ds.len() as u64).to_le_bytes());
+                    buf.extend_from_slice(ds);
+                }
+                hex_digest(&buf)
+            }
+        };
+        Self {
+            prefix_ids: seq.ids[..seq.prefix_len].to_vec(),
+            positions: seq.positions.clone(),
+            image_pad_runs: seq.image_pad_runs.clone(),
+            vision_digest,
+        }
+    }
+}
+
 /// Cached causal prefix K/V bytes and sliced denoise RoPE bytes for one branch (cond or uncond).
+#[derive(Debug, Clone)]
 struct CachedPrefix {
     prefix_len: usize,
     k_layers: Vec<Vec<u8>>,
@@ -565,6 +605,7 @@ pub struct HiDreamO1Pipeline {
     backend: CudaExecBackend,
     vision_backend: CudaExecBackend,
     plan_cache: BTreeMap<(GraphFingerprint, u64), PlanLadder>,
+    prefix_cache: Vec<(PrefixCacheKey, CachedPrefix)>,
     hw_budget: HardwareBudget,
     yield_gate: Option<Arc<StepYieldGate>>,
     cancel_token: Option<Arc<AtomicBool>>,
@@ -608,6 +649,7 @@ impl HiDreamO1Pipeline {
             backend,
             vision_backend,
             plan_cache: BTreeMap::new(),
+            prefix_cache: Vec::new(),
             hw_budget,
             yield_gate: None,
             cancel_token: None,
@@ -864,6 +906,11 @@ impl HiDreamO1Pipeline {
         vision: Option<&VisionOutputBytes>,
         hw_budget: &HardwareBudget,
     ) -> Result<CachedPrefix> {
+        let cache_key = PrefixCacheKey::build(seq, vision);
+        if let Some(cached) = self.lookup_prefix_cache(&cache_key) {
+            return Ok(cached);
+        }
+
         let cfg = self.config.clone();
         let d = cfg.text.hidden_size;
         let hd = cfg.text.head_dim;
@@ -929,13 +976,15 @@ impl HiDreamO1Pipeline {
             v_layers.push(p_out.outputs[&prefix_graph.outputs[2 * idx + 1]].clone());
         }
 
-        Ok(CachedPrefix {
+        let entry = CachedPrefix {
             prefix_len,
             k_layers,
             v_layers,
             cos_denoise_bytes,
             sin_denoise_bytes,
-        })
+        };
+        self.insert_prefix_cache(cache_key, entry.clone());
+        Ok(entry)
     }
 
     /// Execute end-to-end HiDream-O1 generation (`generate` or `generate_turbo`).
@@ -1276,6 +1325,24 @@ impl HiDreamO1Pipeline {
             warnings: layout.warnings,
             cancelled: false,
         })
+    }
+
+    fn lookup_prefix_cache(&mut self, key: &PrefixCacheKey) -> Option<CachedPrefix> {
+        let pos = self.prefix_cache.iter().position(|(k, _)| k == key)?;
+        let entry = self.prefix_cache.remove(pos);
+        let val = entry.1.clone();
+        self.prefix_cache.push(entry);
+        Some(val)
+    }
+
+    fn insert_prefix_cache(&mut self, key: PrefixCacheKey, val: CachedPrefix) {
+        if let Some(pos) = self.prefix_cache.iter().position(|(k, _)| k == &key) {
+            self.prefix_cache.remove(pos);
+        }
+        if self.prefix_cache.len() >= MAX_CACHED_PREFIX_ENTRIES {
+            self.prefix_cache.remove(0);
+        }
+        self.prefix_cache.push((key, val));
     }
 
     fn get_or_compile_ladder(
