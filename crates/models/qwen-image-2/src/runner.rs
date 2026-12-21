@@ -595,14 +595,6 @@ pub(crate) fn derive_manifest(cfg: &QwenImage2Config) -> AuthorResult<WeightMani
 // Shared Checkpoint + Synthetic + Adapter `WeightResolver` / `WeightByteSource`
 // ============================================================================
 
-/// Adapter stack baked into the weights of the modules a DoRA adapter targets. DoRA rescales
-/// each output row of `W + sBA` to a learned magnitude, which a low-rank side branch cannot
-/// express, so these modules are served whole from `slot`, as the v1 `LoraSet` bake did.
-struct DoraBake {
-    slot: String,
-    loras: Arc<LoraSet>,
-}
-
 /// Shared read-only weight metadata (`WeightResolver`) and byte provider (`WeightByteSource`)
 /// backing `CudaExecBackend` for both live TensorFS checkpoints and deterministic synthetic models.
 pub struct Qwen2WeightStore {
@@ -740,14 +732,7 @@ impl Qwen2WeightStore {
         let mut dora_shapes = Vec::with_capacity(dora_modules.len());
         for &module in &dora_modules {
             let key = format!("{module}.weight");
-            let shape = self
-                .resolve(WeightSlot::DEFAULT, &key)
-                .ok()
-                .and_then(|m| m.shape)
-                .filter(|s| s.len() == 2)
-                .ok_or_else(|| {
-                    QwenImage2Error::Pdd(format!("DoRA target {module:?} has no 2D base weight {key:?}"))
-                })?;
+            let (shape, _) = dense_base_weight(self, &key).map_err(QwenImage2Error::Pdd)?;
             dora_shapes.push((module, key, shape));
         }
         let mut bytes_guard = self.bytes.write().expect("weight bytes lock");
@@ -824,24 +809,14 @@ impl Qwen2WeightStore {
         };
         let fail = |detail: String| ExecError::Backend { context: format!("DoRA bake {slot}:{key}"), detail };
         let module = key.strip_suffix(".weight").ok_or_else(|| fail("not a `.weight` key".into()))?;
-        let shape = self
-            .resolve(WeightSlot::DEFAULT, key)
-            .ok()
-            .and_then(|m| m.shape)
-            .filter(|s| s.len() == 2)
-            .ok_or_else(|| fail("no 2D base weight".into()))?;
-        let (raw, dtype) = match self.bytes.read().expect("bytes lock").get(&(WeightSlot::DEFAULT.to_owned(), key.to_owned())) {
-            Some(raw) => (raw.clone(), DType::Bf16),
+        let (shape, dtype) = dense_base_weight(self, key).map_err(fail)?;
+        let raw = match self.bytes.read().expect("bytes lock").get(&(WeightSlot::DEFAULT.to_owned(), key.to_owned())) {
+            Some(raw) => raw.clone(),
             None => {
                 let ck = self.checkpoint.as_ref().ok_or_else(|| fail("no base weight bytes".into()))?;
                 let actual = self.checkpoint_key_map.get(key).map(String::as_str).unwrap_or(key);
-                let dtype = match ck.tensor("transformer", actual).map_err(|e| fail(e.to_string()))?.dtype {
-                    CozyDtype::F32 => DType::F32,
-                    CozyDtype::F16 => DType::Fp16,
-                    CozyDtype::BF16 => DType::Bf16,
-                    ref other => return Err(fail(format!("unsupported base dtype {other:?}"))),
-                };
-                (ck.read("transformer", actual).map_err(|e| fail(e.to_string()))?, dtype)
+                // A dense tensor's stored bytes: `dense_base_weight` refused every encoded lane.
+                ck.read("transformer", actual).map_err(|e| fail(e.to_string()))?
             }
         };
         let base = decode_f32_slice(&raw, dtype).map_err(|e| fail(e.to_string()))?;
@@ -877,6 +852,35 @@ impl Qwen2WeightStore {
     #[cfg(test)]
     pub(crate) fn arm_cancel_on_block_h2d(&self, block_idx: Option<usize>) {
         *self.cancel_on_block_h2d.write().expect("cancel hook lock") = block_idx;
+    }
+}
+
+/// Adapter stack baked into the weights of the modules a DoRA adapter targets. DoRA rescales
+/// each output row of `W + sBA` to a learned magnitude, which a low-rank side branch cannot
+/// express, so these modules are served whole from `slot`, as the v1 `LoraSet` bake did.
+struct DoraBake {
+    slot: String,
+    loras: Arc<LoraSet>,
+}
+
+/// Shape and dtype of the dense base weight a DoRA bake reads. DoRA's magnitude normalises rows
+/// of `W + sBA`, which needs `W`'s values: a quantized (int8, fp8, nvfp4) weight is refused rather
+/// than decoded, and its plain LoRAs keep running as runtime low-rank branches.
+fn dense_base_weight(store: &Qwen2WeightStore, key: &str) -> std::result::Result<(Vec<usize>, DType), String> {
+    let meta = store.resolve(WeightSlot::DEFAULT, key).map_err(|e| format!("DoRA base weight {key:?}: {e}"))?;
+    let dtype = match meta.encoding {
+        WeightEncoding::Bf16 => DType::Bf16,
+        WeightEncoding::F16 => DType::Fp16,
+        WeightEncoding::F32 => DType::F32,
+        other => {
+            return Err(format!(
+                "a DoRA adapter on quantized weight '{key}' ({other}) is not supported yet; use the bf16 lane"
+            ));
+        }
+    };
+    match meta.shape {
+        Some(shape) if shape.len() == 2 => Ok((shape, dtype)),
+        other => Err(format!("DoRA base weight {key:?} is not 2D: {other:?}")),
     }
 }
 
@@ -2129,6 +2133,108 @@ mod tests {
         assert!(err.to_string().contains("unplanned allocation"), "unexpected: {err}");
     }
 
+    /// DoRA rescales each output row of `W + sBA` to a learned magnitude. The port ran DoRA
+    /// adapters as plain LoRA, so a DoRA run equalled the magnitude-free run. It must instead
+    /// equal a model whose base weight was baked offline by the v1 `LoraSet`.
+    #[test]
+    fn dora_adapter_applies_row_magnitudes_like_an_offline_bake() {
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+
+        let cfg = mini_qwen2_config(2);
+        let engine = Engine::cpu(SmArch::Sm120);
+        let d = cfg.hidden_dim() as usize;
+        let target = "transformer_blocks.0.attn.to_q";
+        let rank = 2usize;
+        let down: Vec<f32> = (0..rank * d).map(|i| (i as f32 * 0.37).sin() * 0.2).collect();
+        let up: Vec<f32> = (0..d * rank).map(|i| (i as f32 * 0.23).cos() * 0.2).collect();
+        let magnitude: Vec<f32> = (0..d).map(|o| 0.5 + (o % 5) as f32).collect();
+        let stack = |mag: Option<Vec<f32>>| {
+            let format = if mag.is_some() { LoraFormat::Dora } else { LoraFormat::StandardLora };
+            let layer = LoraLayerDelta::new(target, d, d, rank, 2.0, down.clone(), up.clone(), mag, format).unwrap();
+            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers("fix", format, 0.8, vec![layer]))
+        };
+        let latents = deterministic_bf16_vec(811, 4 * 8, 0.7);
+        let prompt = deterministic_bf16_vec(812, 6 * 32, 0.25);
+        let run = |pipe: &mut QwenImage2Pipeline| {
+            pipe.denoise(&latents, &prompt, 32, 32, 6, &[1.0, 0.5, 0.0], &mut NoopCallbacks::new()).unwrap().0
+        };
+        let fresh = || QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 31, false).unwrap();
+
+        let dora = stack(Some(magnitude));
+        let lat_dora = run(&mut fresh().with_adapters(dora.clone()).unwrap());
+        let lat_lora = run(&mut fresh().with_adapters(stack(None)).unwrap());
+
+        let mut baked = fresh();
+        {
+            let key = (WeightSlot::DEFAULT.to_owned(), format!("{target}.weight"));
+            let mut bytes = baked.weight_store().bytes.write().unwrap();
+            let base = decode_f32_slice(&bytes[&key], DType::Bf16).unwrap();
+            let w = dora.compose_lora_set().bake_f32_weight(target, &base, d, d).unwrap();
+            bytes.insert(key, encode_f32_slice(&w, DType::Bf16).unwrap());
+        }
+        let lat_baked = run(&mut baked);
+
+        assert_eq!(lat_dora, lat_baked, "DoRA must run as the baked m * (W + sBA) / ||W + sBA||");
+        assert_ne!(lat_dora, lat_lora, "dropping the DoRA magnitudes must change the image");
+    }
+
+    /// On a quantized lane the base weight's bytes are its packed parts, not its values, so a
+    /// DoRA bake cannot read them: DoRA there is refused with a typed error, never decoded or
+    /// dropped. A plain LoRA on the same int8 weight still runs as a runtime low-rank branch.
+    #[test]
+    fn dora_on_a_quantized_weight_is_refused_and_plain_lora_still_runs() {
+        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
+        use tensorfs::format::{Body, ClassRef, Component, Dtype, Encoding, Header, Metadata, Part, Tensor};
+        use tensorfs::store::Store;
+
+        let module = "transformer_blocks.0.attn.to_q";
+        let (n, k) = (256usize, 256usize);
+        let mut chunk = vec![3u8; n * k];
+        chunk.extend((0..n).flat_map(|_| 0.01f32.to_le_bytes()));
+        let part = |role: &str, dtype, shape: Vec<u64>, offset: usize, length: usize| Part {
+            role: role.into(),
+            dtype,
+            shape,
+            chunk: 0,
+            offset: offset as u64,
+            length: length as u64,
+        };
+        let tensor = Tensor {
+            key: format!("{module}.weight"),
+            dtype: Dtype::BF16,
+            shape: vec![n as u64, k as u64],
+            body: Body::Encoded {
+                encoding: Encoding::int8_convrot(256),
+                parts: vec![
+                    part("weight", Dtype::I8, vec![n as u64, k as u64], 0, n * k),
+                    part("scale", Dtype::F32, vec![n as u64], n * k, n * 4),
+                ],
+            },
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::shared(dir.path()).unwrap();
+        let chunks = vec![store.put_bytes(&chunk).unwrap()];
+        let class = ClassRef::new("qwen2", "1", "Dit");
+        let comp = Component { name: "transformer".into(), class, tensors: vec![tensor], ..Default::default() };
+        let header = Header::new(chunks, None, vec![comp], Metadata::new()).unwrap();
+        let header_ref = store.put_bytes(&header.to_cbor().unwrap()).unwrap();
+        let ck = Arc::new(store.checkpoint_by_digest(&header_ref.sha256).unwrap());
+        let (_, lane, weights) = Qwen2WeightStore::from_checkpoint(ck).unwrap();
+        assert_eq!(lane, QuantLane::Int8ConvRot);
+
+        let stack = |mag: Option<Vec<f32>>| {
+            let format = if mag.is_some() { LoraFormat::Dora } else { LoraFormat::StandardLora };
+            let layer = LoraLayerDelta::new(module, k, n, 1, 1.0, vec![0.01; k], vec![0.01; n], mag, format).unwrap();
+            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers("fix", format, 1.0, vec![layer]))
+        };
+        let err = weights.install_adapters(&stack(Some(vec![1.0; n])), 1).unwrap_err();
+        assert!(matches!(err, QwenImage2Error::Pdd(ref m) if m.contains("quantized weight")), "{err}");
+
+        let lora = weights.install_adapters(&stack(None), 2).unwrap();
+        assert!(lora.baked.is_empty());
+        assert_eq!(lora.by_module[module].len(), 1);
+    }
+
     #[test]
     fn fun_acc_pdd_stacked_loras_e2e() {
         let cfg = mini_qwen2_config(2);
@@ -2194,51 +2300,6 @@ mod tests {
             .unwrap();
         assert!(v_pdd.iter().all(|v| v.is_finite()));
         assert_ne!(v_pdd, v_base);
-    }
-
-    /// DoRA rescales each output row of `W + sBA` to a learned magnitude. The port ran DoRA
-    /// adapters as plain LoRA, so a DoRA run equalled the magnitude-free run. It must instead
-    /// equal a model whose base weight was baked offline by the v1 `LoraSet`.
-    #[test]
-    fn dora_adapter_applies_row_magnitudes_like_an_offline_bake() {
-        use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta};
-
-        let cfg = mini_qwen2_config(2);
-        let engine = Engine::cpu(SmArch::Sm120);
-        let d = cfg.hidden_dim() as usize;
-        let target = "transformer_blocks.0.attn.to_q";
-        let rank = 2usize;
-        let down: Vec<f32> = (0..rank * d).map(|i| (i as f32 * 0.37).sin() * 0.2).collect();
-        let up: Vec<f32> = (0..d * rank).map(|i| (i as f32 * 0.23).cos() * 0.2).collect();
-        let magnitude: Vec<f32> = (0..d).map(|o| 0.5 + (o % 5) as f32).collect();
-        let stack = |mag: Option<Vec<f32>>| {
-            let format = if mag.is_some() { LoraFormat::Dora } else { LoraFormat::StandardLora };
-            let layer = LoraLayerDelta::new(target, d, d, rank, 2.0, down.clone(), up.clone(), mag, format).unwrap();
-            Qwen2AdapterStack::empty().with_caller_lora(LoraAdapter::from_layers("fix", format, 0.8, vec![layer]))
-        };
-        let latents = deterministic_bf16_vec(811, 4 * 8, 0.7);
-        let prompt = deterministic_bf16_vec(812, 6 * 32, 0.25);
-        let run = |pipe: &mut QwenImage2Pipeline| {
-            pipe.denoise(&latents, &prompt, 32, 32, 6, &[1.0, 0.5, 0.0], &mut NoopCallbacks::new()).unwrap().0
-        };
-        let fresh = || QwenImage2Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), QuantLane::Bf16, 31, false).unwrap();
-
-        let dora = stack(Some(magnitude));
-        let lat_dora = run(&mut fresh().with_adapters(dora.clone()).unwrap());
-        let lat_lora = run(&mut fresh().with_adapters(stack(None)).unwrap());
-
-        let mut baked = fresh();
-        {
-            let key = (WeightSlot::DEFAULT.to_owned(), format!("{target}.weight"));
-            let mut bytes = baked.weight_store().bytes.write().unwrap();
-            let base = decode_f32_slice(&bytes[&key], DType::Bf16).unwrap();
-            let w = dora.compose_lora_set().bake_f32_weight(target, &base, d, d).unwrap();
-            bytes.insert(key, encode_f32_slice(&w, DType::Bf16).unwrap());
-        }
-        let lat_baked = run(&mut baked);
-
-        assert_eq!(lat_dora, lat_baked, "DoRA must run as the baked m * (W + sBA) / ||W + sBA||");
-        assert_ne!(lat_dora, lat_lora, "dropping the DoRA magnitudes must change the image");
     }
 
     #[test]
