@@ -1607,7 +1607,8 @@ impl GpuMemoryManager {
     }
 
     /// Compute live weight budget available for automatic `LoopPlan` prefix partitioning:
-    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_or_prefix_weights`.
+    /// `usable_capacity_bytes - scratch - persistent - other_resident_high_weights`. Other
+    /// constructions' prefixes are idle cache that yields to this phase, so are not subtracted.
     pub(crate) fn auto_prefix_weight_budget_for(&self, phase_regions: &[Arc<WeightRegion>]) -> usize {
         let phase_ids: HashSet<RegionId> = phase_regions.iter().map(|r| r.id()).collect();
         let other_protected_bytes: usize = {
@@ -1615,11 +1616,7 @@ impl GpuMemoryManager {
             st.regions
                 .values()
                 .filter_map(Weak::upgrade)
-                .filter(|r| {
-                    !phase_ids.contains(&r.id())
-                        && r.holds_contents()
-                        && (r.is_high() || r.pin_class() == PinClass::LoopPrefix)
-                })
+                .filter(|r| !phase_ids.contains(&r.id()) && r.holds_contents() && r.is_high())
                 .map(|r| r.rounded_bytes())
                 .fold(0usize, usize::saturating_add)
         };
@@ -3196,6 +3193,8 @@ impl GpuMemoryManager {
     ///      last-resort emergency!). Cross-model switches and explicit `reclaim()` evict other
     ///      groups' `LoopPrefix` back-to-front (highest `loop_index` first so `0, 1, 2...` stay
     ///      resident longest).
+    /// - Classes rank only for the live working set: regions in the active plan's phase or in the
+    ///   requestor's loop group. Every other region ranks as `Evictable` (idle cache).
     fn pick_next_weight_victim(
         &self,
         skipped: &BTreeSet<u64>,
@@ -3281,8 +3280,26 @@ impl GpuMemoryManager {
                 continue;
             }
             let high = reg.is_high();
+            let in_plan = plan_info.as_ref().is_some_and(|(plan, phase_idx, _)| {
+                plan.position_of(*phase_idx, reg.id()).is_some()
+            });
+            let same_group = requestor.is_some_and(|req| {
+                let same_explicit_group = req.loop_group_id.is_some()
+                    && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
+                let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
+                    && req.loop_group_id.is_none()
+                    && loop_order.is_none();
+                same_explicit_group || manual_tail_vs_prefix
+            });
+            // Idle or queued constructions keep their blocks resident, but as reclaimable cache:
+            // only the live working set (active plan, or the requestor's loop) ranks by class.
+            let class = if in_plan || same_group {
+                pin_class
+            } else {
+                PinClass::Evictable
+            };
 
-            match pin_class {
+            match class {
                 PinClass::StreamTail => {
                     let dist_opt = plan_info
                         .as_ref()
@@ -3310,14 +3327,6 @@ impl GpuMemoryManager {
                     }
                 }
                 PinClass::LoopPrefix => {
-                    let same_group = requestor.is_some_and(|req| {
-                        let same_explicit_group = req.loop_group_id.is_some()
-                            && loop_order.is_some_and(|o| Some(o.group_id) == req.loop_group_id);
-                        let manual_tail_vs_prefix = req.pin_class == PinClass::StreamTail
-                            && req.loop_group_id.is_none()
-                            && loop_order.is_none();
-                        same_explicit_group || manual_tail_vs_prefix
-                    });
                     if same_group && !allow_same_group_prefix {
                         continue;
                     }

@@ -3604,80 +3604,120 @@ fn single_contiguous_vmm_handle_per_region_and_peer_abort_recovery() {
     }
 }
 
+fn mock_loop_blocks(
+    mgr: &Arc<GpuMemoryManager>,
+    count: usize,
+) -> (
+    Vec<Arc<MockWeightSource>>,
+    Vec<Arc<crate::weights::WeightRegion>>,
+) {
+    let sources: Vec<Arc<MockWeightSource>> = (0..count)
+        .map(|i| Arc::new(MockWeightSource::new(i as u8)))
+        .collect();
+    let regions = sources
+        .iter()
+        .map(|src| mgr.weight_region(2 * MIB, src.clone(), None, None).unwrap())
+        .collect();
+    (sources, regions)
+}
+
+fn run_loop_steps(blocks: &[Arc<crate::weights::WeightRegion>], steps: usize) {
+    for _ in 0..steps {
+        for reg in blocks {
+            #[allow(unsafe_code)]
+            drop(unsafe { reg.use_on(1) }.unwrap());
+        }
+    }
+}
+
 #[test]
-fn request_cancel_or_end_preserves_loop_prefix_cache_for_next_request() {
-    // Owner decision (2026-12-21, tracker `2eb14e403`):
-    // "model cache is an independent consideration from the request itself. The runtime (engine)
-    // is in charge of managing its memory, and cancelling a request or ending a request doesn't
-    // necessarily evict anything it happened to be using, because another request may re-use it"
-    let block_bytes = 2 * MIB;
-    let backend = Arc::new(MockBackend::new(0, 32 * MIB, 0));
+fn idle_construction_cache_stays_resident_until_running_construction_needs_room() {
+    // Owner decision (2026-12-21): "model cache is an independent consideration from the request
+    // itself. The runtime (engine) is in charge of managing its memory, and cancelling a request
+    // or ending a request doesn't necessarily evict anything it happened to be using, because
+    // anotehr request may re-use it"
+    let backend = Arc::new(MockBackend::new(0, 80 * MIB, 0));
     let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
 
-    let mut sources = Vec::with_capacity(8);
-    let mut regions = Vec::with_capacity(8);
-    for i in 0..8usize {
-        let src = Arc::new(MockWeightSource::new(i as u8));
-        let reg = mgr
-            .weight_region(block_bytes, src.clone(), Some("cached-model"), None)
-            .unwrap();
-        sources.push(src);
-        regions.push(reg);
-    }
-    let ids: Vec<RegionId> = regions.iter().map(|r| r.id()).collect();
-    let summary = mgr.pin_loop_prefix(&ids, 16 * MIB);
-    assert!(summary.full_resident);
-
-    // Request A borrows blocks 0..8 (and simulates cancelling midway after block 4 by dropping
-    // its active pins & fencing stream 10 without evicting cached weight regions).
-    {
-        let mut active_pins = Vec::new();
-        for reg in &regions[..5] {
-            #[allow(unsafe_code)]
-            active_pins.push(unsafe { reg.use_on(10) }.unwrap());
-        }
-        // Request A cancels mid-flight: releases active pins on stream 10 (only borrow refcount!).
-        for pin in active_pins {
-            #[allow(unsafe_code)]
-            let _ = unsafe { pin.into_fenced_region(&[10]) };
-        }
-    }
-
-    // All 5 loaded LoopPrefix weights stay warm in VRAM cache (`0` bytes evicted!).
-    assert_eq!(mgr.stats().evictions, 0);
-    assert_eq!(mgr.stats().weight_resident_bytes, 5 * block_bytes);
-    for reg in &regions[..5] {
-        assert_eq!(reg.state(), RegionState::Mapped);
-        assert!(reg.holds_contents());
-        assert_eq!(backend.unmap_count(reg.ptr()), 0);
-    }
-
-    // Request B runs the full 8-block model on stream 20:
-    // - Blocks 0..5 are reused directly from VRAM cache with 0 fills / 0 bytes moved!
-    // - Only cold blocks 5..8 are filled!
-    let fills_before_b = mgr.stats().fills;
-    let filled_bytes_before_b = mgr.stats().filled_bytes;
-    let warm_hits_before_b = mgr.stats().warm_reuse_hits;
-    for reg in &regions {
-        #[allow(unsafe_code)]
-        let pin = unsafe { reg.use_on(20) }.unwrap();
-        #[allow(unsafe_code)]
-        let _ = unsafe { pin.into_fenced_region(&[20]) };
-    }
-    assert_eq!(mgr.stats().fills - fills_before_b, 3);
-    assert_eq!(
-        mgr.stats().filled_bytes - filled_bytes_before_b,
-        (3 * block_bytes) as u64
+    // Construction A pins all 30 blocks, runs a request, then goes idle.
+    let (_, a) = mock_loop_blocks(&mgr, 30);
+    let a_ids: Vec<RegionId> = a.iter().map(|r| r.id()).collect();
+    assert!(
+        mgr.pin_loop_prefix_with_stream_slots(&a_ids, 80 * MIB, 2)
+            .full_resident
     );
-    assert_eq!(mgr.stats().warm_reuse_hits - warm_hits_before_b, 5);
-    for (idx, src) in sources[..5].iter().enumerate() {
+    let plan_a =
+        LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), a.clone())]).unwrap();
+    plan_a.activate("denoise").unwrap();
+    run_loop_steps(&a, 2);
+    plan_a.deactivate().unwrap();
+    assert_eq!(mgr.stats().evictions, 0);
+    assert!(
+        a.iter().all(|r| r.holds_contents()),
+        "ending a request evicts nothing"
+    );
+
+    // Construction B needs 40 MiB with 20 MiB free: A's idle cache yields, and B never evicts
+    // its own blocks. On the old ranking B sized its prefix around A's cache and streamed.
+    let (b_sources, b) = mock_loop_blocks(&mgr, 20);
+    let plan_b =
+        LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), b.clone())]).unwrap();
+    plan_b.activate("denoise").unwrap();
+    run_loop_steps(&b, 3);
+    for (idx, (src, reg)) in b_sources.iter().zip(&b).enumerate() {
         assert_eq!(
             src.fill_count.load(Ordering::Relaxed),
             1,
-            "Request B must reuse cancelled Request A's cached LoopPrefix block {idx} with 0 fills"
+            "B block {idx} refilled"
+        );
+        assert_eq!(backend.unmap_count(reg.ptr()), 0, "B block {idx} evicted");
+    }
+    assert_eq!(
+        mgr.stats().evictions,
+        10,
+        "only the room B needed comes from A"
+    );
+    assert_eq!(a.iter().filter(|r| r.holds_contents()).count(), 20);
+}
+
+#[test]
+fn queued_construction_preupload_yields_to_running_loop_plan() {
+    let backend = Arc::new(MockBackend::new(0, 80 * MIB, 0));
+    let mgr = GpuMemoryManager::with_backend_and_reserve(backend.clone(), 0);
+
+    // A queued construction, pinned for an earlier request, pre-uploads 10 blocks into free VRAM.
+    let (_, queued) = mock_loop_blocks(&mgr, 10);
+    let queued_ids: Vec<RegionId> = queued.iter().map(|r| r.id()).collect();
+    assert!(mgr.pin_loop_prefix(&queued_ids, 80 * MIB).full_resident);
+    for reg in &queued {
+        assert!(reg.preupload_if_free(0).unwrap());
+    }
+
+    // The running construction sizes its prefix against the device, not around the queued
+    // cache (the old budget subtracted it, leaving a 29-block prefix), and evicts the queued
+    // blocks before any of its own.
+    let (sources, running) = mock_loop_blocks(&mgr, 50);
+    let plan =
+        LoopPlan::new_on_manager(Arc::clone(&mgr), vec![("denoise".into(), running.clone())])
+            .unwrap();
+    plan.activate("denoise").unwrap();
+    let prefix = running
+        .iter()
+        .take_while(|r| r.pin_class() == crate::regime::PinClass::LoopPrefix)
+        .count();
+    assert!(prefix >= 38, "prefix sized around idle cache: {prefix}");
+    run_loop_steps(&running, 3);
+    assert!(
+        queued.iter().all(|r| !r.holds_contents()),
+        "queued cache yields first"
+    );
+    for (idx, src) in sources[..prefix].iter().enumerate() {
+        assert_eq!(
+            src.fill_count.load(Ordering::Relaxed),
+            1,
+            "prefix block {idx} refilled"
         );
     }
-    assert_eq!(mgr.stats().evictions, 0);
 }
 
 #[test]

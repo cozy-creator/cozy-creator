@@ -3739,9 +3739,8 @@ pub mod varena_bind {
     /// Owner decision 2026-12-21):
     /// 1. Binds content-addressed `varena::Region`s using fast metadata SHA-256 keying (zero
     ///    bulk payload disk read during binding for `DirectChunkPlan` regions!).
-    /// 2. Partitions the bound sequence via `device.pin_loop_prefix` against
-    ///    `free_bytes - vram_margin_bytes` so ONLY `LoopPrefix` / `FullResident` blocks that fit
-    ///    in VRAM are uploaded (never thrashing `StreamTail`!).
+    /// 2. Uploads regions in block order into free VRAM only, leaving them unclassified: a queued
+    ///    construction is reclaimable cache that yields to the running one under pressure.
     /// 3. Streams every region through `VarenaUploadContext`'s pre-allocated ping-pong pinned
     ///    staging ring + [`super::PageableBouncePool`] parallel `pread` onto a dedicated
     ///    low-priority `CU_STREAM_NON_BLOCKING` copy stream without blocking Model A's GPU stream.
@@ -3789,23 +3788,14 @@ pub mod varena_bind {
             }
         }
 
-        // Phase 2: pin the maximum prefix that fits in `free_bytes - vram_margin_bytes` so
-        // background pre-upload only fills blocks that will stay resident (`LoopPrefix`).
-        let ids: Vec<varena::RegionId> = bound_regions.iter().map(|r| r.id()).collect();
-        let prefix_budget = device.free_bytes().saturating_sub(vram_margin_bytes);
-        let pin_summary = device.pin_loop_prefix(&ids, prefix_budget);
-        let upload_count = if pin_summary.full_resident {
-            bound_regions.len()
-        } else {
-            pin_summary.pinned_count
-        };
-
-        let mut regions = Vec::with_capacity(upload_count);
+        // Phase 2: upload in block order until free VRAM runs out (`preupload_if_free` never
+        // evicts and never classifies, so the running construction keeps priority).
+        let mut regions = Vec::with_capacity(bound_regions.len());
         let mut uploaded_regions = 0usize;
         let mut deduplicated_regions = 0usize;
-        let mut completed = pin_summary.full_resident;
+        let mut completed = true;
 
-        for region in bound_regions.into_iter().take(upload_count) {
+        for region in bound_regions {
             if cancel.load(Ordering::Acquire) || device.is_any_stream_capturing_or_pending() {
                 completed = false;
                 break;
