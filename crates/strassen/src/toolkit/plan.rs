@@ -2587,9 +2587,9 @@ mod tests {
     #[test]
     fn vendor_plan_tag_parser_covers_sdpa_conv2d_conv3d_and_fails_closed() {
         assert_eq!(parse_vendor_plan_tag("sdpa:b=1,sq=4096,sk=4096,hq=24,hkv=8,d=128,causal=1,dtype=bf16").unwrap(),
-            ParsedVendorPlanTag::Sdpa { b: 1, sq: 4096, sk: 4096, hq: 24, hkv: 8, d: 128, causal: true, dtype: DType::Bf16 });
+            ParsedVendorPlanTag::Sdpa { b: 1, sq: 4096, sk: 4096, hq: 24, hkv: 8, d: 128, causal: true, has_bias: false, dtype: DType::Bf16, backend: AttentionBackend::Auto, arch: None });
         assert_eq!(parse_vendor_plan_tag("sdpa:b=1,sq=16,sk=16,hq=8,hkv=8,d=128,causal=0,dtype=f32").unwrap(),
-            ParsedVendorPlanTag::Sdpa { b: 1, sq: 16, sk: 16, hq: 8, hkv: 8, d: 128, causal: false, dtype: DType::F32 });
+            ParsedVendorPlanTag::Sdpa { b: 1, sq: 16, sk: 16, hq: 8, hkv: 8, d: 128, causal: false, has_bias: false, dtype: DType::F32, backend: AttentionBackend::Auto, arch: None });
         assert_eq!(parse_vendor_plan_tag("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nhwc,dtype=fp16").unwrap(),
             ParsedVendorPlanTag::Conv2d { n: 1, ci: 16, hi: 32, wi: 32, co: 32, kh: 3, kw: 3, sh: 1, sw: 1, ph: 1, pw: 1, dh: 1, dw: 1, groups: 1, is_nhwc: true, dtype: DType::Fp16 });
         assert_eq!(parse_vendor_plan_tag("conv2d:n=1,ci=180,hi=64,wi=64,co=180,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=180,layout=nchw,dtype=f32").unwrap(),
