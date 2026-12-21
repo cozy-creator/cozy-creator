@@ -1,6 +1,6 @@
 # Cozy Creator — Strassen v1 Architecture & Engineering Design
 
-> **Living Architectural Authority (`rc/0.30.0` @ `dc790bbca6b4`, `kernel-blobs-d6d00c633387`)**
+> **Living Architectural Authority (`rc/0.30.0` @ `5cb2ca57bb`, `kernel-blobs-d6d00c633387`)**
 >
 > **Owner Decisions (2026-12-18):**
 > - **Strassen v1 Greenfield Hardcut (`xs-273`, `cr-402`–`cr-410`):** Zero legacy `ModelApp`/`AppRegistry`/`ModelFamily`/`dispatch.rs`, zero hand-maintained `crates/api/builtins/*.json`, digest-pinned `KERNEL_PINS` on immutable Sigstore-attested `kernel-blobs-<hash12>` (zero separate `strassen-*` channels), and zero Python inference or CI harnesses.
@@ -637,11 +637,11 @@ Every journey executes the **real installed `cozy` binary**, live Calcifer/Engin
 
 **Benchmark Ledger & `cozy-eval`:** `journeys.yaml` snapshots `cozy-creator/tracker:benchmarks/<SKU>/<YYYY-MM>.jsonl` (historical baseline templates and seeds are archived in [`docs/benchmarks/`](benchmarks/) alongside [`BENCHMARKS.md`](../BENCHMARKS.md)), runs `cozy-journeys bench-judge` (10% warm-latency regression ceiling), and appends verified rows. Dataset-backed VLM/CLIP/DINOv2/SSIM quality suites and head-to-head Cozy vs ComfyUI (8-bit vs 8-bit) benchmarks live in [`crates/cozy-eval`](../crates/cozy-eval/).
 
-### 8.3 Measured Verification & Benchmark Table (`rc/0.30.0` @ `dc790bbca6b4`, `kernel-blobs-d6d00c633387`)
+### 8.3 Measured Verification & Benchmark Table (`rc/0.30.0` @ `dc790bbca6b4`..`5cb2ca57bb`, `kernel-blobs-d6d00c633387`)
 
-Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc-0.30.0/dc790bbca6b4fbefa9b68a2d7051f64fa8dfe6d5/` (all 7/7 D5 CI shards green in run `50796687119`: `3,368 passed, 0 failed`; CPU journeys `50796687158` green; all 20/20 cross-platform kernel blobs in `kernel-blobs-d6d00c633387` with `64/64` `flash_attention` instantiations `0 bytes spill`; RC binary `cozy-0.30.0-rc.55+gdc790bbc-linux-x86_64`, `dev: true`).
+Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc-0.30.0/dc790bbca6b4fbefa9b68a2d7051f64fa8dfe6d5/` (commit `4adaea98`, 331 files + `SHA256SUMS`): all 7/7 D5 CI shards green (`50796687119` @ `dc790bbc`: `3,368 passed, 0 failed`; `50818721690` @ `da4e8150`; `50828126772` @ `5cb2ca57`), CPU journeys green (`50796687158`, `50828126943`), all 20/20 cross-platform kernel blobs in `kernel-blobs-d6d00c633387` (`64/64` `flash_attention` instantiations `0 bytes spill`, bundled CUDA 13.2 NVRTC), and attested RC binaries (`0.30.0-rc.55+gdc790bbc`, `0.30.0-rc.56+gda4e8150`, `0.30.0-rc.57+g5cb2ca57`; uploaded via `--engine` -> `dev: true`).
 
-#### A. Unified-SHA `dc790bbc` Single-GPU RTX 5090 (`sm_120`, `porco`, `sidecar_sha256 = 940d84b7...`)
+#### A. Unified-SHA `dc790bbc`..`5cb2ca57` Single-GPU RTX 5090 (`sm_120`, `porco`/`junna`, `sidecar_sha256 = 940d84b7...`)
 
 | Workload / Verification Cell | Measured Runtime / Peak | Real-GPU Verification Proof |
 |---|---|---|
@@ -651,7 +651,8 @@ Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc
 | `minimax-h3` 15 s (1344×768, 362f Turbo + audio, `--verify-plan`) | **344.63 s cold / 298.12 s warm** | Non-silent audio (`-32.5 dB`), `mismatches = 0` (vs ComfyUI `275.56 s` single-GPU) |
 | `--gpu-memory-limit 6GiB` (`qwen-image-2` Turbo & `minimax-h3` 5 s) | **60.12 s (`5,969 MiB`) / 848.00 s (`5,824 MiB`)** | H3 6 GiB uses `block-sparse-int8-mma` (`720` calls), `checked_steps = 2, mismatches = 0`, matches 32 GiB scene (`SSIM 0.716 / PSNR 17.89 dB`) |
 | Face pipeline (`P1.10`) + B2 isolation | `extract 448 ms` / `refine 1.79 s` / `swap 729 ms` | Zero pale cheek blotches; negative landscape fails cleanly (`execution_failed`, `240 ms`) with zero cross-project log leak |
-| `P1.6` / `P1.7` / `P1.9` / `P1.2` / 1-GPU Preemption | Verified live on `porco` | Persistent `.ubjson` cache (`disk_hits = 21` post-`SIGKILL`); NVRTC-absent driver-only fallback (`47.65 s`); `flash_attention_d128_causal` `3/3` GPU gate + forced live E2E (`4.57 s`, `PSNR 40.35 dB` vs cuDNN); cancel VRAM `12.9 → 1.1 GiB` + host RAM `113.9 → 62.3 GiB`; 1-GPU H3 + interactive `qwen4/ask` preemption |
+| Live Playwright `UI-3` (`porco`, `dc790bbc`) & `UI-4` (`junna`, `5cb2ca57`, `#5251` + `#5252`) | **`UI-3`: 1.8 m / `UI-4`: 4.7 m (`ltx-2.5` 30.94 s)** | **100% GREEN** with zero console/CSP/5xx errors; `UI-4` 4-turn `qwen4/ask` VLM judge scored **`9/10`** (`positive_shot`, `positive_cut`) and **`0/10`** (`negative_image_verdict`, `negative_prompt_verdict`, `control_rejected = true`); `#5251` unloaded `14.0 GiB` TE VRAM in `0.83 s`, `#5252` dropped idle `cozy __cozy_runtime` `Pss_Shmem` from `25.14 GiB` -> **`10.0 MiB`** (`Rss` `27.17 -> 1.20 GiB`) |
+| `P1.6` / `P1.7` / `P1.9` / `P1.2` / 1-GPU Preemption / Gemma4V Vision | Verified live on `porco` | Persistent `.ubjson` cache (`disk_hits = 21` post-`SIGKILL`); NVRTC-absent driver-only fallback (`47.65 s`); `flash_attention_d128_causal` `3/3` GPU gate + forced live E2E (`4.57 s`, `PSNR 40.35 dB` vs cuDNN); cancel VRAM `12.9 → 1.1 GiB` + host RAM `113.9 → 62.3 GiB`; 1-GPU H3 + `qwen4/ask` preemption; `#5073` Gemma4V multimodal vision verified (`276.9 tok/s`, open follow-up in Calcifer `rewrite.rs` for LTX-2.5 I2V `<first_frame>` forwarding) |
 
 #### B. Unified-SHA `dc790bbc` Option B Multi-GPU Ulysses (`cr-422`, `pasan` 1× 4090 vs `sakujun` 4× 4090, `sm_89`, `sidecar_sha256 = 3f285247...`)
 
@@ -663,9 +664,9 @@ Unified-SHA real-GPU qualification archived in `cozy-creator/tracker:evidence/rc
 | **Gang Cancel (`#5247`) & `SIGKILL` Rank-1 Recovery** | — | Verified live (`w=2`) | Clean `status=canceled` dropping GPU 0 (`21.6 → 1.2 GiB`) & GPU 1 (`23.6 → 0.7 GiB`); `kill -9` rank-1 respawns at `incarnation 2`, watchdog cleanly settles rank-0 collective, follow-up renders succeed |
 | **`kandinsky-6`** | — | `REF_NOT_FOUND` | External catalog blocker (`kandinskylab/kandinsky-6.0-pro-distill-5s@0.1.0` unpublished on TensorHub) |
 
-#### C. `tfs-321` Paired FP32 `latent_4d` H3 Image VAE Decoder Precision (`porco`, RTX 5090, `dc790bbc`)
+#### C. `tfs-321` Paired FP32 `latent_4d` H3 Image VAE Decoder Precision (`porco`, RTX 5090, `dc790bbc`, Draft PR `#5250`)
 
-All 3 compressed lanes (`int8`, `nvfp4`, `w4a8`) share bit-identical `vae_decoder` binary payloads (`raw_bytes_sha = e6528747...`, 144 `int8.convrot` tensors = `99.69%` of elements). Against identical captured 4 MP FP32 `latent_4d` (`A1 == A2` noise floor `inf dB`), INT8 ConvRot `decoded_bf16` matches plain BF16 at **`51.72–54.61 dB` RGB8 PSNR** (visually indistinguishable at 1:1 native crops, `0` nonfinites) and runs `144` CPU dequants once at load (`0` during decode), **but** saves `0 MiB` VRAM and `0 MiB` H2D (`768.9 MiB`) while costing **`8,524.4 ms` vs `4.6 ms` cold load (`1,853×` slower)** and **`+1,036.2 MiB` host RSS** vs `0.0 MiB` for plain BF16 (`DirectChunkPlan`).
+All 3 compressed lanes (`int8`, `nvfp4`, `w4a8`) share bit-identical `vae_decoder` binary payloads (`raw_bytes_sha = e6528747...`, 144 `int8.convrot` tensors = `99.69%` of elements). Against identical captured 4 MP FP32 `latent_4d` (`A1 == A2` noise floor `inf dB`), INT8 ConvRot `decoded_bf16` matches plain BF16 at **`51.72–54.61 dB` RGB8 PSNR** (visually indistinguishable at 1:1 native crops, `0` nonfinites) and runs `144` CPU dequants once at load (`0` during decode), **but** saves `0 MiB` VRAM and `0 MiB` H2D (`768.9 MiB`) while costing **`8,524.4 ms` vs `4.6 ms` cold load (`1,853×` slower)** and **`+1,036.2 MiB` host RSS** vs `0.0 MiB` for plain BF16 (`DirectChunkPlan`). Narrow runtime fix (`resolve_h3_image_vae_components` companion precedence + `has_int8_block_weights`) staged in open Draft PR `#5250` (`cefbf04136`, 3/3 CI green, held for Codex review).
 
 #### D. Pure-Rust Strassen `qwen-lm` (`cr-401`, D3 CLOSED — `cozy-llama` Retained in Production)
 
