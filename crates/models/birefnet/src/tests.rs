@@ -1,31 +1,58 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use strassen::{QuantLane, SmArch};
-use strassen::ctx::StepCtx;
+use strassen::author::{
+    BiasMode, MemoryWeightResolver, Net, WeightSlot, decode_f32_slice, encode_f32_slice,
+};
 use strassen::engine::Engine;
-use strassen::nn::{self, Conv2dConfig};
+use strassen::exec::{
+    ExecBackend, HardwareBudget, LiveExecBackend, OomStepDownRunner, TensorDesc,
+    compile_plan_ladder,
+};
 use strassen::tensor::DType;
-use strassen::weights::WeightLoader;
-use strassen::Error;
-use strassen_components::fixture::f32_to_bf16_bytes as f32_to_bf16_le_bytes;
+use strassen::{Error, Layout, SmArch};
 
 use crate::config::{
     BiRefNetConfig, DecChannelsInter, DecoderAttention, MulScaleInput, SqueezeBlock,
 };
-use crate::decoder::image2patches_split;
-use crate::deform_conv::{DeformConv2dConfig, DeformableConv2d, deform_conv2d, deform_conv2d_host};
 use crate::model::{
     AlphaMatte, BiRefNet, RgbImage, RgbaImage, composite_on_rgb, composite_on_white,
-    composite_rgba_cutout, preprocess_rgb_imagenet, remove_background, remove_background_with_fn,
+    composite_rgba_cutout, image2patches_split, preprocess_rgb_imagenet, remove_background,
+    remove_background_with_fn,
 };
-use crate::swin::{BasicLayer, PatchEmbed, PatchMerging, SwinTransformerBlock, WindowAttention};
 
-fn f32_to_le_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 4);
-    for &v in vals {
-        out.extend_from_slice(&v.to_le_bytes());
+fn default_budget() -> HardwareBudget {
+    HardwareBudget {
+        usable_vram_bytes: 16 * 1024 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
     }
-    out
+}
+
+fn run_single_graph<F>(
+    backend: &mut LiveExecBackend,
+    resolver: &MemoryWeightResolver,
+    input_descs: &[(&str, TensorDesc)],
+    input_vals: &[(&[f32], DType)],
+    out_dtype: DType,
+    forward: F,
+) -> Vec<f32>
+where
+    F: for<'p> FnOnce(&Net<'p>, &[strassen::author::Value<'p>]) -> strassen::author::AuthorResult<strassen::author::Value<'p>>,
+{
+    let graph = Net::record(input_descs, resolver, forward).expect("record graph");
+    let ladder = compile_plan_ladder(&graph, backend.target(), &default_budget())
+        .expect("compile plan ladder");
+    let mut inputs = BTreeMap::new();
+    for (&val_id, &(vals, dt)) in graph.inputs.iter().zip(input_vals.iter()) {
+        inputs.insert(val_id, encode_f32_slice(vals, dt).unwrap());
+    }
+    let (exec_out, _receipt) = OomStepDownRunner::run(&graph, &ladder, backend, &inputs)
+        .expect("execute graph");
+    assert_eq!(exec_out.allocations_during_run, 0);
+    decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], out_dtype).unwrap()
 }
 
 #[test]
@@ -62,7 +89,7 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         .map(|w| (w.key.as_str(), w.dtype))
         .collect();
 
-    // Verify CUDA-compatible BF16 weights on Conv2d/Linear/LayerNorm and FP32 on BatchNorm/RPB.
+    // Verify BF16 weights on Conv2d/Linear/LayerNorm and FP32 on BatchNorm/RPB.
     assert_eq!(dtypes.get("bb.patch_embed.proj.weight"), Some(&DType::Bf16));
     assert_eq!(dtypes.get("bb.patch_embed.norm.weight"), Some(&DType::Bf16));
     assert_eq!(dtypes.get("bb.layers.0.blocks.0.attn.qkv.weight"), Some(&DType::Bf16));
@@ -114,9 +141,7 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
         shapes.get("squeeze_module.0.dec_att.aspp1.atrous_conv.regular_conv.weight"),
         Some(&[256, 64, 1, 1].as_slice())
     );
-    assert!(
-        !shapes.contains_key("squeeze_module.0.dec_att.aspp1.atrous_conv.regular_conv.bias")
-    );
+    assert!(!shapes.contains_key("squeeze_module.0.dec_att.aspp1.atrous_conv.regular_conv.bias"));
     assert_eq!(
         shapes.get("squeeze_module.0.dec_att.aspp_deforms.0.atrous_conv.offset_conv.weight"),
         Some(&[2, 64, 1, 1].as_slice())
@@ -196,14 +221,11 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
     let unused = cfg.eval_unused_training_keys();
     assert_eq!(unused.len(), 12);
     for k in &unused {
-        assert!(
-            !shapes.contains_key(k.as_str()),
-            "training-only key {k} must not be required in eval manifest"
-        );
+        assert!(!shapes.contains_key(k.as_str()));
         assert!(BiRefNetConfig::is_eval_unused_key(k));
     }
 
-    // Simulated full checkpoint (with "model." prefix + training heads + PyTorch buffers) audits cleanly.
+    // Simulated full checkpoint audits cleanly; unexpected key fails loudly.
     let mut ckpt_keys: Vec<String> = manifest
         .weights
         .iter()
@@ -222,7 +244,6 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
     assert_eq!(audit.matched_required, manifest.weights.len());
     assert_eq!(audit.skipped_eval_unused.len(), unused.len() + 2);
 
-    // Unexpected extra key is reported loudly.
     ckpt_keys.push("model.bogus_unknown.weight".to_owned());
     let dirty = cfg
         .audit_checkpoint_keys(ckpt_keys.iter().map(String::as_str))
@@ -234,15 +255,8 @@ fn canonical_swin_l_manifest_keys_and_eval_unused_audit() {
 #[test]
 fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
     let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine.clone(), 8 * 1024 * 1024).expect("ctx");
-
     for &(k, pad) in &[(1usize, 0usize), (3, 1), (7, 3)] {
-        let b = 1usize;
-        let c_in = 3usize;
-        let c_out = 4usize;
-        let h = 9usize;
-        let w = 8usize;
-
+        let (b, c_in, c_out, h, w) = (1usize, 3usize, 4usize, 9usize, 8usize);
         let input_vals: Vec<f32> = (0..(b * c_in * h * w))
             .map(|i| ((i as f32 * 0.37).sin()) * 0.75)
             .collect();
@@ -251,71 +265,109 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
             .collect();
         let bias_vals: Vec<f32> = (0..c_out).map(|i| (i as f32 - 1.5) * 0.2).collect();
 
-        // Standard strassen::v1::nn::Conv2d reference via WeightLoader::from_host_bytes_map.
-        let mut map = BTreeMap::new();
-        map.insert("conv.weight".to_owned(), f32_to_le_bytes(&weight_vals));
-        map.insert("conv.bias".to_owned(), f32_to_le_bytes(&bias_vals));
-        let wl = WeightLoader::from_host_bytes_map_on_engine(engine.clone(), map, 1);
-        let conv_w = wl
-            .pp("conv")
-            .tensor_dtype("weight", [c_out, c_in, k, k], DType::F32)
+        let mut resolver = MemoryWeightResolver::new();
+        resolver
+            .insert_f32(WeightSlot::DEFAULT, "conv.weight", vec![c_out, c_in, k, k])
             .unwrap();
-        let conv_b = wl
-            .pp("conv")
-            .tensor_dtype("bias", [c_out], DType::F32)
+        resolver
+            .insert_f32(WeightSlot::DEFAULT, "conv.bias", vec![c_out])
             .unwrap();
-        let std_conv = nn::Conv2d {
-            weight: conv_w.clone(),
-            bias: Some(conv_b.clone()),
-            config: Conv2dConfig::new(c_in, c_out, (k, k))
-                .with_padding((pad, pad))
-                .with_bias(true),
-            lora_target: "conv".to_owned(),
-        };
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.insert_weight_f32(WeightSlot::DEFAULT, "conv.weight", &weight_vals);
+        backend.insert_weight_f32(WeightSlot::DEFAULT, "conv.bias", &bias_vals);
 
-        let x_t = ctx.from_host_f32(&input_vals, [b, c_in, h, w]).unwrap();
-        let ref_t = std_conv.forward(&ctx, &x_t).unwrap();
-        let ref_vals = ctx.to_host_f32(&ref_t).unwrap();
+        let x_desc = TensorDesc::new(vec![b, c_in, h, w], DType::F32, Layout::Nchw);
+        let ref_vals = run_single_graph(
+            &mut backend,
+            &resolver,
+            &[("x", x_desc.clone())],
+            &[(&input_vals, DType::F32)],
+            DType::F32,
+            |net, ins| {
+                net.conv2d_grouped(
+                    "conv",
+                    ins[0],
+                    c_out,
+                    [k, k],
+                    [1, 1],
+                    [pad, pad],
+                    1,
+                    BiasMode::Required,
+                )
+            },
+        );
 
-        // Zero offsets + unit mask (1.0) must match standard Conv2d to < 1e-5.
         let zero_off = vec![0.0f32; b * 2 * k * k * h * w];
         let unit_mask = vec![1.0f32; b * k * k * h * w];
-        let off_t = ctx.from_host_f32(&zero_off, [b, 2 * k * k, h, w]).unwrap();
-        let mask_t = ctx.from_host_f32(&unit_mask, [b, k * k, h, w]).unwrap();
+        let off_desc = TensorDesc::new(vec![b, 2 * k * k, h, w], DType::F32, Layout::Nchw);
+        let mask_desc = TensorDesc::new(vec![b, k * k, h, w], DType::F32, Layout::Nchw);
 
-        let dcn_t = deform_conv2d(
-            &ctx,
-            &x_t,
-            &off_t,
-            conv_w.as_tensor(),
-            Some(conv_b.as_tensor()),
-            Some(&mask_t),
-            DeformConv2dConfig::default().with_padding((pad, pad)),
-        )
-        .unwrap();
-        let dcn_vals = ctx.to_host_f32(&dcn_t).unwrap();
-        assert_eq!(dcn_vals.len(), ref_vals.len());
-        for (idx, (&a, &b_v)) in dcn_vals.iter().zip(ref_vals.iter()).enumerate() {
+        // Zero offsets + unit mask matches standard Conv2d to < 1e-5.
+        let dcn_vals = run_single_graph(
+            &mut backend,
+            &resolver,
+            &[
+                ("x", x_desc.clone()),
+                ("off", off_desc.clone()),
+                ("mask", mask_desc.clone()),
+            ],
+            &[
+                (&input_vals, DType::F32),
+                (&zero_off, DType::F32),
+                (&unit_mask, DType::F32),
+            ],
+            DType::F32,
+            |net, ins| {
+                net.deform_conv2d(
+                    "conv",
+                    ins[0],
+                    ins[1],
+                    Some(ins[2]),
+                    c_out,
+                    [k, k],
+                    [1, 1],
+                    [pad, pad],
+                    [1, 1],
+                    1,
+                    BiasMode::Required,
+                )
+            },
+        );
+        for (idx, (&a, &bv)) in dcn_vals.iter().zip(ref_vals.iter()).enumerate() {
             assert!(
-                (a - b_v).abs() < 1e-5,
-                "k={k} mismatch at {idx}: dcn={a} vs conv={b_v}"
+                (a - bv).abs() < 1e-5,
+                "k={k} mismatch at {idx}: dcn={a} vs conv={bv}"
             );
         }
 
-        // Half mask (0.5) without bias must equal 0.5 * (conv_out - bias).
+        // Half mask (0.5) without bias equals 0.5 * (conv_out - bias).
         let half_mask = vec![0.5f32; b * k * k * h * w];
-        let half_mask_t = ctx.from_host_f32(&half_mask, [b, k * k, h, w]).unwrap();
-        let dcn_half_t = deform_conv2d(
-            &ctx,
-            &x_t,
-            &off_t,
-            conv_w.as_tensor(),
-            None,
-            Some(&half_mask_t),
-            DeformConv2dConfig::default().with_padding((pad, pad)),
-        )
-        .unwrap();
-        let dcn_half = ctx.to_host_f32(&dcn_half_t).unwrap();
+        let dcn_half = run_single_graph(
+            &mut backend,
+            &resolver,
+            &[("x", x_desc), ("off", off_desc), ("mask", mask_desc)],
+            &[
+                (&input_vals, DType::F32),
+                (&zero_off, DType::F32),
+                (&half_mask, DType::F32),
+            ],
+            DType::F32,
+            |net, ins| {
+                net.deform_conv2d(
+                    "conv",
+                    ins[0],
+                    ins[1],
+                    Some(ins[2]),
+                    c_out,
+                    [k, k],
+                    [1, 1],
+                    [pad, pad],
+                    [1, 1],
+                    1,
+                    BiasMode::None,
+                )
+            },
+        );
         for (oc, &bias_oc) in bias_vals.iter().enumerate() {
             for pos in 0..(h * w) {
                 let idx = oc * h * w + pos;
@@ -327,85 +379,59 @@ fn deform_conv2d_zero_offset_matches_standard_conv2d_and_modulation() {
                 );
             }
         }
-
-        // DeformableConv2d module (BF16 weights + BF16 activations, CUDA-compatible) with
-        // zero-initialized offset_conv and modulator_conv produces modulator = 2 * sigmoid(0) = 1.0,
-        // matching BF16 standard Conv2d identically!
-        let mut dcn_map = BTreeMap::new();
-        dcn_map.insert(
-            "dcn.offset_conv.weight".to_owned(),
-            f32_to_bf16_le_bytes(&vec![0.0f32; 2 * k * k * c_in * k * k]),
-        );
-        dcn_map.insert(
-            "dcn.offset_conv.bias".to_owned(),
-            f32_to_bf16_le_bytes(&vec![0.0f32; 2 * k * k]),
-        );
-        dcn_map.insert(
-            "dcn.modulator_conv.weight".to_owned(),
-            f32_to_bf16_le_bytes(&vec![0.0f32; k * k * c_in * k * k]),
-        );
-        dcn_map.insert(
-            "dcn.modulator_conv.bias".to_owned(),
-            f32_to_bf16_le_bytes(&vec![0.0f32; k * k]),
-        );
-        dcn_map.insert(
-            "dcn.regular_conv.weight".to_owned(),
-            f32_to_bf16_le_bytes(&weight_vals),
-        );
-        dcn_map.insert(
-            "dcn.regular_conv.bias".to_owned(),
-            f32_to_bf16_le_bytes(&bias_vals),
-        );
-        let dcn_wl = WeightLoader::from_host_bytes_map_on_engine(engine.clone(), dcn_map, 2);
-        let dcn_mod =
-            DeformableConv2d::from_loader(&dcn_wl.pp("dcn"), c_in, c_out, k, 1, pad, true).unwrap();
-        let x_bf16 = ctx.from_host_f32_as_bf16(&input_vals, [b, c_in, h, w]).unwrap();
-        let bf16_ref_t = dcn_mod.regular_conv.forward(&ctx, &x_bf16).unwrap();
-        let bf16_ref = ctx.to_host_f32(&bf16_ref_t).unwrap();
-        let mod_out_t = dcn_mod.forward(&ctx, &x_bf16).unwrap();
-        assert_eq!(mod_out_t.dtype(), DType::Bf16);
-        let mod_out = ctx.to_host_f32(&mod_out_t).unwrap();
-        for (idx, (&a, &b_v)) in mod_out.iter().zip(bf16_ref.iter()).enumerate() {
-            assert!(
-                (a - b_v).abs() < 1e-5,
-                "DeformableConv2d(k={k}) BF16 init parity mismatch at {idx}: {a} vs {b_v}"
-            );
-        }
     }
 }
 
 #[test]
-fn deform_conv2d_fractional_offset_bilinear_and_oob_exact() {
-    // 1x1 kernel on 2x2 plane [[1, 2], [3, 4]] with weight=1.0:
-    // Every output pixel (oy, ox) directly evaluates bilinear(oy + dy, ox + dx) * mask!
+fn deform_conv2d_fractional_offset_bilinear_oob_and_grouped_dilated_exact() {
+    let engine = Engine::cpu(SmArch::Sm90);
     let input = [1.0f32, 2.0, 3.0, 4.0];
     let weight = [1.0f32];
-
-    // Offsets at (0,0), (0,1), (1,0), (1,1):
-    // (0,0): (dy=0.25, dx=0.75) -> (0.25, 0.75) -> 0.75*(0.25*1 + 0.75*2) + 0.25*(0.25*3 + 0.75*4) = 2.25
-    // (0,1): (dy=-0.5, dx=-0.5) -> (-0.5, 0.5) -> top OOB (v1=v2=0), bottom row 0 at x=0.5 -> 0.5*(0.5*1 + 0.5*2) = 0.75
-    // (1,0): (dy=-2.0, dx=0.0)  -> (-1.0, 0.0) -> strictly OOB (h <= -1) -> 0.0
-    // (1,1): (dy=0.5,  dx=0.5)  -> (1.5, 1.5)  -> only (1,1)=4 in bounds with weight 0.5*0.5 = 0.25 -> 1.0
-    let offset = [
-        // dy plane [2x2]
-        0.25f32, -0.5, -2.0, 0.5, // dx plane [2x2]
-        0.75f32, -0.5, 0.0, 0.5,
-    ];
+    let bias = [0.1f32];
+    let offset = [0.25f32, -0.5, -2.0, 0.5, 0.75, -0.5, 0.0, 0.5];
     let mask = [2.0f32, 0.5, 1.0, 1.5];
 
-    let (out, shape) = deform_conv2d_host(
-        &input,
-        [1, 1, 2, 2],
-        &offset,
-        [1, 2, 2, 2],
-        &weight,
-        [1, 1, 1, 1],
-        Some(&[0.1]),
-        Some((&mask, [1, 1, 2, 2])),
-        DeformConv2dConfig::default(),
-    )
-    .unwrap();
-    assert_eq!(shape, [1, 1, 2, 2]);
+    let mut resolver = MemoryWeightResolver::new();
+    resolver
+        .insert_f32(WeightSlot::DEFAULT, "d.weight", vec![1, 1, 1, 1])
+        .unwrap();
+    resolver
+        .insert_f32(WeightSlot::DEFAULT, "d.bias", vec![1])
+        .unwrap();
+    let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+    backend.insert_weight_f32(WeightSlot::DEFAULT, "d.weight", &weight);
+    backend.insert_weight_f32(WeightSlot::DEFAULT, "d.bias", &bias);
+
+    let out = run_single_graph(
+        &mut backend,
+        &resolver,
+        &[
+            ("x", TensorDesc::new(vec![1, 1, 2, 2], DType::F32, Layout::Nchw)),
+            ("off", TensorDesc::new(vec![1, 2, 2, 2], DType::F32, Layout::Nchw)),
+            ("mask", TensorDesc::new(vec![1, 1, 2, 2], DType::F32, Layout::Nchw)),
+        ],
+        &[
+            (&input, DType::F32),
+            (&offset, DType::F32),
+            (&mask, DType::F32),
+        ],
+        DType::F32,
+        |net, ins| {
+            net.deform_conv2d(
+                "d",
+                ins[0],
+                ins[1],
+                Some(ins[2]),
+                1,
+                [1, 1],
+                [1, 1],
+                [0, 0],
+                [1, 1],
+                1,
+                BiasMode::Required,
+            )
+        },
+    );
     let expected = [
         2.25 * 2.0 + 0.1,
         0.75 * 0.5 + 0.1,
@@ -419,64 +445,92 @@ fn deform_conv2d_fractional_offset_bilinear_and_oob_exact() {
         );
     }
 
-    // Grouped dilated deform_conv2d (groups=2, dilation=(2,2)) matches grouped dilated Conv2d at offset=0.
-    let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
+    // Grouped dilated deform_conv2d (groups=2, dilation=[2, 2]) exact match against direct sum.
     let x_vals: Vec<f32> = (0..(4 * 6 * 6)).map(|i| (i as f32) * 0.05 - 1.0).collect();
     let w_vals: Vec<f32> = (0..(4 * 2 * 3 * 3)).map(|i| ((i as f32) * 0.3).sin()).collect();
-    let mut map = BTreeMap::new();
-    map.insert("g.weight".to_owned(), f32_to_le_bytes(&w_vals));
-    let wl = WeightLoader::from_host_bytes_map_on_engine(engine, map, 3);
-    let wt = wl.pp("g").tensor_dtype("weight", [4, 2, 3, 3], DType::F32).unwrap();
-    let conv = nn::Conv2d {
-        weight: wt.clone(),
-        bias: None,
-        config: Conv2dConfig::new(4, 4, (3, 3))
-            .with_padding((2, 2))
-            .with_dilation((2, 2))
-            .with_groups(2)
-            .with_bias(false),
-        lora_target: "g".to_owned(),
-    };
-    let x_t = ctx.from_host_f32(&x_vals, [1, 4, 6, 6]).unwrap();
-    let ref_y = ctx.to_host_f32(&conv.forward(&ctx, &x_t).unwrap()).unwrap();
-
     let zero_off = vec![0.0f32; 2 * 9 * 6 * 6];
-    let (dcn_y, dcn_shape) = deform_conv2d_host(
-        &x_vals,
-        [1, 4, 6, 6],
-        &zero_off,
-        [1, 18, 6, 6],
-        &w_vals,
-        [4, 2, 3, 3],
-        None,
-        None,
-        DeformConv2dConfig::default()
-            .with_padding((2, 2))
-            .with_dilation((2, 2))
-            .with_groups(2),
-    )
-    .unwrap();
-    assert_eq!(dcn_shape, [1, 4, 6, 6]);
-    for (i, (&a, &b_v)) in dcn_y.iter().zip(ref_y.iter()).enumerate() {
-        assert!((a - b_v).abs() < 1e-5, "grouped dilated mismatch at {i}: {a} vs {b_v}");
+    let mut res_g = MemoryWeightResolver::new();
+    res_g
+        .insert_f32(WeightSlot::DEFAULT, "g.weight", vec![4, 2, 3, 3])
+        .unwrap();
+    let mut bk_g = LiveExecBackend::new(engine);
+    bk_g.insert_weight_f32(WeightSlot::DEFAULT, "g.weight", &w_vals);
+    let dcn_y = run_single_graph(
+        &mut bk_g,
+        &res_g,
+        &[
+            ("x", TensorDesc::new(vec![1, 4, 6, 6], DType::F32, Layout::Nchw)),
+            ("off", TensorDesc::new(vec![1, 18, 6, 6], DType::F32, Layout::Nchw)),
+        ],
+        &[(&x_vals, DType::F32), (&zero_off, DType::F32)],
+        DType::F32,
+        |net, ins| {
+            net.deform_conv2d(
+                "g",
+                ins[0],
+                ins[1],
+                None,
+                4,
+                [3, 3],
+                [1, 1],
+                [2, 2],
+                [2, 2],
+                2,
+                BiasMode::None,
+            )
+        },
+    );
+    // Independent direct reference for groups=2, dilation=(2,2), pad=(2,2).
+    for oc in 0..4usize {
+        let g = oc / 2;
+        for oy in 0..6isize {
+            for ox in 0..6isize {
+                let mut acc = 0.0f64;
+                for ci_l in 0..2usize {
+                    let ci = g * 2 + ci_l;
+                    for ky in 0..3isize {
+                        let iy = oy - 2 + ky * 2;
+                        if !(0..6).contains(&iy) {
+                            continue;
+                        }
+                        for kx in 0..3isize {
+                            let ix = ox - 2 + kx * 2;
+                            if !(0..6).contains(&ix) {
+                                continue;
+                            }
+                            let xv = f64::from(x_vals[(ci * 6 + iy as usize) * 6 + ix as usize]);
+                            let wv = f64::from(
+                                w_vals[((oc * 2 + ci_l) * 3 + ky as usize) * 3 + kx as usize],
+                            );
+                            acc += xv * wv;
+                        }
+                    }
+                }
+                let got = dcn_y[(oc * 6 + oy as usize) * 6 + ox as usize];
+                assert!(
+                    (got - acc as f32).abs() < 1e-5,
+                    "grouped dilated mismatch at ({oc},{oy},{ox}): got {got}, exp {}",
+                    acc as f32
+                );
+            }
+        }
     }
 }
 
 #[test]
 fn image2patches_split_matches_einops_ordering() {
     let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine, 1024 * 1024).unwrap();
-    // 1x1x4x4 with values 0..16, split into grid_h=2, grid_w=2 of 2x2 patches:
-    // patch (gh=0, gw=0): [0, 1; 4, 5]
-    // patch (gh=0, gw=1): [2, 3; 6, 7]
-    // patch (gh=1, gw=0): [8, 9; 12, 13]
-    // patch (gh=1, gw=1): [10, 11; 14, 15]
+    let mut backend = LiveExecBackend::new(engine);
+    let resolver = MemoryWeightResolver::new();
     let vals: Vec<f32> = (0..16).map(|v| v as f32).collect();
-    let img = ctx.from_host_f32(&vals, [1, 1, 4, 4]).unwrap();
-    let patches = image2patches_split(&ctx, &img, 2, 2).unwrap();
-    assert_eq!(patches.shape(), &[1, 4, 2, 2]);
-    let got = ctx.to_host_f32(&patches).unwrap();
+    let got = run_single_graph(
+        &mut backend,
+        &resolver,
+        &[("img", TensorDesc::new(vec![1, 1, 4, 4], DType::F32, Layout::Nchw))],
+        &[(&vals, DType::F32)],
+        DType::F32,
+        |net, ins| image2patches_split(net, ins[0], 2, 2),
+    );
     assert_eq!(
         got,
         vec![
@@ -489,16 +543,14 @@ fn image2patches_split_matches_einops_ordering() {
 }
 
 #[test]
-fn tiny_synthetic_birefnet_end_to_end_remove_background() {
+fn tiny_synthetic_birefnet_end_to_end_warm_cache_zero_movement_and_oom_step_down() {
     let cfg = BiRefNetConfig::tiny_test();
     let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine.clone(), 32 * 1024 * 1024).expect("ctx");
-    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 42);
-    let model = BiRefNet::from_loader(&wl, cfg).expect("build tiny synthetic BiRefNet");
+    let mut model = BiRefNet::synthetic(Arc::clone(&engine), cfg.clone(), 42)
+        .expect("build tiny synthetic author BiRefNet");
 
     // Non-square 24x18 RGB8 test image
-    let width = 24usize;
-    let height = 18usize;
+    let (width, height) = (24usize, 18usize);
     let mut rgb_bytes = Vec::with_capacity(width * height * 3);
     for y in 0..height {
         for x in 0..width {
@@ -509,22 +561,27 @@ fn tiny_synthetic_birefnet_end_to_end_remove_background() {
     }
     let img = RgbImage::new(width, height, rgb_bytes).unwrap();
 
-    let out1 = remove_background(&model, &ctx, &img).expect("remove_background run 1");
-    let out2 = model.remove_background(&ctx, &img).expect("remove_background run 2");
+    let out1 = remove_background(&mut model, &img, None).expect("remove_background run 1");
+    let pinned_after_cold = model.backend().stats().pinned_bytes_uploaded_total;
+    assert!(pinned_after_cold > 0);
+    assert_eq!(model.host().cached_plan_count(), 1);
 
+    let out2 = model
+        .remove_background(&img, None)
+        .expect("remove_background run 2");
+
+    assert_eq!(out1, out2);
+    assert_eq!(
+        model.backend().stats().pinned_bytes_uploaded_last_run,
+        0,
+        "warm second BiRefNet run must move 0 B for pinned weights"
+    );
+    assert_eq!(
+        model.backend().stats().pinned_bytes_uploaded_total,
+        pinned_after_cold
+    );
     assert_eq!(out1.alpha.width, width);
     assert_eq!(out1.alpha.height, height);
-    assert_eq!(out1.alpha.alpha_f32.len(), width * height);
-    assert_eq!(out1.alpha.alpha_u8.len(), width * height);
-    assert_eq!(out1.rgba_cutout.width, width);
-    assert_eq!(out1.rgba_cutout.height, height);
-    assert_eq!(out1.rgba_cutout.data.len(), width * height * 4);
-    assert_eq!(out1.white_composite.width, width);
-    assert_eq!(out1.white_composite.height, height);
-    assert_eq!(out1.white_composite.data.len(), width * height * 3);
-
-    // Every probability must be finite and in [0, 1], deterministic across runs.
-    assert_eq!(out1, out2);
     for (i, &p) in out1.alpha.alpha_f32.iter().enumerate() {
         assert!(p.is_finite() && (0.0..=1.0).contains(&p), "invalid alpha[{i}]={p}");
         let a = out1.alpha.alpha_u8[i];
@@ -532,7 +589,6 @@ fn tiny_synthetic_birefnet_end_to_end_remove_background() {
         assert_eq!(out1.rgba_cutout.data[4 * i + 1], img.data[3 * i + 1]);
         assert_eq!(out1.rgba_cutout.data[4 * i + 2], img.data[3 * i + 2]);
         assert_eq!(out1.rgba_cutout.data[4 * i + 3], a);
-
         for c in 0..3 {
             let fg = u32::from(img.data[3 * i + c]);
             let au = u32::from(a);
@@ -540,6 +596,26 @@ fn tiny_synthetic_birefnet_end_to_end_remove_background() {
             assert_eq!(out1.white_composite.data[3 * i + c], exp_white);
         }
     }
+
+    // Verify warm Request::compute cache hit + 0 allocations during run + OOM step-down parity!
+    let nchw = preprocess_rgb_imagenet(&img, cfg.input_size, cfg.imagenet_mean, cfg.imagenet_std)
+        .unwrap();
+    let (alpha_warm, warm_outcome) = model
+        .forward_alpha_nchw(&nchw, cfg.input_size, cfg.input_size, None)
+        .unwrap();
+    assert!(warm_outcome.cache_hit);
+    assert_eq!(warm_outcome.exec.allocations_during_run, 0);
+
+    // Tight VRAM cap forces lower residency tier (PartialResidentPin/DoubleBuffered/SingleSlot)
+    // and must match FullResident output identically!
+    let (alpha_tight, tight_outcome) = model
+        .forward_alpha_nchw(&nchw, cfg.input_size, cfg.input_size, Some(10 * 1024 * 1024))
+        .expect("tight 10 MiB cap must succeed via streamed residency tier");
+    assert_eq!(tight_outcome.exec.allocations_during_run, 0);
+    assert_eq!(
+        alpha_warm, alpha_tight,
+        "streamed residency tier must match FullResident bit-for-bit"
+    );
 }
 
 #[test]
@@ -556,14 +632,13 @@ fn alternate_config_variants_adap_add_aspp_squeeze_run_cleanly() {
     cfg.validate().expect("alternate config valid");
 
     let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine.clone(), 16 * 1024 * 1024).unwrap();
-    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 7);
-    let model = BiRefNet::from_loader(&wl, cfg).expect("build alternate BiRefNet");
-
-    let x = ctx.from_host_f32(&vec![0.25f32; 3 * 32 * 32], [1, 3, 32, 32]).unwrap();
-    let alpha = model.forward_alpha(&ctx, &x).expect("alternate forward_alpha");
-    assert_eq!(alpha.shape(), &[1, 1, 32, 32]);
-    let vals = ctx.to_host_f32(&alpha).unwrap();
+    let mut model = BiRefNet::synthetic(engine, cfg, 7).expect("build alternate BiRefNet");
+    let x = vec![0.25f32; 3 * 32 * 32];
+    let (vals, outcome) = model
+        .forward_alpha_nchw(&x, 32, 32, None)
+        .expect("alternate forward_alpha");
+    assert_eq!(vals.len(), 32 * 32);
+    assert_eq!(outcome.exec.allocations_during_run, 0);
     assert!(vals.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
 }
 
@@ -609,7 +684,7 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     assert_cfg_err(c.validate(), "depths[2]=0");
 
     let mut c = BiRefNetConfig::canonical_swin_l();
-    c.num_heads[0] = 5; // 192 % 5 != 0
+    c.num_heads[0] = 5;
     assert_cfg_err(c.validate(), "num_heads indivisible");
 
     let mut c = BiRefNetConfig::canonical_swin_l();
@@ -645,7 +720,6 @@ fn negative_config_and_shape_validation_returns_config_errors() {
     c.mlp_ratio = f64::MAX;
     assert_cfg_err(c.validate(), "mlp_ratio overflow to inf");
 
-    // remove_background_with_fn refuses non-RGB in_channels upfront.
     let mut c = BiRefNetConfig::tiny_test();
     c.in_channels = 4;
     let valid_img_2x2 = RgbImage::new(2, 2, vec![128; 12]).unwrap();
@@ -654,7 +728,6 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         Err(Error::Config(_))
     ));
 
-    // Struct-literal corrupted RgbImage / AlphaMatte rejected by composite_* without panicking.
     let bad_rgb = RgbImage(strassen_media::RgbImage {
         width: 4,
         height: 4,
@@ -685,45 +758,6 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         Err(Error::Config(_))
     ));
 
-    // Swin pub entry points reject zero patch_size / window_size / h / w and malformed masks.
-    let engine = Engine::cpu(SmArch::Sm90);
-    let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
-    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 11);
-    assert!(matches!(
-        PatchEmbed::from_loader(&wl.pp("pe0"), 3, 16, 0, true),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        WindowAttention::from_loader(&wl.pp("wa0"), 16, 0, 4, true),
-        Err(Error::Config(_))
-    ));
-    let wa = WindowAttention::from_loader(&wl.pp("wa_ok"), 8, 2, 2, true).unwrap();
-    let wa_in = ctx.from_host_f32_as_bf16(&[0.1; 4 * 8], [1, 4, 8]).unwrap();
-    assert!(matches!(
-        wa.forward(&ctx, &wa_in, Some((&[], 0))),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        wa.forward(&ctx, &wa_in, Some((&[0.0; 2], 1))),
-        Err(Error::Config(_))
-    ));
-    let blk = SwinTransformerBlock::from_loader(&wl.pp("blk"), 8, 2, 2, 0, 2.0, true).unwrap();
-    let pm = PatchMerging::from_loader(&wl.pp("pm"), 8).unwrap();
-    let layer = BasicLayer::from_loader(&wl.pp("layer"), 8, 1, 2, 2, 2.0, true, false).unwrap();
-    assert!(matches!(
-        blk.forward(&ctx, &wa_in, 0, 2, &[]),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        pm.forward(&ctx, &wa_in, 2, 0),
-        Err(Error::Config(_))
-    ));
-    assert!(matches!(
-        layer.forward(&ctx, wa_in, 0, 2),
-        Err(Error::Config(_))
-    ));
-
-    // Image & preprocess negative tests
     assert!(matches!(RgbImage::new(0, 4, vec![]), Err(Error::Config(_))));
     assert!(matches!(RgbImage::new(2, 2, vec![0; 5]), Err(Error::Config(_))));
     assert!(matches!(RgbaImage::new(2, 2, vec![0; 15]), Err(Error::Config(_))));
@@ -737,101 +771,53 @@ fn negative_config_and_shape_validation_returns_config_errors() {
         preprocess_rgb_imagenet(&valid_img, 4, [0.0; 3], [1.0, -1.0, 1.0]),
         Err(Error::Config(_))
     ));
-
-    // deform_conv2d malformed offset / mask / group / stride checks
-    let err_zero_stride = deform_conv2d_host(
-        &[0.0; 4],
-        [1, 1, 2, 2],
-        &[0.0; 8],
-        [1, 2, 2, 2],
-        &[1.0],
-        [1, 1, 1, 1],
-        None,
-        None,
-        DeformConv2dConfig::default().with_stride((0, 1)),
-    );
-    assert!(matches!(err_zero_stride, Err(Error::Config(_))));
-
-    let err_bad_offset_ch = deform_conv2d_host(
-        &[0.0; 4],
-        [1, 1, 2, 2],
-        &[0.0; 12],
-        [1, 3, 2, 2], // 3 not divisible by 2*1*1
-        &[1.0],
-        [1, 1, 1, 1],
-        None,
-        None,
-        DeformConv2dConfig::default(),
-    );
-    assert!(matches!(err_bad_offset_ch, Err(Error::Config(_))));
-
-    let err_bad_mask = deform_conv2d_host(
-        &[0.0; 4],
-        [1, 1, 2, 2],
-        &[0.0; 8],
-        [1, 2, 2, 2],
-        &[1.0],
-        [1, 1, 1, 1],
-        None,
-        Some((&[1.0; 3], [1, 1, 2, 2])),
-        DeformConv2dConfig::default(),
-    );
-    assert!(matches!(err_bad_mask, Err(Error::Config(_))));
-
-    let err_bad_groups = deform_conv2d_host(
-        &[0.0; 12],
-        [1, 3, 2, 2],
-        &[0.0; 8],
-        [1, 2, 2, 2],
-        &[1.0; 3],
-        [1, 3, 1, 1],
-        None,
-        None,
-        DeformConv2dConfig::default().with_groups(2),
-    );
-    assert!(matches!(err_bad_groups, Err(Error::Config(_))));
 }
 
 #[test]
-fn window_attention_masked_forward_matches_window_native_and_patch_embed_pads_odd_dims() {
+fn pad_2d_and_shifted_window_attention_ops_execute_cleanly() {
     let engine = Engine::cpu(SmArch::Sm89);
-    let ctx = StepCtx::with_engine(engine.clone(), 8 * 1024 * 1024).unwrap();
-    let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 37);
+    let mut backend = LiveExecBackend::new(engine);
+    let resolver = MemoryWeightResolver::new();
 
-    // 1. WindowAttention::forward with explicit all-zero shift mask matches forward(None).
-    let wa = WindowAttention::from_loader(&wl.pp("wa_cmp"), 8, 2, 2, true).unwrap();
-    let x_vals: Vec<f32> = (0..(2 * 4 * 8)).map(|i| ((i as f32) * 0.13).sin()).collect();
-    let x_t = ctx.from_host_f32_as_bf16(&x_vals, [2, 4, 8]).unwrap();
-    let out_unmasked = wa.forward(&ctx, &x_t, None).unwrap();
-    let zero_mask = vec![0.0_f32; 2 * 4 * 4];
-    let out_zero_masked = wa.forward(&ctx, &x_t, Some((&zero_mask, 2))).unwrap();
-    let u_vals = ctx.to_host_f32(&out_unmasked).unwrap();
-    let m_vals = ctx.to_host_f32(&out_zero_masked).unwrap();
-    for (i, (&a, &b)) in u_vals.iter().zip(m_vals.iter()).enumerate() {
-        assert!(
-            (a - b).abs() <= 2e-2,
-            "WindowAttention zero-mask parity mismatch at {i}: {a} vs {b}"
-        );
-    }
-
-    // Non-trivial shift mask (-100.0 off-diagonal) yields finite, distinct outputs.
-    let mut diag_mask = vec![-100.0_f32; 2 * 4 * 4];
-    for w in 0..2 {
-        for i in 0..4 {
-            diag_mask[w * 16 + i * 4 + i] = 0.0;
-        }
-    }
-    let out_diag = wa.forward(&ctx, &x_t, Some((&diag_mask, 2))).unwrap();
-    let d_vals = ctx.to_host_f32(&out_diag).unwrap();
-    assert_eq!(d_vals.len(), u_vals.len());
-    assert!(d_vals.iter().all(|v| v.is_finite()));
-
-    // 2. PatchEmbed with odd H/W pads bottom/right cleanly without host readback.
-    let pe = PatchEmbed::from_loader(&wl.pp("pe_odd"), 3, 8, 4, true).unwrap();
+    // Odd 5x7 input padded to 8x8 via Pad2d produces exact zero padding on bottom/right.
     let img_vals: Vec<f32> = (0..(3 * 5 * 7)).map(|i| ((i as f32) * 0.07).cos()).collect();
-    let img_t = ctx.from_host_f32_as_bf16(&img_vals, [1, 3, 5, 7]).unwrap();
-    let (toks, wh, ww) = pe.forward(&ctx, &img_t).unwrap();
-    assert_eq!((wh, ww), (2, 2));
-    assert_eq!(toks.shape(), &[1, 4, 8]);
-    assert!(ctx.to_host_f32(&toks).unwrap().iter().all(|v| v.is_finite()));
+    let padded = run_single_graph(
+        &mut backend,
+        &resolver,
+        &[("x", TensorDesc::new(vec![1, 3, 5, 7], DType::Bf16, Layout::Nchw))],
+        &[(&img_vals, DType::Bf16)],
+        DType::Bf16,
+        |net, ins| net.pad_2d(ins[0], 3, 1),
+    );
+    assert_eq!(padded.len(), 3 * 8 * 8);
+    assert_eq!(padded[7], 0.0); // right pad col
+    assert_eq!(padded[5 * 8], 0.0); // bottom pad row
+
+    // WindowAttention shift_size=0 vs shift_size=1 produces finite, distinct outputs.
+    let qkv: Vec<f32> = (0..(4 * 4 * 24))
+        .map(|i| ((i as f32) * 0.17).sin() * 0.5)
+        .collect();
+    let rpb: Vec<f32> = (0..(9 * 2)).map(|i| (i as f32) * 0.03 - 0.1).collect();
+    let qkv_desc = TensorDesc::contiguous(vec![4, 4, 24], DType::Bf16);
+    let rpb_desc = TensorDesc::contiguous(vec![9, 2], DType::F32);
+    let out_unshifted = run_single_graph(
+        &mut backend,
+        &resolver,
+        &[("qkv", qkv_desc.clone()), ("rpb", rpb_desc.clone())],
+        &[(&qkv, DType::Bf16), (&rpb, DType::F32)],
+        DType::Bf16,
+        |net, ins| net.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 0, 0, 0.5),
+    );
+    let out_shifted = run_single_graph(
+        &mut backend,
+        &resolver,
+        &[("qkv", qkv_desc), ("rpb", rpb_desc)],
+        &[(&qkv, DType::Bf16), (&rpb, DType::F32)],
+        DType::Bf16,
+        |net, ins| net.window_attention(ins[0], Some(ins[1]), 2, 2, 2, 4, 4, 1, 1, 0.5),
+    );
+    assert_eq!(out_unshifted.len(), 4 * 4 * 8);
+    assert!(out_unshifted.iter().all(|v| v.is_finite()));
+    assert!(out_shifted.iter().all(|v| v.is_finite()));
+    assert_ne!(out_unshifted, out_shifted);
 }

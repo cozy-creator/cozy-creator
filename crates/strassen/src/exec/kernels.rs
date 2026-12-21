@@ -1,16 +1,11 @@
 //! Pure `const` kernel dispatch table and per-op precision/SM selection (`strassen::exec::kernels`).
 //!
-//! Implements D5/D10/D16/D17/D18:
-//! - Declarative `pub const KERNEL_TABLE: &[KernelRow]` covering `Sm80`, `Sm86`, `Sm89`, `Sm90`,
-//!   `Sm100`, `Sm120`, and `CpuRef` across every [`OpTag`] and [`WeightEncoding`].
-//! - For consumer/GeForce & Blackwell targets (`sm_86`, `sm_89`, `sm_120`), precompiled zero-JIT
-//!   native attention kernels (`strassen_attn_int8_mma`, `strassen_attn_block_sparse_int8_mma`,
-//!   `strassen_flash_attn_d128_causal`, `strassen_flash_attn_d128`) strictly win priority over
-//!   cuDNN runtime-compiled engines so variable prompt lengths never trigger NVRTC JIT stalls.
-//!   cuDNN SDPA (`WorkspaceRule::VendorPrepared`, D18) is selected only when required (e.g.,
-//!   exact BF16 non-128 head dim or Hopper `sm_90` FA3) and always prepared off the critical path.
-//! - [`select_kernel`] refuses missing rows or unmet precision constraints with an explicit per-op
-//!   diagnostic naming node index, op kind, concrete shapes, SM target, and exact mismatch.
+//! Every CUDA row names a real slot in `crates/strassen-kernels/kernels.toml` or cuBLASLt, with the
+//! SM list, activation dtypes, head dims and workspace arguments the registry declares
+//! (`every_kernel_row_matches_kernels_toml` cross-checks them), or is an explicit
+//! `KernelSource::Backend` row for an op `CudaExecBackend` still lowers itself. Library workspaces
+//! are never guessed: they stay unresolved until preparation runs the vendor query (D18), and
+//! planning refuses while any workspace is unresolved.
 
 #![forbid(unsafe_code)]
 
@@ -19,13 +14,12 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    Accumulation, Approximation, Determinism, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
-    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
-    WeightFidelity,
+    DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, PrecisionEffects,
+    PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
 };
 use crate::kernels::SmArch;
 
-/// Concrete execution target architecture for kernel table selection.
+/// Concrete execution target architecture for kernel table selection (one per [`SmArch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecTarget {
@@ -34,7 +28,9 @@ pub enum ExecTarget {
     Sm89,
     Sm90,
     Sm100,
+    Sm103,
     Sm120,
+    Sm121,
     CpuRef,
 }
 
@@ -46,11 +42,13 @@ impl ExecTarget {
         Self::Sm89,
         Self::Sm90,
         Self::Sm100,
+        Self::Sm103,
         Self::Sm120,
+        Self::Sm121,
         Self::CpuRef,
     ];
 
-    /// Canonical string identifier.
+    /// Canonical string identifier (matches the `sm` entries in `kernels.toml`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -59,7 +57,9 @@ impl ExecTarget {
             Self::Sm89 => "sm89",
             Self::Sm90 => "sm90",
             Self::Sm100 => "sm100",
+            Self::Sm103 => "sm103",
             Self::Sm120 => "sm120",
+            Self::Sm121 => "sm121",
             Self::CpuRef => "cpu_ref",
         }
     }
@@ -72,7 +72,9 @@ impl ExecTarget {
             Self::Sm89 => SmMask::SM89,
             Self::Sm90 => SmMask::SM90,
             Self::Sm100 => SmMask::SM100,
+            Self::Sm103 => SmMask::SM103,
             Self::Sm120 => SmMask::SM120,
+            Self::Sm121 => SmMask::SM121,
             Self::CpuRef => SmMask::CPU_REF,
         }
     }
@@ -85,8 +87,10 @@ impl From<SmArch> for ExecTarget {
             SmArch::Sm86 => Self::Sm86,
             SmArch::Sm89 => Self::Sm89,
             SmArch::Sm90 => Self::Sm90,
-            SmArch::Sm100 | SmArch::Sm103 => Self::Sm100,
-            SmArch::Sm120 | SmArch::Sm121 => Self::Sm120,
+            SmArch::Sm100 => Self::Sm100,
+            SmArch::Sm103 => Self::Sm103,
+            SmArch::Sm120 => Self::Sm120,
+            SmArch::Sm121 => Self::Sm121,
         }
     }
 }
@@ -107,8 +111,10 @@ impl SmMask {
     pub const SM89: Self = Self(1 << 2);
     pub const SM90: Self = Self(1 << 3);
     pub const SM100: Self = Self(1 << 4);
-    pub const SM120: Self = Self(1 << 5);
-    pub const CPU_REF: Self = Self(1 << 6);
+    pub const SM103: Self = Self(1 << 5);
+    pub const SM120: Self = Self(1 << 6);
+    pub const SM121: Self = Self(1 << 7);
+    pub const CPU_REF: Self = Self(1 << 8);
 
     pub const ALL_CUDA: Self = Self(
         Self::SM80.0
@@ -116,18 +122,13 @@ impl SmMask {
             | Self::SM89.0
             | Self::SM90.0
             | Self::SM100.0
-            | Self::SM120.0,
+            | Self::SM103.0
+            | Self::SM120.0
+            | Self::SM121.0,
     );
     pub const ALL: Self = Self(Self::ALL_CUDA.0 | Self::CPU_REF.0);
-    pub const SM80_SM86: Self = Self(Self::SM80.0 | Self::SM86.0);
-    pub const SM89_PLUS: Self = Self(Self::SM89.0 | Self::SM90.0 | Self::SM100.0 | Self::SM120.0);
-    pub const SM90_PLUS: Self = Self(Self::SM90.0 | Self::SM100.0 | Self::SM120.0);
-    pub const PRE_BLACKWELL_CUDA: Self =
-        Self(Self::SM80.0 | Self::SM86.0 | Self::SM89.0 | Self::SM90.0);
-    /// Consumer / GeForce & Blackwell targets where precompiled native FA2 d=128 kernels
-    /// strictly outrank cuDNN runtime-compiled engines to eliminate NVRTC JIT stalls.
-    pub const CONSUMER_AND_SM120: Self =
-        Self(Self::SM80.0 | Self::SM86.0 | Self::SM89.0 | Self::SM120.0);
+    /// `kernels.toml` SM list of the INT8 `mma.sync` kernels (no INT8 tensor cores on sm103).
+    pub const INT8_MMA: Self = Self(Self::ALL_CUDA.0 & !Self::SM103.0);
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
@@ -140,15 +141,69 @@ impl SmMask {
     }
 }
 
+/// Activation (non-weight input) dtypes a [`KernelRow`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DTypeMask(u16);
+
+impl DTypeMask {
+    pub const BF16: Self = Self(1 << 0);
+    pub const F16: Self = Self(1 << 1);
+    pub const F32: Self = Self(1 << 2);
+    pub const FLOAT: Self = Self(Self::BF16.0 | Self::F16.0 | Self::F32.0);
+    pub const ANY: Self = Self(u16::MAX);
+
+    #[inline]
+    pub const fn contains(self, dtype: DType) -> bool {
+        let bit = match dtype {
+            DType::Bf16 => Self::BF16.0,
+            DType::Fp16 => Self::F16.0,
+            DType::F32 => Self::F32.0,
+            DType::I8 => 1 << 3,
+            DType::U8 => 1 << 4,
+            DType::Fp8E4m3 => 1 << 5,
+            DType::I32 => 1 << 6,
+            DType::I64 => 1 << 7,
+        };
+        (self.0 & bit) != 0
+    }
+}
+
+/// Activation layouts a [`KernelRow`] accepts. No registry kernel reads [`Layout::Strided`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayoutMask(u8);
+
+impl LayoutMask {
+    pub const CONTIGUOUS: Self = Self(1 << 0);
+    pub const NCHW: Self = Self(Self::CONTIGUOUS.0 | (1 << 1));
+    /// `[B, S, H, D]` (FA2 / cuDNN SDPA native).
+    pub const BSHD: Self = Self(Self::CONTIGUOUS.0 | (1 << 3));
+    pub const DENSE: Self = Self(0b0001_1111);
+
+    #[inline]
+    pub const fn contains(self, layout: Layout) -> bool {
+        let bit = match layout {
+            Layout::Contiguous => 1 << 0,
+            Layout::Nchw => 1 << 1,
+            Layout::Nhwc => 1 << 2,
+            Layout::Bshd => 1 << 3,
+            Layout::Bhsd => 1 << 4,
+            Layout::Strided => 1 << 5,
+        };
+        (self.0 & bit) != 0
+    }
+}
+
 /// Weight encoding requirement on a [`KernelRow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EncodingMatch {
-    /// Matches weightless ops (e.g., `SiluMul`, `Attention`, `RoPE`, `Elementwise`).
+    /// Weightless ops only.
     None,
-    /// Matches ops whose primary weight has this exact [`WeightEncoding`].
+    /// Primary weight has exactly this [`WeightEncoding`].
     Exact(WeightEncoding),
-    /// Matches any weight encoding (or weightless op), e.g., raw byte transfer `WeightH2D`.
+    /// Weightless, or a dense float (`bf16`/`f16`/`f32`) primary weight.
+    DenseFloat,
+    /// Any encoding (raw byte transfer, `WeightH2D`).
     Any,
 }
 
@@ -156,110 +211,73 @@ impl EncodingMatch {
     #[inline]
     pub const fn matches(self, encoding: Option<WeightEncoding>) -> bool {
         match (self, encoding) {
-            (Self::Any, _) => true,
-            (Self::None, None) => true,
+            (Self::Any, _) | (Self::None | Self::DenseFloat, None) => true,
             (Self::Exact(expected), Some(actual)) => (expected as u8) == (actual as u8),
+            (
+                Self::DenseFloat,
+                Some(WeightEncoding::Bf16 | WeightEncoding::F16 | WeightEncoding::F32),
+            ) => true,
             _ => false,
         }
     }
 }
 
-/// Optional head-dimension constraint for attention kernels (e.g., specialized `d=128` FA2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Head-dimension constraint for attention kernels, taken from `kernels.toml` `head_dims`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeadDimConstraint {
     Any,
-    Exact(usize),
+    OneOf(&'static [i32]),
 }
 
 impl HeadDimConstraint {
     #[inline]
-    pub const fn matches(self, head_dim: Option<usize>) -> bool {
+    pub fn matches(self, head_dim: Option<usize>) -> bool {
         match (self, head_dim) {
             (Self::Any, _) => true,
-            (Self::Exact(expected), Some(actual)) => expected == actual,
-            (Self::Exact(_), None) => false,
+            (Self::OneOf(dims), Some(actual)) => {
+                i32::try_from(actual).is_ok_and(|d| dims.contains(&d))
+            }
+            (Self::OneOf(_), None) => false,
         }
     }
 }
 
-/// Exact workspace sizing rule for one [`KernelRow`] (D16/D18).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Workspace rule for one [`KernelRow`] (D18).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkspaceRule {
-    /// Zero extra workspace required.
+    /// The kernel takes no workspace argument.
     Zero,
-    /// Fixed byte workspace.
-    FixedBytes(u64),
-    /// `bytes_per_row * leading_rows` of the primary input tensor.
-    PerRowBytes(u64),
-    /// Rational multiple `ceil(output_bytes * num / den)` of the primary output tensor.
-    OutputMultiple { num: u64, den: u64 },
-    /// D18: Vendor library (cuDNN / cuBLASLt) compiled/prepared off the critical path during
-    /// preparation; exact workspace is known before admission and capped at `max_bytes`.
-    VendorPrepared { default_bytes: u64, max_bytes: u64 },
+    /// Exact bytes come from `query` (a `kernels.toml` `*_workspace_bytes` slot or the cuBLASLt
+    /// heuristic) run during preparation; unknown at selection time.
+    Prepared { query: &'static str },
 }
 
-impl WorkspaceRule {
-    /// Evaluate the exact workspace bytes required for concrete input/output descriptors.
-    pub fn evaluate(
-        self,
-        input_descs: &[&TensorDesc],
-        output_descs: &[&TensorDesc],
-    ) -> Result<u64, PlanError> {
-        match self {
-            Self::Zero => Ok(0),
-            Self::FixedBytes(bytes) => Ok(bytes),
-            Self::PerRowBytes(bytes_per_row) => {
-                let rows = match input_descs.first() {
-                    Some(desc) => desc
-                        .leading_rows()
-                        .map_err(|e| PlanError::InvalidGraph(e.to_string()))?,
-                    None => 1,
-                };
-                rows.checked_mul(bytes_per_row)
-                    .ok_or_else(|| PlanError::ArithmeticOverflow {
-                        context: "workspace per-row calculation".to_owned(),
-                    })
-            }
-            Self::OutputMultiple { num, den } => {
-                if den == 0 {
-                    return Err(PlanError::ArithmeticOverflow {
-                        context: "workspace OutputMultiple denominator is 0".to_owned(),
-                    });
-                }
-                let out_bytes = match output_descs.first() {
-                    Some(desc) => desc
-                        .byte_len()
-                        .map_err(|e| PlanError::InvalidGraph(e.to_string()))?,
-                    None => 0,
-                };
-                let prod = out_bytes
-                    .checked_mul(num)
-                    .ok_or_else(|| PlanError::ArithmeticOverflow {
-                        context: "workspace OutputMultiple numerator overflow".to_owned(),
-                    })?;
-                Ok(prod.div_ceil(den))
-            }
-            Self::VendorPrepared {
-                default_bytes,
-                max_bytes,
-            } => Ok(default_bytes.min(max_bytes)),
-        }
-    }
-
-    #[inline]
-    pub const fn is_vendor_prepared(self) -> bool {
-        matches!(self, Self::VendorPrepared { .. })
-    }
+/// Where a [`KernelRow`]'s implementation lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelSource {
+    /// `kernels.toml` sidecar slot named by `kernel_id`.
+    Sidecar,
+    /// cuBLASLt `cublasLtMatmul` from the system library.
+    CublasLt,
+    /// CPU reference implementation (`ExecTarget::CpuRef` only).
+    CpuReference,
+    /// Executor-level transfer or block marker; no kernel launch.
+    Runtime,
+    /// `CudaExecBackend` lowers the op itself (by `OpKind` and dtype) onto registry kernels; the
+    /// row names that lowering (`cuda_backend::<op>`), not a kernel. Each should become `Sidecar`
+    /// rows naming the slots it calls.
+    Backend,
 }
 
 /// One static entry in [`KERNEL_TABLE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KernelRow {
     pub kernel_id: &'static str,
+    pub source: KernelSource,
     pub op_tag: OpTag,
     pub sm_mask: SmMask,
+    pub activation: DTypeMask,
+    pub layouts: LayoutMask,
     pub encoding: EncodingMatch,
     pub head_dim: HeadDimConstraint,
     pub effects: PrecisionEffects,
@@ -277,9 +295,10 @@ pub struct KernelChoice {
     pub op_tag: OpTag,
     pub target: ExecTarget,
     pub effects: PrecisionEffects,
-    pub workspace_bytes: u64,
+    /// `None` until preparation answers `workspace_query` ([`resolve_workspaces`]).
+    pub workspace_bytes: Option<u64>,
+    pub workspace_query: Option<String>,
     pub capture_safe: bool,
-    pub vendor_prepared: bool,
 }
 
 /// Per-candidate refusal detail explaining why an otherwise matching row was rejected.
@@ -305,6 +324,14 @@ pub enum PlanError {
         detail: String,
         rejections: Vec<CandidateRejection>,
     },
+    #[error(
+        "workspace of '{kernel_id}' at node {node_id} is unknown until preparation runs '{query}'"
+    )]
+    WorkspaceUnresolved {
+        node_id: NodeId,
+        kernel_id: String,
+        query: String,
+    },
     #[error("checked arithmetic overflow in {context}")]
     ArithmeticOverflow { context: String },
     #[error("invalid alignment {align} (must be non-zero power of two)")]
@@ -323,344 +350,179 @@ pub enum PlanError {
     },
 }
 
-const fn exact_effects(
-    accumulation: Accumulation,
-    sparsity: Sparsity,
-    determinism: Determinism,
-) -> PrecisionEffects {
+const EXACT: PrecisionEffects = PrecisionEffects::EXACT_DENSE_F32;
+
+const fn exact_sparsity(sparsity: Sparsity) -> PrecisionEffects {
+    PrecisionEffects { sparsity, ..EXACT }
+}
+
+const fn int8_attention(sparsity: Sparsity) -> PrecisionEffects {
     PrecisionEffects {
-        operand_quant: OperandQuant::Full,
-        weight_fidelity: WeightFidelity::Exact,
-        accumulation,
-        approximation: Approximation::Exact,
+        operand_quant: OperandQuant::Int8,
         sparsity,
-        determinism,
+        ..EXACT
     }
 }
 
-const fn quant_effects(
-    operand_quant: OperandQuant,
-    weight_fidelity: WeightFidelity,
-    accumulation: Accumulation,
-    determinism: Determinism,
-) -> PrecisionEffects {
-    PrecisionEffects {
-        operand_quant,
-        weight_fidelity,
-        accumulation,
-        approximation: Approximation::Exact,
-        sparsity: Sparsity::Dense,
-        determinism,
-    }
-}
-
-const fn row(
-    kernel_id: &'static str,
-    op_tag: OpTag,
-    sm_mask: SmMask,
-    encoding: EncodingMatch,
-    effects: PrecisionEffects,
-    workspace: WorkspaceRule,
-    capture_safe: bool,
-    priority: u16,
-) -> KernelRow {
-    KernelRow {
-        kernel_id,
-        op_tag,
-        sm_mask,
-        encoding,
-        head_dim: HeadDimConstraint::Any,
-        effects,
-        workspace,
-        capture_safe,
-        priority,
-    }
-}
-
-const fn attn_row(
-    kernel_id: &'static str,
-    sm_mask: SmMask,
-    head_dim: HeadDimConstraint,
-    effects: PrecisionEffects,
-    workspace: WorkspaceRule,
-    capture_safe: bool,
-    priority: u16,
-) -> KernelRow {
-    KernelRow {
-        kernel_id,
-        op_tag: OpTag::Attention,
-        sm_mask,
-        encoding: EncodingMatch::None,
-        head_dim,
-        effects,
-        workspace,
-        capture_safe,
-        priority,
-    }
-}
-
-const CUBLASLT_WORKSPACE: WorkspaceRule = WorkspaceRule::VendorPrepared {
-    default_bytes: 32 * 1024 * 1024,
-    max_bytes: 64 * 1024 * 1024,
+const CUBLASLT_WORKSPACE: WorkspaceRule = WorkspaceRule::Prepared {
+    query: "cublasLtMatmulAlgoGetHeuristic",
 };
 
-const CUDNN_SDPA_WORKSPACE: WorkspaceRule = WorkspaceRule::VendorPrepared {
-    default_bytes: 16 * 1024 * 1024,
-    max_bytes: 64 * 1024 * 1024,
+const BASE: KernelRow = KernelRow {
+    kernel_id: "",
+    source: KernelSource::Sidecar,
+    op_tag: OpTag::BlockEnter,
+    sm_mask: SmMask::ALL_CUDA,
+    activation: DTypeMask::ANY,
+    layouts: LayoutMask::DENSE,
+    encoding: EncodingMatch::None,
+    head_dim: HeadDimConstraint::Any,
+    effects: EXACT,
+    workspace: WorkspaceRule::Zero,
+    capture_safe: true,
+    priority: 10,
 };
 
-const CONV_WORKSPACE: WorkspaceRule = WorkspaceRule::VendorPrepared {
-    default_bytes: 16 * 1024 * 1024,
-    max_bytes: 128 * 1024 * 1024,
-};
+/// `kernels.toml` row for every CUDA SM, weight encoding matching its activation dtype.
+#[rustfmt::skip]
+const fn sidecar(kernel_id: &'static str, op_tag: OpTag, activation: DTypeMask, encoding: EncodingMatch, workspace: WorkspaceRule) -> KernelRow {
+    KernelRow { kernel_id, op_tag, activation, encoding, workspace, ..BASE }
+}
 
-/// Pure `const` kernel dispatch table covering `Sm80..Sm120` + `CpuRef` across every [`OpTag`]
-/// and [`WeightEncoding`].
+#[rustfmt::skip]
+const fn attention(kernel_id: &'static str, sm_mask: SmMask, activation: DTypeMask, head_dim: HeadDimConstraint, effects: PrecisionEffects, workspace: WorkspaceRule, priority: u16) -> KernelRow {
+    KernelRow { kernel_id, op_tag: OpTag::Attention, sm_mask, activation, layouts: LayoutMask::BSHD, head_dim, effects, workspace, priority, ..BASE }
+}
+
+#[rustfmt::skip]
+const fn cublaslt(kernel_id: &'static str, activation: DTypeMask, w: WeightEncoding) -> KernelRow {
+    KernelRow { kernel_id, source: KernelSource::CublasLt, op_tag: OpTag::Linear, activation, encoding: EncodingMatch::Exact(w), workspace: CUBLASLT_WORKSPACE, ..BASE }
+}
+
+#[rustfmt::skip]
+const fn cpu(kernel_id: &'static str, op_tag: OpTag, effects: PrecisionEffects) -> KernelRow {
+    KernelRow { kernel_id, source: KernelSource::CpuReference, op_tag, sm_mask: SmMask::CPU_REF, activation: DTypeMask::FLOAT, encoding: EncodingMatch::DenseFloat, effects, ..BASE }
+}
+
+#[rustfmt::skip]
+const fn runtime(kernel_id: &'static str, op_tag: OpTag, sm_mask: SmMask, encoding: EncodingMatch) -> KernelRow {
+    KernelRow { kernel_id, source: KernelSource::Runtime, op_tag, sm_mask, encoding, priority: 0, ..BASE }
+}
+
+#[rustfmt::skip]
+const fn backend(kernel_id: &'static str, op_tag: OpTag, encoding: EncodingMatch) -> KernelRow {
+    KernelRow { kernel_id, source: KernelSource::Backend, op_tag, activation: DTypeMask::FLOAT, encoding, priority: 50, ..BASE }
+}
+
+#[rustfmt::skip]
+const fn conv2d(kernel_id: &'static str, activation: DTypeMask, w: EncodingMatch, query: &'static str) -> KernelRow {
+    KernelRow { layouts: LayoutMask::NCHW, ..sidecar(kernel_id, OpTag::Conv2d, activation, w, WorkspaceRule::Prepared { query }) }
+}
+
+const BF16: DTypeMask = DTypeMask::BF16;
+const F16: DTypeMask = DTypeMask::F16;
+const F32: DTypeMask = DTypeMask::F32;
+const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
+const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
+const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
+const NO_W: EncodingMatch = EncodingMatch::None;
+const ZERO: WorkspaceRule = WorkspaceRule::Zero;
+
+/// Every row names a real implementation; see `every_kernel_row_matches_kernels_toml`.
+#[rustfmt::skip]
 pub const KERNEL_TABLE: &[KernelRow] = &[
-    // --- Norms (RmsNorm / LayerNorm / GroupNorm) ---
-    row("strassen_rms_norm_cuda", OpTag::RmsNorm, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_rms_norm_bf16_cuda", OpTag::RmsNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_rms_norm_f16_cuda", OpTag::RmsNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_rms_norm_f32_cuda", OpTag::RmsNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_rms_norm", OpTag::RmsNorm, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_rms_norm_bf16", OpTag::RmsNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_rms_norm_f16", OpTag::RmsNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_rms_norm_f32", OpTag::RmsNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_layer_norm_cuda", OpTag::LayerNorm, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_layer_norm_bf16_cuda", OpTag::LayerNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_layer_norm_f16_cuda", OpTag::LayerNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_layer_norm_f32_cuda", OpTag::LayerNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_layer_norm", OpTag::LayerNorm, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_layer_norm_bf16", OpTag::LayerNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_layer_norm_f16", OpTag::LayerNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_layer_norm_f32", OpTag::LayerNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_group_norm_cuda", OpTag::GroupNorm, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::PerRowBytes(8), true, 10),
-    row("strassen_group_norm_bf16_cuda", OpTag::GroupNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::PerRowBytes(8), true, 10),
-    row("strassen_group_norm_f16_cuda", OpTag::GroupNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::PerRowBytes(8), true, 10),
-    row("strassen_group_norm_f32_cuda", OpTag::GroupNorm, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::PerRowBytes(8), true, 10),
-    row("cpu_ref_group_norm", OpTag::GroupNorm, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_group_norm_bf16", OpTag::GroupNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_group_norm_f16", OpTag::GroupNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_group_norm_f32", OpTag::GroupNorm, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    // --- Linear (all 8 weight encodings across SM80..SM120 + CpuRef) ---
-    row("cublaslt_linear_bf16", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("cublaslt_linear_f16", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("cublaslt_linear_f32", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("strassen_gemm_int8_tma", OpTag::Linear, SmMask::SM90_PLUS, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("strassen_gemm_int8_mma", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 20),
-    row("strassen_gemm_fp8_tcgen05", OpTag::Linear, SmMask::SM100, EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("strassen_gemm_fp8_tma", OpTag::Linear, SmMask::SM90.union(SmMask::SM120), EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("cublaslt_gemm_fp8", OpTag::Linear, SmMask::SM89_PLUS, EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), CUBLASLT_WORKSPACE, true, 20),
-    row("strassen_gemm_fp8_dequant_bf16", OpTag::Linear, SmMask::SM80_SM86, EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Full, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 20),
-    row("strassen_gemm_nvfp4_tcgen05", OpTag::Linear, SmMask::SM100, EncodingMatch::Exact(WeightEncoding::NvFp4), quant_effects(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(32), true, 10),
-    row("strassen_gemm_nvfp4_mma", OpTag::Linear, SmMask::SM120, EncodingMatch::Exact(WeightEncoding::NvFp4), quant_effects(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(32), true, 10),
-    row("strassen_gemm_nvfp4_dequant_bf16", OpTag::Linear, SmMask::PRE_BLACKWELL_CUDA, EncodingMatch::Exact(WeightEncoding::NvFp4), quant_effects(OperandQuant::Full, WeightFidelity::NvFp4, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 20),
-    row("strassen_gemm_ggml_q8_0", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::GgmlQ8_0), quant_effects(OperandQuant::Int8, WeightFidelity::GgmlQ8_0, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("strassen_gemm_ggml_q4k", OpTag::Linear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::GgmlQ4K), quant_effects(OperandQuant::Int8, WeightFidelity::GgmlQ4K, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-
-    row("cpu_ref_linear_bf16", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_f16", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_f32", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_int8", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Full, WeightFidelity::Int8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_fp8", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Full, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_nvfp4", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::NvFp4), quant_effects(OperandQuant::Full, WeightFidelity::NvFp4, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_ggml_q8_0", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::GgmlQ8_0), quant_effects(OperandQuant::Full, WeightFidelity::GgmlQ8_0, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_linear_ggml_q4k", OpTag::Linear, SmMask::CPU_REF, EncodingMatch::Exact(WeightEncoding::GgmlQ4K), quant_effects(OperandQuant::Full, WeightFidelity::GgmlQ4K, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::Zero, true, 10),
-
-    // --- Attention ---
-    // Precompiled zero-JIT kernels win FIRST on sm_80/sm_86/sm_89/sm_120 (and sm_100 where
-    // applicable); cuDNN SDPA (VendorPrepared, D18) is used only for Hopper FA3 or when exact
-    // BF16 non-128 head_dim requires vendor support, eliminating sm_120 NVRTC JIT stalls.
-    attn_row(
-        "strassen_attn_block_sparse_int8_mma",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Any,
-        PrecisionEffects {
-            operand_quant: OperandQuant::Int8,
-            weight_fidelity: WeightFidelity::Exact,
-            accumulation: Accumulation::F32,
-            approximation: Approximation::Exact,
-            sparsity: Sparsity::BlockSparse,
-            determinism: Determinism::Deterministic,
-        },
-        WorkspaceRule::OutputMultiple { num: 1, den: 4 },
-        true,
-        5,
-    ),
-    attn_row(
-        "strassen_attn_int8_mma",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Any,
-        PrecisionEffects {
-            operand_quant: OperandQuant::Int8,
-            weight_fidelity: WeightFidelity::Exact,
-            accumulation: Accumulation::F32,
-            approximation: Approximation::Exact,
-            sparsity: Sparsity::Dense,
-            determinism: Determinism::Deterministic,
-        },
-        WorkspaceRule::OutputMultiple { num: 1, den: 4 },
-        true,
-        6,
-    ),
-    attn_row(
-        "cudnn_sdpa_fa3_hopper",
-        SmMask::SM90,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Dense, Determinism::Deterministic),
-        CUDNN_SDPA_WORKSPACE,
-        true,
-        8,
-    ),
-    attn_row(
-        "cudnn_sdpa_fa3_hopper_causal",
-        SmMask::SM90,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Causal, Determinism::Deterministic),
-        CUDNN_SDPA_WORKSPACE,
-        true,
-        8,
-    ),
-    attn_row(
-        "strassen_flash_attn_d128_causal",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Exact(128),
-        exact_effects(Accumulation::F32, Sparsity::Causal, Determinism::Deterministic),
-        WorkspaceRule::OutputMultiple { num: 1, den: 4 },
-        true,
-        10,
-    ),
-    attn_row(
-        "strassen_flash_attn_d128",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Exact(128),
-        exact_effects(Accumulation::F32, Sparsity::Dense, Determinism::Deterministic),
-        WorkspaceRule::OutputMultiple { num: 1, den: 4 },
-        true,
-        10,
-    ),
-    attn_row(
-        "cudnn_sdpa_dense_prepared",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Dense, Determinism::Deterministic),
-        CUDNN_SDPA_WORKSPACE,
-        true,
-        25,
-    ),
-    attn_row(
-        "cudnn_sdpa_causal_prepared",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Causal, Determinism::Deterministic),
-        CUDNN_SDPA_WORKSPACE,
-        true,
-        25,
-    ),
-    attn_row(
-        "strassen_flash_attn_dense_fp16acc",
-        SmMask::ALL_CUDA,
-        HeadDimConstraint::Any,
-        PrecisionEffects {
-            operand_quant: OperandQuant::Full,
-            weight_fidelity: WeightFidelity::Exact,
-            accumulation: Accumulation::F16,
-            approximation: Approximation::FastMath,
-            sparsity: Sparsity::Dense,
-            determinism: Determinism::Deterministic,
-        },
-        WorkspaceRule::OutputMultiple { num: 1, den: 4 },
-        true,
-        40,
-    ),
-    attn_row(
-        "cpu_ref_attn_dense",
-        SmMask::CPU_REF,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Dense, Determinism::Deterministic),
-        WorkspaceRule::Zero,
-        true,
-        10,
-    ),
-    attn_row(
-        "cpu_ref_attn_causal",
-        SmMask::CPU_REF,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::Causal, Determinism::Deterministic),
-        WorkspaceRule::Zero,
-        true,
-        10,
-    ),
-    attn_row(
-        "cpu_ref_attn_block_sparse",
-        SmMask::CPU_REF,
-        HeadDimConstraint::Any,
-        exact_effects(Accumulation::F32, Sparsity::BlockSparse, Determinism::Deterministic),
-        WorkspaceRule::Zero,
-        true,
-        10,
-    ),
-
-    // --- RoPE & Explicit Composites (D17) ---
-    row("strassen_rope_cuda", OpTag::RoPE, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_rope", OpTag::RoPE, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_qk_norm_rope_bf16", OpTag::QkNormRope, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_qk_norm_rope_f16", OpTag::QkNormRope, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("strassen_qk_norm_rope_f32", OpTag::QkNormRope, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_qk_norm_rope", OpTag::QkNormRope, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_modulate_linear_bf16", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("strassen_modulate_linear_f16", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("strassen_modulate_linear_f32", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, CUBLASLT_WORKSPACE, true, 10),
-    row("strassen_modulate_linear_int8", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("strassen_modulate_linear_fp8", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Fp8), quant_effects(OperandQuant::Fp8, WeightFidelity::Fp8, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(16), true, 10),
-    row("strassen_modulate_linear_nvfp4", OpTag::ModulateLinear, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::NvFp4), quant_effects(OperandQuant::NvFp4, WeightFidelity::NvFp4, Accumulation::F32, Determinism::Deterministic), WorkspaceRule::PerRowBytes(32), true, 10),
-    row("cpu_ref_modulate_linear", OpTag::ModulateLinear, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_silu_mul_cuda", OpTag::SiluMul, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_silu_mul", OpTag::SiluMul, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    // --- Convolutions ---
-    row("cudnn_conv2d_bf16", OpTag::Conv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("cudnn_conv2d_f16", OpTag::Conv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("cudnn_conv2d_f32", OpTag::Conv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("strassen_conv2d_int8", OpTag::Conv2d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32, Determinism::Deterministic), WorkspaceRule::OutputMultiple { num: 1, den: 2 }, true, 10),
-    row("cpu_ref_conv2d", OpTag::Conv2d, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_conv3d_bf16", OpTag::Conv3d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Bf16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("strassen_conv3d_f16", OpTag::Conv3d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F16), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("strassen_conv3d_f32", OpTag::Conv3d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::F32), PrecisionEffects::EXACT_DENSE_F32, CONV_WORKSPACE, true, 10),
-    row("strassen_conv3d_int8_mma", OpTag::Conv3d, SmMask::ALL_CUDA, EncodingMatch::Exact(WeightEncoding::Int8), quant_effects(OperandQuant::Int8, WeightFidelity::Int8, Accumulation::I32, Determinism::Deterministic), WorkspaceRule::OutputMultiple { num: 1, den: 2 }, true, 10),
-    row("cpu_ref_conv3d", OpTag::Conv3d, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    // --- Elementwise / Cast / Layout / Collective / Transfer / Block Markers ---
-    row("strassen_elementwise_cuda", OpTag::Elementwise, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_elementwise", OpTag::Elementwise, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_cast_cuda", OpTag::Cast, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_cast", OpTag::Cast, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_reshape_cuda", OpTag::Reshape, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_reshape", OpTag::Reshape, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_slice_cuda", OpTag::Slice, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_slice", OpTag::Slice, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("strassen_concat_cuda", OpTag::Concat, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_concat", OpTag::Concat, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("nccl_all_to_all", OpTag::AllToAll, SmMask::ALL_CUDA, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::OutputMultiple { num: 1, den: 1 }, false, 10),
-    row("cpu_ref_all_to_all", OpTag::AllToAll, SmMask::CPU_REF, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("cuda_async_weight_h2d", OpTag::WeightH2D, SmMask::ALL_CUDA, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-    row("cpu_ref_weight_h2d", OpTag::WeightH2D, SmMask::CPU_REF, EncodingMatch::Any, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 10),
-
-    row("marker_block_enter", OpTag::BlockEnter, SmMask::ALL, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 0),
-    row("marker_block_exit", OpTag::BlockExit, SmMask::ALL, EncodingMatch::None, PrecisionEffects::EXACT_DENSE_F32, WorkspaceRule::Zero, true, 0),
+    sidecar("rms_norm_bf16", OpTag::RmsNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("rms_norm_f16", OpTag::RmsNorm, F16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("rms_norm_f32", OpTag::RmsNorm, F32, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_bf16", OpTag::LayerNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_f16", OpTag::LayerNorm, F16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("layer_norm_f32", OpTag::LayerNorm, F32, EncodingMatch::DenseFloat, ZERO),
+    sidecar("group_norm_bf16", OpTag::GroupNorm, BF16, EncodingMatch::DenseFloat, ZERO),
+    sidecar("group_norm_f16", OpTag::GroupNorm, F16, EncodingMatch::DenseFloat, ZERO),
+    cublaslt("cublaslt_matmul_bf16", BF16, WeightEncoding::Bf16),
+    cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
+    cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
+    // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
+    // The CUDA backend launches the FA2 kernels at head_dim 128 only; other head dims go to cuDNN.
+    attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
+    attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
+    attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
+    attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
+    sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
+    conv2d("cudnn_conv2d_bf16", BF16, W_BF16, "cudnn_conv2d_workspace_bytes"),
+    conv2d("cudnn_conv2d_f16", F16, W_F16, "cudnn_conv2d_f16_workspace_bytes"),
+    sidecar("conv3d_bf16", OpTag::Conv3d, BF16, W_BF16, ZERO),
+    sidecar("conv3d_f16", OpTag::Conv3d, F16, W_F16, ZERO),
+    sidecar("conv3d_f32", OpTag::Conv3d, F32, W_F32, ZERO),
+    sidecar("cast", OpTag::Cast, DTypeMask::FLOAT, NO_W, ZERO),
+    sidecar("copy_strided", OpTag::Reshape, DTypeMask::ANY, NO_W, ZERO),
+    sidecar("copy_strided", OpTag::Slice, DTypeMask::ANY, NO_W, ZERO),
+    runtime("cuMemcpyHtoDAsync", OpTag::WeightH2D, SmMask::ALL_CUDA, EncodingMatch::Any),
+    runtime("cpu_ref_weight_h2d", OpTag::WeightH2D, SmMask::CPU_REF, EncodingMatch::Any),
+    runtime("block_enter", OpTag::BlockEnter, SmMask::ALL, NO_W),
+    runtime("block_exit", OpTag::BlockExit, SmMask::ALL, NO_W),
+    cpu("cpu_ref_rms_norm", OpTag::RmsNorm, EXACT),
+    cpu("cpu_ref_layer_norm", OpTag::LayerNorm, EXACT),
+    cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
+    cpu("cpu_ref_linear", OpTag::Linear, EXACT),
+    cpu("cpu_ref_modulate_linear", OpTag::ModulateLinear, EXACT),
+    cpu("cpu_ref_attention", OpTag::Attention, EXACT),
+    cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)),
+    cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)),
+    cpu("cpu_ref_rope", OpTag::RoPE, EXACT),
+    cpu("cpu_ref_qk_norm_rope", OpTag::QkNormRope, EXACT),
+    cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
+    cpu("cpu_ref_conv2d", OpTag::Conv2d, EXACT),
+    cpu("cpu_ref_conv3d", OpTag::Conv3d, EXACT),
+    cpu("cpu_ref_elementwise", OpTag::Elementwise, EXACT),
+    cpu("cpu_ref_cast", OpTag::Cast, EXACT),
+    cpu("cpu_ref_reshape", OpTag::Reshape, EXACT),
+    cpu("cpu_ref_slice", OpTag::Slice, EXACT),
+    cpu("cpu_ref_concat", OpTag::Concat, EXACT),
+    // Ops `CudaExecBackend` lowers without a registry-named row yet.
+    backend("cuda_backend::elementwise", OpTag::Elementwise, NO_W),
+    backend("cuda_backend::rope", OpTag::RoPE, NO_W),
+    KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
+    backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
+    // F32 conv2d has no cuDNN registry slot; the backend lowers it with a workspace.
+    KernelRow { activation: F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "cudnn_conv2d_workspace_bytes" }, ..backend("cuda_backend::conv2d_f32", OpTag::Conv2d, W_F32) },
+    backend("cuda_backend::weight_const", OpTag::WeightConst, EncodingMatch::Any),
+    backend("cuda_backend::permute", OpTag::Permute, NO_W),
+    backend("cuda_backend::pixel_shuffle", OpTag::PixelShuffle, NO_W),
+    backend("cuda_backend::pad_2d", OpTag::Pad2d, NO_W),
+    backend("cuda_backend::batch_norm_2d", OpTag::BatchNorm2d, EncodingMatch::Any),
+    backend("cuda_backend::adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, NO_W),
+    backend("cuda_backend::interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, NO_W),
+    backend("cuda_backend::window_partition_shift", OpTag::WindowPartitionShift, NO_W),
+    backend("cuda_backend::window_attention", OpTag::WindowAttention, NO_W),
+    backend("cuda_backend::window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, NO_W),
+    backend("cuda_backend::deform_conv2d", OpTag::DeformConv2d, EncodingMatch::Any),
+    backend("cuda_backend::mul_spatial_gate", OpTag::MulSpatialGate, NO_W),
+    backend("cuda_backend::l2_normalize_rows", OpTag::L2NormalizeRows, NO_W),
+    backend("cuda_backend::bmm_nt", OpTag::BmmNT, NO_W),
+    backend("cuda_backend::scale_softmax_rows", OpTag::ScaleSoftmaxRows, EncodingMatch::Any),
+    backend("cuda_backend::aim_gate_fuse", OpTag::AimGateFuse, NO_W),
+    cpu("cpu_ref_weight_const", OpTag::WeightConst, EXACT),
+    cpu("cpu_ref_permute", OpTag::Permute, EXACT),
+    cpu("cpu_ref_pixel_shuffle", OpTag::PixelShuffle, EXACT),
+    cpu("cpu_ref_pad_2d", OpTag::Pad2d, EXACT),
+    cpu("cpu_ref_batch_norm_2d", OpTag::BatchNorm2d, EXACT),
+    cpu("cpu_ref_adaptive_avg_pool_2d", OpTag::AdaptiveAvgPool2d, EXACT),
+    cpu("cpu_ref_interpolate_2d_bilinear", OpTag::Interpolate2dBilinear, EXACT),
+    cpu("cpu_ref_window_partition_shift", OpTag::WindowPartitionShift, EXACT),
+    cpu("cpu_ref_window_attention", OpTag::WindowAttention, EXACT),
+    cpu("cpu_ref_window_unpartition_unshift", OpTag::WindowUnpartitionUnshift, EXACT),
+    cpu("cpu_ref_deform_conv2d", OpTag::DeformConv2d, EXACT),
+    cpu("cpu_ref_mul_spatial_gate", OpTag::MulSpatialGate, EXACT),
+    cpu("cpu_ref_l2_normalize_rows", OpTag::L2NormalizeRows, EXACT),
+    cpu("cpu_ref_bmm_nt", OpTag::BmmNT, EXACT),
+    cpu("cpu_ref_scale_softmax_rows", OpTag::ScaleSoftmaxRows, EXACT),
+    cpu("cpu_ref_aim_gate_fuse", OpTag::AimGateFuse, EXACT),
 ];
 
 /// Select one kernel from [`KERNEL_TABLE`] for `node` on `target`, enforcing every independent
@@ -686,6 +548,8 @@ pub fn select_kernel_from_table(
 ) -> Result<KernelChoice, PlanError> {
     let op_tag = node.op.tag();
     let encoding = node.op.weight_encoding();
+    // Dtype and layout come from the primary input; auxiliary inputs (RoPE cos/sin tables) differ.
+    let primary = input_descs.first();
     let head_dim = match &node.op {
         OpKind::Attention(params) => Some(params.head_dim),
         OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
@@ -708,16 +572,14 @@ pub fn select_kernel_from_table(
     let mut structural_matches = 0usize;
 
     for candidate in table {
-        if candidate.op_tag != op_tag {
-            continue;
-        }
-        if !candidate.sm_mask.contains(target) {
-            continue;
-        }
-        if !candidate.encoding.matches(encoding) {
-            continue;
-        }
-        if !candidate.head_dim.matches(head_dim) {
+        if candidate.op_tag != op_tag
+            || !candidate.sm_mask.contains(target)
+            || !candidate.encoding.matches(encoding)
+            || !candidate.head_dim.matches(head_dim)
+            || !primary.is_none_or(|d| {
+                candidate.activation.contains(d.dtype) && candidate.layouts.contains(d.layout)
+            })
+        {
             continue;
         }
         structural_matches += 1;
@@ -727,8 +589,7 @@ pub fn select_kernel_from_table(
                 let replace = match best {
                     None => true,
                     Some(prev) => {
-                        (candidate.priority, candidate.kernel_id)
-                            < (prev.priority, prev.kernel_id)
+                        (candidate.priority, candidate.kernel_id) < (prev.priority, prev.kernel_id)
                     }
                 };
                 if replace {
@@ -752,7 +613,7 @@ pub fn select_kernel_from_table(
             .collect();
         let detail = if structural_matches == 0 {
             format!(
-                "no kernel table row for op={op_tag}, target={target}, encoding={encoding:?}, head_dim={head_dim:?}"
+                "no kernel table row for op={op_tag}, target={target}, encoding={encoding:?}, head_dim={head_dim:?}, primary input={primary:?}"
             )
         } else {
             let reasons: Vec<String> = rejections
@@ -779,7 +640,10 @@ pub fn select_kernel_from_table(
         });
     };
 
-    let workspace_bytes = chosen.workspace.evaluate(input_descs, output_descs)?;
+    let (workspace_bytes, workspace_query) = match chosen.workspace {
+        WorkspaceRule::Zero => (Some(0), None),
+        WorkspaceRule::Prepared { query } => (None, Some(query.to_owned())),
+    };
     Ok(KernelChoice {
         node_id: node.id,
         kernel_id: chosen.kernel_id.to_owned(),
@@ -787,9 +651,25 @@ pub fn select_kernel_from_table(
         target,
         effects: chosen.effects,
         workspace_bytes,
+        workspace_query,
         capture_safe: chosen.capture_safe,
-        vendor_prepared: chosen.workspace.is_vendor_prepared(),
     })
+}
+
+/// D18: fill every unresolved workspace with the bytes preparation measured for this node's
+/// concrete descriptors (`query(node, choice)` runs the cuDNN / cuBLASLt / sidecar query).
+pub fn resolve_workspaces(
+    graph: &OpGraph,
+    choices: &mut [KernelChoice],
+    mut query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
+) -> Result<(), PlanError> {
+    for choice in choices.iter_mut().filter(|c| c.workspace_bytes.is_none()) {
+        let node = graph.node(choice.node_id).ok_or_else(|| {
+            PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
+        })?;
+        choice.workspace_bytes = Some(query(node, choice)?);
+    }
+    Ok(())
 }
 
 /// Resolve kernels for every node in `graph` on `target` using [`KERNEL_TABLE`].
@@ -838,4 +718,282 @@ pub fn select_kernels_for_graph_with_table(
         )?);
     }
     Ok(choices)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+    use crate::exec::graph::SparsityMask;
+    use crate::exec::graph::{AttentionMask, AttentionParams, GraphBuilder, OperandQuantMask};
+    use crate::exec::planner::{HardwareBudget, compile_plan_ladder, compile_plan_ladder_prepared};
+
+    const KERNELS_TOML: &str = include_str!("../../../strassen-kernels/kernels.toml");
+
+    #[derive(Default)]
+    struct Entry {
+        sm: Vec<String>,
+        domain: Vec<String>,
+        head_dims: Vec<i32>,
+        takes_workspace: bool,
+    }
+
+    fn toml_list(line: &str) -> Vec<String> {
+        let rhs = line.split_once('=').map_or("", |(_, r)| r).trim();
+        let inner = rhs.trim_start_matches('[').trim_end_matches(']');
+        inner
+            .split(',')
+            .map(|s| s.trim().trim_matches('"').to_owned())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// `[[kernel]]` entries of `kernels.toml` by name.
+    fn registry() -> BTreeMap<String, Entry> {
+        let mut out = BTreeMap::new();
+        for chunk in KERNELS_TOML.split("[[kernel]]").skip(1) {
+            let (mut name, mut e) = (None, Entry::default());
+            for line in chunk
+                .split("\n[[")
+                .next()
+                .unwrap_or(chunk)
+                .lines()
+                .map(str::trim)
+            {
+                match line.split_once(" = ").map(|(k, _)| k) {
+                    Some("name") => name = toml_list(line).pop(),
+                    Some("sm") => e.sm = toml_list(line),
+                    Some("domain") => e.domain = toml_list(line),
+                    Some("head_dims") => {
+                        e.head_dims = toml_list(line).iter().map(|d| d.parse().unwrap()).collect();
+                    }
+                    _ => e.takes_workspace |= line.starts_with("[\"workspace_bytes\""),
+                }
+            }
+            out.insert(name.expect("[[kernel]] without name"), e);
+        }
+        out
+    }
+
+    #[test]
+    fn every_kernel_row_matches_kernels_toml() {
+        let reg = registry();
+        assert!(reg.len() > 200, "kernels.toml parse");
+        let dtypes = [
+            DType::Bf16,
+            DType::Fp16,
+            DType::F32,
+            DType::I8,
+            DType::Fp8E4m3,
+        ];
+        let mut seen = BTreeSet::new();
+        for row in KERNEL_TABLE {
+            let id = row.kernel_id;
+            assert!(seen.insert((id, row.op_tag)), "duplicate row {id}");
+            match row.source {
+                KernelSource::Sidecar => {
+                    let e = reg
+                        .get(id)
+                        .unwrap_or_else(|| panic!("'{id}' is not in kernels.toml"));
+                    for &t in ExecTarget::ALL.iter().filter(|&&t| row.sm_mask.contains(t)) {
+                        assert!(e.sm.iter().any(|s| s == t.as_str()), "'{id}' claims {t}");
+                    }
+                    let floats: Vec<DType> = [
+                        ("bf16", DType::Bf16),
+                        ("f16", DType::Fp16),
+                        ("f32", DType::F32),
+                    ]
+                    .into_iter()
+                    .filter(|(tag, _)| e.domain.iter().any(|d| d == *tag))
+                    .map(|(_, dt)| dt)
+                    .collect();
+                    for dt in dtypes.into_iter().filter(|&dt| row.activation.contains(dt)) {
+                        // An empty domain is dtype-generic (`cast`, `copy_strided`).
+                        assert!(
+                            e.domain.is_empty() || floats.contains(&dt),
+                            "'{id}' reads {dt}"
+                        );
+                    }
+                    let has = |tag: &str| e.domain.iter().any(|d| d == tag);
+                    if floats.is_empty() && !e.domain.is_empty() {
+                        assert_ne!(
+                            row.effects.operand_quant,
+                            OperandQuant::Full,
+                            "'{id}' quantizes"
+                        );
+                    }
+                    if has("causal") {
+                        assert_eq!(row.effects.sparsity, Sparsity::Causal, "'{id}' is causal");
+                    }
+                    let dims = if has("head_dim_128") {
+                        vec![128]
+                    } else {
+                        e.head_dims.clone()
+                    };
+                    if !dims.is_empty() {
+                        let HeadDimConstraint::OneOf(row_dims) = row.head_dim else {
+                            panic!("'{id}' supports only head dims {dims:?}");
+                        };
+                        assert!(
+                            row_dims.iter().all(|d| dims.contains(d)),
+                            "'{id}' head dims"
+                        );
+                    }
+                    match row.workspace {
+                        WorkspaceRule::Zero => {
+                            assert!(!e.takes_workspace, "'{id}' takes workspace")
+                        }
+                        WorkspaceRule::Prepared { query } => {
+                            assert!(e.takes_workspace, "'{id}' takes no workspace");
+                            assert!(reg.contains_key(query), "'{query}' is not in kernels.toml");
+                        }
+                    }
+                }
+                KernelSource::CublasLt => {
+                    assert_eq!(row.op_tag, OpTag::Linear);
+                    assert!(!row.sm_mask.contains(ExecTarget::CpuRef));
+                    assert_eq!(row.workspace, CUBLASLT_WORKSPACE);
+                }
+                KernelSource::CpuReference => {
+                    assert_eq!(row.sm_mask, SmMask::CPU_REF, "'{id}' is CPU-only");
+                    assert_eq!(row.workspace, WorkspaceRule::Zero);
+                }
+                KernelSource::Backend => {
+                    assert!(
+                        id.starts_with("cuda_backend::"),
+                        "'{id}' must not look like a kernel"
+                    );
+                    assert_eq!(row.sm_mask, SmMask::ALL_CUDA);
+                    // A backend lowering must not shadow a registry row for the same op and dtype.
+                    let shadows = |r: &&KernelRow| {
+                        matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)
+                            && r.op_tag == row.op_tag
+                            && dtypes
+                                .iter()
+                                .any(|&d| r.activation.contains(d) && row.activation.contains(d))
+                    };
+                    assert!(
+                        !KERNEL_TABLE.iter().any(|r| shadows(&r)),
+                        "'{id}' shadows a registry row"
+                    );
+                }
+                KernelSource::Runtime => {
+                    let structural = [OpTag::WeightH2D, OpTag::BlockEnter, OpTag::BlockExit];
+                    assert!(structural.contains(&row.op_tag), "'{id}' is not a kernel");
+                }
+            }
+        }
+    }
+
+    fn attention_graph(
+        dtype: DType,
+        head_dim: usize,
+        mask: AttentionMask,
+        req: PrecisionReq,
+    ) -> OpGraph {
+        let mut gb = GraphBuilder::new();
+        let desc = TensorDesc::contiguous(vec![1, 64, 8, head_dim], dtype);
+        let (q, k, v) = (
+            gb.input("q", desc.clone()),
+            gb.input("k", desc.clone()),
+            gb.input("v", desc),
+        );
+        let params = AttentionParams {
+            heads: 8,
+            kv_heads: 8,
+            head_dim,
+            mask,
+            scale: None,
+        };
+        let out = gb.attention("attn", q, k, v, params, req, &[], &[]);
+        gb.mark_output(out);
+        gb.finish().expect("attention graph")
+    }
+
+    fn chosen(graph: &OpGraph, target: ExecTarget) -> Result<KernelChoice, PlanError> {
+        select_kernels_for_graph(graph, target).map(|mut c| c.remove(0))
+    }
+
+    #[test]
+    fn selection_follows_registry_sm_head_dim_and_dtype() {
+        let int8 = PrecisionReq::exact_dense().with_operand_quant(OperandQuantMask::INT8);
+        let d128 = attention_graph(DType::Bf16, 128, AttentionMask::Dense, int8);
+        let sm120 = chosen(&d128, ExecTarget::Sm120).expect("attention_int8_mma on sm120");
+        assert_eq!(sm120.kernel_id, "attention_int8_mma");
+        assert_eq!(sm120.workspace_bytes, None);
+        assert_eq!(
+            sm120.workspace_query.as_deref(),
+            Some("attention_workspace_bytes")
+        );
+        // No sm103 build, and head dim 96 is not in ATTENTION_INT8_MMA_HEAD_DIMS.
+        assert!(chosen(&d128, ExecTarget::Sm103).is_err());
+        assert!(
+            chosen(
+                &attention_graph(DType::Bf16, 96, AttentionMask::Dense, int8),
+                ExecTarget::Sm120
+            )
+            .is_err()
+        );
+
+        // A site that merely allows INT8 gets the exact kernel.
+        let either = PrecisionReq::exact_dense()
+            .with_operand_quant(OperandQuantMask::FULL.union(OperandQuantMask::INT8));
+        let g = attention_graph(DType::Bf16, 128, AttentionMask::Dense, either);
+        assert_eq!(
+            chosen(&g, ExecTarget::Sm120).unwrap().kernel_id,
+            "flash_attention_bf16"
+        );
+
+        // flash_attention_d128_causal is bf16-only; F16 causal goes to cuDNN; no CUDA kernel reads F32.
+        let causal = PrecisionReq::exact_dense().with_sparsity(SparsityMask::CAUSAL);
+        let bf16 = attention_graph(DType::Bf16, 128, AttentionMask::Causal, causal);
+        assert_eq!(
+            chosen(&bf16, ExecTarget::Sm89).unwrap().kernel_id,
+            "flash_attention_d128_causal"
+        );
+        let f16 = attention_graph(DType::Fp16, 128, AttentionMask::Causal, causal);
+        assert_eq!(
+            chosen(&f16, ExecTarget::Sm89).unwrap().kernel_id,
+            "cudnn_sdpa_causal_f16"
+        );
+        let f32_graph = attention_graph(
+            DType::F32,
+            128,
+            AttentionMask::Dense,
+            PrecisionReq::exact_dense(),
+        );
+        assert!(matches!(
+            chosen(&f32_graph, ExecTarget::Sm120),
+            Err(PlanError::KernelSelectionRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn planning_refuses_unresolved_workspace_until_preparation_answers() {
+        let causal = PrecisionReq::exact_dense().with_sparsity(SparsityMask::CAUSAL);
+        let graph = attention_graph(DType::Fp16, 128, AttentionMask::Causal, causal);
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 34,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        match compile_plan_ladder(&graph, ExecTarget::Sm89, &budget) {
+            Err(PlanError::WorkspaceUnresolved { query, .. }) => {
+                assert_eq!(query, "cudnn_sdpa_workspace_bytes");
+            }
+            other => panic!("expected WorkspaceUnresolved, got {other:?}"),
+        }
+        const QUERIED: u64 = 40 << 20;
+        let ladder = compile_plan_ladder_prepared(&graph, ExecTarget::Sm89, &budget, |node, c| {
+            assert_eq!(node.id, c.node_id);
+            Ok(QUERIED)
+        })
+        .expect("prepared plan");
+        let arena = &ladder.primary().expect("tier 0").arena;
+        assert_eq!(arena.kernel_choices[0].workspace_bytes, Some(QUERIED));
+        assert_eq!(arena.workspace_slices[&graph.nodes[0].id].len, QUERIED);
+    }
 }

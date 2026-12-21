@@ -21,13 +21,30 @@ use crate::author::tiling::{
 use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt,
 };
-use crate::exec::graph::{DType, GraphFingerprint, Layout, OpGraph, TensorDesc, ValId};
-use crate::exec::kernels::PlanError;
-use crate::exec::planner::{HardwareBudget, PlanLadder, ResidencyMode, compile_plan_ladder};
+use crate::exec::graph::{DType, GraphFingerprint, Layout, OpGraph, OpNode, TensorDesc, ValId};
+use crate::exec::kernels::{KernelChoice, PlanError};
+use crate::exec::planner::{
+    HardwareBudget, PlanLadder, ResidencyMode, compile_plan_ladder_prepared,
+};
 use crate::model::RunCallbacks;
 use crate::toolkit::diffusion::{TimestepSchedule, bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::toolkit::noise::TorchCpuRng;
 use crate::v1::adapter::{f16_bits_to_f32, f32_to_f16_bits};
+
+/// Plan `graph` for `backend`, asking the backend to prepare each kernel whose workspace only
+/// preparation can measure (cuDNN / cuBLASLt plans, D18) instead of planning on a guess.
+pub fn compile_plan_for<B: ExecBackend>(
+    graph: &OpGraph,
+    backend: &B,
+    hw_budget: &HardwareBudget,
+) -> Result<PlanLadder, PlanError> {
+    compile_plan_ladder_prepared(
+        graph,
+        backend.target(),
+        hw_budget,
+        |node: &OpNode, choice: &KernelChoice| backend.workspace_bytes(graph, node, choice),
+    )
+}
 
 // ============================================================================
 // Reusable 2D Overlapping Tiled Execution Pipeline (`run_tiled_2d`)
@@ -204,21 +221,18 @@ where
                     resolver,
                     |net, inputs| forward(net, inputs[0]),
                 )?;
-                match compile_plan_ladder(&graph, backend.target(), &config.hw_budget) {
+                match compile_plan_for(&graph, backend, &config.hw_budget) {
                     Ok(ladder) => {
                         plan_cache.insert(geom_key, (graph, ladder));
                     }
-                    Err(PlanError::InfeasibleFloor { .. }) => {
+                    Err(err @ PlanError::InfeasibleFloor { .. }) => {
                         backend.drain_and_release_ephemeral();
                         if let Some(smaller) = grid.halve_tile_size(config.min_tile_size) {
                             grid = smaller;
                             tile_halvings += 1;
                             continue 'grid_attempt;
                         }
-                        return Err(AuthorError::Plan(
-                            compile_plan_ladder(&graph, backend.target(), &config.hw_budget)
-                                .unwrap_err(),
-                        ));
+                        return Err(AuthorError::Plan(err));
                     }
                     Err(err) => return Err(AuthorError::Plan(err)),
                 }
@@ -531,7 +545,7 @@ where
         });
     }
     let velocity_bytes = velocity_desc.byte_len()?;
-    let ladder = compile_plan_ladder(&graph, backend.target(), &config.hw_budget)?;
+    let ladder = compile_plan_for(&graph, backend, &config.hw_budget)?;
 
     let mut latent_f32 = match &config.initial_latent {
         Some(init) => {
@@ -1110,7 +1124,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
         }
         let cache_hit = self.plan_cache.contains_key(&graph.fingerprint);
         if !cache_hit {
-            let ladder = compile_plan_ladder(graph, self.backend.target(), &self.spec.hw_budget)?;
+            let ladder = compile_plan_for(graph, &self.backend, &self.spec.hw_budget)?;
             self.plan_cache.insert(graph.fingerprint, ladder);
         }
         let ladder = &self.plan_cache[&graph.fingerprint];

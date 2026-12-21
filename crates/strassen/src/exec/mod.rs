@@ -8,6 +8,7 @@
 
 pub mod check;
 pub mod cuda_backend;
+mod cuda_bind;
 pub mod executor;
 pub mod graph;
 pub mod kernels;
@@ -30,13 +31,15 @@ pub use graph::{
     WeightFidelityMask, WeightRef,
 };
 pub use kernels::{
-    CandidateRejection, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE, KernelChoice,
-    KernelRow, PlanError, SmMask, WorkspaceRule, select_kernel, select_kernel_from_table,
-    select_kernels_for_graph, select_kernels_for_graph_with_table,
+    CandidateRejection, DTypeMask, EncodingMatch, ExecTarget, HeadDimConstraint, KERNEL_TABLE,
+    KernelChoice, KernelRow, KernelSource, LayoutMask, PlanError, SmMask, WorkspaceRule,
+    resolve_workspaces, select_kernel, select_kernel_from_table, select_kernels_for_graph,
+    select_kernels_for_graph_with_table,
 };
 pub use planner::{
     ArenaLayout, ArenaSlice, CompiledPlan, DEFAULT_TENSOR_ALIGN_BYTES, EventId, HardwareBudget,
     PlanLadder, ResidencyMode, ScheduleOp, SlotRef, StreamKind, VMM_PAGE_GRANULARITY_BYTES,
     VmmHandleRole, VmmReservation, align_up_checked, aligned_offset_from_base, allocate_arena,
-    allocate_arena_with_base, compile_plan_ladder, plan_residency_ladder, round_vmm_window,
+    allocate_arena_with_base, compile_plan_ladder, compile_plan_ladder_prepared,
+    plan_residency_ladder, round_vmm_window,
 };

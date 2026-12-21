@@ -890,6 +890,11 @@ pub enum ElementwiseOp {
     Silu,
     Gelu,
     Scale(CanonicalF32),
+    Relu,
+    LeakyRelu(CanonicalF32),
+    Sigmoid,
+    TwoSigmoid,
+    GeluErf,
 }
 
 /// Compact `Copy` discriminant for [`OpKind`], used as lookup key in `const KERNEL_TABLE`.
@@ -916,6 +921,22 @@ pub enum OpTag {
     WeightH2D,
     BlockEnter,
     BlockExit,
+    WeightConst,
+    Permute,
+    PixelShuffle,
+    Pad2d,
+    BatchNorm2d,
+    AdaptiveAvgPool2d,
+    Interpolate2dBilinear,
+    WindowPartitionShift,
+    WindowAttention,
+    WindowUnpartitionUnshift,
+    DeformConv2d,
+    MulSpatialGate,
+    L2NormalizeRows,
+    BmmNT,
+    ScaleSoftmaxRows,
+    AimGateFuse,
 }
 
 impl OpTag {
@@ -941,6 +962,22 @@ impl OpTag {
         Self::WeightH2D,
         Self::BlockEnter,
         Self::BlockExit,
+        Self::WeightConst,
+        Self::Permute,
+        Self::PixelShuffle,
+        Self::Pad2d,
+        Self::BatchNorm2d,
+        Self::AdaptiveAvgPool2d,
+        Self::Interpolate2dBilinear,
+        Self::WindowPartitionShift,
+        Self::WindowAttention,
+        Self::WindowUnpartitionUnshift,
+        Self::DeformConv2d,
+        Self::MulSpatialGate,
+        Self::L2NormalizeRows,
+        Self::BmmNT,
+        Self::ScaleSoftmaxRows,
+        Self::AimGateFuse,
     ];
 
     #[inline]
@@ -966,6 +1003,22 @@ impl OpTag {
             Self::WeightH2D => "weight_h2d",
             Self::BlockEnter => "block_enter",
             Self::BlockExit => "block_exit",
+            Self::WeightConst => "weight_const",
+            Self::Permute => "permute",
+            Self::PixelShuffle => "pixel_shuffle",
+            Self::Pad2d => "pad_2d",
+            Self::BatchNorm2d => "batch_norm_2d",
+            Self::AdaptiveAvgPool2d => "adaptive_avg_pool_2d",
+            Self::Interpolate2dBilinear => "interpolate_2d_bilinear",
+            Self::WindowPartitionShift => "window_partition_shift",
+            Self::WindowAttention => "window_attention",
+            Self::WindowUnpartitionUnshift => "window_unpartition_unshift",
+            Self::DeformConv2d => "deform_conv_2d",
+            Self::MulSpatialGate => "mul_spatial_gate",
+            Self::L2NormalizeRows => "l2_normalize_rows",
+            Self::BmmNT => "bmm_nt",
+            Self::ScaleSoftmaxRows => "scale_softmax_rows",
+            Self::AimGateFuse => "aim_gate_fuse",
         }
     }
 }
@@ -1076,6 +1129,105 @@ pub enum OpKind {
     },
     BlockEnter(BlockId),
     BlockExit(BlockId),
+    /// Materialize a named checkpoint weight tensor into an activation value (e.g. `rpe_biases`,
+    /// `relative_position_bias_table`) while tracking it through the residency planner.
+    WeightConst {
+        weight: WeightRef,
+    },
+    /// General N-dimensional axis permutation (`dims` is a permutation of `0..rank`).
+    Permute {
+        dims: Vec<usize>,
+    },
+    /// 2D PixelShuffle (`[B, C * r * r, H, W] -> [B, C, H * r, W * r]`).
+    PixelShuffle {
+        factor: usize,
+    },
+    /// Zero-pad NCHW `[B, C, H, W]` on bottom and right (`[B, C, H + pad_bottom, W + pad_right]`).
+    Pad2d {
+        pad_bottom: usize,
+        pad_right: usize,
+    },
+    /// Eval-mode 2D BatchNorm on NCHW `[B, C, H, W]` with FP32 `[C]` affine & running stats.
+    BatchNorm2d {
+        eps: CanonicalF32,
+        abs_var: bool,
+        weight: WeightRef,
+        bias: WeightRef,
+        running_mean: WeightRef,
+        running_var: WeightRef,
+    },
+    /// Global average pooling `AdaptiveAvgPool2d((1, 1))` on NCHW `[B, C, H, W] -> [B, C, 1, 1]`.
+    AdaptiveAvgPool2d,
+    /// PyTorch-exact 2D bilinear spatial interpolation on NCHW `[B, C, H, W] -> [B, C, out_h, out_w]`.
+    Interpolate2dBilinear {
+        out_h: usize,
+        out_w: usize,
+        align_corners: bool,
+    },
+    /// Fused zero-pad, cyclic shift, and 2D window partition `[B, H*W, C] -> [B*nW, h_sp*w_sp, C]`.
+    WindowPartitionShift {
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+    },
+    /// Fused 2D windowed multi-head attention on packed QKV `[B*nW, h_sp*w_sp, 3*C]` with optional
+    /// F32 relative position bias table (`inputs[1]`) and cyclic shift boundary masking (`-100.0`).
+    WindowAttention {
+        num_heads: usize,
+        h_sp: usize,
+        w_sp: usize,
+        hp: usize,
+        wp: usize,
+        shift_h: usize,
+        shift_w: usize,
+        scale: CanonicalF32,
+    },
+    /// Fused 2D window unpartition, reverse cyclic shift, and crop `[B*nW, h_sp*w_sp, C] -> [B, H*W, C]`.
+    WindowUnpartitionUnshift {
+        batch: usize,
+        h: usize,
+        w: usize,
+        hp: usize,
+        wp: usize,
+        h_sp: usize,
+        w_sp: usize,
+        shift_h: usize,
+        shift_w: usize,
+    },
+    /// Modulated deformable 2D convolution (`DCNv2`: `inputs = [x, offset, mask?]`).
+    DeformConv2d {
+        in_channels: usize,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        dilation: [usize; 2],
+        groups: usize,
+        has_mask: bool,
+        weight: WeightRef,
+        bias: Option<WeightRef>,
+    },
+    /// Broadcast-multiply NCHW `[B, C, H, W]` by spatial gate `[B, 1, H, W]`.
+    MulSpatialGate,
+    /// Strict-FP32 row-wise L2 normalization along the last dimension (`x / max(||x||_2, eps)`).
+    L2NormalizeRows {
+        eps: CanonicalF32,
+    },
+    /// Batched strict-FP32 matrix multiply `a[..., M, K] @ b[..., N, K]^T -> [..., M, N]`.
+    BmmNT,
+    /// Strict-FP32 per-head temperature scaling + row-wise softmax over `[B, H, R, C]`.
+    ScaleSoftmaxRows {
+        scales: Option<WeightRef>,
+    },
+    /// Fused DAT2 AIM dual-gate merge (`attened_blc`, `conv_nchw`, `c_map`, `s_map`).
+    AimGateFuse {
+        swapped: bool,
+    },
 }
 
 impl OpKind {
@@ -1102,6 +1254,22 @@ impl OpKind {
             Self::WeightH2D { .. } => OpTag::WeightH2D,
             Self::BlockEnter(_) => OpTag::BlockEnter,
             Self::BlockExit(_) => OpTag::BlockExit,
+            Self::WeightConst { .. } => OpTag::WeightConst,
+            Self::Permute { .. } => OpTag::Permute,
+            Self::PixelShuffle { .. } => OpTag::PixelShuffle,
+            Self::Pad2d { .. } => OpTag::Pad2d,
+            Self::BatchNorm2d { .. } => OpTag::BatchNorm2d,
+            Self::AdaptiveAvgPool2d => OpTag::AdaptiveAvgPool2d,
+            Self::Interpolate2dBilinear { .. } => OpTag::Interpolate2dBilinear,
+            Self::WindowPartitionShift { .. } => OpTag::WindowPartitionShift,
+            Self::WindowAttention { .. } => OpTag::WindowAttention,
+            Self::WindowUnpartitionUnshift { .. } => OpTag::WindowUnpartitionUnshift,
+            Self::DeformConv2d { .. } => OpTag::DeformConv2d,
+            Self::MulSpatialGate => OpTag::MulSpatialGate,
+            Self::L2NormalizeRows { .. } => OpTag::L2NormalizeRows,
+            Self::BmmNT => OpTag::BmmNT,
+            Self::ScaleSoftmaxRows { .. } => OpTag::ScaleSoftmaxRows,
+            Self::AimGateFuse { .. } => OpTag::AimGateFuse,
         }
     }
 
@@ -1115,7 +1283,11 @@ impl OpKind {
             | Self::ModulateLinear { weight, .. }
             | Self::Conv2d { weight, .. }
             | Self::Conv3d { weight, .. }
-            | Self::WeightH2D { weight, .. } => Some(weight),
+            | Self::WeightH2D { weight, .. }
+            | Self::WeightConst { weight }
+            | Self::BatchNorm2d { weight, .. }
+            | Self::DeformConv2d { weight, .. } => Some(weight),
+            Self::ScaleSoftmaxRows { scales } => scales.as_ref(),
             Self::QkNormRope { q_weight, .. } => Some(q_weight),
             Self::Attention(_)
             | Self::RoPE { .. }
@@ -1127,7 +1299,19 @@ impl OpKind {
             | Self::Concat { .. }
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
-            | Self::BlockExit(_) => None,
+            | Self::BlockExit(_)
+            | Self::Permute { .. }
+            | Self::PixelShuffle { .. }
+            | Self::Pad2d { .. }
+            | Self::AdaptiveAvgPool2d
+            | Self::Interpolate2dBilinear { .. }
+            | Self::WindowPartitionShift { .. }
+            | Self::WindowAttention { .. }
+            | Self::WindowUnpartitionUnshift { .. }
+            | Self::MulSpatialGate
+            | Self::L2NormalizeRows { .. }
+            | Self::BmmNT
+            | Self::AimGateFuse { .. } => None,
         }
     }
 
@@ -1151,10 +1335,28 @@ impl OpKind {
             Self::Linear { weight, bias, .. }
             | Self::ModulateLinear { weight, bias, .. }
             | Self::Conv2d { weight, bias, .. }
-            | Self::Conv3d { weight, bias, .. } => {
+            | Self::Conv3d { weight, bias, .. }
+            | Self::DeformConv2d { weight, bias, .. } => {
                 out.push(weight);
                 if let Some(b) = bias {
                     out.push(b);
+                }
+            }
+            Self::BatchNorm2d {
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                ..
+            } => {
+                out.push(weight);
+                out.push(bias);
+                out.push(running_mean);
+                out.push(running_var);
+            }
+            Self::ScaleSoftmaxRows { scales } => {
+                if let Some(s) = scales {
+                    out.push(s);
                 }
             }
             Self::QkNormRope {
@@ -1163,7 +1365,7 @@ impl OpKind {
                 out.push(q_weight);
                 out.push(k_weight);
             }
-            Self::WeightH2D { weight, .. } => out.push(weight),
+            Self::WeightH2D { weight, .. } | Self::WeightConst { weight } => out.push(weight),
             Self::Attention(_)
             | Self::RoPE { .. }
             | Self::SiluMul
@@ -1174,7 +1376,19 @@ impl OpKind {
             | Self::Concat { .. }
             | Self::AllToAll { .. }
             | Self::BlockEnter(_)
-            | Self::BlockExit(_) => {}
+            | Self::BlockExit(_)
+            | Self::Permute { .. }
+            | Self::PixelShuffle { .. }
+            | Self::Pad2d { .. }
+            | Self::AdaptiveAvgPool2d
+            | Self::Interpolate2dBilinear { .. }
+            | Self::WindowPartitionShift { .. }
+            | Self::WindowAttention { .. }
+            | Self::WindowUnpartitionUnshift { .. }
+            | Self::MulSpatialGate
+            | Self::L2NormalizeRows { .. }
+            | Self::BmmNT
+            | Self::AimGateFuse { .. } => {}
         }
         out
     }
@@ -1198,7 +1412,8 @@ impl OpKind {
             | Self::Cast { .. }
             | Self::WeightH2D { .. }
             | Self::BlockEnter(_)
-            | Self::BlockExit(_) => true,
+            | Self::BlockExit(_)
+            | Self::L2NormalizeRows { .. } => true,
             Self::GroupNorm { .. }
             | Self::Attention(_)
             | Self::Conv2d { .. }
@@ -1206,7 +1421,22 @@ impl OpKind {
             | Self::Reshape { .. }
             | Self::Slice { .. }
             | Self::Concat { .. }
-            | Self::AllToAll { .. } => false,
+            | Self::AllToAll { .. }
+            | Self::WeightConst { .. }
+            | Self::Permute { .. }
+            | Self::PixelShuffle { .. }
+            | Self::Pad2d { .. }
+            | Self::BatchNorm2d { .. }
+            | Self::AdaptiveAvgPool2d
+            | Self::Interpolate2dBilinear { .. }
+            | Self::WindowPartitionShift { .. }
+            | Self::WindowAttention { .. }
+            | Self::WindowUnpartitionUnshift { .. }
+            | Self::DeformConv2d { .. }
+            | Self::MulSpatialGate
+            | Self::BmmNT
+            | Self::ScaleSoftmaxRows { .. }
+            | Self::AimGateFuse { .. } => false,
         }
     }
 }
@@ -1536,6 +1766,14 @@ impl CanonicalHasher {
                     self.write_u8(6);
                     self.write_u32(s.to_bits());
                 }
+                ElementwiseOp::Relu => self.write_u8(7),
+                ElementwiseOp::LeakyRelu(s) => {
+                    self.write_u8(8);
+                    self.write_u32(s.to_bits());
+                }
+                ElementwiseOp::Sigmoid => self.write_u8(9),
+                ElementwiseOp::TwoSigmoid => self.write_u8(10),
+                ElementwiseOp::GeluErf => self.write_u8(11),
             },
             OpKind::Cast { target } => self.write_str(target.as_str()),
             OpKind::Reshape { target_shape } => {
@@ -1577,6 +1815,120 @@ impl CanonicalHasher {
                 }
             }
             OpKind::BlockEnter(b) | OpKind::BlockExit(b) => self.write_u32(b.0),
+            OpKind::WeightConst { weight } => self.write_weight_ref(weight),
+            OpKind::Permute { dims } => {
+                self.write_usize(dims.len());
+                for &d in dims {
+                    self.write_usize(d);
+                }
+            }
+            OpKind::PixelShuffle { factor } => self.write_usize(*factor),
+            OpKind::Pad2d {
+                pad_bottom,
+                pad_right,
+            } => {
+                self.write_usize(*pad_bottom);
+                self.write_usize(*pad_right);
+            }
+            OpKind::BatchNorm2d {
+                eps,
+                abs_var,
+                weight,
+                bias,
+                running_mean,
+                running_var,
+            } => {
+                self.write_u32(eps.to_bits());
+                self.write_u8(u8::from(*abs_var));
+                self.write_weight_ref(weight);
+                self.write_weight_ref(bias);
+                self.write_weight_ref(running_mean);
+                self.write_weight_ref(running_var);
+            }
+            OpKind::AdaptiveAvgPool2d | OpKind::MulSpatialGate | OpKind::BmmNT => {}
+            OpKind::Interpolate2dBilinear {
+                out_h,
+                out_w,
+                align_corners,
+            } => {
+                self.write_usize(*out_h);
+                self.write_usize(*out_w);
+                self.write_u8(u8::from(*align_corners));
+            }
+            OpKind::WindowPartitionShift {
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                for &v in &[*h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w] {
+                    self.write_usize(v);
+                }
+            }
+            OpKind::WindowAttention {
+                num_heads,
+                h_sp,
+                w_sp,
+                hp,
+                wp,
+                shift_h,
+                shift_w,
+                scale,
+            } => {
+                for &v in &[*num_heads, *h_sp, *w_sp, *hp, *wp, *shift_h, *shift_w] {
+                    self.write_usize(v);
+                }
+                self.write_u32(scale.to_bits());
+            }
+            OpKind::WindowUnpartitionUnshift {
+                batch,
+                h,
+                w,
+                hp,
+                wp,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            } => {
+                for &v in &[*batch, *h, *w, *hp, *wp, *h_sp, *w_sp, *shift_h, *shift_w] {
+                    self.write_usize(v);
+                }
+            }
+            OpKind::DeformConv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                dilation,
+                groups,
+                has_mask,
+                weight,
+                bias,
+            } => {
+                self.write_usize(*in_channels);
+                self.write_usize(*out_channels);
+                for &v in kernel
+                    .iter()
+                    .chain(stride.iter())
+                    .chain(padding.iter())
+                    .chain(dilation.iter())
+                {
+                    self.write_usize(v);
+                }
+                self.write_usize(*groups);
+                self.write_u8(u8::from(*has_mask));
+                self.write_weight_ref(weight);
+                self.write_opt_weight(bias.as_ref());
+            }
+            OpKind::L2NormalizeRows { eps } => self.write_u32(eps.to_bits()),
+            OpKind::ScaleSoftmaxRows { scales } => self.write_opt_weight(scales.as_ref()),
+            OpKind::AimGateFuse { swapped } => self.write_u8(u8::from(*swapped)),
         }
     }
 
