@@ -1396,10 +1396,13 @@ mod tests {
             window_size: 3, // 6 keyframes across 10 frames -> wraps 4-slot KV ring
             seed: 42,
         };
-        let load = |e: &Arc<Engine>| {
+        // Load synthetic CPU weights without coupling the loader's 512 MiB default activation
+        // reserve to `tight_eng`'s 256 B cache-policy trigger budget; `ctx_tight` still executes
+        // against `tight_eng` (`256 B`) to exercise tight-VRAM streaming and Flash cache disable.
+        let load = || {
             RelayVsrPipeline::load(
-                &WeightLoader::synthetic_on(Arc::clone(e), QuantLane::Bf16, 101),
-                &WeightLoader::synthetic_on(Arc::clone(e), QuantLane::Bf16, 202),
+                &WeightLoader::synthetic(QuantLane::Bf16, 101),
+                &WeightLoader::synthetic(QuantLane::Bf16, 202),
                 &cfg,
                 DType::Bf16,
             )
@@ -1407,7 +1410,7 @@ mod tests {
         };
         let cached_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 24 * (1u64 << 30));
         let tight_eng = Engine::cpu_with_vram_budget(SmArch::Sm89, 256);
-        let (mut pipe_cached, mut pipe_tight) = (load(&cached_eng), load(&tight_eng));
+        let (mut pipe_cached, mut pipe_tight) = (load(), load());
         let mut ctx_cached =
             StepCtx::with_engine(Arc::clone(&cached_eng), 16 * 1024 * 1024).unwrap();
         let mut ctx_tight =

@@ -83,8 +83,12 @@ use strassen::internal::kernels::{KernelRegistry, QuantLane, SmArch};
 use strassen::DenoiseGeometry;
 use strassen::internal::tokenizer::Tokenizer;
 use strassen::internal::weights::{CheckpointResolver, ResolvedModelWeights};
+#[cfg(any(test, feature = "cuda"))]
+use strassen::plan::CudaFallbackWorkspaceResolver;
 #[cfg(feature = "cuda")]
 use strassen::plan::CudaWorkspaceResolver;
+#[cfg(any(test, all(feature = "metal", not(feature = "cuda"))))]
+use strassen::plan::MetalWorkspaceResolver;
 #[cfg(test)]
 use strassen::plan::TapeOp;
 use strassen::plan::{
@@ -585,6 +589,29 @@ impl LoadedConstruction {
         let mut companion_bytes = self.bundled_vae_weight_bytes();
         for (slot_name, slot) in &self.slots {
             if self.is_excluded_from_base_gpu_weight_bytes(slot_name) {
+                continue;
+            }
+            if seen.insert(slot.checkpoint.id().sha256.as_str()) {
+                for obj in slot.checkpoint.header().objects() {
+                    companion_bytes = companion_bytes.saturating_add(obj.length);
+                }
+            }
+        }
+        companion_bytes
+    }
+
+    /// Companion GPU checkpoints that remain resident DURING DiT denoising, excluding
+    /// post-denoise decoders/upsamplers (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`, etc.)
+    /// that execute only after DiT plans deactivate/reclaim (`d1-tape-verifier.md` N5).
+    fn denoise_companion_gpu_weight_bytes(&self) -> u64 {
+        let primary_sha = self.primary_checkpoint.id().sha256.as_str();
+        let mut seen = BTreeSet::new();
+        seen.insert(primary_sha);
+        let mut companion_bytes = 0u64;
+        for (slot_name, slot) in &self.slots {
+            if self.is_excluded_from_base_gpu_weight_bytes(slot_name)
+                || is_post_denoise_companion_slot(slot_name)
+            {
                 continue;
             }
             if seen.insert(slot.checkpoint.id().sha256.as_str()) {
@@ -6346,8 +6373,8 @@ impl ExecutorSession {
         let (logical_world_size, logical_rank) = active_pg.as_ref().map_or((target_devs.len().max(1), 0), |pg| (pg.world_size().max(1), pg.rank()));
         let quant_policy = strassen::adapter::QuantPolicy::auto();
         let (effective_profile, effective_attention_backend) = (prepared_app.call.profile, prepared_app.call.attention_backend);
-        let effective_vram_budget = target_devs.first().and_then(|&d| self.vram_authority.device(d))
-            .map(|ctx| ctx.snapshot().effective_capacity_bytes).filter(|&b| b > 0).unwrap_or(self.vram_budget_bytes);
+        let mut effective_vram_budget = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
+            .map(|ctx| ctx.snapshot().effective_capacity_bytes).filter(|&b| b > 0).min().unwrap_or(self.vram_budget_bytes);
         let has_active_loras = self.invoke_has_active_loras(&invoke.construction, &prepared_app.call.invocation, &invoke.sources, &invoke.unbound);
         let dry_run_options = strassen_model::plugin::DryRunOptions::default()
             .with_vram_budget_bytes(effective_vram_budget).with_quant_policy(quant_policy.clone())
@@ -6359,7 +6386,7 @@ impl ExecutorSession {
                 .unwrap_or_else(|| (invoke.construction.clone(), 0, 0))
         };
         let admitted_plan_and_guard = if !target_devs.is_empty() {
-            let (tape, profile) = match self.build_invoke_admission_tape(
+            let (mut tape, mut profile) = match self.build_invoke_admission_tape(
                 &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
                 Some(&prepared_app.call.invocation), &dry_run_options, &invoke.unbound,
             ) {
@@ -6371,7 +6398,52 @@ impl ExecutorSession {
                     return invoke_error_to_frame(InvokeError::ExecutionFailed(detail), invoke.request_id, &variant_name, block_count, peak, t0);
                 }
             };
-            match self.prepare_and_admit_dry_run_tape_for_rank(&tape, profile, &target_devs, logical_world_size, logical_rank, &invoke.construction, &invoke.request_id) {
+            let mut admit_res = self.prepare_and_admit_dry_run_tape_for_rank(&tape, profile, &target_devs, logical_world_size, logical_rank, &invoke.construction, &invoke.request_id);
+            // Walk a bounded tighter-budget re-dry-run ladder on `ImpossibleRequest` so models
+            // supporting lower-memory striped/chunked plans can fit before refusing OOM (N5).
+            let initial_impossible_peak = match &admit_res {
+                Err((err, _, local)) if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) => {
+                    Some(local.max_rank_peak_bytes())
+                }
+                _ => None,
+            };
+            if let Some(mut prev_peak) = initial_impossible_peak {
+                let usable_cap = target_devs.iter().filter_map(|&d| self.vram_authority.device(d))
+                    .map(|ctx| ctx.snapshot().usable_capacity_bytes).filter(|&b| b > 0).min().unwrap_or(0);
+                let mut prev_budget = effective_vram_budget;
+                for cand in [usable_cap, usable_cap.min(DEFAULT_VRAM_BUDGET_BYTES), usable_cap / 2] {
+                    if cand == 0 || cand >= prev_budget { continue; }
+                    prev_budget = cand;
+                    let step_opts = dry_run_options.clone().with_vram_budget_bytes(cand);
+                    let Ok((step_tape, step_profile)) = self.build_invoke_admission_tape(
+                        &invoke.construction, logical_world_size, logical_rank, prepared_app.geometry.as_ref(),
+                        Some(&prepared_app.call.invocation), &step_opts, &invoke.unbound,
+                    ) else { continue; };
+                    match self.prepare_and_admit_dry_run_tape_for_rank(&step_tape, step_profile, &target_devs, logical_world_size, logical_rank, &invoke.construction, &invoke.request_id) {
+                        Ok(ok) => {
+                            effective_vram_budget = cand;
+                            tape = step_tape;
+                            profile = step_profile;
+                            admit_res = Ok(ok);
+                            break;
+                        }
+                        Err((step_err, step_full, step_local)) => {
+                            let step_peak = step_local.max_rank_peak_bytes();
+                            if step_peak < prev_peak {
+                                prev_peak = step_peak;
+                                tape = step_tape;
+                                profile = step_profile;
+                                admit_res = Err((step_err, step_full, step_local));
+                            } else if !matches!(step_err.kind, AdmissionError::ImpossibleRequest { .. }) {
+                                admit_res = Err((step_err, step_full, step_local));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = profile;
+            match admit_res {
                 Ok((plan, reservation, guard, regimes, full_plan)) => {
                     #[cfg(test)]
                     {
@@ -7065,7 +7137,44 @@ impl ExecutorSession {
         let weights = loaded.dry_run_weight_slots_excluding(unbound);
         let mut tape = self.build_dry_run_tape_for_slots(loaded.family(), &eff_geom, &weights, logical_world_size.max(1), logical_rank, prepared, options)?;
         let profile = loaded.regime_weight_profile();
-        let non_streamed = if loaded.dit_plan.is_some() { profile.pinned_weight_bytes.saturating_add(loaded.base_companion_gpu_weight_bytes()) } else { profile.pinned_weight_bytes };
+        // Deduplicate pinned-module transfers already recorded onto `tape.transfers` by
+        // `PinnedModule::with_pinned` so pinned weights are budgeted ONCE in `tape.persistent_bytes`
+        // and post-denoise companions (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`) are NOT
+        // counted as simultaneously resident during DiT denoising (`d1-tape-verifier.md` N5).
+        let mut stripped_pinned_by_label: BTreeMap<String, u64> = BTreeMap::new();
+        if let Some(ref dit_plan) = loaded.dit_plan {
+            let block_names: BTreeSet<&str> = dit_plan.weights.blocks.iter().map(|b| b.name.as_str()).collect();
+            let is_block_transfer = |lbl: &str| {
+                lbl.starts_with("vmm.")
+                    || block_names.contains(lbl)
+                    || block_names.iter().any(|b| lbl.starts_with(b) && lbl.as_bytes().get(b.len()) == Some(&b'.'))
+            };
+            tape.transfers.retain(|tr| {
+                if is_block_transfer(&tr.label) {
+                    true
+                } else {
+                    stripped_pinned_by_label
+                        .entry(tr.label.clone())
+                        .and_modify(|e| *e = (*e).max(tr.bytes))
+                        .or_insert(tr.bytes);
+                    false
+                }
+            });
+        } else if !tape.transfers.is_empty() && profile.max_block_bytes == 0 {
+            for tr in tape.transfers.drain(..) {
+                stripped_pinned_by_label
+                    .entry(tr.label)
+                    .and_modify(|e| *e = (*e).max(tr.bytes))
+                    .or_insert(tr.bytes);
+            }
+        }
+        let stripped_pinned_sum: u64 = stripped_pinned_by_label.values().copied().fold(0u64, u64::saturating_add);
+        let base_non_streamed = if loaded.dit_plan.is_some() {
+            profile.pinned_weight_bytes.saturating_add(loaded.denoise_companion_gpu_weight_bytes())
+        } else {
+            profile.pinned_weight_bytes
+        };
+        let non_streamed = base_non_streamed.max(stripped_pinned_sum);
         tape.persistent_bytes = tape.persistent_bytes.saturating_add(non_streamed);
         if tape.transfers.is_empty() && profile.max_block_bytes > 0 {
             tape.record_transfer("vmm.active_block_window", profile.max_block_bytes, 0, tape.ops.len().saturating_sub(1));
@@ -7088,6 +7197,9 @@ impl ExecutorSession {
             if let Some(eng) = self.constructions.get(construction).and_then(find_eng).or_else(|| self.constructions.values().find_map(find_eng)) {
                 return Box::new(CudaWorkspaceResolver::new(&eng));
             }
+            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) {
+                return Box::new(CudaFallbackWorkspaceResolver);
+            }
             if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
                 && let Some(loaded) = self.constructions.get(construction)
                 && let Ok((dev, sidecar)) = probe_plugin_device(loaded, &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref())
@@ -7096,9 +7208,41 @@ impl ExecutorSession {
                 return Box::new(CudaWorkspaceResolver::new(&eng));
             }
         }
-        #[cfg(not(feature = "cuda"))]
-        let _ = (construction, primary_dev, tape);
-        Box::new(OfflineUnknownResolver)
+        #[cfg(all(feature = "metal", not(feature = "cuda")))]
+        {
+            let _ = (construction, primary_dev, tape);
+            Box::new(MetalWorkspaceResolver)
+        }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))]
+        {
+            #[cfg(not(feature = "cuda"))]
+            let _ = (construction, primary_dev, tape);
+            Box::new(OfflineUnknownResolver)
+        }
+    }
+
+    fn admit_plan_with_busy_retry(
+        &mut self,
+        plan: &DevicePrepPlan,
+        target_devs: &[i32],
+        construction: &str,
+        request_id: &str,
+        protected: &BTreeSet<String>,
+    ) -> std::result::Result<(AdmissionReservation, GangVramReservation), DeviceAdmissionError> {
+        match self.vram_authority.admit_and_reserve_plan(target_devs, plan, request_id, protected, &[]) {
+            Ok(admitted) => Ok(admitted),
+            Err(first_err) if first_err.is_retryable() => {
+                tracing::warn!(construction = %construction, request_id = %request_id, error = %first_err, "DevicePrepPlan DeviceBusy; trimming idle pools and retrying once");
+                let _ = self.prewarm.clear_retained_except(Some(construction));
+                for &d in target_devs {
+                    let _ = crate::gpu_residency::trim_gpu_fast(d);
+                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                    let _ = crate::gpu_residency::try_reclaim_device_shortfall(d, first_err.shortfall_bytes());
+                }
+                self.vram_authority.admit_and_reserve_plan(target_devs, plan, request_id, protected, &[])
+            }
+            Err(non_retryable) => Err(non_retryable),
+        }
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -7116,27 +7260,44 @@ impl ExecutorSession {
             full_plan.clone()
         };
         let protected = BTreeSet::from([construction.to_owned()]);
-        let (reservation, gang_guard) = match self.vram_authority.admit_and_reserve_plan(target_devs, &plan, request_id, &protected, &[]) {
-            Ok(admitted) => admitted,
-            Err(first_err) if first_err.is_retryable() => {
-                tracing::warn!(construction = %construction, request_id = %request_id, error = %first_err, "DevicePrepPlan DeviceBusy; trimming idle pools and retrying once");
-                let _ = self.prewarm.clear_retained_except(Some(construction));
-                for &d in target_devs {
-                    let _ = crate::gpu_residency::trim_gpu_fast(d);
-                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                    let _ = crate::gpu_residency::try_reclaim_device_shortfall(d, first_err.shortfall_bytes());
-                }
-                match self.vram_authority.admit_and_reserve_plan(target_devs, &plan, request_id, &protected, &[]) {
-                    Ok(admitted) => admitted,
-                    Err(err) => return Err((err, full_plan, plan)),
-                }
+        match self.admit_plan_with_busy_retry(&plan, target_devs, construction, request_id, &protected) {
+            Ok((reservation, gang_guard)) => {
+                let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
+                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
+                }).collect();
+                Ok((plan, reservation, gang_guard, regimes, full_plan))
             }
-            Err(non_retryable) => return Err((non_retryable, full_plan, plan)),
-        };
-        let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-            self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
-        }).collect();
-        Ok((plan, reservation, gang_guard, regimes, full_plan))
+            Err(err) if matches!(err.kind, AdmissionError::ImpossibleRequest { .. }) => {
+                // Walk the regime ladder (`FullResident -> DoubleBuffered -> SingleBlock ->
+                // TiledFallback`) before refusing `ImpossibleRequest` (`d1-tape-verifier.md` N5).
+                let fallback_regimes: Vec<varena::RegimeDecision> = target_devs.iter().enumerate().map(|(r, &dev)| {
+                    self.vram_authority.get_or_create_device(dev, 0)
+                        .select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
+                }).collect();
+                if fallback_regimes.iter().all(|d| d.fits && d.required_bytes > 0) {
+                    let mut stepped_totals = Vec::with_capacity(plan.per_rank_total_bytes.len());
+                    let mut shrank = false;
+                    for (r, &orig) in plan.per_rank_total_bytes.iter().enumerate() {
+                        let req = strassen::plan::round_up_vmm_page(fallback_regimes[r].required_bytes as u64);
+                        if req < orig { shrank = true; }
+                        stepped_totals.push(orig.min(req));
+                    }
+                    if shrank {
+                        let stepped_plan = DevicePrepPlan { per_rank_total_bytes: stepped_totals, ..plan.clone() };
+                        if let Ok((reservation, gang_guard)) = self.admit_plan_with_busy_retry(&stepped_plan, target_devs, construction, request_id, &protected) {
+                            tracing::info!(
+                                construction = %construction, request_id = %request_id,
+                                regimes = ?fallback_regimes.iter().map(|r| execution_regime_name(r.regime)).collect::<Vec<_>>(),
+                                "DevicePrepPlan stepped down regime ladder to fit device VRAM"
+                            );
+                            return Ok((stepped_plan, reservation, gang_guard, fallback_regimes, full_plan));
+                        }
+                    }
+                }
+                Err((err, full_plan, plan))
+            }
+            Err(err) => Err((err, full_plan, plan)),
+        }
     }
 
     #[cfg(test)]
@@ -10738,6 +10899,29 @@ pub fn serve_listen(endpoint: &Path, config: ServerConfig) -> Result<()> {
     let _cleanup = SocketCleanup(endpoint);
 
     serve_listen_once(&listener, config)
+}
+
+/// Returns `true` when a companion slot is a post-denoise decoder/upsampler (e.g. `vae`,
+/// `audio_vae`, `vocoder`, `latent_upsampler`) that is NOT simultaneously resident during DiT
+/// denoising (`d1-tape-verifier.md` N5).
+fn is_post_denoise_companion_slot(slot_name: &str) -> bool {
+    let leaf = slot_leaf_name(slot_name)
+        .trim()
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    matches!(
+        leaf.as_str(),
+        "vae"
+            | "video_vae"
+            | "vae_decoder"
+            | "audio_vae"
+            | "audio_decoder"
+            | "vocoder"
+            | "latent_upsampler"
+            | "latent_upscaler"
+            | "upsampler"
+            | "upscaler"
+    )
 }
 
 /// Returns `true` when a `Load.models` slot name identifies an optional companion adapter,
@@ -18917,5 +19101,143 @@ mod tests {
         let (_, s_kf) = drive(&mut w1, "a2-h3-kf", json!({"prompt": "cinematic harbor", "duration_s": 5, "turbo": false, "first_frame": "first_frame"}), kf_inputs, vec![0], 0);
         assert!(s_kf.tape.persistent_bytes > s_w1.tape.persistent_bytes);
         assert_ne!(s_kf.tape.op_sequence_fingerprint(), s_w1.tape.op_sequence_fingerprint());
+    }
+
+    #[test]
+    fn dat2_face_swap_and_metal_tapes_resolve_zero_unknowns_and_admit() {
+        use strassen_model::ModelPlugin as _;
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 1. Real DAT2 DryRunTape (F32 + depthwise `g != 1` convs): 0 unknowns & admitted on BOTH
+        //    CUDA fallback resolver and MetalWorkspaceResolver (N3 + N7).
+        let dat2_plugin = upscale_dat2::UpscaleDat2Plugin::new();
+        let mut dat2_slots = strassen_model::WeightSlots::new();
+        dat2_slots.insert_resource("dat2_config", Arc::new(upscale_dat2::Dat2Config::tiny_test()));
+        let dat2_tape = dat2_plugin
+            .build_dry_run_tape(SmArch::Sm89, 1, 0, &DenoiseGeometry::image(64, 64), &dat2_slots)
+            .expect("upscale-dat2 dry_run_tape");
+        assert!(dat2_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.contains("dtype=f32") && !t.contains(",g=1,"))));
+        assert!(dat2_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.contains("dtype=f32") && t.contains(",g=1,"))));
+        assert!(CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(&dat2_tape));
+
+        // 2. Real face-swap DryRunTape (YuNet + ArcFace + AdaInSwapper F32 + depthwise convs).
+        let swap_tape = face_swap::build_face_identity_dry_run_tape(
+            128, 128, face_swap::FaceIdentityEntrypoint::SwapFace,
+        );
+        assert!(swap_tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("conv2d:") && t.contains("dtype=f32"))));
+        assert!(CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(&swap_tape));
+
+        let profile = RegimeWeightProfile { total_weight_bytes: 256 * MIB, pinned_weight_bytes: 256 * MIB, max_block_bytes: 0, tiled_activation_bytes: 0 };
+        for (name, tape) in [("dat2", &dat2_tape), ("face-swap", &swap_tape)] {
+            for (rname, res) in [
+                ("cuda-fallback", Arc::new(CudaFallbackWorkspaceResolver) as Arc<dyn WorkspaceResolver + Send + Sync>),
+                ("metal", Arc::new(MetalWorkspaceResolver) as Arc<dyn WorkspaceResolver + Send + Sync>),
+            ] {
+                let mut sess = ExecutorSession::new(ServerConfig::default()).with_test_workspace_resolver(res);
+                sess.vram_authority.get_or_create_device(0, 6 * GIB);
+                let (plan, reservation, _guard, _) = sess
+                    .prepare_and_admit_dry_run_tape(tape, profile, &[0], name, &format!("req-{name}-{rname}"))
+                    .unwrap_or_else(|e| panic!("{name} failed admission on {rname}: {e}"));
+                assert!(plan.unknowns.is_empty(), "{name} on {rname} had unknowns: {:?}", plan.unknowns);
+                assert!(reservation.reserved_bytes_per_rank[0] > 0);
+            }
+        }
+
+        // 3. MetalWorkspaceResolver admits DiT tapes with sdpa: + conv2d: + conv3d: (N7).
+        let mut metal_dit = DryRunTape::new("metal-dit");
+        metal_dit.record_op(TapeOp::new("sdpa", vec![], vec![vec![1, 64, 8, 128]], strassen::tensor::DType::Bf16)
+            .with_vendor_plan("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16"));
+        metal_dit.record_op(TapeOp::new("conv2d", vec![], vec![vec![1, 32, 32, 32]], strassen::tensor::DType::Bf16)
+            .with_vendor_plan("conv2d:n=1,ci=16,hi=32,wi=32,co=32,kh=3,kw=3,sh=1,sw=1,ph=1,pw=1,dh=1,dw=1,g=1,layout=nhwc,dtype=bf16"));
+        let mut msess = ExecutorSession::new(ServerConfig::default())
+            .with_test_workspace_resolver(Arc::new(MetalWorkspaceResolver));
+        msess.vram_authority.get_or_create_device(0, 16 * GIB);
+        let (mplan, _, _, _) = msess
+            .prepare_and_admit_dry_run_tape(&metal_dit, profile, &[0], "dit", "req-metal-dit")
+            .expect("MetalWorkspaceResolver must admit DiT sdpa/conv2d tape");
+        assert!(mplan.unknowns.is_empty());
+    }
+
+    #[test]
+    fn admission_deduplicates_pinned_transfers_excludes_post_denoise_vae_and_walks_regime_ladder() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: u64 = 1024 * 1024;
+
+        // 1. Post-denoise companion slots (`vae`, `audio_vae`, `vocoder`, `latent_upsampler`)
+        //    are excluded from DiT denoise admission while active companions (`connectors`) stay.
+        assert!(is_post_denoise_companion_slot("vae"));
+        assert!(is_post_denoise_companion_slot("model.audio_vae"));
+        assert!(is_post_denoise_companion_slot("vocoder"));
+        assert!(is_post_denoise_companion_slot("latent_upsampler"));
+        assert!(!is_post_denoise_companion_slot("connectors"));
+        assert!(!is_post_denoise_companion_slot("flash"));
+
+        // 2. Pinned-module transfers recorded on `DryRunTape` are NOT double-counted in
+        //    `build_invoke_admission_tape` (H3's `pinned_shared` stays in `persistent_bytes`
+        //    ONCE while `tape.transfers` retains only streamed block transfers).
+        let dir = tempfile::tempdir().unwrap();
+        let h3_hdr = dir.path().join("h3-n5.cozytensors");
+        fs::write(&h3_hdr, build_synthetic_minimax_h3_header_cbor()).unwrap();
+        let mut sess = ExecutorSession::new(ServerConfig::default())
+            .with_simulated_device_total_mem(Some(32 * GIB));
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.application = "minimax-h3".into();
+        assert!(sess.handle_command(Command::Start(start)).unwrap().ok);
+        let Command::Load(mut load) = sample_load_command(&h3_hdr) else { unreachable!() };
+        load.models[0].model_class = "MiniMaxH3Transformer3DModel".into();
+        assert!(sess.handle_command(Command::Load(load)).unwrap().ok);
+        let (h3_tape, h3_prof) = sess.build_invoke_admission_tape(
+            "c1", 1, 0, Some(&DenoiseGeometry::video(768, 768, 17)), None,
+            &strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(32 * GIB),
+            &BTreeMap::new(),
+        ).expect("h3 admission tape");
+        assert!(
+            h3_tape.transfers.iter().all(|tr| tr.label != "pinned_shared"),
+            "pinned_shared transfer must be deduplicated out of tape.transfers (counted once in persistent_bytes)"
+        );
+        let h3_plan = DevicePrepPlan::prepare(&h3_tape, &OfflineUnknownResolver, 1);
+        if h3_prof.max_block_bytes > 0 {
+            assert!(
+                h3_plan.transfer_peak_bytes <= strassen::plan::round_up_vmm_page(h3_prof.max_block_bytes),
+                "transfer_peak_bytes ({}) must not include double-counted pinned_shared (max_block={})",
+                h3_plan.transfer_peak_bytes, h3_prof.max_block_bytes
+            );
+        }
+
+        // 3. Regime ladder on ImpossibleRequest: untiled tape exceeds 6 GiB usable capacity,
+        //    yet TiledFallback fits cleanly -> admitted with TiledFallback; genuinely impossible
+        //    request (even TiledFallback > usable) is still refused with ImpossibleRequest!
+        let mut big_tape = DryRunTape::new("regime-ladder");
+        big_tape.set_persistent_bytes(1 * GIB);
+        big_tape.record_op(TapeOp::new("attn", vec![], vec![vec![1, 1024, 1024, 3072]], strassen::tensor::DType::Bf16));
+        big_tape.record_transfer("blocks.0", 512 * MIB, 0, 0);
+        let tiled_profile = RegimeWeightProfile {
+            total_weight_bytes: 12 * GIB,
+            pinned_weight_bytes: 1 * GIB,
+            max_block_bytes: 512 * MIB,
+            tiled_activation_bytes: 1 * GIB,
+        };
+        let mut ladder_sess = ExecutorSession::new(ServerConfig::default());
+        ladder_sess.vram_authority.get_or_create_device(40, 6 * GIB);
+        let (stepped_plan, stepped_res, _guard, regimes) = ladder_sess
+            .prepare_and_admit_dry_run_tape(&big_tape, tiled_profile, &[40], "c1", "req-tiled-ok")
+            .expect("runnable TiledFallback job must walk regime ladder instead of refusing OOM");
+        assert_eq!(regimes[0].regime, varena::ExecutionRegime::TiledFallback);
+        assert!(regimes[0].fits);
+        assert!(stepped_res.reserved_bytes_per_rank[0] <= 3 * GIB);
+        assert_eq!(stepped_plan.per_rank_total_bytes[0], stepped_res.reserved_bytes_per_rank[0]);
+
+        let impossible_profile = RegimeWeightProfile {
+            total_weight_bytes: 20 * GIB,
+            pinned_weight_bytes: 4 * GIB,
+            max_block_bytes: 2 * GIB,
+            tiled_activation_bytes: 2 * GIB,
+        };
+        let err = ladder_sess
+            .prepare_and_admit_dry_run_tape(&big_tape, impossible_profile, &[40], "c1", "req-oom")
+            .err()
+            .expect("truly impossible job must still be refused");
+        assert!(matches!(err.kind, AdmissionError::ImpossibleRequest { .. }));
     }
 }
