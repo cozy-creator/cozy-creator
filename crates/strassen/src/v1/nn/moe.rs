@@ -7,11 +7,12 @@
 #![forbid(unsafe_code)]
 
 use std::cmp::Ordering;
+use std::ops::Range;
 
 use crate::v1::ctx::StepCtx;
 #[cfg(feature = "cuda")]
-use crate::v1::nn::ops::{add_in_place, copy_into, mul_spatial_gate_nchw, swiglu};
-use crate::v1::nn::ops::{bmm_nt_f32, contiguous, to_dtype};
+use crate::v1::nn::ops::{add_in_place, mul_spatial_gate_nchw, swiglu};
+use crate::v1::nn::ops::{bmm_nt_f32, contiguous, copy_into, to_dtype};
 use crate::v1::tensor::{DType, Tensor};
 use crate::v1::weights::WeightTensor;
 use crate::{Error, Result};
@@ -330,14 +331,23 @@ pub(crate) fn route_from_fp32_logits(
         let mut exp_sum = 0.0f32;
         if max_v.is_finite() {
             for (e, &v) in row.iter().enumerate() {
-                let p = (v - max_v).exp();
+                let p = if v.is_finite() {
+                    let ex = (v - max_v).exp();
+                    if ex.is_finite() { ex } else { 0.0 }
+                } else {
+                    0.0
+                };
                 probs[e] = p;
                 exp_sum += p;
             }
         } else {
             probs.fill(0.0);
         }
-        let inv_sum = if exp_sum > 0.0 { 1.0 / exp_sum } else { 0.0 };
+        let inv_sum = if exp_sum.is_finite() && exp_sum > 0.0 {
+            1.0 / exp_sum
+        } else {
+            0.0
+        };
         ranked.clear();
         for (e, &p) in probs.iter().enumerate() {
             ranked.push((e, p * inv_sum));
@@ -669,8 +679,364 @@ pub struct MoeRoutingDevice {
     pub inv_pos: Tensor,
 }
 
+impl MoeRoutingDevice {
+    /// Read the active expert `(expert_id, start_row, row_count)` schedule for streamed/quantized
+    /// per-expert execution (e.g. `ExpertBank::with_expert` when weights cannot run via grouped
+    /// BF16 GEMM).
+    ///
+    /// - On `Engine::dry_run`: returns a deterministic synthetic schedule (`top_k` active experts,
+    ///   each with `num_tokens` rows) without touching host memory.
+    /// - On live backends: downloads ONLY the `(num_experts + 1) * 4`-byte `expert_offsets` table
+    ///   (never the `[T, E]` router logits); the grouped BF16 hot path never calls this method
+    ///   and performs zero device-to-host copies per MoE layer.
+    pub fn active_expert_schedule(&self, ctx: &StepCtx) -> Result<Vec<(usize, usize, usize)>> {
+        if self.num_tokens == 0 {
+            return Ok(Vec::new());
+        }
+        if ctx.engine().is_dry_run() {
+            return Ok((0..self.top_k)
+                .map(|e| (e, e * self.num_tokens, self.num_tokens))
+                .collect());
+        }
+        let off_bytes = ctx.to_host_bytes(&self.expert_offsets)?;
+        let expected_bytes = (self.num_experts + 1) * 4;
+        if off_bytes.len() != expected_bytes {
+            return Err(Error::Config(format!(
+                "MoeRoutingDevice::active_expert_schedule offsets len {} != {expected_bytes}",
+                off_bytes.len()
+            )));
+        }
+        let total_assignments = self.num_tokens * self.top_k;
+        let offsets: Vec<usize> = off_bytes
+            .chunks_exact(4)
+            .map(|c| {
+                let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+                usize::try_from(v).map_err(|_| {
+                    Error::Config(format!(
+                        "MoeRoutingDevice::active_expert_schedule negative offset {v}"
+                    ))
+                })
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        let mut schedule = Vec::with_capacity(self.num_experts);
+        for e in 0..self.num_experts {
+            let start = offsets[e];
+            let end = offsets[e + 1];
+            if start > end || end > total_assignments {
+                return Err(Error::Config(format!(
+                    "MoeRoutingDevice::active_expert_schedule invalid range [{start}..{end}) \
+                     for expert {e} (total_assignments={total_assignments})"
+                )));
+            }
+            if end > start {
+                schedule.push((e, start, end - start));
+            }
+        }
+        Ok(schedule)
+    }
+}
+
+#[inline]
+fn refuse_cuda_host_fallback(ctx: &StepCtx, op: &str) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        return Err(Error::Unsupported(format!(
+            "CUDA nn::{op} requires GPU MoE kernels; refusing silent host-readback fallback"
+        )));
+    }
+    let _ = (ctx, op);
+    Ok(())
+}
+
+fn materialize_routing_device(ctx: &StepCtx, host: &MoeRouting) -> Result<MoeRoutingDevice> {
+    let total_assignments = host.num_tokens * host.top_k;
+    let topk_indices_i32: Vec<i32> = host.topk_indices.iter().map(|&v| v as i32).collect();
+    let counts_i32: Vec<i32> = host.counts.iter().map(|&v| v as i32).collect();
+    let mut offsets_i32: Vec<i32> = host.offsets.iter().map(|&v| v as i32).collect();
+    offsets_i32.push(total_assignments as i32);
+    let sorted_tok_i32: Vec<i32> = host
+        .sorted_token_indices
+        .iter()
+        .map(|&v| v as i32)
+        .collect();
+    let mut inv_pos_i32 = vec![0i32; total_assignments];
+    for (pos, &orig_slot) in host.order.iter().enumerate() {
+        inv_pos_i32[orig_slot] = pos as i32;
+    }
+
+    let topk_indices = ctx.from_host_i32(&topk_indices_i32, [total_assignments])?;
+    let topk_weights = ctx.from_host_f32(&host.topk_weights, [total_assignments])?;
+    let expert_counts = ctx.from_host_i32(&counts_i32, [host.num_experts])?;
+    let expert_offsets = ctx.from_host_i32(&offsets_i32, [host.num_experts + 1])?;
+    let sorted_token_indices = ctx.from_host_i32(&sorted_tok_i32, [total_assignments])?;
+    let sorted_weights = ctx.from_host_f32(&host.sorted_weights, [total_assignments])?;
+    let inv_pos = ctx.from_host_i32(&inv_pos_i32, [total_assignments])?;
+
+    Ok(MoeRoutingDevice {
+        num_tokens: host.num_tokens,
+        num_experts: host.num_experts,
+        top_k: host.top_k,
+        topk_indices,
+        topk_weights,
+        expert_counts,
+        expert_offsets,
+        sorted_token_indices,
+        sorted_weights,
+        inv_pos,
+    })
+}
+
+/// Compute exact FP32 MoE router logits `[T, E]` (`hidden_states @ gate_weight^T`) over the
+/// entire token sequence in a single GEMM with zero device-to-host readback on CUDA/Metal.
+///
+/// Temporary `[T, D]` and `[E, D]` FP32 casts are freed immediately inside an internal scope so
+/// only the compact `[T, E]` FP32 logits stay live when feeding chunked
+/// [`moe_route_topk_from_logits_device`] / [`moe_for_each_token_chunk_from_logits`].
+pub fn moe_router_logits_f32(
+    ctx: &StepCtx,
+    hidden_states: &Tensor,
+    gate_weight: &WeightTensor,
+) -> Result<Tensor> {
+    hidden_states.validate_live()?;
+    if hidden_states.ndim() < 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_router_logits_f32 expects rank >= 2 hidden_states, got {:?}",
+            hidden_states.shape()
+        )));
+    }
+    if gate_weight.shape.len() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_router_logits_f32 expects 2D [E, D] gate_weight, got {:?}",
+            gate_weight.shape.as_slice()
+        )));
+    }
+    let hidden_dim = hidden_states.dim(-1)?;
+    let num_experts = gate_weight.shape[0];
+    let gate_in = gate_weight.shape[1];
+    if hidden_dim != gate_in {
+        return Err(Error::Config(format!(
+            "nn::moe_router_logits_f32 hidden_dim {hidden_dim} != gate_weight in_dim {gate_in}"
+        )));
+    }
+    let num_tokens = hidden_states.numel() / hidden_dim;
+    if num_tokens == 0 {
+        return ctx.alloc([0, num_experts], DType::F32);
+    }
+
+    ctx.scoped_out([num_tokens, num_experts], DType::F32, |s, out| {
+        let h_c = contiguous(s, hidden_states)?;
+        let h_2d = h_c.view([num_tokens, hidden_dim])?;
+        let h_f32 = to_dtype(s, &h_2d, DType::F32)?;
+        let w_f32 = if s.engine().is_cuda() || s.engine().is_metal() || s.engine().is_dry_run() {
+            to_dtype(s, gate_weight.as_tensor(), DType::F32)?
+        } else {
+            let w_vals = s.engine().read_weight_f32_cpu(gate_weight)?;
+            s.from_host_f32(&w_vals, [num_experts, hidden_dim])?
+        };
+        let logits = bmm_nt_f32(s, &h_f32, &w_f32)?;
+        copy_into(s, &logits, out)
+    })
+}
+
+#[cfg(feature = "cuda")]
+fn cuda_route_topk_device_inner(
+    ctx: &StepCtx,
+    op_name: &str,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+    produce_logits: impl FnOnce(&StepCtx) -> Result<Tensor>,
+) -> Result<MoeRoutingDevice> {
+    let cuda = ctx.engine().cuda_inner()?;
+    if !cuda.ops().has_moe_gpu_routing() {
+        return Err(Error::Unsupported(format!(
+            "CUDA nn::{op_name} requires sidecar GPU MoE routing kernels \
+             (moe_topk_softmax + moe_permute + moe_grouped_gemm); refusing silent \
+             host-readback fallback"
+        )));
+    }
+    let t_i32 = i32::try_from(num_tokens)
+        .map_err(|_| Error::Config(format!("nn::{op_name} num_tokens {num_tokens} overflows i32")))?;
+    let e_i32 = i32::try_from(num_experts).map_err(|_| {
+        Error::Config(format!("nn::{op_name} num_experts {num_experts} overflows i32"))
+    })?;
+    let k_i32 = i32::try_from(top_k)
+        .map_err(|_| Error::Config(format!("nn::{op_name} top_k {top_k} overflows i32")))?;
+
+    let total_assignments = num_tokens * top_k;
+    let topk_indices = ctx.alloc([total_assignments], DType::I32)?;
+    let topk_weights = ctx.alloc([total_assignments], DType::F32)?;
+    let expert_counts = ctx.alloc([num_experts], DType::I32)?;
+    let expert_offsets = ctx.alloc([num_experts + 1], DType::I32)?;
+    let sorted_token_indices = ctx.alloc([total_assignments], DType::I32)?;
+    let sorted_weights = ctx.alloc([total_assignments], DType::F32)?;
+    let inv_pos = ctx.alloc([total_assignments], DType::I32)?;
+
+    ctx.scope(|s| {
+        let logits = produce_logits(s)?;
+        // Resolve all VAs strictly AFTER all `alloc` / `contiguous` calls.
+        let logits_va = cuda.resolve_va(&logits)?;
+        let idx_va = cuda.resolve_va(&topk_indices)?;
+        let w_va = cuda.resolve_va(&topk_weights)?;
+        let counts_va = cuda.resolve_va(&expert_counts)?;
+        let offsets_va = cuda.resolve_va(&expert_offsets)?;
+        let sorted_tok_va = cuda.resolve_va(&sorted_token_indices)?;
+        let sorted_w_va = cuda.resolve_va(&sorted_weights)?;
+        let inv_va = cuda.resolve_va(&inv_pos)?;
+        let stream = cuda.compute_stream();
+
+        cuda.ops().moe_route_topk_f32(
+            logits_va, idx_va, w_va, counts_va, t_i32, e_i32, k_i32, stream,
+        )?;
+        cuda.ops().moe_permute_indices_i32(
+            idx_va,
+            w_va,
+            counts_va,
+            offsets_va,
+            sorted_tok_va,
+            sorted_w_va,
+            inv_va,
+            t_i32,
+            e_i32,
+            k_i32,
+            stream,
+        )
+    })?;
+
+    Ok(MoeRoutingDevice {
+        num_tokens,
+        num_experts,
+        top_k,
+        topk_indices,
+        topk_weights,
+        expert_counts,
+        expert_offsets,
+        sorted_token_indices,
+        sorted_weights,
+        inv_pos,
+    })
+}
+
+fn dry_run_routing_device(
+    ctx: &StepCtx,
+    input_dep: &Tensor,
+    num_tokens: usize,
+    num_experts: usize,
+    top_k: usize,
+) -> Result<MoeRoutingDevice> {
+    let total_assignments = num_tokens * top_k;
+    let (topk_indices, topk_weights) = (
+        ctx.alloc([total_assignments], DType::I32)?,
+        ctx.alloc([total_assignments], DType::F32)?,
+    );
+    let (expert_counts, expert_offsets) = (
+        ctx.alloc([num_experts], DType::I32)?,
+        ctx.alloc([num_experts + 1], DType::I32)?,
+    );
+    let (sorted_token_indices, sorted_weights, inv_pos) = (
+        ctx.alloc([total_assignments], DType::I32)?,
+        ctx.alloc([total_assignments], DType::F32)?,
+        ctx.alloc([total_assignments], DType::I32)?,
+    );
+    ctx.record_dry_run_op(
+        "moe_route_topk_device",
+        &[input_dep],
+        &[
+            &topk_indices,
+            &topk_weights,
+            &expert_counts,
+            &expert_offsets,
+            &sorted_token_indices,
+            &sorted_weights,
+            &inv_pos,
+        ],
+        None,
+    );
+    Ok(MoeRoutingDevice {
+        num_tokens,
+        num_experts,
+        top_k,
+        topk_indices,
+        topk_weights,
+        expert_counts,
+        expert_offsets,
+        sorted_token_indices,
+        sorted_weights,
+        inv_pos,
+    })
+}
+
+/// GPU-native FP32 top-k MoE router operating directly on precomputed FP32 `logits` (`[T, E]`),
+/// producing 100% device-resident [`MoeRoutingDevice`] tensors with zero host synchronization
+/// or D2H readback on CUDA.
+///
+/// Refuses silent host-readback fallback on CUDA if GPU MoE routing kernels are unavailable.
+pub fn moe_route_topk_from_logits_device(
+    ctx: &StepCtx,
+    logits_f32: &Tensor,
+    top_k: usize,
+) -> Result<MoeRoutingDevice> {
+    logits_f32.validate_live()?;
+    if logits_f32.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_from_logits_device expects 2D [T, E] logits, got {:?}",
+            logits_f32.shape()
+        )));
+    }
+    if logits_f32.dtype() != DType::F32 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_from_logits_device expects F32 logits, got {}",
+            logits_f32.dtype()
+        )));
+    }
+    let (num_tokens, num_experts) = (logits_f32.dim(0)?, logits_f32.dim(1)?);
+    if top_k == 0 || top_k > num_experts || top_k > 16 {
+        return Err(Error::Config(format!(
+            "nn::moe_route_topk_from_logits_device invalid top_k={top_k} for num_experts={num_experts} (supported: 1..=min(E, 16))"
+        )));
+    }
+
+    let total_assignments = num_tokens * top_k;
+    let _verify = ctx.enter_verified_op_bytes(
+        "moe_route_topk_device",
+        ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64,
+        false,
+    );
+
+    #[cfg(feature = "cuda")]
+    if ctx.engine().is_cuda() {
+        return cuda_route_topk_device_inner(
+            ctx,
+            "moe_route_topk_from_logits_device",
+            num_tokens,
+            num_experts,
+            top_k,
+            |s| contiguous(s, logits_f32),
+        );
+    }
+
+    if ctx.engine().is_dry_run() {
+        return dry_run_routing_device(ctx, logits_f32, num_tokens, num_experts, top_k);
+    }
+
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_route_topk_from_logits_device")?;
+    let logits_host: Vec<f32> = if num_tokens == 0 {
+        Vec::new()
+    } else {
+        ctx.scope(|s| {
+            let logits_c = contiguous(s, logits_f32)?;
+            s.to_host_f32(&logits_c)
+        })?
+    };
+    let host = route_from_fp32_logits(&logits_host, num_tokens, num_experts, top_k)?;
+    materialize_routing_device(ctx, &host)
+}
+
 /// GPU-native FP32 top-k MoE router (`HunyuanTopKGate`) producing 100% device-resident routing
 /// tensors with zero host synchronization on CUDA (CUDA Graph capturable!).
+///
+/// Refuses silent host-readback fallback on CUDA if GPU MoE routing kernels are unavailable.
 pub fn moe_route_topk_device(
     ctx: &StepCtx,
     hidden_states: &Tensor,
@@ -706,126 +1072,139 @@ pub fn moe_route_topk_device(
 
     let num_tokens = hidden_states.numel() / hidden_dim;
     let total_assignments = num_tokens * top_k;
-    let _verify = ctx.enter_verified_op_bytes("moe_route_topk_device", ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64, false);
+    let _verify = ctx.enter_verified_op_bytes(
+        "moe_route_topk_device",
+        ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64,
+        false,
+    );
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
-        let cuda = ctx.engine().cuda_inner()?;
-        if cuda.ops().has_moe_gpu_routing()
-            && let (Ok(t_i32), Ok(e_i32), Ok(k_i32)) = (
-                i32::try_from(num_tokens),
-                i32::try_from(num_experts),
-                i32::try_from(top_k),
-            )
-        {
-            let topk_indices = ctx.alloc([total_assignments], DType::I32)?;
-            let topk_weights = ctx.alloc([total_assignments], DType::F32)?;
-            let expert_counts = ctx.alloc([num_experts], DType::I32)?;
-            let expert_offsets = ctx.alloc([num_experts + 1], DType::I32)?;
-            let sorted_token_indices = ctx.alloc([total_assignments], DType::I32)?;
-            let sorted_weights = ctx.alloc([total_assignments], DType::F32)?;
-            let inv_pos = ctx.alloc([total_assignments], DType::I32)?;
-
-            ctx.scope(|s| {
-                let logits = if num_tokens == 0 {
-                    s.alloc([0, num_experts], DType::F32)?
+        return cuda_route_topk_device_inner(
+            ctx,
+            "moe_route_topk_device",
+            num_tokens,
+            num_experts,
+            top_k,
+            |s| {
+                if num_tokens == 0 {
+                    s.alloc([0, num_experts], DType::F32)
                 } else {
                     let h_c = contiguous(s, hidden_states)?;
                     let h_2d = h_c.view([num_tokens, hidden_dim])?;
                     let h_f32 = to_dtype(s, &h_2d, DType::F32)?;
                     let w_f32 = to_dtype(s, gate_weight.as_tensor(), DType::F32)?;
-                    bmm_nt_f32(s, &h_f32, &w_f32)?
-                };
-                // Resolve all VAs strictly AFTER all `alloc` calls!
-                let logits_va = cuda.resolve_va(&logits)?;
-                let idx_va = cuda.resolve_va(&topk_indices)?;
-                let w_va = cuda.resolve_va(&topk_weights)?;
-                let counts_va = cuda.resolve_va(&expert_counts)?;
-                let offsets_va = cuda.resolve_va(&expert_offsets)?;
-                let sorted_tok_va = cuda.resolve_va(&sorted_token_indices)?;
-                let sorted_w_va = cuda.resolve_va(&sorted_weights)?;
-                let inv_va = cuda.resolve_va(&inv_pos)?;
-                let stream = cuda.compute_stream();
-
-                cuda.ops().moe_route_topk_f32(
-                    logits_va, idx_va, w_va, counts_va, t_i32, e_i32, k_i32, stream,
-                )?;
-                cuda.ops().moe_permute_indices_i32(
-                    idx_va,
-                    w_va,
-                    counts_va,
-                    offsets_va,
-                    sorted_tok_va,
-                    sorted_w_va,
-                    inv_va,
-                    t_i32,
-                    e_i32,
-                    k_i32,
-                    stream,
-                )
-            })?;
-
-            return Ok(MoeRoutingDevice {
-                num_tokens,
-                num_experts,
-                top_k,
-                topk_indices,
-                topk_weights,
-                expert_counts,
-                expert_offsets,
-                sorted_token_indices,
-                sorted_weights,
-                inv_pos,
-            });
-        }
+                    bmm_nt_f32(s, &h_f32, &w_f32)
+                }
+            },
+        );
     }
 
     if ctx.engine().is_dry_run() {
-        let (topk_indices, topk_weights) = (ctx.alloc([total_assignments], DType::I32)?, ctx.alloc([total_assignments], DType::F32)?);
-        let (expert_counts, expert_offsets) = (ctx.alloc([num_experts], DType::I32)?, ctx.alloc([num_experts + 1], DType::I32)?);
-        let (sorted_token_indices, sorted_weights, inv_pos) = (ctx.alloc([total_assignments], DType::I32)?, ctx.alloc([total_assignments], DType::F32)?, ctx.alloc([total_assignments], DType::I32)?);
-        ctx.record_dry_run_op("moe_route_topk_device", &[hidden_states], &[&topk_indices, &topk_weights, &expert_counts, &expert_offsets, &sorted_token_indices, &sorted_weights, &inv_pos], None);
-        return Ok(MoeRoutingDevice {
-            num_tokens, num_experts, top_k, topk_indices, topk_weights, expert_counts, expert_offsets,
-            sorted_token_indices, sorted_weights, inv_pos,
+        return dry_run_routing_device(ctx, hidden_states, num_tokens, num_experts, top_k);
+    }
+
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_route_topk_device")?;
+    let host = moe_route_topk(ctx, hidden_states, gate_weight, top_k)?;
+    materialize_routing_device(ctx, &host)
+}
+
+/// Iterate over `x_flat` (`[T, D]`) and precomputed full-sequence FP32 `logits_f32` (`[T, E]`)
+/// in lexical scratch scopes of at most `max_chunk_tokens` tokens, producing a fresh device-side
+/// [`MoeRoutingDevice`] per chunk with zero D2H readback on CUDA.
+///
+/// Computing `logits_f32` once over all `T` tokens via [`moe_router_logits_f32`] guarantees
+/// routing logits are invariant to `max_chunk_tokens` (eliminating M-dependent cuBLASLt
+/// near-tie flips) while bounding per-chunk expert activation scratch to `O(max_chunk_tokens)`.
+pub fn moe_for_each_token_chunk_from_logits(
+    ctx: &StepCtx,
+    x_flat: &Tensor,
+    logits_f32: &Tensor,
+    top_k: usize,
+    max_chunk_tokens: usize,
+    mut f: impl FnMut(&StepCtx, Range<usize>, &Tensor, &MoeRoutingDevice) -> Result<()>,
+) -> Result<()> {
+    x_flat.validate_live()?;
+    logits_f32.validate_live()?;
+    if x_flat.ndim() != 2 || logits_f32.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_for_each_token_chunk_from_logits expects 2D [T, D] x_flat and [T, E] logits, got x={:?}, logits={:?}",
+            x_flat.shape(),
+            logits_f32.shape()
+        )));
+    }
+    let num_tokens = x_flat.dim(0)?;
+    if logits_f32.dim(0)? != num_tokens {
+        return Err(Error::Config(format!(
+            "nn::moe_for_each_token_chunk_from_logits token mismatch: x={num_tokens}, logits={}",
+            logits_f32.dim(0)?
+        )));
+    }
+    if max_chunk_tokens == 0 {
+        return Err(Error::Config(
+            "nn::moe_for_each_token_chunk_from_logits max_chunk_tokens must be >= 1".into(),
+        ));
+    }
+    if num_tokens == 0 {
+        return Ok(());
+    }
+    if num_tokens <= max_chunk_tokens {
+        return ctx.scope(|cs| {
+            let routing = moe_route_topk_from_logits_device(cs, logits_f32, top_k)?;
+            f(cs, 0..num_tokens, x_flat, &routing)
         });
     }
+    ctx.chunked(num_tokens, max_chunk_tokens, |cs, range| {
+        let x_sub = x_flat.narrow(0, range.start, range.len())?;
+        let logits_sub = logits_f32.narrow(0, range.start, range.len())?;
+        let routing = moe_route_topk_from_logits_device(cs, &logits_sub, top_k)?;
+        f(cs, range, &x_sub, &routing)
+    })
+}
 
-    // CPU / older-sidecar fallback: compute deterministic routing and materialize tensors.
-    let host = moe_route_topk(ctx, hidden_states, gate_weight, top_k)?;
-    let topk_indices_i32: Vec<i32> = host.topk_indices.iter().map(|&v| v as i32).collect();
-    let counts_i32: Vec<i32> = host.counts.iter().map(|&v| v as i32).collect();
-    let mut offsets_i32: Vec<i32> = host.offsets.iter().map(|&v| v as i32).collect();
-    offsets_i32.push(total_assignments as i32);
-    let sorted_tok_i32: Vec<i32> = host
-        .sorted_token_indices
-        .iter()
-        .map(|&v| v as i32)
-        .collect();
-    let mut inv_pos_i32 = vec![0i32; total_assignments];
-    for (pos, &orig_slot) in host.order.iter().enumerate() {
-        inv_pos_i32[orig_slot] = pos as i32;
+/// Compute full-sequence FP32 router logits once and execute `f` across bounded token chunks
+/// (`<= max_chunk_tokens`) using device-side [`MoeRoutingDevice`].
+pub fn moe_for_each_token_chunk(
+    ctx: &StepCtx,
+    x_flat: &Tensor,
+    gate_weight: &WeightTensor,
+    top_k: usize,
+    max_chunk_tokens: usize,
+    mut f: impl FnMut(&StepCtx, Range<usize>, &Tensor, &MoeRoutingDevice) -> Result<()>,
+) -> Result<()> {
+    x_flat.validate_live()?;
+    if x_flat.ndim() != 2 {
+        return Err(Error::Config(format!(
+            "nn::moe_for_each_token_chunk expects 2D [T, D] x_flat, got {:?}",
+            x_flat.shape()
+        )));
     }
-
-    let topk_indices = ctx.from_host_i32(&topk_indices_i32, [total_assignments])?;
-    let topk_weights = ctx.from_host_f32(&host.topk_weights, [total_assignments])?;
-    let expert_counts = ctx.from_host_i32(&counts_i32, [num_experts])?;
-    let expert_offsets = ctx.from_host_i32(&offsets_i32, [num_experts + 1])?;
-    let sorted_token_indices = ctx.from_host_i32(&sorted_tok_i32, [total_assignments])?;
-    let sorted_weights = ctx.from_host_f32(&host.sorted_weights, [total_assignments])?;
-    let inv_pos = ctx.from_host_i32(&inv_pos_i32, [total_assignments])?;
-
-    Ok(MoeRoutingDevice {
-        num_tokens,
-        num_experts,
-        top_k,
-        topk_indices,
-        topk_weights,
-        expert_counts,
-        expert_offsets,
-        sorted_token_indices,
-        sorted_weights,
-        inv_pos,
+    if max_chunk_tokens == 0 {
+        return Err(Error::Config(
+            "nn::moe_for_each_token_chunk max_chunk_tokens must be >= 1".into(),
+        ));
+    }
+    let num_tokens = x_flat.dim(0)?;
+    if num_tokens == 0 {
+        return Ok(());
+    }
+    if num_tokens <= max_chunk_tokens {
+        return ctx.scope(|cs| {
+            let routing = moe_route_topk_device(cs, x_flat, gate_weight, top_k)?;
+            f(cs, 0..num_tokens, x_flat, &routing)
+        });
+    }
+    ctx.scope(|rs| {
+        let logits_full = moe_router_logits_f32(rs, x_flat, gate_weight)?;
+        moe_for_each_token_chunk_from_logits(
+            rs,
+            x_flat,
+            &logits_full,
+            top_k,
+            max_chunk_tokens,
+            |cs, range, x_sub, routing| f(cs, range, x_sub, routing),
+        )
     })
 }
 
@@ -860,29 +1239,45 @@ pub fn moe_gather_rows_device(
     let _verify = ctx.enter_verified_op("moe_gather_rows_device", &[&out]);
 
     #[cfg(feature = "cuda")]
-    if ctx.engine().is_cuda()
-        && x_c.dtype() == DType::Bf16
-        && let Ok(cols_i32) = i32::try_from(d)
-    {
-        let cuda = ctx.engine().cuda_inner()?;
-        if cuda.ops().has_moe_ops() {
-            let src_va = cuda.resolve_va(&x_c)?;
-            let idx_va = cuda.resolve_va(&routing.sorted_token_indices)?;
-            let dst_va = cuda.resolve_va(&out)?;
-            cuda.ops().gather_rows_bf16(
-                src_va,
-                idx_va,
-                dst_va,
-                total as i64,
-                cols_i32,
-                cuda.compute_stream(),
-            )?;
-            return Ok(out);
+    if ctx.engine().is_cuda() {
+        if x_c.dtype() != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_gather_rows_device requires BF16 input (got {}); \
+                 refusing silent host-readback fallback",
+                x_c.dtype()
+            )));
         }
+        let cols_i32 = i32::try_from(d).map_err(|_| {
+            Error::Config(format!(
+                "nn::moe_gather_rows_device cols {d} overflows i32"
+            ))
+        })?;
+        let cuda = ctx.engine().cuda_inner()?;
+        if !cuda.ops().has_moe_ops() {
+            return Err(Error::Unsupported(
+                "CUDA nn::moe_gather_rows_device requires sidecar gather_rows_bf16 kernel; \
+                 refusing silent host-readback fallback"
+                    .into(),
+            ));
+        }
+        let src_va = cuda.resolve_va(&x_c)?;
+        let idx_va = cuda.resolve_va(&routing.sorted_token_indices)?;
+        let dst_va = cuda.resolve_va(&out)?;
+        cuda.ops().gather_rows_bf16(
+            src_va,
+            idx_va,
+            dst_va,
+            total as i64,
+            cols_i32,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
     }
 
     if ctx.record_dry_run_op("moe_gather_rows_device", &[&x_c, &routing.sorted_token_indices], &[&out], None) { return Ok(out); }
 
+    // CPU / Metal reference path (release-safe CUDA refusal above & here).
+    refuse_cuda_host_fallback(ctx, "moe_gather_rows_device")?;
     let idx_bytes = ctx.to_host_bytes(&routing.sorted_token_indices)?;
     let indices: Vec<usize> = idx_bytes
         .chunks_exact(4)
@@ -993,6 +1388,8 @@ pub fn moe_grouped_gemm_bf16(
 
     if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
 
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
     let b_vals = match biases_stacked {
@@ -1027,14 +1424,16 @@ pub fn moe_grouped_gemm_bf16(
 }
 
 /// Whether the active CUDA sidecar exports the fused SwiGLU MoE Grouped GEMM kernel
-/// (`strassen_moe_grouped_gemm_swiglu_bf16`) alongside `strassen_moe_grouped_gemm_bf16`.
+/// (`strassen_moe_grouped_gemm_swiglu_bf16`) alongside the full device-side MoE pipeline.
 #[inline]
 pub fn has_moe_grouped_gemm_swiglu(ctx: &StepCtx) -> bool {
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda()
         && let Ok(cuda) = ctx.engine().cuda_inner()
     {
-        return cuda.ops().has_moe_grouped_gemm_swiglu() && cuda.ops().has_moe_gpu_routing();
+        return cuda.ops().has_moe_grouped_gemm_swiglu()
+            && cuda.ops().has_moe_gpu_routing()
+            && cuda.ops().has_moe_ops();
     }
     let _ = ctx;
     false
@@ -1162,6 +1561,8 @@ pub fn moe_grouped_gemm_swiglu_bf16(
 
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let w_vals = ctx.engine().read_weight_f32_cpu(weights_stacked)?;
     let b_vals = match biases_stacked {
@@ -1349,6 +1750,8 @@ pub fn moe_grouped_gemm_ptrs_bf16(
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -1553,6 +1956,8 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
     if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
+    refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let off_bytes = ctx.to_host_bytes(expert_offsets)?;
     let offsets: Vec<usize> = off_bytes
@@ -1628,30 +2033,49 @@ pub fn moe_combine_scatter_add_device(
     let _verify = ctx.enter_verified_op_bytes("moe_combine_scatter_add_device", (routing.num_tokens * d * dtype.byte_size()) as u64, false);
 
     #[cfg(feature = "cuda")]
-    if ctx.engine().is_cuda()
-        && dtype == DType::Bf16
-        && let (Ok(topk_i32), Ok(cols_i32)) = (i32::try_from(routing.top_k), i32::try_from(d))
-    {
-        let cuda = ctx.engine().cuda_inner()?;
-        if cuda.ops().has_moe_ops() {
-            let out = ctx.alloc([routing.num_tokens, d], dtype)?;
-            let exp_c = contiguous(ctx, expert_outputs)?;
-            let exp_va = cuda.resolve_va(&exp_c)?;
-            let pos_va = cuda.resolve_va(&routing.inv_pos)?;
-            let w_va = cuda.resolve_va(&routing.topk_weights)?;
-            let out_va = cuda.resolve_va(&out)?;
-            cuda.ops().moe_combine_bf16(
-                exp_va,
-                pos_va,
-                w_va,
-                out_va,
-                routing.num_tokens as i64,
-                topk_i32,
-                cols_i32,
-                cuda.compute_stream(),
-            )?;
-            return Ok(out);
+    if ctx.engine().is_cuda() {
+        if dtype != DType::Bf16 {
+            return Err(Error::Unsupported(format!(
+                "CUDA nn::moe_combine_scatter_add_device requires BF16 expert_outputs (got {dtype}); \
+                 refusing silent host-readback fallback"
+            )));
         }
+        let topk_i32 = i32::try_from(routing.top_k).map_err(|_| {
+            Error::Config(format!(
+                "nn::moe_combine_scatter_add_device top_k {} overflows i32",
+                routing.top_k
+            ))
+        })?;
+        let cols_i32 = i32::try_from(d).map_err(|_| {
+            Error::Config(format!(
+                "nn::moe_combine_scatter_add_device cols {d} overflows i32"
+            ))
+        })?;
+        let cuda = ctx.engine().cuda_inner()?;
+        if !cuda.ops().has_moe_ops() {
+            return Err(Error::Unsupported(
+                "CUDA nn::moe_combine_scatter_add_device requires sidecar moe_combine kernel; \
+                 refusing silent host-readback fallback"
+                    .into(),
+            ));
+        }
+        let out = ctx.alloc([routing.num_tokens, d], dtype)?;
+        let exp_c = contiguous(ctx, expert_outputs)?;
+        let exp_va = cuda.resolve_va(&exp_c)?;
+        let pos_va = cuda.resolve_va(&routing.inv_pos)?;
+        let w_va = cuda.resolve_va(&routing.topk_weights)?;
+        let out_va = cuda.resolve_va(&out)?;
+        cuda.ops().moe_combine_bf16(
+            exp_va,
+            pos_va,
+            w_va,
+            out_va,
+            routing.num_tokens as i64,
+            topk_i32,
+            cols_i32,
+            cuda.compute_stream(),
+        )?;
+        return Ok(out);
     }
 
     if ctx.engine().is_dry_run() {
@@ -1661,6 +2085,8 @@ pub fn moe_combine_scatter_add_device(
         return Ok(out);
     }
 
+    // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host readback).
+    refuse_cuda_host_fallback(ctx, "moe_combine_scatter_add_device")?;
     let exp_c = contiguous(ctx, expert_outputs)?;
     let exp_vals = ctx.to_host_f32(&exp_c)?;
     let inv_bytes = ctx.to_host_bytes(&routing.inv_pos)?;
@@ -1881,5 +2307,157 @@ mod tests {
             assert!((got[t * 2] - exp_t[0]).abs() < 1e-5);
             assert!((got[t * 2 + 1] - exp_t[1]).abs() < 1e-5);
         }
+    }
+
+    fn read_i32_vec(ctx: &StepCtx, t: &Tensor) -> Vec<i32> {
+        ctx.to_host_bytes(t)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn moe_route_topk_device_matches_route_from_fp32_logits_bit_for_bit() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let ctx = StepCtx::with_engine(Arc::clone(&engine), 256 * 1024).unwrap();
+        // Exercise Hunyuan-Image-3 shape (E=64, K=8) with exact ties, large negative logits,
+        // -inf, and partial NaNs (matching moe_topk_softmax_kernel in moe.cu).
+        let (num_tokens, num_experts, top_k) = (5usize, 64usize, 8usize);
+        let mut logits_host = vec![0.0f32; num_tokens * num_experts];
+        for e in 0..num_experts {
+            logits_host[e] = ((e as f32) * 0.37).sin() * 2.5;
+            // Token 1: exact multi-way tie at 1.0 (lowest expert index must win).
+            logits_host[num_experts + e] = if e % 5 == 0 { 1.0 } else { -2.0 };
+            // Token 2: underflowing logits -> denom clamped to 1e-8.
+            logits_host[2 * num_experts + e] = f32::NEG_INFINITY;
+            // Token 3: partial NaN entries alongside finite logits.
+            logits_host[3 * num_experts + e] = if e % 7 == 0 { f32::NAN } else { (e as f32) * 0.05 };
+            // Token 4: steep peaked logits.
+            logits_host[4 * num_experts + e] = if e == 63 { 12.0 } else { -12.0 + (e as f32) * 0.01 };
+        }
+
+        let logits_t = ctx
+            .from_host_f32(&logits_host, [num_tokens, num_experts])
+            .unwrap();
+        let dev = moe_route_topk_from_logits_device(&ctx, &logits_t, top_k).unwrap();
+        let ref_r = route_from_fp32_logits(&logits_host, num_tokens, num_experts, top_k).unwrap();
+
+        let dev_idx = read_i32_vec(&ctx, &dev.topk_indices);
+        let dev_w = ctx.to_host_f32(&dev.topk_weights).unwrap();
+        let dev_counts = read_i32_vec(&ctx, &dev.expert_counts);
+        let dev_offsets = read_i32_vec(&ctx, &dev.expert_offsets);
+        let dev_sorted_tok = read_i32_vec(&ctx, &dev.sorted_token_indices);
+        let dev_sorted_w = ctx.to_host_f32(&dev.sorted_weights).unwrap();
+        let dev_inv_pos = read_i32_vec(&ctx, &dev.inv_pos);
+
+        assert_eq!(dev_idx, ref_r.topk_indices.iter().map(|&v| v as i32).collect::<Vec<_>>());
+        assert_eq!(
+            dev_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_r.topk_weights.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        assert_eq!(dev_counts, ref_r.counts.iter().map(|&v| v as i32).collect::<Vec<_>>());
+        let mut ref_offsets: Vec<i32> = ref_r.offsets.iter().map(|&v| v as i32).collect();
+        ref_offsets.push((num_tokens * top_k) as i32);
+        assert_eq!(dev_offsets, ref_offsets);
+        assert_eq!(
+            dev_sorted_tok,
+            ref_r.sorted_token_indices.iter().map(|&v| v as i32).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            dev_sorted_w.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_r.sorted_weights.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let mut ref_inv = vec![0i32; num_tokens * top_k];
+        for (pos, &slot) in ref_r.order.iter().enumerate() {
+            ref_inv[slot] = pos as i32;
+        }
+        assert_eq!(dev_inv_pos, ref_inv);
+
+        // Verify tie-break on token 1 picked lowest tied indices: 0, 5, 10, 15, 20, 25, 30, 35.
+        assert_eq!(&dev_idx[top_k..2 * top_k], &[0, 5, 10, 15, 20, 25, 30, 35]);
+        // Verify active_expert_schedule matches non-zero (e, offset, count) entries exactly.
+        let expected_sched: Vec<(usize, usize, usize)> = (0..num_experts)
+            .filter_map(|e| (ref_r.counts[e] > 0).then_some((e, ref_r.offsets[e], ref_r.counts[e])))
+            .collect();
+        assert_eq!(dev.active_expert_schedule(&ctx).unwrap(), expected_sched);
+    }
+
+    #[test]
+    fn moe_for_each_token_chunk_matches_unchunked_bit_for_bit() {
+        let engine = Engine::cpu(SmArch::Sm89);
+        let (t, d, e, k, inter) = (7usize, 4usize, 6usize, 2usize, 4usize);
+        let mut map = BTreeMap::new();
+        let wg_vals: Vec<f32> = (0..e * d).map(|i| ((i as f32) * 0.29).cos()).collect();
+        let w_up: Vec<f32> = (0..e * 2 * inter * d).map(|i| ((i as f32) * 0.13).sin() * 0.5).collect();
+        let w_dn: Vec<f32> = (0..e * d * inter).map(|i| ((i as f32) * 0.19).cos() * 0.5).collect();
+        map.insert("wg".to_owned(), f32_to_le_bytes(&wg_vals));
+        map.insert("w_up".to_owned(), f32_to_le_bytes(&w_up));
+        map.insert("w_dn".to_owned(), f32_to_le_bytes(&w_dn));
+        let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), map, 0);
+        let pinned = loader
+            .pinned_group("moe_chunk", |g| {
+                let wg = g.tensor_dtype("wg", [e, d], DType::F32)?;
+                let up = g.tensor_dtype("w_up", [e, 2 * inter, d], DType::F32)?;
+                let dn = g.tensor_dtype("w_dn", [e, d, inter], DType::F32)?;
+                Ok((wg, up, dn))
+            })
+            .unwrap();
+        let (wg, up, dn) = &*pinned;
+
+        let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+        let x_vals: Vec<f32> = (0..t * d).map(|i| ((i as f32) * 0.41).sin()).collect();
+        let x = ctx.from_host_f32(&x_vals, [t, d]).unwrap();
+
+        let run = |chunk: usize| -> (Vec<i32>, Vec<u32>, Vec<u32>) {
+            let mut all_idx = Vec::new();
+            let mut all_w_bits = Vec::new();
+            let out = ctx.alloc([t, d], DType::F32).unwrap();
+            moe_for_each_token_chunk(&ctx, &x, wg, k, chunk, |cs, range, x_sub, routing| {
+                all_idx.extend(read_i32_vec(cs, &routing.topk_indices));
+                all_w_bits.extend(cs.to_host_f32(&routing.topk_weights)?.into_iter().map(f32::to_bits));
+                let sel = moe_gather_rows_device(cs, x_sub, routing)?;
+                let mid = moe_grouped_gemm_swiglu_bf16(cs, &sel, up, None, routing, false)?;
+                let exp = moe_grouped_gemm_bf16(cs, &mid, dn, None, routing)?;
+                let comb = moe_combine_scatter_add_device(cs, &exp, routing)?;
+                let mut dst = out.narrow(0, range.start, range.len())?;
+                copy_into(cs, &comb, &mut dst)
+            })
+            .unwrap();
+            let out_bits = ctx.to_host_f32(&out).unwrap().into_iter().map(f32::to_bits).collect();
+            (all_idx, all_w_bits, out_bits)
+        };
+
+        let (idx_full, w_full, out_full) = run(64);
+        let (idx_chunk, w_chunk, out_chunk) = run(3);
+        assert_eq!(idx_chunk, idx_full);
+        assert_eq!(w_chunk, w_full);
+        assert_eq!(out_chunk, out_full);
+    }
+
+    #[test]
+    fn moe_device_chunked_dry_run_avoids_host_readback() {
+        let eng = Engine::dry_run(SmArch::Sm89, 1, 0);
+        let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
+        let wl = WeightLoader::synthetic_on(Arc::clone(&eng), crate::kernels::QuantLane::Bf16, 3);
+        let wg = wl.tensor("gate.wg", [8, 16]).unwrap();
+        let x = ctx.alloc_persistent([10, 16], DType::Bf16).unwrap();
+        let logits = moe_router_logits_f32(&ctx, &x, &wg).unwrap();
+        let mut chunks_seen = 0usize;
+        moe_for_each_token_chunk_from_logits(&ctx, &x, &logits, 2, 4, |cs, range, x_sub, r| {
+            chunks_seen += 1;
+            let sched = r.active_expert_schedule(cs)?;
+            assert_eq!(sched.len(), 2);
+            assert_eq!(sched[0].2, range.len());
+            let sel = moe_gather_rows_device(cs, x_sub, r)?;
+            let _ = moe_combine_scatter_add_device(cs, &sel, r)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(chunks_seen, 3);
+        let tape = eng.finish_dry_run_tape().unwrap();
+        assert!(tape.ops.iter().any(|o| o.op_name == "moe_route_topk_device"));
+        assert!(tape.ops.iter().any(|o| o.op_name == "moe_gather_rows_device"));
+        assert!(tape.ops.iter().any(|o| o.op_name == "moe_combine_scatter_add_device"));
     }
 }
