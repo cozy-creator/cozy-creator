@@ -9,7 +9,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use cozy_plugin_spec::{InputFieldSpec, MediaKind, SchemaError, StagedInputs};
+use cozy_plugin_spec::{
+    InputFieldSpec, MediaKind, ResolvedStagedMedia, SchemaError, StagedInputs,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use steppe_h3_video::{
@@ -35,9 +37,10 @@ use crate::story::{
     self as h3_story, SegmentCallOptions, StoryReference, StoryReferenceKind,
 };
 use crate::{
-    CanvasSize, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH, H3_FPS, H3_MAX_DURATION_S,
-    H3_MAX_FRAMES, H3_MIN_DURATION_S, H3_MIN_FRAMES, MinimaxH3Variant, align_num_frames,
-    frames_for_duration, resolve_canvas_size, video_latent_num_frames,
+    CanvasSize, H3_AUDIO_CHANNELS, H3_CANVAS_MULTIPLE, H3_DEFAULT_HEIGHT, H3_DEFAULT_WIDTH,
+    H3_FPS, H3_FRAMES_PER_CHUNK, H3_LATENTS_PER_CHUNK, H3_MAX_DURATION_S, H3_MAX_FRAMES,
+    H3_MIN_DURATION_S, H3_MIN_FRAMES, MinimaxH3Variant, align_num_frames,
+    audio_latent_num_frames, frames_for_duration, resolve_canvas_size, video_latent_num_frames,
 };
 
 /// Default video duration in seconds when omitted from the request payload.
@@ -82,40 +85,36 @@ pub fn parse_profile_and_attention_with_default(
     Ok((profile, attention_backend))
 }
 
-/// Look up a staged file path by exact field key or `sha256:<64-hex>` / bare 64-hex digest.
+/// Look up a staged media entry by exact field key or `sha256:<64-hex>` / bare 64-hex digest.
 /// Never interprets `key` as a host filesystem path.
-pub(crate) fn lookup_staged_path(staged: &StagedInputs, key: &str) -> Option<PathBuf> {
+fn lookup_staged_entry<'a>(staged: &'a StagedInputs, key: &str) -> Option<&'a ResolvedStagedMedia> {
     let trimmed = key.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
-    if let Some(p) = staged.get(trimmed).and_then(|m| m.path.clone()) {
-        return Some(p);
+    if let Some(m) = staged.get(trimmed) {
+        return Some(m);
     }
     if let Some(hex) = trimmed.strip_prefix("sha256:") {
-        if let Some(p) = staged.get(hex).and_then(|m| m.path.clone()) {
-            return Some(p);
-        }
         let lower = hex.to_ascii_lowercase();
-        if let Some(p) = staged.get(&lower).and_then(|m| m.path.clone()) {
-            return Some(p);
-        }
-        if let Some(p) = staged
-            .get(&format!("sha256:{lower}"))
-            .and_then(|m| m.path.clone())
-        {
-            return Some(p);
-        }
-    } else if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return staged
+            .get(hex)
+            .or_else(|| staged.get(&lower))
+            .or_else(|| staged.get(&format!("sha256:{lower}")));
+    }
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
         let lower = trimmed.to_ascii_lowercase();
-        if let Some(p) = staged
-            .get(&format!("sha256:{lower}"))
-            .and_then(|m| m.path.clone())
-        {
-            return Some(p);
-        }
+        return staged
+            .get(&lower)
+            .or_else(|| staged.get(&format!("sha256:{lower}")));
     }
     None
+}
+
+/// Look up a staged file path by exact field key or `sha256:<64-hex>` / bare 64-hex digest.
+/// Never interprets `key` as a host filesystem path.
+pub(crate) fn lookup_staged_path(staged: &StagedInputs, key: &str) -> Option<PathBuf> {
+    lookup_staged_entry(staged, key).and_then(|m| m.path.clone())
 }
 
 /// Input media source accepted in MiniMax-H3 requests (staged Engine asset input, or internal
@@ -155,13 +154,27 @@ impl MediaSource {
         staged: &StagedInputs,
         expected_kind: MediaKind,
     ) -> std::result::Result<(), SchemaError> {
+        self.resolve_staged_inner(staged, expected_kind, false)
+    }
+
+    /// Resolve an unresolved `MediaSource::Ref`, enforcing `expected_kind` even when `path` is set.
+    pub fn resolve_staged_checked_kind(
+        &mut self,
+        staged: &StagedInputs,
+        expected_kind: MediaKind,
+    ) -> std::result::Result<(), SchemaError> {
+        self.resolve_staged_inner(staged, expected_kind, true)
+    }
+
+    fn resolve_staged_inner(
+        &mut self,
+        staged: &StagedInputs,
+        expected_kind: MediaKind,
+        check_kind_on_path: bool,
+    ) -> std::result::Result<(), SchemaError> {
         if let Self::Ref { field, value } = self {
-            if let Some(path) = lookup_staged_path(staged, value) {
-                *self = Self::Staged(path);
-                return Ok(());
-            }
-            if let Some(entry) = staged.get(value.trim()) {
-                if entry.kind != expected_kind {
+            if let Some(entry) = lookup_staged_entry(staged, value) {
+                if (check_kind_on_path || entry.path.is_none()) && entry.kind != expected_kind {
                     return Err(SchemaError::StagedMediaKindMismatch {
                         field: field.clone(),
                         id: value.clone(),
@@ -252,6 +265,19 @@ impl MediaSource {
                 }
                 None
             }
+            _ => None,
+        }
+    }
+
+    /// Probe whether a video source carries a non-empty audio track (`None` when unprobed).
+    pub fn probe_video_has_audio(&self) -> Option<bool> {
+        match self {
+            Self::InlineVideo { audio_stereo, .. } => Some(
+                audio_stereo
+                    .as_ref()
+                    .is_some_and(|(l, r)| !l.is_empty() && !r.is_empty()),
+            ),
+            Self::Staged(path) => Mp4Reader::probe(path).ok().map(|p| p.has_audio),
             _ => None,
         }
     }
@@ -552,6 +578,111 @@ pub(crate) fn resolve_plate_default_frames(guide_video: Option<&MediaSource>) ->
     (H3_MAX_DURATION_S, H3_MAX_FRAMES)
 }
 
+/// Single authoritative frame, video-latent, and audio window shared across H3 admission,
+/// guide video decode/resampling, audio decode/trimming, VAE encoding, and Ref2VA packing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct H3GuideWindow {
+    pub target_frames: u32,
+    pub guide_frames: u32,
+    pub guide_video_latents: u32,
+    pub target_video_latents: u32,
+    pub guide_audio_latents: u32,
+    pub guide_audio_rows: usize,
+}
+
+impl H3GuideWindow {
+    pub fn resolve(requested_target_frames: u32, source_frames_24fps: Option<usize>, has_audio: bool) -> Self {
+        let cap = align_num_frames(requested_target_frames.max(H3_MIN_FRAMES))
+            .unwrap_or(H3_MAX_FRAMES)
+            .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+        let (target_frames, guide_frames) = match source_frames_24fps.filter(|&n| n > 0) {
+            Some(src_f) => {
+                let src_u32 = u32::try_from(src_f).unwrap_or(u32::MAX);
+                let aligned = align_num_frames(src_u32)
+                    .unwrap_or(H3_MAX_FRAMES)
+                    .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
+                let target = aligned.min(cap);
+                (target, src_u32.min(target))
+            }
+            None => (cap, cap),
+        };
+        let target_video_latents = video_latent_num_frames(target_frames).unwrap_or(H3_LATENTS_PER_CHUNK);
+        let guide_video_latents = if guide_frames <= 1 {
+            1
+        } else {
+            guide_frames
+                .div_ceil(H3_FRAMES_PER_CHUNK)
+                .saturating_mul(H3_LATENTS_PER_CHUNK)
+                .saturating_sub(crate::video_vae::TOKEN_DROP as u32)
+                .clamp(1, target_video_latents)
+        };
+        let guide_audio_latents = if has_audio {
+            audio_latent_num_frames(guide_frames).min(audio_latent_num_frames(target_frames))
+        } else {
+            0
+        };
+        let guide_audio_rows = (guide_audio_latents as usize) * (H3_AUDIO_CHANNELS as usize);
+        Self {
+            target_frames,
+            guide_frames,
+            guide_video_latents,
+            target_video_latents,
+            guide_audio_latents,
+            guide_audio_rows,
+        }
+    }
+}
+
+/// Single-authority execution mode for a [`MinimaxH3Request`], shared across prompt formatting,
+/// Qwen3-VL encoder routing, and DiT trunk selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum H3ExecutionMode {
+    T2va,
+    Fl2va,
+    Ref2va,
+}
+
+impl H3ExecutionMode {
+    #[allow(clippy::too_many_arguments)]
+    pub const fn resolve(
+        has_references: bool,
+        is_plate_edit: bool,
+        has_guide_video: bool,
+        has_continuation: bool,
+        has_pickup: bool,
+        has_retake: bool,
+        has_first_frame: bool,
+        has_last_frame: bool,
+    ) -> Self {
+        if has_references || is_plate_edit || has_guide_video || has_continuation || has_pickup || has_retake {
+            Self::Ref2va
+        } else if has_first_frame || has_last_frame {
+            Self::Fl2va
+        } else {
+            Self::T2va
+        }
+    }
+
+    pub const fn is_base_mode(self) -> bool {
+        matches!(self, Self::T2va | Self::Fl2va)
+    }
+
+    pub const fn qwen3vl_mode_str(self) -> &'static str {
+        match self {
+            Self::T2va => "t2va",
+            Self::Fl2va => "fl2va",
+            Self::Ref2va => "ref2va",
+        }
+    }
+
+    pub const fn target_trunk(self) -> MinimaxH3Variant {
+        match self {
+            Self::T2va | Self::Fl2va => MinimaxH3Variant::Fl2va,
+            Self::Ref2va => MinimaxH3Variant::Ref2va,
+        }
+    }
+}
+
 /// Resolve H3 video canvas dimensions `(width, height)` on the 32px grid from arbitrary source
 /// media dimensions (clamping aspect ratios past 4:1 via `within_ratio`).
 pub(crate) fn resolve_canvas_from_media_dims(raw_w: u32, raw_h: u32) -> Option<(u32, u32)> {
@@ -611,11 +742,95 @@ fn media_source_dedup_key(source: &MediaSource) -> String {
     }
 }
 
+fn infer_staged_story_kind(
+    staged: &StagedInputs,
+    candidates: &[Option<&str>],
+    asset_type: &str,
+    follow_loose: bool,
+    is_edit_role: bool,
+) -> (RefKind, StoryReferenceKind, MediaKindHint) {
+    match candidates.iter().flatten().find_map(|k| lookup_staged_entry(staged, k).map(|e| e.kind)).unwrap_or(MediaKind::Image) {
+        MediaKind::Image => (RefKind::Image, StoryReferenceKind::from_image_asset_type(asset_type, follow_loose), MediaKindHint::Image),
+        MediaKind::Video => (RefKind::Video, if is_edit_role { StoryReferenceKind::AnchorVideo } else { StoryReferenceKind::Video }, MediaKindHint::Video),
+        MediaKind::Audio => (RefKind::Audio, StoryReferenceKind::Audio, MediaKindHint::Audio),
+    }
+}
+
+fn extract_ref_locator_str(val: &Value) -> Option<&str> {
+    val.as_str()
+        .or_else(|| val.as_object().and_then(|o| o.get("file").or_else(|| o.get("asset"))).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn parse_story_reference_item(
+    item: &Value,
+    fallback_key: Option<&str>,
+    inputs_field_key: Option<&str>,
+    alt_field_key: Option<&str>,
+    staged_inputs: &StagedInputs,
+    anon_counts: &mut [usize; 3],
+) -> std::result::Result<(ParsedStoryRef, String), String> {
+    let field_label = inputs_field_key.or(alt_field_key).unwrap_or("references");
+    match item {
+        Value::Object(rmap) => {
+            let parsed = parse_story_reference_entry(
+                item, rmap, fallback_key, inputs_field_key, alt_field_key, staged_inputs, anon_counts,
+            )?;
+            let raw_file_id = ["file", "asset", "media", "ref", "image", "video", "audio", "path", "sha256", "digest"]
+                .iter()
+                .find_map(|k| rmap.get(*k).and_then(extract_ref_locator_str));
+            let dedup_src = if !parsed.always_include {
+                raw_file_id.unwrap_or("").to_owned()
+            } else {
+                raw_file_id.map(str::to_owned).unwrap_or_else(|| media_source_dedup_key(&parsed.input.source))
+            };
+            Ok((parsed, dedup_src))
+        }
+        Value::String(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("`{field_label}` reference must not be empty"));
+            }
+            let mut synth = serde_json::Map::with_capacity(1);
+            synth.insert("file".to_owned(), Value::String(trimmed.to_owned()));
+            let parsed = parse_story_reference_entry(
+                item, &synth, fallback_key, inputs_field_key, alt_field_key, staged_inputs, anon_counts,
+            )?;
+            Ok((parsed, trimmed.to_owned()))
+        }
+        _ => Err(format!("`{field_label}` must be a staged reference string or JSON object")),
+    }
+}
+
+fn parse_story_reference_container(
+    refs_val: &Value,
+    field_prefix: &str,
+    staged_inputs: &StagedInputs,
+    anon_counts: &mut [usize; 3],
+) -> std::result::Result<Vec<(ParsedStoryRef, String)>, String> {
+    match refs_val {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(refs) => refs.iter().enumerate().map(|(i, item)| {
+            parse_story_reference_item(
+                item, None, Some(&format!("{field_prefix}.{i}.file")), Some(&format!("{field_prefix}.{i}")), staged_inputs, anon_counts,
+            )
+        }).collect(),
+        Value::Object(map) => map.iter().map(|(k, item)| {
+            parse_story_reference_item(
+                item, Some(k.as_str()), Some(&format!("{field_prefix}.{k}.file")), Some(&format!("{field_prefix}.{k}")), staged_inputs, anon_counts,
+            )
+        }).collect(),
+        _ => Err(format!("`{field_prefix}` must be a JSON array or object")),
+    }
+}
+
 fn parse_story_reference_entry(
     item: &Value,
     obj: &serde_json::Map<String, Value>,
     fallback_key: Option<&str>,
     inputs_field_key: Option<&str>,
+    alt_field_key: Option<&str>,
     staged_inputs: &StagedInputs,
     anon_counts: &mut [usize; 3],
 ) -> std::result::Result<ParsedStoryRef, String> {
@@ -646,6 +861,12 @@ fn parse_story_reference_entry(
     let has_video_field = obj.get("video").is_some_and(|v| !v.is_null());
     let has_image_field = obj.get("image").is_some_and(|v| !v.is_null());
     let has_audio_field = obj.get("audio").is_some_and(|v| !v.is_null());
+    let generic_media_val = obj
+        .get("file")
+        .or_else(|| obj.get("asset"))
+        .or_else(|| obj.get("media"))
+        .or_else(|| obj.get("ref"))
+        .filter(|v| !v.is_null());
 
     let (ref_kind, story_kind, hint) = if let Some(kind_str) = obj
         .get("kind")
@@ -729,9 +950,18 @@ fn parse_story_reference_entry(
         )
     } else if has_audio_field {
         (RefKind::Audio, StoryReferenceKind::Audio, MediaKindHint::Audio)
+    } else if let Some(media_val) = generic_media_val {
+        let candidate = extract_ref_locator_str(media_val);
+        infer_staged_story_kind(
+            staged_inputs,
+            &[candidate, inputs_field_key, alt_field_key],
+            asset_type,
+            follow_loose,
+            is_edit_role,
+        )
     } else {
         return Err(
-            "reference entry requires string `kind` (`image`, `video`, or `audio`) or a media field (`image`, `video`, `audio`)"
+            "reference entry requires string `kind` (`image`, `video`, or `audio`) or a media field (`image`, `video`, `audio`, `file`)"
                 .to_owned(),
         );
     };
@@ -758,23 +988,29 @@ fn parse_story_reference_entry(
         }
     };
 
-    let field_label = inputs_field_key.unwrap_or("references");
-    let source = if let Some(fkey) = inputs_field_key
-        && let Some(path) = lookup_staged_path(staged_inputs, fkey)
-    {
-        MediaSource::Staged(path)
-    } else {
-        let dedicated = match ref_kind {
-            RefKind::Image => obj.get("image"),
-            RefKind::Video => obj.get("video"),
-            RefKind::Audio => obj.get("audio"),
-        }
-        .filter(|v| !v.is_null())
-        .or_else(|| obj.get("file").filter(|v| !v.is_null()));
-        match dedicated {
-            Some(sub) => parse_media_source(sub, hint, staged_inputs, field_label)?,
-            None => parse_media_source(item, hint, staged_inputs, field_label)?,
-        }
+    let field_label = inputs_field_key.or(alt_field_key).unwrap_or("references");
+    let dedicated = match ref_kind {
+        RefKind::Image => obj.get("image"),
+        RefKind::Video => obj.get("video"),
+        RefKind::Audio => obj.get("audio"),
+    }
+    .filter(|v| !v.is_null())
+    .or(generic_media_val);
+    let source = match dedicated {
+        Some(sub) => match parse_media_source(sub, hint, staged_inputs, field_label)? {
+            MediaSource::Staged(p) => MediaSource::Staged(p),
+            other => inputs_field_key
+                .and_then(|k| lookup_staged_path(staged_inputs, k))
+                .or_else(|| alt_field_key.and_then(|k| lookup_staged_path(staged_inputs, k)))
+                .map(MediaSource::Staged)
+                .unwrap_or(other),
+        },
+        None => inputs_field_key
+            .and_then(|k| lookup_staged_path(staged_inputs, k))
+            .or_else(|| alt_field_key.and_then(|k| lookup_staged_path(staged_inputs, k)))
+            .map(MediaSource::Staged)
+            .map(Ok)
+            .unwrap_or_else(|| parse_media_source(item, hint, staged_inputs, field_label))?,
     };
 
     let voice_source = if story_kind == StoryReferenceKind::Character {
@@ -1147,83 +1383,26 @@ impl MinimaxH3Request {
                 RefKind::Audio => 2,
             }
         };
-        let embedded_dedup_source =
-            |rmap: &serde_json::Map<String, Value>, parsed: &ParsedStoryRef| -> String {
-                let raw_file_id = rmap
-                    .get("file")
-                    .or_else(|| rmap.get("image"))
-                    .or_else(|| rmap.get("video"))
-                    .or_else(|| rmap.get("audio"))
-                    .or_else(|| rmap.get("path"))
-                    .or_else(|| rmap.get("sha256"))
-                    .or_else(|| rmap.get("digest"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if !parsed.always_include {
-                    raw_file_id.unwrap_or("").to_owned()
-                } else {
-                    raw_file_id
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| media_source_dedup_key(&parsed.input.source))
-                }
-            };
         let mut embedded_ref_entries: Vec<ParsedStoryRef> = Vec::new();
         let mut embedded_dedup: BTreeSet<(String, u8, String)> = BTreeSet::new();
         let mut anon_counts: [usize; 3] = [0; 3];
         if let Some(value) = obj.get("prompt")
             && let Some(refs_val) = value.as_object().and_then(|m| m.get("references"))
         {
-            match refs_val {
-                Value::Array(refs) => {
-                    for (idx, item) in refs.iter().enumerate() {
-                        let Some(rmap) = item.as_object() else {
-                            continue;
-                        };
-                        let field_key = format!("prompt.references.{idx}.file");
-                        let parsed = parse_story_reference_entry(
-                            item,
-                            rmap,
-                            None,
-                            Some(&field_key),
-                            staged_inputs,
-                            &mut anon_counts,
-                        )?;
-                        let dedup_key = (
-                            h3_story::name_key(&parsed.story.name),
-                            ref_kind_tag(parsed.input.kind),
-                            embedded_dedup_source(rmap, &parsed),
-                        );
-                        if embedded_dedup.insert(dedup_key) {
-                            embedded_ref_entries.push(parsed);
-                        }
-                    }
+            for (parsed, dedup_src) in parse_story_reference_container(
+                refs_val,
+                "prompt.references",
+                staged_inputs,
+                &mut anon_counts,
+            )? {
+                let dedup_key = (
+                    h3_story::name_key(&parsed.story.name),
+                    ref_kind_tag(parsed.input.kind),
+                    dedup_src,
+                );
+                if embedded_dedup.insert(dedup_key) {
+                    embedded_ref_entries.push(parsed);
                 }
-                Value::Object(refs_map) => {
-                    for (key, item) in refs_map {
-                        let Some(rmap) = item.as_object() else {
-                            continue;
-                        };
-                        let field_key = format!("prompt.references.{key}.file");
-                        let parsed = parse_story_reference_entry(
-                            item,
-                            rmap,
-                            Some(key.as_str()),
-                            Some(&field_key),
-                            staged_inputs,
-                            &mut anon_counts,
-                        )?;
-                        let dedup_key = (
-                            h3_story::name_key(&parsed.story.name),
-                            ref_kind_tag(parsed.input.kind),
-                            embedded_dedup_source(rmap, &parsed),
-                        );
-                        if embedded_dedup.insert(dedup_key) {
-                            embedded_ref_entries.push(parsed);
-                        }
-                    }
-                }
-                _ => {}
             }
         }
         let bound_count = embedded_ref_entries.len();
@@ -1345,22 +1524,13 @@ impl MinimaxH3Request {
 
         let mut parsed_refs = embedded_ref_entries;
         if let Some(refs_val) = obj.get("references").filter(|v| !v.is_null()) {
-            let arr = refs_val
-                .as_array()
-                .ok_or_else(|| "`references` must be a JSON array".to_owned())?;
-            for (idx, item) in arr.iter().enumerate() {
-                let rmap = item
-                    .as_object()
-                    .ok_or_else(|| "each entry in `references` must be a JSON object".to_owned())?;
-                let field_key = format!("references.{idx}.file");
-                parsed_refs.push(parse_story_reference_entry(
-                    item,
-                    rmap,
-                    None,
-                    Some(&field_key),
-                    staged_inputs,
-                    &mut anon_counts,
-                )?);
+            for (parsed, _) in parse_story_reference_container(
+                refs_val,
+                "references",
+                staged_inputs,
+                &mut anon_counts,
+            )? {
+                parsed_refs.push(parsed);
             }
         } else {
             for key in ["images", "image_references"] {
@@ -1662,7 +1832,7 @@ impl MinimaxH3Request {
             (dur, aligned)
         };
 
-        let (references, synthesized_prompt) = if !parsed_refs.is_empty() || is_plate_edit {
+        let (references, call_prompt_opt) = if !parsed_refs.is_empty() || is_plate_edit {
             let mut story_refs: Vec<StoryReference> = parsed_refs
                 .iter()
                 .enumerate()
@@ -1730,35 +1900,34 @@ impl MinimaxH3Request {
                 let kinds: Vec<RefKind> = final_refs.iter().map(|r| r.kind).collect();
                 validate_reference_policy(&kinds).map_err(|e| e.to_string())?;
             }
-            let is_fl2va = final_refs.is_empty()
-                && !is_plate_edit
-                && continuation.is_none()
-                && pickup.is_none();
-            let enc = if is_fl2va {
-                h3_story::fl2va_prompt(
-                    &prompt,
-                    first_frame.is_some(),
-                    last_frame.is_some(),
-                    f64::from(duration_s),
-                )
-            } else {
-                h3_story::encoder_prompt(false, &call.prompt)
-            };
-            (final_refs, enc)
+            let active_call_prompt = (!call.references.is_empty()).then_some(call.prompt);
+            (final_refs, active_call_prompt)
         } else {
-            let is_fl2va = continuation.is_none() && pickup.is_none();
-            let base = if is_fl2va {
-                h3_story::fl2va_prompt(
-                    &prompt,
-                    first_frame.is_some(),
-                    last_frame.is_some(),
-                    f64::from(duration_s),
-                )
-            } else {
-                let normalized = h3_story::normalize_prompt_headers(&prompt);
-                h3_story::encoder_prompt(false, &normalized)
-            };
-            (Vec::new(), base)
+            (Vec::new(), None)
+        };
+
+        let execution_mode = H3ExecutionMode::resolve(
+            !references.is_empty(),
+            is_plate_edit,
+            guide_video.is_some(),
+            continuation.is_some(),
+            pickup.is_some(),
+            retake.is_some(),
+            first_frame.is_some(),
+            last_frame.is_some(),
+        );
+        let synthesized_prompt = if execution_mode.is_base_mode() {
+            h3_story::fl2va_prompt(
+                &prompt,
+                first_frame.is_some(),
+                last_frame.is_some(),
+                f64::from(duration_s),
+            )
+        } else if let Some(call_prompt) = call_prompt_opt {
+            h3_story::encoder_prompt(false, &call_prompt)
+        } else {
+            let normalized = h3_story::normalize_prompt_headers(&prompt);
+            h3_story::encoder_prompt(false, &normalized)
         };
 
         let effective_prompt = match plate {
@@ -2052,34 +2221,25 @@ impl MinimaxH3Request {
         }
     }
 
+    pub fn execution_mode(&self) -> H3ExecutionMode {
+        H3ExecutionMode::resolve(
+            !self.references.is_empty(),
+            self.plate.is_some() || self.has_ref_anchor,
+            self.guide_video.is_some(),
+            self.continuation.is_some(),
+            self.pickup.is_some(),
+            self.retake.is_some(),
+            self.first_frame.is_some(),
+            self.last_frame.is_some(),
+        )
+    }
+
     pub fn qwen3vl_mode_str(&self) -> &'static str {
-        if !self.references.is_empty()
-            || self.plate.is_some()
-            || (self.guide_video.is_some() && self.retake.is_none())
-            || self.continuation.is_some()
-            || self.pickup.is_some()
-            || self.retake.is_some()
-        {
-            "ref2va"
-        } else if self.first_frame.is_some() || self.last_frame.is_some() {
-            "fl2va"
-        } else {
-            "t2va"
-        }
+        self.execution_mode().qwen3vl_mode_str()
     }
 
     pub fn target_trunk(&self) -> MinimaxH3Variant {
-        if !self.references.is_empty()
-            || self.plate.is_some()
-            || self.guide_video.is_some()
-            || self.continuation.is_some()
-            || self.pickup.is_some()
-            || self.retake.is_some()
-        {
-            MinimaxH3Variant::Ref2va
-        } else {
-            MinimaxH3Variant::Fl2va
-        }
+        self.execution_mode().target_trunk()
     }
 
     pub fn summary_features(&self) -> BTreeMap<String, Value> {
@@ -2142,7 +2302,7 @@ impl MinimaxH3Request {
                 RefKind::Video => MediaKind::Video,
                 RefKind::Audio => MediaKind::Audio,
             };
-            r.source.resolve_staged(staged, expected)?;
+            r.source.resolve_staged_checked_kind(staged, expected)?;
         }
         if let Some(ref mut src) = self.first_frame {
             src.resolve_staged(staged, MediaKind::Image)?;

@@ -72,9 +72,10 @@ use crate::plugin::{
     TAP_AUDIO_LATENT_FINAL, TAP_AUDIO_WAV, TAP_LATENT_FINAL, TAP_TEXT_HIDDEN, TAP_VIDEO_FRAMES,
 };
 use crate::plugin_video_req::{
-    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3ReferenceInput, MediaSource, MinimaxH3Request,
-    MinimaxH3UpscaleRequest, OrbitRequest, build_minimax_h3_qwen3vl_text_request,
-    build_orbit_h3_request, make_text_encode_video_clip, prepare_orbit_plan,
+    H3_DEFAULT_REF_IMAGE_SHORT_EDGE, H3GuideWindow, H3ReferenceInput, MediaSource,
+    MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
+    build_minimax_h3_qwen3vl_text_request, build_orbit_h3_request, make_text_encode_video_clip,
+    prepare_orbit_plan,
 };
 use crate::ref2va::{
     AnchorLatentInput, ClipRows, DeterministicNormalRng, GaussianRng, GuideLatentInput,
@@ -1112,14 +1113,14 @@ impl H3ProgressCallback for SinkRunCallbacks<'_> {
 // Media Decoding, Conditioning, Reference Memo & Tiled VAE Decode Helpers
 // ============================================================================
 
-struct DecodedRefMedia {
-    kind: RefKind,
-    width: u32,
-    height: u32,
-    num_frames: usize,
-    fps: f64,
-    rgb_frames: Vec<u8>,
-    audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
+pub(crate) struct DecodedRefMedia {
+    pub(crate) kind: RefKind,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) num_frames: usize,
+    pub(crate) fps: f64,
+    pub(crate) rgb_frames: Vec<u8>,
+    pub(crate) audio_stereo: Option<(Vec<f32>, Vec<f32>)>,
 }
 
 fn snap_to_32(v: u32) -> u32 {
@@ -1375,17 +1376,21 @@ fn trim_audio_to_24fps_frames(
         * f64::from(H3_AUDIO_SAMPLING_RATE))
     .round() as usize;
     let keep = left.len().min(right.len()).min(max_samples);
+    if keep == 0 {
+        return None;
+    }
     left.truncate(keep);
     right.truncate(keep);
     Some((left, right))
 }
 
-fn decode_video_source(
+pub(crate) fn decode_video_source(
     src: &MediaSource,
     target_width: u32,
     target_height: u32,
     is_guide: bool,
     include_audio: bool,
+    max_frames_24fps: Option<usize>,
 ) -> Result<DecodedRefMedia> {
     match src {
         MediaSource::InlineVideo {
@@ -1398,7 +1403,10 @@ fn decode_video_source(
         } => {
             let (dst_w, dst_h) =
                 resolve_video_source_grid(*width, *height, target_width, target_height, is_guide)?;
-            let indices = resample_indices_to_24fps(*num_frames, *fps);
+            let mut indices = resample_indices_to_24fps(*num_frames, *fps);
+            if let Some(max_f) = max_frames_24fps {
+                indices.truncate(max_f);
+            }
             let resampled_frames = indices.len();
             let resized = fit_video_frames_rgb8_resampled(
                 rgb_frames,
@@ -1430,12 +1438,26 @@ fn decode_video_source(
             let probe = Mp4Reader::probe(path).map_err(|e| {
                 Error::Config(format!("Mp4Reader::probe {} failed: {e}", path.display()))
             })?;
-            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, None).map_err(|e| {
-                Error::Config(format!(
-                    "Mp4Reader video decode {} failed: {e}",
-                    path.display()
-                ))
-            })?;
+            let src_fps = probe.fps();
+            let max_src_frames = max_frames_24fps.map(|max_f| {
+                if !src_fps.is_finite()
+                    || src_fps <= 0.0
+                    || (src_fps - f64::from(H3_FPS)).abs() <= 0.05
+                {
+                    max_f
+                } else {
+                    (((max_f as f64) * src_fps / f64::from(H3_FPS)).ceil() as usize)
+                        .saturating_add(2)
+                }
+            });
+            let decoded = Mp4Reader::read_video_frames_rgb8(path, 0, max_src_frames).map_err(
+                |e| {
+                    Error::Config(format!(
+                        "Mp4Reader video decode {} failed: {e}",
+                        path.display()
+                    ))
+                },
+            )?;
             let (dst_w, dst_h) = resolve_video_source_grid(
                 decoded.width,
                 decoded.height,
@@ -1443,7 +1465,10 @@ fn decode_video_source(
                 target_height,
                 is_guide,
             )?;
-            let indices = resample_indices_to_24fps(decoded.frame_count, probe.fps());
+            let mut indices = resample_indices_to_24fps(decoded.frame_count, src_fps);
+            if let Some(max_f) = max_frames_24fps {
+                indices.truncate(max_f);
+            }
             let resampled_frames = indices.len();
             let resized = fit_video_frames_rgb8_resampled(
                 &decoded.data,
@@ -1454,11 +1479,15 @@ fn decode_video_source(
                 is_guide,
             )?;
             let audio_stereo = if include_audio && probe.has_audio {
-                let aud =
-                    Mp4Reader::read_audio_stereo_f32(path, H3_AUDIO_SAMPLING_RATE, None, None)
-                        .map_err(|e| {
-                            Error::Config(format!("Mp4Reader audio decode failed: {e}"))
-                        })?;
+                let audio_dur = max_frames_24fps
+                    .map(|_| ((resampled_frames as f64) / f64::from(H3_FPS)) + 0.1);
+                let aud = Mp4Reader::read_audio_stereo_f32(
+                    path,
+                    H3_AUDIO_SAMPLING_RATE,
+                    None,
+                    audio_dur,
+                )
+                .map_err(|e| Error::Config(format!("Mp4Reader audio decode failed: {e}")))?;
                 trim_audio_to_24fps_frames(Some((aud.left, aud.right)), resampled_frames)
             } else {
                 None
@@ -1537,6 +1566,7 @@ fn decode_all_reference_media(
                     target_height,
                     false,
                     r.has_audio.unwrap_or(false),
+                    None,
                 )?;
                 video_tokens = video_tokens.saturating_add(reference_video_vision_tokens(
                     vid.width,
@@ -2466,7 +2496,8 @@ pub fn execute_minimax_h3_on_session(
         let start_f = (retake.start_s * f64::from(H3_FPS)).round() as u32;
         let end_f = (retake.end_s * f64::from(H3_FPS)).round() as u32;
         if let Some(ref src_vid) = retake.source_video {
-            let source = decode_video_source(src_vid, eff_req.width, eff_req.height, true, true)?;
+            let source =
+                decode_video_source(src_vid, eff_req.width, eff_req.height, true, true, None)?;
             let total_f = source.num_frames as u32;
             if start_f >= total_f {
                 return Err(ModelError::InvalidInput(format!(
@@ -2608,6 +2639,7 @@ pub fn execute_minimax_h3_on_session(
         visual: PreparedVisualCondition,
         audio_pcm: Option<(Vec<f32>, Vec<f32>)>,
         encoded_audio: Option<Vec<f32>>,
+        audio_target_ticks: usize,
         num_frames: usize,
     }
     struct PreparedConditioningMedia {
@@ -2690,22 +2722,31 @@ pub fn execute_minimax_h3_on_session(
             }
 
             let media_res: Result<PreparedConditioningMedia> = (|| {
+                let guide_frame_cap = H3GuideWindow::resolve(eff_req.num_frames, None, false)
+                    .target_frames as usize;
                 let decoded_guide = match eff_req.guide_video.as_ref() {
-                    Some(src) if eff_req.retake.is_none() => {
-                        Some(decode_video_source(src, eff_req.width, eff_req.height, true, true)?)
-                    }
+                    Some(src) if eff_req.retake.is_none() => Some(decode_video_source(
+                        src,
+                        eff_req.width,
+                        eff_req.height,
+                        true,
+                        true,
+                        Some(guide_frame_cap),
+                    )?),
                     _ => None,
                 };
 
+                let guide_window = decoded_guide.as_ref().map(|g| {
+                    H3GuideWindow::resolve(
+                        eff_req.num_frames,
+                        Some(g.num_frames),
+                        g.audio_stereo.is_some(),
+                    )
+                });
                 let effective_num_frames = if let Some(ref rexec) = retake_exec {
                     rexec.sample_frames
-                } else if let Some(ref g) = decoded_guide
-                    && g.num_frames > 0
-                {
-                    let plate_aligned = align_num_frames(g.num_frames as u32)
-                        .map_err(|e| Error::Config(e.to_string()))?
-                        .clamp(H3_MIN_FRAMES, H3_MAX_FRAMES);
-                    plate_aligned.min(eff_req.num_frames)
+                } else if let Some(gw) = guide_window {
+                    gw.target_frames
                 } else {
                     eff_req.num_frames
                 };
@@ -2804,8 +2845,14 @@ pub fn execute_minimax_h3_on_session(
                     .as_ref()
                     .and_then(|p| p.take_video.as_ref().map(|v| (p, v)))
                 {
-                    let decoded =
-                        decode_video_source(take_video, eff_req.width, eff_req.height, true, true)?;
+                    let decoded = decode_video_source(
+                        take_video,
+                        eff_req.width,
+                        eff_req.height,
+                        true,
+                        true,
+                        None,
+                    )?;
                     let end = (pick.out_frame as usize).min(decoded.num_frames);
                     if end == 0 {
                         return Err(Error::Config(
@@ -3030,11 +3077,17 @@ pub fn execute_minimax_h3_on_session(
                 }
 
                 let guide = if let Some(ref g) = decoded_guide {
+                    let guide_frames = guide_window
+                        .map_or(g.num_frames, |gw| gw.guide_frames as usize)
+                        .min(g.num_frames);
+                    let frame_bytes = (g.width as usize) * (g.height as usize) * 3;
+                    let guide_rgb =
+                        &g.rgb_frames[..g.rgb_frames.len().min(guide_frames * frame_bytes)];
                     let visual = prepare_visual_condition(
                         video_encoder_ref,
                         &device_ctx,
-                        &g.rgb_frames,
-                        g.num_frames,
+                        guide_rgb,
+                        guide_frames,
                         g.height,
                         g.width,
                         v_channels,
@@ -3042,14 +3095,19 @@ pub fn execute_minimax_h3_on_session(
                         overlap_gpu_vae,
                         &mut ref_memo_opt,
                     )?;
+                    let audio_target_ticks = guide_window.map_or_else(
+                        || audio_latent_num_frames(effective_num_frames) as usize,
+                        |gw| gw.guide_audio_latents as usize,
+                    );
                     let (audio_pcm, encoded_audio) = if let Some((ref l, ref r)) = g.audio_stereo {
-                        let guide_frames = g.num_frames.min(effective_num_frames as usize);
                         let max_pcm_samples = ((guide_frames as f64 / f64::from(H3_FPS))
                             * f64::from(H3_AUDIO_SAMPLING_RATE))
                         .round() as usize;
                         let l_trim = &l[..l.len().min(max_pcm_samples)];
                         let r_trim = &r[..r.len().min(max_pcm_samples)];
-                        if overlap_gpu_vae {
+                        if l_trim.is_empty() || r_trim.is_empty() {
+                            (None, None)
+                        } else if overlap_gpu_vae {
                             let encoded = encode_audio_condition_rows(
                                 audio_vae_ref,
                                 audio_ctx_ref,
@@ -3058,14 +3116,12 @@ pub fn execute_minimax_h3_on_session(
                                 a_channels,
                                 false,
                             )?;
-                            let target_ticks =
-                                audio_latent_num_frames(effective_num_frames) as usize;
                             (
                                 None,
                                 Some(trim_stereo_audio_latent_ticks(
                                     encoded,
                                     a_channels,
-                                    target_ticks,
+                                    audio_target_ticks,
                                 )),
                             )
                         } else {
@@ -3078,7 +3134,8 @@ pub fn execute_minimax_h3_on_session(
                         visual,
                         audio_pcm,
                         encoded_audio,
-                        num_frames: g.num_frames,
+                        audio_target_ticks,
+                        num_frames: guide_frames,
                     })
                 } else {
                     None
@@ -3341,11 +3398,10 @@ pub fn execute_minimax_h3_on_session(
         } else if let Some((ref l, ref r)) = g.audio_pcm {
             let encoded =
                 encode_audio_condition_rows(audio_vae_ref, audio_ctx_ref, l, r, a_channels, false)?;
-            let target_ticks = audio_latent_num_frames(effective_num_frames) as usize;
             Some(trim_stereo_audio_latent_ticks(
                 encoded,
                 a_channels,
-                target_ticks,
+                g.audio_target_ticks,
             ))
         } else {
             None

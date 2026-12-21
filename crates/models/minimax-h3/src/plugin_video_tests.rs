@@ -1159,3 +1159,227 @@ fn h3_reference_memo_lru_eviction_key_sensitivity_and_non_finite_guard() {
         Some(([1, 24, 1, 2, 2], vec![9.0, 10.0, 11.0, 12.0]))
     );
 }
+
+#[test]
+fn minimax_h3_staged_string_and_object_refs_match_in_arrays_and_maps_and_reject_invalid() {
+    use cozy_plugin_spec::SchemaError;
+    use strassen_model::ModelError;
+
+    let d1 = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let d2 = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let staged = make_staged(&[
+        (d1, MediaKind::Image, "/spool/hero.png"),
+        (d2, MediaKind::Image, "/spool/prop.png"),
+    ]);
+    let (plugin, meta) = (MinimaxH3Plugin::new(), PrepareMeta::default());
+
+    // 1. Array container: staged strings vs typed objects vs typeless objects parse identically.
+    let arr_str = json!({ "prompt": { "text": "<Image 1> holds <Image 2>.", "references": [d1, d2] } });
+    let arr_obj = json!({ "prompt": { "text": "<Image 1> holds <Image 2>.", "references": [
+        { "type": "image", "file": d1 }, { "type": "image", "file": d2 }
+    ] } });
+    let arr_bare = json!({ "prompt": { "text": "<Image 1> holds <Image 2>.", "references": [
+        { "file": d1 }, { "file": d2 }
+    ] } });
+    let (r_as, r_ao, r_ab) = (
+        MinimaxH3Request::from_payload(&arr_str, "generate", &staged).unwrap(),
+        MinimaxH3Request::from_payload(&arr_obj, "generate", &staged).unwrap(),
+        MinimaxH3Request::from_payload(&arr_bare, "generate", &staged).unwrap(),
+    );
+    assert_eq!((&r_as.references, &r_as.effective_prompt), (&r_ao.references, &r_ao.effective_prompt));
+    assert_eq!((&r_as.references, &r_as.effective_prompt), (&r_ab.references, &r_ab.effective_prompt));
+    assert_eq!((r_as.references.len(), r_as.qwen3vl_mode_str(), r_as.target_trunk()), (2, "ref2va", MinimaxH3Variant::Ref2va));
+
+    // 2. Map container: staged strings vs objects preserve exact key names, order, and Ref2VA routing.
+    let map_str = json!({ "prompt": { "text": "<Hero> carries <Lantern>.", "references": { "Hero": d1, "Lantern": d2 } } });
+    let map_obj = json!({ "prompt": { "text": "<Hero> carries <Lantern>.", "references": {
+        "Hero": { "type": "image", "file": d1 }, "Lantern": { "type": "image", "file": d2 }
+    } } });
+    let (r_ms, r_mo) = (
+        MinimaxH3Request::from_payload(&map_str, "generate", &staged).unwrap(),
+        MinimaxH3Request::from_payload(&map_obj, "generate", &staged).unwrap(),
+    );
+    assert_eq!((&r_ms.references, &r_ms.effective_prompt), (&r_mo.references, &r_mo.effective_prompt));
+    assert!(r_ms.effective_prompt.contains("<Hero>") && r_ms.effective_prompt.contains("<Lantern>"));
+    assert_eq!((r_ms.qwen3vl_mode_str(), r_ms.target_trunk()), ("ref2va", MinimaxH3Variant::Ref2va));
+
+    // 3. Full `ModelPlugin::prepare` + `resolve_staged_prepared` routes strings identically to objects.
+    let mut p_str = ModelPlugin::prepare(&plugin, "generate", map_str, &meta).unwrap();
+    let mut p_obj = ModelPlugin::prepare(&plugin, "generate", map_obj, &meta).unwrap();
+    assert!(p_str.text_pre_encode.is_none());
+    assert_eq!((&p_str.variant_override, &p_str.geometry), (&p_obj.variant_override, &p_obj.geometry));
+    assert_eq!(p_str.features.get("qwen3vl_mode"), Some(&json!("ref2va")));
+    assert_eq!(p_str.features.get("trunk"), Some(&json!("transformer_ref")));
+    ModelPlugin::resolve_staged_prepared(&plugin, &mut p_str, &staged).unwrap();
+    ModelPlugin::resolve_staged_prepared(&plugin, &mut p_obj, &staged).unwrap();
+    let (MinimaxH3PreparedRequest::Standard(rs), MinimaxH3PreparedRequest::Standard(ro)) = (
+        p_str.request.downcast_ref::<MinimaxH3PreparedRequest>().unwrap(),
+        p_obj.request.downcast_ref::<MinimaxH3PreparedRequest>().unwrap(),
+    ) else { panic!("expected Standard") };
+    assert_eq!((&rs.references, &rs.effective_prompt), (&ro.references, &ro.effective_prompt));
+
+    // 4. Staged kind mismatch on bare string ref fails explicitly instead of misdecoding.
+    let mut p_bad = ModelPlugin::prepare(&plugin, "generate", arr_str, &meta).unwrap();
+    let wrong_kind = make_staged(&[(d1, MediaKind::Video, "/spool/c.mp4"), (d2, MediaKind::Image, "/spool/p.png")]);
+    let mismatch = ModelPlugin::resolve_staged_prepared(&plugin, &mut p_bad, &wrong_kind).unwrap_err();
+    assert!(matches!(mismatch, ModelError::Schema(SchemaError::StagedMediaKindMismatch { .. })));
+
+    // 5. Malformed references in array/map MUST error explicitly — never degrade to text-only!
+    for bad in [
+        json!({ "prompt": { "text": "x", "references": [""] } }),
+        json!({ "prompt": { "text": "x", "references": [123] } }),
+        json!({ "prompt": { "text": "x", "references": [null] } }),
+        json!({ "prompt": { "text": "x", "references": ["data:image/png;base64,AA=="] } }),
+        json!({ "prompt": { "text": "x", "references": [{}] } }),
+        json!({ "prompt": { "text": "x", "references": { "Hero": "" } } }),
+        json!({ "prompt": { "text": "x", "references": { "Hero": 42 } } }),
+        json!({ "prompt": { "text": "x", "references": { "Hero": null } } }),
+        json!({ "prompt": { "text": "x", "references": "not-a-container" } }),
+    ] {
+        assert!(MinimaxH3Request::from_payload(&bad, "generate", &staged).is_err(), "expected Err for {bad}");
+    }
+}
+
+#[test]
+fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
+    use strassen_model::plugin::DryRunOptions;
+    use crate::plugin::resolve_h3_dry_run_plan;
+    use crate::plugin_video_exec::decode_video_source;
+    use crate::plugin_video_req::H3GuideWindow;
+    use crate::ref2va::{
+        DeterministicNormalRng, GuideLatentInput, Ref2VaPackedPlan, VisualConditionLatent,
+        pack_ref2va_noised_latents,
+    };
+    use crate::video_vae::{CLIP_LENGTH, TOKEN_DROP, TOKENS_CHUNK_SIZE, TemporalEncodePlan};
+    use crate::{
+        H3_AUDIO_CHANNELS, H3_AUDIO_SAMPLING_RATE, H3_FPS, H3_PATCH_SIZE,
+        H3_VAE_SPATIAL_COMPRESSION, audio_latent_num_frames, video_latent_num_frames,
+    };
+
+    let (plugin, meta, slots) = (MinimaxH3Plugin::new(), PrepareMeta::default(), WeightSlots::new());
+    let (w, h) = (64u32, 64u32);
+    let (lh, lw) = (h / H3_VAE_SPATIAL_COMPRESSION, w / H3_VAE_SPATIAL_COMPRESSION);
+    let cases = [
+        ("20s_def_aud", 480usize, 24.0f64, None, true, H3_MAX_FRAMES, 107u32),
+        ("20s_def_no_aud", 480, 24.0, None, false, H3_MAX_FRAMES, 107),
+        ("20s_30fps_aud", 600, 30.0, None, true, H3_MAX_FRAMES, 107),
+        ("8s_cap5s_aud", 192, 24.0, Some(5u32), true, H3_MIN_FRAMES, 37),
+        ("8s_cap5s_no_aud", 192, 24.0, Some(5u32), false, H3_MIN_FRAMES, 37),
+    ];
+
+    for (label, src_frames, src_fps, explicit_dur, with_audio, exp_target, exp_lat) in cases {
+        let samples = (((src_frames as f64) / src_fps) * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
+        let guide = MediaSource::InlineVideo {
+            width: w, height: h,
+            rgb_frames: vec![128u8; src_frames * (w as usize) * (h as usize) * 3],
+            num_frames: src_frames, fps: src_fps,
+            audio_stereo: with_audio.then(|| (vec![0.1f32; samples], vec![-0.1f32; samples])),
+        };
+        let mut payload = json!({ "plate": "p.mp4", "edit": "vfx_edit", "prompt": "Snow.", "width": w, "height": h });
+        if let Some(d) = explicit_dur { payload["duration_s"] = json!(d); }
+        let mut prep = ModelPlugin::prepare(&plugin, "edit", payload, &meta).unwrap();
+        let req_num_frames = {
+            let MinimaxH3PreparedRequest::Standard(req) =
+                prep.request.downcast_mut::<MinimaxH3PreparedRequest>().unwrap()
+            else { panic!("expected Standard") };
+            req.guide_video = Some(guide.clone());
+            req.width = w;
+            req.height = h;
+            req.refresh_plate_frames_from_media();
+            req.num_frames
+        };
+        let geom = prep.request.downcast_ref::<MinimaxH3PreparedRequest>().unwrap().denoise_geometry().with_text_tokens(4);
+        prep.geometry = Some(geom);
+
+        let gw = H3GuideWindow::resolve(
+            req_num_frames,
+            guide.probe_video_24fps_frame_count().map(|(c, _)| c),
+            guide.probe_video_has_audio().unwrap(),
+        );
+        let target_aud_rows = (audio_latent_num_frames(exp_target) as usize) * (H3_AUDIO_CHANNELS as usize);
+        let exp_guide_aud_rows = if with_audio { target_aud_rows } else { 0 };
+        assert_eq!((gw.target_frames, gw.guide_frames, gw.guide_video_latents, gw.guide_audio_rows), (exp_target, exp_target, exp_lat, exp_guide_aud_rows), "{label}");
+        assert_eq!(gw.target_video_latents, video_latent_num_frames(exp_target).unwrap(), "{label}");
+
+        // Admission matches guide video latents AND guide audio rows.
+        let adm = resolve_h3_dry_run_plan(SmArch::Sm89, &geom, &slots, Some(&prep), &DryRunOptions::default(), false).unwrap();
+        assert_eq!(adm.geom.audio_tokens, target_aud_rows + exp_guide_aud_rows, "{label}");
+
+        // Windowed decode trims video frames & stereo PCM to admitted cap before VAE encode.
+        let decoded = decode_video_source(&guide, w, h, true, true, Some(gw.target_frames as usize)).unwrap();
+        assert_eq!(decoded.num_frames, exp_target as usize, "{label}");
+        let max_pcm = ((f64::from(exp_target) / f64::from(H3_FPS)) * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
+        assert_eq!(decoded.audio_stereo.as_ref().map(|(l, r)| (l.len(), r.len())), with_audio.then_some((max_pcm, max_pcm)), "{label}");
+
+        // VAE temporal encode produces <= target latent frames (107 <= 107, 37 <= 37).
+        let enc_plan = TemporalEncodePlan::build(decoded.num_frames, CLIP_LENGTH, TOKEN_DROP).unwrap();
+        let vae_lat = enc_plan.num_clips * TOKENS_CHUNK_SIZE - enc_plan.token_drop;
+        assert_eq!(vae_lat, exp_lat as usize, "{label}");
+
+        // Ref2VA packing succeeds and matches admission token & audio row counts identically.
+        let mut plan = Ref2VaPackedPlan::build(&[1u8; 4], &[], w, h, gw.target_frames, H3_PATCH_SIZE, 24 * (H3_PATCH_SIZE[1] * H3_PATCH_SIZE[2]) as usize, 32).unwrap();
+        let guide_lat = vec![0.0f32; 24 * vae_lat * (lh as usize) * (lw as usize)];
+        let guide_aud = with_audio.then(|| vec![0.0f32; gw.guide_audio_rows * 32]);
+        let mut rng = DeterministicNormalRng::new(42);
+        let (packed_rows, _) = pack_ref2va_noised_latents(
+            &mut plan, &mut rng, &[], &[],
+            Some(GuideLatentInput {
+                video: VisualConditionLatent { shape: [1, 24, vae_lat, lh as usize, lw as usize], data: &guide_lat },
+                audio_rows: guide_aud.as_deref(),
+            }),
+            &[], 24,
+        ).expect("trimmed guide must pack cleanly");
+        assert!(packed_rows > 0, "{label}");
+        assert_eq!((plan.num_condition_audio_rows, plan.audio_indices.len(), plan.position_ids.len()), (exp_guide_aud_rows, adm.geom.audio_tokens, adm.geom.total_tokens), "{label}");
+    }
+}
+
+#[test]
+fn minimax_h3_retake_resolves_ref2va_mode_once_and_reformats_alignment_without_corrupting_prose() {
+    use crate::plugin_video_req::{H3ExecutionMode, build_minimax_h3_qwen3vl_text_request};
+    let empty = StagedInputs::new();
+
+    // (a) Retake uses Ref2VA consistently across formatting, Qwen3-VL encoder, and trunk.
+    for (ep, payload) in [
+        ("retake", json!({ "prompt": "Replace glass with lantern.", "video": "c.mp4", "start_s": 1.0, "end_s": 3.0 })),
+        ("generate", json!({ "prompt": "[summary]\nSteady hold.", "retake": [1.0, 3.0], "source_video": "c.mp4", "first_frame": "f.png" })),
+    ] {
+        let (prep, pre_enc) = parse_minimax_h3_wire_request(ep, &payload, &empty, "").unwrap();
+        assert!(pre_enc.is_none());
+        let MinimaxH3PreparedRequest::Standard(req) = prep else { panic!("expected Standard") };
+        assert_eq!((req.execution_mode(), req.qwen3vl_mode_str(), req.target_trunk()), (H3ExecutionMode::Ref2va, "ref2va", MinimaxH3Variant::Ref2va));
+        assert!(!req.effective_prompt.contains("integrated_multimodal_description:") && !req.effective_prompt.contains("For the target video, at 0.00 seconds"));
+        assert!(req.effective_prompt.ends_with("non_diegetic_music:\nN/A"));
+        let enc = build_minimax_h3_qwen3vl_text_request(req.effective_prompt.clone(), req.qwen3vl_mode_str(), Vec::new(), None);
+        assert_eq!((enc.qwen3vl_mode.as_deref(), enc.prompt.as_str()), (Some("ref2va"), req.effective_prompt.as_str()));
+    }
+
+    // (b) Ordinary user prose starting with "For the target video," is preserved verbatim in encoder request.
+    let prose = "For the target video, a dog runs across a snowy meadow.";
+    let t2va = MinimaxH3Request::from_payload(&json!({ "prompt": prose, "duration_s": 5 }), "generate", &empty).unwrap();
+    let enc_prose = build_minimax_h3_qwen3vl_text_request(t2va.effective_prompt.clone(), t2va.qwen3vl_mode_str(), Vec::new(), None);
+    assert_eq!(enc_prose.qwen3vl_mode.as_deref(), Some("t2va"));
+    assert_eq!(enc_prose.prompt, format!("integrated_multimodal_description: {prose}\n\nnon_diegetic_music: N/A"));
+
+    // (c) Re-formatting an already-formatted FL2VA prompt updates frames/duration accurately
+    //     (and strips the stale base alignment line when switching to Ref2VA retake).
+    let fl8 = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "[Shot 1] Opens umbrella. [Shot 2] Steps under awning.", "first_frame": "f1.png", "last_frame": "f2.png", "duration_s": 8 }),
+        "generate", &empty,
+    ).unwrap();
+    let fl12 = MinimaxH3Request::from_payload(
+        &json!({ "prompt": fl8.effective_prompt, "first_frame": "f1.png", "last_frame": "f2.png", "duration_s": 12 }),
+        "generate", &empty,
+    ).unwrap();
+    let enc12 = build_minimax_h3_qwen3vl_text_request(fl12.effective_prompt.clone(), fl12.qwen3vl_mode_str(), Vec::new(), None);
+    assert_eq!(enc12.qwen3vl_mode.as_deref(), Some("fl2va"));
+    assert!(enc12.prompt.contains("Shot 2) aligns with the 12.00-second mark") && !enc12.prompt.contains("8.00-second mark"));
+
+    let ret = MinimaxH3Request::from_payload(
+        &json!({ "prompt": fl12.effective_prompt, "video": "c.mp4", "start_s": 2.0, "end_s": 4.0 }),
+        "retake", &empty,
+    ).unwrap();
+    let enc_ret = build_minimax_h3_qwen3vl_text_request(ret.effective_prompt.clone(), ret.qwen3vl_mode_str(), Vec::new(), None);
+    assert_eq!(enc_ret.qwen3vl_mode.as_deref(), Some("ref2va"));
+    assert!(enc_ret.prompt.starts_with("detailed_description:\n[Shot 1]") && !enc_ret.prompt.contains("aligns with"));
+}
