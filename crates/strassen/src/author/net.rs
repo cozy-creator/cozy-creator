@@ -21,9 +21,9 @@ use tensorfs::format::{Body, Dtype as CozyDtype, Header};
 use crate::exec::check::CheckError;
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionParams, BlockId, CanonicalF32, DType, ElementwiseOp, GraphBuilder, GraphError,
-    Layout, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse, TensorDesc, ValId,
-    WeightEncoding, WeightRef,
+    AttentionParams, BlockId, CanonicalF32, DType, ElementwiseOp, GateMode, GraphBuilder,
+    GraphError, Layout, NormKind, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse,
+    TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::PlanError;
 use crate::raw_weights::quant_lane_from_tensor;
@@ -1386,6 +1386,103 @@ impl<'p> Net<'p> {
         Ok((self.wrap_val(outs[0]), self.wrap_val(outs[1])))
     }
 
+    /// Explicit F32-safe AdaLN modulation (`cr-428`):
+    /// `(1.0f + scale) * norm(x, eps) + shift` computed in F32 before output store, fixing the
+    /// BF16 `1 + scale` quantization grid across DiT blocks.
+    pub fn modulate(
+        &self,
+        x: Value<'p>,
+        shift: Value<'p>,
+        scale: Value<'p>,
+        eps: f32,
+        norm_kind: NormKind,
+    ) -> AuthorResult<Value<'p>> {
+        self.modulate_impl(None, x, shift, scale, eps, norm_kind)
+    }
+
+    /// Weighted variant of [`Self::modulate`] deriving `"{prefix}.{name}.weight"` (and optional
+    /// `".bias"` when `norm_kind == NormKind::LayerNorm`).
+    pub fn modulate_weighted(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        shift: Value<'p>,
+        scale: Value<'p>,
+        eps: f32,
+        norm_kind: NormKind,
+    ) -> AuthorResult<Value<'p>> {
+        self.modulate_impl(Some(name), x, shift, scale, eps, norm_kind)
+    }
+
+    fn modulate_impl(
+        &self,
+        name: Option<&str>,
+        x: Value<'p>,
+        shift: Value<'p>,
+        scale: Value<'p>,
+        eps: f32,
+        norm_kind: NormKind,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let shift_desc = self.desc(shift)?;
+        let scale_desc = self.desc(scale)?;
+        let op_name = match name {
+            Some(n) => self.scoped_op_name(n),
+            None => self.anon_op_name("modulate"),
+        };
+        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "modulate requires rank >= 1 input".to_owned(),
+        })?;
+        let rows = x_desc.numel()? / dim.max(1);
+        let mod_rows = shift_desc.numel()? / dim.max(1);
+        if shift_desc.shape != scale_desc.shape
+            || shift_desc.dtype != x_desc.dtype
+            || scale_desc.dtype != x_desc.dtype
+            || shift_desc.shape.last() != Some(&dim)
+            || mod_rows == 0
+            || !rows.is_multiple_of(mod_rows)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "modulate incompatible x={:?} ({}), shift={:?} ({}), scale={:?} ({})",
+                    x_desc.shape, x_desc.dtype, shift_desc.shape, shift_desc.dtype, scale_desc.shape, scale_desc.dtype
+                ),
+            });
+        }
+        let (weight, bias) = match name {
+            Some(n) => {
+                let w = self.resolve_weight_checked(&format!("{n}.weight"), Some(&[dim]))?;
+                let b = match norm_kind {
+                    NormKind::LayerNorm => self.resolve_bias(n, dim, BiasMode::Optional)?,
+                    NormKind::RmsNorm => None,
+                };
+                (Some(w), b)
+            }
+            None => (None, None),
+        };
+        let prec = self.precision.unwrap_or_else(|| match &weight {
+            Some(w) => PrecisionReq::for_weight_encoding(w.encoding),
+            None => PrecisionReq::exact_dense(),
+        });
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Modulate {
+                eps: CanonicalF32::new(eps),
+                norm_kind,
+                weight,
+                bias,
+            },
+            vec![x.id, shift.id, scale.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
     /// Explicit D17 composite: AdaLN LayerNorm modulation + Linear projection:
     /// `Linear(LayerNorm(x, eps) * (1 + scale) + shift, "{prefix}.{name}.weight", optional bias)`.
     pub fn modulate_linear(
@@ -1396,6 +1493,23 @@ impl<'p> Net<'p> {
         name: &str,
         out_features: usize,
         eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        self.modulate_linear_with_norm(x, shift, scale, name, out_features, eps, NormKind::LayerNorm)
+    }
+
+    /// Explicit `cr-428` composite: AdaLN modulation (`LayerNorm` or `RmsNorm`) + Linear projection
+    /// dispatching strictly by projection weight encoding (`BF16`/`FP16` -> fused AdaLN + cuBLASLt;
+    /// `Int8` with `NormKind::RmsNorm` -> `#5260` `rms_norm_adaln_quantize_int8` + INT8 MMA GEMM).
+    #[allow(clippy::too_many_arguments)]
+    pub fn modulate_linear_with_norm(
+        &self,
+        x: Value<'p>,
+        shift: Value<'p>,
+        scale: Value<'p>,
+        name: &str,
+        out_features: usize,
+        eps: f32,
+        norm_kind: NormKind,
     ) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
@@ -1422,11 +1536,67 @@ impl<'p> Net<'p> {
                 in_features,
                 out_features,
                 eps: CanonicalF32::new(eps),
+                norm_kind,
+                norm_weight: None,
                 weight,
                 bias,
             },
             vec![x.id, shift.id, scale.id],
             vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Explicit F32-safe gated residual (`cr-428`): `x + mode(gate) * y` computed with F32 gate
+    /// activation (`Linear` / `tanhf` / `sigmoid`) before output cast.
+    pub fn gate_residual(
+        &self,
+        x: Value<'p>,
+        y: Value<'p>,
+        gate: Value<'p>,
+        mode: GateMode,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let y_desc = self.desc(y)?;
+        let gate_desc = self.desc(gate)?;
+        let op_name = self.anon_op_name("gate_residual");
+        if x_desc.shape != y_desc.shape || x_desc.dtype != y_desc.dtype {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "gate_residual x={:?} ({}) != y={:?} ({})",
+                    x_desc.shape, x_desc.dtype, y_desc.shape, y_desc.dtype
+                ),
+            });
+        }
+        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "gate_residual requires rank >= 1 input".to_owned(),
+        })?;
+        let rows = x_desc.numel()? / dim.max(1);
+        let gate_rows = gate_desc.numel()? / dim.max(1);
+        if gate_desc.dtype != x_desc.dtype
+            || gate_desc.shape.last() != Some(&dim)
+            || gate_rows == 0
+            || !rows.is_multiple_of(gate_rows)
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "gate_residual gate={:?} ({}) does not tile x={:?} ({})",
+                    gate_desc.shape, gate_desc.dtype, x_desc.shape, x_desc.dtype
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::GateResidual { mode },
+            vec![x.id, y.id, gate.id],
+            vec![(format!("{op_name}.out"), x_desc)],
             prec,
             &[],
             &[],
@@ -1659,6 +1829,94 @@ impl<'p> Net<'p> {
         let outs = self.sink.push_op(
             op_name.clone(),
             OpKind::PixelShuffle { factor },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// General N-dimensional zero-padding (`pads` specifies `(before, after)` per axis).
+    pub fn pad(&self, x: Value<'p>, pads: &[(usize, usize)]) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("pad");
+        if pads.len() != x_desc.shape.len() || pads.is_empty() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "pad expects {} (before, after) pairs matching {:?}, got {}",
+                    x_desc.shape.len(),
+                    x_desc.shape,
+                    pads.len()
+                ),
+            });
+        }
+        if pads.iter().all(|&(b, a)| b == 0 && a == 0) {
+            return Ok(x);
+        }
+        let mut out_shape = Vec::with_capacity(x_desc.shape.len());
+        for (&d, &(before, after)) in x_desc.shape.iter().zip(pads.iter()) {
+            let grown = d
+                .checked_add(before)
+                .and_then(|v| v.checked_add(after))
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: op_name.clone(),
+                    detail: format!("pad dimension overflow on axis size {d} + ({before}, {after})"),
+                })?;
+            out_shape.push(grown);
+        }
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Pad {
+                pads: pads.to_vec(),
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 2x nearest-neighbor spatial upsampling on NCHW `[B, C, H, W] -> [B, C, 2*H, 2*W]`.
+    pub fn upsample_nearest_2x(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("upsample_nearest_2x");
+        if x_desc.shape.len() != 4 || x_desc.shape.contains(&0) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "upsample_nearest_2x requires nonempty 4D NCHW input, got {:?}",
+                    x_desc.shape
+                ),
+            });
+        }
+        let h2 = x_desc.shape[2]
+            .checked_mul(2)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "upsample_nearest_2x height overflow".to_owned(),
+            })?;
+        let w2 = x_desc.shape[3]
+            .checked_mul(2)
+            .ok_or_else(|| AuthorError::InvalidShape {
+                op: op_name.clone(),
+                detail: "upsample_nearest_2x width overflow".to_owned(),
+            })?;
+        let out_desc = TensorDesc::new(
+            vec![x_desc.shape[0], x_desc.shape[1], h2, w2],
+            x_desc.dtype,
+            Layout::Nchw,
+        );
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::UpsampleNearest2x,
             vec![x.id],
             vec![(format!("{op_name}.out"), out_desc)],
             prec,

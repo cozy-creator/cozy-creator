@@ -17293,7 +17293,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_bf16_ex(
@@ -17352,7 +17352,7 @@ impl StrassenKernelOps {
         scale: f32,
         causal: bool,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_f16_ex(
@@ -17412,7 +17412,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_ex_impl(
@@ -17474,7 +17474,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         self.try_cudnn_sdpa_ex_impl(
@@ -17534,7 +17534,7 @@ impl StrassenKernelOps {
         causal: bool,
         bias: Option<(CuDevicePtr, CudnnSdpaBiasKey)>,
         capturing: bool,
-        workspace: &DeviceBuf,
+        workspace: &impl DeviceMemView,
         stream: StreamHandle,
     ) -> Result<bool> {
         if batch <= 0

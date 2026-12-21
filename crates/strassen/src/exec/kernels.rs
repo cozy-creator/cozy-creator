@@ -14,8 +14,9 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant, PrecisionEffects,
-    PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    Accumulation, DType, Layout, NodeId, OpGraph, OpKind, OpNode, OpTag, OperandQuant,
+    PrecisionEffects, PrecisionMismatch, PrecisionReq, Sparsity, TensorDesc, WeightEncoding,
+    WeightFidelity,
 };
 use crate::kernels::SmArch;
 
@@ -280,6 +281,7 @@ pub struct KernelRow {
     pub layouts: LayoutMask,
     pub encoding: EncodingMatch,
     pub head_dim: HeadDimConstraint,
+    pub supports_gqa: bool,
     pub effects: PrecisionEffects,
     pub workspace: WorkspaceRule,
     pub capture_safe: bool,
@@ -388,6 +390,7 @@ const BASE: KernelRow = KernelRow {
     layouts: LayoutMask::DENSE,
     encoding: EncodingMatch::None,
     head_dim: HeadDimConstraint::Any,
+    supports_gqa: false,
     effects: EXACT,
     workspace: WorkspaceRule::Zero,
     capture_safe: true,
@@ -434,11 +437,19 @@ const BF16: DTypeMask = DTypeMask::BF16;
 const F16: DTypeMask = DTypeMask::F16;
 const F32: DTypeMask = DTypeMask::F32;
 const BF16_F32: DTypeMask = DTypeMask(DTypeMask::BF16.0 | DTypeMask::F32.0);
+const HALF: DTypeMask = DTypeMask(DTypeMask::BF16.0 | DTypeMask::F16.0);
 const W_BF16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Bf16);
 const W_F16: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F16);
 const W_F32: EncodingMatch = EncodingMatch::Exact(WeightEncoding::F32);
+const W_INT8: EncodingMatch = EncodingMatch::Exact(WeightEncoding::Int8);
 const NO_W: EncodingMatch = EncodingMatch::None;
 const ZERO: WorkspaceRule = WorkspaceRule::Zero;
+const INT8_MOD_LINEAR_EFFECTS: PrecisionEffects = PrecisionEffects {
+    operand_quant: OperandQuant::Int8,
+    weight_fidelity: WeightFidelity::Int8,
+    accumulation: Accumulation::I32,
+    ..EXACT
+};
 
 /// Every row names a real implementation; see `every_kernel_row_matches_kernels_toml`.
 #[rustfmt::skip]
@@ -455,13 +466,15 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cublaslt("cublaslt_matmul_f16", F16, WeightEncoding::F16),
     cublaslt("cublaslt_matmul_f32", F32, WeightEncoding::F32),
     // Attention: exact kernels outrank lossy ones; cuDNN workspace comes from its own query.
-    // The CUDA backend launches the FA2 kernels at head_dim 128 only; other head dims go to cuDNN.
+    // The CUDA backend launches the FA2 kernels at head_dim 128 only (MHA); other head dims and
+    // native GQA (`heads % kv_heads == 0`) route to cuDNN (plus GPU tiled single-head SDPA for
+    // single-head `head_dim > 256` such as Hunyuan VAE attention).
     attention("flash_attention_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), EXACT, ZERO, 10),
     attention("flash_attention_d128_causal", SmMask::ALL_CUDA, BF16, HeadDimConstraint::OneOf(&[128]), exact_sparsity(Sparsity::Causal), ZERO, 5),
-    attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
-    attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20),
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, EXACT, WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_bf16", SmMask::ALL_CUDA, BF16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
+    KernelRow { supports_gqa: true, ..attention("cudnn_sdpa_causal_f16", SmMask::ALL_CUDA, F16, HeadDimConstraint::Any, exact_sparsity(Sparsity::Causal), WorkspaceRule::Prepared { query: "cudnn_sdpa_workspace_bytes" }, 20) },
     attention("attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::Dense), WorkspaceRule::Prepared { query: "attention_workspace_bytes" }, 40),
     attention("block_sparse_attention_int8_mma", SmMask::INT8_MMA, BF16, HeadDimConstraint::OneOf(strassen_kernels::abi::BLOCK_SPARSE_ATTENTION_INT8_MMA_HEAD_DIMS), int8_attention(Sparsity::BlockSparse), WorkspaceRule::Prepared { query: "block_sparse_attention_workspace_bytes" }, 40),
     sidecar("qk_norm_rope_bf16", OpTag::QkNormRope, BF16, W_BF16, ZERO),
@@ -481,10 +494,12 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_layer_norm", OpTag::LayerNorm, EXACT),
     cpu("cpu_ref_group_norm", OpTag::GroupNorm, EXACT),
     cpu("cpu_ref_linear", OpTag::Linear, EXACT),
+    cpu("cpu_ref_modulate", OpTag::Modulate, EXACT),
     cpu("cpu_ref_modulate_linear", OpTag::ModulateLinear, EXACT),
-    cpu("cpu_ref_attention", OpTag::Attention, EXACT),
-    cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)),
-    cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)),
+    cpu("cpu_ref_gate_residual", OpTag::GateResidual, EXACT),
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention", OpTag::Attention, EXACT) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_causal", OpTag::Attention, exact_sparsity(Sparsity::Causal)) },
+    KernelRow { supports_gqa: true, ..cpu("cpu_ref_attention_block_sparse", OpTag::Attention, exact_sparsity(Sparsity::BlockSparse)) },
     cpu("cpu_ref_rope", OpTag::RoPE, EXACT),
     cpu("cpu_ref_qk_norm_rope", OpTag::QkNormRope, EXACT),
     cpu("cpu_ref_silu_mul", OpTag::SiluMul, EXACT),
@@ -495,11 +510,18 @@ pub const KERNEL_TABLE: &[KernelRow] = &[
     cpu("cpu_ref_reshape", OpTag::Reshape, EXACT),
     cpu("cpu_ref_slice", OpTag::Slice, EXACT),
     cpu("cpu_ref_concat", OpTag::Concat, EXACT),
+    KernelRow { activation: DTypeMask::ANY, ..cpu("cpu_ref_pad", OpTag::Pad, EXACT) },
+    KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..cpu("cpu_ref_upsample_nearest_2x", OpTag::UpsampleNearest2x, EXACT) },
     // Ops `CudaExecBackend` lowers without a registry-named row yet.
     backend("cuda_backend::elementwise", OpTag::Elementwise, NO_W),
     backend("cuda_backend::rope", OpTag::RoPE, NO_W),
-    KernelRow { workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { activation: HALF, ..backend("cuda_backend::modulate", OpTag::Modulate, EncodingMatch::DenseFloat) },
+    KernelRow { activation: HALF, workspace: CUBLASLT_WORKSPACE, ..backend("cuda_backend::modulate_linear", OpTag::ModulateLinear, EncodingMatch::DenseFloat) },
+    KernelRow { sm_mask: SmMask::INT8_MMA, activation: BF16, effects: INT8_MOD_LINEAR_EFFECTS, workspace: WorkspaceRule::Prepared { query: "modulate_linear_int8_workspace_bytes" }, ..backend("cuda_backend::modulate_linear_int8", OpTag::ModulateLinear, W_INT8) },
+    KernelRow { activation: HALF, workspace: WorkspaceRule::Prepared { query: "gate_residual_workspace_bytes" }, ..backend("cuda_backend::gate_residual", OpTag::GateResidual, NO_W) },
     KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::concat", OpTag::Concat, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, ..backend("cuda_backend::pad", OpTag::Pad, NO_W) },
+    KernelRow { activation: DTypeMask::ANY, layouts: LayoutMask::NCHW, ..backend("cuda_backend::upsample_nearest_2x", OpTag::UpsampleNearest2x, NO_W) },
     backend("cuda_backend::silu_mul", OpTag::SiluMul, NO_W),
     // F32 conv2d has no cuDNN registry slot; the backend lowers it with a workspace.
     KernelRow { activation: F32, layouts: LayoutMask::NCHW, workspace: WorkspaceRule::Prepared { query: "cudnn_conv2d_workspace_bytes" }, ..backend("cuda_backend::conv2d_f32", OpTag::Conv2d, W_F32) },
@@ -570,6 +592,7 @@ pub fn select_kernel_from_table(
         OpKind::RoPE { head_dim, .. } | OpKind::QkNormRope { head_dim, .. } => Some(*head_dim),
         _ => None,
     };
+    let is_gqa = matches!(&node.op, OpKind::Attention(params) if params.kv_heads != params.heads);
 
     // Enforce attention mask sparsity strictly alongside the site's precision requirement.
     let effective_req = match &node.op {
@@ -591,6 +614,7 @@ pub fn select_kernel_from_table(
             || !candidate.sm_mask.contains(target)
             || !candidate.encoding.matches(encoding)
             || !candidate.head_dim.matches(head_dim)
+            || (is_gqa && !candidate.supports_gqa)
             || !primary.is_none_or(|d| {
                 candidate.activation.contains(d.dtype) && candidate.layouts.contains(d.layout)
             })
@@ -928,7 +952,12 @@ mod tests {
                         id.starts_with("cuda_backend::"),
                         "'{id}' must not look like a kernel"
                     );
-                    assert_eq!(row.sm_mask, SmMask::ALL_CUDA);
+                    let expected_sm = if row.encoding == W_INT8 {
+                        SmMask::INT8_MMA
+                    } else {
+                        SmMask::ALL_CUDA
+                    };
+                    assert_eq!(row.sm_mask, expected_sm, "'{id}' SM mask");
                     // A backend lowering must not shadow a registry row for the same op and dtype.
                     let shadows = |r: &&KernelRow| {
                         matches!(r.source, KernelSource::Sidecar | KernelSource::CublasLt)

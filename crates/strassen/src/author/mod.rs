@@ -31,6 +31,7 @@ pub use child::{
     ChildWaitPermit, Children, NextCompleted, Operation, PendingChild, PermitReleaseGuard,
     spawn_via_dispatcher,
 };
+pub use crate::exec::graph::{GateMode, NormKind};
 pub use net::{
     AuthorError, AuthorResult, BiasMode, MemoryWeightResolver, Net, State, Value, WeightMeta,
     WeightResolver, WeightSlot,

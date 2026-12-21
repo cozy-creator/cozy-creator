@@ -33,9 +33,9 @@ pub mod toolkit;
 pub use author::{
     AdapterOverlay, AuthorError, AuthorResult, AuthorSession, CancelToken, CheckpointMount,
     CheckpointWeightStore, Child, ChildDispatcher, ChildWaitPermit, Children, CompiledForward,
-    ComputeHost, DiffusionRunConfig, ExecReceipt, HostTensor, LocalComputeHost,
-    MemoryWeightResolver, NdRopeTables, Net, Operation, PendingChild, PermitReleaseGuard, Request,
-    RequestSpec, TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot,
+    ComputeHost, DiffusionRunConfig, ExecReceipt, GateMode, HostTensor, LocalComputeHost,
+    MemoryWeightResolver, NdRopeTables, Net, NormKind, Operation, PendingChild, PermitReleaseGuard,
+    Request, RequestSpec, TargetInfo, Tiled2dConfig, Value, WeightMeta, WeightResolver, WeightSlot,
     run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{

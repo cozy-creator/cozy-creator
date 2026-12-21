@@ -8,8 +8,8 @@
 
 use crate::exec::executor::ExecError;
 use crate::exec::graph::{
-    AttentionMask, DType, ElementwiseOp, Layout, OpGraph, OpKind, OpNode, OpTag, TensorDesc, ValId,
-    WeightEncoding, WeightRef,
+    AttentionMask, DType, ElementwiseOp, GateMode, Layout, NormKind, OpGraph, OpKind, OpNode,
+    OpTag, TensorDesc, ValId, WeightEncoding, WeightRef,
 };
 use crate::exec::planner::{CompiledPlan, ScheduleOp};
 
@@ -38,7 +38,10 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cublaslt_matmul_bf16" => (OpTag::Linear, BF16),
         "cublaslt_matmul_f16" => (OpTag::Linear, FP16),
         "cublaslt_matmul_f32" => (OpTag::Linear, F32),
+        "cuda_backend::modulate" => (OpTag::Modulate, HALF),
         "cuda_backend::modulate_linear" => (OpTag::ModulateLinear, HALF),
+        "cuda_backend::modulate_linear_int8" => (OpTag::ModulateLinear, BF16),
+        "cuda_backend::gate_residual" => (OpTag::GateResidual, HALF),
         "flash_attention_bf16"
         | "flash_attention_d128_causal"
         | "attention_int8_mma"
@@ -58,6 +61,8 @@ fn kernel_domain(kernel_id: &str, tag: OpTag) -> Option<(OpTag, &'static [DType]
         "cast" => (OpTag::Cast, DENSE),
         "copy_strided" if matches!(tag, OpTag::Reshape | OpTag::Slice) => (tag, ANY),
         "cuda_backend::concat" => (OpTag::Concat, ANY),
+        "cuda_backend::pad" => (OpTag::Pad, ANY),
+        "cuda_backend::upsample_nearest_2x" => (OpTag::UpsampleNearest2x, ANY),
         "cuMemcpyHtoDAsync" => (OpTag::WeightH2D, ANY),
         "block_enter" => (OpTag::BlockEnter, ANY),
         "block_exit" => (OpTag::BlockExit, ANY),
@@ -240,6 +245,14 @@ fn check_rope_tables(tables: &[&TensorDesc], seq: usize, head_dim: usize) -> Res
     Ok(())
 }
 
+/// Packed byte length of an `int8.convrot` `[n, k]` weight (row-major `i8` payload padded to
+/// 256 B followed by `n` F32 row scales).
+pub(crate) fn int8_convrot_packed_bytes(out_features: usize, in_features: usize) -> Option<u64> {
+    let w = (out_features as u64)
+        .checked_mul(in_features as u64)?
+        .checked_next_multiple_of(256)?;
+    w.checked_add((out_features as u64).checked_mul(4)?)
+}
 fn dims<const N: usize>(d: &TensorDesc, what: &str) -> Result<[usize; N], String> {
     d.shape
         .as_slice()
@@ -322,7 +335,6 @@ fn window_grid(
     )?;
     prod(&[hp / h_sp, wp / w_sp]).ok_or_else(|| "window count overflows".to_owned())
 }
-
 fn check_operands(
     node: &OpNode,
     kernel_id: &str,
@@ -362,21 +374,39 @@ fn check_operands(
             })?;
             check_weights(&[weight.as_ref(), bias.as_ref()], x.dtype, channels)
         }
+        OpKind::Modulate {
+            norm_kind,
+            weight,
+            bias,
+            ..
+        } => {
+            arity(ins, outs, 3, 1)?;
+            same(ins[0], outs[0], "modulate output")?;
+            same(ins[1], ins[2], "modulate scale vs shift")?;
+            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            ensure(dim > 0, || "modulate input has zero last dim".to_owned())?;
+            let rows = numel(ins[0])? / (dim as u64);
+            let mod_rows = numel(ins[1])? / (dim as u64);
+            ensure(
+                ins[1].dtype == ins[0].dtype
+                    && ins[1].shape.last() == Some(&dim)
+                    && numel(ins[1])? == mod_rows * (dim as u64)
+                    && mod_rows > 0
+                    && rows.is_multiple_of(mod_rows),
+                || format!("shift {:?} does not tile {rows} rows of {dim}", ins[1].shape),
+            )?;
+            ensure(*norm_kind == NormKind::LayerNorm || bias.is_none(), || {
+                "RmsNorm modulate does not accept a norm bias".to_owned()
+            })?;
+            check_weights(&[weight.as_ref(), bias.as_ref()], ins[0].dtype, dim)
+        }
         OpKind::Linear {
             in_features,
             out_features,
             weight,
             bias,
-        }
-        | OpKind::ModulateLinear {
-            in_features,
-            out_features,
-            weight,
-            bias,
-            ..
         } => {
-            let modulate = matches!(node.op, OpKind::ModulateLinear { .. });
-            arity(ins, outs, if modulate { 3 } else { 1 }, 1)?;
+            arity(ins, outs, 1, 1)?;
             let (x, y) = (ins[0], outs[0]);
             let (k, n) = (*in_features as u64, *out_features as u64);
             let rows = numel(x)? / k.max(1);
@@ -392,22 +422,89 @@ fn check_operands(
                     )
                 },
             )?;
-            if modulate {
-                same(ins[1], ins[2], "modulate scale vs shift")?;
-                let mod_rows = numel(ins[1])? / k.max(1);
-                ensure(
-                    ins[1].dtype == x.dtype
-                        && numel(ins[1])? == mod_rows * k
-                        && mod_rows > 0
-                        && rows % mod_rows == 0,
-                    || format!("shift {:?} does not tile {rows} rows of {k}", ins[1].shape),
-                )?;
-                ensure(has_workspace, || {
-                    "modulate_linear needs a workspace".to_owned()
-                })?;
-            }
             check_weight(weight, x.dtype, in_features * out_features)?;
             check_weights(&[bias.as_ref()], x.dtype, *out_features)
+        }
+        OpKind::ModulateLinear {
+            in_features,
+            out_features,
+            norm_kind,
+            norm_weight,
+            weight,
+            bias,
+            ..
+        } => {
+            arity(ins, outs, 3, 1)?;
+            let (x, y) = (ins[0], outs[0]);
+            let (k, n) = (*in_features as u64, *out_features as u64);
+            let rows = numel(x)? / k.max(1);
+            ensure(
+                x.shape.last() == Some(in_features)
+                    && y.shape.last() == Some(out_features)
+                    && x.dtype == y.dtype
+                    && numel(y)? == rows * n,
+                || {
+                    format!(
+                        "modulate_linear {k}->{n} does not map {:?} to {:?}",
+                        x.shape, y.shape
+                    )
+                },
+            )?;
+            same(ins[1], ins[2], "modulate scale vs shift")?;
+            let mod_rows = numel(ins[1])? / k.max(1);
+            ensure(
+                ins[1].dtype == x.dtype
+                    && numel(ins[1])? == mod_rows * k
+                    && mod_rows > 0
+                    && rows.is_multiple_of(mod_rows),
+                || format!("shift {:?} does not tile {rows} rows of {k}", ins[1].shape),
+            )?;
+            ensure(has_workspace, || {
+                "modulate_linear needs a workspace".to_owned()
+            })?;
+            check_weights(&[norm_weight.as_ref()], x.dtype, *in_features)?;
+            if kernel_id == "cuda_backend::modulate_linear_int8" {
+                ensure(*norm_kind == NormKind::RmsNorm, || {
+                    "rms_norm_adaln_quantize_int8 requires NormKind::RmsNorm".to_owned()
+                })?;
+                ensure(weight.encoding == WeightEncoding::Int8, || {
+                    format!("modulate_linear_int8 reads int8 weight, got {}", weight.encoding)
+                })?;
+                ensure(
+                    in_features.is_multiple_of(256) && *in_features <= 32_768,
+                    || format!("modulate_linear_int8 requires k multiple of 256 <= 32768, got {in_features}"),
+                )?;
+                let expected = int8_convrot_packed_bytes(*out_features, *in_features);
+                ensure(expected == Some(weight.bytes), || {
+                    format!(
+                        "weight '{}' declares {} B; int8 [{out_features}, {in_features}] with scales needs {expected:?} B",
+                        weight.key, weight.bytes
+                    )
+                })?;
+            } else {
+                check_weight(weight, x.dtype, in_features * out_features)?;
+            }
+            check_weights(&[bias.as_ref()], x.dtype, *out_features)
+        }
+        OpKind::GateResidual { mode } => {
+            arity(ins, outs, 3, 1)?;
+            same(ins[0], ins[1], "gate_residual y vs x")?;
+            same(ins[0], outs[0], "gate_residual output")?;
+            let dim = *ins[0].shape.last().ok_or("rank-0 input")?;
+            ensure(dim > 0, || "gate_residual input has zero last dim".to_owned())?;
+            let rows = numel(ins[0])? / (dim as u64);
+            let gate_rows = numel(ins[2])? / (dim as u64);
+            ensure(
+                ins[2].dtype == ins[0].dtype
+                    && ins[2].shape.last() == Some(&dim)
+                    && numel(ins[2])? == gate_rows * (dim as u64)
+                    && gate_rows > 0
+                    && rows.is_multiple_of(gate_rows),
+                || format!("gate {:?} does not tile {rows} rows of {dim}", ins[2].shape),
+            )?;
+            ensure(*mode != GateMode::Sigmoid || has_workspace, || {
+                "sigmoid gate_residual needs an F32 workspace".to_owned()
+            })
         }
         OpKind::Attention(p) => {
             arity(ins, outs, 3, 1)?;
@@ -418,16 +515,15 @@ fn check_operands(
             ensure(ins[1].dtype == ins[0].dtype, || {
                 "q and k/v dtypes differ".to_owned()
             })?;
-            ensure((h, hd, kb, khd) == (p.heads, p.head_dim, b, hd), || {
-                format!(
-                    "q {:?} / k {:?} disagree with {p:?}",
-                    ins[0].shape, ins[1].shape
-                )
-            })?;
-            // The kernels take one head count and index K/V with it: no grouped-query attention.
-            ensure(kh == p.heads && p.kv_heads == p.heads, || {
-                format!("kv_heads {kh} != heads {} (GQA) is not supported", p.heads)
-            })?;
+            ensure(
+                p.heads > 0 && p.kv_heads > 0 && (h, kh, hd, kb, khd) == (p.heads, p.kv_heads, p.head_dim, b, hd),
+                || {
+                    format!(
+                        "q {:?} / k {:?} disagree with {p:?}",
+                        ins[0].shape, ins[1].shape
+                    )
+                },
+            )?;
             let causal = kernel_id.contains("causal");
             ensure(
                 matches!(
@@ -436,16 +532,34 @@ fn check_operands(
                 ),
                 || format!("mask {:?} does not match this kernel", p.mask),
             )?;
-            ensure(
-                !kernel_id.starts_with("flash_attention") || hd == 128,
-                || format!("head_dim {hd} != 128"),
-            )?;
-            // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
-            ensure(
-                kernel_id != "attention_int8_mma"
-                    || (has_workspace && matches!(hd, 64 | 128 | 256)),
-                || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
-            )
+            if kernel_id.starts_with("cudnn_sdpa") {
+                ensure(p.heads.is_multiple_of(p.kv_heads), || {
+                    format!("heads {} not divisible by kv_heads {} (invalid GQA)", p.heads, p.kv_heads)
+                })?;
+                let single_head_dense =
+                    p.heads == 1 && p.kv_heads == 1 && p.mask == AttentionMask::Dense;
+                let max_hd = if single_head_dense { 4096 } else { 256 };
+                ensure(hd > 0 && hd <= max_hd, || {
+                    format!("head_dim {hd} exceeds {kernel_id} limit {max_hd}")
+                })?;
+                ensure(!single_head_dense || hd <= 256 || has_workspace, || {
+                    format!("single-head SDPA at head_dim={hd} needs a score-tile workspace")
+                })
+            } else {
+                ensure(kh == p.heads && p.kv_heads == p.heads, || {
+                    format!("kv_heads {kh} != heads {} (GQA) is not supported by {kernel_id}", p.heads)
+                })?;
+                ensure(
+                    !kernel_id.starts_with("flash_attention") || hd == 128,
+                    || format!("head_dim {hd} != 128"),
+                )?;
+                // `attention_int8_mma` is built for head_dim 64, 128 and 256 only.
+                ensure(
+                    kernel_id != "attention_int8_mma"
+                        || (has_workspace && matches!(hd, 64 | 128 | 256)),
+                    || format!("int8 attention needs a workspace and head_dim 64/128/256, got {hd}"),
+                )
+            }
         }
         OpKind::RoPE { head_dim, .. } => {
             arity(ins, outs, 3, 1)?;
@@ -606,6 +720,47 @@ fn check_operands(
                     ins[0].shape, outs[0].shape
                 )
             })
+        }
+        OpKind::Pad { pads } => {
+            arity(ins, outs, 1, 1)?;
+            ensure(!pads.is_empty() && pads.len() == ins[0].shape.len(), || {
+                format!("pad {:?} does not match input {:?}", pads, ins[0].shape)
+            })?;
+            let expect: Option<Vec<usize>> = ins[0]
+                .shape
+                .iter()
+                .zip(pads.iter())
+                .map(|(&d, &(b, a))| d.checked_add(b)?.checked_add(a))
+                .collect();
+            shaped(outs[0], expect.as_deref(), ins[0].dtype, "pad output")
+        }
+        OpKind::UpsampleNearest2x => {
+            arity(ins, outs, 1, 1)?;
+            let [b, c, h, w] = nchw(ins[0], "upsample_nearest_2x input")?;
+            nchw(outs[0], "upsample_nearest_2x output")?;
+            ensure(
+                b > 0
+                    && c > 0
+                    && h > 0
+                    && w > 0
+                    && matches!(ins[0].dtype.byte_size(), 1 | 2 | 4 | 8),
+                || {
+                    format!(
+                        "upsample_nearest_2x invalid input {:?} {}",
+                        ins[0].shape, ins[0].dtype
+                    )
+                },
+            )?;
+            let expect = h
+                .checked_mul(2)
+                .zip(w.checked_mul(2))
+                .map(|(h2, w2)| [b, c, h2, w2]);
+            shaped(
+                outs[0],
+                expect.as_ref().map(|e| &e[..]),
+                ins[0].dtype,
+                "upsample_nearest_2x output",
+            )
         }
         OpKind::WeightConst { weight } => {
             arity(ins, outs, 0, 1)?;
@@ -1095,13 +1250,99 @@ mod tests {
         let g = Net::record(&qkv(bf16(&[1, 4, 2, 8])), &r, |net, x| attention(net, x, 2)).unwrap();
         assert!(refusal(&g).contains("v vs k"));
 
-        let gqa = [
-            ("q", bf16(&[1, 4, 2, 4])),
-            ("k", bf16(&[1, 4, 1, 4])),
-            ("v", bf16(&[1, 4, 1, 4])),
+        // Native GQA (`heads % kv_heads == 0`) now routes to cuDNN SDPA and binds cleanly;
+        // non-divisible GQA (`heads=3, kv_heads=2`) is refused loudly.
+        let valid_gqa = [
+            ("q", bf16(&[1, 4, 2, 128])),
+            ("k", bf16(&[1, 4, 1, 128])),
+            ("v", bf16(&[1, 4, 1, 128])),
         ];
-        let g = Net::record(&gqa, &r, |net, x| attention(net, x, 1)).unwrap();
+        let g = Net::record(&valid_gqa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 2,
+                    kv_heads: 1,
+                    head_dim: 128,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        let gqa_plan = plan_on_sm120(&g).unwrap();
+        assert_eq!(gqa_plan.arena.kernel_choices[0].kernel_id, "cudnn_sdpa_bf16");
+        bind_cuda_plan(&g, &gqa_plan).expect("valid native GQA binds to cudnn_sdpa_bf16");
+
+        let bad_gqa = [
+            ("q", bf16(&[1, 4, 3, 4])),
+            ("k", bf16(&[1, 4, 2, 4])),
+            ("v", bf16(&[1, 4, 2, 4])),
+        ];
+        let g = Net::record(&bad_gqa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 3,
+                    kv_heads: 2,
+                    head_dim: 4,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
         assert!(refusal(&g).contains("GQA"));
+
+        // Single-head large head_dim SDPA (Hunyuan VAE d=1024) binds cleanly on GPU, while
+        // multi-head d=1024 is refused before launch.
+        let vae_sdpa = [
+            ("q", bf16(&[1, 16, 1, 1024])),
+            ("k", bf16(&[1, 16, 1, 1024])),
+            ("v", bf16(&[1, 16, 1, 1024])),
+        ];
+        let g = Net::record(&vae_sdpa, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 1,
+                    kv_heads: 1,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        bind_on_sm120(&g).expect("single-head d=1024 VAE SDPA binds cleanly");
+
+        let mh_1024 = [
+            ("q", bf16(&[1, 16, 4, 1024])),
+            ("k", bf16(&[1, 16, 4, 1024])),
+            ("v", bf16(&[1, 16, 4, 1024])),
+        ];
+        let g = Net::record(&mh_1024, &r, |net, x| {
+            net.attention(
+                x[0],
+                x[1],
+                x[2],
+                AttentionParams {
+                    heads: 4,
+                    kv_heads: 4,
+                    head_dim: 1024,
+                    mask: AttentionMask::Dense,
+                    scale: None,
+                },
+            )
+        })
+        .unwrap();
+        assert!(refusal(&g).contains("head_dim"));
 
         let f32 = TensorDesc::contiguous(vec![1, 4, 2, 4], DType::F32);
         let g = Net::record(
@@ -1225,5 +1466,95 @@ mod tests {
         })
         .unwrap();
         assert!(refused(&g).contains("offset"));
+    }
+
+    #[test]
+    fn bind_accepts_compound_ops_encoding_dispatch_and_vision_binds() {
+        let mut r = MemoryWeightResolver::new();
+        r.insert_bf16("model", "bf16_proj.weight", vec![16, 256]).unwrap();
+        r.insert(
+            "model",
+            "int8_proj.weight",
+            int8_convrot_packed_bytes(16, 256).unwrap(),
+            WeightEncoding::Int8,
+        );
+        r.insert_f32("model", "slope", vec![1, 4, 1, 1]).unwrap();
+        for leaf in ["weight", "bias", "running_mean", "running_var"] {
+            r.insert_f32("model", format!("bn.{leaf}"), vec![4]).unwrap();
+        }
+        r.insert_f32("model", "bad_bn.weight", vec![4]).unwrap();
+        r.insert_bf16("model", "bad_bn.bias", vec![4]).unwrap();
+        r.insert_f32("model", "bad_bn.running_mean", vec![4]).unwrap();
+        r.insert_f32("model", "bad_bn.running_var", vec![4]).unwrap();
+        r.insert_f32("model", "attn_scale", vec![2, 1, 1]).unwrap();
+
+        // Compound F32 modulate + gate_residual + pad + upsample_nearest_2x + BF16/INT8 modulate_linear.
+        let g = Net::record(
+            &[
+                ("x", bf16(&[2, 4, 256])),
+                ("sh", bf16(&[2, 256])),
+                ("sc", bf16(&[2, 256])),
+                ("g", bf16(&[2, 256])),
+                ("img", TensorDesc::new(vec![1, 4, 8, 8], DType::Bf16, Layout::Nchw)),
+            ],
+            &r,
+            |net, xs| {
+                let m = net.modulate(xs[0], xs[1], xs[2], 1e-6, NormKind::RmsNorm)?;
+                let g1 = net.gate_residual(xs[0], m, xs[3], GateMode::Tanh)?;
+                let g2 = net.gate_residual(g1, m, xs[3], GateMode::Sigmoid)?;
+                let p_bf16 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "bf16_proj", 16, 1e-6, NormKind::LayerNorm)?;
+                let p_int8 = net.modulate_linear_with_norm(g2, xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::RmsNorm)?;
+                let _ = net.add(p_bf16, p_int8)?;
+                let padded = net.pad(xs[4], &[(0, 0), (0, 0), (1, 1), (2, 2)])?;
+                net.upsample_nearest_2x(padded)
+            },
+        )
+        .unwrap();
+        let plan = plan_on_sm120(&g).unwrap();
+        let ids: Vec<&str> = plan.arena.kernel_choices.iter().map(|c| c.kernel_id.as_str()).collect();
+        assert!(ids.contains(&"cuda_backend::modulate"));
+        assert!(ids.contains(&"cuda_backend::gate_residual"));
+        assert!(ids.contains(&"cuda_backend::modulate_linear"));
+        assert!(ids.contains(&"cuda_backend::modulate_linear_int8"));
+        assert!(ids.contains(&"cuda_backend::pad"));
+        assert!(ids.contains(&"cuda_backend::upsample_nearest_2x"));
+        bind_cuda_plan(&g, &plan).expect("compound ops + INT8/BF16 modulate_linear bind cleanly");
+
+        // INT8 modulate_linear with LayerNorm is refused at bind (rms_norm_adaln_quantize_int8 is RMSNorm-only).
+        let bad_ln_int8 = Net::record(
+            &[("x", bf16(&[1, 4, 256])), ("sh", bf16(&[1, 256])), ("sc", bf16(&[1, 256]))],
+            &r,
+            |net, xs| net.modulate_linear_with_norm(xs[0], xs[1], xs[2], "int8_proj", 16, 1e-6, NormKind::LayerNorm),
+        )
+        .unwrap();
+        assert!(refusal(&bad_ln_int8).contains("RmsNorm"));
+
+        // Vision & F32 attention ops bind cleanly when operands satisfy contracts.
+        let f32_nchw = TensorDesc::new(vec![1, 4, 8, 8], DType::F32, Layout::Nchw);
+        let f32_gate = TensorDesc::new(vec![1, 1, 8, 8], DType::F32, Layout::Nchw);
+        let f32_q = TensorDesc::contiguous(vec![1, 2, 4, 8], DType::F32);
+        let vis = Net::record(
+            &[("img", f32_nchw.clone()), ("gate", f32_gate), ("q", f32_q.clone()), ("k", f32_q)],
+            &r,
+            |net, xs| {
+                let _w = net.weight_tensor("slope", &[1, 4, 1, 1], DType::F32)?;
+                let h = net.batch_norm_2d("bn", xs[0], 1e-5, false)?;
+                let h = net.mul_spatial_gate(h, xs[1])?;
+                let p = net.adaptive_avg_pool2d_1x1(h)?;
+                let _n = net.l2_normalize_rows(net.reshape(p, [1, 4])?, 1e-6)?;
+                let _up = net.interpolate_2d_bilinear(h, 16, 16, false)?;
+                let scores = net.bmm_nt(xs[2], xs[3])?;
+                net.scale_softmax_rows(scores, Some("attn_scale"))
+            },
+        )
+        .unwrap();
+        bind_on_sm120(&vis).expect("checked face-swap/vision/F32-attn ops bind cleanly");
+
+        // BatchNorm2d with non-F32 bias is refused loudly at bind.
+        let bad_bn = Net::record(&[("img", f32_nchw)], &r, |net, xs| {
+            net.batch_norm_2d("bad_bn", xs[0], 1e-5, false)
+        })
+        .unwrap();
+        assert!(refusal(&bad_bn).contains("bad_bn.bias"));
     }
 }
