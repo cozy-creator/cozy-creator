@@ -163,6 +163,10 @@ The [ordered package list](../crates/cozy-model-catalog/src/models/mod.rs) decla
 
 The [Klein package](../crates/cozy-model-catalog/src/packages/flux_3_klein.rs) imports [typed inputs and metadata](../crates/models/flux-3-klein/src/catalog.rs) and supplies its conversion recipes. Both are required Rust sources under `crates/`. A missing input fails compilation. Models without conversions need no recipe. No model library, directory scan or custom build step is required to read the catalog.
 
+#### Self-description (cr-426)
+
+`cozy __cozy_runtime --describe` prints one `cozy.describe/1` line: each package the runtime's registered plugins serve, as its `cozy.package/1` interface plus aliases, application, revision and update time. It reads static declarations only. Its D5 test requires it to be byte-identical to `api::builtins`' projection of `CATALOG`. The [design](https://github.com/cozy-creator/tracker/blob/master/tracker/cozy-runtime/cr-426-packages-describe-themselves.md) moves every consumer to an engine registry fed by this output and by `.wasm` installs, then deletes `CATALOG`.
+
 ### 2.2 Acyclic `strassen-model` Plugin & Session Contract
 
 [`crates/strassen-model`](../crates/strassen-model/) defines the host/model boundary with **zero `cozy-runtime` dependency**. Every built-in model implements [`ModelPlugin`](../crates/strassen-model/src/plugin.rs) and (if it keeps GPU weights resident across invokes) [`ModelSession`](../crates/strassen-model/src/plugin.rs):

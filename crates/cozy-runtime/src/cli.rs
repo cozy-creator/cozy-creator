@@ -120,6 +120,11 @@ struct Cli {
     #[arg(long = "print-kernel-pins", hide = true)]
     print_kernel_pins: bool,
 
+    /// Print every package this runtime serves as one `cozy.describe/1` JSON line, read from static
+    /// declarations only (`cr-426`).
+    #[arg(long = "describe", hide = true)]
+    describe: bool,
+
     /// Print the native CUDA kernel inventory for `--arch` (reused from `cozy-runtime/kernels/csrc/`).
     #[arg(long)]
     kernels: bool,
@@ -306,6 +311,13 @@ fn run(cli: Cli) -> strassen::Result<()> {
     if cli.print_kernel_pins {
         let report = strassen::internal::kernels::pins::current_pins_report();
         println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
+    if cli.describe {
+        println!(
+            "{}",
+            crate::describe::document(&crate::plugin_host::PluginRegistry::default_builtin())
+        );
         return Ok(());
     }
     if let Some(sidecar_path) = cli.check_sidecar_abi {
@@ -551,6 +563,13 @@ mod tests {
             Cli::try_parse_from(["cozy-runtime", "--sidecar-abi-version"]).is_err(),
             "obsolete --sidecar-abi-version must be removed"
         );
+    }
+
+    #[test]
+    fn describe_flag_parses_and_runs_without_a_device() {
+        let cli = Cli::try_parse_from(["cozy-runtime", "--describe"]).expect("parse --describe");
+        assert!(cli.describe);
+        run(cli).expect("--describe succeeds on a CPU-only host");
     }
 
     #[test]

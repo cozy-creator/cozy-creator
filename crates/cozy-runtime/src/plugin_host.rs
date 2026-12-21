@@ -258,12 +258,17 @@ impl PluginRegistry {
         self.by_canonical_id.is_empty()
     }
 
-    /// Static [`ModelSpec`]s for all registered plugins in deterministic canonical-ID order.
-    pub fn specs(&self) -> Vec<&'static ModelSpec> {
-        self.by_canonical_id
+    /// Every package the registered plugins serve, companions included, sorted by id.
+    pub fn packages(&self) -> Vec<&'static ModelSpec> {
+        let mut out: Vec<&'static ModelSpec> = self
+            .by_canonical_id
             .values()
-            .map(|p| p.plugin_spec())
-            .collect()
+            .flat_map(|p| {
+                std::iter::once(p.plugin_spec()).chain(p.plugin_companion_specs().iter().copied())
+            })
+            .collect();
+        out.sort_by_key(|spec| spec.id);
+        out
     }
 
     /// Validate a `cozy.package/1` interface document against a registered plugin's [`ModelSpec`]

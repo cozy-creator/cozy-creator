@@ -14333,49 +14333,6 @@ mod tests {
     }
 
     #[test]
-    fn embedded_builtin_manifests_match_every_strassen_plugin_family_one_to_one() {
-        // Exhaustively verify two-way parity between built-in Strassen `ModelPlugin`s registered in
-        // `PluginRegistry` and embedded `api::builtins` manifests (accepting `RuntimeKind::NativeLlm`
-        // remaining on `BuiltinRuntime::Llm` until PR-L6 flips it).
-        let reg = crate::plugin_host::PluginRegistry::default_builtin();
-        for spec in reg.specs() {
-            let expected_slug = spec.family;
-            let matches: Vec<_> = api::builtins::all()
-                .iter()
-                .filter(|b| {
-                    b.model_family == Some(expected_slug)
-                        || (b.runtime == api::builtins::BuiltinRuntime::Llm
-                            && b.spec.family == expected_slug)
-                })
-                .collect();
-            assert!(
-                !matches.is_empty(),
-                "missing embedded built-in manifest for plugin `{}` (family `{expected_slug}`)",
-                spec.id
-            );
-            for builtin in matches {
-                assert!(
-                    !builtin.tools().is_empty(),
-                    "built-in {} must declare at least one tool",
-                    builtin.package
-                );
-            }
-        }
-        // Reverse check: every embedded built-in resolves to a live `ModelPlugin`.
-        for builtin in api::builtins::all() {
-            let fam = builtin.model_family.unwrap_or(builtin.spec.family);
-            assert!(
-                reg.resolve(fam).is_some(),
-                "embedded built-in {} (family `{fam}`) missing from PluginRegistry",
-                builtin.package
-            );
-        }
-        // `orbit` shares `family: "minimax-h3"` and `rmbg-3` shares `family: "fibo-2"`.
-        assert!(api::builtins::find_by_application("orbit:app").is_some());
-        assert!(api::builtins::find_by_application("rmbg_3:app").is_some());
-    }
-
-    #[test]
     fn on_start_falls_back_to_embedded_builtin_manifest_offline() {
         let mut session = ExecutorSession::new(ServerConfig::default());
         let reply = session
