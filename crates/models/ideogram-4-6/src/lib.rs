@@ -1,9 +1,9 @@
 //! Ideogram 4.6 dev (`ideogram-ai/Ideogram-4.6-dev`) 9.282B 34-layer single-stream DiT,
-//! FP64 3D interleaved MRoPE (`IMAGE_POSITION_OFFSET = 65536`, `RopeLayout::SplitHalf`),
-//! `(ph, pw, C=32)` 2×2 output & 4×4 reference patchification with hardcoded `LATENT_SHIFT` /
-//! `LATENT_SCALE`, 12-step CFG-free logit-normal Euler sampler (`V4_6_TURBO_12`), pure-Rust
-//! pixel-space `diff_snapback` editing, and shared `AutoencoderKLFlux2` (`Flux2Vae`) on
-//! `strassen::v1`.
+//! FP64 3D interleaved MRoPE (`IMAGE_POSITION_OFFSET = 65536`, `SplitHalf`), `(ph, pw, C=32)` 2×2
+//! output & 4×4 reference patchification with hardcoded `LATENT_SHIFT` / `LATENT_SCALE`, 12-step
+//! CFG-free logit-normal Euler sampler (`V4_6_TURBO_12`), pure-Rust pixel-space `diff_snapback`
+//! editing, and shared `AutoencoderKLFlux2` (`Flux2Vae`), authored directly on `strassen::author`
+//! + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 
 #![forbid(unsafe_code)]
 #![deny(unreachable_pub)]
@@ -33,25 +33,30 @@ pub use config::{
     IDEOGRAM46_MIN_IMAGE_SIDE, IDEOGRAM46_MROPE_SECTION, IDEOGRAM46_NORM_EPS,
     IDEOGRAM46_NUM_HEADS, IDEOGRAM46_NUM_LAYERS, IDEOGRAM46_PATCH_SIZE, IDEOGRAM46_PIXEL_STRIDE,
     IDEOGRAM46_QWEN3_VL_ACTIVATION_LAYERS, IDEOGRAM46_QWEN3_VL_MAX_LAYER,
-    IDEOGRAM46_REF_IN_CHANNELS, IDEOGRAM46_REF_PATCH_SIZE,
-    IDEOGRAM46_REF_PIXEL_STRIDE, IDEOGRAM46_ROPE_THETA, IDEOGRAM46_VAE_CHANNELS,
-    IDEOGRAM46_VAE_SCALE_FACTOR, INPUT_IMAGE_LATENT_INDICATOR, Ideogram46Config, Ideogram46Model,
-    Ideogram46Variant, LLM_TOKEN_INDICATOR, LogitNormalSchedule, OUTPUT_IMAGE_INDICATOR,
-    SEQUENCE_PADDING_INDICATOR, check_image_size, ideogram46_format_prompt, ideogram46_tensor_lane,
+    IDEOGRAM46_REF_IN_CHANNELS, IDEOGRAM46_REF_PATCH_SIZE, IDEOGRAM46_REF_PIXEL_STRIDE,
+    IDEOGRAM46_ROPE_THETA, IDEOGRAM46_VAE_CHANNELS, IDEOGRAM46_VAE_SCALE_FACTOR,
+    INPUT_IMAGE_LATENT_INDICATOR, Ideogram46Config, Ideogram46Model, Ideogram46Variant,
+    LLM_TOKEN_INDICATOR, LogitNormalSchedule, OUTPUT_IMAGE_INDICATOR, SEQUENCE_PADDING_INDICATOR,
+    check_image_size, ideogram46_format_prompt, ideogram46_tensor_lane,
     looks_like_ideogram46_component, ndtri_f64, snap_reference_size, snapped_reference_tokens,
     v4_6_turbo_12_timesteps, verify_manifest_bijection, verify_manifest_bijection_fused,
 };
 pub use dit::{
-    Ideogram46Attention, Ideogram46EmbedScalar, Ideogram46FinalLayer, Ideogram46Mlp,
-    Ideogram46Pinned, Ideogram46PrecomputedCond, Ideogram46QkvProj, Ideogram46Transformer,
-    Ideogram46TransformerBlock, build_ideogram46_mrope, ideogram46_compute_mrope_cos_sin,
-    ideogram46_output_position_ids, ideogram46_reference_position_ids,
-    ideogram46_sequence_position_ids, ideogram46_sinusoidal_embedding_f32,
+    Ideogram46IndicatorBytes, Ideogram46WeightSource, build_ideogram46_checkpoint_source,
+    compute_ideogram46_indicators_from_f32, compute_ideogram46_indicators_from_source,
+    derive_manifest_from_author_forward, ideogram46_compute_mrope_cos_sin,
+    ideogram46_conditioning_forward, ideogram46_encode_mrope_cos_sin_f32,
+    ideogram46_final_layer_forward, ideogram46_full_forward, ideogram46_output_position_ids,
+    ideogram46_reference_position_ids, ideogram46_sequence_position_ids,
+    ideogram46_sinusoidal_embedding_bytes, ideogram46_sinusoidal_embedding_f32,
+    ideogram46_step_forward, populate_synthetic_ideogram46_weights,
+    record_ideogram46_conditioning_graph, record_ideogram46_final_layer_graph,
+    record_ideogram46_full_graph, record_ideogram46_step_graph,
 };
 pub use pipeline::{
     Ideogram46DenoiseConditioning, Ideogram46DenoiseOutput, Ideogram46Flux2VaeBnStats,
     Ideogram46GenerateOutput, Ideogram46GenerateParams, Ideogram46Pipeline,
-    Ideogram46ReferenceLatent, flux2_tokens_to_ideogram46_ref_f32, ideogram46_gpu_euler_step_f32,
+    Ideogram46ReferenceLatent, flux2_tokens_to_ideogram46_ref_f32,
     ideogram46_patchify_ref_norm_f32, ideogram46_tokens_to_flux2_bf16,
     ideogram46_unpatchify_denorm_f32, resize_rgb8_bicubic,
 };

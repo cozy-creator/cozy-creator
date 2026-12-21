@@ -1,34 +1,39 @@
-//! `Ideogram46Transformer` (`strassen::v1::nn`, `#![forbid(unsafe_code)]`).
+//! Pure Ideogram 4.6 dev DiT mathematics (9.282B params; 529 canonical Diffusers split tensors
+//! or 461 Comfy fused tensors) authored directly on `strassen::author::Net`.
 //!
-//! Architecture (9.282B params; 529 canonical Diffusers split tensors or 461 Comfy fused tensors):
-//! - **Pinned shared group (19 tensors):**
-//!   - `input_proj` (`128 -> 4608`, bias), `ref_latent_proj` (`512 -> 4608`, bias),
-//!   - `llm_cond_norm` (`RMSNorm(53248, eps=1e-6)`) + `llm_cond_proj` (`53248 -> 4608`, bias),
-//!   - `t_embedding` (`mlp_in 4608 -> 4608`, `mlp_out 4608 -> 4608`, sin-first sinusoidal with
-//!     denominator `half - 1` and `1e4` input scaling),
-//!   - `adaln_proj` (`4608 -> 512`, bias),
-//!   - `embed_image_indicator` (`[2, 4608]`), `reference_latent_indicator` (`[2, 4608]`),
-//!   - `final_layer` (`LayerNorm(4608, no_affine, eps=1e-6)`, double-SiLU `adaln_modulation`,
-//!     `linear 4608 -> 128`).
-//! - **34 streamed `layers.{0..33}` blocks (15 tensors/block split, 13 tensors/block fused):**
-//!   - `adaln_modulation` (`512 -> 4 * 4608`, bias) -> `(scale_msa, gate_msa, scale_mlp, gate_mlp)`
-//!     with `1 + scale`, **`tanh(gate)`** (`GateMode::Tanh`, no shift!).
-//!   - Sandwich RMSNorm (`attention_norm1`/`attention_norm2`, `ffn_norm1`/`ffn_norm2`, `eps=1e-5`).
-//!   - Multi-head attention (`18` heads × `256` dim, per-head Q/K RMSNorm `eps=1e-5`,
-//!     FP64-computed interleaved 3D MRoPE with `RopeLayout::SplitHalf` and `IMAGE_POSITION_OFFSET = 65536`).
-//!   - SwiGLU MLP (`w1, w3: 4608 -> 12288`, `w2: 12288 -> 4608`, no bias).
+//! One single forward definition drives:
+//! - Weight binding validation & `DitArchitecture` manifest/block-group derivation,
+//! - Kernel selection, liveness arena layout, 4-regime residency planning, schedule verification,
+//! - Live CPU & CUDA execution via `strassen::exec::CudaExecBackend` + `OomStepDownRunner`.
 
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::{
-    self, Attention, AttnSpec, GateMode, LayerNorm, Linear, RMSNorm, RopeLayout, RopeTable,
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
+
+use strassen::DType;
+use strassen::adapter::{LoraDelta, LoraSet};
+use strassen::author::{
+    AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver,
+    WeightSlot, decode_f32_slice, encode_f32_slice,
 };
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
+    LiveExecBackend, OomStepDownRunner, OpGraph, OpKind, PlanLadder, ResidencyMode,
+    StepDownAttempt, StepDownOutcome, StepDownReceipt, TensorDesc, ValId, WeightByteSource,
+    WeightEncoding,
+};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
-use strassen_components::rope::persist_tensor;
+use tensorfs::format::{Body, Dtype as CozyDtype};
+use tensorfs::store::Checkpoint;
 
-use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config};
+use crate::config::{IDEOGRAM46_IMAGE_POSITION_OFFSET, Ideogram46Config, ideogram46_tensor_lane};
+
+// ============================================================================
+// Timestep Sinusoid & FP64 Interleaved 3D MRoPE Position IDs / Tables
+// ============================================================================
 
 /// Compute sin-first sinusoidal timestep embedding in FP32 matching `modeling_ideogram4_6.py:221-232`.
 ///
@@ -60,11 +65,18 @@ pub fn ideogram46_sinusoidal_embedding_f32(t_unit: &[f32], dim: usize) -> Vec<f3
     out
 }
 
+/// Encode Ideogram 4.6 sin-first sinusoidal timestep embeddings directly into `dtype` bytes.
+pub fn ideogram46_sinusoidal_embedding_bytes(
+    t_unit: &[f32],
+    dim: usize,
+    dtype: DType,
+) -> Result<Vec<u8>> {
+    let vals = ideogram46_sinusoidal_embedding_f32(t_unit, dim);
+    encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))
+}
+
 /// Build `(t, h, w)` position IDs for reference image grids anchored at `start_position = num_text`,
 /// matching `pipeline_ideogram4_6.py::_reference_position_ids`.
-///
-/// Reproduces Qwen-VL mRoPE over `[vision_start, image_tokens] * num_refs` and translates so the
-/// minimum coordinate lands on `start_position`.
 pub fn ideogram46_reference_position_ids(
     ref_grids: &[(usize, usize)],
     start_position: i64,
@@ -161,19 +173,16 @@ pub fn ideogram46_compute_mrope_cos_sin(
         let ph_f = ph as f64;
         let pw_f = pw as f64;
 
-        // Default all slots to T-axis.
         let mut angles = vec![0.0_f64; half];
         for i in 0..half {
             angles[i] = pt_f * inv_freq[i];
         }
-        // Interleave H-axis at 1, 4, 7, ..., 1 + 3*(section[1]-1).
         for k in 0..mrope_section[1] {
             let idx = 1 + 3 * k;
             if idx < half {
                 angles[idx] = ph_f * inv_freq[idx];
             }
         }
-        // Interleave W-axis at 2, 5, 8, ..., 2 + 3*(section[2]-1).
         for k in 0..mrope_section[2] {
             let idx = 2 + 3 * k;
             if idx < half {
@@ -188,929 +197,953 @@ pub fn ideogram46_compute_mrope_cos_sin(
     (cos, sin)
 }
 
-/// Build an on-device FP32 [`RopeTable`] (`RopeLayout::SplitHalf`) for Ideogram 4.6's 3D MRoPE.
-pub fn build_ideogram46_mrope(
-    ctx: &StepCtx,
+/// Compute and encode FP32 `(cos_bytes, sin_bytes)` ready for `CudaExecBackend` graph inputs.
+pub fn ideogram46_encode_mrope_cos_sin_f32(
     cfg: &Ideogram46Config,
     positions: &[[i64; 3]],
-) -> Result<RopeTable> {
-    let head_dim = cfg.head_dim();
-    let half = head_dim / 2;
-    let seq_len = positions.len();
-    let (cos_host, sin_host) =
-        ideogram46_compute_mrope_cos_sin(positions, head_dim, cfg.rope_theta, cfg.mrope_section);
-    let cos = ctx.from_host_f32(&cos_host, [seq_len, half])?;
-    let sin = ctx.from_host_f32(&sin_host, [seq_len, half])?;
-    RopeTable::from_cos_sin(cos, sin, head_dim, RopeLayout::SplitHalf)
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (cos, sin) = ideogram46_compute_mrope_cos_sin(
+        positions,
+        cfg.head_dim(),
+        cfg.rope_theta,
+        cfg.mrope_section,
+    );
+    Ok((
+        encode_f32_slice(&cos, DType::F32).map_err(|e| Error::Config(e.to_string()))?,
+        encode_f32_slice(&sin, DType::F32).map_err(|e| Error::Config(e.to_string()))?,
+    ))
 }
 
-/// Scalar timestep embedder (`Ideogram4_6EmbedScalar`, `input_range = (0.0, 1.0)`).
-#[derive(Debug, Clone)]
-pub struct Ideogram46EmbedScalar {
-    pub dim: usize,
-    pub mlp_in: Linear,
-    pub mlp_out: Linear,
-}
+// ============================================================================
+// Pure Ideogram 4.6 Forward Mathematics on `strassen::author::Net`
+// ============================================================================
 
-impl Ideogram46EmbedScalar {
-    fn load(loader: &WeightLoader, dim: usize) -> Result<Self> {
-        Ok(Self {
-            dim,
-            mlp_in: loader.linear_bias_no_quant("mlp_in", dim, dim)?,
-            mlp_out: loader.linear_bias_no_quant("mlp_out", dim, dim)?,
-        })
+/// Replicate a tensor along `axis` `count` times via O(log2(count)) `concat` so every binary
+/// elementwise op operates on exact matching shapes on both CPU and CUDA.
+fn repeat_axis<'p>(net: &Net<'p>, x: Value<'p>, axis: usize, count: usize) -> AuthorResult<Value<'p>> {
+    if count <= 1 {
+        return Ok(x);
     }
+    let (mut parts, mut cur, mut rem) = (Vec::new(), x, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], axis)?;
+        }
+    }
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, axis)
+    }
+}
 
-    pub fn forward(&self, ctx: &StepCtx, t_unit: &[f32], dtype: DType) -> Result<Tensor> {
-        let emb_f32 = ideogram46_sinusoidal_embedding_f32(t_unit, self.dim);
-        let t_freq = match dtype {
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&emb_f32, [t_unit.len(), self.dim])?,
-            DType::F32 => ctx.from_host_f32(&emb_f32, [t_unit.len(), self.dim])?,
+/// Broadcast a `[B, D]` modulation vector to `[B, seq, D]`.
+fn broadcast_bd_to_bsd<'p>(net: &Net<'p>, v: Value<'p>, seq: usize) -> AuthorResult<Value<'p>> {
+    let shape = net.shape(v)?;
+    let (b, d) = (shape[0], shape[1]);
+    let expanded = net.reshape(v, [b, 1, d])?;
+    repeat_axis(net, expanded, 1, seq)
+}
+
+/// Broadcast a `[1, D]` static indicator row to `[B, seq, D]`.
+fn broadcast_1d_to_bsd<'p>(
+    net: &Net<'p>,
+    row: Value<'p>,
+    b: usize,
+    seq: usize,
+) -> AuthorResult<Value<'p>> {
+    let d = net.shape(row)?[1];
+    let r = net.reshape(row, [1, 1, d])?;
+    let rb = repeat_axis(net, r, 0, b)?;
+    repeat_axis(net, rb, 1, seq)
+}
+
+/// Exact overflow-safe `tanh(x) = 2 * sigmoid(2 * x) - 1` using `TwoSigmoid`.
+fn tanh_via_two_sigmoid<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    ones_like_x: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let two_x = net.scale(x, 2.0)?;
+    let two_sig = net.two_sigmoid(two_x)?;
+    net.subtract(two_sig, ones_like_x)
+}
+
+/// Precomputed per-modality indicator sums (`[1, emb_dim]` in activation dtype) derived from
+/// the 2-row modality lookup tables `embed_image_indicator.weight` (`[2, emb_dim]`) and
+/// `reference_latent_indicator.weight` (`[2, emb_dim]`):
+/// - `text_ind = embed_image_indicator[0] + reference_latent_indicator[0]`
+/// - `ref_ind  = embed_image_indicator[0] + reference_latent_indicator[1]`
+/// - `img_ind  = embed_image_indicator[1] + reference_latent_indicator[0]`
+#[derive(Debug, Clone)]
+pub struct Ideogram46IndicatorBytes {
+    pub text_ind: Vec<u8>,
+    pub ref_ind: Vec<u8>,
+    pub img_ind: Vec<u8>,
+}
+
+/// Compute per-modality `[1, emb_dim]` indicator vectors from raw FP32 `[2, emb_dim]` tables.
+pub fn compute_ideogram46_indicators_from_f32(
+    img_ind: &[f32],
+    ref_ind: &[f32],
+    emb_dim: usize,
+    activation_dtype: DType,
+) -> Result<Ideogram46IndicatorBytes> {
+    let want = 2 * emb_dim;
+    if img_ind.len() != want || ref_ind.len() != want {
+        return Err(Error::Config(format!(
+            "Ideogram 4.6 indicator tables must have len {want} ([2, {emb_dim}]), got {} and {}",
+            img_ind.len(),
+            ref_ind.len()
+        )));
+    }
+    let sum_pair = |img_row: usize, ref_row: usize| -> Result<Vec<u8>> {
+        let vals: Vec<f32> = (0..emb_dim)
+            .map(|i| img_ind[img_row * emb_dim + i] + ref_ind[ref_row * emb_dim + i])
+            .collect();
+        encode_f32_slice(&vals, activation_dtype).map_err(|e| Error::Config(e.to_string()))
+    };
+    Ok(Ideogram46IndicatorBytes {
+        text_ind: sum_pair(0, 0)?,
+        ref_ind: sum_pair(0, 1)?,
+        img_ind: sum_pair(1, 0)?,
+    })
+}
+
+/// Load `embed_image_indicator.weight` and `reference_latent_indicator.weight` from `source`
+/// and precompute per-modality `[1, emb_dim]` sums in `activation_dtype`.
+pub fn compute_ideogram46_indicators_from_source(
+    source: &dyn WeightByteSource,
+    resolver: &MemoryWeightResolver,
+    cfg: &Ideogram46Config,
+    activation_dtype: DType,
+) -> Result<Ideogram46IndicatorBytes> {
+    let load_f32 = |key: &str| -> Result<Vec<f32>> {
+        let meta = resolver
+            .resolve(WeightSlot::DEFAULT, key)
+            .map_err(|e| Error::Config(format!("missing indicator weight '{key}': {e}")))?;
+        let raw = source
+            .load_weight_bytes(WeightSlot::DEFAULT, key)
+            .map_err(|e| Error::Config(format!("failed loading '{key}': {e}")))?;
+        let src_dtype = match meta.encoding {
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::F16 => DType::Fp16,
+            WeightEncoding::Bf16 => DType::Bf16,
             other => {
-                let tmp = ctx.from_host_f32(&emb_f32, [t_unit.len(), self.dim])?;
-                nn::to_dtype(ctx, &tmp, other)?
+                return Err(Error::Config(format!(
+                    "unsupported indicator weight encoding {other} for '{key}'"
+                )));
             }
         };
-        let h = self.mlp_in.forward(ctx, &t_freq)?;
-        let h = nn::silu(ctx, &h)?;
-        self.mlp_out.forward(ctx, &h)
+        decode_f32_slice(&raw, src_dtype).map_err(|e| Error::Config(e.to_string()))
+    };
+    let img_ind = load_f32("embed_image_indicator.weight")?;
+    let ref_ind = load_f32("reference_latent_indicator.weight")?;
+    compute_ideogram46_indicators_from_f32(&img_ind, &ref_ind, cfg.emb_dim, activation_dtype)
+}
+
+/// Precompute timestep-independent conditioning tokens (`[B, num_text + num_ref, emb_dim]`) with
+/// per-modality indicator embeddings added (`text_ind = img[0]+ref[0]`, `ref_ind = img[0]+ref[1]`).
+pub fn ideogram46_conditioning_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Ideogram46Config,
+    llm_features: Option<Value<'p>>,
+    ref_latents: Option<Value<'p>>,
+    text_ind: Option<Value<'p>>,
+    ref_ind: Option<Value<'p>>,
+) -> AuthorResult<Value<'p>> {
+    let d = cfg.emb_dim;
+    let first_val = llm_features.or(ref_latents).ok_or_else(|| AuthorError::InvalidOp {
+        op: "ideogram46_conditioning_forward".to_owned(),
+        detail: "requires at least one of llm_features or ref_latents".to_owned(),
+    })?;
+    let b = net.shape(first_val)?[0];
+
+    let txt_part = match (llm_features, text_ind) {
+        (Some(llm), Some(ti)) => {
+            let num_text = net.shape(llm)?[1];
+            let normed = net.rms_norm_weighted("llm_cond_norm", llm, cfg.llm_norm_eps)?;
+            let proj = net.linear_bias("llm_cond_proj", normed, d)?;
+            let tag = broadcast_1d_to_bsd(net, ti, b, num_text)?;
+            Some(net.add(proj, tag)?)
+        }
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(AuthorError::InvalidOp {
+                op: "ideogram46_conditioning_forward".to_owned(),
+                detail: "llm_features requires text_ind".to_owned(),
+            });
+        }
+    };
+
+    let ref_part = match (ref_latents, ref_ind) {
+        (Some(refs), Some(ri)) => {
+            let num_ref = net.shape(refs)?[1];
+            let proj = net.linear_bias("ref_latent_proj", refs, d)?;
+            let tag = broadcast_1d_to_bsd(net, ri, b, num_ref)?;
+            Some(net.add(proj, tag)?)
+        }
+        (None, _) => None,
+        (Some(_), None) => {
+            return Err(AuthorError::InvalidOp {
+                op: "ideogram46_conditioning_forward".to_owned(),
+                detail: "ref_latents requires ref_ind".to_owned(),
+            });
+        }
+    };
+
+    match (txt_part, ref_part) {
+        (Some(t), Some(r)) => net.concat(&[t, r], 1),
+        (Some(t), None) => Ok(t),
+        (None, Some(r)) => Ok(r),
+        (None, None) => unreachable!("checked above"),
     }
 }
 
-/// QKV projection supporting both Diffusers split (`to_q/to_k/to_v`) and Comfy fused (`qkv`).
-#[derive(Debug, Clone)]
-#[allow(clippy::large_enum_variant)]
-pub enum Ideogram46QkvProj {
-    Split {
-        to_q: Linear,
-        to_k: Linear,
-        to_v: Linear,
-    },
-    Fused {
-        qkv: Linear,
-    },
-}
+/// One Ideogram 4.6 single-stream transformer block (`layers.{i}`):
+/// - `adaln_modulation (adaln_dim -> 4*D, bias)` -> `(scale_msa, gate_msa, scale_mlp, gate_mlp)`
+/// - Sandwich RMSNorm (`attention_norm1`, `attention_norm2`, `ffn_norm1`, `ffn_norm2`, `eps=1e-5`)
+/// - Split (`to_q/k/v` + `to_out.0`) OR fused (`qkv` + `o`) QKV with per-head Q/K RMSNorm +
+///   `SplitHalf` 3D MRoPE (`interleaved = false`)
+/// - `tanh(gate)` residual gating + bias-free SwiGLU (`w2(silu(w1(x)) * w3(x))`).
+#[allow(clippy::too_many_arguments)]
+fn ideogram46_block<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    adaln_input: Value<'p>,
+    ones_d: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    cfg: &Ideogram46Config,
+) -> AuthorResult<Value<'p>> {
+    let x_shape = blk.shape(x)?;
+    let (b, seq, d) = (x_shape[0], x_shape[1], cfg.emb_dim);
+    let (heads, hd, ff) = (cfg.num_heads, cfg.head_dim(), cfg.intermediate_size);
 
-/// Multi-head self-attention with per-head Q/K RMSNorm (`eps = 1e-5`) and SplitHalf 3D MRoPE.
-#[derive(Debug, Clone)]
-pub struct Ideogram46Attention {
-    pub heads: usize,
-    pub head_dim: usize,
-    pub qkv: Ideogram46QkvProj,
-    pub norm_q: RMSNorm,
-    pub norm_k: RMSNorm,
-    pub out_proj: Linear,
-}
+    let mod_raw = blk.linear_bias("adaln_modulation", adaln_input, 4 * d)?;
+    let scale_msa = blk.slice(mod_raw, 1, 0, d)?;
+    let gate_msa = blk.slice(mod_raw, 1, d, d)?;
+    let scale_mlp = blk.slice(mod_raw, 1, 2 * d, d)?;
+    let gate_mlp = blk.slice(mod_raw, 1, 3 * d, d)?;
 
-impl Ideogram46Attention {
-    fn load(loader: &WeightLoader, cfg: &Ideogram46Config) -> Result<Self> {
-        let d = cfg.emb_dim;
-        let hd = cfg.head_dim();
-        let (qkv, out_proj) = if cfg.fused_qkv {
-            (
-                Ideogram46QkvProj::Fused {
-                    qkv: loader.linear("qkv", d, 3 * d)?,
-                },
-                loader.linear("o", d, d)?,
-            )
-        } else {
-            (
-                Ideogram46QkvProj::Split {
-                    to_q: loader.linear("to_q", d, d)?,
-                    to_k: loader.linear("to_k", d, d)?,
-                    to_v: loader.linear("to_v", d, d)?,
-                },
-                loader.pp("to_out").linear("0", d, d)?,
-            )
-        };
-        Ok(Self {
-            heads: cfg.num_heads,
+    let one_plus_msa = broadcast_bd_to_bsd(blk, blk.add(ones_d, scale_msa)?, seq)?;
+    let tanh_msa = broadcast_bd_to_bsd(blk, tanh_via_two_sigmoid(blk, gate_msa, ones_d)?, seq)?;
+    let one_plus_mlp = broadcast_bd_to_bsd(blk, blk.add(ones_d, scale_mlp)?, seq)?;
+    let tanh_mlp = broadcast_bd_to_bsd(blk, tanh_via_two_sigmoid(blk, gate_mlp, ones_d)?, seq)?;
+
+    // 1. Attention with sandwich RMSNorm + tanh gate.
+    let norm1 = blk.rms_norm_weighted("attention_norm1", x, cfg.norm_eps)?;
+    let attn_in = blk.mul(norm1, one_plus_msa)?;
+
+    let attn = blk.sub("attention");
+    let (q_raw, k_raw, v_raw) = if cfg.fused_qkv {
+        let qkv = attn.linear("qkv", attn_in, 3 * d)?;
+        (
+            attn.reshape(attn.slice(qkv, 2, 0, d)?, [b, seq, heads, hd])?,
+            attn.reshape(attn.slice(qkv, 2, d, d)?, [b, seq, heads, hd])?,
+            attn.reshape(attn.slice(qkv, 2, 2 * d, d)?, [b, seq, heads, hd])?,
+        )
+    } else {
+        (
+            attn.reshape(attn.linear("to_q", attn_in, d)?, [b, seq, heads, hd])?,
+            attn.reshape(attn.linear("to_k", attn_in, d)?, [b, seq, heads, hd])?,
+            attn.reshape(attn.linear("to_v", attn_in, d)?, [b, seq, heads, hd])?,
+        )
+    };
+    let (q, k) =
+        attn.qk_norm_rope_named(q_raw, k_raw, cos, sin, "norm_q", "norm_k", cfg.norm_eps, false)?;
+    let attended = attn.attention(
+        q,
+        k,
+        v_raw,
+        AttentionParams {
+            heads,
+            kv_heads: heads,
             head_dim: hd,
-            qkv,
-            norm_q: loader.rms_norm("norm_q", hd, cfg.norm_eps)?,
-            norm_k: loader.rms_norm("norm_k", hd, cfg.norm_eps)?,
-            out_proj,
-        })
-    }
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let attn_flat = attn.reshape(attended, [b, seq, d])?;
+    let attn_out = if cfg.fused_qkv {
+        attn.linear("o", attn_flat, d)?
+    } else {
+        attn.sub("to_out").linear("0", attn_flat, d)?
+    };
+    let attn_post = blk.rms_norm_weighted("attention_norm2", attn_out, cfg.norm_eps)?;
+    let x_mid = blk.add(x, blk.mul(attn_post, tanh_msa)?)?;
 
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        hidden: &Tensor,
-        rope: &RopeTable,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<Tensor> {
-        let (b, seq, d) = (hidden.dim(0)?, hidden.dim(1)?, hidden.dim(2)?);
-        let (q, k, v) = match &self.qkv {
-            Ideogram46QkvProj::Split { to_q, to_k, to_v } => {
-                let mut q = to_q
-                    .forward(ctx, hidden)?
-                    .view([b, seq, self.heads, self.head_dim])?;
-                let mut k = to_k
-                    .forward(ctx, hidden)?
-                    .view([b, seq, self.heads, self.head_dim])?;
-                let v = to_v
-                    .forward(ctx, hidden)?
-                    .view([b, seq, self.heads, self.head_dim])?;
-                rope.apply_qk_in_place(
-                    ctx,
-                    &mut q,
-                    &mut k,
-                    Some(&self.norm_q),
-                    Some(&self.norm_k),
-                )?;
-                (q, k, v)
-            }
-            Ideogram46QkvProj::Fused { qkv } => {
-                // Row order [q; k; v] matching `qkv.view(B, L, 3, H, D).unbind(dim=2)`:
-                // single-launch fused QKV split + QK-RMSNorm + SplitHalf 3D MRoPE (`cr-369`).
-                let fused = qkv.forward(ctx, hidden)?;
-                rope.split_qkv_norm_rope(
-                    ctx,
-                    &fused,
-                    self.heads,
-                    self.heads,
-                    self.head_dim,
-                    Some(&self.norm_q),
-                    Some(&self.norm_k),
-                )?
-            }
-        };
-
-        let spec = AttnSpec::new()
-            .with_layer(layer_idx)
-            .with_step(step_idx)
-            .with_total_steps(total_steps);
-        let attn_out = Attention::new(self.heads, self.head_dim)
-            .forward(ctx, &q, &k, &v, spec)?
-            .view([b, seq, d])?;
-        self.out_proj.forward(ctx, &attn_out)
-    }
-}
-
-/// SwiGLU MLP (`w2(silu(w1(x)) * w3(x))`, no bias).
-#[derive(Debug, Clone)]
-pub struct Ideogram46Mlp {
-    pub w1: Linear,
-    pub w2: Linear,
-    pub w3: Linear,
-}
-
-impl Ideogram46Mlp {
-    fn load(loader: &WeightLoader, dim: usize, hidden_dim: usize) -> Result<Self> {
-        Ok(Self {
-            w1: loader.linear("w1", dim, hidden_dim)?,
-            w2: loader.linear("w2", hidden_dim, dim)?,
-            w3: loader.linear("w3", dim, hidden_dim)?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let x1 = self.w1.forward(ctx, x)?;
-        let x3 = self.w3.forward(ctx, x)?;
-        self.w2.forward_swiglu_split(ctx, &x1, &x3)
-    }
-}
-
-/// One streamed `Ideogram4_6TransformerBlock` with `tanh` gates and sandwich RMSNorm.
-#[derive(Debug, Clone)]
-pub struct Ideogram46TransformerBlock {
-    pub attention: Ideogram46Attention,
-    pub feed_forward: Ideogram46Mlp,
-    pub attention_norm1: RMSNorm,
-    pub ffn_norm1: RMSNorm,
-    pub attention_norm2: RMSNorm,
-    pub ffn_norm2: RMSNorm,
-    pub adaln_modulation: Linear,
-}
-
-impl Ideogram46TransformerBlock {
-    fn load(loader: &WeightLoader, cfg: &Ideogram46Config) -> Result<Self> {
-        let d = cfg.emb_dim;
-        Ok(Self {
-            attention: Ideogram46Attention::load(&loader.pp("attention"), cfg)?,
-            feed_forward: Ideogram46Mlp::load(
-                &loader.pp("feed_forward"),
-                d,
-                cfg.intermediate_size,
-            )?,
-            attention_norm1: loader.rms_norm("attention_norm1", d, cfg.norm_eps)?,
-            ffn_norm1: loader.rms_norm("ffn_norm1", d, cfg.norm_eps)?,
-            attention_norm2: loader.rms_norm("attention_norm2", d, cfg.norm_eps)?,
-            ffn_norm2: loader.rms_norm("ffn_norm2", d, cfg.norm_eps)?,
-            adaln_modulation: loader.linear_bias_no_quant(
-                "adaln_modulation",
-                cfg.adaln_dim,
-                4 * d,
-            )?,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        adaln_input: &Tensor,
-        rope: &RopeTable,
-        zero_shift: &Tensor,
-        layer_idx: usize,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        ctx.scope(|s| {
-            let (b, seq, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-            let mod_raw = self.adaln_modulation.forward(s, adaln_input)?; // [B, 4*D]
-
-            if b == 1 {
-                let mod_1d = mod_raw.view([4 * d])?;
-                let scale_msa = mod_1d.narrow(0, 0, d)?;
-                let gate_msa = mod_1d.narrow(0, d, d)?;
-                let scale_mlp = mod_1d.narrow(0, 2 * d, d)?;
-                let gate_mlp = mod_1d.narrow(0, 3 * d, d)?;
-
-                // 1. Attention with pre-norm scale + post-norm sandwich, then fused tanh residual
-                //    + FFN pre-norm AdaLN (`cr-370`, `GateMode::Tanh`) in a single HBM pass:
-                //    x += tanh(gate_msa) * attention_norm2(attn(attention_norm1(x) * (1 + scale_msa)))
-                //    ffn_in = ffn_norm1(x) * (1 + scale_mlp)
-                let ffn_in = s.scoped_out([b, seq, d], x.dtype(), |a_s, ffn_in_out| {
-                    let attn_post = a_s.scoped_out([b, seq, d], x.dtype(), |in_s, post_out| {
-                        let attn_in = self
-                            .attention_norm1
-                            .forward_adaln(in_s, x, zero_shift, &scale_msa)?;
-                        let attn_out = self.attention.forward(
-                            in_s,
-                            &attn_in,
-                            rope,
-                            layer_idx,
-                            step_idx,
-                            total_steps,
-                        )?;
-                        self.attention_norm2.forward_into(in_s, &attn_out, post_out)
-                    })?;
-                    self.ffn_norm1.forward_residual_adaln_into(
-                        a_s,
-                        x,
-                        &attn_post,
-                        Some(&gate_msa),
-                        GateMode::Tanh,
-                        None,
-                        Some(&scale_mlp),
-                        ffn_in_out,
-                    )
-                })?;
-
-                // 2. SwiGLU FFN with post-norm sandwich + tanh gate:
-                //    x += tanh(gate_mlp) * ffn_norm2(ffn(ffn_in))
-                let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
-                let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
-                nn::gate_residual_in_place_with_mode(
-                    s,
-                    x,
-                    &ffn_post,
-                    Some(&gate_mlp),
-                    GateMode::Tanh,
-                )?;
-                return Ok(());
-            }
-
-            // General multi-batch fallback (`b > 1`) with fused tanh residual + `ffn_norm1`.
-            let ffn_in = s.scoped_out([b, seq, d], x.dtype(), |a_s, ffn_in_out| {
-                let attn_post = a_s.scoped_out([b, seq, d], x.dtype(), |in_s, post_out| {
-                    let attn_in = in_s.alloc([b, seq, d], x.dtype())?;
-                    for bi in 0..b {
-                        let xb = x.narrow(0, bi, 1)?;
-                        let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                        let scale_msa = mb.narrow(0, 0, d)?;
-                        let mut ob = attn_in.narrow(0, bi, 1)?;
-                        self.attention_norm1.forward_adaln_into(
-                            in_s,
-                            &xb,
-                            zero_shift,
-                            &scale_msa,
-                            &mut ob,
-                        )?;
-                    }
-                    let attn_out = self.attention.forward(
-                        in_s,
-                        &attn_in,
-                        rope,
-                        layer_idx,
-                        step_idx,
-                        total_steps,
-                    )?;
-                    self.attention_norm2.forward_into(in_s, &attn_out, post_out)
-                })?;
-                for bi in 0..b {
-                    let mut xb = x.narrow(0, bi, 1)?;
-                    let ab = attn_post.narrow(0, bi, 1)?;
-                    let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                    let gate_msa = mb.narrow(0, d, d)?;
-                    let scale_mlp = mb.narrow(0, 2 * d, d)?;
-                    let mut ob = ffn_in_out.narrow(0, bi, 1)?;
-                    self.ffn_norm1.forward_residual_adaln_into(
-                        a_s,
-                        &mut xb,
-                        &ab,
-                        Some(&gate_msa),
-                        GateMode::Tanh,
-                        None,
-                        Some(&scale_mlp),
-                        &mut ob,
-                    )?;
-                }
-                Ok(())
-            })?;
-            let ffn_out = self.feed_forward.forward(s, &ffn_in)?;
-            let ffn_post = self.ffn_norm2.forward(s, &ffn_out)?;
-            for bi in 0..b {
-                let mut xb = x.narrow(0, bi, 1)?;
-                let fb = ffn_post.narrow(0, bi, 1)?;
-                let mb = mod_raw.narrow(0, bi, 1)?.view([4 * d])?;
-                let gate_mlp = mb.narrow(0, 3 * d, d)?;
-                nn::gate_residual_in_place_with_mode(
-                    s,
-                    &mut xb,
-                    &fb,
-                    Some(&gate_mlp),
-                    GateMode::Tanh,
-                )?;
-            }
-            Ok(())
-        })
-    }
+    // 2. SwiGLU FFN with sandwich RMSNorm + tanh gate.
+    let ffn_in = blk.mul(blk.rms_norm_weighted("ffn_norm1", x_mid, cfg.norm_eps)?, one_plus_mlp)?;
+    let ff_net = blk.sub("feed_forward");
+    let w1 = ff_net.linear("w1", ffn_in, ff)?;
+    let w3 = ff_net.linear("w3", ffn_in, ff)?;
+    let ffn_out = ff_net.linear("w2", ff_net.silu_mul(w1, w3)?, d)?;
+    let ffn_post = blk.rms_norm_weighted("ffn_norm2", ffn_out, cfg.norm_eps)?;
+    blk.add(x_mid, blk.mul(ffn_post, tanh_mlp)?)
 }
 
 /// Final projection with **double `silu`** (`modeling_ideogram4_6.py:256-266, 381, 405`):
-/// `scale = 1 + final_layer.adaln_modulation(silu(adaln_input))` (where `adaln_input` already
-/// had `silu(adaln_proj(t_cond))`), followed by `linear(LayerNorm(no_affine, 1e-6)(x) * scale)`.
-#[derive(Debug, Clone)]
-pub struct Ideogram46FinalLayer {
-    pub norm_final: LayerNorm,
-    pub adaln_modulation: Linear,
-    pub linear: Linear,
+/// `scale = 1 + final_layer.adaln_modulation(silu(adaln_input))` followed by
+/// `linear(LayerNorm(no_affine, 1e-6)(h_img) * scale)`.
+pub fn ideogram46_final_layer_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Ideogram46Config,
+    h_img: Value<'p>,
+    adaln_input: Value<'p>,
+    ones_d: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let num_img = net.shape(h_img)?[1];
+    let fl = net.sub("final_layer");
+    let c_silu = fl.silu(adaln_input)?;
+    let scale = fl.linear_bias("adaln_modulation", c_silu, cfg.emb_dim)?;
+    let one_plus_scale = broadcast_bd_to_bsd(&fl, fl.add(ones_d, scale)?, num_img)?;
+    let ln_out = fl.layer_norm("norm_final", h_img, cfg.final_norm_eps, false)?;
+    let modulated = fl.mul(ln_out, one_plus_scale)?;
+    fl.linear_bias("linear", modulated, cfg.in_channels)
 }
 
-impl Ideogram46FinalLayer {
-    fn load(loader: &WeightLoader, cfg: &Ideogram46Config) -> Result<Self> {
-        Ok(Self {
-            norm_final: LayerNorm::no_affine(cfg.emb_dim, cfg.final_norm_eps),
-            adaln_modulation: loader.linear_bias_no_quant(
-                "adaln_modulation",
-                cfg.adaln_dim,
-                cfg.emb_dim,
-            )?,
-            linear: loader.linear_bias_no_quant("linear", cfg.emb_dim, cfg.in_channels)?,
-        })
+/// Per-step Ideogram 4.6 denoising forward consuming precomputed `cond_tokens` (`[B, cond_len, D]`):
+/// timestep MLP + `adaln_proj` + `input_proj` + output indicator + 34 single-stream blocks + head.
+#[allow(clippy::too_many_arguments)]
+pub fn ideogram46_step_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Ideogram46Config,
+    image_tokens: Value<'p>,
+    cond_tokens: Value<'p>,
+    t_sin: Value<'p>,
+    ones_d: Value<'p>,
+    img_ind: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let img_shape = net.shape(image_tokens)?;
+    let (b, num_img) = (img_shape[0], img_shape[1]);
+    let cond_len = net.shape(cond_tokens)?[1];
+    let d = cfg.emb_dim;
+
+    let te = net.sub("t_embedding");
+    let t_h = te.silu(te.linear_bias("mlp_in", t_sin, d)?)?;
+    let t_cond = te.linear_bias("mlp_out", t_h, d)?;
+    let adaln_input = net.silu(net.linear_bias("adaln_proj", t_cond, cfg.adaln_dim)?)?;
+
+    let img_tag = broadcast_1d_to_bsd(net, img_ind, b, num_img)?;
+    let img_proj = net.add(net.linear_bias("input_proj", image_tokens, d)?, img_tag)?;
+
+    let mut x = net.concat(&[cond_tokens, img_proj], 1)?;
+    for idx in 0..cfg.num_layers {
+        x = net.block(idx, "layers", |blk| {
+            ideogram46_block(blk, x, adaln_input, ones_d, cos, sin, cfg)
+        })?;
     }
 
-    pub fn forward(&self, ctx: &StepCtx, h_image: &Tensor, adaln_input: &Tensor) -> Result<Tensor> {
-        // Double SiLU: `adaln_input` already received `silu(adaln_proj(t_cond))`, and
-        // `Ideogram4_6FinalLayer.forward` applies `F.silu(c)` a second time.
-        let c_silu = nn::silu(ctx, adaln_input)?;
-        let scale = self.adaln_modulation.forward(ctx, &c_silu)?;
-        let b = h_image.dim(0)?;
-        let normed = if b == 1 {
-            let scale_1d = scale.view([scale.dim(-1)?])?;
-            self.norm_final
-                .forward_adaln_opt(ctx, h_image, None, &scale_1d)?
+    let h_img = net.slice(x, 1, cond_len, num_img)?;
+    ideogram46_final_layer_forward(net, cfg, h_img, adaln_input, ones_d)
+}
+
+/// Complete single-recording Ideogram 4.6 forward combining conditioning projection and step pass.
+#[allow(clippy::too_many_arguments)]
+pub fn ideogram46_full_forward<'p>(
+    net: &Net<'p>,
+    cfg: &Ideogram46Config,
+    image_tokens: Value<'p>,
+    llm_features: Option<Value<'p>>,
+    ref_latents: Option<Value<'p>>,
+    t_sin: Value<'p>,
+    ones_d: Value<'p>,
+    img_ind: Value<'p>,
+    text_ind: Option<Value<'p>>,
+    ref_ind: Option<Value<'p>>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let cond = ideogram46_conditioning_forward(net, cfg, llm_features, ref_latents, text_ind, ref_ind)?;
+    ideogram46_step_forward(net, cfg, image_tokens, cond, t_sin, ones_d, img_ind, cos, sin)
+}
+
+// ============================================================================
+// Graph Recorders & Single-Source-of-Truth Manifest Derivation
+// ============================================================================
+
+/// Record [`ideogram46_conditioning_forward`] into an immutable [`OpGraph`].
+pub fn record_ideogram46_conditioning_graph(
+    cfg: &Ideogram46Config,
+    batch: usize,
+    num_text: usize,
+    num_ref: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let mut descs = Vec::new();
+    if num_text > 0 {
+        descs.push((
+            "llm_features",
+            TensorDesc::contiguous(vec![batch, num_text, cfg.llm_features_dim], dtype),
+        ));
+        descs.push(("text_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)));
+    }
+    if num_ref > 0 {
+        descs.push((
+            "ref_latents",
+            TensorDesc::contiguous(vec![batch, num_ref, cfg.ref_in_channels], dtype),
+        ));
+        descs.push(("ref_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let mut cursor = 0usize;
+        let (llm, ti) = if num_text > 0 {
+            let pair = (Some(ins[cursor]), Some(ins[cursor + 1]));
+            cursor += 2;
+            pair
         } else {
-            let seq = h_image.dim(1)?;
-            let d = h_image.dim(2)?;
-            let out = ctx.alloc([b, seq, d], h_image.dtype())?;
-            for bi in 0..b {
-                let xb = h_image.narrow(0, bi, 1)?;
-                let sb = scale.narrow(0, bi, 1)?.view([d])?;
-                let nb = self.norm_final.forward_adaln_opt(ctx, &xb, None, &sb)?;
-                let mut ob = out.narrow(0, bi, 1)?;
-                nn::copy_into(ctx, &nb, &mut ob)?;
-            }
-            out
+            (None, None)
         };
-        self.linear.forward(ctx, &normed)
+        let (refs, ri) = if num_ref > 0 {
+            (Some(ins[cursor]), Some(ins[cursor + 1]))
+        } else {
+            (None, None)
+        };
+        ideogram46_conditioning_forward(net, cfg, llm, refs, ti, ri)
+    })
+}
+
+/// Record [`ideogram46_step_forward`] into an immutable [`OpGraph`].
+pub fn record_ideogram46_step_graph(
+    cfg: &Ideogram46Config,
+    batch: usize,
+    cond_len: usize,
+    num_img: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let half_hd = cfg.head_dim() / 2;
+    let total_seq = cond_len + num_img;
+    let descs = [
+        ("image_tokens", TensorDesc::contiguous(vec![batch, num_img, cfg.in_channels], dtype)),
+        ("cond_tokens", TensorDesc::contiguous(vec![batch, cond_len, cfg.emb_dim], dtype)),
+        ("t_sin", TensorDesc::contiguous(vec![batch, cfg.emb_dim], dtype)),
+        ("ones_d", TensorDesc::contiguous(vec![batch, cfg.emb_dim], dtype)),
+        ("img_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)),
+        ("cos", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        ideogram46_step_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6])
+    })
+}
+
+/// Record [`ideogram46_full_forward`] into an immutable [`OpGraph`].
+#[allow(clippy::too_many_arguments)]
+pub fn record_ideogram46_full_graph(
+    cfg: &Ideogram46Config,
+    batch: usize,
+    num_text: usize,
+    num_ref: usize,
+    num_img: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let half_hd = cfg.head_dim() / 2;
+    let total_seq = num_text + num_ref + num_img;
+    let mut descs = vec![
+        ("image_tokens", TensorDesc::contiguous(vec![batch, num_img, cfg.in_channels], dtype)),
+        ("t_sin", TensorDesc::contiguous(vec![batch, cfg.emb_dim], dtype)),
+        ("ones_d", TensorDesc::contiguous(vec![batch, cfg.emb_dim], dtype)),
+        ("img_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)),
+        ("cos", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+        ("sin", TensorDesc::contiguous(vec![total_seq, half_hd], DType::F32)),
+    ];
+    if num_text > 0 {
+        descs.push((
+            "llm_features",
+            TensorDesc::contiguous(vec![batch, num_text, cfg.llm_features_dim], dtype),
+        ));
+        descs.push(("text_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)));
+    }
+    if num_ref > 0 {
+        descs.push((
+            "ref_latents",
+            TensorDesc::contiguous(vec![batch, num_ref, cfg.ref_in_channels], dtype),
+        ));
+        descs.push(("ref_ind", TensorDesc::contiguous(vec![1, cfg.emb_dim], dtype)));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let mut cursor = 6usize;
+        let (llm, ti) = if num_text > 0 {
+            let pair = (Some(ins[cursor]), Some(ins[cursor + 1]));
+            cursor += 2;
+            pair
+        } else {
+            (None, None)
+        };
+        let (refs, ri) = if num_ref > 0 {
+            (Some(ins[cursor]), Some(ins[cursor + 1]))
+        } else {
+            (None, None)
+        };
+        ideogram46_full_forward(
+            net, cfg, ins[0], llm, refs, ins[1], ins[2], ins[3], ti, ri, ins[4], ins[5],
+        )
+    })
+}
+
+/// Record standalone [`ideogram46_final_layer_forward`] for exact analytical verification.
+pub fn record_ideogram46_final_layer_graph(
+    cfg: &Ideogram46Config,
+    batch: usize,
+    num_img: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let descs = [
+        ("h_img", TensorDesc::contiguous(vec![batch, num_img, cfg.emb_dim], dtype)),
+        ("adaln_input", TensorDesc::contiguous(vec![batch, cfg.adaln_dim], dtype)),
+        ("ones_d", TensorDesc::contiguous(vec![batch, cfg.emb_dim], dtype)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        ideogram46_final_layer_forward(net, cfg, ins[0], ins[1], ins[2])
+    })
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
     }
 }
 
-/// Pinned shared modules (19 tensors): input projections, indicator embeddings, timestep MLP,
-/// AdaLN projection, and `final_layer`.
-pub struct Ideogram46Pinned {
-    pub input_proj: Linear,
-    pub ref_latent_proj: Linear,
-    pub llm_cond_norm: RMSNorm,
-    pub llm_cond_proj: Linear,
-    pub t_embedding: Ideogram46EmbedScalar,
-    pub adaln_proj: Linear,
-    pub embed_image_indicator: WeightTensor,
-    pub reference_latent_indicator: WeightTensor,
-    pub final_layer: Ideogram46FinalLayer,
-}
+/// Derive `(ExpectedTensor, BlockGroupSpec)` directly from ONE recording of [`ideogram46_full_forward`].
+pub fn derive_manifest_from_author_forward(
+    cfg: &Ideogram46Config,
+) -> Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
+    cfg.validate()?;
+    let graph = record_ideogram46_full_graph(cfg, 1, 1, 1, 1, DType::Bf16, &ManifestProbeResolver)
+        .map_err(|e| Error::Config(e.to_string()))?;
 
-/// Precomputed timestep-independent conditioning tokens (`[B, cond_len, emb_dim]`) with
-/// per-modality indicator embeddings already added, so the 245M-param `llm_cond_proj` and
-/// `ref_latent_proj` execute ONCE per prompt instead of 12× during denoising.
-pub struct Ideogram46PrecomputedCond {
-    /// Persistent `[B, num_text + num_ref, emb_dim]` projected & indicator-tagged tokens.
-    pub cond_tokens: Tensor,
-    /// Number of text tokens (`num_text`).
-    pub num_text_tokens: usize,
-    /// Number of reference image tokens (`num_ref`).
-    pub num_ref_tokens: usize,
-}
-
-impl Ideogram46PrecomputedCond {
-    #[inline]
-    pub fn cond_len(&self) -> usize {
-        self.num_text_tokens + self.num_ref_tokens
-    }
-}
-
-/// Helper: copy row `idx` (`0` or `1`) of a `[2, D]` indicator embedding into a freshly
-/// allocated scratch `[D]` tensor in `target_dtype` (never aliasing the weight storage!).
-fn indicator_row_scratch(
-    ctx: &StepCtx,
-    emb: &WeightTensor,
-    row_idx: usize,
-    target_dtype: DType,
-) -> Result<Tensor> {
-    let t = emb.as_tensor();
-    let d = t.dim(1)?;
-    let row = t.narrow(0, row_idx, 1)?.view([d])?;
-    let mut fresh = ctx.alloc([d], t.dtype())?;
-    nn::copy_into(ctx, &row, &mut fresh)?;
-    if fresh.dtype() == target_dtype {
-        Ok(fresh)
-    } else {
-        nn::to_dtype(ctx, &fresh, target_dtype)
-    }
-}
-
-/// Helper: add `embed_image_indicator[img_idx] + reference_latent_indicator[ref_idx]` to every
-/// token in `h` (`[B, S, D]`) using `nn::affine_modulate` (100% CUDA-Graph-safe, zero host sync).
-fn add_indicator_pair(
-    ctx: &StepCtx,
-    h: &Tensor,
-    img_ind: &WeightTensor,
-    img_row: usize,
-    ref_ind: &WeightTensor,
-    ref_row: usize,
-    zero_shift: &Tensor,
-) -> Result<Tensor> {
-    let dtype = h.dtype();
-    let mut sum = indicator_row_scratch(ctx, img_ind, img_row, dtype)?;
-    let r = indicator_row_scratch(ctx, ref_ind, ref_row, dtype)?;
-    nn::add_in_place(ctx, &mut sum, &r)?;
-    nn::affine_modulate(ctx, h, &sum, zero_shift)
-}
-
-/// Deterministic fingerprint of active `AttentionPolicy` for `StepGraph` invalidation.
-fn attn_policy_fingerprint(ctx: &StepCtx) -> usize {
-    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let p = ctx.attn_policy();
-    let mut h = OFFSET_BASIS;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(PRIME);
+    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+    let mut record = |key: &str, shape: Vec<u64>| {
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+            shapes.insert(key.to_owned(), shape);
         }
     };
-    mix(p.profile.as_str().as_bytes());
-    mix(p.backend.as_str().as_bytes());
-    mix(p.dense_step_backend.as_str().as_bytes());
-    mix(p.exact_backend.as_str().as_bytes());
-    mix(&(p.dense_first_steps as u64).to_le_bytes());
-    mix(&(p.dense_last_steps as u64).to_le_bytes());
-    mix(&(p.dense_layers.len() as u64).to_le_bytes());
-    for &l in &p.dense_layers {
-        mix(&(l as u64).to_le_bytes());
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            } => {
+                record(&weight.key, vec![*out_features as u64, *in_features as u64]);
+                if let Some(b) = bias {
+                    record(&b.key, vec![*out_features as u64]);
+                }
+            }
+            OpKind::RmsNorm {
+                weight: Some(w), ..
+            } => {
+                let dim = graph
+                    .value_desc(node.inputs[0])
+                    .and_then(|d| d.shape.last().copied())
+                    .unwrap_or(0);
+                record(&w.key, vec![dim as u64]);
+            }
+            OpKind::QkNormRope {
+                head_dim,
+                q_weight,
+                k_weight,
+                ..
+            } => {
+                record(&q_weight.key, vec![*head_dim as u64]);
+                record(&k_weight.key, vec![*head_dim as u64]);
+            }
+            _ => {}
+        }
     }
-    mix(&(p.outlier_layers.len() as u64).to_le_bytes());
-    for &l in &p.outlier_layers {
-        mix(&(l as u64).to_le_bytes());
-    }
-    mix(&(p.protected_prefix as u64).to_le_bytes());
-    mix(&p.tau.to_bits().to_le_bytes());
-    mix(&[u8::from(p.explicit_backend)]);
-    mix(&(p.sol_block_size as u64).to_le_bytes());
-    mix(&(p.min_seq_len as u64).to_le_bytes());
-    h as usize
-}
+    // 2-row modality lookup tables (gathered on host before graph dispatch, matching
+    // `AnimaTextConditioner`'s `embed.weight` table pattern).
+    record("embed_image_indicator.weight", vec![2, cfg.emb_dim as u64]);
+    record("reference_latent_indicator.weight", vec![2, cfg.emb_dim as u64]);
 
-/// Complete Ideogram 4.6 dev transformer (`529` split or `461` fused tensors).
-pub struct Ideogram46Transformer {
-    pub config: Ideogram46Config,
-    pub pinned: PinnedModule<Ideogram46Pinned>,
-    pub layers: StreamedBlocks<Ideogram46TransformerBlock>,
-    pub dominant_lane: strassen::QuantLane,
-}
-
-impl Ideogram46Transformer {
-    /// Load (or dry-run manifest) all Ideogram 4.6 transformer tensors via [`WeightLoader`].
-    pub fn load(config: &Ideogram46Config, loader: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let pinned = loader.pinned_group("pinned_shared", |g| {
-            Ok(Ideogram46Pinned {
-                input_proj: g.linear_bias_no_quant(
-                    "input_proj",
-                    config.in_channels,
-                    config.emb_dim,
-                )?,
-                ref_latent_proj: g.linear_bias_no_quant(
-                    "ref_latent_proj",
-                    config.ref_in_channels,
-                    config.emb_dim,
-                )?,
-                llm_cond_norm: g.rms_norm(
-                    "llm_cond_norm",
-                    config.llm_features_dim,
-                    config.llm_norm_eps,
-                )?,
-                llm_cond_proj: g.linear_bias(
-                    "llm_cond_proj",
-                    config.llm_features_dim,
-                    config.emb_dim,
-                )?,
-                t_embedding: Ideogram46EmbedScalar::load(&g.pp("t_embedding"), config.emb_dim)?,
-                adaln_proj: g.linear_bias_no_quant(
-                    "adaln_proj",
-                    config.emb_dim,
-                    config.adaln_dim,
-                )?,
-                embed_image_indicator: g.tensor("embed_image_indicator.weight", [2, config.emb_dim])?,
-                reference_latent_indicator: g
-                    .tensor("reference_latent_indicator.weight", [2, config.emb_dim])?,
-                final_layer: Ideogram46FinalLayer::load(&g.pp("final_layer"), config)?,
-            })
-        })?;
-
-        let layers = loader.streamed_blocks(
-            config.num_layers,
-            |i| format!("layers.{i}"),
-            |i, g| Ideogram46TransformerBlock::load(&g.pp(format!("layers.{i}")), config),
-        )?;
-
-        Ok(Self {
-            config: config.clone(),
-            pinned,
-            layers,
-            dominant_lane: loader.dominant_lane(),
+    let expected_tensors = keys
+        .into_iter()
+        .map(|key| ExpectedTensor {
+            shape: shapes.remove(&key).expect("shape recorded"),
+            quantizable: ideogram46_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            optional: false,
+            key,
         })
-    }
+        .collect();
 
-    /// Suspend VMM streaming plans before yielding at a `StepYieldGate` boundary.
-    pub fn suspend_vmm_plans(&mut self) {
-        self.layers.deactivate_plan();
+    let mut pinned_keys: Vec<String> = graph.pinned_weights.iter().map(|w| w.key.clone()).collect();
+    for ind_key in ["embed_image_indicator.weight", "reference_latent_indicator.weight"] {
+        if !pinned_keys.iter().any(|k| k == ind_key) {
+            pinned_keys.push(ind_key.to_owned());
+        }
     }
-
-    /// Resume VMM streaming plans after returning from a `StepYieldGate` pause.
-    pub fn resume_vmm_plans(
-        &mut self,
-        loras: &std::sync::Arc<strassen::adapter::LoraSet>,
-        allow_plan_activate: bool,
-    ) -> Result<()> {
-        self.layers.resume_plan(loras, allow_plan_activate)
+    let mut block_groups = Vec::with_capacity(1 + graph.blocks.len());
+    block_groups.push(BlockGroupSpec {
+        name: "pinned_shared".to_owned(),
+        kind: BlockGroupKind::PinnedShared,
+        tensor_keys: pinned_keys,
+        stage_only: false,
+    });
+    for blk in &graph.blocks {
+        block_groups.push(BlockGroupSpec {
+            name: blk.name.strip_prefix("model:").unwrap_or(&blk.name).to_owned(),
+            kind: BlockGroupKind::StreamedBlock,
+            tensor_keys: blk.weights.iter().map(|w| w.key.clone()).collect(),
+            stage_only: false,
+        });
     }
+    Ok((expected_tensors, block_groups))
+}
 
-    /// Compute timestep-independent conditioning tokens (`[text | refs]` projected into `emb_dim`
-    /// with indicator embeddings added) in scratch memory (zero persistent allocation).
-    pub fn precompute_conditioning_scratch(
-        &self,
-        ctx: &StepCtx,
-        llm_features: &Tensor,
-        ref_latents: Option<&Tensor>,
-        zero_shift: &Tensor,
-    ) -> Result<(Tensor, usize, usize)> {
-        let num_text = llm_features.dim(1)?;
-        let num_ref = match ref_latents {
-            Some(r) => r.dim(1)?,
-            None => 0,
+// ============================================================================
+// Unified Checkpoint / Memory WeightByteSource with Runtime LoRA Overlay
+// ============================================================================
+
+enum Ideogram46BaseStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        key_map: BTreeMap<String, String>,
+    },
+    Memory(BTreeMap<String, Vec<u8>>),
+}
+
+/// Shared read-only weight byte source backing `CudaExecBackend` for both live TensorFS
+/// checkpoints and deterministic synthetic / test maps, with runtime [`LoraSet`] overlay.
+pub struct Ideogram46WeightSource {
+    base: Ideogram46BaseStore,
+    encodings: BTreeMap<String, WeightEncoding>,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+}
+
+impl Ideogram46WeightSource {
+    /// Construct from an in-memory map of `(key -> raw bytes)` and encodings.
+    pub fn from_memory(
+        bytes: BTreeMap<String, Vec<u8>>,
+        encodings: BTreeMap<String, WeightEncoding>,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+    ) -> Self {
+        Self {
+            base: Ideogram46BaseStore::Memory(bytes),
+            encodings,
+            loras,
+        }
+    }
+}
+
+impl WeightByteSource for Ideogram46WeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let base_bytes = match &self.base {
+            Ideogram46BaseStore::Checkpoint {
+                checkpoint,
+                component,
+                key_map,
+            } => {
+                let phys = key_map.get(key).map(String::as_str).unwrap_or(key);
+                checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{phys})"),
+                    detail: e.to_string(),
+                })?
+            }
+            Ideogram46BaseStore::Memory(map) => {
+                map.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?
+            }
         };
-        if num_text == 0 && num_ref == 0 {
-            return Err(Error::Config(
-                "Ideogram46Transformer requires at least one text or reference token".into(),
-            ));
+        let Some(module_key) = key.strip_suffix(".weight") else {
+            return Ok(base_bytes);
+        };
+        let loras = self.loras.read().unwrap_or_else(|e| e.into_inner());
+        if loras.is_empty() {
+            return Ok(base_bytes);
         }
-
-        let cond_scratch = self.pinned.with_pinned(ctx, |p| {
-            let txt_part = if num_text > 0 {
-                let normed = p.llm_cond_norm.forward(ctx, llm_features)?;
-                let proj = p.llm_cond_proj.forward(ctx, &normed)?;
-                // Text tokens: indicator == 3 -> embed_image[0] + ref_latent[0].
-                Some(add_indicator_pair(
-                    ctx,
-                    &proj,
-                    &p.embed_image_indicator,
-                    0,
-                    &p.reference_latent_indicator,
-                    0,
-                    zero_shift,
-                )?)
-            } else {
-                None
-            };
-
-            let ref_part = if let Some(ref_t) = ref_latents.filter(|_| num_ref > 0) {
-                let proj = p.ref_latent_proj.forward(ctx, ref_t)?;
-                // Reference tokens: indicator == 5 -> embed_image[0] + ref_latent[1].
-                Some(add_indicator_pair(
-                    ctx,
-                    &proj,
-                    &p.embed_image_indicator,
-                    0,
-                    &p.reference_latent_indicator,
-                    1,
-                    zero_shift,
-                )?)
-            } else {
-                None
-            };
-
-            match (txt_part, ref_part) {
-                (Some(t), Some(r)) => nn::cat(ctx, &[&t, &r], 1),
-                (Some(t), None) => Ok(t),
-                (None, Some(r)) => Ok(r),
-                (None, None) => unreachable!("checked num_text > 0 || num_ref > 0"),
-            }
-        })?;
-        Ok((cond_scratch, num_text, num_ref))
-    }
-
-    /// Precompute timestep-independent conditioning tokens (`[text | refs]` projected into
-    /// `emb_dim` with indicator embeddings added) ONCE per prompt into persistent storage.
-    pub fn precompute_conditioning(
-        &self,
-        ctx: &StepCtx,
-        llm_features: &Tensor,
-        ref_latents: Option<&Tensor>,
-        zero_shift: &Tensor,
-    ) -> Result<Ideogram46PrecomputedCond> {
-        let (cond_scratch, num_text, num_ref) =
-            self.precompute_conditioning_scratch(ctx, llm_features, ref_latents, zero_shift)?;
-        let cond_tokens = persist_tensor(ctx, &cond_scratch)?;
-        Ok(Ideogram46PrecomputedCond {
-            cond_tokens,
-            num_text_tokens: num_text,
-            num_ref_tokens: num_ref,
-        })
-    }
-
-    /// Precompute the static output-image indicator vector
-    /// `embed_image_indicator[1] + reference_latent_indicator[0]` (`[emb_dim]`) ONCE into
-    /// persistent storage so every denoising step skips 2 indicator copies + 1 vector add.
-    pub fn precompute_output_image_indicator(
-        &self,
-        ctx: &StepCtx,
-        dtype: DType,
-    ) -> Result<Tensor> {
-        ctx.scope(|s| {
-            let sum = self.pinned.with_pinned(s, |p| {
-                let mut sum = indicator_row_scratch(s, &p.embed_image_indicator, 1, dtype)?;
-                let r = indicator_row_scratch(s, &p.reference_latent_indicator, 0, dtype)?;
-                nn::add_in_place(s, &mut sum, &r)?;
-                Ok(sum)
-            })?;
-            persist_tensor(s, &sum)
-        })
-    }
-
-    /// Precompute `adaln_input = silu(adaln_proj(t_embedding(t)))` for ALL denoising timesteps in
-    /// one batched H2D upload + GEMM pass (`[timesteps.len(), adaln_dim]`), eliminating per-step
-    /// synchronous `from_host_f32_as_bf16` pipeline bubbles during the denoising loop.
-    pub fn precompute_adaln_inputs(
-        &self,
-        ctx: &StepCtx,
-        timesteps: &[f32],
-        dtype: DType,
-    ) -> Result<Tensor> {
-        if timesteps.is_empty() {
-            return Err(Error::Config(
-                "Ideogram46Transformer::precompute_adaln_inputs requires at least one timestep"
-                    .into(),
-            ));
+        let deltas = loras.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(base_bytes);
         }
-        ctx.scope(|s| {
-            let adaln_all = self.pinned.with_pinned(s, |p| {
-                let t_cond = p.t_embedding.forward(s, timesteps, dtype)?;
-                let adaln_raw = p.adaln_proj.forward(s, &t_cond)?;
-                nn::silu(s, &adaln_raw)
-            })?;
-            persist_tensor(s, &adaln_all)
-        })
-    }
-
-    /// Compute the `StepGraph` geometry hash covering scratch arena identity, batch, sequence
-    /// lengths, hidden width, active `LoraSet`, and active `AttentionPolicy`.
-    pub fn compute_geometry_hash(
-        &self,
-        ctx: &StepCtx,
-        batch: usize,
-        cond_len: usize,
-        num_image_tokens: usize,
-    ) -> u64 {
-        let arena_id = ctx.scratch().arena_id();
-        geometry_hash(&[
-            (arena_id & 0xffff_ffff) as usize,
-            (arena_id >> 32) as usize,
-            batch,
-            cond_len,
-            num_image_tokens,
-            self.config.emb_dim,
-            usize::from(self.config.fused_qkv),
-            ctx.loras().len(),
-            ctx.loras().fingerprint() as usize,
-            attn_policy_fingerprint(ctx),
-        ])
-    }
-
-    /// Execute one denoising step with precomputed conditioning tokens, precomputed fixed-VA
-    /// `adaln_input` (`[B, adaln_dim]`), and precomputed output-image indicator (`[emb_dim]`),
-    /// writing the velocity prediction directly into `v_out` with zero host-to-device syncs.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_precomputed_adaln_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        image_tokens: &Tensor,
-        cond: &Ideogram46PrecomputedCond,
-        adaln_input: &Tensor,
-        img_indicator: &Tensor,
-        rope: &RopeTable,
-        zero_shift: &Tensor,
-        step_idx: usize,
-        total_steps: usize,
-        graph: Option<&mut StepGraph>,
-        v_out: &mut Tensor,
-    ) -> Result<()> {
-        let b = image_tokens.dim(0)?;
-        let num_image_tokens = image_tokens.dim(1)?;
-        let dtype = image_tokens.dtype();
-        let expected_adaln = [b, self.config.adaln_dim];
-        if adaln_input.shape() != expected_adaln || adaln_input.dtype() != dtype {
-            return Err(Error::Config(format!(
-                "Ideogram46 adaln_input shape {:?} ({}) != expected {expected_adaln:?} ({dtype})",
-                adaln_input.shape(),
-                adaln_input.dtype()
-            )));
-        }
-        let expected_out = [b, num_image_tokens, self.config.in_channels];
-        if v_out.shape() != expected_out || v_out.dtype() != dtype {
-            return Err(Error::Config(format!(
-                "Ideogram46 v_out shape {:?} ({}) != expected {expected_out:?} ({dtype})",
-                v_out.shape(),
-                v_out.dtype()
-            )));
-        }
-        let cond_len = cond.cond_len();
-        let total_seq = cond_len + num_image_tokens;
-        if rope.seq_len() != total_seq {
-            return Err(Error::Config(format!(
-                "Ideogram46 MRoPE seq_len ({}) != cond_len ({cond_len}) + num_image_tokens ({num_image_tokens})",
-                rope.seq_len()
-            )));
-        }
-
-        let base_geom_hash = self.compute_geometry_hash(ctx, b, cond_len, num_image_tokens);
-        // Mix persistent RoPE, AdaLN, and zero_shift tensor VA fingerprints so a warm StepGraph
-        // can never replay freed GPU pointers across invocations.
-        let r_cos = rope.cos().storage_va_fingerprint();
-        let r_sin = rope.sin().storage_va_fingerprint();
-        let adaln_fp = adaln_input.storage_va_fingerprint();
-        let zero_fp = zero_shift.storage_va_fingerprint();
-        let geom_hash = geometry_hash(&[
-            (base_geom_hash & 0xffff_ffff) as usize,
-            (base_geom_hash >> 32) as usize,
-            (r_cos & 0xffff_ffff) as usize,
-            (r_cos >> 32) as usize,
-            (r_sin & 0xffff_ffff) as usize,
-            (r_sin >> 32) as usize,
-            (adaln_fp & 0xffff_ffff) as usize,
-            (adaln_fp >> 32) as usize,
-            (zero_fp & 0xffff_ffff) as usize,
-            (zero_fp >> 32) as usize,
-        ]);
-
-        // 1. Pinned prologue (outside StepGraph capture): project image noise tokens, add
-        //    precomputed output-image indicator embeddings, and concat `[cond_tokens | img_tokens]`.
-        let mut h = self.pinned.with_pinned(ctx, |p| {
-            let img_proj = p.input_proj.forward(ctx, image_tokens)?;
-            let img_tagged = nn::affine_modulate(ctx, &img_proj, img_indicator, zero_shift)?;
-            nn::cat(ctx, &[&cond.cond_tokens, &img_tagged], 1)
-        })?;
-
-        // 2. Streamed 34 DiT blocks (with optional CUDA StepGraph capture/replay).
-        self.layers
-            .for_each_with_geometry(ctx, geom_hash, graph, |s, layer_idx, block| {
-                block.forward_in_place(
-                    s,
-                    &mut h,
-                    adaln_input,
-                    rope,
-                    zero_shift,
-                    layer_idx,
-                    step_idx,
-                    total_steps,
-                )
-            })?;
-
-        // 3. Pinned epilogue: slice output image tokens `[cond_len..]` and run `FinalLayer`
-        //    (double-SiLU AdaLN + non-affine LayerNorm + linear).
-        let out_v = self.pinned.with_pinned(ctx, |p| {
-            let h_img = nn::contiguous(ctx, &h.narrow(1, cond_len, num_image_tokens)?)?;
-            p.final_layer.forward(ctx, &h_img, adaln_input)
-        })?;
-        nn::copy_into(ctx, &out_v, v_out)?;
-        Ok(())
-    }
-
-    /// Execute one denoising step with precomputed conditioning tokens, writing the output-image
-    /// velocity prediction (`[B, num_image_tokens, in_channels]`) directly into `v_out`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_with_precomputed_into(
-        &mut self,
-        ctx: &mut StepCtx,
-        image_tokens: &Tensor,
-        cond: &Ideogram46PrecomputedCond,
-        timesteps: &[f32],
-        rope: &RopeTable,
-        zero_shift: &Tensor,
-        step_idx: usize,
-        total_steps: usize,
-        graph: Option<&mut StepGraph>,
-        v_out: &mut Tensor,
-    ) -> Result<()> {
-        let b = image_tokens.dim(0)?;
-        let dtype = image_tokens.dtype();
-        if timesteps.len() != b {
-            return Err(Error::Config(format!(
-                "timesteps length ({}) != batch size ({b})",
-                timesteps.len()
-            )));
-        }
-        let (adaln_input, img_indicator) = self.pinned.with_pinned(ctx, |p| {
-            let t_cond = p.t_embedding.forward(ctx, timesteps, dtype)?;
-            let adaln_raw = p.adaln_proj.forward(ctx, &t_cond)?;
-            let adaln_input = nn::silu(ctx, &adaln_raw)?;
-            let mut sum = indicator_row_scratch(ctx, &p.embed_image_indicator, 1, dtype)?;
-            let r = indicator_row_scratch(ctx, &p.reference_latent_indicator, 0, dtype)?;
-            nn::add_in_place(ctx, &mut sum, &r)?;
-            Ok((adaln_input, sum))
-        })?;
-        self.forward_with_precomputed_adaln_into(
-            ctx,
-            image_tokens,
-            cond,
-            &adaln_input,
-            &img_indicator,
-            rope,
-            zero_shift,
-            step_idx,
-            total_steps,
-            graph,
-            v_out,
-        )
-    }
-
-    /// Convenience single-shot forward pass returning output-image velocities `[B, num_img, in_ch]`
-    /// in FP32 (primarily for parity & unit testing).
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward(
-        &mut self,
-        ctx: &mut StepCtx,
-        llm_features: &Tensor,
-        image_tokens: &Tensor,
-        ref_latents: Option<&Tensor>,
-        timesteps: &[f32],
-        rope: &RopeTable,
-    ) -> Result<Tensor> {
-        let b = image_tokens.dim(0)?;
-        let num_img = image_tokens.dim(1)?;
-        let dtype = image_tokens.dtype();
-        let zero_shift = match dtype {
-            DType::Bf16 => {
-                ctx.from_host_f32_as_bf16(&vec![0.0_f32; self.config.emb_dim], [self.config.emb_dim])?
-            }
-            DType::F32 => ctx.from_host_f32(&vec![0.0_f32; self.config.emb_dim], [self.config.emb_dim])?,
+        let dtype = match self.encodings.get(key).copied().unwrap_or(WeightEncoding::Bf16) {
+            WeightEncoding::F32 => DType::F32,
+            WeightEncoding::F16 => DType::Fp16,
+            WeightEncoding::Bf16 => DType::Bf16,
             other => {
-                let tmp = ctx
-                    .from_host_f32(&vec![0.0_f32; self.config.emb_dim], [self.config.emb_dim])?;
-                nn::to_dtype(ctx, &tmp, other)?
+                return Err(ExecError::Backend {
+                    context: key.to_owned(),
+                    detail: format!("unsupported LoRA overlay encoding {other}"),
+                });
             }
         };
-        let cond = self.precompute_conditioning(ctx, llm_features, ref_latents, &zero_shift)?;
-        let mut v_out = ctx.alloc([b, num_img, self.config.in_channels], dtype)?;
-        self.forward_with_precomputed_into(
-            ctx,
-            image_tokens,
-            &cond,
-            timesteps,
-            rope,
-            &zero_shift,
-            0,
-            1,
-            None,
-            &mut v_out,
-        )?;
-        nn::to_dtype(ctx, &v_out, DType::F32)
+        apply_lora_deltas_bytes(&base_bytes, dtype, &deltas)
     }
+}
+
+fn apply_lora_deltas_bytes(
+    base_bytes: &[u8],
+    dtype: DType,
+    deltas: &[LoraDelta<'_>],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let mut w = decode_f32_slice(base_bytes, dtype).map_err(|e| ExecError::Backend {
+        context: "lora decode".into(),
+        detail: e.to_string(),
+    })?;
+    for d in deltas {
+        let (out_f, in_f, rank) = (d.out_features, d.in_features, d.rank);
+        if w.len() != out_f.saturating_mul(in_f) {
+            return Err(ExecError::Backend {
+                context: format!("lora({})", d.target_module),
+                detail: format!("weight len {} != [{out_f}, {in_f}]", w.len()),
+            });
+        }
+        if let Some(mag) = d.dora_magnitude {
+            for (o, &mag_o) in mag.iter().enumerate().take(out_f) {
+                let row = o * in_f;
+                let mut v_row = vec![0.0_f32; in_f];
+                let mut sq = 0.0_f32;
+                for i in 0..in_f {
+                    let ba: f32 =
+                        (0..rank).map(|r| d.up[o * rank + r] * d.down[r * in_f + i]).sum();
+                    v_row[i] = w[row + i] + d.lora_scale * ba;
+                    sq += v_row[i] * v_row[i];
+                }
+                let inv = if sq > 0.0 { mag_o / sq.sqrt() } else { 0.0 };
+                for i in 0..in_f {
+                    w[row + i] += d.strength * (v_row[i] * inv - w[row + i]);
+                }
+            }
+        } else {
+            for o in 0..out_f {
+                let row = o * in_f;
+                for r in 0..rank {
+                    let u = d.up[o * rank + r] * d.effective_scale;
+                    if u == 0.0 {
+                        continue;
+                    }
+                    for i in 0..in_f {
+                        w[row + i] += u * d.down[r * in_f + i];
+                    }
+                }
+            }
+        }
+    }
+    encode_f32_slice(&w, dtype).map_err(|e| ExecError::Backend {
+        context: "lora encode".into(),
+        detail: e.to_string(),
+    })
+}
+
+/// Build `(Ideogram46Config, MemoryWeightResolver, Arc<dyn WeightByteSource>)` directly from a
+/// TensorFS checkpoint component (`"transformer"`), supporting dense BF16/F16/F32 and encoded
+/// Int8/Fp8/NvFp4 tensors plus `.base_layer.weight` canonicalization.
+pub fn build_ideogram46_checkpoint_source(
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(Ideogram46Config, MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let comp = checkpoint
+        .component(component)
+        .map_err(|e| Error::Config(format!("checkpoint missing `{component}` component: {e}")))?;
+    let cfg = Ideogram46Config::from_component(comp)?;
+    let (mut resolver, mut key_map, mut encodings) =
+        (MemoryWeightResolver::new(), BTreeMap::new(), BTreeMap::new());
+    for t in &comp.tensors {
+        let canon =
+            strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
+        let (bytes, encoding) = match &t.body {
+            Body::Data(loc) => match t.dtype {
+                CozyDtype::F32 => (loc.length, WeightEncoding::F32),
+                CozyDtype::F16 => (loc.length, WeightEncoding::F16),
+                CozyDtype::BF16 => (loc.length, WeightEncoding::Bf16),
+                _ => continue,
+            },
+            Body::Encoded { encoding, parts } => {
+                let len = parts.iter().fold(0u64, |a, p| a.saturating_add(p.length));
+                let s = encoding.scheme.to_ascii_lowercase();
+                let enc = if s.contains("nvfp4") || s.contains("fp4") {
+                    WeightEncoding::NvFp4
+                } else if s.contains("fp8") {
+                    WeightEncoding::Fp8
+                } else if s.contains("int8") || s.contains("w4a8") {
+                    WeightEncoding::Int8
+                } else {
+                    WeightEncoding::Bf16
+                };
+                (len, enc)
+            }
+        };
+        let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        if resolver
+            .insert_shaped(WeightSlot::DEFAULT, &canon, shape.clone(), encoding)
+            .is_err()
+        {
+            resolver.insert(WeightSlot::DEFAULT, &canon, bytes, encoding);
+        }
+        key_map.insert(canon.clone(), t.key.clone());
+        encodings.insert(canon.clone(), encoding);
+        if let Some(prefix) = canon.strip_suffix(".base_layer.weight") {
+            let bare = format!("{prefix}.weight");
+            if !resolver.contains(WeightSlot::DEFAULT, &bare) {
+                if resolver
+                    .insert_shaped(WeightSlot::DEFAULT, &bare, shape, encoding)
+                    .is_err()
+                {
+                    resolver.insert(WeightSlot::DEFAULT, &bare, bytes, encoding);
+                }
+                key_map.insert(bare.clone(), t.key.clone());
+                encodings.insert(bare, encoding);
+            }
+        }
+    }
+    let src: Arc<dyn WeightByteSource> = Arc::new(Ideogram46WeightSource {
+        base: Ideogram46BaseStore::Checkpoint {
+            checkpoint,
+            component: component.to_owned(),
+            key_map,
+        },
+        encodings,
+        loras,
+    });
+    Ok((cfg, resolver, src))
+}
+
+/// Deterministic synthetic weight values for one declared Ideogram 4.6 tensor index/key.
+pub(crate) fn synthetic_tensor_values(key: &str, t_idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    let is_norm = (key.contains("norm") && !key.contains("adaln_modulation"))
+        && key.ends_with(".weight");
+    (0..numel)
+        .map(|i| {
+            if is_norm {
+                1.0 + (((seed as usize + t_idx * 17 + i * 7) % 19) as f32 - 9.0) * 0.01
+            } else {
+                let h = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add((t_idx as u64 + 1).wrapping_mul(1442695040888963407))
+                    .wrapping_add((i as u64).wrapping_mul(2654435761));
+                (((h >> 16) % 199) as f32 - 99.0) * 0.0025
+            }
+        })
+        .collect()
+}
+
+/// Populate deterministic synthetic weights for [`ideogram46_full_forward`] into `resolver` +
+/// `backend` (for offline & parity tests).
+pub fn populate_synthetic_ideogram46_weights(
+    cfg: &Ideogram46Config,
+    seed: u64,
+    dtype: DType,
+    backend: &mut LiveExecBackend,
+) -> Result<MemoryWeightResolver> {
+    let (tensors, _) = derive_manifest_from_author_forward(cfg)?;
+    let encoding = encoding_for_dtype(dtype)?;
+    let mut resolver = MemoryWeightResolver::new();
+    for (t_idx, exp) in tensors.iter().enumerate() {
+        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        let vals = synthetic_tensor_values(&exp.key, t_idx, shape.iter().product(), seed);
+        resolver
+            .insert_shaped(WeightSlot::DEFAULT, &exp.key, shape, encoding)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let bytes = encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        backend.insert_weight_bytes(WeightSlot::DEFAULT, &exp.key, bytes);
+    }
+    Ok(resolver)
+}
+
+/// Build a synthetic `(MemoryWeightResolver, Arc<dyn WeightByteSource>)` backed by `loras`.
+pub(crate) fn build_synthetic_ideogram46_source(
+    cfg: &Ideogram46Config,
+    seed: u64,
+    dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let (tensors, _) = derive_manifest_from_author_forward(cfg)?;
+    let encoding = encoding_for_dtype(dtype)?;
+    let (mut resolver, mut mem, mut encodings) =
+        (MemoryWeightResolver::new(), BTreeMap::new(), BTreeMap::new());
+    for (t_idx, exp) in tensors.iter().enumerate() {
+        let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        let vals = synthetic_tensor_values(&exp.key, t_idx, shape.iter().product(), seed);
+        resolver
+            .insert_shaped(WeightSlot::DEFAULT, &exp.key, shape, encoding)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        encodings.insert(exp.key.clone(), encoding);
+        mem.insert(
+            exp.key.clone(),
+            encode_f32_slice(&vals, dtype).map_err(|e| Error::Config(e.to_string()))?,
+        );
+    }
+    let src: Arc<dyn WeightByteSource> =
+        Arc::new(Ideogram46WeightSource::from_memory(mem, encodings, loras));
+    Ok((resolver, src))
+}
+
+pub(crate) fn encoding_for_dtype(dtype: DType) -> Result<WeightEncoding> {
+    match dtype {
+        DType::F32 => Ok(WeightEncoding::F32),
+        DType::Fp16 => Ok(WeightEncoding::F16),
+        DType::Bf16 => Ok(WeightEncoding::Bf16),
+        other => Err(Error::Config(format!("unsupported activation/weight dtype {other}"))),
+    }
+}
+
+/// Execute `graph` over `ladder` using CUDA Graph capture on tier 0 (`FullResident`) when
+/// enabled and stepping down automatically through [`OomStepDownRunner`] on OOM.
+pub(crate) fn execute_plan_with_stepdown(
+    backend: &mut CudaExecBackend,
+    graph: &OpGraph,
+    ladder: &PlanLadder,
+    inputs: &BTreeMap<ValId, Vec<u8>>,
+    allow_graph_capture: bool,
+) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
+    if allow_graph_capture
+        && backend.config().enable_cuda_graphs
+        && backend.engine().is_cuda()
+        && let Some(primary) = ladder.plans.first()
+        && primary.residency_mode == ResidencyMode::FullResident
+    {
+        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
+            Ok(out) => {
+                return Ok((
+                    out,
+                    StepDownReceipt {
+                        winning_tier_index: 0,
+                        winning_mode: primary.residency_mode,
+                        step_downs: 0,
+                        attempts: vec![StepDownAttempt {
+                            tier_index: 0,
+                            residency_mode: primary.residency_mode,
+                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
+                            outcome: StepDownOutcome::Succeeded,
+                        }],
+                    },
+                ));
+            }
+            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
+                backend.drain_and_release_ephemeral();
+                let remaining = PlanLadder {
+                    graph_fingerprint: ladder.graph_fingerprint,
+                    min_floor_bytes: ladder.min_floor_bytes,
+                    effective_cap_bytes: ladder.effective_cap_bytes,
+                    plans: ladder.plans[1..].to_vec(),
+                };
+                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
+                receipt.winning_tier_index += 1;
+                receipt.step_downs += 1;
+                return Ok((out, receipt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    OomStepDownRunner::run(graph, ladder, backend, inputs)
 }

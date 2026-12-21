@@ -6,7 +6,7 @@ use strassen_components::vae::qwen_image::{
 };
 use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
-use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
@@ -332,118 +332,20 @@ impl AnimaConfig {
         Ok(cfg)
     }
 
-    /// Exact bijective expected tensor manifest for `CosmosTransformer3DModel` (`567` canonical tensors).
+    /// Exact bijective expected tensor manifest for `CosmosTransformer3DModel` (`567` canonical
+    /// tensors), derived directly from ONE recording of `cosmos_dit_forward`.
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        let d = self.hidden_size() as u64;
-        let hd = self.attention_head_dim as u64;
-        let td = self.text_embed_dim as u64;
-        let lora_d = self.adaln_lora_dim as u64;
-        let ff = self.ff_inner_dim() as u64;
-        let patch_in = self.patch_in_dim() as u64;
-        let patch_out = self.patch_out_dim() as u64;
-
-        let mut out = Vec::with_capacity(7 + self.num_layers * 20);
-        let mut push = |key: String, shape: Vec<u64>, quantizable: bool| {
-            out.push(ExpectedTensor {
-                key,
-                shape,
-                quantizable,
-                optional: false,
-            });
-        };
-
-        // Pinned shared (7 tensors)
-        push("norm_out.linear_1.weight".into(), vec![lora_d, d], false);
-        push("norm_out.linear_2.weight".into(), vec![2 * d, lora_d], false);
-        push("patch_embed.proj.weight".into(), vec![d, patch_in], false);
-        push("proj_out.weight".into(), vec![patch_out, d], false);
-        push("time_embed.norm.weight".into(), vec![d], false);
-        push("time_embed.t_embedder.linear_1.weight".into(), vec![d, d], false);
-        push(
-            "time_embed.t_embedder.linear_2.weight".into(),
-            vec![3 * d, d],
-            false,
-        );
-
-        // Streamed transformer blocks (`num_layers` × 20 tensors = 560 canonical)
-        for i in 0..self.num_layers {
-            let p = format!("transformer_blocks.{i}");
-            push(format!("{p}.attn1.norm_k.weight"), vec![hd], false);
-            push(format!("{p}.attn1.norm_q.weight"), vec![hd], false);
-            push(format!("{p}.attn1.to_k.weight"), vec![d, d], true);
-            push(format!("{p}.attn1.to_out.0.weight"), vec![d, d], true);
-            push(format!("{p}.attn1.to_q.weight"), vec![d, d], true);
-            push(format!("{p}.attn1.to_v.weight"), vec![d, d], true);
-
-            push(format!("{p}.attn2.norm_k.weight"), vec![hd], false);
-            push(format!("{p}.attn2.norm_q.weight"), vec![hd], false);
-            push(format!("{p}.attn2.to_k.weight"), vec![d, td], true);
-            push(format!("{p}.attn2.to_out.0.weight"), vec![d, d], true);
-            push(format!("{p}.attn2.to_q.weight"), vec![d, d], true);
-            push(format!("{p}.attn2.to_v.weight"), vec![d, td], true);
-
-            push(format!("{p}.ff.net.0.proj.weight"), vec![ff, d], true);
-            push(format!("{p}.ff.net.2.weight"), vec![d, ff], true);
-
-            push(format!("{p}.norm1.linear_1.weight"), vec![lora_d, d], false);
-            push(format!("{p}.norm1.linear_2.weight"), vec![3 * d, lora_d], false);
-            push(format!("{p}.norm2.linear_1.weight"), vec![lora_d, d], false);
-            push(format!("{p}.norm2.linear_2.weight"), vec![3 * d, lora_d], false);
-            push(format!("{p}.norm3.linear_1.weight"), vec![lora_d, d], false);
-            push(format!("{p}.norm3.linear_2.weight"), vec![3 * d, lora_d], false);
-        }
-
-        out
+        crate::model::derive_cosmos_manifest_from_author_forward(self)
+            .expect("valid AnimaConfig author manifest")
+            .0
     }
 
-    /// Partition tensors into `pinned_shared` (`7` tensors) + `transformer_blocks.{0..num_layers}` (`20` tensors each).
+    /// Partition tensors into `pinned_shared` (`7` tensors) + `transformer_blocks.{0..num_layers}`
+    /// (`20` tensors each), derived directly from ONE recording of `cosmos_dit_forward`.
     pub fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        let mut groups = Vec::with_capacity(1 + self.num_layers);
-        groups.push(BlockGroupSpec {
-            name: "pinned_shared".into(),
-            kind: BlockGroupKind::PinnedShared,
-            tensor_keys: vec![
-                "norm_out.linear_1.weight".into(),
-                "norm_out.linear_2.weight".into(),
-                "patch_embed.proj.weight".into(),
-                "proj_out.weight".into(),
-                "time_embed.norm.weight".into(),
-                "time_embed.t_embedder.linear_1.weight".into(),
-                "time_embed.t_embedder.linear_2.weight".into(),
-            ],
-            stage_only: false,
-        });
-        for i in 0..self.num_layers {
-            let p = format!("transformer_blocks.{i}");
-            groups.push(BlockGroupSpec {
-                name: p.clone(),
-                kind: BlockGroupKind::StreamedBlock,
-                tensor_keys: vec![
-                    format!("{p}.attn1.norm_k.weight"),
-                    format!("{p}.attn1.norm_q.weight"),
-                    format!("{p}.attn1.to_k.weight"),
-                    format!("{p}.attn1.to_out.0.weight"),
-                    format!("{p}.attn1.to_q.weight"),
-                    format!("{p}.attn1.to_v.weight"),
-                    format!("{p}.attn2.norm_k.weight"),
-                    format!("{p}.attn2.norm_q.weight"),
-                    format!("{p}.attn2.to_k.weight"),
-                    format!("{p}.attn2.to_out.0.weight"),
-                    format!("{p}.attn2.to_q.weight"),
-                    format!("{p}.attn2.to_v.weight"),
-                    format!("{p}.ff.net.0.proj.weight"),
-                    format!("{p}.ff.net.2.weight"),
-                    format!("{p}.norm1.linear_1.weight"),
-                    format!("{p}.norm1.linear_2.weight"),
-                    format!("{p}.norm2.linear_1.weight"),
-                    format!("{p}.norm2.linear_2.weight"),
-                    format!("{p}.norm3.linear_1.weight"),
-                    format!("{p}.norm3.linear_2.weight"),
-                ],
-                stage_only: false,
-            });
-        }
-        groups
+        crate::model::derive_cosmos_manifest_from_author_forward(self)
+            .expect("valid AnimaConfig author manifest")
+            .1
     }
 }
 
@@ -662,69 +564,11 @@ impl AnimaTextConditionerConfig {
         Ok(cfg)
     }
 
-    /// Exact bijective expected tensor manifest for `AnimaTextConditioner` (`118` canonical tensors).
+    /// Exact bijective expected tensor manifest for `AnimaTextConditioner` (`118` canonical
+    /// tensors), derived directly from ONE recording of `anima_conditioner_forward`.
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        let sd = self.source_dim as u64;
-        let td = self.target_dim as u64;
-        let md = self.model_dim as u64;
-        let hd = self.head_dim() as u64;
-        let mlp_h = self.mlp_hidden_dim() as u64;
-        let vocab = self.target_vocab_size as u64;
-
-        let mut out = Vec::with_capacity(4 + self.num_layers * 19);
-        let mut push = |key: String, shape: Vec<u64>| {
-            out.push(ExpectedTensor {
-                key,
-                shape,
-                quantizable: false,
-                optional: false,
-            });
-        };
-
-        push("embed.weight".into(), vec![vocab, td]);
-        if self.model_dim != self.target_dim {
-            push("in_proj.weight".into(), vec![md, td]);
-            push("in_proj.bias".into(), vec![md]);
-        }
-        for i in 0..self.num_layers {
-            let p = format!("blocks.{i}");
-            if self.use_self_attention {
-                push(format!("{p}.norm_self_attn.weight"), vec![md]);
-                if self.use_layer_norm {
-                    push(format!("{p}.norm_self_attn.bias"), vec![md]);
-                }
-                push(format!("{p}.self_attn.k_norm.weight"), vec![hd]);
-                push(format!("{p}.self_attn.k_proj.weight"), vec![md, md]);
-                push(format!("{p}.self_attn.o_proj.weight"), vec![md, md]);
-                push(format!("{p}.self_attn.q_norm.weight"), vec![hd]);
-                push(format!("{p}.self_attn.q_proj.weight"), vec![md, md]);
-                push(format!("{p}.self_attn.v_proj.weight"), vec![md, md]);
-            }
-            push(format!("{p}.norm_cross_attn.weight"), vec![md]);
-            if self.use_layer_norm {
-                push(format!("{p}.norm_cross_attn.bias"), vec![md]);
-            }
-            push(format!("{p}.cross_attn.k_norm.weight"), vec![hd]);
-            push(format!("{p}.cross_attn.k_proj.weight"), vec![md, sd]);
-            push(format!("{p}.cross_attn.o_proj.weight"), vec![md, md]);
-            push(format!("{p}.cross_attn.q_norm.weight"), vec![hd]);
-            push(format!("{p}.cross_attn.q_proj.weight"), vec![md, md]);
-            push(format!("{p}.cross_attn.v_proj.weight"), vec![md, sd]);
-
-            push(format!("{p}.norm_mlp.weight"), vec![md]);
-            if self.use_layer_norm {
-                push(format!("{p}.norm_mlp.bias"), vec![md]);
-            }
-            push(format!("{p}.mlp.0.bias"), vec![mlp_h]);
-            push(format!("{p}.mlp.0.weight"), vec![mlp_h, md]);
-            push(format!("{p}.mlp.2.bias"), vec![md]);
-            push(format!("{p}.mlp.2.weight"), vec![md, mlp_h]);
-        }
-        push("norm.weight".into(), vec![td]);
-        push("out_proj.bias".into(), vec![td]);
-        push("out_proj.weight".into(), vec![td, md]);
-
-        out
+        crate::conditioner::derive_conditioner_manifest_from_author_forward(self)
+            .expect("valid AnimaTextConditionerConfig author manifest")
     }
 }
 
