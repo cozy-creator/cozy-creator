@@ -982,11 +982,11 @@ pub fn moe_route_topk_device(
         )));
     }
 
-    let num_tokens = hidden_states.numel() / hidden_dim;
     ctx.note_op_writes_untracked("moe_route_topk_device");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
+        let num_tokens = hidden_states.numel() / hidden_dim;
         return cuda_route_topk_device_inner(
             ctx,
             "moe_route_topk_device",

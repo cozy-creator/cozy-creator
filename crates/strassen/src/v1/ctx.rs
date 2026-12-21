@@ -1406,7 +1406,6 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
-        self.observe_verifier_persistent(expected_bytes as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             expected_bytes,
@@ -1432,7 +1431,6 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(data)?;
-        self.observe_verifier_persistent(expected_bytes as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             expected_bytes,
@@ -1474,7 +1472,6 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
-        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),
@@ -1504,7 +1501,6 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
-        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),
@@ -1535,7 +1531,6 @@ impl StepCtx {
         self.record_host_transfer();
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.upload_persistent_bytes(&bytes)?;
-        self.observe_verifier_persistent(bytes.len() as u64);
         let handle = Arc::new(PersistentHandle::with_backing(
             id,
             bytes.len(),

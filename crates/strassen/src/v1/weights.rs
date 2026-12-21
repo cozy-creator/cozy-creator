@@ -15,7 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tensorfs::format::{Body, Dtype as CozyDtype, Header, TableEntry};
+use tensorfs::format::{Body, Header, TableEntry};
+#[cfg(test)]
+use tensorfs::format::Dtype as CozyDtype;
 use tensorfs::store::Checkpoint;
 use tensorfs::Selection;
 
@@ -4783,9 +4785,9 @@ impl<E> ExpertBank<E> {
                 .saturating_add(stats.persistent_mapped_bytes as u64);
             return Ok((live_headroom.min(ctx_budget.saturating_sub(non_evictable)), (stats.usable_capacity_bytes as u64).min(ctx_budget)));
         }
-        let committed = self.pinned_shared_bytes
-            .saturating_add(ctx.engine().ephemeral_vram_bytes())
-            .saturating_add(ctx.engine().observed_engine_persistent_bytes());
+        let committed = self
+            .pinned_shared_bytes
+            .saturating_add(ctx.engine().ephemeral_vram_bytes());
         Ok((ctx_budget.saturating_sub(committed), ctx_budget))
     }
 

@@ -7,7 +7,7 @@
 #![forbid(unsafe_code)]
 
 use crate::v1::ctx::StepCtx;
-use crate::v1::tensor::{DType, DimVec, Layout, StorageRef, Tensor, normalize_axis};
+use crate::v1::tensor::{DType, Layout, StorageRef, Tensor, normalize_axis};
 use crate::{Error, Result};
 #[cfg(feature = "metal")]
 use crate::metal_ffi::{MetalBufSlice, MetalDType};
@@ -3566,6 +3566,7 @@ pub fn nchw_to_rgb8_neg1_pos1_cuda_if_supported(
             return Ok(Some(out));
         }
     }
+    let _ = ctx;
     Ok(None)
 }
 

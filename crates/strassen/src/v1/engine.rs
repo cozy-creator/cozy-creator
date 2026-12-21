@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dist::UlyssesPlan;
+use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
 use crate::kernels::{QuantLane, SmArch};
 #[cfg(any(feature = "cuda", test))]
 use crate::models::BlockGroupKind;
