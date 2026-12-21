@@ -1803,7 +1803,7 @@ impl ModelPlugin for QwenImage2Plugin {
             }
             "generate_turbo" => {
                 let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized_payload, "generate_turbo", "steps", &["num_inference_steps"],
+                    &mut normalized_payload, "generate_turbo", "steps", &[],
                 )?;
                 let inputs = GenerateTurboInput::from_wire_value(normalized_payload)?;
                 consume_generate_turbo_inputs(inputs, steps, explicit_mp_present)?

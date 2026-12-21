@@ -1680,7 +1680,7 @@ mod tests {
             .is_err()
         );
         for retired in [
-            json!({ "prompt": "misty harbor", "guidance_scale": 3.5 }),
+            json!({ "prompt": "misty harbor", "guidance": 3.5 }),
             json!({ "prompt": "misty harbor", "negative_prompt": "blurry" }),
         ] {
             assert!(MinimaxH3Inputs::from_wire_value(retired.clone()).is_err());
@@ -1707,7 +1707,7 @@ mod tests {
         }
         let wire_fields = wire_fields_for_h3_entrypoint("generate").unwrap();
         for forbidden in [
-            "guidance_scale",
+            "guidance",
             "negative_prompt",
             "instructions",
             "summary",

@@ -1783,7 +1783,7 @@ impl ModelPlugin for MossImagePlugin {
                 .resolve(&format!("control[{i}].image"), MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         let first_ref_dims = (!req.is_control())
             .then(|| req.references.first().and_then(|r| probe_staged_image_dims(&r.media)))
@@ -1829,7 +1829,7 @@ impl ModelPlugin for MossImagePlugin {
             )?;
         }
         if let Some(ref mut init) = req.init_image {
-            init.resolve("init_image", MediaKind::Image, ctx.staged_inputs())?;
+            init.resolve("image", MediaKind::Image, ctx.staged_inputs())?;
         }
         self.execute_normalized(ctx, req)
     }

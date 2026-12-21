@@ -15,9 +15,9 @@ pub struct GenerateTurboInput {
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }
@@ -32,9 +32,9 @@ pub struct GenerateInput {
     pub aspect_ratio: Option<AspectRatio>,
     #[cozy(gt = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub megapixels: Option<f64>,
-    #[cozy(ge = 1, alias = "num_inference_steps", type_json = "{\"union\":[\"int\",\"null\"]}")]
+    #[cozy(ge = 1, type_json = "{\"union\":[\"int\",\"null\"]}")]
     pub steps: Option<i64>,
-    #[cozy(ge = 0.0, alias = "guidance_scale", type_json = "{\"union\":[\"float\",\"null\"]}")]
+    #[cozy(ge = 0.0, type_json = "{\"union\":[\"float\",\"null\"]}")]
     pub guidance: Option<f64>,
     pub seed: Option<u64>,
 }

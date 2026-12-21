@@ -751,7 +751,7 @@ impl NormalizedKrea2Request {
             && self.control_mode != Krea2ControlMode::Builtin(Krea2BuiltinAdapter::Inpaint)
         {
             return Err(ModelError::InvalidInput(
-                "Krea 2 `mask_image` is only supported with `control_mode = inpaint`".into(),
+                "Krea 2 `mask` is only supported with `control_mode = inpaint`".into(),
             ));
         }
         match self.control_mode {
@@ -807,7 +807,7 @@ impl NormalizedKrea2Request {
             mask.resolve("mask", MediaKind::Image, staged)?;
         }
         if let Some(ref mut init) = self.init_image {
-            init.resolve("init_image", MediaKind::Image, staged)?;
+            init.resolve("image", MediaKind::Image, staged)?;
         }
         for (i, r) in self.references.iter_mut().enumerate() {
             r.resolve(&format!("references[{i}]"), MediaKind::Image, staged)?;
