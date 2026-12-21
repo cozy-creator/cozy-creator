@@ -1,9 +1,10 @@
 //! Built-in model specification for `_/ltx-2.5`.
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
-use serde_json::Value;
+#[path = "../../../../recipes/quantization/ltx_2_5.rs"]
+mod conversion;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "LTX-2.5 Distilled, in two stages: a scene and its synchronized sound, then x2 spatial refinement. A pickup instead continues its take on one canvas: the take's last 25 frames and their sound held, what follows made.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -147,24 +148,6 @@ const RETAKE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "q8_0",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
         .with_slots(GENERATE_SLOTS)
@@ -173,13 +156,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("video")
         .with_tool("LTX-2.5", "video")
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"}]}"),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
     entrypoint_spec::<RetakeInput>(OutputKind::Video)
         .with_slots(RETAKE_SLOTS)
         .with_module("ltx_2_5")
@@ -230,93 +207,6 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
                 ..PromptDialectSpec::DEFAULTS
             },
         ],
-    },
-];
-
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "enhancer_q8_0",
-        lane: "q8_0",
-        module: "ltx_2_5.quantize",
-        export: "ENHANCER_Q8_0",
-        fingerprint: "sha256:35fb0517e3db7fa38de1e38ddfb303e2138e3763902e0b2edd40b32d0eb01893",
-        calibrate: None,
-        model_class: "VisionLM",
-        component_use: &[
-            ("ask", &["model"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "ggml.q8_0",
-            components: &["model"],
-            include: &["model.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "model.model.language_model.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        module: "ltx_2_5.quantize",
-        export: "FP8",
-        fingerprint: "sha256:05dc1f5134875ecd9283906014d83eec5b26e823a2cb8979863990c2f06b43b6",
-        calibrate: None,
-        model_class: "Ltx25",
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder", "connectors"],
-            include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        module: "ltx_2_5.quantize",
-        export: "INT8",
-        fingerprint: "sha256:a4ee5db8f86ee308f3c663d88b52a7d033660293764b6e369a0ea877bb4d0b63",
-        calibrate: None,
-        model_class: "Ltx25",
-        component_use: &[
-            ("canvas", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("decode_audio", &["audio_vae", "vocoder"]),
-            ("decode_video", &["vae"]),
-            ("denoise", &["audio_vae", "connectors", "transformer", "vae"]),
-            ("encode", &["text_encoder"]),
-            ("encode_audio", &["audio_vae"]),
-            ("encode_video", &["vae"]),
-            ("upscale", &["latent_upsampler", "vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder", "connectors"],
-            include: &["transformer.transformer_blocks.*.to_[qkv].weight", "transformer.transformer_blocks.*.to_out.0.weight", "transformer.transformer_blocks.*ff.net.0.proj.weight", "transformer.transformer_blocks.*ff.net.2.weight", "text_encoder.model.language_model.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.model.language_model.layers.*.mlp.*_proj.weight", "connectors.*_connector.transformer_blocks.*.to_[qkv].weight", "connectors.*_connector.transformer_blocks.*.to_out.0.weight", "connectors.*_connector.transformer_blocks.*.ff.net.*.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
     },
 ];
 
@@ -441,6 +331,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };
