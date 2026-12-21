@@ -54,7 +54,7 @@ use crate::config::{
 use crate::pipeline::{
     HUNYUAN_HIRES_DISTIL_STEPS, HUNYUAN_HIRES_INSTRUCT_STEPS, HUNYUAN_HIRES_THRESHOLD_MP,
     HUNYUAN_MAX_MEGAPIXELS, HUNYUAN_MIN_MEGAPIXELS, HunyuanGenerateOptions, HunyuanImage3Pipeline,
-    HunyuanNoiseSource, HunyuanParityTaps, HunyuanPictureInput, extract_recaption,
+    HunyuanParityTaps, HunyuanPictureInput, extract_recaption,
 };
 
 static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -584,28 +584,12 @@ impl ModelSession for HunyuanImage3Session {
 // ============================================================================
 
 /// Strassen v1 [`ModelPlugin`] implementation for `_/hunyuan-image-3`.
-#[derive(Debug, Clone)]
-pub struct HunyuanImage3Plugin {
-    noise_source: HunyuanNoiseSource,
-}
-
-impl Default for HunyuanImage3Plugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct HunyuanImage3Plugin;
 
 impl HunyuanImage3Plugin {
     pub fn new() -> Self {
-        Self {
-            noise_source: HunyuanNoiseSource::SplitMix64Legacy,
-        }
-    }
-
-    /// Select initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity mode).
-    pub fn with_noise_source(mut self, source: HunyuanNoiseSource) -> Self {
-        self.noise_source = source;
-        self
+        Self
     }
 
     fn execute_normalized(
@@ -679,7 +663,6 @@ impl HunyuanImage3Plugin {
         }
 
         let yield_gate = ctx.yield_gate().cloned();
-        let noise_source = self.noise_source;
 
         if req.think_only {
             ctx.set_stage("thinking");
@@ -693,7 +676,6 @@ impl HunyuanImage3Plugin {
                         ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
                     })?;
                 sess.pipeline.set_yield_gate(yield_gate);
-                sess.pipeline.set_noise_source(noise_source);
 
                 let refs = sess
                     .pipeline
@@ -818,7 +800,6 @@ impl HunyuanImage3Plugin {
                     ModelError::Execution("RunCtx session is not a HunyuanImage3Session".into())
                 })?;
             sess.pipeline.set_yield_gate(yield_gate);
-            sess.pipeline.set_noise_source(noise_source);
             let sink_cell = std::cell::RefCell::new(sink);
             sess.pipeline.generate_image_with_taps(
                 &step_ctx,
@@ -1322,14 +1303,11 @@ mod tests {
     }
 
     #[test]
-    fn tap_recorder_captures_hunyuan_taps_and_noise_source_parity() {
+    fn tap_recorder_captures_hunyuan_taps() {
         let mut rec = TapRecorder::enabled();
         rec.record_f32("v.step0", Some(0), vec![1, 8, 4, 4], &[0.5_f32; 128]);
         rec.record_f32("latent.final", None, vec![1, 8, 4, 4], &[1.0_f32; 128]);
         assert!(rec.samples().iter().any(|s| s.name == "v.step0"));
         assert!(rec.samples().iter().any(|s| s.name == "latent.final"));
-
-        let plugin = HunyuanImage3Plugin::new().with_noise_source(HunyuanNoiseSource::TorchCpu);
-        assert_eq!(plugin.noise_source, HunyuanNoiseSource::TorchCpu);
     }
 }

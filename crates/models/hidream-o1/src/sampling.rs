@@ -6,8 +6,9 @@
 //!   with clipped re-noising (`s_noise = 7.5`, `clip = 2.5`) sharing the initial noise RNG stream.
 //! - [`DevEulerSampler`]: Diffusers' `FlowMatchEulerDiscreteScheduler` on [`DEV_TIMESTEPS`]
 //!   (used for 1-reference Dev edits).
-//! - [`HiDreamRng`]: deterministic Box-Muller Gaussian stream seeded at `seed + 1`.
+//! - [`noise_stream`]: one `torch_cpu(seed + 1)` stream for the initial noise and Flash steps.
 
+use strassen::noise::Noise;
 use strassen::{Error, Result};
 
 use crate::config::{HIDREAM_O1_DEV_FLASH_CLIP, HIDREAM_O1_DEV_FLASH_NOISE_SCALE, HIDREAM_O1_NOISE_SCALE};
@@ -69,53 +70,10 @@ impl HiDreamSamplerRecipe {
     }
 }
 
-/// Deterministic stateful Gaussian RNG stream seeded at `seed + 1` (upstream convention:
-/// one continuous stream supplies the initial noise and every subsequent `Flash` step).
-#[derive(Debug, Clone)]
-pub struct HiDreamRng {
-    state: u64,
-}
-
-impl HiDreamRng {
-    /// Initialize stream from user `seed` (applies upstream's `seed + 1` offset).
-    pub fn from_seed(seed: u64) -> Self {
-        let mut s = seed.wrapping_add(1);
-        if s == 0 {
-            s = 0x9E37_79B9_7F4A_7C15;
-        }
-        Self { state: s }
-    }
-
-    #[inline]
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
-    #[inline]
-    fn next_unit_f64(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
-    }
-
-    /// Draw `len` standard normal (`N(0, 1)`) floats in `f32`.
-    pub fn randn_f32(&mut self, len: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let u1 = self.next_unit_f64().clamp(1e-15, 1.0 - 1e-15);
-            let u2 = self.next_unit_f64();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = std::f64::consts::TAU * u2;
-            out.push((r * theta.cos()) as f32);
-            if out.len() < len {
-                out.push((r * theta.sin()) as f32);
-            }
-        }
-        out
-    }
+/// The request's noise stream, PyTorch's CPU generator seeded at `seed + 1`. It draws the
+/// initial noise, then each `Flash` step's noise.
+pub fn noise_stream(seed: u64) -> Noise {
+    Noise::torch_cpu(seed.wrapping_add(1))
 }
 
 /// Exact Wan / HiDream-O1 double-shifted UniPC `(timesteps, sigmas)` schedule
@@ -228,7 +186,7 @@ impl FlashSampler {
         i: usize,
         flow: &[f32],
         sample: &[f32],
-        rng: &mut HiDreamRng,
+        rng: &mut Noise,
     ) -> Result<Vec<f32>> {
         if flow.len() != sample.len() {
             return Err(Error::Config(format!(
@@ -475,7 +433,7 @@ impl HiDreamSampler {
         i: usize,
         flow: &[f32],
         sample: &[f32],
-        rng: &mut HiDreamRng,
+        rng: &mut Noise,
     ) -> Result<Vec<f32>> {
         match self {
             Self::UniPc(s) => s.step(i, flow, sample),

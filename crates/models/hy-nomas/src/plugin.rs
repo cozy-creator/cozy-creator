@@ -51,8 +51,8 @@ use crate::dcae_v::{DcaeV, DcaeVConfig};
 use crate::dit::HyNomasDiT;
 use crate::kv_cache::KvStorageDtype;
 use crate::pipeline::{
-    HyNomasCallback, HyNomasConditioning, HyNomasNoiseSource, HyNomasParityTaps, HyNomasPipeline,
-    HyNomasSession, HyNomasTurnParams, HyNomasVideoDecoder, encode_rgb_frames_to_mp4,
+    HyNomasCallback, HyNomasConditioning, HyNomasParityTaps, HyNomasPipeline, HyNomasSession,
+    HyNomasTurnParams, HyNomasVideoDecoder, encode_rgb_frames_to_mp4,
 };
 use crate::pixelumm::{PixelUmmConfig, PixelUmmDecoder};
 
@@ -573,28 +573,12 @@ impl HyNomasCallback for PluginCallback<'_> {
 }
 
 /// Strassen v1 [`ModelPlugin`] implementation for `_/hy-nomas`.
-#[derive(Debug, Clone)]
-pub struct HyNomasPlugin {
-    noise_source: HyNomasNoiseSource,
-}
-
-impl Default for HyNomasPlugin {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct HyNomasPlugin;
 
 impl HyNomasPlugin {
     pub fn new() -> Self {
-        Self {
-            noise_source: HyNomasNoiseSource::SplitMix64Legacy,
-        }
-    }
-
-    /// Select initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity).
-    pub fn with_noise_source(mut self, source: HyNomasNoiseSource) -> Self {
-        self.noise_source = source;
-        self
+        Self
     }
 
     fn execute_normalized(
@@ -614,13 +598,11 @@ impl HyNomasPlugin {
         let profile = ctx.profile();
         let attn_backend = ctx.attention_backend();
         let ctx_loras = Arc::clone(ctx.loras());
-        let noise_source = self.noise_source;
 
         let (text_embed_dim, mut session, lora_epoch, instance_id, attn_policy_hash) = {
             let sess = ctx.session_as_mut::<HyNomasPluginSession>()?;
             sess.ensure_decoder(req.decoder, &weights)?;
             sess.pipeline.kv_storage = req.kv_storage;
-            sess.pipeline.set_noise_source(noise_source);
 
             let resolved_lane = quant_policy.resolve_lane("", sess.dit_lane, engine.arch());
             let mut attn_policy = AttentionPolicy::from_table_for_lane(

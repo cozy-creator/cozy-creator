@@ -548,7 +548,7 @@ impl ConditionalSliceVocabProcessor {
     }
 }
 
-/// Deterministic SplitMix64 PRNG for seeded Box-Muller Gaussian latents and multinomial token draws.
+/// Deterministic SplitMix64 PRNG for seeded multinomial token draws.
 #[derive(Debug, Clone)]
 pub struct SeededRng {
     state: u64,
@@ -573,22 +573,6 @@ impl SeededRng {
     pub fn next_f64(&mut self) -> f64 {
         let u = (self.next_u64() >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
         u.clamp(1e-12, 1.0 - 1e-12)
-    }
-
-    /// Standard normal `N(0, 1)` vector via Box-Muller transform.
-    pub fn randn_f32(&mut self, len: usize) -> Vec<f32> {
-        let mut out = Vec::with_capacity(len);
-        while out.len() < len {
-            let u1 = self.next_f64();
-            let u2 = self.next_f64();
-            let r = (-2.0 * u1.ln()).sqrt();
-            let theta = 2.0 * std::f64::consts::PI * u2;
-            out.push((r * theta.cos()) as f32);
-            if out.len() < len {
-                out.push((r * theta.sin()) as f32);
-            }
-        }
-        out
     }
 }
 
@@ -996,16 +980,6 @@ fn persist_tensor(ctx: &StepCtx, src: &Tensor) -> Result<Tensor> {
     Ok(dst)
 }
 
-/// Initial latent noise PRNG source for Hunyuan-Image-3 (`cr-402` / `cr-420`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HunyuanNoiseSource {
-    /// Existing SplitMix64 + Box-Muller [`SeededRng`] (default, preserving exact legacy parity).
-    #[default]
-    SplitMix64Legacy,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
-    TorchCpu,
-}
-
 /// Optional parity-oracle tap snapshots captured during [`HunyuanImage3Pipeline::paint_with_hires_taps`].
 #[derive(Debug, Clone, Default)]
 pub struct HunyuanParityTaps {
@@ -1031,7 +1005,6 @@ pub struct HunyuanImage3Pipeline {
     pub special_tokens: Option<HunyuanSpecialTokens>,
     loras: Option<Arc<LoraSet>>,
     yield_gate: Option<Arc<StepYieldGate>>,
-    noise_source: HunyuanNoiseSource,
     variant_name: String,
     engine: Option<Arc<Engine>>,
 }
@@ -1064,7 +1037,6 @@ impl HunyuanImage3Pipeline {
             special_tokens: None,
             loras: None,
             yield_gate: None,
-            noise_source: HunyuanNoiseSource::SplitMix64Legacy,
             variant_name,
             engine: None,
         })
@@ -1128,18 +1100,6 @@ impl HunyuanImage3Pipeline {
         self.yield_gate.as_ref()
     }
 
-    /// Select the initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity).
-    pub fn set_noise_source(&mut self, source: HunyuanNoiseSource) {
-        self.noise_source = source;
-    }
-
-    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
-        match self.noise_source {
-            HunyuanNoiseSource::SplitMix64Legacy => SeededRng::new(seed).randn_f32(len),
-            HunyuanNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
-        }
-    }
-
     /// Cooperative Tier 2 step-boundary yield point (`xs-262`). Every `HunyuanImage3Transformer`
     /// `PinnedModule` and `ExpertBank` per-expert region is unpinned between steps, so
     /// `sync_compute` + `reclaim_own_vmm_weights` reclaims all unpinned MoE weight slabs cleanly
@@ -1187,7 +1147,7 @@ impl HunyuanImage3Pipeline {
         if pictures.is_empty() {
             return Ok(Vec::new());
         }
-        let mut rng = SeededRng::new(seed);
+        let mut noise = Noise::torch_cpu(seed);
         let mut encoded = Vec::with_capacity(pictures.len());
         let (down_h, down_w) = self.config.vae_downsample_factor;
 
@@ -1225,7 +1185,7 @@ impl HunyuanImage3Pipeline {
                 ctx.scope(|s| {
                     let vae_in = s.from_host_f32_as_bf16(&resized, [1, 3, target_h, target_w])?;
                     let lat_noise_vals =
-                        rng.randn_f32(self.config.vae.latent_channels * lat_h * lat_w);
+                        noise.randn_f32(self.config.vae.latent_channels * lat_h * lat_w);
                     let lat_noise = s.from_host_f32_as_bf16(
                         &lat_noise_vals,
                         [1, self.config.vae.latent_channels, 1, lat_h, lat_w],
@@ -1733,7 +1693,7 @@ impl HunyuanImage3Pipeline {
         )?;
 
         // Initial Gaussian latents `[1, C, lat_h, lat_w]` in FP32 (matching PyTorch scheduler precision).
-        let init_noise = self.sample_latent_noise(seed, lat_c * lat_h * lat_w);
+        let init_noise = Noise::torch_cpu(seed).randn_f32(lat_c * lat_h * lat_w);
         let mut latents_f32 = ctx.from_host_f32(&init_noise, [1, lat_c, lat_h, lat_w])?;
 
         // Build base prefix embeddings once and persist so `wte` + ref scratch is freed before step 0!
@@ -2096,7 +2056,8 @@ impl HunyuanImage3Pipeline {
         )?;
 
         // Forward-noise upscaled latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
-        let eps_hi = self.sample_latent_noise(seed.wrapping_add(PASS2_SEED_SALT), lat_c * hi_lat_h * hi_lat_w);
+        let eps_hi = Noise::torch_cpu(seed.wrapping_add(PASS2_SEED_SALT))
+            .randn_f32(lat_c * hi_lat_h * hi_lat_w);
         let t0 = sched_hi.sigmas[0];
         let one_minus_t0 = 1.0 - t0;
         let z_init: Vec<f32> = z0_up_host
@@ -2469,7 +2430,8 @@ impl HunyuanImage3Pipeline {
         })?;
 
         // Forward-noise full 4 MP latent `z_{t_start} = (1 - t_start) * z_0_up + t_start * eps`.
-        let eps_hi = self.sample_latent_noise(seed.wrapping_add(PASS2_SEED_SALT), lat_c * hi_lat_h * hi_lat_w);
+        let eps_hi = Noise::torch_cpu(seed.wrapping_add(PASS2_SEED_SALT))
+            .randn_f32(lat_c * hi_lat_h * hi_lat_w);
         let t0 = sched_hi.sigmas[0];
         let one_minus_t0 = 1.0 - t0;
         let mut latents_host: Vec<f32> = z0_up_host

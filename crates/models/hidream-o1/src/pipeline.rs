@@ -17,7 +17,6 @@ use strassen::QuantLane;
 use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
 use strassen::nn::{RopeLayout, RopeTable, add_in_place, cat, copy_into};
-use strassen::noise::Noise;
 use strassen::tokenizer::Tokenizer;
 use strassen::tensor::{DType, Tensor};
 use strassen::weights::{PinnedModule, WeightLoader};
@@ -40,7 +39,7 @@ use crate::layout::{
     rgb_image_to_patch_rows,
 };
 use crate::model::HiDreamO1Weights;
-use crate::sampling::{HiDreamRng, HiDreamSampler, HiDreamSamplerRecipe};
+use crate::sampling::{HiDreamSampler, HiDreamSamplerRecipe, noise_stream};
 use crate::vision::{Qwen3VlVision, VisionOutputs, preprocess_condition_images};
 
 /// Request parameters for [`HiDreamO1Pipeline::generate`].
@@ -124,16 +123,6 @@ struct CachedPrefix {
 type LazyVisionLoader =
     Box<dyn Fn(&HiDreamO1Config) -> Result<PinnedModule<Qwen3VlVision>> + Send + Sync>;
 
-/// Initial pixel-space noise PRNG selection for HiDream-O1 (`cr-402` / `cr-420`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HiDreamNoiseSource {
-    /// Upstream `HiDreamRng(seed + 1)` PRNG (default, preserving exact legacy parity).
-    #[default]
-    HiDreamRngLegacy,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
-    TorchCpu,
-}
-
 /// Optional parity-oracle tap snapshots captured during [`HiDreamO1Pipeline::generate_with_taps`].
 #[derive(Debug, Clone, Default)]
 pub struct HiDreamParityTaps {
@@ -154,7 +143,6 @@ pub struct HiDreamO1Pipeline {
     scratch_bytes: usize,
     yield_gate: Option<Arc<StepYieldGate>>,
     cancel_token: Option<Arc<AtomicBool>>,
-    noise_source: HiDreamNoiseSource,
     instance_id: u64,
 }
 
@@ -177,7 +165,6 @@ impl HiDreamO1Pipeline {
             scratch_bytes: 64 * 1024 * 1024,
             yield_gate: None,
             cancel_token: None,
-            noise_source: HiDreamNoiseSource::HiDreamRngLegacy,
             instance_id: 0,
         }
     }
@@ -270,11 +257,6 @@ impl HiDreamO1Pipeline {
     /// Attach or clear a shared cancellation token polled during step-boundary yield pauses.
     pub fn set_cancel_token(&mut self, cancel: Option<Arc<AtomicBool>>) {
         self.cancel_token = cancel;
-    }
-
-    /// Select initial noise PRNG (`HiDreamRngLegacy` default vs `TorchCpu` parity).
-    pub fn set_noise_source(&mut self, source: HiDreamNoiseSource) {
-        self.noise_source = source;
     }
 
     /// Bind a session instance ID hashed into per-branch structural [`GraphKey`]s.
@@ -572,18 +554,14 @@ impl HiDreamO1Pipeline {
             None
         };
 
-        // 7. Initial noise (`seed + 1` legacy or `Noise::torch_cpu` parity, scaled by `recipe.noise_scale()`).
-        let mut rng = HiDreamRng::from_seed(params.seed);
+        // 7. Initial noise (scaled by `recipe.noise_scale()`); Flash steps continue this stream.
+        let mut rng = noise_stream(params.seed);
         let scale = recipe.noise_scale();
-        let raw_noise = match self.noise_source {
-            HiDreamNoiseSource::HiDreamRngLegacy => {
-                rng.randn_f32(3 * (height as usize) * (width as usize))
-            }
-            HiDreamNoiseSource::TorchCpu => {
-                Noise::torch_cpu(params.seed).randn_f32(3 * (height as usize) * (width as usize))
-            }
-        };
-        let init_chw: Vec<f32> = raw_noise.into_iter().map(|v| v * scale).collect();
+        let init_chw: Vec<f32> = rng
+            .randn_f32(3 * (height as usize) * (width as usize))
+            .into_iter()
+            .map(|v| v * scale)
+            .collect();
         let init_rows_f32 = chw_to_patch_rows(&init_chw, height as usize, width as usize, patch)?;
         // Upstream casts initial noise to BF16 before step 0 (`z = to_rows(noise[0].to(bf16))`).
         let mut z_bf16_bytes: Vec<u8> = init_rows_f32

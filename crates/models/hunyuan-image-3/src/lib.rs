@@ -48,8 +48,8 @@ pub use pipeline::{
     HUNYUAN_HIRES_INSTRUCT_T_START, HUNYUAN_HIRES_THRESHOLD_MP, HUNYUAN_HIRES_TILE_LATENT,
     HUNYUAN_HIRES_TILE_OVERLAP_LATENT, HUNYUAN_HIRES_TILED_HIFLOW_LAMBDA0, HUNYUAN_MAX_MEGAPIXELS,
     HUNYUAN_MIN_MEGAPIXELS, HUNYUAN_TILED_THRESHOLD_MP, HunyuanGenerateOptions,
-    HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanNoiseSource, HunyuanParityTaps,
-    HunyuanPictureInput, HunyuanSpecialTokens, SeededRng, SequenceMode, StageTransitionProcessor,
+    HunyuanGenerateOutput, HunyuanImage3Pipeline, HunyuanParityTaps, HunyuanPictureInput,
+    HunyuanSpecialTokens, SeededRng, SequenceMode, StageTransitionProcessor,
     UNIFIED_SYSTEM_PROMPT_EN, accumulate_tiled_velocity_f64, build_multimodal_sequence,
     compute_hires_canvas_size, extract_chw_tile, extract_recaption, sample_next_token,
 };

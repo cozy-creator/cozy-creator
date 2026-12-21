@@ -218,16 +218,6 @@ pub struct HyNomasTurnResult {
     pub decoder_kind: DecoderKind,
 }
 
-/// Initial latent noise PRNG selection for Hy-Nomas (`cr-402` / `cr-420`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum HyNomasNoiseSource {
-    /// Existing SplitMix64 + Box-Muller PRNG (default, preserving exact legacy parity).
-    #[default]
-    SplitMix64Legacy,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, `--parity` mode).
-    TorchCpu,
-}
-
 /// Optional parity-oracle tap snapshots captured during [`HyNomasPipeline::generate_turn_with_taps`].
 #[derive(Debug, Clone, Default)]
 pub struct HyNomasParityTaps {
@@ -248,7 +238,6 @@ pub struct HyNomasPipeline {
     pub attention_policy: AttentionPolicy,
     pub loras: Option<Arc<LoraSet>>,
     pub yield_gate: Option<Arc<StepYieldGate>>,
-    pub noise_source: HyNomasNoiseSource,
     pub graph: StepGraph,
 }
 
@@ -281,7 +270,6 @@ impl HyNomasPipeline {
             attention_policy: AttentionPolicy::default(),
             loras: None,
             yield_gate: None,
-            noise_source: HyNomasNoiseSource::SplitMix64Legacy,
             graph: StepGraph::with_slot_namespace(enable_graphs, HY_NOMAS_GRAPH_SLOT_NAMESPACE),
         }
     }
@@ -346,11 +334,6 @@ impl HyNomasPipeline {
         self.yield_gate.as_ref()
     }
 
-    /// Select initial latent noise PRNG (`SplitMix64Legacy` default vs `TorchCpu` parity).
-    pub fn set_noise_source(&mut self, source: HyNomasNoiseSource) {
-        self.noise_source = source;
-    }
-
     /// Replace the active video decoder backend on a warm pipeline without reloading the DiT.
     pub fn set_decoder(&mut self, decoder: HyNomasVideoDecoder) {
         self.decoder = decoder;
@@ -359,13 +342,6 @@ impl HyNomasPipeline {
     /// Replace or attach the optional `DC-AE-V` I2V reference encoder on a warm pipeline.
     pub fn set_dcae_encoder(&mut self, encoder: Option<DcaeVEncoder>) {
         self.dcae_encoder = encoder;
-    }
-
-    fn sample_latent_noise(&self, seed: u64, len: usize) -> Vec<f32> {
-        match self.noise_source {
-            HyNomasNoiseSource::SplitMix64Legacy => sample_gaussian_f32(seed, len),
-            HyNomasNoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(len),
-        }
     }
 
     /// Create a fresh multi-turn interactive session matching this pipeline's DiT & KV settings.
@@ -622,7 +598,7 @@ impl HyNomasPipeline {
 
         // 1. Sample deterministic initial Gaussian noise latents in FP32 and keep resident on device.
         let num_lat_elems = c_lat * t_lat * h_lat * w_lat;
-        let init_latents_f32 = self.sample_latent_noise(params.seed, num_lat_elems);
+        let init_latents_f32 = Noise::torch_cpu(params.seed).randn_f32(num_lat_elems);
         let mut latents_dev = ctx.from_host_f32(&init_latents_f32, lat_shape)?;
         let mut lat_in_buf = ctx.alloc_persistent(lat_shape, self.compute_dtype)?;
 
@@ -772,7 +748,7 @@ impl HyNomasPipeline {
     ) -> Result<()> {
         let sigma = self.dit.config.cache_noise_sigma;
         let t_cache = sigma * 1000.0;
-        let eps = sample_gaussian_f32(noise_seed, x0_f32.len());
+        let eps = Noise::torch_cpu(noise_seed).randn_f32(x0_f32.len());
         let x_cache_f32 = apply_cache_noise_f32(x0_f32, &eps, sigma)?;
         let x_cache_t = upload_5d(ctx, &x_cache_f32, lat_shape, self.compute_dtype)?;
         let global_frame_start = session.global_frame_counter();
@@ -880,32 +856,6 @@ fn align_packed_camera(packed: &[f32], packed_t: usize, target_t: usize) -> Vec<
         out[t * 64..(t + 1) * 64].copy_from_slice(&packed[src_t * 64..(src_t + 1) * 64]);
     }
     out
-}
-
-fn sample_gaussian_f32(seed: u64, len: usize) -> Vec<f32> {
-    let mut state = splitmix64(seed);
-    let mut out = Vec::with_capacity(len);
-    while out.len() < len {
-        state = splitmix64(state);
-        let u1 = (((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))).max(1e-12);
-        state = splitmix64(state);
-        let u2 = ((state >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = 2.0 * std::f64::consts::PI * u2;
-        out.push((r * theta.cos()) as f32);
-        if out.len() < len {
-            out.push((r * theta.sin()) as f32);
-        }
-    }
-    out
-}
-
-#[inline]
-fn splitmix64(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
 }
 
 fn upload_5d(ctx: &StepCtx, vals: &[f32], shape: [usize; 5], dtype: DType) -> Result<Tensor> {
