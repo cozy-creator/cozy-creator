@@ -1,8 +1,7 @@
 //! Alibaba PAI Fun Acc 4-Step PDD Turbo (`alibaba-pai/qwen-image-2.1-fun-acc@0.1.1`),
 //! Restore LoRA (`ausboss/restore@0.1.0`), and stacked `LoraSet` composition for Qwen-Image 2.1.
 //!
-//! Matches the authoritative Python `qwen-image-2` implementation (`turbo.py`, `adapter.py`,
-//! `model.py::SITES`, `_prepared.py::Transformer`):
+//! Contents:
 //! - **231 Canonical LoRA Sites (`qwen2_lora_sites`):** All 7 pinned linears (`img_in`,
 //!   `txt_in.in_layer`, `txt_in.out_layer`, `modulation.1`,
 //!   `time_text_embed.timestep_embedder.linear_1`,

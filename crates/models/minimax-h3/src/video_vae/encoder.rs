@@ -3,7 +3,7 @@
 //! and `orbit` / Regenerate-2K).
 //!
 //! Strictly `#![forbid(unsafe_code)]`, using only `strassen::v1::*` primitives.
-//! Tensor keys match `crates/tensorfs/families/minimax-h3.json` 100% bijectively.
+//! Tensor keys match `crates/tensorfs-tools/families/minimax-h3.json` 100% bijectively.
 
 use serde::{Deserialize, Serialize};
 use strassen::ctx::StepCtx;
@@ -43,7 +43,7 @@ pub struct H3VaeEncoderConfig {
 
 impl H3VaeEncoderConfig {
     /// Canonical 4-for-1 MiniMax-H3 video/image VAE encoder configuration
-    /// (118 tensors matching `crates/tensorfs/families/minimax-h3.json`).
+    /// (118 tensors matching `crates/tensorfs-tools/families/minimax-h3.json`).
     pub fn canonical() -> Self {
         Self {
             in_channels: 3,
@@ -425,7 +425,7 @@ pub struct H3VaeEncoder {
 impl H3VaeEncoder {
     /// Declare and load all encoder + `quant_conv` weights on `loader`.
     ///
-    /// Tensor keys match `crates/tensorfs/families/minimax-h3.json` (`encoder.*` + `quant_conv.*`).
+    /// Tensor keys match `crates/tensorfs-tools/families/minimax-h3.json` (`encoder.*` + `quant_conv.*`).
     pub fn load(config: H3VaeEncoderConfig, loader: &WeightLoader) -> Result<Self> {
         config.validate()?;
         let weights = loader.pinned_group("vae_encoder", |g| {

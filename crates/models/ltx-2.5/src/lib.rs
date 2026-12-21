@@ -1,7 +1,7 @@
 //! LTX-2.5 22B asymmetric dual-stream Audio+Video DiT (`LTX2VideoTransformer3DModel`) built
 //! cleanly on `strassen` v1.
 //!
-//! Architecture (`LTX-2.5 22B`, bijective with `crates/tensorfs/families/ltx-2-5.json`):
+//! Architecture (`LTX-2.5 22B`, bijective with `crates/tensorfs-tools/families/ltx-2-5.json`):
 //! - Video stream `4096` (`32 × 128`), Audio stream `2048` (`32 × 64`), bidirectional AV cross-modal
 //!   attention (`audio_to_video_attn`, `video_to_audio_attn`), per-head attention gating, per-frame
 //!   AdaLN modulation (`se-173`), and 3D/1D split-half fractional RoPE.

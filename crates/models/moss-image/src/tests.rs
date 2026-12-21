@@ -115,7 +115,7 @@ fn moss_json_463_tensor_manifest_exact_bijection() {
     let model = MossImageModel::production();
     let report = model
         .verify_moss_family_json(MOSS_FAMILY_JSON)
-        .expect("exact 463/463 bijection against crates/tensorfs/families/moss.json");
+        .expect("exact 463/463 bijection against crates/tensorfs-tools/families/moss.json");
     assert_eq!(report.expected_count, 463);
     assert_eq!(report.actual_count, 463);
     assert_eq!(report.pinned_count, 43);

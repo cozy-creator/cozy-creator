@@ -1,7 +1,7 @@
 //! LTX-2.5 170-tensor 3D Video VAE (`AutoencoderKLLTX2Video`) built cleanly on `strassen::v1`
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture (exact 170/170 bijection with `crates/tensorfs/families/ltx-2-5.json` and Diffusers
+//! Architecture (exact 170/170 bijection with `crates/tensorfs-tools/families/ltx-2-5.json` and Diffusers
 //! 0.43 `AutoencoderKLLTX2Video` + `packages/ltx-2.5/ltx_2_5/vae.py`):
 //! - **Latent statistics (`2` tensors):** `latents_mean [128]`, `latents_std [128]` for channelwise
 //!   normalize `(z - mean) / std` and denormalize `z * std + mean`.
@@ -409,7 +409,7 @@ pub struct Ltx25VideoVaeConfig {
 
 impl Ltx25VideoVaeConfig {
     /// Canonical LTX-2.5 170-tensor `AutoencoderKLLTX2Video` configuration (exact 170/170
-    /// bijection with `crates/tensorfs/families/ltx-2-5.json`).
+    /// bijection with `crates/tensorfs-tools/families/ltx-2-5.json`).
     pub fn ltx25() -> Self {
         Self {
             in_channels: 3,

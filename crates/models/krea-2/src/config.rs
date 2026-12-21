@@ -15,7 +15,7 @@ use tensorfs::format::Component;
 
 use crate::model::Krea2Transformer2DModel;
 
-/// Canonical tensor count of `Krea2Transformer2DModel` (`crates/tensorfs/families/krea-2.json`).
+/// Canonical tensor count of `Krea2Transformer2DModel` (`crates/tensorfs-tools/families/krea-2.json`).
 pub const KREA2_EXPECTED_TRANSFORMER_TENSORS: usize = 430;
 
 /// Canonical tensor count of the shared RGB 8× `AutoencoderKLQwenImage` VAE (`krea-2.json`).
@@ -628,7 +628,7 @@ pub fn krea2_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLane {
 }
 
 /// Verify an exact 1-to-1 bijection (keys AND shapes) between a [`DitArchitecture::expected_tensors`]
-/// manifest and a TensorFS family manifest (`crates/tensorfs/families/krea-2.json`).
+/// manifest and a TensorFS family manifest (`crates/tensorfs-tools/families/krea-2.json`).
 pub fn verify_manifest_bijection(
     expected: &[ExpectedTensor],
     family_keys: &[(String, Vec<u64>)],

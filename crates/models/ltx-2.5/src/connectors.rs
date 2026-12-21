@@ -1,7 +1,7 @@
 //! LTX-2.5 262-tensor text connector stack (`LTX2TextConnectors`: `video_connector` +
 //! `audio_connector`) built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture (bijective 262/262 with `crates/tensorfs/families/ltx-2-5.json` and Diffusers
+//! Architecture (bijective 262/262 with `crates/tensorfs-tools/families/ltx-2-5.json` and Diffusers
 //! `LTX2TextConnectors`):
 //! - Per-token, per-layer RMSNorm across `caption_channels` (`3840`) on the stacked 49-layer
 //!   Gemma 4 hidden states (`[B, L, 3840, 49]` / `[B, L, 188160]`), masking padded positions to
@@ -81,7 +81,7 @@ pub struct Ltx25ConnectorsConfig {
 
 impl Ltx25ConnectorsConfig {
     /// Canonical LTX-2.5 262-tensor `LTX2TextConnectors` configuration (bijective with
-    /// `crates/tensorfs/families/ltx-2-5.json` and `lightricks/ltx-2.5` `connectors/config.json`).
+    /// `crates/tensorfs-tools/families/ltx-2-5.json` and `lightricks/ltx-2.5` `connectors/config.json`).
     pub fn ltx25() -> Self {
         Self {
             caption_channels: LTX25_CONNECTORS_CAPTION_CHANNELS,

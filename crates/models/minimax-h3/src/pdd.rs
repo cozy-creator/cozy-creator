@@ -1,8 +1,7 @@
 //! `AdalnPruned` exact timestep/modality modulation tables and PDD-8 Turbo 8-step fast video
 //! overlay (`alibaba-pai/minimax-h3-turbo-lora@1.0.1`, `xs-238` Track B).
 //!
-//! Matches the authoritative Python `minimax-h3` implementation (`adaln_pruned.py`, `overlay.py`,
-//! `preparation/table_layout.py`, `preparation/turbo.py`):
+//! Contents:
 //! - **Exact `f32` hex-labeled `AdalnPruned` tables (`AdalnTableLayout` + `AdalnPrunedTables`):**
 //!   parses canonical IEEE-754 float32 hexadecimal labels from `config.adaln_tables` or
 //!   `config.cozy_h3.table_keys`, maps `(timestep_f32, token_tag)` directly to baked

@@ -8,7 +8,7 @@
 //!    extraction and pure-Rust CLIP image preprocessing ([`preprocess_clip_image_rgb_u8`]).
 //! 2. **Perceiver Resampler** ([`PerceiverResampler`], `dim=1280`, `depth=4`, `dim_head=64`,
 //!    `heads=20`, `num_queries=16`, `embed_dims=1280`, `output_dims=2048`, `ffn_ratio=4`) supporting
-//!    both TensorFS/Diffusers split-KV layout (`55` tensors, `crates/tensorfs/converters/ipadapter.sdxl.json`)
+//!    both TensorFS/Diffusers split-KV layout (`55` tensors, `crates/tensorfs-tools/converters/ipadapter.sdxl.json`)
 //!    and raw `h94` fused-`to_kv` layout (`51` tensors, `ip-adapter-plus_sdxl_vit-h.safetensors`),
 //!    multi-image token concatenation (`[1, N * 16, 2048]`), and CFG unconditional embedding packing.
 //! 3. **70-Site `to_k_ip` / `to_v_ip` Cross-Attention Steering** ([`IpAdapterAttnWeights`],
@@ -2385,7 +2385,7 @@ mod tests {
             .collect();
         assert_eq!(rust_ip_attn, raw_ip_adapter);
 
-        // 2. Exact bijection against `crates/tensorfs/converters/ipadapter.sdxl.json` (55 + 140 keys)!
+        // 2. Exact bijection against `crates/tensorfs-tools/converters/ipadapter.sdxl.json` (55 + 140 keys)!
         let conv_path = format!(
             "{}/../../tensorfs-tools/converters/ipadapter.sdxl.json",
             env!("CARGO_MANIFEST_DIR")

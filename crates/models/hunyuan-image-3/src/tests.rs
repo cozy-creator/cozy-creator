@@ -121,7 +121,7 @@ fn build_tiny_hunyuan_tokenizer(num_ratios: usize) -> Tokenizer {
 fn manifest_completeness_matches_5169_distil_and_5161_base_keys() {
     let family_json: serde_json::Value =
         serde_json::from_str(include_str!("../../../tensorfs-tools/families/hunyuan-image-3.json"))
-            .expect("parse crates/tensorfs/families/hunyuan-image-3.json");
+            .expect("parse crates/tensorfs-tools/families/hunyuan-image-3.json");
     let raw_keys = family_json["components"]["model"]["keys"]
         .as_array()
         .expect("model.keys array");

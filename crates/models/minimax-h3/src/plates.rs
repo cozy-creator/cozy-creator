@@ -1,8 +1,8 @@
 //! Video-Edit Plate LoRAs (all 5 modes), Orbit `orb360`, and MiniMax-H3
 //! LoRA / DoRA / LoKr / AdaLN-Curve remapping & stacking (`xs-238` Track B).
 //!
-//! Matches the authoritative Python `minimax-h3` (`h3.py`, `orbit/__init__.py`) and
-//! `crates/tensorfs/converters/h3.lora.json` / `crates/engine/src/adapter.rs`:
+//! Key remapping follows `crates/tensorfs-tools/converters/h3.lora.json` and
+//! `crates/engine/src/adapter.rs`:
 //! - All 5 Alissonerdx plate edit LoRAs (`character_swap`, `head_swap`, `style_transfer`,
 //!   `vfx_edit`, `motion_transfer`) targeting `transformer_ref` with ZERO extra input channels
 //!   (plate conditioning travels through `guide_rows` + `unprotect_guide()`, never Qwen3-VL)
@@ -600,7 +600,7 @@ pub enum H3AdapterRole {
 }
 
 /// Structural mapping from one source module path onto canonical MiniMax-H3 DiT target(s),
-/// matching `crates/tensorfs/converters/h3.lora.json`.
+/// matching `crates/tensorfs-tools/converters/h3.lora.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum H3ModuleMapping {
     /// Direct 1-to-1 linear target (no output row permutation).
@@ -818,7 +818,7 @@ pub fn parse_h3_adapter_key(raw_key: &str) -> Option<ParsedH3AdapterKey> {
 }
 
 /// Route `*.adaln_proj.linear` / `*.adaln_curve` curve-branch factors (`.curve_A.weight` /
-/// `.curve_B.weight` as defined in `crates/tensorfs/converters/h3.lora.json`) to
+/// `.curve_B.weight` as defined in `crates/tensorfs-tools/converters/h3.lora.json`) to
 /// `H3ModuleMapping::AdalnCurve { block_index }`.
 fn remap_h3_curve_path(raw_module: &str) -> Option<H3ModuleMapping> {
     let (stripped, _) = strip_h3_wrapper_prefixes(raw_module);

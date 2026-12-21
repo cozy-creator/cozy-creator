@@ -19,7 +19,7 @@ use crate::model::HiDreamO1Weights;
 /// Primary `cozytensors/1` component name for HiDream-O1.
 pub const HIDREAM_O1_COMPONENT_NAME: &str = "model";
 
-/// Upstream HuggingFace / TensorFS class name (`crates/tensorfs/families/hidream-o1.json`).
+/// Upstream HuggingFace / TensorFS class name (`crates/tensorfs-tools/families/hidream-o1.json`).
 pub const HIDREAM_O1_CLASS_NAME: &str = "Qwen3VLForConditionalGeneration";
 
 /// Canonical loaded tensor count (all `759` checkpoint keys minus unused `lm_head.weight`).

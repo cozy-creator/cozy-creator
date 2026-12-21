@@ -606,7 +606,7 @@ pub fn ideogram46_tensor_lane(checkpoint_lane: QuantLane, key: &str) -> QuantLan
 }
 
 /// Verify bijective tensor-key + shape equality between `model.expected_tensors()` and the
-/// canonical 529-tensor `"transformer"` definition in `crates/tensorfs/families/ideogram-4-6.json`.
+/// canonical 529-tensor `"transformer"` definition in `crates/tensorfs-tools/families/ideogram-4-6.json`.
 pub fn verify_manifest_bijection(
     model: &Ideogram46Model,
     family_json: &str,
@@ -623,7 +623,7 @@ pub fn verify_manifest_bijection(
 }
 
 /// Verify bijective tensor-key + shape equality between a fused `Ideogram46Model::dev_fused()`
-/// and the 461-tensor `"fused"` form in `crates/tensorfs/families/ideogram-4-6.json`.
+/// and the 461-tensor `"fused"` form in `crates/tensorfs-tools/families/ideogram-4-6.json`.
 pub fn verify_manifest_bijection_fused(
     model: &Ideogram46Model,
     family_json: &str,

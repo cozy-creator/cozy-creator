@@ -616,7 +616,7 @@ pub fn truncate_schedule_for_denoise(timesteps: &[f64], denoise: f64) -> strasse
 }
 
 /// Exact manifest bijection verification helper against a canonical key/shape map
-/// (e.g. `crates/tensorfs/families/flux-3-klein.json`).
+/// (e.g. `crates/tensorfs-tools/families/flux-3-klein.json`).
 pub fn verify_manifest_bijection(
     model: &Flux3KleinModel,
     canonical: &BTreeMap<String, Vec<u64>>,
@@ -629,7 +629,7 @@ pub fn verify_manifest_bijection(
     Ok(())
 }
 
-/// Parse `crates/tensorfs/families/flux-3-klein.json` transformer keys into a `(key -> shape)` map,
+/// Parse `crates/tensorfs-tools/families/flux-3-klein.json` transformer keys into a `(key -> shape)` map,
 /// optionally omitting `optional` keys (`target_timestep_embedder.*`) when `flow_map == false`.
 pub fn parse_family_manifest_json(
     family_json_str: &str,

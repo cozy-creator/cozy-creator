@@ -1,7 +1,7 @@
 //! LTX-2.5 72-tensor 2× Spatial Latent Upsampler (`LTX2LatentUpsamplerModel`) built cleanly on
 //! `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture (exact 72/72 bijection with `crates/tensorfs/families/ltx-2-5.json` and Diffusers
+//! Architecture (exact 72/72 bijection with `crates/tensorfs-tools/families/ltx-2-5.json` and Diffusers
 //! 0.43 `LTX2LatentUpsamplerModel` + `LTX2LatentUpsamplePipeline`):
 //! - `initial_conv [1024, 128, 3, 3, 3]` (symmetric `pad=1`) -> `initial_norm` (`GroupNorm(32)`)
 //!   -> `SiLU`.
@@ -49,7 +49,7 @@ pub struct Ltx25LatentUpsamplerConfig {
 
 impl Ltx25LatentUpsamplerConfig {
     /// Canonical LTX-2.5 72-tensor `LTX2LatentUpsamplerModel` configuration (exact 72/72
-    /// bijection with `crates/tensorfs/families/ltx-2-5.json`).
+    /// bijection with `crates/tensorfs-tools/families/ltx-2-5.json`).
     pub fn ltx25() -> Self {
         Self {
             in_channels: 128,

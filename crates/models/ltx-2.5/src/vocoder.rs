@@ -1,7 +1,7 @@
 //! LTX-2.5 1,227-tensor strict-FP32 BigVGAN + Bandwidth Extension Vocoder (`LTX2VocoderWithBWE`)
 //! built cleanly on `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture (exact 1,227/1,227 bijection with `crates/tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json`
+//! Architecture (exact 1,227/1,227 bijection with `crates/tensorfs-tools/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json`
 //! and Diffusers `LTX2Vocoder` + `LTX2VocoderWithBWE`):
 //! - **Strict FP32 throughout (`DType::F32` enforced loudly):** all 1,227 checkpoint tensors and
 //!   all intermediate activations execute in `F32` natively on CUDA (`conv1d_f32`,
@@ -1693,7 +1693,7 @@ mod tests {
             assert!(expected.contains_key(k), "unexpected extra vocoder key {k:?}");
         }
 
-        // Cross-check identical 1,227/1,227 bijection against `crates/tensorfs/families/ltx-2-5.json`.
+        // Cross-check identical 1,227/1,227 bijection against `crates/tensorfs-tools/families/ltx-2-5.json`.
         let family_json: serde_json::Value =
             serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");

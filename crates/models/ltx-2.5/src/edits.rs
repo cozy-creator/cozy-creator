@@ -2,8 +2,7 @@
 //! compositor, equal-power audio crossfader/splicer, and hardened `ffmpeg` packet-copy MP4 splicer
 //! for LTX-2.5 (`xs-238`).
 //!
-//! Mirrors `packages/ltx-2.5/ltx_2_5/edits.py` and the hardened subprocess/path patterns of
-//! `crates/models/minimax-h3/src/mux.rs` under `#![forbid(unsafe_code)]`:
+//! Mirrors `packages/ltx-2.5/ltx_2_5/edits.py` under `#![forbid(unsafe_code)]`:
 //! - Exact 24 fps / `8k + 1` canvas piece planning (`CANVAS = 481`, `CARRY = 25`, `CONTEXT = 36`,
 //!   `WIDEN = 12`, `FADE = 16`, `CROSSFADE_S = 0.04`, `NEAR = 19`, `FLASH = 4`).
 //! - Pure-Rust shot-change detector: 64px block-mean MAD (`>= max(0.08, 4 * median)`) AND

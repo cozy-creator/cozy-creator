@@ -1,7 +1,7 @@
 //! LTX-2.5 102-tensor 2D Causal Audio VAE (`AutoencoderKLLTX2Audio`) built cleanly on
 //! `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture (exact 102/102 bijection with `crates/tensorfs/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json`
+//! Architecture (exact 102/102 bijection with `crates/tensorfs-tools/vectors/ltx-2.5-headers/lightricks-ltx-2.5-0.1.0-bf16.inspect.json`
 //! and Diffusers `AutoencoderKLLTX2Audio`):
 //! - **Strict FP32 (`DType::F32`):** all 102 checkpoint tensors are stored and executed in `F32`
 //!   natively on both CPU and CUDA (2D causal convolutions map cleanly onto `strassen::v1::nn::Conv3d`
@@ -1863,7 +1863,7 @@ mod tests {
             assert!(expected.contains_key(k), "unexpected extra audio_vae key {k:?}");
         }
 
-        // Cross-check identical 102/102 bijection against `crates/tensorfs/families/ltx-2-5.json`.
+        // Cross-check identical 102/102 bijection against `crates/tensorfs-tools/families/ltx-2-5.json`.
         let family_json: serde_json::Value =
             serde_json::from_str(include_str!("../../../tensorfs-tools/families/ltx-2-5.json"))
                 .expect("valid ltx-2-5.json family spec");

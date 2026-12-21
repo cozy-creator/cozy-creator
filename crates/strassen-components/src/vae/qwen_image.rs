@@ -3,7 +3,7 @@
 //! encoder and exact row-strip tiled decoder on `strassen::v1` (`#![forbid(unsafe_code)]`).
 //!
 //! Architecture (`AutoencoderKLQwenImage21`, bijective 238/238 with
-//! `crates/tensorfs/families/qwen-image-2.json`):
+//! `crates/tensorfs-tools/families/qwen-image-2.json`):
 //! - **BF16/F32 mandatory (NEVER FP16):** Transparent RGBA decoder activations reach `~3.7e6`,
 //!   far exceeding FP16's `65504` max; [`validate_vae_dtype`] refuses `DType::Fp16` loudly.
 //! - **Encoder (`104` tensors):** 4-channel RGBA input `[-1, 1]` -> `encoder.conv_in [96, 4, 3, 3]`
