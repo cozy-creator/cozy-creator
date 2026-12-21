@@ -24,7 +24,8 @@ pub use net::{
 };
 pub use pipeline::{
     CfgMode, ChildHandle, ComputeHost, ComputeOutcome, DenoiseIntegrator, DenoiseSchedule,
-    DiffusionOutcome, DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec,
+    DiffusionOutcome, DiffusionRunConfig, ForwardValues, LocalComputeHost, OperationId,
+    RecordedForward, Request, RequestSpec,
     StepInput, Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice,
     run_diffusion_loop, run_tiled_2d,
 };

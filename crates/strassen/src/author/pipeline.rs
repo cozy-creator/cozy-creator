@@ -19,7 +19,7 @@ use crate::author::tiling::{
     normalize_accumulated_nchw_f32,
 };
 use crate::exec::executor::{
-    ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt,
+    ExecBackend, ExecError, ExecOutput, OomStepDownRunner, PlanInputs, StepDownReceipt,
 };
 use crate::exec::graph::{DType, GraphFingerprint, Layout, OpGraph, TensorDesc, ValId};
 use crate::exec::kernels::PlanError;
@@ -801,6 +801,81 @@ impl<O> Drop for ChildHandle<O> {
     }
 }
 
+/// A calculation recorded once on a particular request. Its inputs are
+/// supplied on each call. The borrow keeps the host and weight bindings fixed.
+pub struct RecordedForward<'a, H: ComputeHost> {
+    host: &'a mut H,
+    graph: OpGraph,
+    order: Arc<[ValId]>,
+}
+
+/// Results in the forward's declared order. Repeated values borrow the same storage.
+#[derive(Debug)]
+pub struct ForwardValues {
+    order: Arc<[ValId]>,
+    pub outcome: ComputeOutcome,
+}
+
+impl ForwardValues {
+    pub fn len(&self) -> usize {
+        self.order.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
+    pub fn get(&self, position: usize) -> Option<&[u8]> {
+        self.outcome.exec.outputs.get(self.order.get(position)?).map(Vec::as_slice)
+    }
+}
+
+struct InputSlices<'a, T> {
+    ids: &'a [ValId],
+    data: &'a [T],
+}
+
+impl<T: AsRef<[u8]>> PlanInputs for InputSlices<'_, T> {
+    fn input_bytes(&self, id: ValId) -> Option<&[u8]> {
+        // Net normally records inputs before nodes. Check the identity rather
+        // than treating a numeric value ID as an unconditional position.
+        let index = if self.ids.get(id.index()) == Some(&id) {
+            id.index()
+        } else {
+            self.ids.iter().position(|&key| key == id)?
+        };
+        self.data.get(index).map(AsRef::as_ref)
+    }
+}
+
+impl<H: ComputeHost> RecordedForward<'_, H> {
+    /// Run with fresh data. The executor borrows the inputs through any OOM
+    /// retries. The plan cache holds no references to the caller's data.
+    pub fn run(&mut self, inputs: &[impl AsRef<[u8]>]) -> AuthorResult<ForwardValues> {
+        Request::new(self.host).check_cancelled()?;
+        check_arity(self.graph.inputs.len(), inputs.len())?;
+        let bound = InputSlices { ids: &self.graph.inputs, data: inputs };
+        let outcome = self.host.run_graph(&self.graph, &bound)?;
+        if let Some(id) = self.order.iter().find(|id| !outcome.exec.outputs.contains_key(id)) {
+            return Err(AuthorError::InvalidOp {
+                op: "RecordedForward::run".into(),
+                detail: format!("execution omitted declared result {id}"),
+            });
+        }
+        Ok(ForwardValues { order: Arc::clone(&self.order), outcome })
+    }
+}
+
+fn check_arity(expected: usize, supplied: usize) -> AuthorResult<()> {
+    if expected != supplied {
+        return Err(AuthorError::InvalidOp {
+            op: "Request::compute".to_owned(),
+            detail: format!("expected {expected} inputs, got {supplied}"),
+        });
+    }
+    Ok(())
+}
+
 /// Host execution boundary isolating models from `cozy-runtime`, `varena`, `StepGraph`, and
 /// `cuda_ffi` (`08-execution.md`: single-machine first, with clean seam for Phase 2 remote placement).
 pub trait ComputeHost {
@@ -815,7 +890,7 @@ pub trait ComputeHost {
     fn run_graph(
         &mut self,
         graph: &OpGraph,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
+        inputs: &impl PlanInputs,
     ) -> AuthorResult<ComputeOutcome>;
 }
 
@@ -861,22 +936,32 @@ impl<'a, H: ComputeHost> Request<'a, H> {
         F: for<'p> FnOnce(&Net<'p>, &[Value<'p>]) -> AuthorResult<Value<'p>>,
     {
         self.check_cancelled()?;
-        if input_descs.len() != input_bytes.len() {
-            return Err(AuthorError::InvalidOp {
-                op: "Request::compute".to_owned(),
-                detail: format!(
-                    "input_descs len {} != input_bytes len {}",
-                    input_descs.len(),
-                    input_bytes.len()
-                ),
-            });
-        }
-        let graph = Net::record(input_descs, resolver, forward)?;
-        let mut map = BTreeMap::new();
-        for (&val_id, bytes) in graph.inputs.iter().zip(input_bytes.iter()) {
-            map.insert(val_id, bytes.clone());
-        }
-        self.host.run_graph(&graph, &map)
+        check_arity(input_descs.len(), input_bytes.len())?;
+        let mut recorded = self.record(input_descs, resolver, |net, inputs| {
+            Ok(vec![forward(net, inputs)?])
+        })?;
+        Ok(recorded.run(input_bytes)?.outcome)
+    }
+
+    /// Record one multi-result calculation for repeated evaluation within
+    /// this request. The host owns planning, admission and execution.
+    pub fn record<F>(
+        &mut self,
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        forward: F,
+    ) -> AuthorResult<RecordedForward<'_, H>>
+    where
+        F: for<'p> FnOnce(&Net<'p>, &[Value<'p>]) -> AuthorResult<Vec<Value<'p>>>,
+    {
+        self.check_cancelled()?;
+        let mut order = Vec::new();
+        let graph = Net::record_multi(input_descs, resolver, |net, inputs| {
+            let outputs = forward(net, inputs)?;
+            order.extend(outputs.iter().map(|value| value.id()));
+            Ok(outputs)
+        })?;
+        Ok(RecordedForward { host: self.host, graph, order: order.into() })
     }
 
     /// Eagerly spawn a typed child operation under the current request tree (`r.spawn_child(...)`),
@@ -959,7 +1044,7 @@ impl<B: ExecBackend> ComputeHost for LocalComputeHost<B> {
     fn run_graph(
         &mut self,
         graph: &OpGraph,
-        inputs: &BTreeMap<ValId, Vec<u8>>,
+        inputs: &impl PlanInputs,
     ) -> AuthorResult<ComputeOutcome> {
         if self.spec.cancel.load(Ordering::Acquire) {
             return Err(AuthorError::Cancelled);
@@ -1063,3 +1148,6 @@ pub fn decode_f32_slice(bytes: &[u8], dtype: DType) -> AuthorResult<Vec<f32>> {
         }),
     }
 }
+
+#[cfg(test)]
+mod forward_tests;

@@ -19,7 +19,7 @@ pub use cuda_backend::{
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
-    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
+    PlanInputs, StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
 };
 pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
