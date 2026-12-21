@@ -1,6 +1,6 @@
 [package]
 name = "flux-2"
-description = "FLUX.2 flagship DiT topology (331-tensor Flux2Transformer2DModel, 4D RoPE, quantization policy) and CUDA/cuBLASLt/varena GPU runner for Strassen"
+description = "FLUX.2 flagship DiT topology (331-tensor Flux2Transformer2DModel, 4D RoPE, quantization policy) for Strassen"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
