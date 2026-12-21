@@ -40,6 +40,8 @@ pub enum ExecError {
         requested_bytes: u64,
         available_bytes: u64,
     },
+    #[error("cannot reserve {requested_bytes} host bytes for tiled output {output}")]
+    HostOutputAllocation { output: ValId, requested_bytes: u64 },
     #[error("unplanned allocation during Ready->Running window: {count} allocation(s) detected")]
     UnplannedAllocation { count: u64 },
     #[error("missing graph input value {0}")]
@@ -93,9 +95,13 @@ pub trait ExecBackend {
     /// Target architecture implemented by this backend.
     fn target(&self) -> ExecTarget;
 
+    /// Validate kernel bindings before allocating output storage or changing residency.
+    fn validate_bindings(&self, _graph: &OpGraph, _plan: &CompiledPlan) -> Result<(), ExecError> {
+        Ok(())
+    }
+
     /// Provision static arena, pinned weights, and staging/ring slot backing (`Preparing -> Ready`).
-    /// A [`ExecError::KernelRefused`] returned here is a pure preflight refusal, before
-    /// changing any backend state. All other preparation errors require cleanup.
+    /// Called after [`Self::validate_bindings`]. All preparation errors require cleanup.
     /// May return [`ExecError::OutOfMemory`] if the plan's footprint exceeds live headroom.
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError>;
 
@@ -193,6 +199,8 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
         });
     }
 
+    backend.validate_bindings(graph, plan)?;
+
     // 2. Validate required graph inputs upfront against logical full tensor lengths before prepare.
     let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
     for &inp_val in &graph.inputs {
@@ -250,21 +258,21 @@ pub(super) fn execute_tier<'a, B: ExecBackend>(
                 context: format!("output {out_val}"),
                 detail: e.to_string(),
             })?;
-            let len = usize::try_from(total_bytes).map_err(|_| ExecError::Backend {
-                context: format!("output {out_val}"),
-                detail: "output length exceeds usize".to_owned(),
-            })?;
-            tiled_outputs.insert(out_val, vec![0u8; len]);
+            // A smaller device tier cannot reduce the full host output size.
+            let failure = || ExecError::HostOutputAllocation {
+                output: out_val,
+                requested_bytes: total_bytes,
+            };
+            let len = usize::try_from(total_bytes).map_err(|_| failure())?;
+            let mut bytes = Vec::new();
+            bytes.try_reserve_exact(len).map_err(|_| failure())?;
+            bytes.resize(len, 0);
+            tiled_outputs.insert(out_val, bytes);
         }
     }
 
-    // 4. A refused kernel binding has not touched the previous submission's
-    // warm state. Once prepared, even that error must drain an active attempt.
-    backend.prepare(graph, plan).inspect_err(|err| {
-        if !matches!(err, ExecError::KernelRefused { .. }) {
-            backend.drain_and_release_ephemeral();
-        }
-    })?;
+    // 4. Only a started attempt owns resources to drain.
+    backend.prepare(graph, plan).inspect_err(|_| backend.drain_and_release_ephemeral())?;
     run_prepared(graph, plan, backend, inputs, allow_graphs, tiled_outputs, check_receipt)
         .inspect_err(|_| backend.drain_and_release_ephemeral())
 }
@@ -299,6 +307,8 @@ fn run_prepared<B: ExecBackend>(
         && !compute.is_empty()
         && compute.iter().all(|op| matches!(op, ScheduleOp::ComputeNode { .. }))
         && plan.arena.kernel_choices.iter().all(|choice| choice.capture_safe)
+        // Replaying a state commit could repeat a version update. Reads are safe.
+        && graph.nodes.iter().all(|node| node.state_out.is_empty())
         && backend.try_compute_graph(plan, |b| {
             execute_schedule(graph, compute, b, inputs, &mut tiled_outputs)
         })?
@@ -2927,10 +2937,13 @@ mod tier_tests {
 
     impl ExecBackend for Probe {
         fn target(&self) -> ExecTarget { self.cpu.target() }
-        fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+        fn validate_bindings(&self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
             if self.bind_cuda {
                 crate::exec::cuda_bind::bind_cuda_plan(graph, plan)?;
             }
+            Ok(())
+        }
+        fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
             assert_eq!(self.cpu.prepare_count, self.cpu.drain_count, "retry before drain");
             self.cpu.prepare(graph, plan)
         }
@@ -3126,6 +3139,61 @@ mod tier_tests {
         started.failure = Some(refused.clone());
         assert_eq!(OomStepDownRunner::run(&graph, &ladder, &mut started, &inputs).unwrap_err(), refused);
         assert_eq!((started.cpu.prepare_count, started.uploads, started.cpu.drain_count), (1, 1, 1));
+    }
+
+    #[test]
+    fn tiled_binding_rejection_precedes_any_host_output_reservation() {
+        // One byte above Vec's capacity limit. The allocator never sees this request.
+        let bytes = isize::MAX as u64 + 1;
+        let cols = (bytes / 16) as usize;
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous([4, 1], DType::F32));
+        let w = WeightRef::new("layer", "w", bytes / 4, WeightEncoding::F32);
+        let y = gb.linear("wide", x, 1, cols, w, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: bytes, vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0, steps: 1, block_compute_ms_hint: 5.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let plan = ladder.primary().unwrap();
+        assert!(matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. }));
+        assert_eq!(graph.value_desc(y).unwrap().byte_len().unwrap(), bytes);
+        let inputs = BTreeMap::from([(x, vec![0; 16])]);
+        let mut probe = Probe { bind_cuda: true, ..Probe::default() };
+        probe.cpu.fault_injector.oom_limit_bytes = Some(0);
+        let err = execute_plan(&graph, plan, &mut probe, &inputs).unwrap_err();
+        assert!(matches!(err, ExecError::KernelRefused { .. }));
+        probe.bind_cuda = false;
+        let err = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap_err();
+        assert_eq!(err, ExecError::HostOutputAllocation { output: y, requested_bytes: bytes });
+        assert_eq!((probe.cpu.prepare_count, probe.cpu.drain_count), (0, 0));
+    }
+
+    #[test]
+    fn graph_capture_allows_state_reads_but_skips_state_updates() {
+        for writes in [false, true] {
+            let mut gb = GraphBuilder::new();
+            let desc = TensorDesc::contiguous([1, 2], DType::F32);
+            let x = gb.input("x", desc.clone());
+            let state = gb.declare_state("prefix", crate::exec::StateKind::PrefixReuse, desc.clone());
+            let updates = [state];
+            let y = gb.push_op(
+                "prefix", OpKind::Reshape { target_shape: desc.shape.clone() },
+                vec![x], vec![("out".into(), desc)], PrecisionReq::strict_f32(),
+                &[state], if writes { &updates } else { &[] },
+            )[0];
+            gb.mark_output(y);
+            let graph = gb.finish().unwrap();
+            let ladder = plans_for(&graph, ExecTarget::CpuRef);
+            let inputs = BTreeMap::from([(x, vec![7; 8])]);
+            let mut probe = Probe::default();
+            let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut probe, &inputs).unwrap();
+            assert_eq!(out.outputs[&y], inputs[&x]);
+            assert_eq!(probe.attempts, usize::from(!writes));
+            assert_eq!((probe.nodes, probe.joins), (1, 1));
+        }
     }
 
     #[test]

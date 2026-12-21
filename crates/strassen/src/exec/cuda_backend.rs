@@ -824,12 +824,15 @@ impl ExecBackend for LiveExecBackend {
         }
     }
 
-    fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
-        // A binding refusal occurs before any change to residency, leases or counters.
-        #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda")]
+    fn validate_bindings(&self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
         if self.engine.is_cuda() {
             bind_cuda_plan(graph, plan)?;
         }
+        Ok(())
+    }
+
+    fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
         if let Some(limit) = self.config.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
