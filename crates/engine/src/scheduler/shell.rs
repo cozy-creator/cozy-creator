@@ -446,9 +446,9 @@ struct WorkerClient {
     loaded: Arc<Mutex<BTreeSet<String>>>,
     /// `.wasm` constructions currently loaded in `cozy-runtime` (`wasm_constructions`; cleared unconditionally on every `Start`).
     wasm_loaded: Arc<Mutex<BTreeSet<String>>>,
-    /// Deferred async `(constructions, lease_ids)` unloads enqueued while busy; reconciled when
-    /// the matching FIFO `Hello` reply arrives in `handle_worker_frame` (`#5158`).
-    pending_async_unloads: Arc<Mutex<Vec<(Vec<String>, Vec<String>)>>>,
+    /// Constructions with an in-flight or unconfirmed `Release`; cleared once a FIFO `Hello`
+    /// confirms absence so `EvictIdle` can retry ignored releases without keeping `loaded` stale.
+    unconfirmed_unloads: Arc<Mutex<BTreeSet<String>>>,
     alive: Arc<AtomicBool>,
     stderr_from: Arc<AtomicU64>, progress_counter: Arc<AtomicU64>,
     /// Count of active `Event::Request` callbacks (e.g. `ModelNeed` fetches) handled by Engine on behalf of this worker.
@@ -943,7 +943,7 @@ impl NodeScheduler {
                 }
                 _ => false,
             };
-            if ok { item.client.clear_loaded_constructions(&item.constructions); confirmed.insert(item.gpu); }
+            if ok { confirmed.insert(item.gpu); }
         }
         confirmed
     }
@@ -1246,11 +1246,13 @@ impl Reactor {
 
     fn begin_worker_unload(&self, gpu: &PhysicalGpuId, w: &WorkerHandle, constructions: &[String], wait_confirm: bool) -> Option<PendingUnloadConfirm> {
         let c = w.client.as_ref()?;
-        if constructions.is_empty() || c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
+        if constructions.is_empty() { return None; }
+        c.clear_loaded_constructions(constructions);
+        if c.send_wire(&WireCommand::Release(Release { constructions: constructions.to_vec() })).is_err() { return None; }
         let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation: w.incarnation };
         let lease_ids = self.leases.begin_unload(&owner, constructions);
+        c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).extend(constructions.iter().cloned());
         let (_, _, rx, wake) = c.start_rpc(&WireCommand::Hello, None, wait_confirm && c.birth.is_some()).ok()?;
-        if !wait_confirm { c.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).push((constructions.to_vec(), lease_ids.clone())); }
         Some(PendingUnloadConfirm { gpu: gpu.clone(), owner, constructions: constructions.to_vec(), lease_ids, client: c.clone(), waiter: wait_confirm.then(|| (rx, wake)) })
     }
 
@@ -1483,6 +1485,8 @@ impl Reactor {
                         let mut set: BTreeSet<String> = c.loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
                         set.extend(c.wasm_loaded.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         set.extend(self.leases.resident_constructions(&owner));
+                        set.extend(self.leases.unloading_constructions(&owner));
+                        set.extend(c.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
                         let loaded: Vec<String> = set.into_iter().collect();
                         if let Some(confirm) = self.begin_worker_unload(&g, w, &loaded, true) {
                             pending.push(confirm);
@@ -2140,7 +2144,7 @@ impl Reactor {
                     pending_replies: Arc::new(Mutex::new(Vec::new())), callbacks: Arc::new(Mutex::new(BTreeMap::new())),
                     started_context: Arc::new(Mutex::new(None)), reused: Arc::new(AtomicBool::new(false)),
                     loaded: Arc::new(Mutex::new(BTreeSet::new())), wasm_loaded: Arc::new(Mutex::new(BTreeSet::new())),
-                    pending_async_unloads: Arc::new(Mutex::new(Vec::new())),
+                    unconfirmed_unloads: Arc::new(Mutex::new(BTreeSet::new())),
                     alive: Arc::new(AtomicBool::new(true)), stderr_from,
                     progress_counter: Arc::new(AtomicU64::new(0)), in_flight_requests: Arc::new(AtomicUsize::new(0)),
                     exit_evidence,
@@ -3087,12 +3091,15 @@ fn handle_worker_frame(
         matched.map(|idx| list.remove(idx))
     };
     if frame.ok && frame.reply == "hello" {
-        let _ = leases.reconcile_unloading_from_hello(&WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation }, &frame.hello.active_leases);
-        let mut cleared = Vec::new();
-        client.pending_async_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|(cs, lids)| {
-            if hello_confirms_unload(&frame, cs, lids) { cleared.extend(cs.iter().cloned()); false } else { true }
+        let owner = WorkerLeaseOwner::Permanent { gpu: gpu.clone(), incarnation };
+        let _ = leases.reconcile_unloading_from_hello(&owner, &frame.hello.active_leases);
+        let still_leased: BTreeSet<String> = leases.unloading_constructions(&owner).into_iter().collect();
+        client.unconfirmed_unloads.lock().unwrap_or_else(|e| e.into_inner()).retain(|c| {
+            still_leased.contains(c)
+                || frame.resident_models.as_deref().is_some_and(|models| {
+                    models.iter().any(|m| m.tier != executor_api::ResidencyTier::Cold && m.construction == *c)
+                })
         });
-        if !cleared.is_empty() { client.clear_loaded_constructions(&cleared); }
     }
     if let Some(ref models) = frame.resident_models {
         let warm_models: Vec<String> = models
@@ -3184,6 +3191,8 @@ mod tests {
         fail_next_invoke_quiescent: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         fail_next_invoke_poisoned: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         ignore_release: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
+        hello_hooks: Arc<Mutex<BTreeMap<PhysicalGpuId, Box<dyn FnOnce() + Send>>>>,
+        enforce_loaded_on_prepare: Arc<Mutex<BTreeSet<PhysicalGpuId>>>,
         peer_streams: Arc<Mutex<BTreeMap<(PhysicalGpuId, u64), Arc<Mutex<LocalStream>>>>>,
     }
 
@@ -3213,6 +3222,8 @@ mod tests {
                 fail_next_invoke_quiescent: Arc::new(Mutex::new(BTreeSet::new())),
                 fail_next_invoke_poisoned: Arc::new(Mutex::new(BTreeSet::new())),
                 ignore_release: Arc::new(Mutex::new(BTreeSet::new())),
+                hello_hooks: Arc::new(Mutex::new(BTreeMap::new())),
+                enforce_loaded_on_prepare: Arc::new(Mutex::new(BTreeSet::new())),
                 peer_streams: Arc::new(Mutex::new(BTreeMap::new())),
             })
         }
@@ -3331,6 +3342,10 @@ mod tests {
                 Arc::clone(&self.refuse_next_prepare), Arc::clone(&self.fail_next_invoke_quiescent),
                 Arc::clone(&self.fail_next_invoke_poisoned), Arc::clone(&self.ignore_release),
             );
+            let (hello_hooks_cmd, enforce_loaded_cmd) = (
+                Arc::clone(&self.hello_hooks),
+                Arc::clone(&self.enforce_loaded_on_prepare),
+            );
             std::thread::spawn(move || {
                 let send_frame = |f: &Frame| serde_json::to_vec(f).ok().is_some_and(|b| seam::write_body(&mut pw_cmd.lock().unwrap(), &b).is_ok());
                 let mut worker_leases: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -3342,6 +3357,8 @@ mod tests {
                                 while !st.1 { st = gate_cmd.1.wait(st).unwrap(); }
                                 break;
                             }
+                            let hook = hello_hooks_cmd.lock().unwrap().remove(&g_cmd);
+                            if let Some(hook) = hook { hook(); }
                             let active_leases: Vec<String> = worker_leases.values().flatten().cloned().collect::<BTreeSet<_>>().into_iter().collect();
                             Some(Frame { reply: "hello".into(), ok: true, quiescent: true, hello: Hello { gpu_uuid: g_cmd.0.clone(), worker_incarnation: incarnation, active_leases, ..Hello::default() }, ..Frame::default() })
                         }
@@ -3358,7 +3375,7 @@ mod tests {
                             if refuse_load_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "load".into(), ok: false, quiescent: true, code: "load_refused".into(), detail: "injected_load_refusal".into(), ..Frame::default() })
                             } else {
-                                worker_leases.insert(load.construction, load.store_leases);
+                                worker_leases.entry(load.construction).or_default().extend(load.store_leases);
                                 Some(Frame { reply: "load".into(), ok: true, quiescent: true, resident_models: invoke_resident_models.clone(), ..Frame::default() })
                             }
                         }
@@ -3369,7 +3386,9 @@ mod tests {
                             None
                         }
                         WireCommand::PrepareRequest(p) => {
-                            if refuse_cmd.lock().unwrap().remove(&g_cmd) {
+                            if enforce_loaded_cmd.lock().unwrap().contains(&g_cmd) && !worker_leases.contains_key(&p.construction) {
+                                Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "unknown_construction".into(), detail: format!("construction {:?} is not loaded", p.construction), ..Frame::default() })
+                            } else if refuse_cmd.lock().unwrap().remove(&g_cmd) {
                                 Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: false, quiescent: true, code: "prepare_refused".into(), detail: "injected_rank_prepare_refusal".into(), ..Frame::default() })
                             } else {
                                 Some(Frame { reply: "prepare_request".into(), request_id: p.request_id, ok: true, quiescent: true, ..Frame::default() })
@@ -4816,6 +4835,86 @@ mod tests {
             .err()
             .expect("must fail upfront");
         assert!(err.contains("insufficient host RAM"), "unexpected error: {err}");
+        sched.stop();
+    }
+
+    #[test]
+    fn p1_3_async_release_clears_loaded_before_hello_while_keeping_leases_pending() {
+        use super::super::leases::test_helpers::{lease_counts, open_active_writer};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = open_active_writer(dir.path());
+        let handle = writer.lock().unwrap().handle();
+        let digests_y = BTreeSet::from([handle.put_bytes(&vec![0xA5u8; 4096]).expect("put y").sha256]);
+        let digests_busy = BTreeSet::from([handle.put_bytes(&vec![0x5Au8; 8192]).expect("put busy").sha256]);
+        let spawner = MockSpawner::new();
+        spawner.enforce_loaded_on_prepare.lock().unwrap().insert(gpu_id(0));
+        let sched = NodeScheduler::boot(vec![GpuDeviceInfo { gpu: gpu_id(0), ordinal: 0, total_vram_bytes: 80 * GIB }], PairwiseTopology::SingleGpu, Arc::new(HostRamBudget::new(64 * GIB)), spawner.clone()).expect("boot");
+        sched.set_store_writer(Arc::clone(&writer));
+        assert!(wait_until(Duration::from_secs(3), || sched.gpu_occupancy().first().is_some_and(|o| !o.out_of_service)));
+        let pid0 = sched.gpu_occupancy()[0].worker_pid.expect("gpu0 pid");
+        let y_loads = || spawner.loads_seen.lock().unwrap().iter().filter(|(_, _, c, _)| c == "model-y").count();
+        let wait_idle = || assert!(wait_until(Duration::from_secs(2), || !sched.gpu_occupancy()[0].busy));
+
+        // 1. Load model-y, enter busy Invoke on model-busy, and send async Release(model-y) with Hello paused.
+        assert!(submit_c2_job(&sched, 1, 1, vec![gpu_id(0)], make_leased_payload("y-1", "model-y", digests_y.clone(), BTreeSet::new(), false), false).expect("y-1").ok);
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        wait_idle();
+        let ((in_tx, in_rx), (go_tx, go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+        let (in_tx, go_rx) = (Mutex::new(in_tx), Mutex::new(go_rx));
+        spawner.request_on_next_invoke.lock().unwrap().insert(gpu_id(0));
+        let mut busy_payload = make_leased_payload("busy-1", "model-busy", digests_busy, BTreeSet::new(), false);
+        busy_payload.on_request = Some(Arc::new(move |_, frame, _| { let _ = in_tx.lock().unwrap().send(()); let _ = go_rx.lock().unwrap().recv(); Ok((Answer::ok(frame.seq), None)) }));
+        let sched_bg = Arc::clone(&sched);
+        let busy_thr = std::thread::spawn(move || submit_c2_job(&sched_bg, 2, 1, vec![gpu_id(0)], busy_payload, false));
+        in_rx.recv_timeout(Duration::from_secs(3)).expect("gpu0 entered Invoke");
+        let ((hello_hit_tx, hello_hit_rx), (hello_go_tx, hello_go_rx)) = (mpsc::channel(), mpsc::channel::<()>());
+        spawner.hello_hooks.lock().unwrap().insert(gpu_id(0), Box::new(move || { let _ = hello_hit_tx.send(()); let _ = hello_go_rx.recv(); }));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+        let _ = go_tx.send(());
+        assert!(busy_thr.join().expect("busy join").expect("busy ok").ok);
+        hello_hit_rx.recv_timeout(Duration::from_secs(3)).expect("worker reached Hello behind Release");
+        wait_idle();
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+
+        // 2. Dispatch next model-y job BEFORE Hello arrives: must issue Load(model-y) while old lease stays pending.
+        let sched_y2 = Arc::clone(&sched);
+        let y2_payload = make_leased_payload("y-2", "model-y", digests_y.clone(), BTreeSet::new(), false);
+        let y2_thr = std::thread::spawn(move || submit_c2_job(&sched_y2, 3, 1, vec![gpu_id(0)], y2_payload, false));
+        assert!(wait_until(Duration::from_secs(3), || lease_counts(&writer) == (3, 4096 + 8192)));
+        let _ = hello_go_tx.send(());
+        let y2 = y2_thr.join().expect("y2 join").expect("y2 rpc ok");
+        assert!(y2.ok, "y-2 must reload behind Release instead of failing PrepareRequest: {y2:?}");
+        assert_eq!(y_loads(), 2);
+        assert!(wait_until(Duration::from_secs(3), || lease_counts(&writer) == (2, 4096 + 8192)));
+        wait_idle();
+
+        // 3. Ignored Release keeps lease/bytes protected, allows idempotent reload, and later evict_idle_workers reclaims all.
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (2, 4096 + 8192));
+        assert!(submit_c2_job(&sched, 4, 1, vec![gpu_id(0)], make_leased_payload("y-3", "model-y", digests_y.clone(), BTreeSet::new(), false), false).expect("y3").ok);
+        assert_eq!(y_loads(), 3);
+        wait_idle();
+        spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+        assert_eq!((sched.evict_idle_workers(), lease_counts(&writer)), (1, (0, 0)));
+
+        // 4. Ignored Release followed directly by evict_idle_workers still re-releases the unconfirmed construction.
+        assert!(submit_c2_job(&sched, 5, 1, vec![gpu_id(0)], make_leased_payload("y-4", "model-y", digests_y, BTreeSet::new(), true), false).expect("y4").ok);
+        wait_idle();
+        spawner.ignore_release.lock().unwrap().insert(gpu_id(0));
+        assert!(!sched.release_constructions(pid0, &["model-y".into()]));
+        assert_eq!(lease_counts(&writer), (1, 4096));
+        spawner.ignore_release.lock().unwrap().remove(&gpu_id(0));
+        assert_eq!((sched.evict_idle_workers(), lease_counts(&writer)), (1, (0, 0)));
+
+        // 5. `wasm_loaded` is also cleared on Release so the next wasm job re-sends Load.
+        let mk_wasm = |req| { let mut p = make_gang_payload(req, "wasm-y"); (p.start_template.application, p.start_template.wasm_module) = ("wasm:app".into(), Some(PathBuf::from("/pkg/y.wasm"))); p };
+        assert!(submit_c2_job(&sched, 6, 1, vec![gpu_id(0)], mk_wasm("wy-1"), false).expect("wy1").ok);
+        wait_idle();
+        assert!(sched.release_constructions(pid0, &["wasm-y".into()]));
+        assert!(submit_c2_job(&sched, 7, 1, vec![gpu_id(0)], mk_wasm("wy-2"), false).expect("wy2").ok);
+        assert_eq!(spawner.loads_seen.lock().unwrap().iter().filter(|(_, _, c, _)| c == "wasm-y").count(), 2);
         sched.stop();
     }
 }
