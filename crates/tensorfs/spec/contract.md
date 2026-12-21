@@ -72,3 +72,16 @@ An adapter fit is `fits` or `unfit`; it checks neither config nor encodings.
 ## 6. Vectors
 
 `vectors/fit.json` is `{format: "cozy.fit-vectors/1", contracts, cases, invalid}`. `contracts` maps a name to `{digest, contract}`: a reader must accept the contract, name it `digest`, and write back the same JSON value. Each case fits `component` (each tensor `[key, dtype, shape]`, or `[key, dtype, shape, {scheme, params, parts}]` when encoded, with each part represented as `[role, dtype, shape]` and its byte length implied by those fields; `config`; `assets`) against the named contract as `kind`, and must produce exactly `expected`. A reader must refuse every `invalid` contract.
+
+## 7. Operation fit
+
+For one concrete variant, use all declared operations and their required bindings after resolving conditional paths. Include required slots even if no checkpoint was supplied. A base binding names a slot and contract. An adapter binding names its own slot and the base slot and component it adapts. A binding can limit its use to named operations. Omitted or empty binding usage applies to every declared operation.
+
+1. Reject an ambiguous declaration. Operation names must be nonempty and unique. Slot names must be nonempty. Each (slot, component) has one binding. All operation names referenced by bindings and tensor entries must be declared. Resolve open contracts at Load before evaluating. An adapter requires a base binding active for every operation that requires that adapter.
+2. Resolve the named component in the header selected for that slot. Apply §4 or §5 using the selected base contract. Preserve reports per (slot, component), including an explicit absent result for a missing slot or component.
+3. For each operation with at least one required binding, every such binding must be present and must permit the operation (§3). With no common operation the available set is empty. An operation needing no weights supplies no evidence for a checkpoint match.
+4. Applying an adapter requires at least one target per required component. Each module and whole tensor must be read by that operation under the base contract's tensor-level `used_by`. Every tensor-bearing component supplied in the adapter slot must be bound to that operation. A mismatch rules out that operation even if the component reports individually say `fits`.
+
+The result lists available operations in byte order. The existing component reports and contract digests remain unchanged. An available operation still needs the runtime's binding and device checks.
+
+[Operation vectors](vectors/operation-fit.json) use the listed operations and base contracts, all required in slot `model`. Each optional `style` fixture selects an adapter slot targeting `model/net` for both operations. Each fixture slot maps component names to keys of plain F32 matrices of shape [2, 2]. Implementations must reproduce `available` exactly.

@@ -225,6 +225,11 @@ impl Contract {
     /// adapted module exists with matching dims, and every whole tensor it carries matches one.
     /// Modules and whole tensors are checked in byte order of their key.
     pub fn fit_adapter(&self, adapter: &Component) -> Result<Fit> {
+        self.fit_adapter_with_targets(adapter, |_| {})
+    }
+
+    /// Visit canonical base entries during the existing module / whole-tensor match.
+    pub(super) fn fit_adapter_with_targets(&self, adapter: &Component, mut visit: impl FnMut(&Entry)) -> Result<Fit> {
         let entries = self.expand();
         let base: HashMap<&str, &Entry> = entries.iter().map(|e| (e.key.as_str(), e)).collect();
         // Module paths and whole keys have distinct namespaces. A whole tensor
@@ -256,9 +261,15 @@ impl Contract {
                     Some(e) if e.shape != t.shape => {
                         report.problem(key, Reason::Shape, Some(json!(e.shape)), Some(json!(t.shape)), &[])
                     }
-                    Some(_) => {}
+                    Some(entry) => visit(entry),
                 },
-                Item::Module(f) => module(&mut report, key, f, base.get(format!("{key}.weight").as_str()).copied()),
+                Item::Module(f) => {
+                    let target = base.get(format!("{key}.weight").as_str()).copied();
+                    module(&mut report, key, f, target);
+                    if let Some(entry) = target {
+                        visit(entry);
+                    }
+                }
             }
         }
         report.finish(self, FitKind::Adapter, items.len(), 0)

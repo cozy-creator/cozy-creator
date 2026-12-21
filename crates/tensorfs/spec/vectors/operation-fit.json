@@ -1,0 +1,33 @@
+{
+  "operations": ["generate", "edit"],
+  "contracts": [
+    {
+      "format": "cozy.weights/1", "variant": "fixture", "component": "net",
+      "encodings": {"linear": ["F32"]},
+      "tensors": [
+        ["a.weight", [2,2], "linear", {"used_by": ["edit"]}],
+        ["b.weight", [2,2], "linear", {"used_by": ["generate"]}]
+      ]
+    },
+    {
+      "format": "cozy.weights/1", "variant": "fixture", "component": "encoder",
+      "encodings": {"linear": ["F32"]},
+      "tensors": [
+        ["a.weight", [2,2], "linear", {"used_by": ["edit"]}],
+        ["b.weight", [2,2], "linear", {"used_by": ["generate"]}]
+      ]
+    }
+  ],
+  "cases": [
+    {"name": "all", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "available": ["edit", "generate"]},
+    {"name": "disjoint partials", "model": {"net": ["a.weight"], "encoder": ["b.weight"]}, "available": []},
+    {"name": "same partials", "model": {"net": ["b.weight"], "encoder": ["b.weight"]}, "available": ["generate"]},
+    {"name": "both unavailable", "model": {"net": [], "encoder": ["a.weight", "b.weight"]}, "available": []},
+    {"name": "absent required component", "model": {"net": ["a.weight", "b.weight"]}, "available": []},
+    {"name": "inactive projection", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "style": {"net": ["a.lora_A.weight", "a.lora_B.weight"]}, "available": ["edit"]},
+    {"name": "inactive whole tensor", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "style": {"net": ["b.weight"]}, "available": ["generate"]},
+    {"name": "empty adapter", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "style": {"net": []}, "available": []},
+    {"name": "unmatched component", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "style": {"net": ["a.weight"], "extra": ["b.weight"]}, "available": []},
+    {"name": "unpaired adapter", "model": {"net": ["a.weight", "b.weight"], "encoder": ["a.weight", "b.weight"]}, "style": {"net": ["a.lora_A.weight"]}, "available": []}
+  ]
+}
