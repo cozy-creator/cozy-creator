@@ -2099,7 +2099,7 @@ fn chosen_of(reading: &Reading, i: usize) -> Option<Vec<api::calcifer::project::
     let answers = heard.package.admitted().answers(&callable.name, &Value::Object(binder::foreseen(&call)));
     let held = doc.assets[i].made.get("models").unwrap_or(&Value::Null);
     let chosen = slots.iter().filter(|slot| ruled(slot)).filter_map(|slot| {
-        let slot_name = api::interface::slot_path(slot)?.rsplit_once(".models.")?.1;
+        let slot_name = api::interface::slot_param(slot)?;
         let model = held[slot_name]["ref"].as_str().or(slot["default"].as_str()).filter(|_| answers.needed.contains(slot_name))?;
         Some(api::calcifer::project::Chosen { slot: slot_name.to_owned(), model: model.to_owned() })
     });

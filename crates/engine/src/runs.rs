@@ -438,7 +438,10 @@ fn addressed(parameter: &str, package: &str, interface: &Value) -> Option<String
         .and_then(|rest| rest.strip_prefix('/'))
         .unwrap_or(parameter);
     api::interface::entrypoints(interface)
-        .any(|entry| api::interface::models(entry).iter().any(|slot| api::interface::slot_path(slot) == Some(path)))
+        .any(|entry| api::interface::models(entry).iter().any(|slot| {
+            let owner = api::interface::name(entry).unwrap_or_default();
+            api::interface::full_slot_path(owner, slot).is_ok_and(|p| p == path)
+        }))
         .then(|| path.to_string())
 }
 
@@ -476,7 +479,7 @@ fn predicted_choices(
             for path in crate::published::slot_source_paths(slot) {
                 if !api::interface::models(child)
                     .iter()
-                    .any(|s| api::interface::slot_path(s) == Some(path))
+                    .any(|s| api::interface::full_slot_path(function, s).is_ok_and(|p| p == path))
                 {
                     continue;
                 }
@@ -1948,7 +1951,7 @@ impl Runs {
                     .collect(),
                 // A rule's name that is no slot of its own names a function it calls.
                 uncalled: (ruled.unneeded.iter())
-                    .filter(|name| !api::interface::models(entry).iter().any(|slot| api::interface::slot_path(slot).is_some_and(|path| path.rsplit_once(".models.").is_some_and(|(_, parameter)| parameter == name.as_str()))))
+                    .filter(|name| !api::interface::models(entry).iter().any(|slot| api::interface::slot_param(slot) == Some(name.as_str())))
                     .cloned()
                     .collect(),
             };

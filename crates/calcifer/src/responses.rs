@@ -331,7 +331,7 @@ async fn request(api: &Arc<Api>, project: &str, asked: &Asked, system: String, p
         None => {}
     }
     let slot = |entry: &Value| -> Vec<String> {
-        ::api::interface::models(entry).iter().filter_map(|slot| ::api::interface::slot_path(slot)?.split_once(".models.").map(|(_, param)| param.to_owned())).collect()
+        ::api::interface::models(entry).iter().filter_map(::api::interface::slot_param).map(str::to_owned).collect()
     };
     let terms = match checkpoint {
         Some(checkpoint) => {
