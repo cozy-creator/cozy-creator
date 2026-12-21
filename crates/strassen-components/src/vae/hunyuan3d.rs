@@ -100,8 +100,7 @@ impl HunyuanVae3dConfig {
     }
 
     pub fn from_component(component: &Component) -> Result<Self> {
-        let json: serde_json::Value = serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-            .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+        let json: serde_json::Value = component.config_as().unwrap_or_default();
         let is_dcae = component.class.name == "AutoencoderKLConv3D"
             || component.tensors.iter().any(|t| t.key.contains(".down.0.") || t.key.contains("mid.attn_1."));
         let mut cfg = if is_dcae { Self::hunyuan_image_3() } else { Self::kandinsky_6() };

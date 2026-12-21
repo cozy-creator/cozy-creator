@@ -288,7 +288,10 @@ fn parse_prediction_type_str(raw: &str) -> Option<PredictionType> {
 }
 
 fn prediction_type_from_json_bytes(bytes: &[u8]) -> Option<PredictionType> {
-    let val: Value = serde_json::from_slice(bytes).ok()?;
+    prediction_type_from_value(&serde_json::from_slice(bytes).ok()?)
+}
+
+fn prediction_type_from_value(val: &Value) -> Option<PredictionType> {
     val.get("prediction_type")
         .or_else(|| val.get("modelspec.prediction_type"))
         .and_then(Value::as_str)
@@ -310,7 +313,7 @@ pub fn detect_sdxl_prediction_type(
                 continue;
             }
             if let Some(pt) =
-                prediction_type_from_json_bytes(&tensorfs::format::config_json(&comp.config))
+                prediction_type_from_value(&comp.config_as().unwrap_or_default())
             {
                 return Some(pt);
             }
@@ -337,7 +340,7 @@ pub fn detect_sdxl_prediction_type(
         }
         if let Some(unet) = hdr.component("unet")
             && let Some(pt) =
-                prediction_type_from_json_bytes(&tensorfs::format::config_json(&unet.config))
+                prediction_type_from_value(&unet.config_as().unwrap_or_default())
         {
             return Some(pt);
         }

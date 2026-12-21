@@ -409,8 +409,7 @@ impl ClipTextConfig {
     /// `text_encoder_2`).
     pub fn from_component(component: &Component) -> Result<Self> {
         let json: Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| Value::Object(Default::default()));
+            component.config_as().unwrap_or_default();
 
         let has_proj = component
             .tensors

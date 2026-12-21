@@ -1409,8 +1409,7 @@ impl MinimaxH3ImageConfig {
         dit.audio_in_channels = 0;
 
         let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+            component.config_as().unwrap_or_default();
 
         if let Some(n) = json.get("num_pdd_heads").and_then(serde_json::Value::as_u64) {
             cfg.num_pdd_heads = n as usize;

@@ -20,7 +20,6 @@ use strassen::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::weights::{SideFileTable, TensorNeedSet, WeightLoader};
 use strassen::{Error, QuantLane, Result, SmArch};
 use strassen_components::fixture::convert_bytes_to_f32;
-use tensorfs::format::config_json;
 use tensorfs::store::Checkpoint;
 
 use crate::pdd::{AdalnPrunedHostTables, AdalnTableLayout};
@@ -231,7 +230,7 @@ pub fn parse_pdd8_adaln_layout(
         }
     }
     if let Ok(comp) = checkpoint.component(comp_name)
-        && let Ok(cfg_val) = serde_json::from_slice::<Value>(&config_json(&comp.config))
+        && let Ok(cfg_val) = comp.config_as::<Value>()
         && json_has_adaln_layout_keys(&cfg_val)
     {
         let layout = AdalnTableLayout::from_config_json(&cfg_val).map_err(|e| {
@@ -721,8 +720,7 @@ pub fn load_standalone_peft_lora(
     })?;
     let comp_name = comp.name.as_str();
 
-    let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
-        .unwrap_or_else(|_| Value::Object(Default::default()));
+    let cfg_json: Value = comp.config_as().unwrap_or_default();
     let config_alpha = cfg_json
         .get("lora_alpha")
         .and_then(Value::as_f64)

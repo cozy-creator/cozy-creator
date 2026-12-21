@@ -200,6 +200,12 @@ impl Component {
     pub fn config_name(&self) -> &str {
         self.config_file.as_deref().unwrap_or(CONFIG_FILE)
     }
+
+    /// The config read as `T` straight from the stored map, never through JSON text.
+    pub fn config_as<T: serde::de::DeserializeOwned>(&self) -> Result<T> {
+        serde_json::from_value(serde_json::Value::Object(self.config.clone()))
+            .map_err(|e| Error::Invalid(format!("component {:?}: config: {e}", self.name)))
+    }
 }
 
 /// A component config's file name unless `config_file` says otherwise.

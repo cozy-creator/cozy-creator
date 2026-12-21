@@ -233,8 +233,7 @@ impl H3ViTDecoderConfig {
         };
 
         let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+            comp.config_as().unwrap_or_default();
         let get_usize = |keys: &[&str]| -> Option<usize> {
             keys.iter()
                 .find_map(|k| json.get(*k).and_then(serde_json::Value::as_u64))

@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use cozytensors::format::{Component as CozyComponent, config_json};
+use cozytensors::format::Component as CozyComponent;
 use cozytensors::{Checkpoint, DirectReaderConfig};
 use qwen_lm::{
     ChatTemplateMode, DecodeGenerateRequest, DecodeStageProfile, DecodeStepMode,
@@ -1532,8 +1532,7 @@ fn resolve_cozytensors_config_and_kv(
 
     // 2. Inline `comp.config` table (HF JSON or GGUF KV JSON).
     if !comp.config.is_empty() {
-        let cfg_bytes = config_json(&comp.config);
-        if let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+        if let Ok(cfg_val) = comp.config_as::<serde_json::Value>()
             && let Ok(parsed) = parse_config_from_json_value(&cfg_val, &synthetic_tensors)
         {
             return Ok(parsed);

@@ -1177,8 +1177,7 @@ fn load_qwen2_lora_from_checkpoint_inner(
             "Qwen-Image 2.1 LoRA {name:?} missing required `transformer` component: {e}"
         ))
     })?;
-    let raw_cfg: Value = serde_json::from_slice(&tensorfs::format::config_json(&comp.config))
-        .unwrap_or_else(|_| Value::Object(Default::default()));
+    let raw_cfg: Value = comp.config_as().unwrap_or_default();
     let cfg_section = raw_cfg
         .get("transformer")
         .filter(|v| v.is_object())

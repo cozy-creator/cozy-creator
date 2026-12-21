@@ -20,7 +20,6 @@ use strassen::adapter::{
 use strassen::internal::weights::COMPOSED_ADAPTER_GRAPH_ASSET;
 use strassen::{Error, Result};
 use strassen_components::fixture::convert_bytes_to_f32;
-use tensorfs::format::config_json;
 use tensorfs::store::Checkpoint;
 
 use crate::warm_cache::{WarmAdapterKey, canonical_f32_bits};
@@ -581,8 +580,7 @@ fn load_standalone_component_lora(
 ) -> Result<LoraAdapter> {
     let comp_name = comp.name.as_str();
 
-    let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
-        .unwrap_or_else(|_| Value::Object(Default::default()));
+    let cfg_json: Value = comp.config_as().unwrap_or_default();
     let config_alpha = cfg_json
         .get("lora_alpha")
         .and_then(Value::as_f64)
@@ -851,8 +849,7 @@ fn load_standalone_multi_component_lora(
 
     for comp in checkpoint.header().components() {
         let comp_name = comp.name.as_str();
-        let cfg_json: Value = serde_json::from_slice(&config_json(&comp.config))
-            .unwrap_or_else(|_| Value::Object(Default::default()));
+        let cfg_json: Value = comp.config_as().unwrap_or_default();
         if let Some(mods) = cfg_json.get("modules").and_then(Value::as_object) {
             for (mod_name, mod_cfg) in mods {
                 if let Some(a) = mod_cfg.get("alpha").and_then(Value::as_f64) {

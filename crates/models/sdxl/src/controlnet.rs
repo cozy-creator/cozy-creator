@@ -568,8 +568,7 @@ impl ControlNetUnionConfig {
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::promax_1_0();
         let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+            component.config_as().unwrap_or_default();
 
         let (mut max_tb1, mut max_tb2, mut max_tbm, mut max_trans) = (None, None, None, None);
         let mut cond_block_outs: Vec<(usize, u64)> = Vec::new();

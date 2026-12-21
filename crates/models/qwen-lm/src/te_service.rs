@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use cozytensors::DirectReaderConfig;
-use cozytensors::format::{Component as CozyComponent, config_json};
+use cozytensors::format::Component as CozyComponent;
 use serde_json::Value as Json;
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
@@ -2224,8 +2224,7 @@ pub(crate) fn resolve_cozytensors_config_and_kv(
     }
 
     if !comp.config.is_empty() {
-        let cfg_bytes = config_json(&comp.config);
-        if let Ok(cfg_val) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+        if let Ok(cfg_val) = comp.config_as::<serde_json::Value>()
             && let Ok(parsed) = parse_config_from_json_value_opt(&cfg_val, &synthetic_tensors, keep_mtp)
         {
             return Ok(parsed);

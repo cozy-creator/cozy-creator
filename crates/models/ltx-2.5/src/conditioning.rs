@@ -159,7 +159,7 @@ pub fn read_ic_lora_metadata_from_safetensors(bytes: &[u8]) -> Ltx25IcLoraMetada
 pub fn read_ic_lora_metadata_from_component(component: &Component) -> Ltx25IcLoraMetadata {
     let mut meta = Ltx25IcLoraMetadata::default();
     let Ok(cfg) =
-        serde_json::from_slice::<serde_json::Value>(&tensorfs::format::config_json(&component.config))
+        component.config_as::<serde_json::Value>()
     else {
         return meta;
     };

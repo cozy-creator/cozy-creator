@@ -87,8 +87,7 @@ impl HunyuanVideoVaeConfig {
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::canonical();
         let json: serde_json::Value =
-            serde_json::from_slice(&tensorfs::format::config_json(&component.config))
-                .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+            component.config_as().unwrap_or_default();
         let get_usize = |k: &str| json.get(k).and_then(serde_json::Value::as_u64).map(|v| v as usize);
         if let Some(v) = get_usize("in_channels") {
             cfg.in_channels = v;
