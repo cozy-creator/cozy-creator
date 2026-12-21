@@ -1,5 +1,5 @@
-//! Pure math for 2D/3D overlapping tile grid geometry, linear feather seam blending, and
-//! OOM-step-down tile halving (`strassen::author::tiling`).
+//! Pure math for tiled inference (`strassen::author::tiling`): uniform 2D tile grids with
+//! open-interval seam ramps, and 3D spatio-temporal grids with linear feather ramps.
 //!
 //! Strictly `#![forbid(unsafe_code)]`, zero GPU/CUDA dependencies, zero model-specific logic.
 
@@ -43,116 +43,54 @@ impl TileRect2d {
     }
 }
 
-/// Complete 2D overlapping tile cover for an `[image_height, image_width]` spatial plane.
+/// One axis of a uniform 2D tile grid: every tile is `size` long and starts at one of `origins`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TileGrid2d {
-    pub image_height: usize,
-    pub image_width: usize,
-    pub tile_height: usize,
-    pub tile_width: usize,
-    pub overlap_y: usize,
-    pub overlap_x: usize,
-    tiles: Vec<TileRect2d>,
+pub struct TileAxis {
+    pub origins: Vec<usize>,
+    pub size: usize,
 }
 
-impl TileGrid2d {
-    /// Construct a deterministic 2D tile grid covering every pixel of `[image_height, image_width]`.
-    pub fn new(
-        image_height: usize,
-        image_width: usize,
-        tile_height: usize,
-        tile_width: usize,
-        overlap_y: usize,
-        overlap_x: usize,
-    ) -> Result<Self> {
-        if image_height == 0 || image_width == 0 {
-            return Err(Error::Config(format!(
-                "TileGrid2d requires non-zero image dimensions, got {image_height}x{image_width}"
-            )));
+/// Plan the fewest equal tiles covering `side` with at least `overlap` between neighbors, spread
+/// evenly; the tile size is a multiple of `align` and at most `tile` (`upscale_models/model.py`
+/// `_tiles`). A side that fits in one tile is one tile of that side.
+pub fn plan_tile_axis(side: usize, tile: usize, overlap: usize, align: usize) -> Result<TileAxis> {
+    if side == 0 || tile <= overlap || align == 0 {
+        return Err(Error::Config(format!(
+            "tile axis needs side ({side}) > 0, tile ({tile}) > overlap ({overlap}) and align ({align}) > 0"
+        )));
+    }
+    if side <= tile {
+        return Ok(TileAxis {
+            origins: vec![0],
+            size: side,
+        });
+    }
+    let count = (side - overlap).div_ceil(tile - overlap);
+    let span = (side + (count - 1) * overlap).div_ceil(count);
+    let size = tile.min(span.div_ceil(align) * align);
+    let step = (side - size) as f64 / ((count - 1) as f64);
+    let origins = (0..count)
+        .map(|i| ((i as f64) * step).round_ties_even() as usize)
+        .collect();
+    Ok(TileAxis { origins, size })
+}
+
+/// Open-interval seam ramp over `len` samples: `1.0` inside, rising `(i + 1) / (edge + 1)` across
+/// the first and last `edge` samples where a neighbor overlaps (`upscale_models/model.py`
+/// `_ramp`). The weights never reach zero, so every pixel keeps some weight.
+pub fn open_ramp_1d(len: usize, has_before: bool, has_after: bool, edge: usize) -> Vec<f32> {
+    let mut weights = vec![1.0_f32; len];
+    let denom = (edge + 1) as f32;
+    for i in 0..edge.min(len) {
+        let rise = ((i + 1) as f32) / denom;
+        if has_before {
+            weights[i] = weights[i].min(rise);
         }
-        if tile_height == 0 || tile_width == 0 {
-            return Err(Error::Config(format!(
-                "TileGrid2d requires non-zero tile dimensions, got {tile_height}x{tile_width}"
-            )));
+        if has_after {
+            weights[len - 1 - i] = weights[len - 1 - i].min(rise);
         }
-        let eff_th = tile_height.min(image_height);
-        let eff_tw = tile_width.min(image_width);
-        let eff_oy = if eff_th >= image_height {
-            0
-        } else {
-            overlap_y.min(eff_th.saturating_sub(1))
-        };
-        let eff_ox = if eff_tw >= image_width {
-            0
-        } else {
-            overlap_x.min(eff_tw.saturating_sub(1))
-        };
-
-        let y_spans = tile_spans_1d(image_height, eff_th, eff_oy);
-        let x_spans = tile_spans_1d(image_width, eff_tw, eff_ox);
-        let mut tiles = Vec::with_capacity(y_spans.len() * x_spans.len());
-        for &(y, height) in &y_spans {
-            for &(x, width) in &x_spans {
-                tiles.push(TileRect2d {
-                    y,
-                    x,
-                    height,
-                    width,
-                });
-            }
-        }
-
-        Ok(Self {
-            image_height,
-            image_width,
-            tile_height: eff_th,
-            tile_width: eff_tw,
-            overlap_y: eff_oy,
-            overlap_x: eff_ox,
-            tiles,
-        })
     }
-
-    /// Ordered slice of tiles covering the plane.
-    #[inline]
-    pub fn tiles(&self) -> &[TileRect2d] {
-        &self.tiles
-    }
-
-    /// Number of tiles in this grid.
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.tiles.len()
-    }
-
-    /// True if empty (never true for a validated grid).
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
-    /// OOM-step-down tile halving: halves `tile_height` and `tile_width` down toward
-    /// `min_tile_size`, clamping overlaps so progress is guaranteed. Returns `None` once neither
-    /// dimension can be shrunk further.
-    pub fn halve_tile_size(&self, min_tile_size: usize) -> Option<Self> {
-        let floor = min_tile_size.max(1);
-        let next_th = (self.tile_height / 2).max(floor).min(self.tile_height);
-        let next_tw = (self.tile_width / 2).max(floor).min(self.tile_width);
-        if next_th == self.tile_height && next_tw == self.tile_width {
-            return None;
-        }
-        let next_oy = self.overlap_y.min(next_th / 2);
-        let next_ox = self.overlap_x.min(next_tw / 2);
-        Self::new(
-            self.image_height,
-            self.image_width,
-            next_th,
-            next_tw,
-            next_oy,
-            next_ox,
-        )
-        .ok()
-    }
+    weights
 }
 
 /// Inclusive-start, concrete-size 3D spatio-temporal tile box inside `[T, H, W]`.
@@ -354,26 +292,6 @@ pub fn feather_ramp_1d(start: usize, len: usize, total: usize, overlap: usize) -
     weights
 }
 
-/// Separable 2D linear feather weight mask (`[tile.height * tile.width]`, row-major) for exact
-/// overlap seam blending.
-pub fn feather_weights_2d(
-    tile: TileRect2d,
-    image_height: usize,
-    image_width: usize,
-    overlap_y: usize,
-    overlap_x: usize,
-) -> Vec<f32> {
-    let wy = feather_ramp_1d(tile.y, tile.height, image_height, overlap_y);
-    let wx = feather_ramp_1d(tile.x, tile.width, image_width, overlap_x);
-    let mut out = Vec::with_capacity(tile.height * tile.width);
-    for &fy in &wy {
-        for &fx in &wx {
-            out.push(fy * fx);
-        }
-    }
-    out
-}
-
 /// Separable 3D linear feather weight mask (`[depth * height * width]`, T-H-W row-major).
 pub fn feather_weights_3d(
     tile: TileRect3d,
@@ -415,53 +333,4 @@ pub fn extract_tile_nchw_f32(
         }
     }
     out
-}
-
-/// Accumulate a feathered `[C, out_rect.height, out_rect.width]` tile into `[C, out_h, out_w]`
-/// `acc` and `[out_h, out_w]` `weight_sum`.
-#[allow(clippy::too_many_arguments)]
-pub fn accumulate_tile_nchw_f32(
-    acc: &mut [f32],
-    weight_sum: &mut [f32],
-    tile: &[f32],
-    channels: usize,
-    out_h: usize,
-    out_w: usize,
-    out_rect: TileRect2d,
-    feather: &[f32],
-) {
-    let tile_hw = out_rect.height * out_rect.width;
-    let out_hw = out_h * out_w;
-    for dy in 0..out_rect.height {
-        let dst_y = out_rect.y + dy;
-        for dx in 0..out_rect.width {
-            let dst_x = out_rect.x + dx;
-            let f_idx = dy * out_rect.width + dx;
-            let w = feather[f_idx];
-            weight_sum[dst_y * out_w + dst_x] += w;
-            for c in 0..channels {
-                let src_v = tile[c * tile_hw + f_idx];
-                acc[c * out_hw + dst_y * out_w + dst_x] += src_v * w;
-            }
-        }
-    }
-}
-
-/// Normalize feathered NCHW tile accumulator in-place by `weight_sum`.
-pub fn normalize_accumulated_nchw_f32(
-    acc: &mut [f32],
-    weight_sum: &[f32],
-    channels: usize,
-    out_h: usize,
-    out_w: usize,
-) {
-    let out_hw = out_h * out_w;
-    for c in 0..channels {
-        let ch = &mut acc[c * out_hw..(c + 1) * out_hw];
-        for (dst, &w) in ch.iter_mut().zip(weight_sum.iter()) {
-            if w > 0.0 {
-                *dst /= w;
-            }
-        }
-    }
 }

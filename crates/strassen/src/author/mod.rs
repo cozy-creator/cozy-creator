@@ -30,9 +30,8 @@ pub use pipeline::{
     run_diffusion_loop, run_tiled_2d,
 };
 pub use tiling::{
-    TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
-    extract_tile_nchw_f32, feather_ramp_1d, feather_weights_2d, feather_weights_3d,
-    normalize_accumulated_nchw_f32, tile_spans_1d,
+    TileAxis, TileGrid3d, TileRect2d, TileRect3d, extract_tile_nchw_f32, feather_ramp_1d,
+    feather_weights_3d, open_ramp_1d, plan_tile_axis, tile_spans_1d,
 };
 
 #[cfg(test)]

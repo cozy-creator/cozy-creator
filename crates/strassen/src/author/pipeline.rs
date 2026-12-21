@@ -14,10 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 
 use crate::author::net::{AuthorError, AuthorResult, Net, Value, WeightResolver, WeightSlot};
-use crate::author::tiling::{
-    TileGrid2d, accumulate_tile_nchw_f32, extract_tile_nchw_f32, feather_weights_2d,
-    normalize_accumulated_nchw_f32,
-};
+use crate::author::tiling::{TileRect2d, extract_tile_nchw_f32, open_ramp_1d, plan_tile_axis};
 use crate::exec::executor::{
     ExecBackend, ExecError, ExecOutput, OomStepDownRunner, StepDownReceipt,
 };
@@ -57,10 +54,12 @@ pub struct Tiled2dConfig {
     pub tile_height: usize,
     /// Initial tile width in input pixels.
     pub tile_width: usize,
-    /// Vertical overlap band in input pixels for linear feather seam blending.
+    /// Minimum vertical overlap in input pixels; also the seam ramp width.
     pub overlap_y: usize,
-    /// Horizontal overlap band in input pixels for linear feather seam blending.
+    /// Minimum horizontal overlap in input pixels; also the seam ramp width.
     pub overlap_x: usize,
+    /// Tile sizes are multiples of this (DAT2: 32), unless one tile covers the axis.
+    pub align: usize,
     /// Output spatial scale factor (`1` for VAEs/BiRefNet, `2` or `4` for DAT2 upscalers).
     pub scale_factor: usize,
     /// Minimum tile dimension allowed during automatic OOM-triggered tile halving.
@@ -89,6 +88,7 @@ impl Tiled2dConfig {
             tile_width,
             overlap_y,
             overlap_x,
+            align: 1,
             scale_factor: 1,
             min_tile_size: 16,
             dtype: DType::F32,
@@ -100,6 +100,11 @@ impl Tiled2dConfig {
 
     pub fn with_scale_factor(mut self, scale_factor: usize) -> Self {
         self.scale_factor = scale_factor.max(1);
+        self
+    }
+
+    pub fn with_align(mut self, align: usize) -> Self {
+        self.align = align.max(1);
         self
     }
 
@@ -137,15 +142,13 @@ pub struct Tiled2dOutcome {
 
 /// Generic platform 2D overlapping tile loop replacing per-model `tiling.rs` & tile runners.
 ///
-/// Handles:
-/// - Deterministic overlapping [`TileGrid2d`] covering `[in_height, in_width]`.
-/// - Plan caching per unique `(tile_h, tile_w)` geometry (one single `Net::record` +
-///   `compile_plan_ladder` shared across all matching tiles!).
-/// - Automatic OOM step-down: first steps down residency tiers via [`OomStepDownRunner`], and if
-///   the ladder is exhausted or `InfeasibleFloor` occurs for the current tile size, halves the
-///   tile size via [`TileGrid2d::halve_tile_size`] and retries cleanly!
-/// - Cooperative cancellation check BEFORE every tile + progress callbacks via [`RunCallbacks`].
-/// - Exact linear feather seam blending across overlapping tiles.
+/// - Each axis gets the fewest equal tiles ([`plan_tile_axis`]), so one recorded graph and one
+///   plan ladder serve every tile.
+/// - Seams blend with the open-interval ramp ([`open_ramp_1d`], `overlap * scale` wide),
+///   accumulated in f64.
+/// - OOM: first the residency tiers via [`OomStepDownRunner`]; when those are exhausted, or the
+///   floor is infeasible, the tile is halved toward `min_tile_size` and the grid is replanned.
+/// - Cancellation is checked before every tile; progress is reported after each.
 #[allow(clippy::too_many_arguments)]
 pub fn run_tiled_2d<B, F>(
     image_nchw: &[f32],
@@ -183,142 +186,140 @@ where
     let scale = config.scale_factor.max(1);
     let out_height = in_height * scale;
     let out_width = in_width * scale;
+    let out_hw = out_height * out_width;
     let cancel = callbacks.cancel_token();
-
-    let mut grid = TileGrid2d::new(
-        in_height,
-        in_width,
-        config.tile_height,
-        config.tile_width,
-        config.overlap_y,
-        config.overlap_x,
-    )?;
+    let mut tile = (config.tile_height, config.tile_width);
+    let mut overlap = (config.overlap_y, config.overlap_x);
     let mut tile_halvings = 0usize;
 
     'grid_attempt: loop {
-        let mut plan_cache: BTreeMap<(usize, usize), (OpGraph, PlanLadder)> = BTreeMap::new();
-        let mut acc = vec![0.0_f32; out_channels * out_height * out_width];
-        let mut weight_sum = vec![0.0_f32; out_height * out_width];
-        let mut receipts = Vec::with_capacity(grid.len());
+        let rows = plan_tile_axis(in_height, tile.0, overlap.0, config.align)?;
+        let cols = plan_tile_axis(in_width, tile.1, overlap.1, config.align)?;
+        let (th, tw) = (rows.size, cols.size);
+        // Halve from the planned size, keeping the overlap below the tile; `None` at the floor.
+        let halved = |(oy, ox): (usize, usize)| {
+            let floor = config.min_tile_size.max(1);
+            let next = ((th / 2).max(floor).min(th), (tw / 2).max(floor).min(tw));
+            let next_overlap = (oy.min(next.0 / 2), ox.min(next.1 / 2));
+            (next != (th, tw)).then_some((next, next_overlap))
+        };
+
+        let in_desc = TensorDesc::new(vec![1, in_channels, th, tw], config.dtype, config.layout);
+        let graph = Net::record_with_slot(
+            config.weight_slot.clone(),
+            &[("tile_in", in_desc)],
+            resolver,
+            |net, inputs| forward(net, inputs[0]),
+        )?;
+        let ladder = match compile_plan_for(&graph, backend, &config.hw_budget) {
+            Ok(ladder) => ladder,
+            Err(err @ PlanError::InfeasibleFloor { .. }) => {
+                backend.drain_and_release_ephemeral();
+                if let Some((next, next_overlap)) = halved(overlap) {
+                    (tile, overlap) = (next, next_overlap);
+                    tile_halvings += 1;
+                    continue 'grid_attempt;
+                }
+                return Err(AuthorError::Plan(err));
+            }
+            Err(err) => return Err(AuthorError::Plan(err)),
+        };
+        let out_val = graph.outputs[0];
+        let out_dtype = graph
+            .value_desc(out_val)
+            .ok_or_else(|| AuthorError::InvalidOp {
+                op: "run_tiled_2d".to_owned(),
+                detail: "missing output tensor descriptor".to_owned(),
+            })?
+            .dtype;
+
+        let (oth, otw) = (th * scale, tw * scale);
+        let mut acc = vec![0.0_f64; out_channels * out_hw];
+        let mut weight_sum = vec![0.0_f64; out_hw];
+        let total_tiles = rows.origins.len() * cols.origins.len();
+        let mut receipts = Vec::with_capacity(total_tiles);
         let mut total_allocs: u64 = 0;
 
-        let total_tiles = grid.len();
-        for (tile_idx, &rect) in grid.tiles().iter().enumerate() {
-            if cancel.load(Ordering::Acquire) {
-                return Err(AuthorError::Cancelled);
-            }
+        for &y in &rows.origins {
+            let ramp_y = open_ramp_1d(oth, y > 0, y + th < in_height, overlap.0 * scale);
+            for &x in &cols.origins {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(AuthorError::Cancelled);
+                }
+                let rect = TileRect2d {
+                    y,
+                    x,
+                    height: th,
+                    width: tw,
+                };
+                let tile_f32 =
+                    extract_tile_nchw_f32(image_nchw, in_channels, in_height, in_width, rect);
+                let tile_bytes = encode_f32_slice(&tile_f32, config.dtype)?;
+                let inputs = BTreeMap::from([(graph.inputs[0], tile_bytes)]);
 
-            let geom_key = (rect.height, rect.width);
-            if !plan_cache.contains_key(&geom_key) {
-                let in_desc = TensorDesc::new(
-                    vec![1, in_channels, rect.height, rect.width],
-                    config.dtype,
-                    config.layout,
-                );
-                let graph = Net::record_with_slot(
-                    config.weight_slot.clone(),
-                    &[("tile_in", in_desc)],
-                    resolver,
-                    |net, inputs| forward(net, inputs[0]),
-                )?;
-                match compile_plan_for(&graph, backend, &config.hw_budget) {
-                    Ok(ladder) => {
-                        plan_cache.insert(geom_key, (graph, ladder));
-                    }
-                    Err(err @ PlanError::InfeasibleFloor { .. }) => {
-                        backend.drain_and_release_ephemeral();
-                        if let Some(smaller) = grid.halve_tile_size(config.min_tile_size) {
-                            grid = smaller;
+                let (exec_out, receipt) =
+                    match OomStepDownRunner::run(&graph, &ladder, backend, &inputs) {
+                        Ok(pair) => pair,
+                        Err(ExecError::LadderExhausted { .. }) => {
+                            backend.drain_and_release_ephemeral();
+                            let Some((next, next_overlap)) = halved(overlap) else {
+                                let last_error = format!("{th}x{tw} tiles OOM at min_tile_size");
+                                let attempted = ladder.plans.len();
+                                return Err(AuthorError::Exec(ExecError::LadderExhausted {
+                                    attempted,
+                                    last_error,
+                                }));
+                            };
+                            (tile, overlap) = (next, next_overlap);
                             tile_halvings += 1;
                             continue 'grid_attempt;
                         }
-                        return Err(AuthorError::Plan(err));
-                    }
-                    Err(err) => return Err(AuthorError::Plan(err)),
-                }
-            }
+                        Err(err) => return Err(AuthorError::Exec(err)),
+                    };
+                total_allocs = total_allocs.saturating_add(exec_out.allocations_during_run);
+                receipts.push(receipt);
 
-            let (graph, ladder) = &plan_cache[&geom_key];
-            let tile_f32 = extract_tile_nchw_f32(image_nchw, in_channels, in_height, in_width, rect);
-            let tile_bytes = encode_f32_slice(&tile_f32, config.dtype)?;
-            let mut inputs = BTreeMap::new();
-            inputs.insert(graph.inputs[0], tile_bytes);
-
-            let (exec_out, receipt) = match OomStepDownRunner::run(graph, ladder, backend, &inputs) {
-                Ok(pair) => pair,
-                Err(ExecError::LadderExhausted { .. }) => {
-                    backend.drain_and_release_ephemeral();
-                    if let Some(smaller) = grid.halve_tile_size(config.min_tile_size) {
-                        grid = smaller;
-                        tile_halvings += 1;
-                        continue 'grid_attempt;
-                    }
-                    return Err(AuthorError::Exec(ExecError::LadderExhausted {
-                        attempted: ladder.plans.len(),
-                        last_error: format!(
-                            "tile size {}x{} exhausted all OOM step-down tiers and reached min_tile_size={}",
-                            grid.tile_height, grid.tile_width, config.min_tile_size
+                let out_tile = decode_f32_slice(&exec_out.outputs[&out_val], out_dtype)?;
+                if out_tile.len() != out_channels * oth * otw {
+                    return Err(AuthorError::InvalidShape {
+                        op: "run_tiled_2d".to_owned(),
+                        detail: format!(
+                            "tile output len {} != [1, {out_channels}, {oth}, {otw}]",
+                            out_tile.len()
                         ),
-                    }));
+                    });
                 }
-                Err(err) => return Err(AuthorError::Exec(err)),
-            };
-
-            total_allocs = total_allocs.saturating_add(exec_out.allocations_during_run);
-            receipts.push(receipt);
-
-            let out_val = graph.outputs[0];
-            let out_desc = graph.value_desc(out_val).ok_or_else(|| AuthorError::InvalidOp {
-                op: "run_tiled_2d".to_owned(),
-                detail: "missing output tensor descriptor".to_owned(),
-            })?;
-            let out_tile_f32 = decode_f32_slice(&exec_out.outputs[&out_val], out_desc.dtype)?;
-            let out_rect = rect.scale(scale);
-            let expected_tile_out = out_channels * out_rect.height * out_rect.width;
-            if out_tile_f32.len() != expected_tile_out {
-                return Err(AuthorError::InvalidShape {
-                    op: "run_tiled_2d".to_owned(),
-                    detail: format!(
-                        "tile output len {} != expected {} ([1, {out_channels}, {}, {}])",
-                        out_tile_f32.len(),
-                        expected_tile_out,
-                        out_rect.height,
-                        out_rect.width
-                    ),
-                });
+                let ramp_x = open_ramp_1d(otw, x > 0, x + tw < in_width, overlap.1 * scale);
+                for (r, &wy) in ramp_y.iter().enumerate() {
+                    let row = (y * scale + r) * out_width + x * scale;
+                    for (c, &wx) in ramp_x.iter().enumerate() {
+                        let w = f64::from(wy * wx);
+                        weight_sum[row + c] += w;
+                        for ch in 0..out_channels {
+                            let v = f64::from(out_tile[(ch * oth + r) * otw + c]);
+                            acc[ch * out_hw + row + c] += v * w;
+                        }
+                    }
+                }
+                callbacks.on_progress(receipts.len(), total_tiles, 0.0);
             }
-
-            let feather = feather_weights_2d(
-                out_rect,
-                out_height,
-                out_width,
-                grid.overlap_y * scale,
-                grid.overlap_x * scale,
-            );
-            accumulate_tile_nchw_f32(
-                &mut acc,
-                &mut weight_sum,
-                &out_tile_f32,
-                out_channels,
-                out_height,
-                out_width,
-                out_rect,
-                &feather,
-            );
-
-            callbacks.on_progress(tile_idx + 1, total_tiles, 0.0);
         }
 
-        normalize_accumulated_nchw_f32(&mut acc, &weight_sum, out_channels, out_height, out_width);
+        // Every pixel has positive weight: the open ramp never reaches zero.
+        let output = acc
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v / weight_sum[i % out_hw]) as f32)
+            .collect();
         return Ok(Tiled2dOutcome {
-            output: acc,
+            output,
             out_channels,
             out_height,
             out_width,
             tiles_processed: total_tiles,
             tile_halvings,
-            final_tile_height: grid.tile_height,
-            final_tile_width: grid.tile_width,
+            final_tile_height: th,
+            final_tile_width: tw,
             step_down_receipts: receipts,
             total_allocations_during_run: total_allocs,
         });

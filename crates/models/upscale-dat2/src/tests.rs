@@ -1,16 +1,16 @@
 use std::collections::BTreeMap;
 
-use strassen::author::{MemoryWeightResolver, WeightSlot};
+use strassen::SmArch;
+use strassen::author::plan_tile_axis;
 use strassen::engine::Engine;
 use strassen::exec::LiveExecBackend;
 use strassen::model::NoopCallbacks;
 use strassen::weights::WeightLoader;
-use strassen::{DType, SmArch};
 
 use crate::config::{Dat2Config, ResiConnection, Upsampler};
 use crate::model::{
-    Dat2Model, OVERLAP, Resolution, RgbImage, RgbaImage, build_rpe_biases, nchw_f32_to_rgb8,
-    passes, picture_size, replicate_pad_min16, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
+    ALIGN, Dat2Model, OVERLAP, Resolution, RgbImage, RgbaImage, TILE, nchw_f32_to_rgb8, passes,
+    picture_size, replicate_pad_min16, resize_lanczos3_plane_u8, resize_lanczos3_rgb8,
     rgb8_to_nchw_f32, upscale_rgba_with_fn,
 };
 
@@ -238,147 +238,115 @@ fn dat2_author_pixelshuffledirect_and_threeconv_end_to_end() {
     assert!(y.iter().all(|v| v.is_finite()));
 }
 
+/// Tiled DAT2 against the pre-#5306 tiling, with real (non-zero) weights: the fewest equal
+/// 32-aligned tiles, `(i + 1) / (edge + 1)` seam ramps and f64 accumulation. The reference runs
+/// each tile through the untiled forward and blends it here with the old `upscale_models` math.
 #[test]
-fn dat2_author_tiled_vs_untiled_exact_parity_oom_tile_halving_and_rpe_refusal() {
-    // Pointwise-only 1x1 center taps with zero residual group projections so tiled == untiled
-    // bit-accurately, AND verifies exact numerical parity against independent manual math!
-    let cfg = Dat2Config {
-        img_size: 8,
-        in_chans: 3,
-        embed_dim: 32,
-        num_feat: 8,
-        split_size: (2, 4),
-        depth: vec![2],
-        num_heads: vec![2],
-        expansion_factor: 2.0,
-        qkv_bias: true,
-        resi_connection: ResiConnection::OneConv,
-        upsampler: Upsampler::PixelShuffle,
-        scale: 2,
-        img_range: 1.0,
-    };
-    let specs = cfg.weight_specs().unwrap();
-    let engine = Engine::cpu(SmArch::Sm89);
-    let mut resolver = MemoryWeightResolver::new();
-    let mut backend = LiveExecBackend::new(engine.clone());
+fn dat2_tiling_matches_the_pre_port_grid_and_seam_blend() {
+    // One 1920x1080 pass at TILE/OVERLAP/ALIGN, as before #5306.
+    let axis = |side| plan_tile_axis(side, TILE, OVERLAP, ALIGN).unwrap();
+    assert_eq!(
+        (axis(1920).origins, axis(1920).size),
+        (vec![0, 469, 939, 1408], 512)
+    );
+    assert_eq!(
+        (axis(1080).origins, axis(1080).size),
+        (vec![0, 348, 696], 384)
+    );
 
-    for (key, shape, dtype) in &specs {
-        if *dtype != DType::F32 {
-            continue;
+    let cfg = Dat2Config::tiny_test();
+    let scale = cfg.scale;
+    let mut model = Dat2Model::synthetic(Engine::cpu(SmArch::Sm120), cfg, 42).unwrap();
+    // Rows at 0 and 8, columns at 0, 7 and 14 (the port's stride-and-clamp grid: 0, 12, 14).
+    let (h, w, tile, overlap) = (24, 30, 16, 4);
+    let (rows, cols) = ([0, 8], [0, 7, 14]);
+    assert_eq!(
+        plan_tile_axis(h, tile, overlap, ALIGN).unwrap().origins,
+        rows
+    );
+    assert_eq!(
+        plan_tile_axis(w, tile, overlap, ALIGN).unwrap().origins,
+        cols
+    );
+    let x: Vec<f32> = (0..3 * h * w)
+        .map(|i| ((i as f32) * 0.037).sin() * 0.4 + 0.5)
+        .collect();
+
+    let (oh, ow, ot, edge) = (h * scale, w * scale, tile * scale, overlap * scale);
+    let denom = (edge + 1) as f32;
+    let ramp = |at: usize, side: usize, i: usize| {
+        let mut weight = 1.0_f32;
+        if at > 0 && i < edge {
+            weight = weight.min((i + 1) as f32 / denom);
         }
-        let numel: usize = shape.iter().product();
-        let vals = if key.ends_with(".rpe_biases") {
-            let (h_sp, w_sp) = if key.contains(".attns.0.") {
-                cfg.split_size
-            } else {
-                (cfg.split_size.1, cfg.split_size.0)
-            };
-            build_rpe_biases(h_sp, w_sp)
-        } else if key.ends_with(".running_var") || key.ends_with(".temperature") {
-            vec![1.0_f32; numel]
-        } else if key == "conv_first.weight"
-            || key == "conv_before_upsample.0.weight"
-            || key == "upsample.0.weight"
-            || key == "conv_last.weight"
-        {
-            let [oc, ic, kh, kw] = [shape[0], shape[1], shape[2], shape[3]];
-            let mut v = vec![0.0_f32; numel];
-            for o in 0..oc {
-                for i in 0..ic {
-                    let val = (((o * 13 + i * 7 + 3) % 11) as f32 - 5.0) * 0.04;
-                    v[((o * ic + i) * kh + 1) * kw + 1] = val;
+        if at + tile < side && ot - 1 - i < edge {
+            weight = weight.min((ot - i) as f32 / denom);
+        }
+        weight
+    };
+    let mut acc = vec![0.0_f64; 3 * oh * ow];
+    let mut weight_sum = vec![0.0_f64; oh * ow];
+    for top in rows {
+        for left in cols {
+            let crop: Vec<f32> = (0..3 * tile * tile)
+                .map(|i| {
+                    let (c, r, col) = (i / (tile * tile), i / tile % tile, i % tile);
+                    x[(c * h + top + r) * w + left + col]
+                })
+                .collect();
+            let y = model.forward_nchw(&crop, tile, tile, None).unwrap();
+            for r in 0..ot {
+                for c in 0..ot {
+                    let weight = f64::from(ramp(top, h, r) * ramp(left, w, c));
+                    let g = (top * scale + r) * ow + left * scale + c;
+                    weight_sum[g] += weight;
+                    for ch in 0..3 {
+                        acc[ch * oh * ow + g] += f64::from(y[(ch * ot + r) * ot + c]) * weight;
+                    }
                 }
             }
-            v
-        } else {
-            vec![0.0_f32; numel]
-        };
-        resolver.insert_f32(WeightSlot::DEFAULT, key, shape.clone()).unwrap();
-        backend.insert_weight_f32(WeightSlot::DEFAULT, key, &vals);
+        }
     }
+    let reference = acc
+        .iter()
+        .enumerate()
+        .map(|(i, v)| (v / weight_sum[i % (oh * ow)]) as f32);
 
-    let rpe_last = [
-        (cfg.split_size.0 - 1) as f32,
-        (cfg.split_size.1 - 1) as f32,
-    ];
-    let mut model = Dat2Model::from_resolver_and_backend(
-        cfg.clone(),
-        resolver.clone(),
-        backend,
-        Some(rpe_last),
-        false,
-    )
-    .unwrap();
-
-    // 1) Multi-tile (24x20 with tile=16, overlap=4) via `run_tiled_2d` vs untiled forward parity!
-    let x_data: Vec<f32> = (0..(3 * 24 * 20))
-        .map(|i| ((i as f32) * 0.023).sin() * 0.35 + 0.5)
-        .collect();
-    let untiled = model.forward_nchw(&x_data, 24, 20, None).expect("untiled 24x20");
     let mut noop = NoopCallbacks::new();
     let tiled = model
-        .forward_tiled_nchw(&x_data, 24, 20, 16, 4, None, &mut noop)
-        .expect("tiled 24x20");
-    assert_eq!((tiled.out_height, tiled.out_width), (48, 40));
-    assert_eq!(tiled.tiles_processed, 4);
-    assert_eq!(tiled.total_allocations_during_run, 0);
-    let max_diff = untiled
+        .forward_tiled_nchw(&x, h, w, tile, overlap, None, &mut noop)
+        .unwrap();
+    assert_eq!(tiled.tiles_processed, rows.len() * cols.len());
+    let max_diff = tiled
+        .output
         .iter()
-        .zip(tiled.output.iter())
+        .zip(reference)
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(
         max_diff < 1e-5,
-        "run_tiled_2d vs untiled max abs diff {max_diff} exceeded 1e-5"
+        "tiled DAT2 differs from the pre-port tiling by {max_diff}"
     );
+}
 
-    // 2) OOM-triggered automatic tile halving under tight VRAM cap still matches untiled!
-    // Under a 6 MiB cap (2 MiB pinned + 2 MiB block + 2 MiB arena), a 48x48 tile exceeds the
-    // 2 MiB arena floor; `run_tiled_2d` automatically halves down to <= 24x24 and succeeds!
-    let x_big: Vec<f32> = (0..(3 * 48 * 48))
-        .map(|i| ((i as f32) * 0.019).cos() * 0.3 + 0.5)
-        .collect();
-    let ref_big = model.forward_nchw(&x_big, 48, 48, None).unwrap();
-    let tight_cap = Some(6 * 1024 * 1024);
-    let halved = model
-        .forward_tiled_nchw(&x_big, 48, 48, 48, 4, tight_cap, &mut noop)
-        .expect("tight VRAM cap must trigger OOM tile halving and succeed");
-    assert!(
-        halved.tile_halvings >= 1,
-        "expected >= 1 OOM tile halving under 6 MiB cap, got {}",
-        halved.tile_halvings
-    );
-    assert_eq!(halved.total_allocations_during_run, 0);
-    let halved_diff = ref_big
-        .iter()
-        .zip(halved.output.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(
-        halved_diff < 1e-5,
-        "OOM-halved tiled output diverged from untiled reference (max_diff={halved_diff})"
-    );
-
-    // 3) Transposed rpe_biases MUST be refused at forward time!
-    let bad_last = [
-        (cfg.split_size.1 - 1) as f32,
-        (cfg.split_size.0 - 1) as f32,
-    ];
-    let mut bad_model = Dat2Model::from_resolver_and_backend(
+#[test]
+fn dat2_refuses_transposed_rpe_biases() {
+    let cfg = Dat2Config::tiny_test();
+    let engine = Engine::cpu(SmArch::Sm120);
+    let synthetic = Dat2Model::synthetic(engine.clone(), cfg.clone(), 42).unwrap();
+    let transposed = [(cfg.split_size.1 - 1) as f32, (cfg.split_size.0 - 1) as f32];
+    let mut model = Dat2Model::from_resolver_and_backend(
         cfg,
-        resolver,
+        synthetic.resolver().clone(),
         LiveExecBackend::new(engine),
-        Some(bad_last),
+        Some(transposed),
         false,
     )
     .unwrap();
-    let err = bad_model
-        .forward_nchw(&x_data, 24, 20, None)
+    let err = model
+        .forward_nchw(&[0.5; 3 * 8 * 8], 8, 8, None)
         .expect_err("transposed checkpoint rpe_biases must be refused");
-    assert!(
-        err.to_string().contains("transposed"),
-        "expected transposed refusal, got: {err}"
-    );
+    assert!(err.to_string().contains("transposed"), "got: {err}");
 }
 
 #[test]

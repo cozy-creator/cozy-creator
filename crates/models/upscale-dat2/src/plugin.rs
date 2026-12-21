@@ -1,5 +1,5 @@
 //! Thin [`ModelPlugin`] adapter for **Upscale Models / DAT2** (`_/upscale-models`,
-//! alias `_/upscale-dat2`) delegating 100% of execution, 2D tiling, feather blending,
+//! alias `_/upscale-dat2`) delegating 100% of execution, 2D tiling, seam blending,
 //! OOM step-down / tile halving, and cancellation to `strassen::author::run_tiled_2d` +
 //! `strassen::exec::CudaExecBackend`.
 

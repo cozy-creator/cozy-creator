@@ -45,6 +45,9 @@ pub const TILE: usize = 512;
 /// Overlap between adjacent tiles in input pixels (`upscale_models/model.py`).
 pub const OVERLAP: usize = 32;
 
+/// Tile sides are multiples of this (`upscale_models/model.py`).
+pub const ALIGN: usize = 32;
+
 /// Minimum spatial side supported by DAT (`SizeRequirements(minimum=16)`).
 pub const MIN_SIDE: usize = 16;
 
@@ -848,9 +851,10 @@ impl Dat2Model {
 
     /// Overlap-tiled FP32 forward pass powered strictly by [`strassen::author::run_tiled_2d`]!
     ///
-    /// Applies DAT2 min-16 replicate padding, channel mean/range normalization, delegates the full
-    /// tile grid, linear feather seam blending, plan caching, OOM step-down + automatic tile
-    /// halving, cancellation, and progress callbacks to `run_tiled_2d`, then denormalizes & crops.
+    /// Applies DAT2 min-16 replicate padding, channel mean/range normalization, delegates the
+    /// tile grid (fewest equal [`ALIGN`]-aligned tiles), open-ramp seam blending, OOM step-down,
+    /// tile halving, cancellation, and progress callbacks to `run_tiled_2d`, then denormalizes
+    /// and crops. Matches the pre-#5306 `upscale_models` tiling.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_tiled_nchw(
         &mut self,
@@ -882,6 +886,7 @@ impl Dat2Model {
         let tiled_cfg = Tiled2dConfig::new(tile, tile, overlap, overlap, budget)
             .with_scale_factor(self.config.scale)
             .with_min_tile_size(MIN_SIDE.min(tile))
+            .with_align(ALIGN)
             .with_dtype(DType::F32);
 
         let cfg = &self.config;
