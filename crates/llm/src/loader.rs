@@ -2325,18 +2325,42 @@ impl GgufMetadataPlan {
     /// weights with 0s reload, while checkpoints with differing vocabs, special tokens, or
     /// `add_bos_token` reload cleanly instead of silently aliasing.
     pub fn vocab_tokenizer_fingerprint(&self) -> Option<String> {
+        self.kv_fingerprint(b"cozy-llm-vocab-fp-v1\0", |key| {
+            key.starts_with("tokenizer.") && key != "tokenizer.chat_template"
+        })
+    }
+
+    /// The resident engine has already interpreted these settings. Use the same typed
+    /// metadata after HF synthesis, GGUF import and layer selection that the engine sees.
+    /// Vocabulary is keyed separately. Descriptions, attribution and shard bookkeeping
+    /// have no bearing on the model's math.
+    pub(crate) fn model_config_fingerprint(&self) -> Option<String> {
+        self.kv_fingerprint(b"cozy-llm-model-config-v1\0", |key| {
+            match key.split_once('.') {
+                Some(("general", name)) => matches!(
+                    name,
+                    "architecture" | "type" | "file_type" | "quantization_version"
+                ),
+                Some(("tokenizer" | "split", _)) => false,
+                _ => true,
+            }
+        })
+    }
+
+    fn kv_fingerprint(&self, domain: &[u8], include: impl Fn(&str) -> bool) -> Option<String> {
         let mut entries: Vec<(&str, &GgufValue)> = self
             .kv
             .iter()
-            .filter(|(k, _)| k.starts_with("tokenizer.") && k != "tokenizer.chat_template")
+            .filter(|(k, _)| include(k))
             .map(|(k, v)| (k.as_str(), v))
             .collect();
         if entries.is_empty() {
             return None;
         }
+        // Stable order preserves duplicate-key precedence in imported GGUF metadata.
         entries.sort_by_key(|(k, _)| *k);
         let mut h = tensorfs::sha256::Sha256::new();
-        h.update(b"cozy-llm-vocab-fp-v1\0");
+        h.update(domain);
         h.update(&(entries.len() as u64).to_le_bytes());
         for (k, v) in entries {
             h.update(&(k.len() as u64).to_le_bytes());

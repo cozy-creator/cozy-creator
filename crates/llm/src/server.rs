@@ -848,8 +848,7 @@ pub enum MmprojSource {
     DeferredBundled,
 }
 
-/// Shared resident GPU LLM weight slot keyed by `component_weights_fingerprint` so multiple
-/// checkpoints with identical weight tensors share one GPU model with 0s reload.
+/// Shared engine for compatible tensor bytes, model settings, vocabulary and overlays.
 struct ResidentWeightSlot {
     weight_bytes: u64,
     /// Accounted GPU VRAM footprint of this resident weight slot (measured GPU allocator delta /
@@ -1231,8 +1230,7 @@ pub struct ExecutorServer {
     constructions: HashMap<String, LoadedConstruction>,
     /// LRU order of loaded construction keys (front = least recently used, back = most recently used).
     lru_order: VecDeque<String>,
-    /// Resident GPU LLM weight pool keyed by `component_weights_fingerprint` so checkpoints with
-    /// identical weights and differing tokenizer/chat-template metadata share one GPU engine.
+    /// Resident engines keyed by weights, model settings, vocabulary, LoRA and projector identity.
     resident_weights: HashMap<String, ResidentWeightSlot>,
     /// LRU order of resident weight fingerprints (front = least recently used, back = most recently used).
     weight_lru_order: VecDeque<String>,
@@ -2530,21 +2528,35 @@ impl ExecutorServer {
     }
 
     fn on_load(&mut self, load: Load) -> Value {
-        let incoming_snapshot = load
-            .models
-            .first()
-            .map(|b| b.snapshot.as_str())
-            .unwrap_or("");
+        let Some(binding) = load.models.first() else {
+            return refusal("load", "invalid_load", "load command contained no model bindings");
+        };
+        let construction_app = if binding.application.is_empty() {
+            self.application.clone()
+        } else {
+            binding.application.clone()
+        };
         let incoming_lora_snapshots: Vec<String> = load
             .models
             .iter()
             .skip(1)
             .map(|b| b.snapshot.clone())
             .collect();
+        // A name alone identifies neither an inline view nor a selection within a
+        // checkpoint. Explicit adapters have independent selectors, so resolve them
+        // below before considering the resident pool. Never trust a view's label as
+        // proof of the actual header opened for a previous load.
         if let Some(existing) = self.constructions.get(&load.construction)
-            && (incoming_snapshot.is_empty() || existing.snapshot == incoming_snapshot)
-            && existing.lora_snapshots == incoming_lora_snapshots
-            && incoming_lora_snapshots.iter().all(|s| !s.is_empty())
+            && binding.view.is_none()
+            && !binding.snapshot.is_empty()
+            && incoming_lora_snapshots.is_empty()
+            && existing.lora_snapshots.is_empty()
+            && existing.snapshot == binding.snapshot
+            && existing.checkpoint.id().sha256
+                == binding.snapshot.strip_prefix("sha256:").unwrap_or(&binding.snapshot)
+            && existing.application == construction_app
+            && existing.store_root == OpenedBinding::store_path(binding, &self.root)
+            && existing.component == OpenedBinding::select_component(&existing.checkpoint, binding)
         {
             let fp = existing.weights_fingerprint.clone();
             let weight_bytes = existing.weight_bytes;
@@ -2568,9 +2580,6 @@ impl ExecutorServer {
         }
 
         let t0 = Instant::now();
-        let Some(binding) = load.models.first() else {
-            return refusal("load", "invalid_load", "load command contained no model bindings");
-        };
         let opened_base =
             match OpenedBinding::open(binding, "model", &self.root, &self.active_fetcher) {
                 Ok(opened) => opened,
@@ -2636,7 +2645,7 @@ impl ExecutorServer {
             skip_lm_head: self.engine_config.skip_lm_head,
         };
         // Build the CPU-only metadata plan ONCE BEFORE checking resident reuse or evicting any
-        // warm models so we can compute the vocab-only tokenizer fingerprint (LE-3) and validate
+        // warm models so we can fingerprint execution metadata and vocabulary (LE-3) and validate
         // LoRA module coverage (LE-5) without disturbing healthy resident weights on failure.
         let t_plan = Instant::now();
         let plan = match GgufMetadataPlan::from_checkpoint_with_options(
@@ -2713,11 +2722,15 @@ impl ExecutorServer {
             ),
             None => lora_combined_fingerprint,
         };
-        let weights_fingerprint = match plan.vocab_tokenizer_fingerprint() {
+        let with_vocab = match plan.vocab_tokenizer_fingerprint() {
             Some(vocab_fp) => hex_digest(
                 format!("{mmproj_combined_fingerprint}|vocab:{vocab_fp}").as_bytes(),
             ),
             None => mmproj_combined_fingerprint,
+        };
+        let weights_fingerprint = match plan.model_config_fingerprint() {
+            Some(config) => hex_digest(format!("{with_vocab}|model-config:{config}").as_bytes()),
+            None => with_vocab,
         };
         // Pure in-memory metadata check (0 ms, 0 disk I/O): defer actual `mmproj` GGUF v3
         // synthesis & disk materialization strictly until a multimodal `Invoke` carries visual
@@ -2749,11 +2762,6 @@ impl ExecutorServer {
             let shared_engine = Arc::clone(&slot.engine);
 
             let construction_name = load.construction;
-            let construction_app = if !binding.application.is_empty() {
-                binding.application.clone()
-            } else {
-                self.application.clone()
-            };
             let prev_fp = self.constructions.insert(
                 construction_name.clone(),
                 LoadedConstruction {
@@ -2789,7 +2797,7 @@ impl ExecutorServer {
                 construction = %construction_name,
                 weights_fingerprint = %weights_fingerprint,
                 reuse_ms,
-                "reused resident GPU LLM weights via weights+vocab fingerprint (0s weight reload)"
+                "reused resident GPU LLM engine with matching weights, model settings and vocabulary"
             );
             let snap = self.allocator.snapshot();
             let facts = LoadFacts {
@@ -3277,11 +3285,6 @@ impl ExecutorServer {
                 engine: Arc::clone(&shared_engine),
             },
         );
-        let construction_app = if !binding.application.is_empty() {
-            binding.application.clone()
-        } else {
-            self.application.clone()
-        };
         self.constructions.insert(
             construction_name.clone(),
             LoadedConstruction {
@@ -4785,6 +4788,10 @@ struct OpenedBinding {
 }
 
 impl OpenedBinding {
+    fn store_path<'a>(binding: &'a executor_api::Binding, fallback: &'a Path) -> &'a Path {
+        if binding.store.is_empty() { fallback } else { Path::new(&binding.store) }
+    }
+
     fn open(
         binding: &executor_api::Binding,
         role: &str,
@@ -4799,11 +4806,7 @@ impl OpenedBinding {
             ));
         }
         let label = describe_binding_label(binding);
-        let store_path = if binding.store.is_empty() {
-            fallback_store.to_path_buf()
-        } else {
-            PathBuf::from(&binding.store)
-        };
+        let store_path = Self::store_path(binding, fallback_store).to_path_buf();
         let store = ReadOnlyStore::open(&store_path).map_err(|err| {
             refusal(
                 "load",
@@ -4823,6 +4826,11 @@ impl OpenedBinding {
                     format!("failed to open checkpoint for {role} {label}: {err}"),
                 )
             })?;
+        let component = Self::select_component(&checkpoint, binding);
+        Ok(Self { label, store_path, checkpoint, component })
+    }
+
+    fn select_component(checkpoint: &Checkpoint, binding: &executor_api::Binding) -> Option<String> {
         let has_weights = |name: &str| {
             checkpoint.component(name).is_ok_and(|c| {
                 !c.tensors.is_empty()
@@ -4832,7 +4840,7 @@ impl OpenedBinding {
                     })
             })
         };
-        let component = binding
+        binding
             .components
             .iter()
             .find(|name| has_weights(name))
@@ -4856,13 +4864,7 @@ impl OpenedBinding {
                     .find(|name| checkpoint.component(name).is_ok())
                     .map(str::to_owned)
             })
-            .or_else(|| binding.components.first().cloned());
-        Ok(Self {
-            label,
-            store_path,
-            checkpoint,
-            component,
-        })
+            .or_else(|| binding.components.first().cloned())
     }
 }
 
@@ -6715,6 +6717,295 @@ mod tests {
             vec!["llm-mistral"]
         );
         srv_thread.join().expect("join multi server").expect("clean idle exit");
+    }
+
+    #[cfg(not(feature = "llama"))]
+    mod semantic_cache {
+        use super::*;
+        use executor_api::{Binding, View};
+        use tensorfs::format::{Body, ClassRef, Component, Dtype, Header, Location, Tensor};
+
+        fn qwen(store: &Store, theta: f64, epsilon: f64, template: &str) -> Header {
+            let tokenizer = json!({"model": {"vocab": {"a": 0, "b": 1}, "merges": []}});
+            let config = json!({
+                "model_type": "qwen3", "hidden_size": 32, "intermediate_size": 64,
+                "max_position_embeddings": 2048, "num_attention_heads": 4,
+                "num_hidden_layers": 1, "vocab_size": 2, "rope_theta": theta,
+                "rms_norm_eps": epsilon,
+            });
+            let chunk = store.put_bytes(&[0x42; 4096]).unwrap();
+            let component = Component {
+                name: "text_encoder".into(),
+                class: ClassRef::new("transformers", "4", "Qwen3ForCausalLM"),
+                config: config.as_object().unwrap().clone(),
+                tensors: vec![Tensor {
+                    key: "model.layers.0.self_attn.q_proj.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![32, 32],
+                    body: Body::Data(Location {
+                        chunk: 0,
+                        offset: 0,
+                        length: 4096,
+                    }),
+                }],
+                assets: BTreeMap::from([
+                    (
+                        "tokenizer.json".into(),
+                        store.put_bytes(tokenizer.to_string().as_bytes()).unwrap(),
+                    ),
+                    (
+                        "chat_template.jinja".into(),
+                        store.put_bytes(template.as_bytes()).unwrap(),
+                    ),
+                ]),
+                config_file: None,
+            };
+            Header::new(vec![chunk], None, vec![component], BTreeMap::new()).unwrap()
+        }
+
+        fn binding(store: &Store, header: &Header) -> Binding {
+            Binding {
+                snapshot: store.put_bytes(&header.to_cbor().unwrap()).unwrap().id(),
+                components: vec!["text_encoder".into()],
+                ..Binding::default()
+            }
+        }
+
+        fn load(server: &mut ExecutorServer, name: &str, binding: Binding) -> Value {
+            load_bindings(server, name, vec![binding])
+        }
+
+        fn load_bindings(server: &mut ExecutorServer, name: &str, models: Vec<Binding>) -> Value {
+            let cmd = Load {
+                construction: name.into(),
+                models,
+                actor: String::new(),
+                devices: String::new(),
+                tensorfs: None,
+                attention_pin: String::new(),
+                store_leases: Vec::new(),
+            };
+            let reply = server
+                .handle(Command::Load(Box::new(cmd)), &mut Vec::new())
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            reply
+        }
+
+        #[test]
+        fn normalized_model_settings_distinguish_engines_but_not_prompt_metadata() {
+            use crate::loader::GgufValue;
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let mut open = |name: &str, theta, eps, template: &str| {
+                load(
+                    &mut server,
+                    name,
+                    binding(&store, &qwen(&store, theta, eps, template)),
+                )
+            };
+            let base = open("base", 10_000., 1e-6, "original");
+            let chat = open("chat", 10_000., 1e-6, "changed");
+            assert_eq!(chat["weights_fingerprint"], base["weights_fingerprint"]);
+            assert_eq!(chat["reused"], true);
+            let theta = open("theta", 20_000., 1e-6, "original");
+            let eps = open("epsilon", 10_000., 1e-5, "original");
+            let reference = &server.constructions["base"];
+            assert_ne!(server.constructions["chat"].plan.kv, reference.plan.kv);
+            for (name, reply, key, expected) in [
+                ("theta", theta, "qwen3.rope.freq_base", 20_000.),
+                (
+                    "epsilon",
+                    eps,
+                    "qwen3.attention.layer_norm_rms_epsilon",
+                    1e-5,
+                ),
+            ] {
+                let other = &server.constructions[name];
+                let weights = |c: &LoadedConstruction| {
+                    compute_llm_weights_fingerprint(&c.checkpoint, c.component.as_deref())
+                };
+                assert_eq!(weights(reference), weights(other));
+                assert_eq!(
+                    reference.plan.vocab_tokenizer_fingerprint(),
+                    other.plan.vocab_tokenizer_fingerprint()
+                );
+                assert!(
+                    other
+                        .plan
+                        .kv
+                        .contains(&(key.into(), GgufValue::Float32(expected)))
+                );
+                assert_eq!(reply["reused"], false, "{name}");
+                assert_ne!(reply["weights_fingerprint"], base["weights_fingerprint"]);
+            }
+            assert_eq!(server.resident_weight_count(), 3);
+        }
+
+        #[test]
+        fn model_config_uses_typed_values_with_stable_key_order() {
+            use crate::loader::GgufValue::{Float32, String as Text, Uint32};
+            let mut plan = GgufMetadataPlan {
+                kv: vec![
+                    ("general.architecture".into(), Text("qwen3".into())),
+                    ("qwen3.rope.freq_base".into(), Float32(10_000.)),
+                ],
+                ..Default::default()
+            };
+            let original = plan.model_config_fingerprint().unwrap();
+            plan.kv.reverse();
+            assert_eq!(plan.model_config_fingerprint().unwrap(), original);
+            plan.kv[0].1 = Uint32(10_000);
+            assert_ne!(plan.model_config_fingerprint().unwrap(), original);
+            plan.kv[0].1 = Float32(10_000.);
+            plan.kv[1].1 = Text("qwen35".into());
+            assert_ne!(plan.model_config_fingerprint().unwrap(), original);
+        }
+
+        #[test]
+        fn direct_gguf_keeps_descriptions_shareable_and_separates_vocab_and_projectors() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let snap = write_minimal_q8_checkpoint(&store, 0x13);
+            let ck = store
+                .checkpoint_by_digest(snap.strip_prefix("sha256:").unwrap())
+                .unwrap();
+            let mut variant = |name: &str, theta, bos, projector: &[u8]| {
+                let mut component = ck.components()[0].clone();
+                let kv = &mut component.config["gguf"];
+                kv["general.name"] = json!({"type": "STRING", "value": name});
+                kv["general.description"] = json!({"type": "STRING", "value": name});
+                kv["tokenizer.chat_template"] = json!({"type": "STRING", "value": name});
+                kv["qwen35.rope.freq_base"] = json!({"type": "FLOAT32", "value": theta});
+                kv["tokenizer.ggml.bos_token_id"] = json!({"type": "UINT32", "value": bos});
+                component.assets.insert(
+                    "README.md".into(),
+                    store.put_bytes(name.as_bytes()).unwrap(),
+                );
+                component
+                    .assets
+                    .insert("mmproj.gguf".into(), store.put_bytes(projector).unwrap());
+                let header = Header::new(
+                    ck.header().chunks.clone(),
+                    None,
+                    vec![component],
+                    BTreeMap::new(),
+                )
+                .unwrap();
+                load(&mut server, name, binding(&store, &header))
+            };
+            let base = variant("base", 10_000., 1, b"projector a");
+            // The two theta values round to the same effective GGUF float32.
+            let metadata = variant("metadata", 10_000.000_01, 1, b"projector a");
+            assert_eq!(metadata["reused"], true);
+            assert_eq!(metadata["weights_fingerprint"], base["weights_fingerprint"]);
+            for distinct in [
+                variant("theta", 20_000., 1, b"projector a"),
+                variant("vocab", 10_000., 2, b"projector a"),
+                variant("projector", 10_000., 1, b"projector b"),
+            ] {
+                assert_eq!(distinct["reused"], false);
+                assert_ne!(distinct["weights_fingerprint"], base["weights_fingerprint"]);
+            }
+        }
+
+        #[test]
+        fn repeated_name_resolves_adapter_component_before_sharing() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let base = binding(&store, &qwen(&store, 10_000., 1e-6, "same"));
+            let factor = |suffix: &str, shape, offset| Tensor {
+                key: format!("model.layers.0.self_attn.q_proj.lora_{suffix}.weight"),
+                dtype: Dtype::F32,
+                shape,
+                body: Body::Data(Location {
+                    chunk: 0,
+                    offset,
+                    length: 128,
+                }),
+            };
+            let adapter = |name: &str| Component {
+                name: name.into(),
+                class: ClassRef::new("peft", "1", "Lora"),
+                tensors: vec![factor("A", vec![1, 32], 0), factor("B", vec![32, 1], 4096)],
+                ..Default::default()
+            };
+            let header = Header::new(
+                vec![store.put_bytes(&[0; 4096 + 128]).unwrap()],
+                None,
+                vec![adapter("a"), adapter("b")],
+                BTreeMap::new(),
+            )
+            .unwrap();
+            let mut lora = binding(&store, &header);
+            let mut apply = |component: &str| {
+                lora.components = vec![component.into()];
+                load_bindings(&mut server, "same", vec![base.clone(), lora.clone()])
+            };
+            let first = apply("a");
+            assert_eq!(apply("a")["reused"], true);
+            let second = apply("b");
+            assert_eq!(second["reused"], false);
+            assert_ne!(first["weights_fingerprint"], second["weights_fingerprint"]);
+        }
+
+        #[test]
+        fn name_hit_must_not_mask_a_different_inline_header() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let original = binding(&store, &qwen(&store, 10_000., 1e-6, "same"));
+            let base = load(&mut server, "same", original.clone());
+            let view = View {
+                header: base64::engine::general_purpose::STANDARD
+                    .encode(qwen(&store, 20_000., 1e-6, "same").to_cbor().unwrap()),
+                own: vec![],
+            };
+            for snapshot in [String::new(), original.snapshot.clone()] {
+                let inline = Binding {
+                    snapshot,
+                    view: Some(view.clone()),
+                    ..original.clone()
+                };
+                let reply = load(&mut server, "same", inline);
+                assert_eq!(reply["reused"], false);
+                assert_ne!(reply["weights_fingerprint"], base["weights_fingerprint"]);
+                let restored = load(&mut server, "same", original.clone());
+                assert_eq!(restored["weights_fingerprint"], base["weights_fingerprint"]);
+            }
+        }
+
+        #[test]
+        fn name_hit_must_not_mask_a_component_change_within_the_same_snapshot() {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::shared(dir.path()).unwrap();
+            let mut server = ExecutorServer::with_default_allocator(dir.path().into());
+            let header = qwen(&store, 10_000., 1e-6, "same");
+            let first = header.components()[0].clone();
+            let mut second = first.clone();
+            second.name = "other".into();
+            second.config.insert("rope_theta".into(), json!(20_000.));
+            let combined =
+                Header::new(header.chunks, None, vec![first, second], BTreeMap::new()).unwrap();
+            let mut b = binding(&store, &combined);
+            let original = load(&mut server, "same", b.clone());
+            assert_eq!(load(&mut server, "same", b.clone())["reused"], true);
+            b.components = vec!["other".into()];
+            let result = load(&mut server, "same", b);
+            assert_eq!(
+                server.constructions["same"].component.as_deref(),
+                Some("other")
+            );
+            assert_eq!(result["reused"], false);
+            assert_ne!(
+                result["weights_fingerprint"],
+                original["weights_fingerprint"]
+            );
+        }
     }
 
     #[cfg(not(feature = "llama"))]
