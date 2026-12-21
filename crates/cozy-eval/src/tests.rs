@@ -6648,3 +6648,24 @@ fn required_identity_multi_ref_penalizes_incomplete_group_per_view() {
     assert_eq!(result.similarity, Some(0.75));
     assert_eq!(result.status, FaceIdStatus::MissingFaceInOutput);
 }
+
+#[test]
+fn video_identity_detector_failure_is_not_a_confirmed_miss() {
+    struct FailSecondFrame;
+    impl FaceDetector for FailSecondFrame {
+        fn detect(&self, image: &RgbImage) -> face_detailer::Result<Vec<DetectedFace>> {
+            if image.data[0] == 42 {
+                return Err(face_detailer::FaceDetailerError::Config("detector offline".into()));
+            }
+            Ok(vec![make_face(60.0, 64.0, 44.0, 52.0, 0.98)])
+        }
+    }
+    let frames = [solid_image(128, 128, [1; 3]), solid_image(128, 128, [42; 3])];
+    let report = crate::metrics::video::compute_video_face_id_report_multi_ref(
+        &frames,
+        &frames[..1],
+        &FaceIdScorer::new(FailSecondFrame, ConstantFaceEmbedding),
+    );
+    assert_eq!(report.coverage_weighted_similarity, None);
+    assert_eq!(report.missed_face_frames, 0);
+}
