@@ -12,6 +12,21 @@ pub mod targets;
 
 pub use cozy_plugin_spec::{ModelSpec, RuntimeKind};
 
+// Fail at compile time, including in clients which never construct a GPU worker.
+const fn checked(spec: ModelSpec) -> ModelSpec {
+    assert!(!spec.parallel_degrees.is_empty(), "missing parallel degree");
+    let mut i = 0;
+    while i < spec.parallel_degrees.len() {
+        assert!(spec.parallel_degrees[i] > 0, "invalid parallel degree");
+        i += 1;
+    }
+    if let Some(c) = spec.canvas {
+        assert!(c.grid > 0 && c.min_side > 0 && c.min_side <= c.max_side, "invalid canvas bounds");
+        assert!(0.0 < c.default_mp && c.default_mp <= c.max_mp && c.max_mp.is_finite(), "invalid megapixels");
+    }
+    spec
+}
+
 // Existing clients see the same entrypoint order even when the conversion is authored separately.
 const fn with_conversion<const N: usize>(
     entries: &[cozy_plugin_spec::EntrypointSpec],
@@ -149,6 +164,23 @@ mod tests {
                     func["name"]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn typed_declarations_reject_invalid_limits() {
+        let base = models::flux_3_klein::SPEC;
+        for degrees in [&[][..], &[1, 0][..]] {
+            assert!(std::panic::catch_unwind(|| checked(ModelSpec { parallel_degrees: degrees, ..base })).is_err());
+        }
+        let c = base.canvas.unwrap();
+        for bad in [
+            cozy_plugin_spec::CanvasPolicy { grid: 0, ..c },
+            cozy_plugin_spec::CanvasPolicy { min_side: c.max_side + 1, ..c },
+            cozy_plugin_spec::CanvasPolicy { max_mp: f64::NAN, ..c },
+            cozy_plugin_spec::CanvasPolicy { default_mp: c.max_mp + 1.0, ..c },
+        ] {
+            assert!(std::panic::catch_unwind(|| checked(ModelSpec { canvas: Some(bad), ..base })).is_err());
         }
     }
 

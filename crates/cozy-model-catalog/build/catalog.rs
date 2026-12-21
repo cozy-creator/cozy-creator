@@ -2,130 +2,44 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use serde::Deserialize;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Package {
-    module: String,
-    id: String,
-    aliases: Vec<String>,
-    release: String,
-    revision: u64,
-    updated_at: String,
-    title: String,
-    summary: String,
-    runtime: Runtime,
-    family: String,
-    application: String,
-}
-
-#[derive(Deserialize, Debug)]
-#[serde(rename_all = "snake_case")]
-enum Runtime {
-    Strassen,
-    NativeLlm,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Requirements {
-    parallel_degrees: Vec<usize>,
-    canvas: Option<Canvas>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Canvas {
-    grid: u32,
-    min_side: u32,
-    max_side: u32,
-    max_mp: f64,
-    default_mp: f64,
-}
-
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+fn read(path: &Path) -> Result<toml::Value, String> {
     println!("cargo:rerun-if-changed={}", path.display());
     let text = fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
     toml::from_str(&text).map_err(|err| format!("{}: {err}", path.display()))
 }
 
-fn declaration(dir: &Path, conversions: &Path) -> Result<(String, String), String> {
-    let Package {
-        module,
-        id,
-        aliases,
-        release,
-        revision,
-        updated_at,
-        title,
-        summary,
-        runtime,
-        family,
-        application,
-    } = read(&dir.join("model.toml"))?;
-    let Requirements {
-        parallel_degrees,
-        canvas,
-    } = read(&dir.join("requirements.toml"))?;
-    if parallel_degrees.is_empty() || parallel_degrees.contains(&0) {
-        return Err(format!(
-            "{id}: parallel_degrees must contain positive degrees"
-        ));
-    }
-    let canvas = match canvas {
-        None => "None".to_owned(),
-        Some(Canvas {
-            grid,
-            min_side,
-            max_side,
-            max_mp,
-            default_mp,
-        }) => {
-            if grid == 0
-                || min_side == 0
-                || min_side > max_side
-                || !(0.0 < default_mp && default_mp <= max_mp && max_mp.is_finite())
-            {
-                return Err(format!("{id}: invalid canvas bounds"));
-            }
-            format!(
-                "Some(cozy_plugin_spec::CanvasPolicy {{
-                grid: {grid}, min_side: {min_side}, max_side: {max_side},
-                max_mp: {max_mp:?}, default_mp: {default_mp:?}
-            }})"
-            )
-        }
-    };
+fn declaration(
+    dir: &Path,
+    cargo: &toml::Value,
+    conversions: &Path,
+) -> Result<(String, String), String> {
+    let module = cargo
+        .get("lib")
+        .and_then(|lib| lib.get("name"))
+        .or_else(|| cargo["package"].get("name"))
+        .and_then(toml::Value::as_str)
+        .ok_or_else(|| format!("{}: missing package or library name", dir.display()))?
+        .replace('-', "_");
     let source = dir.join("src/catalog.rs");
     if !source.is_file() {
         return Err(format!("missing {}", source.display()));
     }
     // Preserve the original package surface without requiring model authors to ship recipes.
     let path = conversions.join(format!("{module}.rs"));
-    let (conversion_module, entrypoints, recipes) = if path.is_file() {
+    let (conversion_module, extra) = if path.is_file() {
         (
             format!("#[path = {path:?}] mod conversion;"),
-            "&crate::with_conversion::<{ ENTRYPOINTS.len() + 1 }>(ENTRYPOINTS, conversion::POSITION, conversion::QUANTIZE)",
-            "conversion::RECIPES",
+            "entrypoints: &crate::with_conversion::<{ MODEL.entrypoints.len() + 1 }>(MODEL.entrypoints, conversion::POSITION, conversion::QUANTIZE), recipes: conversion::RECIPES,",
         )
     } else {
-        (String::new(), "ENTRYPOINTS", "&[]")
+        (String::new(), "")
     };
-    // Only the checked module identifier goes into Rust syntax. Strings use escaped literals.
     let body = format!(
         r#"
         pub mod {module} {{
             include!({source:?});
             {conversion_module}
-            pub const SPEC: crate::ModelSpec = crate::ModelSpec {{
-                id: {id:?}, aliases: &{aliases:?}, release: {release:?}, revision: {revision},
-                updated_at: {updated_at:?}, title: {title:?}, summary: {summary:?},
-                runtime: crate::RuntimeKind::{runtime:?}, family: {family:?}, application: {application:?},
-                parallel_degrees: &{parallel_degrees:?}, canvas: {canvas},
-                entrypoints: {entrypoints}, slots: SLOTS, prompting: PROMPTING,
-                prompting_profiles: PROMPTING_PROFILES, recipes: {recipes}, retired_fields: RETIRED_FIELDS,
-            }};
+            pub const SPEC: crate::ModelSpec = crate::checked(crate::ModelSpec {{ {extra} ..MODEL }});
         }}
     "#
     );
@@ -189,7 +103,7 @@ pub(crate) fn generate(root: &Path) -> Result<String, String> {
             .and_then(|m| m.get("catalog"));
         match opt_in {
             Some(toml::Value::Boolean(true)) => {
-                let (name, body) = declaration(&dir, &conversions)?;
+                let (name, body) = declaration(&dir, &cargo, &conversions)?;
                 insert(&mut modules, name, body)?;
             }
             Some(_) => {

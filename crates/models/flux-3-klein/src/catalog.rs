@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, NativeOutputUnwrapSpec, NativeRewriterSpec, NativeSystemPrompt, NativeUserFormat, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
 use serde_json::Value;
 
 use crate::shared::IMAGE_RESULT_JSON;
@@ -402,4 +402,25 @@ const PROMPTING: PromptingSpec = PromptingSpec {
         ..NativeRewriterSpec::DEFAULT
     }),
     supports_negative: true,
+};
+
+const MODEL: ModelSpec = ModelSpec {
+    id: "_/flux.3-klein",
+    aliases: &["_/flux-3-klein", "_/flux3-klein"],
+    release: "0.13.2",
+    revision: 2,
+    updated_at: "2026-12-18T11:00:00Z",
+    title: "FLUX.3 Klein",
+    summary: "Cozy text-to-image and reference editing with FLUX.3 Klein, distilled and base",
+    runtime: RuntimeKind::Strassen,
+    family: "flux3-klein",
+    application: "flux_3_klein:app",
+    entrypoints: ENTRYPOINTS,
+    slots: SLOTS,
+    parallel_degrees: &[1],
+    canvas: Some(CanvasPolicy { grid: 16, min_side: 64, max_side: 4096, max_mp: 4.0, default_mp: 4.0 }),
+    prompting: PROMPTING,
+    prompting_profiles: PROMPTING_PROFILES,
+    recipes: &[],
+    retired_fields: RETIRED_FIELDS,
 };

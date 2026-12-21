@@ -1,8 +1,0 @@
-parallel_degrees = [1]
-
-[canvas]
-grid = 16
-min_side = 64
-max_side = 4096
-max_mp = 4.0
-default_mp = 4.0
