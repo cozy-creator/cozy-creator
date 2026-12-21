@@ -1545,7 +1545,7 @@ pub fn is_minimax_h3_upscale_entrypoint(entrypoint: &str) -> bool {
 pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<String>), String> {
     if !raw.is_finite() || raw <= 0.0 || raw >= 1.0 {
         return Err(format!(
-            "minimax-h3/upscale `strength` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
+            "minimax-h3/upscale `denoise` ({raw}) must be finite and in (0, 1) (supported: 0.7, 0.8, 0.909375)"
         ));
     }
     let nearest = H3_REGENERATE_STARTS
@@ -1555,7 +1555,7 @@ pub fn snap_regenerate_strength(raw: f64) -> std::result::Result<(f64, Option<St
         .unwrap_or(H3_UPSCALE_DEFAULT_STRENGTH);
     let warn = if (raw * 1000.0).round() != (nearest * 1000.0).round() {
         Some(format!(
-            "strength {raw} runs at {nearest}, the nearest served"
+            "denoise {raw} runs at {nearest}, the nearest served"
         ))
     } else {
         None
@@ -1672,7 +1672,7 @@ pub fn prepare_upscale_request(input: &UpscaleInput) -> ModelResult<MinimaxH3Pre
         &input.prompt.text,
         input.video.description.as_deref(),
         &input.to,
-        input.strength,
+        input.denoise,
         "standard",
         None,
     )
@@ -1693,7 +1693,7 @@ pub fn prepare_regenerate_shot_request(
         &input.prompt,
         None,
         &input.resolution,
-        input.strength,
+        input.denoise,
         &input.quality,
         Some(input.seed),
     )

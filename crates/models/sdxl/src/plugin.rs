@@ -1147,7 +1147,7 @@ fn normalize_sdxl_request(
 
     if !strength_val.is_finite() || strength_val <= 0.0 || strength_val > 1.0 {
         return Err(ModelError::InvalidInput(format!(
-            "`strength`/`denoise` ({strength_val}) must be finite and in (0.0, 1.0]"
+            "`denoise` ({strength_val}) must be finite and in (0.0, 1.0]"
         )));
     }
     let reference_strength = reference_strength_val as f32;
@@ -1568,7 +1568,7 @@ fn normalize_generate_inputs(
         megapixels,
         seed,
         image,
-        strength,
+        denoise: strength,
         control,
         reference_strength,
         steps,
@@ -3249,7 +3249,7 @@ impl ModelPlugin for SdxlPlugin {
                 let ImageInputFields {
                     prompt,
                     image,
-                    strength,
+                    denoise: strength,
                     control,
                     reference_strength,
                     aspect_ratio,
@@ -3516,10 +3516,10 @@ mod tests {
             SdxlSchedulerKind::parse("dpmpp_2m_karras").unwrap(),
             SdxlSchedulerKind::Dpmpp2mKarras
         );
-        let req = prepare_sdxl("generate", &json!({ "strength": 0.65 }), None).unwrap();
+        let req = prepare_sdxl("generate", &json!({ "denoise": 0.65 }), None).unwrap();
         assert_eq!(req.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert!((req.strength - 0.65).abs() < 1e-6);
-        assert!(prepare_sdxl("generate", &json!({ "strength": 1.5 }), None).is_err());
+        assert!(prepare_sdxl("generate", &json!({ "denoise": 1.5 }), None).is_err());
         // Non-catalog `scheduler` wire key (already stripped by Engine) is refused.
         assert!(prepare_sdxl("generate", &json!({ "scheduler": "dpmpp_2m_karras" }), None).is_err());
     }

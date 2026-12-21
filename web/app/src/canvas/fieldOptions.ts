@@ -85,8 +85,8 @@ function hasPromptField(fields: readonly ToolField[]): boolean {
  *    mentions work) stay hidden when empty, while remaining visible on promptless tools (e.g. BiRefNet,
  *    upscalers), on plain-`words` tools without inline slot mentions, or whenever a legacy saved asset
  *    already stores an explicit non-empty value in that slot field so the user can inspect or clear it.
- *  - Img2img `strength` only applies when a base `image` slot is filled, an `<edit:...>` mention is present,
- *    or the user explicitly set a non-default value (never hides required-media upscale or control-row strength).
+ *  - Img2img `denoise` only applies when a base `image` slot is filled, an `<edit:...>` mention is present,
+ *    or the user explicitly set a non-default value (never hides required-media upscale `denoise` or control-row strength).
  *  - `reference_strength` only applies when a prompt contains at least one plain (non-`edit:`) reference
  *    mention or the user explicitly set a non-default value. */
 export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], values: Record<string, unknown>): boolean {
@@ -94,7 +94,7 @@ export function isFieldRelevant(field: ToolField, fields: readonly ToolField[], 
   if (field.type === "slot" && !field.multiple && hasPromptField(fields)) {
     return hasNonEmptyValue(values[field.field])
   }
-  if (field.field === "strength") {
+  if (field.field === "denoise") {
     const hasOptionalImageSlot = fields.some((f) => f.field === "image" && f.type === "slot" && !f.required)
     const hasRequiredSlot = fields.some((f) => f.type === "slot" && Boolean(f.required))
     const hasPrompt = fields.some((f) => f.type === "prompt")

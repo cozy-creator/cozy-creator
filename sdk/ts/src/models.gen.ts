@@ -943,7 +943,7 @@ export const MODEL_SPECS: Readonly<Record<ModelTarget, ModelSpecMeta>> = {
     package: "moss-image",
     function: "image_to_image",
     title: "MOSS-Image",
-    summary: "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped.",
+    summary: "The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped.",
     runtime: "strassen",
     output: "image",
     internal: false,
@@ -1343,7 +1343,7 @@ export interface AnimaGenerateRequest {
   megapixels?: number | null;
   seed?: number | null;
   image?: ModelMediaInput | null;
-  strength?: number;
+  denoise?: number;
   control?: Array<{ image: ModelMediaInput; kind: "inpaint"; strength?: number }>;
   steps?: number | null;
   guidance?: number | null;
@@ -1358,7 +1358,7 @@ export interface AnimaGenerateRequest {
 export interface AnimaImageRequest {
   prompt?: string;
   image?: ModelMediaInput | null;
-  strength?: number;
+  denoise?: number;
   control?: Array<{ image: ModelMediaInput; kind: "inpaint"; strength?: number }>;
   aspect_ratio?: string | null;
   megapixels?: "1" | "2.25" | "4";
@@ -1897,7 +1897,7 @@ export interface MinimaxH3RegenerateShotRequest {
   latents?: null | ModelMediaInput;
   prompt: string;
   resolution?: "768p" | "1080p" | "1440p" | "2160p";
-  strength?: number;
+  denoise?: number;
   seed: number;
   quality?: "draft" | "standard" | "full";
 }
@@ -1918,7 +1918,7 @@ export interface MinimaxH3UpscaleRequest {
   video: { latents?: null | ModelMediaInput; own?: boolean } | ModelMediaInput;
   prompt?: ModelPromptInput;
   to?: "1080p" | "1440p" | "2160p";
-  strength?: number;
+  denoise?: number;
 }
 
 /** Request payload for `minimax-h3-image/generate`: MiniMax-H3-Image, 6 steps without CFG at 4 MP (up to 20 MP): text to image, or an edit of the pictures the prompt mentions. */
@@ -1988,11 +1988,11 @@ export interface MossImageImageRequest {
   regions?: null | Array<{ box: number[]; prompt: string; text?: null | string }>;
 }
 
-/** Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `strength` skipped. */
+/** Request payload for `moss-image/image_to_image`: The picture remade from the prompt (`remake`): 50 Euler steps at CFG 3, those above `denoise` skipped. */
 export interface MossImageImageToImageRequest {
   image: ModelMediaInput;
   prompt?: string;
-  strength?: number;
+  denoise?: number;
   megapixels?: number | null;
   steps?: number | null;
   guidance?: number | null;
@@ -2395,7 +2395,7 @@ export interface SdxlGenerateRequest {
   megapixels?: number | null;
   seed?: number | null;
   image?: ModelMediaInput | null;
-  strength?: number;
+  denoise?: number;
   control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "inpaint" | "lineart" | "pose" | "sketch"; strength?: number }>;
   reference_strength?: number;
   steps?: number | null;
@@ -2409,7 +2409,7 @@ export interface SdxlGenerateRequest {
 export interface SdxlImageRequest {
   prompt?: ModelPromptInput;
   image?: ModelMediaInput | null;
-  strength?: number;
+  denoise?: number;
   control?: Array<{ image: ModelMediaInput; kind: "canny" | "depth" | "inpaint" | "lineart" | "pose" | "sketch"; strength?: number }>;
   reference_strength?: number;
   aspect_ratio?: string | null;
