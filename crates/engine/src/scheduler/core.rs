@@ -35,7 +35,10 @@ pub(super) struct GpuRecord {
 }
 impl GpuRecord {
     fn from_info(i: &GpuDeviceInfo) -> Self { Self { ordinal: i.ordinal, total_vram: i.total_vram_bytes, incarnation: 1, nvml_free: None, ..Default::default() } }
-    pub(super) fn avail_vram(&self) -> u64 { self.nvml_free.map_or(self.total_vram, |f| f.saturating_add(self.reclaimable)) }
+    pub(super) fn avail_vram(&self) -> u64 {
+        let raw = self.nvml_free.map_or(self.total_vram, |f| f.saturating_add(self.reclaimable));
+        if self.total_vram > 0 { raw.min(self.total_vram) } else { raw }
+    }
     pub(super) fn is_live(&self) -> bool { self.registered && !matches!(self.state, GpuState::Out { .. }) }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

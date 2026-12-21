@@ -12,7 +12,9 @@ use super::core::{
 };
 use super::types::{CommKey, CommState, Command, GpuState, JobPriority, JobSpec, Tick};
 
-/// Safety headroom above an interactive job's VRAM footprint required for Tier 1 co-residency.
+/// Additional co-residency VRAM safety margin for the concurrently executing victim's step
+/// allocations during Tier-1 co-residency (on top of the borrower's uncapped weights + KV +
+/// activation/runtime overhead in [`JobSpec::effective_concurrent_vram_bytes`]).
 pub const TIER1_HEADROOM_BYTES: u64 = 2 << 30;
 
 /// Deterministic lease granting interactive width-1 execution on a yielded `lending_gpu`.
@@ -110,41 +112,42 @@ impl Core {
     }
     pub(super) fn try_preempt_or_coreside(&mut self, at: Tick, spec: &JobSpec, cmds: &mut Vec<Command>) -> bool {
         if self.interactive_consecutive >= MAX_INTERACTIVE_CONSECUTIVE || self.has_starved_background(at) { return false; }
-        // Tier 1 co-residency runs concurrently alongside a 1-GPU non-peak job without suspending it,
-        // so host RAM MUST fit right now (`host_ram_fits_now`) AND VRAM MUST satisfy the uncapped
-        // concurrent demand (`effective_concurrent_vram_bytes`), never a down-clamped exclusive
-        // placement estimate (`#5158`).
-        let concurrent_vram = spec.effective_concurrent_vram_bytes();
-        let need = concurrent_vram.saturating_add(TIER1_HEADROOM_BYTES);
+        // Tier 1 co-residency and Tier 2 preemption/borrowing MUST both enforce the uncapped
+        // borrower VRAM demand (`effective_concurrent_vram_bytes`: weights + KV cache +
+        // activation/runtime overhead), never a down-clamped exclusive placement estimate (`#5158`, B5).
+        let borrower_vram = spec.effective_concurrent_vram_bytes();
+        let need = borrower_vram.saturating_add(TIER1_HEADROOM_BYTES);
         if self.host_ram_fits_now(spec, 1) {
             if let Some(gpu) = self.ordered_gpus().into_iter().filter(|g| {
                 let r = &self.gpus[g];
-                let vram_ok = r.nvml_free.is_some_and(|free| {
-                    let avail = free.saturating_add(r.reclaimable);
-                    if concurrent_vram > 0 { avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
-                });
+                let vram_ok = r.nvml_free.is_some() && {
+                    let avail = r.avail_vram();
+                    if borrower_vram > 0 { r.total_vram >= need && avail >= need } else { r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES && avail >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES }
+                };
                 r.is_live() && self.can_borrow_gpu(spec, g) && vram_ok && !self.coresident_by_gpu.contains_key(g)
                     && matches!(&r.state, GpuState::Busy { job_id, gang_gpus, phase } if gang_gpus.len() == 1 && !phase.is_peak() && self.running.get(job_id).is_some_and(|run| run.priority.is_non_interactive() && run.canceling.is_none()))
             }).max_by_key(|g| { let r = &self.gpus[g]; (spec.preferred_gpus.contains(g), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), r.ordinal) }) {
                 if let Some(e) = self.queued.remove(&spec.id) { self.record_commit_fairness(&e.spec); self.dispatch_job_with_mode(at, e.spec, vec![gpu], None, DispatchMode::Tier1Coresident, cmds); return true; }
             }
         }
-        // Tier 2: reuse an already-yielded single-GPU lease if host RAM fits after accounting for victim yield.
+        // Tier 2: reuse an already-yielded single-GPU lease only if host RAM and uncapped borrower
+        // VRAM fit the lending GPU's total and post-reclaim free VRAM (`B5`).
         if let Some((vid, lg)) = self.preemptions.iter().find_map(|(&vid, r)| match &r.phase {
-            PreemptPhase::Leased { lease, .. } if r.gang_gpus.len() == 1 && lease.active_borrower.is_none() && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.avail_vram() >= spec.per_rank_vram_bytes) => Some((vid, r.lending_gpu.clone())),
+            PreemptPhase::Leased { lease, .. } if r.gang_gpus.len() == 1 && lease.active_borrower.is_none() && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.total_vram >= borrower_vram && g.avail_vram() >= borrower_vram) => Some((vid, r.lending_gpu.clone())),
             _ => None,
         }) { return self.dispatch_borrowed(at, vid, spec.id, lg, cmds); }
-        if self.preemptions.iter().any(|(&vid, r)| r.gang_gpus.len() == 1 && matches!(r.phase, PreemptPhase::SuspendingRanks { .. } | PreemptPhase::AwaitingLenderYield { .. }) && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.total_vram >= spec.per_rank_vram_bytes)) { return false; }
+        if self.preemptions.iter().any(|(&vid, r)| r.gang_gpus.len() == 1 && matches!(r.phase, PreemptPhase::SuspendingRanks { .. } | PreemptPhase::AwaitingLenderYield { .. }) && self.can_borrow_gpu(spec, &r.lending_gpu) && self.host_ram_fits_with_victim_yield(spec, vid) && self.gpus.get(&r.lending_gpu).is_some_and(|g| g.is_live() && g.total_vram >= borrower_vram)) { return false; }
         // Tier 2 victim selection (Owner decision 2026-12-20):
         // ONLY single-GPU victims (`gang_gpus.len() == 1`) may be preempted — NEVER suspend/idle a
         // multi-GPU gang (`gang_gpus.len() > 1`) for an interactive request. Evaluate host-RAM fit
-        // AFTER factoring in the single-GPU victim's yieldable host-RAM reservation (`P1-5`), while
-        // preserving `B1` (`can_borrow_gpu`) circular-wait safety.
+        // AFTER factoring in the single-GPU victim's yieldable host-RAM reservation (`P1-5`),
+        // require `total_vram >= borrower_vram` so undersized GPUs (e.g. 8 GiB on a mixed 8+48 GiB
+        // node) are never suspended for oversized borrowers (`B5`), and preserve `B1` safety.
         let victim = self.running.iter().filter_map(|(&vid, run)| {
             if !run.priority.is_non_interactive() || run.canceling.is_some() || run.is_not_yieldable(at) || self.preemptions.contains_key(&vid) || run.gang_gpus.len() != 1 { return None; }
             let lg = run.gang_gpus[0].clone();
             if !self.can_borrow_gpu(spec, &lg) || !self.host_ram_fits_with_victim_yield(spec, vid) { return None; }
-            if self.gpus.get(&lg)?.total_vram < spec.per_rank_vram_bytes || self.coresident_by_gpu.contains_key(&lg) { return None; }
+            if self.gpus.get(&lg)?.total_vram < borrower_vram || self.coresident_by_gpu.contains_key(&lg) { return None; }
             self.gpus.get(&lg).is_some_and(|r| r.is_live() && r.step_yield && matches!(r.state, GpuState::Busy { job_id, phase, .. } if job_id == vid && phase.is_yieldable())).then_some((vid, lg, run.priority))
         }).max_by_key(|(vid, lg, p)| { let r = &self.gpus[lg]; (spec.preferred_gpus.contains(lg), !spec.model_key.is_empty() && r.warm_models.contains(&spec.model_key), *p == JobPriority::Background, r.ordinal, std::cmp::Reverse(*vid)) });
         if let Some((vid, lg, _)) = victim { self.start_preemption_round(vid, lg, spec.id, cmds); }
@@ -281,10 +284,13 @@ impl Core {
         let can_borrow = self.interactive_consecutive < MAX_INTERACTIVE_CONSECUTIVE && !self.has_starved_background(at) && self.gpus.get(&lg).is_some_and(super::core::GpuRecord::is_live);
         if let Some(bid) = can_borrow.then(|| {
             let r = &self.gpus[&lg];
-            self.queued.values().filter(|e| e.spec.priority == JobPriority::Interactive && !self.job_already_waiting_comm_init(e.spec.id) && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg) && r.avail_vram() >= e.spec.per_rank_vram_bytes && self.host_ram_fits_with_victim_yield(&e.spec, victim_id))
-                .min_by_key(|e| (!(!e.spec.model_key.is_empty() && r.warm_models.contains(&e.spec.model_key)), e.spec.enqueued_at, e.spec.id)).map(|e| e.spec.id)
+            self.queued.values().filter(|e| {
+                let need_vram = e.spec.effective_concurrent_vram_bytes();
+                e.spec.priority == JobPriority::Interactive && !self.job_already_waiting_comm_init(e.spec.id) && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg) && r.total_vram >= need_vram && r.avail_vram() >= need_vram && self.host_ram_fits_with_victim_yield(&e.spec, victim_id)
+            }).min_by_key(|e| (!(!e.spec.model_key.is_empty() && r.warm_models.contains(&e.spec.model_key)), e.spec.enqueued_at, e.spec.id)).map(|e| e.spec.id)
         }).flatten() { let _ = self.dispatch_borrowed(at, victim_id, bid, lg, cmds); return; }
-        if borrowed_count == 0 && can_borrow && self.queued.values().any(|e| e.spec.priority == JobPriority::Interactive && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg)) {
+        let total_vram = self.gpus.get(&lg).map_or(0, |g| g.total_vram);
+        if borrowed_count == 0 && can_borrow && self.queued.values().any(|e| e.spec.priority == JobPriority::Interactive && self.effective_widths(&e.spec).contains(&1) && self.can_borrow_gpu(&e.spec, &lg) && total_vram >= e.spec.effective_concurrent_vram_bytes()) {
             if let Some(run) = self.running.get_mut(&victim_id) { run.not_yieldable = Some(NotYieldableGuard { until: None }); }
         }
         let credit = self.compute_lender_restore_credit(victim_id, &lg);
@@ -626,5 +632,70 @@ mod tests {
         let fail = cu.apply(Tick(21), Event::GangStepStopped { stamp: stu[&gpu(0)].0, gpu: gpu(0), step_idx: 3, collectives_drained: false });
         assert!(!fail.iter().any(|x| matches!(x, Command::YieldLenderVram { .. } | Command::ResumeGang { .. })));
         assert!(fail.iter().any(|x| matches!(x, Command::FailJob { job_id: JobId(1), .. })));
+    }
+
+    #[test]
+    fn b5_tier2_enforces_uncapped_borrower_vram_on_mixed_8_and_48_gib_gpus() {
+        // B5: Mixed 8 + 48 GiB node. Even with `per_rank_vram_bytes` down-clamped to 6 GiB, Tier-2
+        // victim selection (`:147`), in-flight wait (`:137`), lease reuse (`:134`), and post-yield
+        // dispatch (`:284`) MUST enforce uncapped `concurrent_vram_bytes`!
+        let boot_mixed = || {
+            let mut c = Core::new();
+            let gpus = vec![GpuDeviceInfo { gpu: gpu(0), ordinal: 0, total_vram_bytes: 8 * GIB }, GpuDeviceInfo { gpu: gpu(1), ordinal: 1, total_vram_bytes: 48 * GIB }];
+            let _ = c.apply(Tick(0), Event::BootTopology { gpus, topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 256 * GIB });
+            for i in 0..2 { let _ = c.apply(Tick(1), Event::WorkerRegistered { gpu: gpu(i), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
+            let (mut j1, mut j2) = (job(1, JobPriority::Normal, "h3", vec![1], 4), job(2, JobPriority::Normal, "h3", vec![1], 16));
+            (j1.preferred_gpus, j2.preferred_gpus) = (vec![gpu(0)], vec![gpu(1)]);
+            let _ = c.apply(Tick(10), Event::SubmitJob(j1));
+            let _ = c.apply(Tick(11), Event::JobProgress { job_id: JobId(1), gpu: gpu(0), phase: StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
+            let _ = c.apply(Tick(15), Event::SubmitJob(j2));
+            assert!(matches!(c.gpu_state(&gpu(0)), Some(GpuState::Busy { job_id: JobId(1), phase: StagePhase::Denoise, .. })));
+            assert!(matches!(c.gpu_state(&gpu(1)), Some(GpuState::Busy { job_id: JobId(2), .. })));
+            c
+        };
+        let mk_borrower = |id: u64, uncapped_gib: u64| {
+            let mut s = job(id, JobPriority::Interactive, "qwen", vec![1], 6);
+            (s.concurrent_vram_bytes, s.preferred_gpus) = (uncapped_gib * GIB, vec![gpu(0)]);
+            s
+        };
+
+        // 1. GPU-0 (8 GiB) yieldable, GPU-1 (48 GiB) PeakDecode: 15 GiB borrower MUST queue, NEVER suspend GPU-0.
+        let mut c = boot_mixed();
+        let _ = c.apply(Tick(16), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: StagePhase::PeakDecode, step_ms: None, remaining_ms: Some(5_000) });
+        assert!(c.apply(Tick(20), Event::SubmitJob(mk_borrower(10, 15))).is_empty() && !c.is_job_suspended(JobId(1)) && c.queued_len() == 1);
+
+        // Even when GPU-0 yields 7 GiB free (>= 6 GiB clamped) for a small 6 GiB borrower, `:284`
+        // dispatches only the small job and restores GPU-0 without ever dispatching the 15 GiB job.
+        let s0 = suspends(&c.apply(Tick(21), Event::SubmitJob(mk_borrower(11, 6))));
+        let st0 = s0[&gpu(0)].0;
+        let _ = c.apply(Tick(22), Event::GangStepStopped { stamp: st0, gpu: gpu(0), step_idx: 1, collectives_drained: true });
+        let d0 = c.apply(Tick(23), Event::AckYielded { stamp: st0, gpu: gpu(0), freed_vram_bytes: 6 * GIB, post_reclaim_free_bytes: 7 * GIB });
+        assert!(d0.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(11), gpu: g, .. } if *g == gpu(0))) && !d0.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), .. })));
+        let fin0 = c.apply(Tick(24), Event::JobFinished { job_id: JobId(11), ok: true, detail: String::new() });
+        assert!(!fin0.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), .. })) && fin0.iter().any(|x| matches!(x, Command::RestoreLender { job_id: JobId(1), gpu: g, .. } if *g == gpu(0))));
+        let _ = c.apply(Tick(25), Event::LenderRestored { stamp: st0, gpu: gpu(0), ok: true, registration_valid: true });
+        let _ = c.apply(Tick(26), Event::GangResumed { stamp: st0, gpu: gpu(0), step_idx: 1 });
+
+        // 2. GPU-1 (48 GiB) becomes yieldable -> suspends GPU-1; 10 GiB post-reclaim free (< 15 GiB
+        //    uncapped, >= 6 GiB clamped) refuses dispatch & restores; 32 GiB dispatches onto GPU-1!
+        let s1 = suspends(&c.apply(Tick(30), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) }));
+        assert!(s1.contains_key(&gpu(1)) && !s1.contains_key(&gpu(0)));
+        let st1 = s1[&gpu(1)].0;
+        let _ = c.apply(Tick(31), Event::GangStepStopped { stamp: st1, gpu: gpu(1), step_idx: 2, collectives_drained: true });
+        let short_y = c.apply(Tick(32), Event::AckYielded { stamp: st1, gpu: gpu(1), freed_vram_bytes: 8 * GIB, post_reclaim_free_bytes: 10 * GIB });
+        assert!(!short_y.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), .. })) && short_y.iter().any(|x| matches!(x, Command::RestoreLender { job_id: JobId(2), gpu: g, .. } if *g == gpu(1))));
+        let _ = c.apply(Tick(33), Event::LenderRestored { stamp: st1, gpu: gpu(1), ok: true, registration_valid: true });
+        assert!(c.apply(Tick(34), Event::GangResumed { stamp: st1, gpu: gpu(1), step_idx: 2 }).is_empty());
+        let st2 = suspends(&c.apply(Tick(40), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(9_000) }))[&gpu(1)].0;
+        let _ = c.apply(Tick(41), Event::GangStepStopped { stamp: st2, gpu: gpu(1), step_idx: 3, collectives_drained: true });
+        let ok_y = c.apply(Tick(42), Event::AckYielded { stamp: st2, gpu: gpu(1), freed_vram_bytes: 28 * GIB, post_reclaim_free_bytes: 32 * GIB });
+        assert!(ok_y.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(10), gpu: g, .. } if *g == gpu(1))));
+
+        // 3. In-flight suspension on GPU-0 (8 GiB) MUST NOT block 15 GiB borrower from preempting GPU-1 (`:137`).
+        let mut c2 = boot_mixed();
+        let _ = c2.apply(Tick(16), Event::JobProgress { job_id: JobId(2), gpu: gpu(1), phase: StagePhase::Denoise, step_ms: Some(500), remaining_ms: Some(10_000) });
+        assert!(suspends(&c2.apply(Tick(20), Event::SubmitJob(mk_borrower(20, 6)))).contains_key(&gpu(0)));
+        let s48 = suspends(&c2.apply(Tick(21), Event::SubmitJob(mk_borrower(21, 15))));
+        assert!(s48.contains_key(&gpu(1)) && !s48.contains_key(&gpu(0)));
     }
 }
