@@ -4582,11 +4582,14 @@ impl Pool {
             .filter(|ms| ms.is_finite() && *ms > 0.0)
             .map(|ms| ms as u64);
         let function = format!("{}#{}", record.invocation.package, record.invocation.entrypoint);
-        let effective_size = record
+        let mut effective_size = record
             .size
             .clone()
             .filter(|s| !s.values.is_empty())
             .unwrap_or_else(|| api::machine::JobSize::of(&record.invocation.input));
+        if effective_size.refs.is_none() {
+            effective_size.refs = record.size.as_ref().and_then(|s| s.refs);
+        }
         let workload_tokens = api::estimate::estimate_workload_tokens(&function, &effective_size);
         let per_rank_vram_bytes =
             self.plan_per_rank_vram_bytes(plan, native, Some(&record.invocation.input));
@@ -5335,6 +5338,7 @@ impl Pool {
                 let (mapped, fault) = mapped_werr.unwrap_or_else(|| { let fault = err.to_string(); (err, fault) });
                 if rank_identities.first().is_some_and(|(gpu, inc, _)| self.scheduler.is_worker_alive(gpu, *inc)) {
                     let outcome = if engine.get(id).is_ok_and(|r| r.cancel_actor.is_some()) { Outcome::Canceled }
+                        else if let Some(failure) = stalled_failure(&mapped) { Outcome::Failed(failure) }
                         else if let Some(r) = refused(&mapped) { Outcome::Failed(Failure::executor("failed", "runtime", &r.code, &r.detail)) }
                         else { Outcome::Failed(Failure::abandoned(&fault)) };
                     engine.finish(id, outcome)?;
@@ -7223,6 +7227,20 @@ fn unsettled(reply: &Frame) -> Refused {
     Refused { code: code.into(), detail: detail.into() }
 }
 
+fn stalled_failure(error: &io::Error) -> Option<Failure> {
+    let stalled = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorStalled>())?;
+    let code = if stalled.report.evidence
+        == Some(platform::liveness::Evidence::BusyWithoutProgress)
+    {
+        "busy_without_progress_timeout"
+    } else {
+        "run_stalled"
+    };
+    Some(Failure::machine(code, stalled.to_string()))
+}
+
 /// Every error ends the run once its executor is gone: FAILED with the reason, or CANCELED
 /// when a cancel was journaled. Nothing returns to the queue to fail again.
 fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io::Result<()> {
@@ -7265,18 +7283,8 @@ fn settle(pool: &Pool, engine: &Arc<Engine>, id: &str, error: &io::Error) -> io:
         } else { format!("canceled; its executor ended: {error}") };
         if let Err(log) = engine.append_log(id, "warn", &detail) { tracing::warn!("run {id}: {log}"); }
         Outcome::Canceled
-    } else if let Some(stalled) = error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<device_executor::ExecutorStalled>())
-    {
-        let code = if stalled.report.evidence
-            == Some(platform::liveness::Evidence::BusyWithoutProgress)
-        {
-            "busy_without_progress_timeout"
-        } else {
-            "run_stalled"
-        };
-        Outcome::Failed(Failure::machine(code, stalled.to_string()))
+    } else if let Some(failure) = stalled_failure(error) {
+        Outcome::Failed(failure)
     } else if let Some(refusal) = refused(error) {
         // The executor's own reason, typed: a group's first fault names its GPU. An import's
         // traceback is the run's detail, not its one line.
@@ -10177,8 +10185,10 @@ if __name__ == "__main__":
         let store = crate::storage::open(&dir.path().join("store")).expect("store");
         let engine = Engine::open(&dir.path().join("exec"), store.clone()).expect("engine");
         let child = ChildKillGuard(std::process::Command::new("sh").args(["-c", "sleep 30"]).spawn().expect("spawn sleep"));
+        let standalone_child = ChildKillGuard(std::process::Command::new("sh").args(["-c", "sleep 30"]).spawn().expect("spawn standalone"));
         let live_birth = Birth::of(child.0.id()).expect("child birth");
-        assert!(live_birth.pid != std::process::id() && !live_birth.ended().unwrap());
+        let standalone_birth = Birth::of(standalone_child.0.id()).expect("standalone birth");
+        assert!(live_birth.pid != std::process::id() && !live_birth.ended().unwrap() && !standalone_birth.ended().unwrap());
         let (g0, g1) = (PhysicalGpuId::new("GPU-cr422-0"), PhysicalGpuId::new("GPU-cr422-1"));
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0,1" })).unwrap();
         cfg.inventory = vec![
@@ -10190,24 +10200,34 @@ if __name__ == "__main__":
         pool.host_budget.set_budget_bytes(128 * GIB);
         let dl = Instant::now() + std::time::Duration::from_secs(4);
         while Instant::now() < dl && !pool.scheduler().is_live_worker_birth(&live_birth) { std::thread::sleep(std::time::Duration::from_millis(10)); }
-        assert!(pool.scheduler().is_live_worker_birth(&live_birth) && !pool.scheduler().is_live_worker_birth(&Birth::own().unwrap()));
+        assert!(pool.scheduler().is_live_worker_birth(&live_birth) && !pool.scheduler().is_live_worker_birth(&standalone_birth));
 
-        // 1. Live Option B permanent worker birth settles immediately instead of deferring forever.
-        let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id: "r-live-settle", digest: "sha256:r-live-settle", invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 2, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
-        let ((done_tx, done_rx), pool_s, b_reg) = (std::sync::mpsc::channel(), Arc::clone(&pool), live_birth.clone());
-        assert!(engine.dispatch_managed(&rec.id, 2, move |eng, id| {
-            eng.register_managed(&id, b_reg, Arc::new(|| Ok(())))?;
-            assert!(eng.authorize_managed(&id, None)?);
-            let _ = eng.cancel(&id, "u")?;
-            settle(&pool_s, &eng, &id, &io::Error::other("follower rank 1 failed: canceled cleanly"))?;
-            let _ = done_tx.send(());
-            Ok(())
-        }).unwrap());
-        done_rx.recv_timeout(std::time::Duration::from_secs(4)).expect("settle completed");
-        let settled = engine.get(&rec.id).unwrap();
+        // 1. Live Option B permanent worker settles immediately; standalone live process & dying permanent worker (`alive == false`) still defer!
+        let run_settle = |id: &str, birth: &Birth| -> crate::journal::Execution {
+            let rec = engine.accept_runs("u", vec![crate::journal::Accepting { id, digest: &format!("sha256:{id}"), invocation: crate::journal::Invocation { package: "_/demo".into(), entrypoint: "generate".into(), gpus: 2, ..Default::default() }, objects: &[], spec: b"{}" }], false).unwrap().into_iter().next().unwrap().unwrap().0;
+            let ((done_tx, done_rx), pool_s, b_reg) = (std::sync::mpsc::channel(), Arc::clone(&pool), birth.clone());
+            assert!(engine.dispatch_managed(&rec.id, 2, move |eng, rid| {
+                eng.register_managed(&rid, b_reg, Arc::new(|| Ok(())))?;
+                assert!(eng.authorize_managed(&rid, None)?);
+                let _ = eng.cancel(&rid, "u")?;
+                settle(&pool_s, &eng, &rid, &io::Error::other("follower rank 1 failed: canceled cleanly"))?;
+                let _ = done_tx.send(());
+                Ok(())
+            }).unwrap());
+            done_rx.recv_timeout(std::time::Duration::from_secs(4)).expect("settle completed");
+            engine.get(&rec.id).unwrap()
+        };
+        let settled = run_settle("r-live-settle", &live_birth);
         assert!(settled.state.terminal() && settled.state == State::Canceled && settled.pending_completion.is_none() && !live_birth.ended().unwrap());
+        let deferred_standalone = run_settle("r-standalone-defer", &standalone_birth);
+        assert!(!deferred_standalone.state.terminal() && deferred_standalone.pending_completion.is_some());
+        pool.scheduler().mark_worker_dead_for_test(&live_birth);
+        assert!(pool.scheduler().gpu_occupancy().iter().any(|o| !o.out_of_service && o.birth.as_ref() == Some(&live_birth)));
+        assert!(!pool.scheduler().is_live_worker_birth(&live_birth));
+        let deferred_dying = run_settle("r-dying-worker-defer", &live_birth);
+        assert!(!deferred_dying.state.terminal() && deferred_dying.pending_completion.is_some());
 
-        // 2. `record.size == None` falls back to `JobSize::of(&input)` so ltx-2.5 10s 720p picks width 2 on PcieFast.
+        // 2. `record.size == None` falls back to `JobSize::of(&input)` (preserving `refs`) so ltx-2.5 10s 720p picks width 2 on PcieFast.
         let bin = dir.path().join("stub-runtime");
         fs::write(&bin, b"stub").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
@@ -10223,13 +10243,18 @@ if __name__ == "__main__":
         let ltx_spec = pool.build_job_spec(&engine, &ltx_rec, &held, &ltx_plan);
         assert_eq!(ltx_spec.workload_tokens, 29_506);
         assert!(ltx_spec.allowed_widths == vec![1, 2] && !ltx_spec.explicit_width);
+        let mut h3_rec = ltx_rec.clone();
+        h3_rec.invocation.package = "_/minimax-h3".into();
+        let h3_no_refs = pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens;
+        h3_rec.size = Some(api::machine::JobSize { values: Default::default(), refs: Some(2) });
+        assert_eq!(pool.build_job_spec(&engine, &h3_rec, &held, &ltx_plan).workload_tokens, h3_no_refs + 2048);
         let mut core = crate::scheduler::Core::new();
         let _ = core.apply(Tick(0), crate::scheduler::types::Event::BootTopology { gpus: vec![GpuDeviceInfo { gpu: g0.clone(), ordinal: 0, total_vram_bytes: 24 * GIB }, GpuDeviceInfo { gpu: g1.clone(), ordinal: 1, total_vram_bytes: 24 * GIB }], topology: PairwiseTopology::PcieOnly, host_budget_limit_bytes: 128 * GIB });
         for g in [&g0, &g1] { let _ = core.apply(Tick(1), crate::scheduler::types::Event::WorkerRegistered { gpu: g.clone(), worker_incarnation: 1, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false }); }
         let cmds = core.apply(Tick(2), crate::scheduler::types::Event::SubmitJob(ltx_spec));
         assert!(cmds.iter().any(|c| matches!(c, crate::scheduler::types::Command::MintNcclUniqueId { gang_gpus, .. } if gang_gpus.len() == 2)));
         pool.stop().expect("stop pool");
-        drop(child);
+        drop((child, standalone_child));
     }
 
 }

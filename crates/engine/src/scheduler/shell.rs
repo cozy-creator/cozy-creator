@@ -575,6 +575,7 @@ impl WorkerClient {
                         let stalled = device_executor::ExecutorStalled { pid: birth.pid, report };
                         let reason = stalled.to_string();
                         tracing::warn!(gpu = %self.gpu, incarnation = self.incarnation, pid = birth.pid, command = expected_reply, "{reason}; sending KillWorker");
+                        self.alive.store(false, Ordering::Release);
                         let _ = inbox.send(InboxMsg::KillWorker { gpu: self.gpu.clone(), incarnation: self.incarnation, reason });
                         break Err(io::Error::new(io::ErrorKind::TimedOut, stalled));
                     }
@@ -743,11 +744,19 @@ pub(crate) fn verify_worker_hello(
     Ok(())
 }
 
+struct WorkerLivenessEntry {
+    gpu: PhysicalGpuId,
+    incarnation: u64,
+    birth: Option<platform::process::Birth>,
+    alive: Arc<AtomicBool>,
+}
+
 /// Imperative single-threaded `Engine::NodeScheduler` reactor handle (`cl-1443`, `cl-1444`).
 pub(crate) struct NodeScheduler {
     inbox: mpsc::Sender<InboxMsg>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     #[allow(dead_code)]
     host_budget: Arc<HostRamBudget>,
     #[allow(dead_code)]
@@ -785,6 +794,7 @@ impl NodeScheduler {
         let (tx, rx) = mpsc::channel();
         let overlays = Arc::new(RwLock::new(BTreeMap::new()));
         let occupancy = Arc::new(RwLock::new(Vec::new()));
+        let worker_liveness = Arc::new(RwLock::new(Vec::new()));
         let wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
         let preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>> =
             Arc::new(RwLock::new(None));
@@ -810,6 +820,7 @@ impl NodeScheduler {
             leases: Arc::clone(&leases),
             overlays: Arc::clone(&overlays),
             occupancy: Arc::clone(&occupancy),
+            worker_liveness: Arc::clone(&worker_liveness),
             wake: Arc::clone(&wake),
             preemption_hook: Arc::clone(&preemption_hook),
             stopped: Arc::clone(&stopped),
@@ -835,6 +846,7 @@ impl NodeScheduler {
             inbox: tx,
             overlays,
             occupancy,
+            worker_liveness,
             host_budget,
             shared_pool,
             leases,
@@ -880,13 +892,20 @@ impl NodeScheduler {
     }
 
     pub(crate) fn is_worker_alive(&self, gpu: &PhysicalGpuId, incarnation: u64) -> bool {
-        self.occupancy.read().unwrap_or_else(|e| e.into_inner()).iter()
-            .any(|o| o.gpu == *gpu && o.worker_incarnation == incarnation && !o.out_of_service)
+        self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .any(|e| e.gpu == *gpu && e.incarnation == incarnation && e.alive.load(Ordering::Acquire))
     }
 
     pub(crate) fn is_live_worker_birth(&self, birth: &platform::process::Birth) -> bool {
-        self.occupancy.read().unwrap_or_else(|e| e.into_inner()).iter()
-            .any(|o| !o.out_of_service && o.birth.as_ref() == Some(birth))
+        self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter()
+            .any(|e| e.birth.as_ref() == Some(birth) && e.alive.load(Ordering::Acquire))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn mark_worker_dead_for_test(&self, birth: &platform::process::Birth) {
+        for e in self.worker_liveness.read().unwrap_or_else(|e| e.into_inner()).iter() {
+            if e.birth.as_ref() == Some(birth) { e.alive.store(false, Ordering::Release); }
+        }
     }
     pub(crate) fn try_respawn_failed_workers(&self) -> bool {
         let (reply, rx) = mpsc::channel();
@@ -1134,6 +1153,7 @@ struct Reactor {
     leases: Arc<WorkerLeaseTable>,
     overlays: Arc<RwLock<BTreeMap<PhysicalGpuId, GpuStatusOverlay>>>,
     occupancy: Arc<RwLock<Vec<GpuOccupancy>>>,
+    worker_liveness: Arc<RwLock<Vec<WorkerLivenessEntry>>>,
     wake: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>,
     preemption_hook: Arc<RwLock<Option<PreemptionEventHook>>>,
     stopped: Arc<AtomicBool>,
@@ -1554,6 +1574,7 @@ impl Reactor {
 
     fn shutdown_all(&mut self) {
         self.stopped.store(true, Ordering::Release);
+        self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()).clear();
         if let Some(sig) = &self.stop_signal { sig.set(); }
         for (_, pending) in std::mem::take(&mut self.pending_jobs) {
             let err = io::Error::new(io::ErrorKind::Interrupted, "node scheduler stopped");
@@ -1614,6 +1635,7 @@ impl Reactor {
     fn publish_snapshots(&self) {
         let ov = self.core.gpu_status_overlays();
         *self.overlays.write().unwrap_or_else(|e| e.into_inner()) = ov;
+        let mut liveness = Vec::with_capacity(self.gpu_info.len());
         let mut occ: Vec<GpuOccupancy> = self
             .gpu_info
             .values()
@@ -1640,6 +1662,18 @@ impl Reactor {
                     .and_then(|jid| self.active_jobs.get(&jid))
                     .map(|a| &a.meta);
                 let w = self.workers.get(&info.gpu);
+                if !out_of_service {
+                    if let Some(w) = w {
+                        if let Some(c) = w.client.as_ref() {
+                            liveness.push(WorkerLivenessEntry {
+                                gpu: info.gpu.clone(),
+                                incarnation: w.incarnation,
+                                birth: c.birth.clone(),
+                                alive: Arc::clone(&c.alive),
+                            });
+                        }
+                    }
+                }
                 GpuOccupancy {
                     gpu: info.gpu.clone(),
                     ordinal: info.ordinal,
@@ -1658,6 +1692,7 @@ impl Reactor {
             .collect();
         occ.sort_by_key(|o| o.ordinal);
         *self.occupancy.write().unwrap_or_else(|e| e.into_inner()) = occ;
+        *self.worker_liveness.write().unwrap_or_else(|e| e.into_inner()) = liveness;
         if let Some(cb) = self.wake.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
             cb();
         }
@@ -2561,6 +2596,7 @@ fn execute_gang_job(
 
     let clean_terminal = |f: &Frame, term: &str| {
         f.ok && f.quiescent && f.poisoned.is_empty()
+            && !crate::gpu_service::is_reply_cuda_poisoned(f)
             && f.outcome.as_ref().is_some_and(|o| o.terminal == term)
     };
     let mut rank0: Option<io::Result<Frame>> = None;
@@ -2572,18 +2608,18 @@ fn execute_gang_job(
             followers.push((rank, stderr_from, res));
         }
     }
-    let rank0_clean_canceled = rank0
+    let rank0_non_succeeded_frame = rank0
         .as_ref()
-        .is_some_and(|r| r.as_ref().is_ok_and(|f| clean_terminal(f, "canceled")));
+        .is_some_and(|r| r.as_ref().is_ok_and(|f| !clean_terminal(f, "succeeded")));
     let mut follower_err: Option<io::Error> = None;
     for (rank, stderr_from, res) in followers {
         match res {
             Ok(f)
                 if clean_terminal(&f, "succeeded")
-                    || (rank0_clean_canceled && clean_terminal(&f, "canceled")) =>
+                    || (rank0_non_succeeded_frame && clean_terminal(&f, "canceled")) =>
             {
                 // Follower ranks legitimately complete quiescent with NO result_ref/outputs
-                // (or cooperatively cancel cleanly alongside rank 0).
+                // (or cooperatively cancel cleanly when rank 0 did not succeed).
             }
             Ok(f) => {
                 follower_err.get_or_insert_with(|| {
@@ -2780,6 +2816,7 @@ fn run_single_rank(
             if !reply.ok || load_poisoned {
                 if load_poisoned {
                     let reason = if !reply.poisoned.is_empty() { reply.poisoned.clone() } else { "worker unsettled or CUDA-poisoned on load".into() };
+                    r.client.alive.store(false, Ordering::Release);
                     let _ = inbox.send(InboxMsg::KillWorker { gpu: r.client.gpu.clone(), incarnation: r.client.incarnation, reason });
                 }
                 let err = refusal_call_error(r, WorkerRpcPhase::Load, reused_worker, &reply);
@@ -2813,6 +2850,7 @@ fn run_single_rank(
     if !prep.ok {
         let poisoned = crate::gpu_service::is_reply_cuda_poisoned(&prep);
         if poisoned {
+            r.client.alive.store(false, Ordering::Release);
             let _ = inbox.send(InboxMsg::KillWorker {
                 gpu: r.client.gpu.clone(),
                 incarnation: r.client.incarnation,
@@ -2854,6 +2892,7 @@ fn run_single_rank(
         || !reply.poisoned.is_empty()
         || crate::gpu_service::is_reply_cuda_poisoned(&reply);
     if poisoned {
+        r.client.alive.store(false, Ordering::Release);
         let _ = inbox.send(InboxMsg::KillWorker {
             gpu: r.client.gpu.clone(),
             incarnation: r.client.incarnation,
@@ -2971,6 +3010,9 @@ fn handle_worker_frame(
                 incarnation
             };
             let poisoned = !frame.quiescent || !frame.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&frame) || is_nccl_cuda_error(&frame.detail);
+            if poisoned {
+                client.alive.store(false, Ordering::Release);
+            }
             let _ = inbox.send(InboxMsg::NcclInitFailed {
                 comm_id: frame.comm_id,
                 comm_generation: frame.comm_generation,
@@ -3000,6 +3042,7 @@ fn handle_worker_frame(
                 worker_incarnation: inc,
             }));
             if let Some(reason) = poison_reason {
+                client.alive.store(false, Ordering::Release);
                 let _ = inbox.send(InboxMsg::KillWorker { gpu: gpu.clone(), incarnation: inc, reason });
             }
             return;
@@ -3147,6 +3190,9 @@ fn handle_worker_frame(
     if !frame.ok && (frame.reply == "mint_nccl_unique_id" || frame.reply == "init_nccl_comm") {
         let detail = if !frame.detail.is_empty() { frame.detail.clone() } else { frame.code.clone() };
         let poisoned = !frame.poisoned.is_empty() || crate::gpu_service::is_reply_cuda_poisoned(&frame) || is_nccl_cuda_error(&detail);
+        if poisoned {
+            client.alive.store(false, Ordering::Release);
+        }
         let _ = inbox.send(InboxMsg::NcclRefused { gpu: gpu.clone(), incarnation, detail, poisoned });
         return;
     }
@@ -5132,10 +5178,28 @@ mod tests {
         assert_eq!(frame.outcome.as_ref().map(|o| o.terminal.as_str()), Some("canceled"));
         assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
 
-        let ok = submit_c2_job(&sched, 2, 2, gang, make_gang_payload("cr422-followup-2gpu", "minimax-h3"), true)
+        let ok = submit_c2_job(&sched, 2, 2, gang.clone(), make_gang_payload("cr422-followup-2gpu", "minimax-h3"), true)
             .expect("follow-up 2-GPU gang must succeed on the same live workers");
         assert!(ok.ok && ok.outcome.as_ref().map(|o| o.terminal.as_str()) == Some("succeeded"));
         assert!(sched.gpu_occupancy().iter().all(|o| !o.out_of_service && o.worker_incarnation == 1));
+
+        // Rank 0 quiescent failure + follower clean peer-cancel preserves rank 0's error frame.
+        sp.fail_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(1));
+        let failed = submit_c2_job(&sched, 3, 2, gang.clone(), make_gang_payload("cr422-r0-fail-r1-cancel", "minimax-h3"), true)
+            .expect("follower peer-cancel must preserve rank 0 failure frame");
+        assert_eq!(failed.outcome.as_ref().map(|o| (o.terminal.as_str(), o.message.as_str())), Some(("failed", "injected_invoke_failure")));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ.iter().all(|o| !o.out_of_service && !o.busy && o.worker_incarnation == 1) }));
+
+        // Rank 0 clean cancel + follower poisoned still surfaces the follower error and clears liveness synchronously.
+        sp.cancel_next_invoke_quiescent.lock().unwrap().insert(gpu_id(0));
+        sp.fail_next_invoke_poisoned.lock().unwrap().insert(gpu_id(1));
+        let err = submit_c2_job(&sched, 4, 2, gang, make_gang_payload("cr422-r0-cancel-r1-poison", "minimax-h3"), true)
+            .expect_err("poisoned follower during cancel must surface follower error");
+        let werr = err.get_ref().and_then(|i| i.downcast_ref::<WorkerCallError>()).expect("WorkerCallError");
+        assert_eq!(werr.refusal_code.as_deref(), Some("cuda_context_poisoned"));
+        assert!(!sched.is_worker_alive(&gpu_id(1), 1));
+        assert!(wait_until(Duration::from_secs(3), || { let occ = sched.gpu_occupancy(); occ.len() == 2 && occ[0].worker_incarnation == 1 && !occ[1].out_of_service && occ[1].worker_incarnation == 2 }));
         sched.stop();
     }
 }
