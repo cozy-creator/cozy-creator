@@ -321,7 +321,12 @@ pub(super) fn diffed(before: &Written, after: &Written) -> Vec<Change> {
             (None, Some(now)) => Some(Change::Asset { name: now.name.clone(), before: None, after: placed(after, now_at.get(&key)) }),
             (Some(was), None) => Some(Change::Asset { name: was.name.clone(), before: placed(before, was_at.get(&key)), after: None }),
             (Some(was), Some(now)) if was == now => None,
-            (Some(was), Some(now)) if was.name != now.name => Some(Change::Asset { name: now.name.clone(), before: Some(was.clone()), after: Some(now.clone()) }),
+            // Field deltas use null to mean deletion. Store both boxes when an explicit null
+            // (a defaults override) changes, so Undo and Redo can restore it verbatim.
+            (Some(was), Some(now)) if was.name != now.name
+                || was.fields.iter().any(|(k, v)| v.is_null() && now.get(k) != Some(v))
+                || now.fields.iter().any(|(k, v)| v.is_null() && was.get(k) != Some(v))
+                => Some(Change::Asset { name: now.name.clone(), before: Some(was.clone()), after: Some(now.clone()) }),
             (Some(was), Some(now)) => {
                 let (was, now) = (was.map(), now.map());
                 let mut fields: Vec<&String> = was.keys().chain(now.keys()).collect();

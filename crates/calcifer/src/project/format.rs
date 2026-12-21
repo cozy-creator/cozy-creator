@@ -472,6 +472,7 @@ pub(crate) enum Tool {
 
 /// The project as Calcifer reads it: its boxes, what each reads, and in what order they can be made.
 pub(crate) struct Doc {
+    pub(super) current_vocab: bool,
     pub assets: Vec<Asset>,
     /// What each reads.
     pub upstream: Vec<Vec<usize>>,
@@ -593,7 +594,7 @@ impl Doc {
                 return Err(one_name_twice(&first, name));
             }
         }
-        let mut doc = Self { assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
+        let mut doc = Self { current_vocab: written.current_vocab(), assets: vec![], upstream: vec![], order: vec![], warnings, index: HashMap::new(), reserved: lock.reserved.clone(), makes: lock.makes.clone(), unread: vec![], dir: folder.dir.clone(), dotted: HashMap::new() };
         for name in &listed {
             let Some(written) = declared.get(name) else { continue };
             let shown = read_as(name);
@@ -941,6 +942,7 @@ impl Doc {
     /// Asset `i`'s inputs as its function is given them: a text's last newline is no one's words.
     pub(crate) fn inputs_of(&self, i: usize) -> Map<String, Value> {
         let mut inputs = self.assets[i].inputs.clone();
+        super::migrate::request_vocab::omit_inherited_aliases(&self.assets[i], &mut inputs);
         inputs.values_mut().for_each(end_trimmed);
         inputs
     }
@@ -999,6 +1001,7 @@ impl Doc {
     pub(crate) fn authoring_fields(&self, i: usize) -> Map<String, Value> {
         let asset = &self.assets[i];
         let mut fields = asset.written.clone().unwrap_or_else(|| self.inputs_of(i));
+        super::migrate::request_vocab::omit_inherited_aliases(asset, &mut fields);
         fields.values_mut().for_each(end_trimmed);
         fields.extend(asset.made.iter().map(|(field, value)| (field.clone(), value.clone())));
         if !asset.enhanced.is_empty() {
@@ -1434,6 +1437,9 @@ impl Doc {
         );
         let mut order = vec![];
         self.numbered(i, &mut inputs, &mut order);
+        if self.current_vocab && inputs.as_object().is_some_and(|v| super::migrate::request_vocab::changed_meaning(&asset.target, v)) {
+            own.insert("request_vocab".into(), json!(1));
+        }
         own.insert("inputs".into(), inputs);
         if override_pos {
             let tags = self.tags(i).cloned().unwrap_or_default();

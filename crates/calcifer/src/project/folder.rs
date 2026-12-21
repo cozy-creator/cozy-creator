@@ -2364,9 +2364,14 @@ impl Folder {
     pub(crate) fn edit<R>(&self, change: impl FnOnce(&mut Written) -> Result<R, Error>) -> Result<R, Error> {
         self.act(|| {
             let before = self.written()?;
+            let stamp = before.stamp_on_edit(self);
             let answer = self.writing_written(|written| {
                 let answer = change(written)?;
                 written.in_stored_order();
+                // A clean older project needed no write on open. Its first real edit uses current field names.
+                if stamp && *written != before {
+                    written.stamp_vocab();
+                }
                 Ok(answer)
             })?;
             let after = self.written()?;

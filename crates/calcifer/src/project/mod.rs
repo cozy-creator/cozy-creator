@@ -567,7 +567,7 @@ impl Projects {
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
         purge::opened(&project.id, &project.folder);
-        // One-shot, undoable migration for legacy retired prompt fields (`instructions`, H3 beats).
+        // One-shot, undoable project-open migrations: legacy prompt fields (`instructions`, H3 beats), Diffusers request words.
         match crate::store::blocking(|| migrate::on_open(&project.folder)) {
             Ok(warnings) if !warnings.is_empty() => {
                 let mut told = project.said.lock().expect("said lock");
@@ -582,7 +582,7 @@ impl Projects {
                 warn!(
                     project = %project.id,
                     code = %error.code,
-                    "legacy prompt migration deferred on open: {}",
+                    "project-open migration deferred: {}",
                     error.message
                 );
             }
@@ -1814,7 +1814,8 @@ fn made_new(api: &Api, dir: &FsPath, name: &str, starter: bool) -> Result<PathBu
     Ok(canonical)
 }
 
-fn new_database(dir: &FsPath, id: &str, name: &str, written: written::Written) -> Result<(), Error> {
+fn new_database(dir: &FsPath, id: &str, name: &str, mut written: written::Written) -> Result<(), Error> {
+    written.stamp_vocab();
     let part = dir.join(format!("{}.new", db::DB));
     let creation=keyed::claimed();
     db::create_with_key(&part, &db::Stored { written: written.into(), ..Default::default() }, &[], &[],creation.as_ref())?;

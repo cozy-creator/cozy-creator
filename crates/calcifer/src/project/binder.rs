@@ -259,6 +259,11 @@ pub(crate) fn validate_edit_frame_value(call_name: &str, value: &Value) -> Resul
 
 /// `call` bound. Err: nothing sensible can be sent, said free before any machine is involved.
 pub(crate) fn bind(call: &Call) -> Result<Bound, Error> {
+    if !call.doc.current_vocab && let Some(asset) = call.own.and_then(|i| call.doc.assets.get(i))
+        && super::migrate::request_vocab::changed_meaning(&asset.target, &asset.inputs)
+    {
+        return Err(Error::new(Kind::Unavailable, "request_migration_pending", "Reopen the project to finish upgrading its guidance settings."));
+    }
     let mut binder = Binder::new(call, false);
     binder.scan_edited();
     binder.fields()?;
