@@ -160,6 +160,14 @@ pub enum FailureFlag {
     DegenerateOutput,
     /// Video clip is frozen / static across sampled keyframes.
     FrozenVideo,
+    /// The manifest requires audio, but inspection found no audio stream.
+    MissingRequiredAudio,
+    /// Every measured window is silent and covers the required stream.
+    SilentRequiredAudio,
+    /// Missing measurements or truncated silent samples do not establish absence.
+    AudioEvidenceUnavailable,
+    /// Audio could not be inspected or yielded no usable measurements.
+    AudioInspectionError,
     /// VLM judge failed or returned an unparseable response for this item.
     JudgeError,
     /// Population outputs collapsed into near-identical structure/color across prompts.
@@ -179,6 +187,8 @@ pub struct ItemEvalScore {
     pub is_human: bool,
     #[serde(default)]
     pub expect_scene_change: bool,
+    #[serde(default)]
+    pub expect_audio: bool,
     /// `"ok"`, `"missing"`, `"failed"`, `"timeout"`, etc.
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -244,6 +254,42 @@ impl ItemEvalScore {
         };
         if is_degenerate {
             flags.insert(FailureFlag::DegenerateOutput);
+        }
+        if self.expect_audio && self.track == EvalTrack::VideoGeneration {
+            if matches!(self.status.as_str(), "video_uninspectable" | "decode_error") {
+                flags.insert(FailureFlag::AudioInspectionError);
+            } else if self.status == "ok" {
+                let audio = self.video.as_ref().and_then(|v| v.audio.as_ref());
+                match audio {
+                    None => {
+                        flags.insert(FailureFlag::AudioEvidenceUnavailable);
+                    }
+                    Some(a) if !a.has_audio => {
+                        flags.insert(FailureFlag::MissingRequiredAudio);
+                    }
+                    Some(a) => {
+                        match a.silence_ratio {
+                            Some(ratio) if (0.0..1.0).contains(&ratio) => {}
+                            Some(1.0) => {
+                                // The decoder bounds audio length. Silent samples prove
+                                // absence of audible sound only for the covered interval.
+                                let covered = a
+                                    .max_silence_run_s
+                                    .zip(a.audio_duration_s)
+                                    .is_some_and(|(run, duration)| duration > 0.0 && run >= duration);
+                                flags.insert(if covered {
+                                    FailureFlag::SilentRequiredAudio
+                                } else {
+                                    FailureFlag::AudioEvidenceUnavailable
+                                });
+                            }
+                            _ => {
+                                flags.insert(FailureFlag::AudioInspectionError);
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Some(ref v) = self.video
             && v.frame_count >= 2
@@ -1060,6 +1106,28 @@ pub fn evaluate_gate(
                 "{model}: pass rate {:.3} < min {:.3}",
                 agg.pass_rate, thresholds.min_pass_rate
             ));
+        }
+
+        for (kind, reason) in [
+            (FailureFlag::MissingRequiredAudio, "no required audio stream"),
+            (
+                FailureFlag::SilentRequiredAudio,
+                "entire required audio stream silent",
+            ),
+            (
+                FailureFlag::AudioEvidenceUnavailable,
+                "incomplete required audio evidence",
+            ),
+            (
+                FailureFlag::AudioInspectionError,
+                "required audio inspection failed",
+            ),
+        ] {
+            let count = agg.flag_counts.get(&kind).copied().unwrap_or(0);
+            if count > 0 {
+                any_fail = true;
+                reasons.push(format!("{model}: {count} video item(s) with {reason}"));
+            }
         }
 
         let frozen_count = agg

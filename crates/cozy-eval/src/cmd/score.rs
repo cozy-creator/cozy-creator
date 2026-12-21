@@ -413,6 +413,7 @@ impl ScoreArgs {
                     item_id: item.id.clone(),
                     category: item.category.clone(),
                     is_human: item.is_human,
+                    expect_audio: item.expect_audio,
                     expect_scene_change: item.expect_scene_change,
                     status: if media_present {
                         "ok".to_owned()
