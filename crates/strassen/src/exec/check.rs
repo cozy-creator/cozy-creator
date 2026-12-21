@@ -1,16 +1,26 @@
 //! Two-stream schedule verifier (`strassen::exec::check`, D3/D16/D17).
 //!
 //! Independently verifies the `Compute` and `Copy` streams with explicit cross-stream event
-//! transfer (never relying on incidental host-issue interleaving):
-//! 1. No overlapping live [`ArenaSlice`] byte ranges (catches RAW, WAR, WAW, and workspace aliasing).
-//! 2. Every read consumes defined bytes (no read-before-def or clobbered inputs).
-//! 3. Every `WeightH2D` into a staging/ring slot has a matching `SignalCopyReady` ->
-//!    `WaitCopyReady` before any `ComputeNode` reads that slot AND a matching `SignalCopyFree` ->
-//!    `WaitCopyFree` before the slot is overwritten (plus release before `TerminalJoin`).
-//! 4. Every slot reference matches the slot's live generation (catches stale slot generation reuse).
-//! 5. No cross-stream event wait cycle (deadlock freedom).
-//! 6. `TerminalJoin` drains all outstanding `Copy`-stream work before returning.
-//! 7. Redundant `WaitCopyReady` / `WaitCopyFree` waits are accepted (zero false positives).
+//! transfer AND complete descriptor, reservation backing, weight-key, kernel-legality, node
+//! coverage, generation, and physical-tiling integrity before device preparation:
+//! 1. Graph fingerprint, target identity, and exact `VmmReservation` backing bounds for every
+//!    `ArenaSlice`, pinned weight, pinned prefix block, and `WeightH2D` staging/ring slot.
+//! 2. Exact `(slot, key, bytes, encoding)` weight bindings on every `WeightH2D` and `ComputeNode`
+//!    against `OpGraph` (catches swapping two same-size weight keys or mismatched encodings).
+//! 3. Legal kernel selection for every `ComputeNode` against `KERNEL_TABLE`, `plan.target`,
+//!    `node.precision`, and exact workspace sizing (catches unapproved kernel substitution).
+//! 4. Complete `OpGraph` node coverage & exact input/output `ValId`/byte-length bindings (catches
+//!    omitting a required op while keeping event counts identical).
+//! 5. No overlapping live [`ArenaSlice`] byte ranges (catches RAW, WAR, WAW, and workspace aliasing)
+//!    and every read consumes defined bytes.
+//! 6. Strict contiguous slot generations (`1, 2, 3, ...`), matching `SignalCopyReady` ->
+//!    `WaitCopyReady` before compute read, matching `SignalCopyFree` -> `WaitCopyFree` before
+//!    overwrite (plus release before `TerminalJoin`), deadlock freedom, and terminal drain.
+//! 7. Redundant `WaitCopyReady` / `WaitCopyFree` waits for the live generation are accepted
+//!    (zero false positives).
+//! 8. Physical row-tiling (`ActivationStriped`) verification: every tile read/compute/write fits
+//!    inside the tiled `ActivationArena` reservation and covers `[0..total_rows)` without gaps or
+//!    overlaps for every graph output.
 
 #![forbid(unsafe_code)]
 
@@ -18,8 +28,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::exec::graph::{NodeId, OpGraph, SlotId, ValId};
-use crate::exec::planner::{ArenaSlice, CompiledPlan, EventId, ScheduleOp, SlotRef, StreamKind};
+use crate::exec::graph::{
+    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId, WeightEncoding,
+    WeightRef,
+};
+use crate::exec::kernels::{ExecTarget, select_kernel};
+use crate::exec::planner::{
+    ArenaSlice, CompiledPlan, EventId, ResidencyMode, RowTile, ScheduleOp, SlotRef, StreamKind,
+    VMM_PAGE_GRANULARITY_BYTES, VmmHandleRole, tiled_tensor_desc,
+};
 
 /// Classification of an overlapping arena byte-range hazard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -38,6 +55,42 @@ pub enum AliasHazard {
 /// Typed schedule-verification failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum CheckError {
+    #[error("plan graph fingerprint {actual} does not match graph fingerprint {expected}")]
+    GraphFingerprintMismatch {
+        expected: GraphFingerprint,
+        actual: GraphFingerprint,
+    },
+    #[error("plan target {plan_target} does not match arena target {arena_target}")]
+    TargetMismatch {
+        plan_target: ExecTarget,
+        arena_target: ExecTarget,
+    },
+    #[error("invalid or duplicate VMM reservation: {context}")]
+    InvalidVmmReservation { context: String },
+    #[error(
+        "backing reservation out of bounds at {context}: required {required_bytes} B exceeds reservation {reservation_bytes} B"
+    )]
+    BackingOutOfBounds {
+        context: String,
+        required_bytes: u64,
+        reservation_bytes: u64,
+    },
+    #[error("weight binding mismatch at {context}: {detail}")]
+    WeightBindingMismatch { context: String, detail: String },
+    #[error("unapproved kernel '{kernel_id}' at node {node_id}: {detail}")]
+    UnapprovedKernel {
+        node_id: NodeId,
+        kernel_id: String,
+        detail: String,
+    },
+    #[error("required graph node {node_id} was omitted from schedule")]
+    MissingGraphNode { node_id: NodeId },
+    #[error("graph node {node_id} executed more than once in the same schedule pass/tile")]
+    DuplicateGraphNode { node_id: NodeId },
+    #[error("invalid node operand binding at node {node_id}: {detail}")]
+    InvalidNodeBinding { node_id: NodeId, detail: String },
+    #[error("invalid physically-tiled schedule at {context}: {detail}")]
+    InvalidTileSchedule { context: String, detail: String },
     #[error("schedule op #{index} placed on wrong stream: expected {expected:?}, got {actual:?}")]
     WrongStream {
         index: usize,
@@ -160,6 +213,22 @@ fn slice_range(slice: &ArenaSlice, context: &str) -> Result<(u64, u64), CheckErr
     Ok((slice.offset, end))
 }
 
+fn check_slice_in_backing(
+    slice: &ArenaSlice,
+    arena_backing_bytes: u64,
+    context: &str,
+) -> Result<(u64, u64), CheckError> {
+    let (start, end) = slice_range(slice, context)?;
+    if slice.len > 0 && end > arena_backing_bytes {
+        return Err(CheckError::BackingOutOfBounds {
+            context: context.to_owned(),
+            required_bytes: end,
+            reservation_bytes: arena_backing_bytes,
+        });
+    }
+    Ok((start, end))
+}
+
 fn check_no_overlap(
     hazard: AliasHazard,
     context: &str,
@@ -188,6 +257,62 @@ fn check_no_overlap(
     Ok(())
 }
 
+type WeightIdentity = (String, String, u64, WeightEncoding);
+
+fn weight_identity(w: &WeightRef) -> WeightIdentity {
+    (w.slot.clone(), w.key.clone(), w.bytes, w.encoding)
+}
+
+fn expected_value_bytes_for_pass(
+    desc: &TensorDesc,
+    active_tile: Option<RowTile>,
+    context: &str,
+) -> Result<u64, CheckError> {
+    match active_tile {
+        Some(tile) => {
+            let tiled = tiled_tensor_desc(desc, tile.row_count).map_err(|e| {
+                CheckError::InvalidTileSchedule {
+                    context: context.to_owned(),
+                    detail: e.to_string(),
+                }
+            })?;
+            tiled.byte_len().map_err(|e| CheckError::InvalidTileSchedule {
+                context: context.to_owned(),
+                detail: e.to_string(),
+            })
+        }
+        None => desc.byte_len().map_err(|e| CheckError::InvalidTileSchedule {
+            context: context.to_owned(),
+            detail: e.to_string(),
+        }),
+    }
+}
+
+fn expected_tile_host_offset(
+    desc: &TensorDesc,
+    tile: RowTile,
+    context: &str,
+) -> Result<u64, CheckError> {
+    let trailing = *desc.shape.last().ok_or_else(|| {
+        CheckError::InvalidTileSchedule {
+            context: context.to_owned(),
+            detail: "cannot tile rank-0 tensor".to_owned(),
+        }
+    })?;
+    let row_bytes = (trailing as u64)
+        .checked_mul(desc.dtype.byte_size() as u64)
+        .ok_or_else(|| CheckError::InvalidTileSchedule {
+            context: context.to_owned(),
+            detail: "row bytes overflow".to_owned(),
+        })?;
+    (tile.row_start as u64)
+        .checked_mul(row_bytes)
+        .ok_or_else(|| CheckError::InvalidTileSchedule {
+            context: context.to_owned(),
+            detail: "host byte offset overflow".to_owned(),
+        })
+}
+
 struct CopySlotState {
     live_generation: Option<u64>,
     signaled_ready: bool,
@@ -201,9 +326,165 @@ struct CopyReadyInfo {
     preceding_free_waits: Vec<EventId>,
 }
 
-/// Verify all two-stream memory, liveness, generation, event-ordering, deadlock-freedom, and
-/// terminal-drain invariants on `plan` against `graph`.
+/// Verify all descriptor, reservation backing, weight-key, kernel-legality, node-coverage,
+/// physical-tiling, two-stream memory, liveness, generation, event-ordering, deadlock-freedom,
+/// and terminal-drain invariants on `plan` against `graph`.
 pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckReceipt, CheckError> {
+    // 0. Verify graph identity, target identity, kernel-choices table length, and VMM backings.
+    if plan.graph_fingerprint != graph.fingerprint {
+        return Err(CheckError::GraphFingerprintMismatch {
+            expected: graph.fingerprint,
+            actual: plan.graph_fingerprint,
+        });
+    }
+    if plan.arena.target != plan.target {
+        return Err(CheckError::TargetMismatch {
+            plan_target: plan.target,
+            arena_target: plan.arena.target,
+        });
+    }
+    if plan.arena.kernel_choices.len() != graph.nodes.len() {
+        return Err(CheckError::InvalidNodeBinding {
+            node_id: NodeId(0),
+            detail: format!(
+                "plan.arena.kernel_choices len {} != graph.nodes len {}",
+                plan.arena.kernel_choices.len(),
+                graph.nodes.len()
+            ),
+        });
+    }
+
+    let mut seen_handles: BTreeSet<u32> = BTreeSet::new();
+    let mut arena_backing_bytes: u64 = 0;
+    let mut has_arena_res = false;
+    let mut pinned_non_block_backing: u64 = 0;
+    let mut has_pinned_non_block_res = false;
+    let mut pinned_block_backing: BTreeMap<BlockId, u64> = BTreeMap::new();
+    let mut ring_slot_backing: BTreeMap<SlotId, u64> = BTreeMap::new();
+
+    for res in &plan.vmm_reservations {
+        if !seen_handles.insert(res.handle_id) {
+            return Err(CheckError::InvalidVmmReservation {
+                context: format!("duplicate handle_id {}", res.handle_id),
+            });
+        }
+        if res.aligned_bytes == 0 || res.aligned_bytes % VMM_PAGE_GRANULARITY_BYTES != 0 {
+            return Err(CheckError::InvalidVmmReservation {
+                context: format!(
+                    "reservation {:?} aligned_bytes={} must be a positive multiple of {}",
+                    res.role, res.aligned_bytes, VMM_PAGE_GRANULARITY_BYTES
+                ),
+            });
+        }
+        match res.role {
+            VmmHandleRole::ActivationArena => {
+                if has_arena_res {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: "duplicate ActivationArena reservation".to_owned(),
+                    });
+                }
+                has_arena_res = true;
+                arena_backing_bytes = res.aligned_bytes;
+            }
+            VmmHandleRole::PinnedNonBlockWeights => {
+                if has_pinned_non_block_res {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: "duplicate PinnedNonBlockWeights reservation".to_owned(),
+                    });
+                }
+                has_pinned_non_block_res = true;
+                pinned_non_block_backing = res.aligned_bytes;
+            }
+            VmmHandleRole::PinnedBlock(block_id) => {
+                if pinned_block_backing
+                    .insert(block_id, res.aligned_bytes)
+                    .is_some()
+                {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: format!("duplicate PinnedBlock({block_id}) reservation"),
+                    });
+                }
+            }
+            VmmHandleRole::RingSlot(slot_id) => {
+                if ring_slot_backing
+                    .insert(slot_id, res.aligned_bytes)
+                    .is_some()
+                {
+                    return Err(CheckError::InvalidVmmReservation {
+                        context: format!("duplicate RingSlot({slot_id}) reservation"),
+                    });
+                }
+            }
+        }
+    }
+
+    // Verify declared arena total and all planned arena slices fit strictly inside ActivationArena.
+    if plan.arena.total_arena_bytes > arena_backing_bytes {
+        return Err(CheckError::BackingOutOfBounds {
+            context: "plan.arena.total_arena_bytes".to_owned(),
+            required_bytes: plan.arena.total_arena_bytes,
+            reservation_bytes: arena_backing_bytes,
+        });
+    }
+    for (&val_id, slice) in &plan.arena.value_slices {
+        let _ = check_slice_in_backing(
+            slice,
+            arena_backing_bytes,
+            &format!("plan.arena.value_slices[{val_id}]"),
+        )?;
+    }
+    for (&node_id, slice) in &plan.arena.workspace_slices {
+        let _ = check_slice_in_backing(
+            slice,
+            arena_backing_bytes,
+            &format!("plan.arena.workspace_slices[{node_id}]"),
+        )?;
+    }
+
+    // Verify pinned non-block weights and pinned prefix blocks fit strictly in their reservations.
+    if graph.pinned_weight_bytes > pinned_non_block_backing {
+        return Err(CheckError::BackingOutOfBounds {
+            context: "graph.pinned_weight_bytes".to_owned(),
+            required_bytes: graph.pinned_weight_bytes,
+            reservation_bytes: pinned_non_block_backing,
+        });
+    }
+    if plan.pinned_prefix_blocks > graph.blocks.len() {
+        return Err(CheckError::InvalidVmmReservation {
+            context: format!(
+                "pinned_prefix_blocks {} exceeds graph.blocks len {}",
+                plan.pinned_prefix_blocks,
+                graph.blocks.len()
+            ),
+        });
+    }
+    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+        if block.weight_bytes > 0 {
+            let backed = pinned_block_backing.get(&block.id).copied().unwrap_or(0);
+            if block.weight_bytes > backed {
+                return Err(CheckError::BackingOutOfBounds {
+                    context: format!("pinned block {}", block.id),
+                    required_bytes: block.weight_bytes,
+                    reservation_bytes: backed,
+                });
+            }
+        }
+    }
+
+    // Build exact pinned weight identity set `(slot, key, bytes, encoding)`.
+    let mut pinned_weight_set: BTreeSet<WeightIdentity> = BTreeSet::new();
+    for w in &graph.pinned_weights {
+        pinned_weight_set.insert(weight_identity(w));
+    }
+    for block in graph.blocks.iter().take(plan.pinned_prefix_blocks) {
+        for w in &block.weights {
+            pinned_weight_set.insert(weight_identity(w));
+        }
+    }
+
+    let blocks_by_id: BTreeMap<BlockId, &crate::exec::graph::BlockSummary> =
+        graph.blocks.iter().map(|b| (b.id, b)).collect();
+
     // 1. Partition into independent Copy and Compute stream timelines while checking stream tags.
     let mut copy_ops: Vec<(usize, &ScheduleOp)> = Vec::new();
     let mut compute_ops: Vec<(usize, &ScheduleOp)> = Vec::new();
@@ -223,7 +504,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 copy_ops.push((idx, op));
             }
             ScheduleOp::WaitCopyReady { stream, .. }
+            | ScheduleOp::TileInputRead { stream, .. }
             | ScheduleOp::ComputeNode { stream, .. }
+            | ScheduleOp::TileOutputWrite { stream, .. }
             | ScheduleOp::SignalCopyFree { stream, .. }
             | ScheduleOp::TerminalJoin { stream, .. } => {
                 if *stream != StreamKind::Compute {
@@ -252,24 +535,35 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         }
     }
 
-    // 2. Verify Copy stream timeline independently.
+    // 2. Verify Copy stream timeline independently, including exact weight bindings, ring-slot
+    //    reservation backing, and strict contiguous slot generation monotonicity.
     let mut seen_events: BTreeSet<EventId> = BTreeSet::new();
     let mut copy_slots: BTreeMap<SlotId, CopySlotState> = BTreeMap::new();
     let mut copy_ready_events: BTreeMap<EventId, CopyReadyInfo> = BTreeMap::new();
     let mut copy_ready_order: Vec<(usize, EventId)> = Vec::new();
     let mut copy_free_waits: Vec<(EventId, SlotRef)> = Vec::new();
     let mut running_free_waits: Vec<EventId> = Vec::new();
+    let mut slot_gen_weights: BTreeMap<SlotRef, BTreeSet<WeightIdentity>> = BTreeMap::new();
+    let mut h2d_node_exec_counts: BTreeMap<NodeId, usize> = BTreeMap::new();
 
     for (copy_pos, (_, op)) in copy_ops.iter().enumerate() {
         match op {
-            ScheduleOp::WeightH2D { slot, .. } => {
+            ScheduleOp::WeightH2D {
+                node_id,
+                block,
+                weights,
+                slot,
+                bytes,
+                ..
+            } => {
                 let state = copy_slots.entry(slot.slot).or_insert(CopySlotState {
                     live_generation: None,
                     signaled_ready: true,
                     waited_free_generation: None,
                 });
+                let expected_gen = state.live_generation.map_or(1, |prev| prev.saturating_add(1));
                 if let Some(prev_gen) = state.live_generation {
-                    if slot.generation <= prev_gen {
+                    if slot.generation != expected_gen {
                         return Err(CheckError::NonMonotonicSlotGeneration {
                             slot: slot.slot,
                             previous_generation: Some(prev_gen),
@@ -291,13 +585,96 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             next_generation: slot.generation,
                         });
                     }
-                } else if slot.generation == 0 {
+                } else if slot.generation != 1 {
                     return Err(CheckError::NonMonotonicSlotGeneration {
                         slot: slot.slot,
                         previous_generation: None,
-                        next_generation: 0,
+                        next_generation: slot.generation,
                     });
                 }
+
+                // Verify ring/staging slot VMM reservation covers this H2D transfer.
+                if *bytes > 0 {
+                    let backed = ring_slot_backing.get(&slot.slot).copied().unwrap_or(0);
+                    if *bytes > backed {
+                        return Err(CheckError::BackingOutOfBounds {
+                            context: format!("WeightH2D into {slot}"),
+                            required_bytes: *bytes,
+                            reservation_bytes: backed,
+                        });
+                    }
+                }
+
+                // Verify exact `(slot, key, bytes, encoding)` against `OpGraph`.
+                match (node_id, block) {
+                    (Some(nid), _) => {
+                        let node = graph.node(*nid).ok_or_else(|| {
+                            CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot})"),
+                                detail: format!("unknown graph node {nid}"),
+                            }
+                        })?;
+                        let OpKind::WeightH2D {
+                            weight: expected_w,
+                            slot: expected_slot,
+                            block: expected_block,
+                        } = &node.op
+                        else {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot})"),
+                                detail: format!("node {nid} is not OpKind::WeightH2D"),
+                            });
+                        };
+                        if slot.slot != *expected_slot || block != expected_block {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot}, node {nid})"),
+                                detail: format!(
+                                    "expected slot={} block={expected_block:?}, got slot={} block={block:?}",
+                                    expected_slot, slot.slot
+                                ),
+                            });
+                        }
+                        if weights.len() != 1 || &weights[0] != expected_w || *bytes != expected_w.bytes
+                        {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot}, node {nid})"),
+                                detail: format!(
+                                    "expected weight {:?} ({} B), got {:?} ({} B)",
+                                    expected_w, expected_w.bytes, weights, bytes
+                                ),
+                            });
+                        }
+                        *h2d_node_exec_counts.entry(*nid).or_insert(0) += 1;
+                    }
+                    (None, Some(bid)) => {
+                        let blk = blocks_by_id.get(bid).ok_or_else(|| {
+                            CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot})"),
+                                detail: format!("unknown block {bid}"),
+                            }
+                        })?;
+                        if weights != &blk.weights || *bytes != blk.weight_bytes {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: format!("WeightH2D({slot}, block {bid})"),
+                                detail: format!(
+                                    "streamed weights/bytes do not match block {bid} descriptor"
+                                ),
+                            });
+                        }
+                    }
+                    (None, None) => {
+                        return Err(CheckError::WeightBindingMismatch {
+                            context: format!("WeightH2D({slot})"),
+                            detail: "WeightH2D must reference either a graph node or a block"
+                                .to_owned(),
+                        });
+                    }
+                }
+
+                let staged_ids: BTreeSet<WeightIdentity> =
+                    weights.iter().map(weight_identity).collect();
+                slot_gen_weights.insert(*slot, staged_ids);
+
                 state.live_generation = Some(slot.generation);
                 state.signaled_ready = false;
                 state.waited_free_generation = None;
@@ -328,13 +705,20 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 copy_ready_order.push((copy_pos, *event));
             }
             ScheduleOp::WaitCopyFree { event, slot, .. } => {
+                let live_gen = copy_slots.get(&slot.slot).and_then(|s| s.live_generation);
+                if live_gen != Some(slot.generation) {
+                    return Err(CheckError::StaleSlotGeneration {
+                        context: format!("WaitCopyFree({event})"),
+                        slot: slot.slot,
+                        expected_generation: live_gen.unwrap_or(0),
+                        found_generation: slot.generation,
+                    });
+                }
                 copy_free_waits.push((*event, *slot));
                 running_free_waits.push(*event);
                 if let Some(state) = copy_slots.get_mut(&slot.slot) {
-                    if state.live_generation == Some(slot.generation) {
-                        // Redundant WaitCopyFree on the same generation is idempotent & accepted.
-                        state.waited_free_generation = Some(slot.generation);
-                    }
+                    // Redundant WaitCopyFree on the live generation is idempotent & accepted.
+                    state.waited_free_generation = Some(slot.generation);
                 }
             }
             _ => {}
@@ -343,53 +727,144 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
 
     // Ensure every final WeightH2D on Copy stream has a SignalCopyReady.
     for (&slot_id, state) in &copy_slots {
-        if let Some(live_gen) = state.live_generation {
-            if !state.signaled_ready {
-                return Err(CheckError::MissingCopyReadySignal {
-                    slot: SlotRef {
-                        slot: slot_id,
-                        generation: live_gen,
-                    },
-                });
-            }
+        if let Some(live_gen) = state.live_generation
+            && !state.signaled_ready
+        {
+            return Err(CheckError::MissingCopyReadySignal {
+                slot: SlotRef {
+                    slot: slot_id,
+                    generation: live_gen,
+                },
+            });
         }
     }
 
-    // 3. Precompute last compute-stream reader for each ValId (graph outputs live until end).
-    let mut last_use_compute_pos: BTreeMap<ValId, usize> = BTreeMap::new();
-    for (c_pos, (_, op)) in compute_ops.iter().enumerate() {
-        if let ScheduleOp::ComputeNode {
-            input_slices,
-            output_slices,
-            ..
-        } = op
-        {
-            for &(val_id, _) in input_slices {
-                let entry = last_use_compute_pos.entry(val_id).or_insert(c_pos);
-                if c_pos > *entry {
-                    *entry = c_pos;
+    let is_tiled = matches!(plan.residency_mode, ResidencyMode::ActivationStriped { .. });
+
+    // 3. Precompute last compute-stream reader per pass/tile for each ValId.
+    //    For untiled plans, graph outputs live until end; for tiled plans, liveness resets at each
+    //    tile boundary after TileOutputWrite consumes the tile outputs.
+    let mut tile_last_use_per_op: Vec<BTreeMap<ValId, usize>> = Vec::new();
+    let mut compute_pos_to_tile_bucket: Vec<usize> = vec![0; compute_ops.len()];
+    if is_tiled {
+        let mut cur_bucket = 0usize;
+        let mut saw_output_in_bucket = false;
+        tile_last_use_per_op.push(BTreeMap::new());
+        for (c_pos, (_, op)) in compute_ops.iter().enumerate() {
+            if matches!(op, ScheduleOp::TileInputRead { .. }) && saw_output_in_bucket {
+                cur_bucket += 1;
+                saw_output_in_bucket = false;
+                tile_last_use_per_op.push(BTreeMap::new());
+            }
+            compute_pos_to_tile_bucket[c_pos] = cur_bucket;
+            let map = &mut tile_last_use_per_op[cur_bucket];
+            match op {
+                ScheduleOp::TileInputRead { val_id, .. } => {
+                    map.entry(*val_id).or_insert(c_pos);
+                }
+                ScheduleOp::ComputeNode {
+                    input_slices,
+                    output_slices,
+                    ..
+                } => {
+                    for &(val_id, _) in input_slices {
+                        let entry = map.entry(val_id).or_insert(c_pos);
+                        if c_pos > *entry {
+                            *entry = c_pos;
+                        }
+                    }
+                    for &(val_id, _) in output_slices {
+                        map.entry(val_id).or_insert(c_pos);
+                    }
+                }
+                ScheduleOp::TileOutputWrite { val_id, .. } => {
+                    saw_output_in_bucket = true;
+                    let entry = map.entry(*val_id).or_insert(c_pos);
+                    if c_pos > *entry {
+                        *entry = c_pos;
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let mut last_use_compute_pos: BTreeMap<ValId, usize> = BTreeMap::new();
+        for (c_pos, (_, op)) in compute_ops.iter().enumerate() {
+            if let ScheduleOp::ComputeNode {
+                input_slices,
+                output_slices,
+                ..
+            } = op
+            {
+                for &(val_id, _) in input_slices {
+                    let entry = last_use_compute_pos.entry(val_id).or_insert(c_pos);
+                    if c_pos > *entry {
+                        *entry = c_pos;
+                    }
+                }
+                for &(val_id, _) in output_slices {
+                    last_use_compute_pos.entry(val_id).or_insert(c_pos);
                 }
             }
-            for &(val_id, _) in output_slices {
-                last_use_compute_pos.entry(val_id).or_insert(c_pos);
-            }
         }
-    }
-    let final_compute_pos = compute_ops.len();
-    for &out_val in &graph.outputs {
-        last_use_compute_pos.insert(out_val, final_compute_pos);
+        let final_compute_pos = compute_ops.len();
+        for &out_val in &graph.outputs {
+            last_use_compute_pos.insert(out_val, final_compute_pos);
+        }
+        tile_last_use_per_op.push(last_use_compute_pos);
     }
 
-    // 4. Verify Compute stream timeline: live arena slices, defined-before-read, slot readiness,
-    //    slot generations, copy-free releases, and terminal drain.
+    // Expected non-H2D graph nodes that MUST execute once per pass/tile.
+    let required_compute_nodes: BTreeSet<NodeId> = graph
+        .nodes
+        .iter()
+        .filter(|n| !matches!(n.op, OpKind::WeightH2D { .. }))
+        .map(|n| n.id)
+        .collect();
+    let required_h2d_nodes: BTreeSet<NodeId> = graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.op, OpKind::WeightH2D { .. }))
+        .map(|n| n.id)
+        .collect();
+
+    // 4. Verify Compute stream timeline: live arena slices, reservation backing, defined-before-read,
+    //    legal kernel selection, exact weight bindings, slot readiness/generations, copy-free
+    //    releases, node coverage, tile coverage, and terminal drain.
     let mut defined_values: BTreeSet<ValId> = BTreeSet::new();
     let mut live_slices: BTreeMap<ValId, ArenaSlice> = BTreeMap::new();
     let mut peak_verified_arena_bytes: u64 = 0;
 
-    // Seed graph inputs and check they don't alias one another.
-    for &inp_val in &graph.inputs {
-        if let Some(&slice) = plan.arena.value_slices.get(&inp_val) {
-            let (_, end) = slice_range(&slice, &format!("graph input {inp_val}"))?;
+    // Seed graph inputs for untiled schedules and verify backing + non-overlap + exact length.
+    if !is_tiled {
+        for &inp_val in &graph.inputs {
+            let desc = graph.value_desc(inp_val).ok_or_else(|| {
+                CheckError::InvalidNodeBinding {
+                    node_id: NodeId(0),
+                    detail: format!("graph input {inp_val} missing descriptor"),
+                }
+            })?;
+            let expected_len = expected_value_bytes_for_pass(desc, None, "graph input")?;
+            let slice = *plan.arena.value_slices.get(&inp_val).ok_or_else(|| {
+                CheckError::InvalidNodeBinding {
+                    node_id: NodeId(0),
+                    detail: format!("graph input {inp_val} missing planned arena slice"),
+                }
+            })?;
+            if slice.len != expected_len {
+                return Err(CheckError::InvalidNodeBinding {
+                    node_id: NodeId(0),
+                    detail: format!(
+                        "graph input {inp_val} slice len {} != descriptor byte len {expected_len}",
+                        slice.len
+                    ),
+                });
+            }
+            let (_, end) = check_slice_in_backing(
+                &slice,
+                arena_backing_bytes,
+                &format!("graph input {inp_val}"),
+            )?;
             if end > peak_verified_arena_bytes {
                 peak_verified_arena_bytes = end;
             }
@@ -414,8 +889,234 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut compute_waits_on_copy: Vec<(usize, EventId)> = Vec::new();
     let mut drained_copy_events: BTreeSet<EventId> = BTreeSet::new();
 
+    let mut executed_nodes_in_pass: BTreeSet<NodeId> = BTreeSet::new();
+    let mut active_tile: Option<RowTile> = None;
+    let mut tile_inputs_seen: BTreeSet<ValId> = BTreeSet::new();
+    let mut tile_outputs_seen: BTreeSet<ValId> = BTreeSet::new();
+    let mut completed_tiles: usize = 0;
+    let mut expected_total_tiles: Option<usize> = None;
+    let mut output_tile_ranges: BTreeMap<ValId, Vec<(usize, usize)>> = BTreeMap::new();
+
+    let graph_input_set: BTreeSet<ValId> = graph.inputs.iter().copied().collect();
+    let graph_output_set: BTreeSet<ValId> = graph.outputs.iter().copied().collect();
+
     for (c_pos, (_, op)) in compute_ops.iter().enumerate() {
+        let bucket = compute_pos_to_tile_bucket[c_pos];
+        let last_use_compute_pos = &tile_last_use_per_op[bucket];
+
         match op {
+            ScheduleOp::TileInputRead {
+                val_id,
+                tile,
+                host_byte_offset,
+                slice,
+                ..
+            } => {
+                if !is_tiled {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: "TileInputRead is only valid in ActivationStriped mode".to_owned(),
+                    });
+                }
+                if !graph_input_set.contains(val_id) {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: format!("{val_id} is not a declared graph input"),
+                    });
+                }
+                if tile.row_count == 0
+                    || tile.total_tiles == 0
+                    || tile.row_start.saturating_add(tile.row_count) > tile.total_rows
+                {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: format!("invalid tile bounds {tile:?}"),
+                    });
+                }
+                match expected_total_tiles {
+                    None => expected_total_tiles = Some(tile.total_tiles),
+                    Some(exp) if exp != tile.total_tiles => {
+                        return Err(CheckError::InvalidTileSchedule {
+                            context: format!("TileInputRead({val_id})"),
+                            detail: format!(
+                                "inconsistent total_tiles {} vs {}",
+                                tile.total_tiles, exp
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                match active_tile {
+                    None => {
+                        if tile.tile_index != completed_tiles {
+                            return Err(CheckError::InvalidTileSchedule {
+                                context: format!("TileInputRead({val_id})"),
+                                detail: format!(
+                                    "expected tile_index {completed_tiles}, got {}",
+                                    tile.tile_index
+                                ),
+                            });
+                        }
+                        active_tile = Some(*tile);
+                        defined_values.clear();
+                        live_slices.clear();
+                        executed_nodes_in_pass.clear();
+                        tile_inputs_seen.clear();
+                        tile_outputs_seen.clear();
+                    }
+                    Some(cur) if cur != *tile => {
+                        return Err(CheckError::InvalidTileSchedule {
+                            context: format!("TileInputRead({val_id})"),
+                            detail: format!(
+                                "started tile {tile:?} before finishing previous tile {cur:?}"
+                            ),
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if !tile_inputs_seen.insert(*val_id) {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: format!("duplicate TileInputRead for {val_id} in tile {}", tile.tile_index),
+                    });
+                }
+                let desc = graph.value_desc(*val_id).ok_or_else(|| {
+                    CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: "missing value desc".to_owned(),
+                    }
+                })?;
+                let expected_len = expected_value_bytes_for_pass(
+                    desc,
+                    Some(*tile),
+                    &format!("TileInputRead({val_id})"),
+                )?;
+                let expected_off =
+                    expected_tile_host_offset(desc, *tile, &format!("TileInputRead({val_id})"))?;
+                if slice.len != expected_len || *host_byte_offset != expected_off {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileInputRead({val_id})"),
+                        detail: format!(
+                            "expected len={expected_len} host_offset={expected_off}, got len={} host_offset={host_byte_offset}",
+                            slice.len
+                        ),
+                    });
+                }
+                let (_, end) = check_slice_in_backing(
+                    slice,
+                    arena_backing_bytes,
+                    &format!("TileInputRead({val_id}, tile {})", tile.tile_index),
+                )?;
+                if end > peak_verified_arena_bytes {
+                    peak_verified_arena_bytes = end;
+                }
+                for (&other_val, other_slice) in &live_slices {
+                    check_no_overlap(
+                        AliasHazard::InputAlias,
+                        &format!("tile {} inputs", tile.tile_index),
+                        &val_id.to_string(),
+                        slice,
+                        &other_val.to_string(),
+                        other_slice,
+                    )?;
+                }
+                defined_values.insert(*val_id);
+                live_slices.insert(*val_id, *slice);
+            }
+            ScheduleOp::TileOutputWrite {
+                val_id,
+                tile,
+                host_byte_offset,
+                slice,
+                ..
+            } => {
+                if !is_tiled {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileOutputWrite({val_id})"),
+                        detail: "TileOutputWrite is only valid in ActivationStriped mode"
+                            .to_owned(),
+                    });
+                }
+                if !graph_output_set.contains(val_id) {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileOutputWrite({val_id})"),
+                        detail: format!("{val_id} is not a declared graph output"),
+                    });
+                }
+                let Some(cur_tile) = active_tile else {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileOutputWrite({val_id})"),
+                        detail: "TileOutputWrite without active tile".to_owned(),
+                    });
+                };
+                if cur_tile != *tile {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileOutputWrite({val_id})"),
+                        detail: format!("mismatched tile {tile:?} vs active {cur_tile:?}"),
+                    });
+                }
+                if !defined_values.contains(val_id) {
+                    return Err(CheckError::UndefinedGraphOutput(*val_id));
+                }
+                let live = live_slices
+                    .get(val_id)
+                    .ok_or(CheckError::UndefinedGraphOutput(*val_id))?;
+                let ctx = format!("TileOutputWrite({val_id}, tile {})", tile.tile_index);
+                let (exp_s, exp_e) = check_slice_in_backing(live, arena_backing_bytes, &ctx)?;
+                let (act_s, act_e) = check_slice_in_backing(slice, arena_backing_bytes, &ctx)?;
+                if exp_s != act_s || exp_e != act_e {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: ctx,
+                        detail: format!(
+                            "output slice [{act_s}..{act_e}) does not match live [{exp_s}..{exp_e})"
+                        ),
+                    });
+                }
+                let desc = graph.value_desc(*val_id).ok_or_else(|| {
+                    CheckError::InvalidTileSchedule {
+                        context: ctx.clone(),
+                        detail: "missing value desc".to_owned(),
+                    }
+                })?;
+                let expected_len = expected_value_bytes_for_pass(desc, Some(*tile), &ctx)?;
+                let expected_off = expected_tile_host_offset(desc, *tile, &ctx)?;
+                if slice.len != expected_len || *host_byte_offset != expected_off {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: ctx,
+                        detail: format!(
+                            "expected len={expected_len} host_offset={expected_off}, got len={} host_offset={host_byte_offset}",
+                            slice.len
+                        ),
+                    });
+                }
+                if !tile_outputs_seen.insert(*val_id) {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("TileOutputWrite({val_id})"),
+                        detail: format!("duplicate TileOutputWrite in tile {}", tile.tile_index),
+                    });
+                }
+                output_tile_ranges
+                    .entry(*val_id)
+                    .or_default()
+                    .push((tile.row_start, tile.row_start + tile.row_count));
+
+                // When all outputs for this tile have been written, verify complete node coverage
+                // for this tile and close the tile cleanly.
+                if tile_outputs_seen.len() == graph_output_set.len() {
+                    for &req_node in &required_compute_nodes {
+                        if !executed_nodes_in_pass.contains(&req_node) {
+                            return Err(CheckError::MissingGraphNode { node_id: req_node });
+                        }
+                    }
+                    completed_tiles += 1;
+                    active_tile = None;
+                    defined_values.clear();
+                    live_slices.clear();
+                    executed_nodes_in_pass.clear();
+                    tile_inputs_seen.clear();
+                    tile_outputs_seen.clear();
+                }
+            }
             ScheduleOp::WaitCopyReady { event, slot, .. } => {
                 let Some(info) = copy_ready_events.get(event) else {
                     return Err(CheckError::UnknownCopyReadyEvent {
@@ -429,16 +1130,15 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         slot: *slot,
                     });
                 }
-                if let Some(&cur_gen) = ready_gen.get(&slot.slot) {
-                    if slot.generation < cur_gen {
-                        return Err(CheckError::StaleSlotGeneration {
-                            context: format!("WaitCopyReady({event})"),
-                            slot: slot.slot,
-                            expected_generation: cur_gen,
-                            found_generation: slot.generation,
-                        });
-                    }
-                    // Equal generation is a redundant wait — explicitly accepted!
+                if let Some(&cur_gen) = ready_gen.get(&slot.slot)
+                    && slot.generation < cur_gen
+                {
+                    return Err(CheckError::StaleSlotGeneration {
+                        context: format!("WaitCopyReady({event})"),
+                        slot: slot.slot,
+                        expected_generation: cur_gen,
+                        found_generation: slot.generation,
+                    });
                 }
                 ready_gen.insert(slot.slot, slot.generation);
                 compute_waits_on_copy.push((c_pos, *event));
@@ -451,6 +1151,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
             }
             ScheduleOp::ComputeNode {
                 node_id,
+                kernel_id,
                 input_slices,
                 output_slices,
                 workspace_slice,
@@ -458,6 +1159,199 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 ..
             } => {
                 let ctx = format!("node {node_id}");
+
+                let node = graph.node(*node_id).ok_or_else(|| {
+                    CheckError::InvalidNodeBinding {
+                        node_id: *node_id,
+                        detail: "node does not exist in OpGraph".to_owned(),
+                    }
+                })?;
+                if matches!(node.op, OpKind::WeightH2D { .. }) {
+                    return Err(CheckError::InvalidNodeBinding {
+                        node_id: *node_id,
+                        detail: "OpKind::WeightH2D cannot execute as ComputeNode".to_owned(),
+                    });
+                }
+                if is_tiled && active_tile.is_none() {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: ctx.clone(),
+                        detail: "ComputeNode executed outside an active tile".to_owned(),
+                    });
+                }
+                if !executed_nodes_in_pass.insert(*node_id) {
+                    return Err(CheckError::DuplicateGraphNode { node_id: *node_id });
+                }
+
+                // 0a. Verify input/output operand lists match OpGraph descriptors & byte lengths.
+                if input_slices.len() != node.inputs.len() {
+                    return Err(CheckError::InvalidNodeBinding {
+                        node_id: *node_id,
+                        detail: format!(
+                            "input count {} != OpGraph input count {}",
+                            input_slices.len(),
+                            node.inputs.len()
+                        ),
+                    });
+                }
+                if output_slices.len() != node.outputs.len() {
+                    return Err(CheckError::InvalidNodeBinding {
+                        node_id: *node_id,
+                        detail: format!(
+                            "output count {} != OpGraph output count {}",
+                            output_slices.len(),
+                            node.outputs.len()
+                        ),
+                    });
+                }
+
+                let mut owned_in_descs: Vec<TensorDesc> = Vec::with_capacity(node.inputs.len());
+                for (idx, (&(actual_val, slice), &expected_val)) in
+                    input_slices.iter().zip(node.inputs.iter()).enumerate()
+                {
+                    if actual_val != expected_val {
+                        return Err(CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!(
+                                "input[{idx}] expected {expected_val}, got {actual_val}"
+                            ),
+                        });
+                    }
+                    let desc = graph.value_desc(expected_val).ok_or_else(|| {
+                        CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!("missing descriptor for input {expected_val}"),
+                        }
+                    })?;
+                    let expected_len = expected_value_bytes_for_pass(desc, active_tile, &ctx)?;
+                    if slice.len != expected_len {
+                        return Err(CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!(
+                                "input {expected_val} slice len {} != expected {expected_len}",
+                                slice.len
+                            ),
+                        });
+                    }
+                    let _ = check_slice_in_backing(
+                        &slice,
+                        arena_backing_bytes,
+                        &format!("{ctx} input {expected_val}"),
+                    )?;
+                    let eff_desc = match active_tile {
+                        Some(tile) => tiled_tensor_desc(desc, tile.row_count).map_err(|e| {
+                            CheckError::InvalidTileSchedule {
+                                context: ctx.clone(),
+                                detail: e.to_string(),
+                            }
+                        })?,
+                        None => desc.clone(),
+                    };
+                    owned_in_descs.push(eff_desc);
+                }
+
+                let mut owned_out_descs: Vec<TensorDesc> = Vec::with_capacity(node.outputs.len());
+                for (idx, (&(actual_val, slice), &expected_val)) in
+                    output_slices.iter().zip(node.outputs.iter()).enumerate()
+                {
+                    if actual_val != expected_val {
+                        return Err(CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!(
+                                "output[{idx}] expected {expected_val}, got {actual_val}"
+                            ),
+                        });
+                    }
+                    let desc = graph.value_desc(expected_val).ok_or_else(|| {
+                        CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!("missing descriptor for output {expected_val}"),
+                        }
+                    })?;
+                    let expected_len = expected_value_bytes_for_pass(desc, active_tile, &ctx)?;
+                    if slice.len != expected_len {
+                        return Err(CheckError::InvalidNodeBinding {
+                            node_id: *node_id,
+                            detail: format!(
+                                "output {expected_val} slice len {} != expected {expected_len}",
+                                slice.len
+                            ),
+                        });
+                    }
+                    let _ = check_slice_in_backing(
+                        &slice,
+                        arena_backing_bytes,
+                        &format!("{ctx} output {expected_val}"),
+                    )?;
+                    let eff_desc = match active_tile {
+                        Some(tile) => tiled_tensor_desc(desc, tile.row_count).map_err(|e| {
+                            CheckError::InvalidTileSchedule {
+                                context: ctx.clone(),
+                                detail: e.to_string(),
+                            }
+                        })?,
+                        None => desc.clone(),
+                    };
+                    owned_out_descs.push(eff_desc);
+                }
+
+                // 0b. Verify legal kernel selection against `KERNEL_TABLE` + `plan.arena.kernel_choices`.
+                let choice = plan
+                    .arena
+                    .kernel_choices
+                    .get(node_id.index())
+                    .ok_or_else(|| CheckError::UnapprovedKernel {
+                        node_id: *node_id,
+                        kernel_id: kernel_id.clone(),
+                        detail: "missing entry in plan.arena.kernel_choices".to_owned(),
+                    })?;
+                if choice.node_id != *node_id
+                    || choice.kernel_id != *kernel_id
+                    || choice.target != plan.target
+                    || choice.op_tag != node.op.tag()
+                {
+                    return Err(CheckError::UnapprovedKernel {
+                        node_id: *node_id,
+                        kernel_id: kernel_id.clone(),
+                        detail: format!(
+                            "schedule kernel '{kernel_id}' disagrees with plan kernel choice '{}' (target={}, op={})",
+                            choice.kernel_id, choice.target, choice.op_tag
+                        ),
+                    });
+                }
+                let in_refs: Vec<&TensorDesc> = owned_in_descs.iter().collect();
+                let out_refs: Vec<&TensorDesc> = owned_out_descs.iter().collect();
+                let legal = select_kernel(node, &in_refs, &out_refs, plan.target, &node.precision)
+                    .map_err(|e| CheckError::UnapprovedKernel {
+                        node_id: *node_id,
+                        kernel_id: kernel_id.clone(),
+                        detail: e.to_string(),
+                    })?;
+                if legal.kernel_id != *kernel_id {
+                    return Err(CheckError::UnapprovedKernel {
+                        node_id: *node_id,
+                        kernel_id: kernel_id.clone(),
+                        detail: format!(
+                            "expected legally selected kernel '{}', got '{kernel_id}'",
+                            legal.kernel_id
+                        ),
+                    });
+                }
+                if legal.workspace_bytes > 0 {
+                    let Some(ws) = workspace_slice else {
+                        return Err(CheckError::BackingOutOfBounds {
+                            context: format!("{ctx} workspace"),
+                            required_bytes: legal.workspace_bytes,
+                            reservation_bytes: 0,
+                        });
+                    };
+                    if ws.len < legal.workspace_bytes {
+                        return Err(CheckError::BackingOutOfBounds {
+                            context: format!("{ctx} workspace"),
+                            required_bytes: legal.workspace_bytes,
+                            reservation_bytes: ws.len,
+                        });
+                    }
+                }
 
                 // A. Verify every input is defined and matches its live arena slice.
                 for &(val_id, slice) in input_slices {
@@ -487,7 +1381,8 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     }
                 }
 
-                // B. Verify weight staging slot readiness, live generation, and non-freed state.
+                // B. Verify weight staging slot readiness, live generation, non-freed state, AND
+                //    exact `(slot, key, bytes, encoding)` weight bindings against OpGraph.
                 if let Some(slot_ref) = weight_slot {
                     let Some(&live_ready) = ready_gen.get(&slot_ref.slot) else {
                         return Err(CheckError::MissingCopyReadyWait {
@@ -503,19 +1398,65 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             found_generation: slot_ref.generation,
                         });
                     }
-                    if let Some(&freed) = freed_gen.get(&slot_ref.slot) {
-                        if freed >= slot_ref.generation {
-                            return Err(CheckError::UseAfterCopyFree {
-                                node_id: *node_id,
-                                slot: *slot_ref,
+                    if let Some(&freed) = freed_gen.get(&slot_ref.slot)
+                        && freed >= slot_ref.generation
+                    {
+                        return Err(CheckError::UseAfterCopyFree {
+                            node_id: *node_id,
+                            slot: *slot_ref,
+                        });
+                    }
+                }
+
+                let node_weights = node.op.weight_refs();
+                if let Some(slot_ref) = weight_slot {
+                    let staged = slot_gen_weights.get(slot_ref).ok_or_else(|| {
+                        CheckError::WeightBindingMismatch {
+                            context: ctx.clone(),
+                            detail: format!("weight slot {slot_ref} has no staged weights"),
+                        }
+                    })?;
+                    let mut matched_any_staged = false;
+                    for w in &node_weights {
+                        let wid = weight_identity(w);
+                        if staged.contains(&wid) {
+                            matched_any_staged = true;
+                        } else if !pinned_weight_set.contains(&wid) {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: ctx.clone(),
+                                detail: format!(
+                                    "weight ({}, {}, {} B, {}) not staged in {} and not pinned",
+                                    w.slot, w.key, w.bytes, w.encoding, slot_ref
+                                ),
+                            });
+                        }
+                    }
+                    if !node_weights.is_empty() && !matched_any_staged {
+                        return Err(CheckError::WeightBindingMismatch {
+                            context: ctx.clone(),
+                            detail: format!(
+                                "bound weight_slot {slot_ref} holds none of node {node_id}'s weights"
+                            ),
+                        });
+                    }
+                } else {
+                    for w in &node_weights {
+                        let wid = weight_identity(w);
+                        if !pinned_weight_set.contains(&wid) {
+                            return Err(CheckError::WeightBindingMismatch {
+                                context: ctx.clone(),
+                                detail: format!(
+                                    "node {node_id} references non-pinned weight ({}, {}, {} B, {}) with weight_slot=None",
+                                    w.slot, w.key, w.bytes, w.encoding
+                                ),
                             });
                         }
                     }
                 }
 
-                // C. Verify outputs do not overlap any currently live value (WAR) or each other (WAW).
+                // C. Verify outputs fit in backing and do not overlap any live value (WAR) or each other (WAW).
                 for (i, &(out_val, out_slice)) in output_slices.iter().enumerate() {
-                    let (_, end) = slice_range(&out_slice, &ctx)?;
+                    let (_, end) = check_slice_in_backing(&out_slice, arena_backing_bytes, &ctx)?;
                     if end > peak_verified_arena_bytes {
                         peak_verified_arena_bytes = end;
                     }
@@ -541,9 +1482,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     }
                 }
 
-                // D. Verify ephemeral workspace does not overlap any live value or output.
+                // D. Verify ephemeral workspace fits in backing and does not overlap live values or outputs.
                 if let Some(ws) = workspace_slice {
-                    let (_, end) = slice_range(ws, &ctx)?;
+                    let (_, end) = check_slice_in_backing(ws, arena_backing_bytes, &format!("{ctx} workspace"))?;
                     if end > peak_verified_arena_bytes {
                         peak_verified_arena_bytes = end;
                     }
@@ -577,13 +1518,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                 let dead_vals: Vec<ValId> = live_slices
                     .keys()
                     .copied()
-                    .filter(|v| {
-                        last_use_compute_pos
-                            .get(v)
-                            .copied()
-                            .unwrap_or(0)
-                            <= c_pos
-                    })
+                    .filter(|v| last_use_compute_pos.get(v).copied().unwrap_or(0) <= c_pos)
                     .collect();
                 for dead in dead_vals {
                     live_slices.remove(&dead);
@@ -653,13 +1588,13 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     for &(wait_c_pos, ready_ev) in &compute_waits_on_copy {
         if let Some(info) = copy_ready_events.get(&ready_ev) {
             for &free_ev in &info.preceding_free_waits {
-                if let Some(&(_, free_c_pos)) = compute_free_events.get(&free_ev) {
-                    if free_c_pos >= wait_c_pos {
-                        return Err(CheckError::DeadlockCycle {
-                            ready_event: ready_ev,
-                            free_event: free_ev,
-                        });
-                    }
+                if let Some(&(_, free_c_pos)) = compute_free_events.get(&free_ev)
+                    && free_c_pos >= wait_c_pos
+                {
+                    return Err(CheckError::DeadlockCycle {
+                        ready_event: ready_ev,
+                        free_event: free_ev,
+                    });
                 }
             }
         }
@@ -675,10 +1610,89 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         return Err(CheckError::UndrainedCopyStream { undrained });
     }
 
-    // 9. Verify every declared graph output was defined.
-    for &out_val in &graph.outputs {
-        if !defined_values.contains(&out_val) {
-            return Err(CheckError::UndefinedGraphOutput(out_val));
+    // 9. Verify complete OpGraph node coverage and graph output definition / tile coverage.
+    if is_tiled {
+        if active_tile.is_some() {
+            return Err(CheckError::InvalidTileSchedule {
+                context: "TerminalJoin".to_owned(),
+                detail: "unclosed active tile at TerminalJoin".to_owned(),
+            });
+        }
+        let exp_tiles = expected_total_tiles.unwrap_or(0);
+        if exp_tiles == 0 || completed_tiles != exp_tiles {
+            return Err(CheckError::InvalidTileSchedule {
+                context: "TerminalJoin".to_owned(),
+                detail: format!(
+                    "completed {completed_tiles} tile(s), expected {exp_tiles} tile(s)"
+                ),
+            });
+        }
+        for &h2d_nid in &required_h2d_nodes {
+            let count = h2d_node_exec_counts.get(&h2d_nid).copied().unwrap_or(0);
+            if count < exp_tiles {
+                return Err(CheckError::MissingGraphNode { node_id: h2d_nid });
+            }
+            if count > exp_tiles {
+                return Err(CheckError::DuplicateGraphNode { node_id: h2d_nid });
+            }
+        }
+        for &out_val in &graph.outputs {
+            let desc = graph.value_desc(out_val).ok_or(CheckError::UndefinedGraphOutput(out_val))?;
+            let total_rows = usize::try_from(desc.leading_rows().map_err(|e| {
+                CheckError::InvalidTileSchedule {
+                    context: format!("output {out_val}"),
+                    detail: e.to_string(),
+                }
+            })?)
+            .map_err(|_| CheckError::InvalidTileSchedule {
+                context: format!("output {out_val}"),
+                detail: "leading_rows exceeds usize".to_owned(),
+            })?;
+            let mut ranges = output_tile_ranges
+                .get(&out_val)
+                .cloned()
+                .ok_or(CheckError::UndefinedGraphOutput(out_val))?;
+            ranges.sort_unstable();
+            let mut cursor = 0usize;
+            for (start, end) in ranges {
+                if start != cursor || end <= start {
+                    return Err(CheckError::InvalidTileSchedule {
+                        context: format!("output {out_val}"),
+                        detail: format!(
+                            "tile output range [{start}..{end}) breaks contiguous coverage at row {cursor}"
+                        ),
+                    });
+                }
+                cursor = end;
+            }
+            if cursor != total_rows {
+                return Err(CheckError::InvalidTileSchedule {
+                    context: format!("output {out_val}"),
+                    detail: format!(
+                        "tiled output covered {cursor} row(s), expected {total_rows} row(s)"
+                    ),
+                });
+            }
+        }
+    } else {
+        for &req_node in &required_compute_nodes {
+            if !executed_nodes_in_pass.contains(&req_node) {
+                return Err(CheckError::MissingGraphNode { node_id: req_node });
+            }
+        }
+        for &h2d_nid in &required_h2d_nodes {
+            let count = h2d_node_exec_counts.get(&h2d_nid).copied().unwrap_or(0);
+            if count == 0 {
+                return Err(CheckError::MissingGraphNode { node_id: h2d_nid });
+            }
+            if count > 1 {
+                return Err(CheckError::DuplicateGraphNode { node_id: h2d_nid });
+            }
+        }
+        for &out_val in &graph.outputs {
+            if !defined_values.contains(&out_val) {
+                return Err(CheckError::UndefinedGraphOutput(out_val));
+            }
         }
     }
 
