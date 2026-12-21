@@ -1919,6 +1919,12 @@ mod tests {
             assert!(win_syms.contains(&"ck_adaln_rms_norm_bf16"));
             assert!(linux_syms.contains(&"group_norm_silu_pad3d"));
             assert!(win_syms.contains(&"group_norm_silu_pad3d"));
+            assert!(linux_syms.contains(&"residual_rms_norm_adaln_quantize_int8"));
+            assert!(win_syms.contains(&"residual_rms_norm_adaln_quantize_int8"));
+            assert!(linux_syms.contains(&"rms_norm_adaln_quantize_int8"));
+            assert!(win_syms.contains(&"rms_norm_adaln_quantize_int8"));
+            assert!(linux_syms.contains(&"tile_blend_linear_bf16"));
+            assert!(win_syms.contains(&"tile_blend_linear_bf16"));
             // cr-403 / audit-kernels.md: 0-caller dead kernels are omitted from required symbols.
             assert!(!linux_syms.contains(&"ck_conv3d_fp16"));
             assert!(!win_syms.contains(&"ck_conv3d_fp16"));
@@ -1932,11 +1938,13 @@ mod tests {
                 assert!(linux_syms.contains(&"block_sparse_attention_int8_mma"));
                 assert!(linux_syms.contains(&"attention_int8_mma"));
                 assert!(linux_syms.contains(&"ck_block_sparse_attention_int8_mma"));
+                assert!(linux_syms.contains(&"ck_block_sparse_attention_workspace_bytes"));
                 assert!(linux_syms.contains(&"ck_attention_int8_mma"));
                 assert!(win_syms.contains(&"block_sparse_attention_workspace_bytes"));
                 assert!(win_syms.contains(&"block_sparse_attention_int8_mma"));
                 assert!(win_syms.contains(&"attention_int8_mma"));
                 assert!(win_syms.contains(&"ck_block_sparse_attention_int8_mma"));
+                assert!(win_syms.contains(&"ck_block_sparse_attention_workspace_bytes"));
                 assert!(win_syms.contains(&"ck_attention_int8_mma"));
             } else {
                 assert!(!linux_syms.contains(&"gemm_int8_mma"));
@@ -1944,6 +1952,7 @@ mod tests {
                 assert!(!linux_syms.contains(&"conv3d_int8_mma"));
                 assert!(!linux_syms.contains(&"block_sparse_attention_int8_mma"));
                 assert!(!linux_syms.contains(&"ck_block_sparse_attention_int8_mma"));
+                assert!(!linux_syms.contains(&"ck_block_sparse_attention_workspace_bytes"));
                 assert!(!linux_syms.contains(&"ck_attention_int8_mma"));
             }
 

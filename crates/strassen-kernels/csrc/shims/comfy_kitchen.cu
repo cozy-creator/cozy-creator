@@ -734,6 +734,16 @@ STRASSEN_EXPORT int ck_block_sparse_attention_workspace_bytes(
 
 // Execute `comfy-kitchen v0.2.44` Sol-Attn INT8 block-sparse attention (`HEAD_DIM == 128`, BF16,
 // tau-threshold routing, `topk_count = -1`, zero cudaMallocAsync, 100% CUDA Graph safe).
+//
+// Protected-prefix handling:
+// - Full fused dense prefix (`q_start_row == 0, sink_q_tokens > 0, sink_k_tokens > 0`):
+//   query blocks `[0, ceil(sink_q_tokens / 64))` attend densely to ALL key blocks inside the
+//   single `launch_sol_attn` pass (`sink_q_start = 0, sink_q_end = ceil(sink_q_tokens / 64)`),
+//   eliminating any separate BF16 cuDNN SDPA prefix launch.
+// - Partial skip (`0 < q_start_row < sink_q_tokens`): remaining prefix query blocks
+//   `[0, ceil((sink_q_tokens - q_start_row) / 64))` relative to `q_start_row` also attend densely.
+// - Split prefix (`q_start_row > 0, sink_q_tokens == 0`): skips `[0, q_start_row)` queries while
+//   keeping key blocks `[0, ceil(sink_k_tokens / 64))` always exact.
 STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
     const void* q,
     const void* k,
@@ -797,9 +807,13 @@ STRASSEN_EXPORT int ck_block_sparse_attention_int8_mma(
             workspace_bytes < static_cast<size_t>(plan_vals[count - 1])) {
             return static_cast<int>(cudaErrorInvalidValue);
         }
-        const int sink_end = (sink_k_tokens > 0) ? ceil_div_i32(sink_k_tokens, 64) : 0;
-        const int sink_q_end =
-            (eff_q_start == 0 && sink_q_tokens > 0) ? ceil_div_i32(sink_q_tokens, 64) : 0;
+        const int num_k_blk = ceil_div_i32(seq_k, 64);
+        const int num_q_blk = ceil_div_i32(eff_seq_q, 64);
+        const int raw_sink_k = (sink_k_tokens > 0) ? ceil_div_i32(sink_k_tokens, 64) : 0;
+        const int sink_end = (raw_sink_k < num_k_blk) ? raw_sink_k : num_k_blk;
+        const int rem_sink_q = (sink_q_tokens > eff_q_start) ? (sink_q_tokens - eff_q_start) : 0;
+        const int raw_sink_q = (rem_sink_q > 0) ? ceil_div_i32(rem_sink_q, 64) : 0;
+        const int sink_q_end = (raw_sink_q < num_q_blk) ? raw_sink_q : num_q_blk;
 
         const int64_t qs_b = static_cast<int64_t>(eff_seq_q) * q_seq_stride;
         const int64_t ks_b = static_cast<int64_t>(seq_k) * k_seq_stride;

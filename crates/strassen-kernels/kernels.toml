@@ -1162,6 +1162,67 @@ args = [
 ]
 
 [[kernel]]
+name = "ck_block_sparse_attention_int8_mma"
+fn_type = "FnStrassenComfyKitchenSolInt8Bf16"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "int8"]
+head_dims = [128]
+optional = true
+guard = "COMFY_KITCHEN_SAGE_SOL"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["q", "*const c_void"],
+    ["k", "*const c_void"],
+    ["v", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["workspace", "*mut c_void"],
+    ["workspace_bytes", "usize"],
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["q_start_row", "c_int"],
+    ["sink_q_tokens", "c_int"],
+    ["sink_k_tokens", "c_int"],
+    ["q_seq_stride", "i64"],
+    ["k_seq_stride", "i64"],
+    ["v_seq_stride", "i64"],
+    ["o_seq_stride", "i64"],
+    ["scale", "f32"],
+    ["tau", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "ck_block_sparse_attention_workspace_bytes"
+fn_type = "FnStrassenComfyKitchenSolWorkspaceBytes"
+unit = "shims/comfy_kitchen.cu"
+group = "attn_sol"
+precision = "comfy_kitchen"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16", "int8"]
+head_dims = [128]
+optional = true
+guard = "COMFY_KITCHEN_SAGE_SOL"
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["batch", "c_int"],
+    ["heads", "c_int"],
+    ["seq_q", "c_int"],
+    ["seq_k", "c_int"],
+    ["head_dim", "c_int"],
+    ["out_bytes", "*mut usize"],
+]
+
+[[kernel]]
 name = "ck_conv3d_fp16"
 fn_type = "FnStrassenCkCutlassConv3dFp16"
 unit = "shims/comfy_kitchen.cu"
@@ -4921,6 +4982,67 @@ args = [
 ]
 
 [[kernel]]
+name = "residual_rms_norm_adaln_quantize_int8"
+fn_type = "FnStrassenFusedResidualRmsNormAdalnInt8"
+unit = "custom/residual_rms_norm_adaln_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["updated_res_out", "*mut c_void"],
+    ["int8_out", "*mut i8"],
+    ["row_scales_out", "*mut f32"],
+    ["bf16_out_opt", "*mut c_void"],
+    ["residual", "*const c_void"],
+    ["x", "*const c_void"],
+    ["gate", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_gate", "i64"],
+    ["rows_per_mod", "i64"],
+    ["gate_mode", "c_int"],
+    ["zero_center", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
+name = "rms_norm_adaln_quantize_int8"
+fn_type = "FnStrassenFusedRmsNormAdalnInt8"
+unit = "custom/residual_rms_norm_adaln_quantize.cu"
+group = "elementwise"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["int8"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["int8_out", "*mut i8"],
+    ["row_scales_out", "*mut f32"],
+    ["bf16_out_opt", "*mut c_void"],
+    ["x", "*const c_void"],
+    ["weight", "*const c_void"],
+    ["shift", "*const c_void"],
+    ["scale", "*const c_void"],
+    ["rows", "i64"],
+    ["cols", "c_int"],
+    ["rows_per_mod", "i64"],
+    ["zero_center", "c_int"],
+    ["eps", "f32"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "rms_norm_bf16"
 fn_type = "FnStrassenRmsNormBf16"
 unit = "custom/norm.cu"
@@ -6246,6 +6368,30 @@ args = [
 ]
 
 [[kernel]]
+name = "tile_blend_linear_bf16"
+fn_type = "FnStrassenTileBlendLinearBf16"
+unit = "custom/tile_blend.cu"
+group = "vae_3d"
+precision = "ieee"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+domain = ["bf16"]
+optional = false
+required_symbol = true
+ret = "CuResult"
+args = [
+    ["a", "*const c_void"],
+    ["b", "*const c_void"],
+    ["out", "*mut c_void"],
+    ["outer", "i64"],
+    ["a_len", "i64"],
+    ["b_len", "i64"],
+    ["inner", "i64"],
+    ["extent", "i64"],
+    ["stream", "CuStream"],
+]
+
+[[kernel]]
 name = "unary_activation_bf16"
 fn_type = "FnStrassenUnary"
 unit = "custom/activation.cu"
@@ -6550,48 +6696,6 @@ args = [
 ]
 
 # ============================================================================
-# Internal required symbols (called intra-sidecar, not RawKernelTable slots)
-# ============================================================================
-
-[[kernel]]
-name = "ck_block_sparse_attention_int8_mma"
-table_slot = false
-unit = "shims/comfy_kitchen.cu"
-group = "attn_sol"
-precision = "comfy_kitchen"
-sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm120", "sm121"]
-os = ["linux", "windows"]
-domain = ["bf16", "int8"]
-head_dims = [128]
-optional = true
-guard = "COMFY_KITCHEN_SAGE_SOL"
-required_symbol = true
-ret = "CuResult"
-args = [
-    ["q", "*const c_void"],
-    ["k", "*const c_void"],
-    ["v", "*const c_void"],
-    ["out", "*mut c_void"],
-    ["workspace", "*mut c_void"],
-    ["workspace_bytes", "usize"],
-    ["batch", "c_int"],
-    ["heads", "c_int"],
-    ["seq_q", "c_int"],
-    ["seq_k", "c_int"],
-    ["head_dim", "c_int"],
-    ["q_start_row", "c_int"],
-    ["sink_q_tokens", "c_int"],
-    ["sink_k_tokens", "c_int"],
-    ["q_seq_stride", "i64"],
-    ["k_seq_stride", "i64"],
-    ["v_seq_stride", "i64"],
-    ["o_seq_stride", "i64"],
-    ["scale", "f32"],
-    ["tau", "f32"],
-    ["stream", "CuStream"],
-]
-
-# ============================================================================
 # Rust sub-bundle projections (backwards-compatible accessors on KernelSidecarBundle)
 # ============================================================================
 
@@ -6719,6 +6823,8 @@ fields = [
     ["fused_qkv_norm_rope_quant_int8", "qkv_norm_rope_quantize_int8", false],
     ["fused_residual_rmsnorm_adaln_bf16", "residual_rms_norm_adaln_bf16", false],
     ["fused_residual_rmsnorm_adaln_fp8", "residual_rms_norm_adaln_quantize_fp8", false],
+    ["fused_residual_rmsnorm_adaln_int8", "residual_rms_norm_adaln_quantize_int8", false],
+    ["fused_rmsnorm_adaln_int8", "rms_norm_adaln_quantize_int8", false],
     ["rms_norm_f16", "rms_norm_f16", false],
     ["silu_f16", "silu_f16", false],
     ["flash_sdpa_f16_scalar", "flash_attention_f16", false],
@@ -6827,6 +6933,8 @@ fields = [
     ["window_attention_na3d", "window_attention_3d", false],
     ["ck_sage_workspace_bytes", "ck_attention_int8_workspace_bytes", false],
     ["ck_sage_int8_bf16", "ck_attention_int8_mma", false],
+    ["ck_sol_workspace_bytes", "ck_block_sparse_attention_workspace_bytes", false],
+    ["ck_sol_int8_bf16", "ck_block_sparse_attention_int8_mma", false],
 ]
 
 [[bundle]]
@@ -6844,6 +6952,7 @@ fields = [
     ["conv3d_f16", "conv3d_f16", false],
     ["layerscale_residual_f16_f32", "layer_scale_residual_f16_f32", false],
     ["zero_center_rms_norm_f32", "rms_norm_zero_centered_f32", false],
+    ["tile_blend_linear_bf16", "tile_blend_linear_bf16", false],
 ]
 
 [[bundle]]
