@@ -4263,17 +4263,6 @@ impl SharedLlmClientCache {
             return 0;
         }
         match probed {
-            Some(bytes) if bytes > 0 => {
-                if bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
-                    // Warm idle CUDA context residual only; soft-unload frees 0 bytes and
-                    // `reclaim_idle_if_above(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)` will not kill it.
-                    0
-                } else if let Some(rpc) = rpc_bytes {
-                    rpc.min(bytes)
-                } else {
-                    bytes
-                }
-            }
             // `None` or `Some(0)`: `varena::nvml_process_used_bytes` returns `Some(0)` whenever a
             // container-namespaced PID is absent from host-PID NVML (`varena/src/backend.rs:367`).
             // Verify liveness before falling back to authoritative RPC / tracked weight bytes.
@@ -4290,6 +4279,17 @@ impl SharedLlmClientCache {
                     }
                 }
                 rpc_bytes.unwrap_or_else(|| self.loaded_vram_bytes.load(Ordering::Acquire))
+            }
+            Some(bytes) => {
+                if bytes <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES {
+                    // Warm idle CUDA context residual only; soft-unload frees 0 bytes and
+                    // `reclaim_idle_if_above(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)` will not kill it.
+                    0
+                } else if let Some(rpc) = rpc_bytes {
+                    rpc.min(bytes)
+                } else {
+                    bytes
+                }
             }
         }
     }
