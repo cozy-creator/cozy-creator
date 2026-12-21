@@ -4409,7 +4409,7 @@ mod tests {
         for (byte, key, outcome, expected) in [
             (1, "k-s1", v1::Outcome { status: "succeeded".into(), gpu_width: Some(1), ..Default::default() }, Some(1)),
             (2, "k-s2", v1::Outcome { status: "succeeded".into(), gpu_width: Some(2), ..Default::default() }, Some(2)),
-            (3, "k-leg", v1::Outcome { status: "succeeded".into(), measurements: Some(v1::Json::parse(r#"{"execution":{"degree":2}}"#.into()).unwrap()), ..Default::default() }, Some(2)),
+            (3, "k-leg", v1::Outcome { status: "succeeded".into(), measurements: Some(v1::Json::parse(r#"{"execution":{"degree":2}}"#).unwrap()), ..Default::default() }, Some(2)),
             (4, "k-cpu", v1::Outcome { status: "succeeded".into(), ..Default::default() }, None),
         ] {
             let id = accept_run(byte, key);
