@@ -301,6 +301,10 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
+    #[cfg(all(test, feature = "cuda"))]
+    force_capture_oom: bool,
+    #[cfg(all(test, feature = "cuda"))]
+    protected_slots: Vec<usize>,
 }
 
 impl LiveExecBackend {
@@ -329,6 +333,10 @@ impl LiveExecBackend {
             allocations_at_ready: 0,
             inject_oom_once_at_node: None,
             inject_unplanned_alloc_at_node: None,
+            #[cfg(all(test, feature = "cuda"))]
+            force_capture_oom: false,
+            #[cfg(all(test, feature = "cuda"))]
+            protected_slots: Vec::new(),
         }
     }
 
@@ -801,10 +809,14 @@ impl ExecBackend for LiveExecBackend {
         if let Some(stale) = state.captured_plan.take() {
             engine.destroy_graph_slots(&[stale.lease]);
         }
+        #[cfg(not(test))]
+        let protected_slots: &[usize] = &[];
+        #[cfg(test)]
+        let protected_slots = self.protected_slots.as_slice();
         let lease = match cuda.graph_slot_for(
             graph_slot_key(state.graph_ns, plan.graph_fingerprint),
             &Arc::downgrade(&state.graph_owner),
-            &[],
+            protected_slots,
             &[],
         ) {
             Ok(lease) => lease,
@@ -822,6 +834,16 @@ impl ExecBackend for LiveExecBackend {
                     engine.destroy_graph_slots(&[lease]);
                     return Err(err);
                 }
+                #[cfg(test)]
+                if self.force_capture_oom {
+                    cuda.abort_capture_segment(guard);
+                    Err(CaptureSegmentError::RecoverableCapture(Error::OutOfMemory(
+                        "injected before graph launch".into(),
+                    )))
+                } else {
+                    cuda.end_and_launch_capture_segment(lease.slot_idx, guard)
+                }
+                #[cfg(not(test))]
                 cuda.end_and_launch_capture_segment(lease.slot_idx, guard)
             }
             Err(err) => Err(err),
@@ -840,11 +862,9 @@ impl ExecBackend for LiveExecBackend {
             Err(err) => {
                 engine.destroy_graph_slots(&[lease]);
                 match err {
-                    // Only a pre-launch decline can fall back in place. Memory pressure
-                    // and failures after launch belong to the enclosing tier attempt.
-                    CaptureSegmentError::RecoverableCapture(
-                        err @ (Error::OutOfMemory(_) | Error::ForeignMemoryPressure { .. }),
-                    ) | CaptureSegmentError::Fatal(err) => {
+                    // A recoverable failure, including graph instantiation OOM, happened
+                    // before launch. Run this already prepared tier eagerly.
+                    CaptureSegmentError::Fatal(err) => {
                         Err(map_strassen_err("cuda_graph_capture", 0, err))
                     }
                     CaptureSegmentError::RecoverableCapture(_) => {
@@ -937,7 +957,7 @@ impl ExecBackend for LiveExecBackend {
 
         #[cfg(feature = "cuda")]
         if self.engine.is_cuda() {
-            return self.prepare_cuda(plan, &required_pinned, &slot_max_bytes);
+            return self.prepare_cuda(graph, plan, &required_pinned, &slot_max_bytes);
         }
 
         // CPU execution path: reuse pre-allocated arena and persistent pinned prefix weights.
@@ -1640,10 +1660,13 @@ impl LiveExecBackend {
 
     fn prepare_cuda(
         &mut self,
+        graph: &OpGraph,
         plan: &CompiledPlan,
         required_pinned: &BTreeMap<(String, String), WeightRef>,
         slot_max_bytes: &BTreeMap<SlotId, usize>,
     ) -> Result<(), ExecError> {
+        // Direct ExecBackend callers may bypass the runner's early preflight.
+        bind_cuda_plan(graph, plan)?;
         let cuda = self
             .engine
             .cuda_inner()
@@ -5655,3 +5678,6 @@ fn apply_cpu_head_norm_rope(
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+mod capture_tests;
