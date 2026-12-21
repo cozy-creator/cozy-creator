@@ -13,14 +13,16 @@ use crate::chunk_slab::ChunkSha256;
 use crate::error::{Error, Result};
 use crate::hooks::{FnReclaimHook, HookPriority, ReclaimHook};
 use crate::host_cache::{PinnedHostBudget, compute_host_cache_limit_bytes};
-use crate::manager::{AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, WorkingScope};
+use crate::manager::{
+    AdaptiveOp, ExternalVramKind, GpuMemoryManager, ReclaimRung, RegionId, WorkingScope,
+};
 use crate::regime::{
     ExecutionRegime, FALLBACK_PHYSICAL_RESERVE_BYTES, MEASURED_BASELINE_SLACK_BYTES, RegimeInput,
     measured_usable_vram_bytes, select_regime,
 };
 use crate::scratch::ScratchArena;
 use crate::weights::{
-    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionId, RegionState, Source,
+    Fill, FillOwners, FillResource, FillRetirement, LoopPlan, Pin, RegionState, Source,
 };
 
 const MIB: usize = 1024 * 1024;
