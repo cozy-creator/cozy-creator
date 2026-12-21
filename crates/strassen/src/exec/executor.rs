@@ -1163,10 +1163,7 @@ impl ExecBackend for CpuRefBackend {
                         }
                         ElementwiseOp::Sigmoid => 1.0_f32 / (1.0_f32 + (-a).exp()),
                         ElementwiseOp::TwoSigmoid => 2.0_f32 / (1.0_f32 + (-a).exp()),
-                        ElementwiseOp::GeluErf => {
-                            let c = (2.0_f32 / std::f32::consts::PI).sqrt();
-                            0.5_f32 * a * (1.0_f32 + (c * (a + 0.044_715_f32 * a * a * a)).tanh())
-                        }
+                        ElementwiseOp::GeluErf => gelu_erf(a),
                     };
                     write_elem_f32(&mut self.arena, out_off, i, out_desc.dtype, v)?;
                 }
@@ -1245,6 +1242,42 @@ impl ExecBackend for CpuRefBackend {
         self.free_events.clear();
         self.fault_injector.inject_oom_once_at_node = None;
         self.drain_count += 1;
+    }
+}
+
+/// Exact `GELU(approximate="none")`, `0.5 x (1 + erf(x / sqrt(2)))`, evaluated in f64.
+pub(crate) fn gelu_erf(x: f32) -> f32 {
+    let x = f64::from(x);
+    (0.5 * x * (1.0 + erf(x * std::f64::consts::FRAC_1_SQRT_2))) as f32
+}
+
+/// `erf(x)` to f64 precision: Maclaurin series up to |x| = 2.5, continued fraction beyond.
+fn erf(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    if ax == 0.0 {
+        return 0.0;
+    }
+    if ax <= 2.5 {
+        let x2 = ax * ax;
+        let mut term = ax;
+        let mut sum = ax;
+        for n in 1..=50 {
+            term *= -x2 / (n as f64);
+            let add = term / ((2 * n + 1) as f64);
+            sum += add;
+            if add.abs() < 1e-17 * sum.abs() {
+                break;
+            }
+        }
+        sign * (2.0 / std::f64::consts::PI.sqrt()) * sum
+    } else {
+        let mut cf = 0.0_f64;
+        for k in (1..=48).rev() {
+            cf = (0.5 * (k as f64)) / (ax + cf);
+        }
+        let erfc = (-ax * ax).exp() / std::f64::consts::PI.sqrt() / (ax + cf);
+        sign * (1.0 - erfc)
     }
 }
 
@@ -2825,5 +2858,49 @@ mod tests {
             err_m5_leaf,
             CheckError::MissingGraphNode { node_id: NodeId(0) }
         );
+    }
+
+    /// Both CPU backends run `GeluErf` in the exact erf form; the reference backend used the tanh
+    /// approximation, off by up to 4.7e-4 near x = -2.7. References are x * Phi(x) in f64.
+    #[test]
+    fn cpu_ref_gelu_erf_matches_the_exact_erf_form() {
+        use crate::author::{MemoryWeightResolver, Net};
+        let cases: [(f32, f64); 6] = [
+            (1.0, 0.841_344_746_068_542_9),
+            (-1.0, -0.158_655_253_931_457_07),
+            (-2.7, -0.009_360_829_268_209_82),
+            (2.0, 1.954_499_736_103_641_6),
+            (-0.5, -0.154_268_769_362_993_44),
+            (4.0, 3.999_873_315_032_667_5),
+        ];
+        let desc = TensorDesc::contiguous(vec![cases.len()], DType::F32);
+        let graph = Net::record(&[("x", desc)], &MemoryWeightResolver::new(), |net, x| {
+            net.gelu_erf(x[0])
+        })
+        .unwrap();
+        let budget = HardwareBudget {
+            usable_vram_bytes: 1 << 30,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).unwrap();
+        let xs: Vec<f32> = cases.iter().map(|c| c.0).collect();
+        let inputs = BTreeMap::from([(graph.inputs[0], f32_to_bytes(&xs))]);
+        let plan = ladder.primary().unwrap();
+        let cpu_ref = execute_plan(&graph, plan, &mut CpuRefBackend::new(), &inputs).unwrap();
+        let mut live = crate::exec::LiveExecBackend::new(crate::Engine::cpu(crate::SmArch::Sm120));
+        let live = execute_plan(&graph, plan, &mut live, &inputs).unwrap();
+        for out in [cpu_ref, live] {
+            let got = &out.outputs[&graph.outputs[0]];
+            for (i, (x, want)) in cases.iter().enumerate() {
+                let y = f32::from_le_bytes(got[4 * i..4 * i + 4].try_into().unwrap());
+                assert!(
+                    (f64::from(y) - want).abs() < 1e-6,
+                    "GELU({x}) = {y}, want {want}"
+                );
+            }
+        }
     }
 }
