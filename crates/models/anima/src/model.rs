@@ -26,7 +26,7 @@ use strassen::DType;
 use strassen::adapter::{LoraDelta, LoraSet};
 use strassen::author::{
     AuthorError, AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver,
-    WeightSlot, decode_f32_slice, encode_f32_slice,
+    WeightSlot, compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
 use strassen::diffusion::{
     SinusoidalTimestepConfig, bf16_bits_to_f32, f32_to_bf16_bits,
@@ -37,7 +37,7 @@ use strassen::exec::{
     AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
     HardwareBudget, LiveBackendConfig, LiveExecBackend, OomStepDownRunner, OpGraph, OpKind,
     PlanError, PlanLadder, ResidencyMode, StepDownAttempt, StepDownOutcome, StepDownReceipt,
-    TensorDesc, ValId, WeightByteSource, WeightEncoding, compile_plan_ladder,
+    TensorDesc, ValId, WeightByteSource, WeightEncoding,
 };
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
@@ -1387,8 +1387,7 @@ impl CosmosTransformer3DModel {
                 ),
             }
             .map_err(map_author_err)?;
-            let ladder =
-                compile_plan_ladder(&graph, self.backend.target(), hw_budget).map_err(map_plan_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, hw_budget).map_err(map_plan_err)?;
             self.plan_cache.insert(key.clone(), (graph, ladder));
         }
         let (graph, ladder) = &self.plan_cache[&key];
@@ -1652,7 +1651,7 @@ mod tests {
             steps: 4,
             block_compute_ms_hint: 5.0,
         };
-        let ladder = compile_plan_ladder(&graph, be_full.target(), &budget).unwrap();
+        let ladder = compile_plan_for(&graph, &be_full, &budget).unwrap();
         verify_schedule(&graph, ladder.primary().unwrap()).unwrap();
 
         let mut ins = BTreeMap::new();

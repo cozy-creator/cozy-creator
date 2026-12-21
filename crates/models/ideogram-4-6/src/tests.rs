@@ -6,14 +6,14 @@ use cozy_plugin_spec::{ImageFormat, ModelOutput};
 use serde_json::json;
 use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
 use strassen::author::{
-    AuthorError, MemoryWeightResolver, WeightSlot, decode_f32_slice, encode_f32_slice,
+    AuthorError, MemoryWeightResolver, WeightSlot, compile_plan_for, decode_f32_slice,
+    encode_f32_slice,
 };
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::engine::Engine;
 use strassen::exec::{
-    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, NodeId,
-    OomStepDownRunner, ResidencyMode, WeightEncoding,
-    compile_plan_ladder, verify_schedule,
+    CudaExecBackend, ExecError, HardwareBudget, LiveBackendConfig, NodeId, OomStepDownRunner,
+    ResidencyMode, WeightEncoding, verify_schedule,
 };
 use strassen::weights::WeightLoader;
 use strassen::{DType, DitArchitecture, QuantLane, SmArch, StepYieldGate, YieldWaitOutcome};
@@ -458,7 +458,7 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
      -> Vec<f32> {
         let g = record_ideogram46_full_graph(cfg, 1, num_text, num_ref, num_img, DType::F32, res)
             .unwrap();
-        let l = compile_plan_ladder(&g, be.target(), &budget).unwrap();
+        let l = compile_plan_for(&g, be, &budget).unwrap();
         verify_schedule(&g, l.primary().unwrap()).unwrap();
         let ordered = vec![
             encode_f32_slice(&img_vals, DType::F32).unwrap(),
@@ -524,7 +524,7 @@ fn split_and_fused_dit_parity_tanh_gates_and_double_silu_final_layer() {
     let silu_neg2 = -2.0_f32 / (1.0 + (2.0_f32).exp());
     let h_var: Vec<f32> = (0..d).map(|i| (i as f32) - (d as f32) / 2.0).collect();
     let fl_g = record_ideogram46_final_layer_graph(&cfg_split, 1, 1, DType::F32, &res_split).unwrap();
-    let fl_l = compile_plan_ladder(&fl_g, be_split.target(), &budget).unwrap();
+    let fl_l = compile_plan_for(&fl_g, &be_split, &budget).unwrap();
     let mut fl_ins = BTreeMap::new();
     fl_ins.insert(fl_g.inputs[0], encode_f32_slice(&h_var, DType::F32).unwrap());
     fl_ins.insert(
@@ -609,7 +609,7 @@ fn author_conditioning_split_matches_full_forward_and_shape_mismatch_refuses_at_
 
     // Full single-recording forward.
     let full_g = record_ideogram46_full_graph(&cfg, 1, num_text, num_ref, num_img, DType::F32, &resolver).unwrap();
-    let full_l = compile_plan_ladder(&full_g, backend.target(), &budget).unwrap();
+    let full_l = compile_plan_for(&full_g, &backend, &budget).unwrap();
     let mut full_ins = BTreeMap::new();
     for (&vid, b) in full_g.inputs.iter().zip([
         img_b.clone(),
@@ -629,7 +629,7 @@ fn author_conditioning_split_matches_full_forward_and_shape_mismatch_refuses_at_
 
     // Split conditioning + cached step forward MUST match full forward bit-for-bit!
     let cond_g = record_ideogram46_conditioning_graph(&cfg, 1, num_text, num_ref, DType::F32, &resolver).unwrap();
-    let cond_l = compile_plan_ladder(&cond_g, backend.target(), &budget).unwrap();
+    let cond_l = compile_plan_for(&cond_g, &backend, &budget).unwrap();
     let mut cond_ins = BTreeMap::new();
     for (&vid, b) in cond_g.inputs.iter().zip([llm_b, ind.text_ind, ref_b, ind.ref_ind]) {
         cond_ins.insert(vid, b);
@@ -637,7 +637,7 @@ fn author_conditioning_split_matches_full_forward_and_shape_mismatch_refuses_at_
     let (cond_out, _) = OomStepDownRunner::run(&cond_g, &cond_l, &mut backend, &cond_ins).unwrap();
 
     let step_g = record_ideogram46_step_graph(&cfg, 1, num_text + num_ref, num_img, DType::F32, &resolver).unwrap();
-    let step_l = compile_plan_ladder(&step_g, backend.target(), &budget).unwrap();
+    let step_l = compile_plan_for(&step_g, &backend, &budget).unwrap();
     let mut step_ins = BTreeMap::new();
     for (&vid, b) in step_g.inputs.iter().zip([
         img_b,
@@ -708,7 +708,7 @@ fn author_residency_ladder_warm_cache_oom_stepdown_and_unplanned_alloc_guard() {
         steps: 4,
         block_compute_ms_hint: 5.0,
     };
-    let ladder = compile_plan_ladder(&graph, be_full.target(), &open_budget).unwrap();
+    let ladder = compile_plan_for(&graph, &be_full, &open_budget).unwrap();
     let (out_full, rec_full) = OomStepDownRunner::run(&graph, &ladder, &mut be_full, &ins).unwrap();
     assert_eq!(rec_full.winning_mode, ResidencyMode::FullResident);
     assert_eq!(out_full.allocations_during_run, 0);

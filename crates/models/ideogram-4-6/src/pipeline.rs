@@ -12,14 +12,14 @@ use std::sync::{Arc, RwLock};
 use strassen::DType;
 use strassen::adapter::LoraSet;
 use strassen::author::{
-    AuthorError, MemoryWeightResolver, decode_f32_slice, encode_f32_slice,
+    AuthorError, MemoryWeightResolver, compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
 use strassen::ctx::StepCtx;
 use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::engine::Engine;
 use strassen::exec::{
     CudaExecBackend, ExecBackend, ExecError, ExecOutput, HardwareBudget, LiveBackendConfig,
-    OpGraph, PlanError, PlanLadder, ResidencyMode, ValId, WeightByteSource, compile_plan_ladder,
+    OpGraph, PlanError, PlanLadder, ResidencyMode, ValId, WeightByteSource,
 };
 use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
@@ -677,8 +677,7 @@ impl Ideogram46Pipeline {
                 ),
             }
             .map_err(map_author_err)?;
-            let ladder =
-                compile_plan_ladder(&graph, self.backend.target(), hw_budget).map_err(map_plan_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, hw_budget).map_err(map_plan_err)?;
             self.plan_cache.insert(key.clone(), (graph, ladder));
             self.plan_cache_misses += 1;
         } else {

@@ -21,14 +21,14 @@ use std::sync::{Arc, RwLock};
 use strassen::DType;
 use strassen::adapter::LoraSet;
 use strassen::author::{
-    AuthorResult, MemoryWeightResolver, Net, Value, WeightResolver, WeightSlot, decode_f32_slice,
-    encode_f32_slice,
+    AuthorResult, MemoryWeightResolver, Net, Value, WeightResolver, WeightSlot, compile_plan_for,
+    decode_f32_slice, encode_f32_slice,
 };
 use strassen::engine::Engine;
 use strassen::exec::{
     AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, HardwareBudget,
     LiveBackendConfig, OomStepDownRunner, OpGraph, OpKind, PlanLadder, TensorDesc,
-    WeightByteSource, compile_plan_ladder,
+    WeightByteSource,
 };
 use strassen::models::ExpectedTensor;
 use strassen::{Error, Result};
@@ -548,8 +548,7 @@ impl AnimaTextConditioner {
                 &self.resolver,
             )
             .map_err(map_author_err)?;
-            let ladder =
-                compile_plan_ladder(&graph, self.backend.target(), &hw_budget).map_err(map_plan_err)?;
+            let ladder = compile_plan_for(&graph, &self.backend, &hw_budget).map_err(map_plan_err)?;
             self.plan_cache.insert(key.clone(), (graph, ladder));
         }
         let (graph, ladder) = &self.plan_cache[&key];
