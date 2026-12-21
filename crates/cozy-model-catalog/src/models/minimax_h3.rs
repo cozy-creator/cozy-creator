@@ -1,9 +1,10 @@
 //! Built-in model specification for `_/minimax-h3`.
 
-use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
-use serde_json::Value;
+#[path = "../../../../recipes/quantization/minimax_h3.rs"]
+mod conversion;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use cozy_plugin_spec::{AspectRatio, CallSpec, EntrypointSpec, EstimateSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(
@@ -897,39 +898,6 @@ const UPSCALE_CALLS: &[CallSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "bf16",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "bf16-full",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "nvfp4",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "w4a8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<EditInput>(OutputKind::Video)
         .with_slots(EDIT_SLOTS)
@@ -957,13 +925,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"warnings\",\"type\":{\"list\":\"str\"}},{\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"name\":\"kept_s\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"},{\"name\":\"seams\",\"type\":{\"list\":\"int\"},\"wire\":\"optional\"}]}")
         .with_calls(GENERATE_CALLS)
         .with_estimate(EstimateSpec { size: &[("seconds", "double(request.duration_s)"), ("steps", "request.steps != null ? double(request.steps) : (request.turbo ? 8.0 : 30.0)")], ms: "measured(machine).warm_ms * (0.06 + 0.94 * max(0.17, pow(min(size.seconds, 15.0) / 15.0, 1.6)) * size.steps / 8.0) / (0.06 + 0.94 * max(0.17, pow(min(measured(machine).request.seconds, 15.0) / 15.0, 1.6)))" }),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
     entrypoint_spec::<Ref2vaSegmentInput>(OutputKind::Video)
         .with_slots(REF2VA_SEGMENT_SLOTS)
         .with_module("h3")
@@ -1043,201 +1005,6 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "bf16",
-        lane: "bf16",
-        module: "minimax_h3.preparation.job",
-        export: "BF16",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-    RecipeSpec {
-        name: "bf16_full",
-        lane: "bf16-full",
-        module: "minimax_h3.preparation.job",
-        export: "BF16_FULL",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        module: "minimax_h3.preparation.job",
-        export: "FP8",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        module: "minimax_h3.preparation.job",
-        export: "INT8",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-    RecipeSpec {
-        name: "nvfp4",
-        lane: "nvfp4",
-        module: "minimax_h3.preparation.job",
-        export: "NVFP4",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-    RecipeSpec {
-        name: "w4a8",
-        lane: "w4a8",
-        module: "minimax_h3.preparation.job",
-        export: "W4A8",
-        fingerprint: "",
-        calibrate: None,
-        model_class: "H3Model",
-        component_use: &[
-            ("carried_sound", &["audio_vae"]),
-            ("condition_fl2va_media", &["vae"]),
-            ("condition_ref2va_media", &["audio_vae", "vae"]),
-            ("decode_audio", &["audio_vae"]),
-            ("decode_latents", &["vae"]),
-            ("decode_video", &["vae"]),
-            ("encode_clip", &["vae"]),
-            ("held_sound", &["audio_vae"]),
-            ("sample_fl2va", &["transformer"]),
-            ("sample_ref2va", &["transformer_ref"]),
-            ("silence", &["audio_vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "derivation",
-            encoding: "",
-            components: &[],
-            include: &[],
-            exclude: &[],
-            encodings: &[],
-            output_precision: None,
-            hook: Some("minimax_h3.preparation.job:quantize_lane"),
-        },
-    },
-];
-
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec {
         name: "instructions",
@@ -1284,6 +1051,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };
