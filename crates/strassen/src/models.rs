@@ -158,8 +158,6 @@ pub trait DitArchitecture: Send + Sync {
     fn variant_name(&self) -> String;
     /// Primary denoiser component name in `cozytensors` (`"transformer"` for DiTs, `"unet"` for SDXL).
     fn component_name(&self) -> &'static str;
-    /// Diffusers / Cozy class names matched during checkpoint detection.
-    fn class_names(&self) -> &'static [&'static str];
     /// Every expected tensor key and exact logical shape in `component_name()`.
     fn expected_tensors(&self) -> Vec<ExpectedTensor>;
     /// Partition of tensors into pinned shared regions and streamed per-block `CUgraphExec` units.

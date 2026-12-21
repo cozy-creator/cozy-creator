@@ -822,15 +822,6 @@ impl DitArchitecture for Kandinsky6Model {
         KANDINSKY6_TRANSFORMER_COMPONENT
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[
-            "Kandinsky6Transformer3DModel",
-            "Kandinsky6TI2VAPipeline",
-            "DiffusionTransformer3D",
-            "PiFlowDiffusionTransformer3D",
-        ]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config.expected_tensors()
     }

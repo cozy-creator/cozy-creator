@@ -93,7 +93,6 @@ fn flux3_klein_manifest_bijection_359_and_357_matches_tensorfs_family_100_percen
     assert_eq!(distilled.family(), "flux3-klein");
     assert_eq!(distilled.variant_name(), "flux-3-klein-distilled");
     assert_eq!(distilled.component_name(), "transformer");
-    assert_eq!(distilled.class_names(), &["Flux3Transformer2DModel"]);
 
     let exp_distilled = distilled.expected_tensors();
     assert_eq!(exp_distilled.len(), 359);

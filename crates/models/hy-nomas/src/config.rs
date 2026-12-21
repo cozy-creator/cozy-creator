@@ -944,14 +944,6 @@ impl DitArchitecture for HyNomasModel {
         self.component
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[
-            "HyNomasTransformer3DModel",
-            "CPTHYNomasDiffusionTransformer",
-            "HyNomasPipeline",
-        ]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }

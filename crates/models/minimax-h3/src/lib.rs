@@ -1628,10 +1628,6 @@ impl MinimaxH3Model {
         self.config.variant.component_name()
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["MiniMaxH3Transformer3DModel"]
-    }
-
     /// Build the authoritative [`WeightManifest`] via `WeightLoader::manifest()` dry-run
     /// (single source of truth shared between manifest validation and live CPU/CUDA loading).
     pub fn manifest(&self) -> WeightManifest {
@@ -2022,10 +2018,6 @@ impl DitArchitecture for MinimaxH3Model {
 
     fn component_name(&self) -> &'static str {
         self.component_name()
-    }
-
-    fn class_names(&self) -> &'static [&'static str] {
-        self.class_names()
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {

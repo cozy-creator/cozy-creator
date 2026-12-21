@@ -5418,10 +5418,6 @@ mod tests {
             "transformer"
         }
 
-        fn class_names(&self) -> &'static [&'static str] {
-            &["TestDitModel"]
-        }
-
         fn expected_tensors(&self) -> Vec<ExpectedTensor> {
             let mut out = vec![ExpectedTensor {
                 key: "x_embedder.weight".into(),

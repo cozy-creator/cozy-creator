@@ -4333,7 +4333,7 @@ mod tests {
             Body, ClassRef, Component, Config, Dtype, Location, Metadata, ObjectRef, Tensor,
         };
 
-        let header_for_arch = |arch: &dyn DitArchitecture| -> Header {
+        let header_for_arch = |arch: &dyn DitArchitecture, class: &str| -> Header {
             let mut cursor = 0u64;
             let align = tensorfs::format::ALIGN;
             let mut tensors = Vec::new();
@@ -4355,7 +4355,7 @@ mod tests {
             cursor = (cursor + align - 1) & !(align - 1);
             let comp = Component {
                 name: arch.component_name().into(),
-                class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                class: ClassRef::new("diffusers", "0.41.0", class),
                 config: Config::new(),
                 tensors,
                 assets: BTreeMap::new(),
@@ -4415,26 +4415,26 @@ mod tests {
                 .unwrap()
             };
 
-        let dit_cases: Vec<(&str, Box<dyn DitArchitecture>)> = vec![
-            ("flux2", Box::new(flux_2::Flux2Model::klein_4b())),
-            ("flux3-klein", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
-            ("minimax-h3", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
-            ("minimax-h3-image", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
-            ("ltx25", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
-            ("qwen-image-2", Box::new(qwen_image_2::QwenImage2Model::base_21())),
-            ("krea2", Box::new(krea_2::Krea2Model::turbo())),
-            ("moss-image", Box::new(moss_image::MossImageModel::production())),
-            ("fibo-2", Box::new(fibo_2::Fibo2Model::dev())),
-            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev())),
-            ("ideogram-4-6", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
-            ("relay-vsr", Box::new(relayvsr::RelayVsrModel::canonical())),
-            ("sdxl", Box::new(sdxl::SdxlModel::base_1_0())),
-            ("anima", Box::new(anima::AnimaModel::canonical())),
-            ("hidream-o1", Box::new(hidream_o1::HiDreamO1Model::full())),
-            ("hunyuan-image-3", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
+        let dit_cases: Vec<(&str, &str, Box<dyn DitArchitecture>)> = vec![
+            ("flux2", "Flux2Transformer2DModel", Box::new(flux_2::Flux2Model::klein_4b())),
+            ("flux3-klein", "Flux3Transformer2DModel", Box::new(flux_3_klein::Flux3KleinModel::distilled())),
+            ("minimax-h3", "MiniMaxH3Transformer3DModel", Box::new(minimax_h3::MinimaxH3Model::fl2va())),
+            ("minimax-h3-image", "MiniMaxH3ImageTransformer2DModel", Box::new(minimax_h3::MinimaxH3ImageModel::canonical())),
+            ("ltx25", "LTX2VideoTransformer3DModel", Box::new(ltx_2_5::Ltx25Model::ltx25_22b())),
+            ("qwen-image-2", "QwenImage21Transformer2DModel", Box::new(qwen_image_2::QwenImage2Model::base_21())),
+            ("krea2", "Krea2Transformer2DModel", Box::new(krea_2::Krea2Model::turbo())),
+            ("moss-image", "MOSSImageTransformer", Box::new(moss_image::MossImageModel::production())),
+            ("fibo-2", "BriaFibo2Transformer2DModel", Box::new(fibo_2::Fibo2Model::dev())),
+            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev())),
+            ("ideogram-4-6", "Ideogram46Transformer2DModel", Box::new(ideogram_4_6::Ideogram46Model::dev_fused())),
+            ("relay-vsr", "RelayVSR", Box::new(relayvsr::RelayVsrModel::canonical())),
+            ("sdxl", "UNet2DConditionModel", Box::new(sdxl::SdxlModel::base_1_0())),
+            ("anima", "CosmosTransformer3DModel", Box::new(anima::AnimaModel::canonical())),
+            ("hidream-o1", "Qwen3VLForConditionalGeneration", Box::new(hidream_o1::HiDreamO1Model::full())),
+            ("hunyuan-image-3", "HunyuanImage3ForCausalMM", Box::new(hunyuan_image_3::HunyuanImage3Model::distil())),
         ];
-        for (expected_family, model) in dit_cases {
-            let header = header_for_arch(model.as_ref());
+        for (expected_family, class, model) in dit_cases {
+            let header = header_for_arch(model.as_ref(), class);
             let resolved = resolve_checkpoint(&header).unwrap();
             assert_eq!(resolved.family(), expected_family);
             assert_eq!(resolved.component_name(), model.component_name());
@@ -4442,7 +4442,7 @@ mod tests {
         }
 
         // `p-h3-image` vs `minimax-h3` disambiguation.
-        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical());
+        let ph3_base = header_for_arch(&minimax_h3::PH3ImageModel::canonical(), "PH3ImageTransformer2DModel");
         assert_eq!(resolve_checkpoint(&ph3_base).unwrap().family(), "minimax-h3");
         let conn_manifest =
             minimax_h3::TextConnector::manifest(&minimax_h3::TextConnectorConfig::canonical())
@@ -4530,7 +4530,7 @@ mod tests {
                 None,
                 vec![Component {
                     name: arch.component_name().into(),
-                    class: ClassRef::new("diffusers", "0.41.0", arch.class_names()[0]),
+                    class: ClassRef::new("diffusers", "0.41.0", arch.family()),
                     config: Config::new(),
                     tensors,
                     assets,

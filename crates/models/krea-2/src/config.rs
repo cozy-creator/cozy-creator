@@ -729,10 +729,6 @@ impl DitArchitecture for Krea2Model {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["Krea2Transformer2DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest().to_expected_tensors()
     }

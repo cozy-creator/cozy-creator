@@ -827,10 +827,6 @@ impl DitArchitecture for RelayVsrModel {
         WAN_COMPONENT_NAME
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[ARCHITECTURE_NAME, "WanVSR", "FlashVSR"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config
             .wan

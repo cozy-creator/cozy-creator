@@ -914,10 +914,6 @@ impl DitArchitecture for AnimaModel {
         ANIMA_TRANSFORMER_COMPONENT
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["CosmosTransformer3DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config.expected_tensors()
     }

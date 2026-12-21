@@ -2133,10 +2133,6 @@ impl Flux2Model {
         "transformer"
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["Flux2Transformer2DModel"]
-    }
-
     /// Single-source-of-truth manifest derived directly from [`Flux2Transformer::load`].
     pub fn weight_manifest(&self) -> WeightManifest {
         let loader = WeightLoader::manifest();
@@ -2292,10 +2288,6 @@ impl DitArchitecture for Flux2Model {
 
     fn component_name(&self) -> &'static str {
         Flux2Model::component_name(self)
-    }
-
-    fn class_names(&self) -> &'static [&'static str] {
-        Flux2Model::class_names(self)
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {

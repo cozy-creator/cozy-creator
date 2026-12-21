@@ -2148,10 +2148,6 @@ impl DitArchitecture for SdxlModel {
         "unet"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["UNet2DConditionModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }

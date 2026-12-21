@@ -165,7 +165,6 @@ fn dit_architecture_component_detection_and_schedule_defaults() {
     assert_eq!(inferred.family(), "krea2");
     assert_eq!(inferred.variant_name(), "krea-2-raw");
     assert_eq!(inferred.component_name(), "transformer");
-    assert_eq!(inferred.class_names(), &["Krea2Transformer2DModel"]);
     assert_eq!(inferred.config.dim, 6144);
     assert_eq!(inferred.config.num_heads, 48);
     assert_eq!(inferred.config.num_kv_heads, 12);

@@ -521,10 +521,6 @@ impl DitArchitecture for Kandinsky6SRModel {
         crate::config::KANDINSKY6_TRANSFORMER_COMPONENT
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["Kandinsky6SRTransformer3DModel", "Kandinsky6SRPipeline"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.config.expected_tensors()
     }

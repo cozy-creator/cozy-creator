@@ -892,10 +892,6 @@ impl DitArchitecture for HunyuanImage3Model {
         COMPONENT_NAME
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["HunyuanImage3ForCausalMM"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.full_manifest().to_expected_tensors()
     }

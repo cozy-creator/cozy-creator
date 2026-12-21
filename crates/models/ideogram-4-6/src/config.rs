@@ -732,15 +732,6 @@ impl DitArchitecture for Ideogram46Model {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &[
-            "Ideogram46Transformer2DModel",
-            "Ideogram4_6Transformer",
-            "Ideogram46Pipeline",
-            "Ideogram4_6Pipeline",
-        ]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }

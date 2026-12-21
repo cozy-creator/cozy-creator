@@ -717,10 +717,6 @@ impl Flux3KleinModel {
         "transformer"
     }
 
-    pub fn class_names(&self) -> &'static [&'static str] {
-        &["Flux3Transformer2DModel"]
-    }
-
     /// Ordered kernel capture plan for streamed block `block_index` (`0..43`).
     pub fn block_graph_spec_for_seq(
         &self,
@@ -806,10 +802,6 @@ impl DitArchitecture for Flux3KleinModel {
 
     fn component_name(&self) -> &'static str {
         Flux3KleinModel::component_name(self)
-    }
-
-    fn class_names(&self) -> &'static [&'static str] {
-        Flux3KleinModel::class_names(self)
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {

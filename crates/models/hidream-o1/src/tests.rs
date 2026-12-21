@@ -128,7 +128,6 @@ fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
     let model = HiDreamO1Model::full();
     assert_eq!(model.family(), "hidream-o1");
     assert_eq!(model.component_name(), HIDREAM_O1_COMPONENT_NAME);
-    assert_eq!(model.class_names(), &[HIDREAM_O1_CLASS_NAME]);
 
     let expected = model.expected_tensors();
     assert_eq!(expected.len(), HIDREAM_O1_LOADED_TENSORS);

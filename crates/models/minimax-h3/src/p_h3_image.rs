@@ -265,10 +265,6 @@ impl DitArchitecture for PH3ImageModel {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["PH3ImageTransformer2DModel", "MiniMaxH3Transformer3DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.inner_video_model().expected_tensors()
     }

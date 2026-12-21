@@ -4201,14 +4201,6 @@ impl Pool {
             if unbound.contains_key(parameter) {
                 continue;
             }
-            let class = model
-                .get("class")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| {
-                    invalid(&format!(
-                        "Model slot '{path}' is missing its model class in the package metadata."
-                    ))
-                })?;
             let has_model_override = |c: &&crate::stored::ModelChoice| {
                 !c.model.is_empty() || c.manifest.is_some() || !c.source.is_empty()
             };
@@ -4332,7 +4324,6 @@ impl Pool {
                 }
                 let binding = Binding {
                     application: application.into(),
-                    model_class: class.into(),
                     model_binding_path: path.clone(),
                     model_parameter_name: parameter.clone(),
                     components,
@@ -8639,7 +8630,6 @@ mod option_b_pool_tests {
                 binding: Binding {
                     application: "acme:pkg".into(),
                     package_interface: String::new(),
-                    model_class: "CustomDit".into(),
                     model_binding_path: "run.models.m".into(),
                     model_parameter_name: "m".into(),
                     components: vec!["transformer".into()],

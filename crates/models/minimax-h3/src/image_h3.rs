@@ -1487,10 +1487,6 @@ impl DitArchitecture for MinimaxH3ImageModel {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["MiniMaxH3ImageTransformer2DModel"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.manifest()
             .map(|m| m.to_expected_tensors())

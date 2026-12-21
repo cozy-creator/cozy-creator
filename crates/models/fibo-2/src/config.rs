@@ -677,10 +677,6 @@ impl DitArchitecture for Fibo2Model {
         "transformer"
     }
 
-    fn class_names(&self) -> &'static [&'static str] {
-        &["BriaFibo2Transformer2DModel", "BriaFibo2Pipeline"]
-    }
-
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
         self.weight_manifest().to_expected_tensors()
     }
