@@ -1,5 +1,5 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **`HiDream-O1-Image`**
-//! (`_/hidream-o1`, `cr-407` Wave 2B).
+//! Strassen [`ModelPlugin`] and warm [`ModelSession`] for **`HiDream-O1-Image`** (`_/hidream-o1`)
+//! on `strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`.
 //!
 //! Typed inputs come directly from
 //! [`cozy_model_catalog::models::hidream_o1`], compiled under `#![forbid(unsafe_code)]`,
@@ -13,46 +13,36 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 
 use cozy_model_catalog::models::hidream_o1::{
-    GenerateInput, GenerateInputFields, GenerateTurboInputFields,
-    SPEC as HIDREAM_O1_SPEC,
+    GenerateInput, GenerateInputFields, GenerateTurboInputFields, SPEC as HIDREAM_O1_SPEC,
 };
 use cozy_plugin_spec::{
     AspectRatio, ImageFormat, MediaKind, ModelInputs, ModelOutput, ModelSpec, PromptInput,
     PromptReference, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::engine::Engine;
-use strassen::graph_cache::GraphKey;
-use strassen::tokenizer::Tokenizer;
 use strassen::DenoiseGeometry;
+use strassen::engine::Engine;
+use strassen::tokenizer::Tokenizer;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_media::image::RgbImage;
 use strassen_model::{
-    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    NormalizedModelPlugin, Result, RunCtx, WeightSlots, decode_staged_image_rgb, emit_rgb8_image,
+    BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin,
+    PrepareMeta, PreparedInvocation, Result, RunCtx, VRAM_BUDGET_BYTES_RESOURCE_KEY,
+    VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots, decode_staged_image_rgb, emit_rgb8_image,
+    load_checkpoint_tokenizer,
 };
-#[cfg(feature = "cuda")]
-use strassen_model::load_checkpoint_tokenizer;
 
-#[cfg(feature = "cuda")]
-use crate::config::{HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME};
 use crate::config::{
-    HIDREAM_O1_MAX_PICTURES, HiDreamO1Config, default_guidance, default_steps,
-    resolve_hidream_o1_size,
+    HIDREAM_O1_BOI_TOKEN, HIDREAM_O1_COMPONENT_NAME, HIDREAM_O1_MAX_PICTURES, HiDreamO1Config,
+    default_guidance, default_steps, resolve_hidream_o1_size,
 };
 use crate::layout::{NormalizedBox, PlacedReference};
-use crate::model::HiDreamO1Weights;
 use crate::pipeline::{
-    HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps, build_branch_graph_key,
+    HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamParityTaps, default_hw_budget,
 };
-
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 pub use cozy_model_catalog::models::hidream_o1::{
     GenerateTurboInput as HiDreamGenerateTurboInputs,
@@ -210,9 +200,16 @@ fn finalize_normalized_request(
     let (pictures, has_edit_target) = if direct_pictures.is_empty() {
         (prompt_pics, prompt_has_edit)
     } else {
-        let references = direct_pictures.into_iter().take(HIDREAM_O1_MAX_PICTURES)
-            .enumerate().map(direct_picture).collect::<Result<Vec<_>>>()?;
-        let direct = PromptInput { text: String::new(), references };
+        let references = direct_pictures
+            .into_iter()
+            .take(HIDREAM_O1_MAX_PICTURES)
+            .enumerate()
+            .map(direct_picture)
+            .collect::<Result<Vec<_>>>()?;
+        let direct = PromptInput {
+            text: String::new(),
+            references,
+        };
         let (_, pictures, has_edit) = parse_pictures(direct, PictureSource::Pictures)?;
         (pictures, has_edit)
     };
@@ -399,30 +396,6 @@ fn build_prepared_invocation(
     prepared
 }
 
-/// Build the structural [`GraphKey`] (`cr-416`) identifying a HiDream-O1 denoise branch geometry.
-#[allow(clippy::too_many_arguments)]
-pub fn build_hidream_o1_graph_key(
-    instance_id: u64,
-    branch_idx: usize,
-    turbo: bool,
-    prefix_len: usize,
-    n_target: usize,
-    n_refs: usize,
-    hidden_size: usize,
-    attn_policy_hash: u64,
-) -> GraphKey {
-    build_branch_graph_key(
-        instance_id,
-        branch_idx,
-        turbo,
-        prefix_len,
-        n_target,
-        n_refs,
-        hidden_size,
-        attn_policy_hash,
-    )
-}
-
 // ============================================================================
 // Warm ModelSession (Resident Qwen3-VL UiT + Lazy Vision Tower)
 // ============================================================================
@@ -432,19 +405,12 @@ pub fn build_hidream_o1_graph_key(
 /// Field declaration order is safety-critical: `pipeline` drops BEFORE `engine`.
 pub struct HiDreamO1Session {
     pub pipeline: HiDreamO1Pipeline,
-    pub instance_id: u64,
     pub engine: Arc<Engine>,
 }
 
 impl HiDreamO1Session {
-    pub fn new(engine: Arc<Engine>, mut pipeline: HiDreamO1Pipeline) -> Self {
-        let instance_id = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        pipeline.set_instance_id(instance_id);
-        Self {
-            pipeline,
-            instance_id,
-            engine,
-        }
+    pub fn new(engine: Arc<Engine>, pipeline: HiDreamO1Pipeline) -> Self {
+        Self { pipeline, engine }
     }
 }
 
@@ -454,7 +420,7 @@ impl ModelSession for HiDreamO1Session {
     }
 
     fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
+        self.pipeline.drain_ephemeral();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -463,10 +429,10 @@ impl ModelSession for HiDreamO1Session {
 }
 
 // ============================================================================
-// HiDreamO1Plugin (`ModelPlugin` on Strassen v1)
+// HiDreamO1Plugin (`ModelPlugin` on `strassen::author` + `CudaExecBackend`)
 // ============================================================================
 
-/// Strassen v1 [`ModelPlugin`] implementation for `_/hidream-o1`.
+/// [`ModelPlugin`] implementation for `_/hidream-o1`.
 #[derive(Debug, Clone)]
 pub struct HiDreamO1Plugin {
     use_graphs: bool,
@@ -480,12 +446,10 @@ impl Default for HiDreamO1Plugin {
 
 impl HiDreamO1Plugin {
     pub fn new() -> Self {
-        Self {
-            use_graphs: true,
-        }
+        Self { use_graphs: true }
     }
 
-    /// Enable or disable per-branch CUDA Graph capture/replay (defaults to `true`).
+    /// Enable or disable `CudaExecBackend` CUDA Graph capture/replay (defaults to `true`).
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
         self.use_graphs = use_graphs;
         self
@@ -523,27 +487,28 @@ impl HiDreamO1Plugin {
         }
 
         let engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let profile = ctx.profile();
-        let attn_backend = ctx.attention_backend();
+        let usable_hint = ctx
+            .weights()
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = ctx
+            .invoke_meta()
+            .vram_cap_bytes
+            .or_else(|| {
+                ctx.weights()
+                    .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+                    .map(|v| *v)
+            });
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
         let yield_gate = ctx.yield_gate().cloned();
         let cancel_flag = Arc::clone(ctx.cancellation());
 
         {
             let sess = ctx.session_as_mut::<HiDreamO1Session>()?;
-            let resolved_lane = quant_policy.resolve_lane("", sess.pipeline.dit_lane(), engine.arch());
-            let mut attn_policy = AttentionPolicy::from_table_for_lane(
-                ModelWorkload::ImageDit,
-                profile,
-                engine.arch(),
-                resolved_lane,
-            );
-            if let Some(backend) = attn_backend {
-                attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-            }
-            sess.pipeline.set_attn_policy(attn_policy);
+            sess.pipeline.set_hw_budget(hw_budget);
             sess.pipeline.set_yield_gate(yield_gate);
-            sess.pipeline.set_cancel_token(Some(Arc::clone(&cancel_flag)));
+            sess.pipeline
+                .set_cancel_token(Some(Arc::clone(&cancel_flag)));
         }
 
         if cancel_flag.load(Ordering::Acquire) {
@@ -608,8 +573,13 @@ impl HiDreamO1Plugin {
         }
 
         let artifact = emit_rgb8_image(
-            ctx, &out.image.data, out.width, out.height, ImageFormat::Webp,
-            Some(req.seed), Some(req.prompt_text.clone()),
+            ctx,
+            &out.image.data,
+            out.width,
+            out.height,
+            ImageFormat::Webp,
+            Some(req.seed),
+            Some(req.prompt_text.clone()),
         )?;
 
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
@@ -641,41 +611,38 @@ impl ModelPlugin for HiDreamO1Plugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
+        let usable_hint = weights
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+
         if let Some(ckpt) = weights
             .checkpoint("transformer")
             .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(feature = "cuda")]
-            {
-                let tokenizer = load_checkpoint_tokenizer(
-                    ckpt, weights, HIDREAM_O1_COMPONENT_NAME, Some(HIDREAM_O1_BOI_TOKEN),
-                )?;
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                let pipeline = HiDreamO1Pipeline::from_checkpoint_live(
-                    Arc::clone(&engine),
-                    Arc::clone(ckpt),
-                    tokenizer,
-                    quant_policy,
-                    self.use_graphs,
-                )?;
-                return Ok(Box::new(HiDreamO1Session::new(engine, pipeline)));
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = ckpt;
-                return Err(ModelError::Execution(
-                    "HiDream-O1 live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
-                ));
-            }
+            let tokenizer = load_checkpoint_tokenizer(
+                ckpt,
+                weights,
+                HIDREAM_O1_COMPONENT_NAME,
+                Some(HIDREAM_O1_BOI_TOKEN),
+            )?;
+            let pipeline = HiDreamO1Pipeline::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(ckpt),
+                tokenizer,
+                self.use_graphs,
+                hw_budget,
+            )?;
+            return Ok(Box::new(HiDreamO1Session::new(engine, pipeline)));
         }
 
-        if let Some(loader) = weights
+        if weights
             .loader("transformer")
             .or_else(|| weights.loader("model"))
+            .is_some()
         {
             let cfg = weights
                 .resource::<HiDreamO1Config>("transformer_config")
@@ -688,13 +655,14 @@ impl ModelPlugin for HiDreamO1Plugin {
                         "HiDream-O1 loader mode requires a bound `tokenizer` resource".into(),
                     )
                 })?;
-            let loaded_weights = HiDreamO1Weights::load(&cfg, loader)?;
-            let pipeline = HiDreamO1Pipeline::new(
+            let pipeline = HiDreamO1Pipeline::synthetic(
                 Arc::clone(&engine),
-                loaded_weights,
+                cfg,
                 tokenizer,
-                self.use_graphs && engine.is_cuda(),
-            );
+                42,
+                self.use_graphs,
+            )?
+            .with_hw_budget(hw_budget);
             return Ok(Box::new(HiDreamO1Session::new(engine, pipeline)));
         }
 
@@ -747,7 +715,10 @@ impl ModelPlugin for HiDreamO1Plugin {
             "generate_turbo" => {
                 // Keep direct invocation step overrides outside the public Turbo schema.
                 let steps = strassen_model::prepare::take_wire_field(
-                    &mut normalized, canonical_ep, "steps", &[],
+                    &mut normalized,
+                    canonical_ep,
+                    "steps",
+                    &[],
                 )?;
                 let parsed = HiDreamGenerateTurboInputs::from_wire_value(normalized)?;
                 consume_generate_turbo_inputs(parsed, steps, meta)?
@@ -817,22 +788,30 @@ fn filter_non_image_references(refs_val: &mut Value) {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use strassen::DType;
     use strassen_model::TapRecorder;
+
+    use crate::model::record_denoise_graph;
+    use crate::pipeline::HiDreamO1WeightStore;
 
     #[test]
     fn catalog_wire_direct_edit_keeps_its_original_staging_id_and_box() {
-        let prepare = |pictures: Value| HiDreamO1Plugin::new().prepare(
-            "generate", json!({"pictures": pictures}), &PrepareMeta::default(),
-        );
-        let prepared = prepare(json!([{"name":"hat"}, {"role":"edit", "box":[0,0,1,1]}])).unwrap();
+        let prepare = |pictures: Value| {
+            HiDreamO1Plugin::new().prepare(
+                "generate",
+                json!({"pictures": pictures}),
+                &PrepareMeta::default(),
+            )
+        };
+        let prepared =
+            prepare(json!([{"name":"hat"}, {"role":"edit", "box":[0,0,1,1]}])).unwrap();
         let req = prepared.into_request::<NormalizedHiDreamRequest>().unwrap();
         assert!(req.has_edit_target && req.pictures[0].is_edit);
         assert_eq!(req.pictures[0].media.id(), "pictures.1.image");
-        assert_eq!(req.pictures[0].box_norm, Some([0.,0.,1.,1.]));
+        assert_eq!(req.pictures[0].box_norm, Some([0., 0., 1., 1.]));
         assert_eq!(req.pictures[1].name, "hat");
         assert!(prepare(json!([{"role":"edit"}, {"role":"edit"}])).is_err());
         assert!(prepare(json!([{"box":[0,0,1]}])).is_err());
@@ -842,10 +821,16 @@ mod tests {
     fn catalog_wire_turbo_steps_and_seed_are_stable() {
         let plugin = HiDreamO1Plugin::new();
         let meta = PrepareMeta::default();
-        let prepared = plugin.prepare("generate_turbo", json!({"prompt":"scene", "steps":8}), &meta).unwrap();
+        let prepared = plugin
+            .prepare("generate_turbo", json!({"prompt":"scene", "steps":8}), &meta)
+            .unwrap();
         assert_eq!(prepared.features["steps"], 8);
         assert_eq!(prepared.features["seed"], 42);
-        for bad in [json!({"steps":0}), json!({"num_inference_steps":4}), json!({"steps":"8"})] {
+        for bad in [
+            json!({"steps":0}),
+            json!({"num_inference_steps":4}),
+            json!({"steps":"8"}),
+        ] {
             assert!(plugin.prepare("generate_turbo", bad, &meta).is_err());
         }
     }
@@ -1020,16 +1005,23 @@ mod tests {
     }
 
     #[test]
-    fn graph_key_invalidation_and_tap_recorder() {
-        let k_cond = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);
-        let k_same = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 0, 4096, 0x11);
-        let k_uncond = build_hidream_o1_graph_key(1, 1, false, 64, 4096, 0, 4096, 0x11);
-        let k_dev = build_hidream_o1_graph_key(1, 0, true, 64, 4096, 0, 4096, 0x11);
-        let k_ref = build_hidream_o1_graph_key(1, 0, false, 64, 4096, 1024, 4096, 0x11);
-        assert_eq!(k_cond, k_same);
-        assert_ne!(k_cond, k_uncond);
-        assert_ne!(k_cond, k_dev);
-        assert_ne!(k_cond, k_ref);
+    fn graph_fingerprint_invalidation_and_tap_recorder() {
+        // Legacy `GraphKey` / `StepGraph` was deleted when porting HiDream-O1 onto
+        // `strassen::author::Net` + `CudaExecBackend`; `OpGraph::fingerprint` now serves as the
+        // structural cache key for compiled plans and captured CUDA graphs.
+        let cfg = HiDreamO1Config::tiny_for_tests();
+        let store = HiDreamO1WeightStore::synthetic(&cfg, 7, false).unwrap();
+
+        let g_cond = record_denoise_graph(&cfg, 12, 4, 0, DType::Bf16, &store).unwrap();
+        let g_same = record_denoise_graph(&cfg, 12, 4, 0, DType::Bf16, &store).unwrap();
+        let g_uncond = record_denoise_graph(&cfg, 8, 4, 0, DType::Bf16, &store).unwrap();
+        let g_size = record_denoise_graph(&cfg, 12, 16, 0, DType::Bf16, &store).unwrap();
+        let g_ref = record_denoise_graph(&cfg, 12, 4, 4, DType::Bf16, &store).unwrap();
+
+        assert_eq!(g_cond.fingerprint, g_same.fingerprint);
+        assert_ne!(g_cond.fingerprint, g_uncond.fingerprint);
+        assert_ne!(g_cond.fingerprint, g_size.fingerprint);
+        assert_ne!(g_cond.fingerprint, g_ref.fingerprint);
 
         let mut rec = TapRecorder::enabled();
         rec.record_f32("v.step0", Some(0), vec![1, 4, 3072], &[0.0_f32; 16]);
@@ -1044,14 +1036,26 @@ mod tests {
         // Non-catalog keys stripped by Engine (`width`, `height`, `output_format`, `images`, etc.)
         // are refused loudly as `SchemaError::UnknownField`.
         for (ep, bad) in [
-            ("generate", json!({"prompt": "a cat", "width": 1000, "height": 777})),
-            ("generate", json!({"prompt": "a cat", "output_format": "png"})),
+            (
+                "generate",
+                json!({"prompt": "a cat", "width": 1000, "height": 777}),
+            ),
+            (
+                "generate",
+                json!({"prompt": "a cat", "output_format": "png"}),
+            ),
             ("generate_turbo", json!({"prompt": "a cat", "width": 1024})),
-            ("generate_turbo", json!({"prompt": "a cat", "guidance": 5.0})),
+            (
+                "generate_turbo",
+                json!({"prompt": "a cat", "guidance": 5.0}),
+            ),
         ] {
             let err = plugin.prepare(ep, bad, &meta).unwrap_err();
             assert!(
-                matches!(err, ModelError::Schema(cozy_plugin_spec::SchemaError::UnknownField { .. })),
+                matches!(
+                    err,
+                    ModelError::Schema(cozy_plugin_spec::SchemaError::UnknownField { .. })
+                ),
                 "expected UnknownField on {ep}, got {err:?}"
             );
         }

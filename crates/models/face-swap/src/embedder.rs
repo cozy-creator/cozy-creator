@@ -1,19 +1,29 @@
 //! Native Strassen 512-D Face Identity Encoder (**IResNet-100 / AuraFace-v1**, IR-SE50 /
-//! ArcFace-50, ResNet-18, and tiny test config) implementing [`face_detailer::FaceEmbedder`],
-//! plus outlier-rejecting [`MultiRefIdentity`] multi-angle identity aggregation.
+//! ArcFace-50, ResNet-18, and tiny test config) authored purely on `strassen::author::Net` +
+//! `LocalComputeHost<CudaExecBackend>` + `OomStepDownRunner`, implementing
+//! [`face_detailer::FaceEmbedder`], plus outlier-rejecting [`MultiRefIdentity`].
 
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
-use face_detailer::{
-    BatchNorm2d, DetectedFace, FaceDetailerError, FaceEmbedder, cosine_similarity,
-};
+use face_detailer::{DetectedFace, FaceDetailerError, FaceEmbedder, cosine_similarity};
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
+use strassen::author::{
+    AuthorError, AuthorResult, BiasMode, ComputeOutcome, LocalComputeHost, MemoryWeightResolver,
+    Net, OperationId, Request, RequestSpec, Value, WeightMeta, WeightResolver, WeightSlot,
+    compile_plan_for, decode_f32_slice, encode_f32_slice,
+};
 use strassen::engine::Engine;
-use strassen::nn::{self, Conv2dConfig};
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendStats, LiveExecBackend,
+    OomStepDownRunner, OpKind, TensorDesc, WeightByteSource, WeightEncoding,
+};
+use strassen::tensor::{DType, Layout};
+use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8, rgb8_to_nchw_neg1_1};
+use tensorfs::format::Dtype as CozyDtype;
+use tensorfs::store::Checkpoint;
 
 use crate::align::{AlignTemplate, warp_face_align};
 use crate::{FaceSwapError, Result};
@@ -21,87 +31,272 @@ use crate::{FaceSwapError, Result};
 /// Canonical TensorFS component name for the ArcFace face identity encoder weights.
 pub const ARCFACE_COMPONENT_NAME: &str = "face_embedder";
 
-const DEFAULT_ARCFACE_SCRATCH_BYTES: usize = 64 * 1024 * 1024;
+const BATCH_NORM_EPS: f32 = 1e-5;
 const L2_NORM_EPS: f32 = 1e-12;
 
 // ============================================================================
-// Shared Strict-FP32 Strassen Load Helpers
+// Shared `strassen::author` Weight Binding & Execution Helpers
 // ============================================================================
 
-pub(crate) fn canonical_target(wl: &WeightLoader, name: &str) -> String {
-    let p = wl.prefix();
-    let n = name.trim_matches('.');
-    if p.is_empty() {
-        n.to_owned()
-    } else if n.is_empty() {
-        p.to_owned()
-    } else {
-        format!("{p}.{n}")
+pub(crate) struct ManifestProbeResolver;
+
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(4, WeightEncoding::F32))
+    }
+
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
     }
 }
 
-pub(crate) fn load_conv2d_f32(
-    wl: &WeightLoader,
-    name: &str,
-    cfg: Conv2dConfig,
-) -> strassen::Result<nn::Conv2d> {
-    if cfg.groups == 0
-        || !cfg.in_channels.is_multiple_of(cfg.groups)
-        || !cfg.out_channels.is_multiple_of(cfg.groups)
+pub(crate) struct MapWeightSource {
+    weights: Arc<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MapWeightSource {
+    pub(crate) fn new(weights: BTreeMap<String, Vec<u8>>) -> Self {
+        Self {
+            weights: Arc::new(weights),
+        }
+    }
+}
+
+impl WeightByteSource for MapWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        self.weights
+            .get(key)
+            .cloned()
+            .ok_or_else(|| ExecError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })
+    }
+}
+
+pub(crate) struct CheckpointF32WeightSource {
+    checkpoint: Arc<Checkpoint>,
+    component: String,
+    key_prefix: String,
+    src_dtypes: BTreeMap<String, CozyDtype>,
+}
+
+impl CheckpointF32WeightSource {
+    pub(crate) fn new(
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        key_prefix: &str,
+    ) -> Result<Self> {
+        let comp = checkpoint.header().component(component).ok_or_else(|| {
+            FaceSwapError::Config(format!(
+                "face-swap checkpoint missing component {component:?}"
+            ))
+        })?;
+        let mut src_dtypes = BTreeMap::new();
+        for t in &comp.tensors {
+            let bare = if key_prefix.is_empty() {
+                t.key.as_str()
+            } else {
+                t.key.strip_prefix(key_prefix).unwrap_or(t.key.as_str())
+            };
+            src_dtypes.insert(bare.to_owned(), t.dtype.clone());
+        }
+        Ok(Self {
+            checkpoint,
+            component: component.to_owned(),
+            key_prefix: key_prefix.to_owned(),
+            src_dtypes,
+        })
+    }
+}
+
+impl WeightByteSource for CheckpointF32WeightSource {
+    fn load_weight_bytes(&self, _slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let full_key = if self.key_prefix.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{}{key}", self.key_prefix)
+        };
+        let raw = self
+            .checkpoint
+            .read(&self.component, &full_key)
+            .map_err(|e| ExecError::Backend {
+                context: format!("checkpoint read {full_key}"),
+                detail: e.to_string(),
+            })?;
+        let src_dt = self.src_dtypes.get(key).cloned().unwrap_or(CozyDtype::F32);
+        match src_dt {
+            CozyDtype::F32 => Ok(raw),
+            CozyDtype::BF16 => {
+                let vals = decode_f32_slice(&raw, DType::Bf16).map_err(|e| ExecError::Backend {
+                    context: format!("decode BF16 {full_key}"),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
+                    context: format!("encode F32 {full_key}"),
+                    detail: e.to_string(),
+                })
+            }
+            CozyDtype::F16 => {
+                let vals = decode_f32_slice(&raw, DType::Fp16).map_err(|e| ExecError::Backend {
+                    context: format!("decode F16 {full_key}"),
+                    detail: e.to_string(),
+                })?;
+                encode_f32_slice(&vals, DType::F32).map_err(|e| ExecError::Backend {
+                    context: format!("encode F32 {full_key}"),
+                    detail: e.to_string(),
+                })
+            }
+            other => Err(ExecError::Backend {
+                context: format!("checkpoint dtype {full_key}"),
+                detail: format!("unsupported face-swap weight dtype {other:?} -> F32"),
+            }),
+        }
+    }
+}
+
+pub(crate) fn hardware_budget_for_engine(
+    engine: &Engine,
+    vram_cap_bytes: Option<u64>,
+) -> HardwareBudget {
+    let usable_vram_bytes = match engine.mem_info() {
+        Some((used, total)) if total > used => total - used,
+        Some((_, total)) if total > 0 => total,
+        _ => 16 * 1024 * 1024 * 1024,
+    };
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+pub(crate) fn map_author_err(err: AuthorError) -> FaceSwapError {
+    match err {
+        AuthorError::Cancelled => FaceSwapError::Strassen(strassen::Error::Cancelled),
+        AuthorError::Strassen(e) => FaceSwapError::Strassen(e),
+        other => FaceSwapError::Backend(other.to_string()),
+    }
+}
+
+pub(crate) fn deterministic_f32_bytes(key: &str, shape: &[usize], seed: u64) -> Vec<u8> {
+    let numel: usize = shape.iter().copied().product();
+    let vals: Vec<f32> = if key.ends_with(".running_mean") {
+        vec![0.0_f32; numel]
+    } else if key.ends_with(".running_var") {
+        vec![1.0_f32; numel]
+    } else if key.contains("bn")
+        || key.contains("features.")
+        || key.ends_with(".downsample.1.weight")
+        || key.ends_with(".downsample.1.bias")
     {
-        return Err(strassen::Error::Config(format!(
-            "conv2d {name:?}: in_channels {} and out_channels {} must be divisible by groups {}",
-            cfg.in_channels, cfg.out_channels, cfg.groups
-        )));
-    }
-    let sub = wl.pp(name);
-    let lora_target = canonical_target(wl, name);
-    let weight = sub.tensor_dtype(
-        "weight",
-        [
-            cfg.out_channels,
-            cfg.in_channels / cfg.groups,
-            cfg.kernel.0,
-            cfg.kernel.1,
-        ],
-        DType::F32,
-    )?;
-    let bias = if cfg.bias {
-        Some(sub.tensor_dtype("bias", [cfg.out_channels], DType::F32)?)
+        if key.ends_with(".weight") {
+            vec![1.0_f32; numel]
+        } else {
+            vec![0.0_f32; numel]
+        }
+    } else if key.contains("prelu") {
+        vec![0.25_f32; numel]
+    } else if key.ends_with(".bias") {
+        vec![0.0_f32; numel]
     } else {
-        None
+        let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+        for b in key.as_bytes() {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(u64::from(*b) + 1);
+        }
+        let fan_in = if shape.len() >= 2 {
+            shape.iter().skip(1).copied().product::<usize>().max(1)
+        } else {
+            1
+        };
+        let scale = (2.0_f32 / (fan_in as f32)).sqrt().min(0.25);
+        (0..numel)
+            .map(|_| {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let bits = (state >> 40) as u32;
+                let u = (bits as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                u * scale
+            })
+            .collect()
     };
-    Ok(nn::Conv2d {
-        weight,
-        bias,
-        config: cfg,
-        lora_target,
-    })
+    let mut bytes = Vec::with_capacity(numel * 4);
+    for v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    bytes
 }
 
-pub(crate) fn load_linear_f32(
-    wl: &WeightLoader,
-    name: &str,
-    in_features: usize,
-    out_features: usize,
-    has_bias: bool,
-) -> strassen::Result<nn::Linear> {
-    let sub = wl.pp(name);
-    let lora_target = canonical_target(wl, name);
-    let weight = sub.tensor_dtype("weight", [out_features, in_features], DType::F32)?;
-    let bias = if has_bias {
-        Some(sub.tensor_dtype("bias", [out_features], DType::F32)?)
-    } else {
-        None
+pub(crate) fn extract_graph_weight_specs(
+    graph: &strassen::exec::OpGraph,
+) -> Vec<(String, Vec<usize>)> {
+    let mut seen = BTreeSet::new();
+    let mut specs = Vec::new();
+    let mut push = |key: &str, shape: Vec<usize>| {
+        if seen.insert(key.to_owned()) {
+            specs.push((key.to_owned(), shape));
+        }
     };
-    Ok(nn::Linear {
-        weight,
-        bias,
-        in_features,
-        out_features,
-        quantizable: false,
-        lora_target,
-    })
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Conv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                groups,
+                weight,
+                bias,
+                ..
+            } => {
+                push(
+                    &weight.key,
+                    vec![*out_channels, *in_channels / (*groups).max(1), kernel[0], kernel[1]],
+                );
+                if let Some(b) = bias {
+                    push(&b.key, vec![*out_channels]);
+                }
+            }
+            OpKind::BatchNorm2d {
+                weight,
+                bias,
+                running_mean,
+                running_var,
+                ..
+            } => {
+                let c = graph
+                    .value_desc(node.inputs[0])
+                    .and_then(|d| d.shape.get(1).copied())
+                    .unwrap_or(0);
+                push(&weight.key, vec![c]);
+                push(&bias.key, vec![c]);
+                push(&running_mean.key, vec![c]);
+                push(&running_var.key, vec![c]);
+            }
+            OpKind::WeightConst { weight } => {
+                if let Some(desc) = graph.value_desc(node.outputs[0]) {
+                    push(&weight.key, desc.shape.clone());
+                }
+            }
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            } => {
+                push(&weight.key, vec![*out_features, *in_features]);
+                if let Some(b) = bias {
+                    push(&b.key, vec![*out_features]);
+                }
+            }
+            _ => {}
+        }
+    }
+    specs
 }
 
 // ============================================================================
@@ -252,404 +447,486 @@ impl ArcFaceConfig {
         Ok(())
     }
 
-    /// Build the canonical dry-run [`WeightManifest`] for this configuration.
-    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
+    /// Derive every `(key, shape)` FP32 weight specification from ONE recording of [`arcface_forward`].
+    pub fn weight_specs(&self) -> Result<Vec<(String, Vec<usize>)>> {
         self.validate()?;
+        let in_desc = TensorDesc::new(
+            vec![1, 3, self.input_size, self.input_size],
+            DType::F32,
+            Layout::Nchw,
+        );
+        let graph = Net::record(&[("image", in_desc)], &ManifestProbeResolver, |net, ins| {
+            arcface_forward(net, ins[0], self, false)
+        })
+        .map_err(map_author_err)?;
+        Ok(extract_graph_weight_specs(&graph))
+    }
+
+    /// Build the canonical [`WeightManifest`] for this configuration directly from [`arcface_forward`].
+    pub fn canonical_manifest(&self) -> Result<WeightManifest> {
+        let specs = self.weight_specs()?;
         let wl = WeightLoader::manifest();
-        let _ = ArcFaceResNet::from_loader(&wl, self.clone())?;
+        wl.pinned_group("arcface", |g| {
+            for (key, shape) in &specs {
+                let _ = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
+            }
+            Ok(())
+        })?;
         Ok(wl.finish_manifest())
     }
 }
 
 // ============================================================================
-// Native Strassen Building Blocks (`PReLU`, `SeBlock`, `IrBasicBlock`)
+// Pure `strassen::author::Net` Building Blocks (`PReLU`, `SeBlock`, `IrBasicBlock`)
 // ============================================================================
 
-/// Per-channel Parametric ReLU (`y = max(0, x) + w_c * min(0, x)`) on NCHW `[B, C, H, W]`.
-#[derive(Debug, Clone)]
-pub struct PReLU {
-    pub weight: WeightTensor,
-    pub channels: usize,
+fn shape4<'p>(net: &Net<'p>, x: Value<'p>, op: &str) -> AuthorResult<[usize; 4]> {
+    let s = net.shape(x)?;
+    if s.len() != 4 {
+        return Err(AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("expected 4D NCHW tensor, got {s:?}"),
+        });
+    }
+    Ok([s[0], s[1], s[2], s[3]])
 }
 
-impl PReLU {
-    pub fn from_loader(wl: &WeightLoader, name: &str, channels: usize) -> strassen::Result<Self> {
-        let sub = wl.pp(name);
-        let weight = sub.tensor_dtype("weight", [channels], DType::F32)?;
-        Ok(Self { weight, channels })
-    }
+/// Per-channel Parametric ReLU (`y = max(0, x) + w_c * min(0, x)`) on NCHW `[B, C, H, W]`.
+pub fn prelu_forward<'p>(net: &Net<'p>, name: &str, x: Value<'p>) -> AuthorResult<Value<'p>> {
+    let [b, c, h, w] = shape4(net, x, "PReLU")?;
+    let hw = h * w;
+    let weight = net.sub(name).weight_tensor("weight", &[c], DType::F32)?;
+    let pos = net.relu(x)?;
+    let neg = net.subtract(x, pos)?;
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        if x.ndim() != 4 {
-            return Err(strassen::Error::Config(format!(
-                "PReLU expects 4D NCHW tensor, got {:?}",
-                x.shape()
-            )));
-        }
-        let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        if c != self.channels {
-            return Err(strassen::Error::Config(format!(
-                "PReLU channel mismatch: input {c} != configured {}",
-                self.channels
-            )));
-        }
-        let hw = h * w;
-        if b == 0 || c == 0 || hw == 0 {
-            return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
-        }
-        Ok(ctx
-            .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
-                let x_c = nn::contiguous(s, x)?;
-                // PReLU(x) = max(0, x) + w_c * min(0, x) = ReLU(x) + w_c * (x - ReLU(x)).
-                let mut pos = nn::unary(s, &x_c, nn::UnaryOp::Relu)?;
-                let mut neg = s.alloc_like(&pos)?;
-                nn::copy_into(s, &pos, &mut neg)?;
-                nn::scale_in_place(s, &mut neg, -1.0)?;
-                nn::add_in_place(s, &mut neg, &x_c)?;
-
-                let w_t = nn::to_dtype(s, self.weight.as_tensor(), x_c.dtype())?;
-                let w_4d = w_t.view([c, 1, 1, 1])?;
-                if b == 1 {
-                    let scaled = nn::mul_spatial_gate_nchw(s, &neg.view([c, hw, 1, 1])?, &w_4d)?
-                        .view([1, c, h, w])?;
-                    nn::add_in_place(s, &mut pos, &scaled)?;
-                } else {
-                    for bi in 0..b {
-                        let neg_bi = neg.narrow(0, bi, 1)?.view([c, hw, 1, 1])?;
-                        let scaled_bi =
-                            nn::mul_spatial_gate_nchw(s, &neg_bi, &w_4d)?.view([1, c, h, w])?;
-                        let mut pos_bi = pos.narrow(0, bi, 1)?;
-                        nn::add_in_place(s, &mut pos_bi, &scaled_bi)?;
-                    }
-                }
-                nn::copy_into(s, &pos, dst)
-            })?
-            .with_layout(Layout::Nchw))
-    }
+    let w_bc = if b == 1 {
+        weight
+    } else {
+        net.concat(&vec![weight; b], 0)?
+    };
+    let w_4d = net.reshape(w_bc, [b * c, 1, 1, 1])?;
+    let neg_4d = net.reshape(neg, [b * c, hw, 1, 1])?;
+    let scaled_4d = net.mul_spatial_gate(neg_4d, w_4d)?;
+    let scaled = net.reshape(scaled_4d, [b, c, h, w])?;
+    net.add(pos, scaled)
 }
 
 /// Squeeze-and-Excitation channel attention block (`AvgPool1x1 -> FC -> ReLU -> FC -> Sigmoid -> Scale`).
-#[derive(Debug, Clone)]
-pub struct SeBlock {
-    pub fc1: nn::Conv2d,
-    pub fc2: nn::Conv2d,
-    pub channels: usize,
+pub fn se_block_forward<'p>(
+    se: &Net<'p>,
+    x: Value<'p>,
+    channels: usize,
+    reduction: usize,
+) -> AuthorResult<Value<'p>> {
+    let [b, c, h, w] = shape4(se, x, "SeBlock")?;
+    let hw = h * w;
+    let mid = (channels / reduction.max(1)).max(1);
+    let pooled = se.adaptive_avg_pool2d_1x1(x)?;
+    let h1 = se.relu(se.conv2d_grouped(
+        "fc1",
+        pooled,
+        mid,
+        [1, 1],
+        [1, 1],
+        [0, 0],
+        1,
+        BiasMode::Required,
+    )?)?;
+    let gate = se.sigmoid(se.conv2d_grouped(
+        "fc2",
+        h1,
+        channels,
+        [1, 1],
+        [1, 1],
+        [0, 0],
+        1,
+        BiasMode::Required,
+    )?)?;
+    let gated = se.mul_spatial_gate(
+        se.reshape(x, [b * c, hw, 1, 1])?,
+        se.reshape(gate, [b * c, 1, 1, 1])?,
+    )?;
+    se.reshape(gated, [b, c, h, w])
 }
 
-impl SeBlock {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        name: &str,
-        channels: usize,
-        reduction: usize,
-    ) -> strassen::Result<Self> {
-        let mid = (channels / reduction.max(1)).max(1);
-        let sub = wl.pp(name);
-        let fc1 = load_conv2d_f32(&sub, "fc1", Conv2dConfig::new(channels, mid, (1, 1)))?;
-        let fc2 = load_conv2d_f32(&sub, "fc2", Conv2dConfig::new(mid, channels, (1, 1)))?;
-        Ok(Self { fc1, fc2, channels })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        let hw = h * w;
-        if b == 0 || c == 0 || hw == 0 {
-            return Ok(nn::contiguous(ctx, x)?.with_layout(Layout::Nchw));
-        }
-        Ok(ctx
-            .scoped_out([b, c, h, w], x.dtype(), |s, dst| {
-                let pooled = nn::adaptive_avg_pool2d_1x1(s, x)?;
-                let h1 = self.fc1.forward(s, &pooled)?;
-                let h1 = nn::unary(s, &h1, nn::UnaryOp::Relu)?;
-                let h2 = self.fc2.forward(s, &h1)?;
-                let gate = nn::unary(s, &h2, nn::UnaryOp::Sigmoid)?;
-
-                let x_c = nn::contiguous(s, x)?;
-                let gate_c = nn::contiguous(s, &gate)?;
-                let bc = b * c;
-                let gated = nn::mul_spatial_gate_nchw(
-                    s,
-                    &x_c.view([bc, hw, 1, 1])?,
-                    &gate_c.view([bc, 1, 1, 1])?,
-                )?
-                .view([b, c, h, w])?;
-                nn::copy_into(s, &gated, dst)
-            })?
-            .with_layout(Layout::Nchw))
-    }
-}
-
-/// Optional `1×1` strided shortcut projection (`conv -> bn`) for [`IrBasicBlock`].
-#[derive(Debug, Clone)]
-struct DownsampleShortcut {
-    conv: nn::Conv2d,
-    bn: BatchNorm2d,
-}
-
-impl DownsampleShortcut {
-    fn from_loader(
-        wl: &WeightLoader,
-        in_channels: usize,
-        out_channels: usize,
-        stride: usize,
-    ) -> strassen::Result<Self> {
-        let conv = load_conv2d_f32(
-            wl,
+#[allow(clippy::too_many_arguments)]
+fn ir_basic_block_forward<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    in_channels: usize,
+    out_channels: usize,
+    stride: usize,
+    use_se: bool,
+    se_reduction: usize,
+    abs_var: bool,
+) -> AuthorResult<Value<'p>> {
+    let shortcut = if stride != 1 || in_channels != out_channels {
+        let ds = blk.sub("downsample");
+        let c0 = ds.conv2d_grouped(
             "0",
-            Conv2dConfig::new(in_channels, out_channels, (1, 1))
-                .with_stride((stride, stride))
-                .with_bias(false),
+            x,
+            out_channels,
+            [1, 1],
+            [stride, stride],
+            [0, 0],
+            1,
+            BiasMode::None,
         )?;
-        let bn = BatchNorm2d::from_loader(wl, "1", out_channels)?;
-        Ok(Self { conv, bn })
-    }
+        ds.batch_norm_2d("1", c0, BATCH_NORM_EPS, abs_var)?
+    } else {
+        x
+    };
 
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let x = self.conv.forward(ctx, x)?;
-        self.bn.forward(ctx, &x)
+    let mut h = blk.batch_norm_2d("bn1", x, BATCH_NORM_EPS, abs_var)?;
+    h = blk.conv2d_grouped(
+        "conv1",
+        h,
+        out_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::None,
+    )?;
+    h = blk.batch_norm_2d("bn2", h, BATCH_NORM_EPS, abs_var)?;
+    h = prelu_forward(blk, "prelu", h)?;
+    h = blk.conv2d_grouped(
+        "conv2",
+        h,
+        out_channels,
+        [3, 3],
+        [stride, stride],
+        [1, 1],
+        1,
+        BiasMode::None,
+    )?;
+    h = blk.batch_norm_2d("bn3", h, BATCH_NORM_EPS, abs_var)?;
+    if use_se {
+        h = se_block_forward(&blk.sub("se"), h, out_channels, se_reduction)?;
     }
+    blk.add(h, shortcut)
 }
 
-/// InsightFace Improved Residual (IR / IR-SE) Basic Block:
-/// `bn1 -> conv1(3×3, s=1) -> bn2 -> prelu -> conv2(3×3, s=stride) -> bn3 -> [se] + shortcut`.
-#[derive(Debug, Clone)]
-pub struct IrBasicBlock {
-    pub bn1: BatchNorm2d,
-    pub conv1: nn::Conv2d,
-    pub bn2: BatchNorm2d,
-    pub prelu: PReLU,
-    pub conv2: nn::Conv2d,
-    pub bn3: BatchNorm2d,
-    pub se: Option<SeBlock>,
-    downsample: Option<DownsampleShortcut>,
-}
-
-impl IrBasicBlock {
-    pub fn from_loader(
-        wl: &WeightLoader,
-        in_channels: usize,
-        out_channels: usize,
-        stride: usize,
-        use_se: bool,
-        se_reduction: usize,
-    ) -> strassen::Result<Self> {
-        let bn1 = BatchNorm2d::from_loader(wl, "bn1", in_channels)?;
-        let conv1 = load_conv2d_f32(
-            wl,
-            "conv1",
-            Conv2dConfig::new(in_channels, out_channels, (3, 3))
-                .with_padding((1, 1))
-                .with_bias(false),
-        )?;
-        let bn2 = BatchNorm2d::from_loader(wl, "bn2", out_channels)?;
-        let prelu = PReLU::from_loader(wl, "prelu", out_channels)?;
-        let conv2 = load_conv2d_f32(
-            wl,
-            "conv2",
-            Conv2dConfig::new(out_channels, out_channels, (3, 3))
-                .with_stride((stride, stride))
-                .with_padding((1, 1))
-                .with_bias(false),
-        )?;
-        let bn3 = BatchNorm2d::from_loader(wl, "bn3", out_channels)?;
-        let se = if use_se {
-            Some(SeBlock::from_loader(wl, "se", out_channels, se_reduction)?)
-        } else {
-            None
-        };
-        let downsample = if stride != 1 || in_channels != out_channels {
-            Some(DownsampleShortcut::from_loader(
-                &wl.pp("downsample"),
-                in_channels,
-                out_channels,
-                stride,
-            )?)
-        } else {
-            None
-        };
-        Ok(Self {
-            bn1,
-            conv1,
-            bn2,
-            prelu,
-            conv2,
-            bn3,
-            se,
-            downsample,
-        })
+/// Complete pure-math ArcFace / IResNet forward pass on `strassen::author::Net`:
+/// NCHW `[B, 3, input_size, input_size]` F32 in `[-1, 1]` -> L2-normalized `[B, embedding_dim]` F32.
+pub fn arcface_forward<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    cfg: &ArcFaceConfig,
+    abs_var: bool,
+) -> AuthorResult<Value<'p>> {
+    let [b, c, h_in, w_in] = shape4(net, x, "ArcFaceResNet")?;
+    if c != 3 || h_in != cfg.input_size || w_in != cfg.input_size {
+        return Err(AuthorError::InvalidShape {
+            op: "ArcFaceResNet".to_owned(),
+            detail: format!(
+                "expected [B, 3, {s}, {s}], got [{b}, {c}, {h_in}, {w_in}]",
+                s = cfg.input_size
+            ),
+        });
     }
+    let x_f32 = if net.dtype(x)? == DType::F32 {
+        x
+    } else {
+        net.cast(x, DType::F32)?
+    };
 
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let shortcut = match self.downsample {
-            Some(ref ds) => ds.forward(ctx, x)?,
-            None => x.clone(),
-        };
-        let mut h = self.bn1.forward(ctx, x)?;
-        h = self.conv1.forward(ctx, &h)?;
-        h = self.bn2.forward(ctx, &h)?;
-        h = self.prelu.forward(ctx, &h)?;
-        h = self.conv2.forward(ctx, &h)?;
-        h = self.bn3.forward(ctx, &h)?;
-        if let Some(ref se) = self.se {
-            h = se.forward(ctx, &h)?;
+    let mut h = net.conv2d_grouped(
+        "conv1",
+        x_f32,
+        cfg.stem_channels,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::None,
+    )?;
+    h = net.batch_norm_2d("bn1", h, BATCH_NORM_EPS, abs_var)?;
+    h = prelu_forward(net, "prelu", h)?;
+
+    let mut in_c = cfg.stem_channels;
+    for (stage_idx, (&out_c, &num_blocks)) in cfg
+        .stage_channels
+        .iter()
+        .zip(cfg.stage_blocks.iter())
+        .enumerate()
+    {
+        let stage_net = net.sub(format!("layer{}", stage_idx + 1));
+        for blk_idx in 0..num_blocks {
+            let stride = if blk_idx == 0 { 2 } else { 1 };
+            let blk_in = if blk_idx == 0 { in_c } else { out_c };
+            let blk_x = h;
+            h = stage_net.block(blk_idx, "", |blk| {
+                ir_basic_block_forward(
+                    blk,
+                    blk_x,
+                    blk_in,
+                    out_c,
+                    stride,
+                    cfg.use_se,
+                    cfg.se_reduction,
+                    abs_var,
+                )
+            })?;
         }
-        nn::add_in_place(ctx, &mut h, &shortcut)?;
-        Ok(h)
+        in_c = out_c;
     }
+
+    h = net.batch_norm_2d("bn2", h, BATCH_NORM_EPS, abs_var)?;
+    let final_side = cfg.final_spatial_size();
+    let flat_dim = in_c * final_side * final_side;
+    let flat = net.reshape(h, [b, flat_dim])?;
+    let proj = net.linear_bias("fc", flat, cfg.embedding_dim)?;
+    let proj_4d = net.reshape(proj, [b, cfg.embedding_dim, 1, 1])?;
+    let normed_4d = net.batch_norm_2d("features", proj_4d, BATCH_NORM_EPS, abs_var)?;
+    let normed_2d = net.reshape(normed_4d, [b, cfg.embedding_dim])?;
+    net.l2_normalize_rows(normed_2d, L2_NORM_EPS)
 }
 
 // ============================================================================
 // Complete Native Strassen `ArcFaceResNet` & `ArcFaceEmbedder`
 // ============================================================================
 
-#[derive(Debug, Clone)]
-struct ArcFaceInner {
-    conv1: nn::Conv2d,
-    bn1: BatchNorm2d,
-    prelu1: PReLU,
-    stages: Vec<Vec<IrBasicBlock>>,
-    bn2: BatchNorm2d,
-    fc: nn::Linear,
-    features_bn: BatchNorm2d,
-}
-
-/// Complete native Strassen eval-mode **IR-SE50 / ArcFace** face identity encoder.
-///
-/// Accepts aligned `112×112` (or configured `input_size`) NCHW FP32 images normalized to
-/// `[-1.0, 1.0]` (`(rgb - 127.5) / 127.5`) and outputs L2-normalized `[B, embedding_dim]`
-/// identity embeddings.
-#[derive(Debug, Clone)]
+/// Complete eval-mode **IResNet / IR-SE / ArcFace** face identity encoder on
+/// `strassen::author` + `LocalComputeHost<CudaExecBackend>` + `OomStepDownRunner`.
+#[derive(Clone)]
 pub struct ArcFaceResNet {
     pub config: ArcFaceConfig,
-    inner: PinnedModule<Box<ArcFaceInner>>,
+    resolver: MemoryWeightResolver,
+    source: Arc<dyn WeightByteSource>,
+    host: Arc<Mutex<LocalComputeHost<CudaExecBackend>>>,
+    abs_var: bool,
+}
+
+impl fmt::Debug for ArcFaceResNet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ArcFaceResNet")
+            .field("config", &self.config)
+            .field("abs_var", &self.abs_var)
+            .finish()
+    }
 }
 
 impl ArcFaceResNet {
-    /// Load all ArcFace eval-mode weights from a `strassen::v1::weights::WeightLoader`.
-    pub fn from_loader(wl: &WeightLoader, config: ArcFaceConfig) -> Result<Self> {
-        config.validate()?;
-        let inner = wl.pinned_group("arcface", |g| {
-            let conv1 = load_conv2d_f32(
-                g,
-                "conv1",
-                Conv2dConfig::new(3, config.stem_channels, (3, 3))
-                    .with_padding((1, 1))
-                    .with_bias(false),
-            )?;
-            let bn1 = BatchNorm2d::from_loader(g, "bn1", config.stem_channels)?;
-            let prelu1 = PReLU::from_loader(g, "prelu", config.stem_channels)?;
-
-            let mut stages = Vec::with_capacity(4);
-            let mut in_c = config.stem_channels;
-            for (stage_idx, (&out_c, &num_blocks)) in config
-                .stage_channels
-                .iter()
-                .zip(config.stage_blocks.iter())
-                .enumerate()
-            {
-                let stage_wl = g.pp(format!("layer{}", stage_idx + 1));
-                let mut blocks = Vec::with_capacity(num_blocks);
-                for blk_idx in 0..num_blocks {
-                    let stride = if blk_idx == 0 { 2 } else { 1 };
-                    let blk_in = if blk_idx == 0 { in_c } else { out_c };
-                    blocks.push(IrBasicBlock::from_loader(
-                        &stage_wl.pp(blk_idx.to_string()),
-                        blk_in,
-                        out_c,
-                        stride,
-                        config.use_se,
-                        config.se_reduction,
-                    )?);
-                }
-                in_c = out_c;
-                stages.push(blocks);
-            }
-
-            let final_side = config.final_spatial_size();
-            let flat_dim = in_c * final_side * final_side;
-            let bn2 = BatchNorm2d::from_loader(g, "bn2", in_c)?;
-            let fc = load_linear_f32(g, "fc", flat_dim, config.embedding_dim, true)?;
-            let features_bn = BatchNorm2d::from_loader(g, "features", config.embedding_dim)?;
-
-            Ok(Box::new(ArcFaceInner {
-                conv1,
-                bn1,
-                prelu1,
-                stages,
-                bn2,
-                fc,
-                features_bn,
-            }))
-        })?;
-        Ok(Self { config, inner })
+    /// Load a live TensorFS `cozytensors/1` ArcFace checkpoint onto `engine` (CPU or CUDA)
+    /// with zero backend `#[cfg]` gates or manual VRAM/graph plumbing.
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        key_prefix: &str,
+        config: ArcFaceConfig,
+    ) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        for (key, shape) in specs {
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, &key, shape)
+                .map_err(map_author_err)?;
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(CheckpointF32WeightSource::new(
+            checkpoint,
+            component,
+            key_prefix,
+        )?);
+        Self::from_source(engine, config, resolver, source, false)
     }
 
-    /// Execute the forward pass on an NCHW `[B, 3, input_size, input_size]` tensor in `[-1, 1]`,
-    /// returning L2-normalized `[B, embedding_dim]` FP32 embeddings.
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        if x.ndim() != 4 {
-            return Err(FaceSwapError::Geometry(format!(
-                "ArcFaceResNet expects 4D NCHW input, got {:?}",
-                x.shape()
-            )));
+    /// Construct a deterministic synthetic [`ArcFaceResNet`] on `engine` for fast offline tests.
+    pub fn synthetic(engine: Arc<Engine>, config: ArcFaceConfig, seed: u64) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        let mut weights = BTreeMap::new();
+        for (key, shape) in specs {
+            let bytes = deterministic_f32_bytes(&key, &shape, seed);
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, &key, shape)
+                .map_err(map_author_err)?;
+            weights.insert(key, bytes);
         }
-        let [b, c, h, w] = [x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?];
-        if c != 3 || h != self.config.input_size || w != self.config.input_size {
-            return Err(FaceSwapError::Geometry(format!(
-                "ArcFaceResNet expects [B, 3, {s}, {s}], got [{b}, {c}, {h}, {w}]",
-                s = self.config.input_size
-            )));
+        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(weights));
+        Self::from_source(engine, config, resolver, source, true)
+    }
+
+    /// Construct from an explicit [`MemoryWeightResolver`] and [`WeightByteSource`].
+    pub fn from_source(
+        engine: Arc<Engine>,
+        config: ArcFaceConfig,
+        resolver: MemoryWeightResolver,
+        source: Arc<dyn WeightByteSource>,
+        abs_var: bool,
+    ) -> Result<Self> {
+        config.validate()?;
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.bind_weight_source(Arc::clone(&source));
+        let budget = hardware_budget_for_engine(&engine, None);
+        let spec = RequestSpec::new(1, OperationId::new("face_swap", "arcface"), budget);
+        let host = LocalComputeHost::new(spec, backend);
+        Ok(Self {
+            config,
+            resolver,
+            source,
+            host: Arc::new(Mutex::new(host)),
+            abs_var,
+        })
+    }
+
+    /// Load all ArcFace eval-mode weights from a [`WeightLoader`] (supports manifest dry-runs,
+    /// synthetic loaders, host byte maps, and `.safetensors` loaders in `cozy-eval`).
+    pub fn from_loader(wl: &WeightLoader, config: ArcFaceConfig) -> Result<Self> {
+        let specs = config.weight_specs()?;
+        let mut resolver = MemoryWeightResolver::new();
+        let mut loaded_map = BTreeMap::new();
+        let mut any_real_host = false;
+
+        wl.pinned_group("arcface", |g| {
+            for (key, shape) in &specs {
+                let wt = g.tensor_dtype(key, shape.as_slice(), DType::F32)?;
+                if let Some(vals) = g.read_weight_f32(&wt) {
+                    any_real_host = true;
+                    let mut bytes = Vec::with_capacity(vals.len() * 4);
+                    for v in vals {
+                        bytes.extend_from_slice(&v.to_le_bytes());
+                    }
+                    loaded_map.insert(key.clone(), bytes);
+                }
+            }
+            Ok(())
+        })?;
+
+        let synth_seed = wl.synthetic_seed();
+        for (key, shape) in &specs {
+            resolver
+                .insert_f32(WeightSlot::DEFAULT, key, shape.clone())
+                .map_err(map_author_err)?;
+            if !loaded_map.contains_key(key)
+                && let Some(seed) = synth_seed
+            {
+                loaded_map.insert(key.clone(), deterministic_f32_bytes(key, shape, seed));
+            }
         }
 
-        let x_f32 = if x.dtype() == DType::F32 {
-            x.clone()
+        let engine = Engine::cpu(wl.target_arch());
+        let source: Arc<dyn WeightByteSource> = Arc::new(MapWeightSource::new(loaded_map));
+        Self::from_source(engine, config, resolver, source, !any_real_host)
+    }
+
+    /// Rebind this model onto `engine` (no-op clone if already bound to `engine`).
+    pub fn with_engine(&self, engine: Arc<Engine>) -> Self {
+        let same_engine = {
+            let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+            Arc::ptr_eq(guard.backend().engine(), &engine)
+        };
+        if same_engine {
+            return self.clone();
+        }
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.bind_weight_source(Arc::clone(&self.source));
+        let budget = hardware_budget_for_engine(&engine, None);
+        let spec = RequestSpec::new(1, OperationId::new("face_swap", "arcface"), budget);
+        let host = LocalComputeHost::new(spec, backend);
+        Self {
+            config: self.config.clone(),
+            resolver: self.resolver.clone(),
+            source: Arc::clone(&self.source),
+            host: Arc::new(Mutex::new(host)),
+            abs_var: self.abs_var,
+        }
+    }
+
+    /// Borrow the [`MemoryWeightResolver`] for direct graph recording/fingerprinting.
+    #[inline]
+    pub fn resolver(&self) -> &MemoryWeightResolver {
+        &self.resolver
+    }
+
+    /// Snapshot live backend residency / warm-cache telemetry.
+    pub fn backend_stats(&self) -> LiveBackendStats {
+        let guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        guard.backend().stats().clone()
+    }
+
+    /// Release ephemeral arena/staging buffers via `ExecBackend::drain_and_release_ephemeral`.
+    pub fn drain_ephemeral(&self) {
+        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        guard.backend_mut().drain_and_release_ephemeral();
+    }
+
+    /// Execute the forward pass on an NCHW `[batch, 3, input_size, input_size]` F32 slice in
+    /// `[-1, 1]`, returning L2-normalized `[batch * embedding_dim]` FP32 embeddings + telemetry.
+    pub fn forward_nchw(
+        &self,
+        nchw: &[f32],
+        batch: usize,
+        vram_cap: Option<u64>,
+    ) -> Result<(Vec<f32>, ComputeOutcome)> {
+        let s = self.config.input_size;
+        let expected = batch.saturating_mul(3 * s * s);
+        if batch == 0 || nchw.len() != expected {
+            return Err(FaceSwapError::Geometry(format!(
+                "ArcFaceResNet expects [{batch}, 3, {s}, {s}] ({expected} elems), got len {}",
+                nchw.len()
+            )));
+        }
+        let in_desc = TensorDesc::new(vec![batch, 3, s, s], DType::F32, Layout::Nchw);
+        let in_bytes = encode_f32_slice(nchw, DType::F32).map_err(map_author_err)?;
+        let cfg = &self.config;
+        let abs_var = self.abs_var;
+
+        let mut guard = self.host.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = if vram_cap.is_none() {
+            let mut req = Request::new(&mut *guard);
+            req.compute(
+                &[("image", in_desc)],
+                &[in_bytes],
+                &self.resolver,
+                |net, ins| arcface_forward(net, ins[0], cfg, abs_var),
+            )
+            .map_err(map_author_err)?
         } else {
-            nn::to_dtype(ctx, x, DType::F32)?
+            let graph = Net::record(&[("image", in_desc)], &self.resolver, |net, ins| {
+                arcface_forward(net, ins[0], cfg, abs_var)
+            })
+            .map_err(map_author_err)?;
+            let budget = hardware_budget_for_engine(guard.backend().engine(), vram_cap);
+            let ladder = compile_plan_for(&graph, guard.backend(), &budget)
+                .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
+            let mut map = BTreeMap::new();
+            map.insert(graph.inputs[0], in_bytes);
+            let (exec, step_down) =
+                OomStepDownRunner::run(&graph, &ladder, guard.backend_mut(), &map)
+                    .map_err(|e| FaceSwapError::Backend(e.to_string()))?;
+            ComputeOutcome {
+                exec,
+                step_down,
+                graph_fingerprint: graph.fingerprint,
+                cache_hit: false,
+            }
         };
 
-        let out = self.inner.with_pinned(ctx, |m| {
-            let mut h = m.conv1.forward(ctx, &x_f32)?;
-            h = m.bn1.forward(ctx, &h)?;
-            h = m.prelu1.forward(ctx, &h)?;
-            for stage in &m.stages {
-                for blk in stage {
-                    h = blk.forward(ctx, &h)?;
-                }
-            }
-            h = m.bn2.forward(ctx, &h)?;
-            let h_c = nn::contiguous(ctx, &h)?;
-            let flat_dim = h_c.numel() / b.max(1);
-            let flat = h_c.view([b, flat_dim])?;
-            let proj = m.fc.forward(ctx, &flat)?;
-            let proj_4d = nn::contiguous(ctx, &proj)?
-                .view([b, self.config.embedding_dim, 1, 1])?
-                .with_layout(Layout::Nchw);
-            let normed_4d = m.features_bn.forward(ctx, &proj_4d)?;
-            let normed_2d = nn::contiguous(ctx, &normed_4d)?.view([b, self.config.embedding_dim])?;
-            nn::l2_normalize_rows_f32(ctx, &normed_2d, L2_NORM_EPS)
-        })?;
-        Ok(out)
+        let out_bytes = outcome
+            .exec
+            .outputs
+            .values()
+            .next()
+            .ok_or_else(|| FaceSwapError::Backend("ArcFaceResNet graph returned no output".into()))?;
+        let vals = decode_f32_slice(out_bytes, DType::F32).map_err(map_author_err)?;
+        Ok((vals, outcome))
     }
 
-    /// Extract a unit-normalized host `Vec<f32>` embedding from an aligned RGB face crop using a
-    /// caller-owned [`StepCtx`].
-    pub fn embed_aligned_with_ctx(
+    /// Extract a unit-normalized host `Vec<f32>` embedding from an aligned RGB face crop.
+    pub fn embed_aligned(&self, aligned_crop: &RgbImage) -> Result<Vec<f32>> {
+        self.embed_aligned_with_vram_cap(aligned_crop, None)
+    }
+
+    /// Extract a unit-normalized host `Vec<f32>` embedding with an optional software VRAM cap.
+    pub fn embed_aligned_with_vram_cap(
         &self,
-        ctx: &StepCtx,
         aligned_crop: &RgbImage,
+        vram_cap: Option<u64>,
     ) -> Result<Vec<f32>> {
         let nchw = preprocess_arcface_112(aligned_crop, self.config.input_size)?;
-        let s = self.config.input_size;
-        let emb = ctx.scope(|sc| {
-            let input = sc
-                .from_host_f32(&nchw, [1, 3, s, s])?
-                .with_layout(Layout::Nchw);
-            let out = self.forward(sc, &input).map_err(|e| match e {
-                FaceSwapError::Strassen(se) => se,
-                other => strassen::Error::Config(other.to_string()),
-            })?;
-            sc.to_host_f32(&nn::contiguous(sc, &out)?)
-        })?;
+        let (emb, _) = self.forward_nchw(&nchw, 1, vram_cap)?;
         Ok(emb)
     }
 }
@@ -686,7 +963,7 @@ pub fn preprocess_arcface_112(image: &RgbImage, input_size: usize) -> Result<Vec
     }
 }
 
-/// Ready-to-use [`FaceEmbedder`] wrapping a loaded [`ArcFaceResNet`] model and a Strassen [`Engine`].
+/// Ready-to-use [`FaceEmbedder`] wrapping a loaded [`ArcFaceResNet`] model on a Strassen [`Engine`].
 ///
 /// Automatically aligns detected faces onto the canonical `112×112` ArcFace 5-point template
 /// before extracting unit-normalized 512-D embeddings — making it directly usable by both
@@ -694,23 +971,21 @@ pub fn preprocess_arcface_112(image: &RgbImage, input_size: usize) -> Result<Vec
 #[derive(Debug, Clone)]
 pub struct ArcFaceEmbedder {
     model: ArcFaceResNet,
-    engine: Arc<Engine>,
-    scratch_bytes: usize,
+    vram_cap: Option<u64>,
 }
 
 impl ArcFaceEmbedder {
-    /// Wrap an [`ArcFaceResNet`] and [`Engine`] with default scratch budget (`64 MiB`).
+    /// Wrap an [`ArcFaceResNet`] bound onto `engine`.
     pub fn new(model: ArcFaceResNet, engine: Arc<Engine>) -> Self {
         Self {
-            model,
-            engine,
-            scratch_bytes: DEFAULT_ARCFACE_SCRATCH_BYTES,
+            model: model.with_engine(engine),
+            vram_cap: None,
         }
     }
 
-    /// Override the scratch arena size used per [`FaceEmbedder::embed`] call.
-    pub fn with_scratch_bytes(mut self, scratch_bytes: usize) -> Self {
-        self.scratch_bytes = scratch_bytes;
+    /// Configure an optional software VRAM cap forwarded to `OomStepDownRunner`.
+    pub fn with_vram_cap(mut self, vram_cap: Option<u64>) -> Self {
+        self.vram_cap = vram_cap;
         self
     }
 
@@ -721,8 +996,8 @@ impl ArcFaceEmbedder {
 
     /// Extract a unit-normalized embedding directly from an already-aligned square face crop.
     pub fn embed_aligned(&self, aligned_crop: &RgbImage) -> Result<Vec<f32>> {
-        let ctx = StepCtx::with_engine(self.engine.clone(), self.scratch_bytes)?;
-        self.model.embed_aligned_with_ctx(&ctx, aligned_crop)
+        self.model
+            .embed_aligned_with_vram_cap(aligned_crop, self.vram_cap)
     }
 }
 
@@ -959,28 +1234,44 @@ impl MultiRefIdentity {
 
 #[cfg(test)]
 mod unit_tests {
-    use strassen::{QuantLane, SmArch};
+    use strassen::SmArch;
 
     use super::*;
 
     #[test]
     fn prelu_and_se_block_match_scalar_reference() {
         let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
-        let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 19);
-
         let (b, c, h, w) = (2usize, 4usize, 3usize, 3usize);
         let hw = h * w;
         let x_vals: Vec<f32> = (0..(b * c * hw))
             .map(|i| ((i as f32) * 0.41).sin() * 2.0)
             .collect();
-        let x_t = ctx.from_host_f32(&x_vals, [b, c, h, w]).unwrap().with_layout(Layout::Nchw);
+        let x_bytes = encode_f32_slice(&x_vals, DType::F32).unwrap();
+        let in_desc = TensorDesc::new(vec![b, c, h, w], DType::F32, Layout::Nchw);
 
-        let prelu = PReLU::from_loader(&wl, "prelu_test", c).unwrap();
-        let wv = ctx.to_host_f32(prelu.weight.as_tensor()).unwrap();
-        let out = ctx.to_host_f32(&prelu.forward(&ctx, &x_t).unwrap()).unwrap();
+        // 1. PReLU parity
+        let prelu_w = vec![0.15_f32, 0.25, -0.1, 0.4];
+        let mut resolver = MemoryWeightResolver::new();
+        resolver.insert_f32("model", "prelu_test.weight", vec![c]).unwrap();
+        let mut backend = LiveExecBackend::new(Arc::clone(&engine));
+        backend.insert_weight_f32("model", "prelu_test.weight", &prelu_w);
+        let budget = hardware_budget_for_engine(&engine, None);
+        let mut host = LocalComputeHost::new(
+            RequestSpec::new(1, OperationId::new("face_swap", "prelu_test"), budget),
+            backend,
+        );
+        let mut req = Request::new(&mut host);
+        let res = req
+            .compute(
+                &[("x", in_desc.clone())],
+                &[x_bytes.clone()],
+                &resolver,
+                |net, ins| prelu_forward(net, "prelu_test", ins[0]),
+            )
+            .unwrap();
+        let out = decode_f32_slice(res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
         for bi in 0..b {
-            for (ci, &slope) in wv.iter().enumerate().take(c) {
+            for (ci, &slope) in prelu_w.iter().enumerate() {
                 let base = (bi * c + ci) * hw;
                 for i in 0..hw {
                     let v = x_vals[base + i];
@@ -994,20 +1285,60 @@ mod unit_tests {
             }
         }
 
-        let se = SeBlock::from_loader(&wl, "se_test", c, 2).unwrap();
-        let se_out = ctx.to_host_f32(&se.forward(&ctx, &x_t).unwrap()).unwrap();
-        let pooled = nn::adaptive_avg_pool2d_1x1(&ctx, &x_t).unwrap();
-        let h1 = nn::unary(&ctx, &se.fc1.forward(&ctx, &pooled).unwrap(), nn::UnaryOp::Relu).unwrap();
-        let gate = nn::unary(&ctx, &se.fc2.forward(&ctx, &h1).unwrap(), nn::UnaryOp::Sigmoid).unwrap();
-        let gv = ctx.to_host_f32(&gate).unwrap();
+        // 2. SeBlock parity
+        let mid = 2usize;
+        let fc1_w: Vec<f32> = (0..(mid * c)).map(|i| (i as f32) * 0.1 - 0.3).collect();
+        let fc1_b = vec![0.05_f32, -0.1];
+        let fc2_w: Vec<f32> = (0..(c * mid)).map(|i| (i as f32) * 0.08 - 0.2).collect();
+        let fc2_b = vec![0.1_f32, -0.05, 0.2, 0.0];
+        let mut se_res = MemoryWeightResolver::new();
+        se_res.insert_f32("model", "se_test.fc1.weight", vec![mid, c, 1, 1]).unwrap();
+        se_res.insert_f32("model", "se_test.fc1.bias", vec![mid]).unwrap();
+        se_res.insert_f32("model", "se_test.fc2.weight", vec![c, mid, 1, 1]).unwrap();
+        se_res.insert_f32("model", "se_test.fc2.bias", vec![c]).unwrap();
+        let mut se_be = LiveExecBackend::new(engine);
+        se_be.insert_weight_f32("model", "se_test.fc1.weight", &fc1_w);
+        se_be.insert_weight_f32("model", "se_test.fc1.bias", &fc1_b);
+        se_be.insert_weight_f32("model", "se_test.fc2.weight", &fc2_w);
+        se_be.insert_weight_f32("model", "se_test.fc2.bias", &fc2_b);
+        let mut se_host = LocalComputeHost::new(
+            RequestSpec::new(2, OperationId::new("face_swap", "se_test"), budget),
+            se_be,
+        );
+        let mut se_req = Request::new(&mut se_host);
+        let se_out_res = se_req
+            .compute(&[("x", in_desc)], &[x_bytes], &se_res, |net, ins| {
+                se_block_forward(&net.sub("se_test"), ins[0], c, 2)
+            })
+            .unwrap();
+        let se_out =
+            decode_f32_slice(se_out_res.exec.outputs.values().next().unwrap(), DType::F32).unwrap();
+
         for bi in 0..b {
+            let mut pooled = vec![0.0_f32; c];
             for ci in 0..c {
-                let s = gv[bi * c + ci];
+                let base = (bi * c + ci) * hw;
+                pooled[ci] = x_vals[base..base + hw].iter().sum::<f32>() / (hw as f32);
+            }
+            let mut h1 = vec![0.0_f32; mid];
+            for m in 0..mid {
+                let mut acc = fc1_b[m];
+                for ci in 0..c {
+                    acc += pooled[ci] * fc1_w[m * c + ci];
+                }
+                h1[m] = acc.max(0.0);
+            }
+            for ci in 0..c {
+                let mut acc = fc2_b[ci];
+                for m in 0..mid {
+                    acc += h1[m] * fc2_w[ci * mid + m];
+                }
+                let gate = 1.0 / (1.0 + (-acc).exp());
                 let base = (bi * c + ci) * hw;
                 for i in 0..hw {
-                    let expected = x_vals[base + i] * s;
+                    let expected = x_vals[base + i] * gate;
                     assert!(
-                        (se_out[base + i] - expected).abs() <= 1e-6,
+                        (se_out[base + i] - expected).abs() <= 1e-5,
                         "SeBlock mismatch at ({bi},{ci},{i}): got {} vs {expected}",
                         se_out[base + i]
                     );

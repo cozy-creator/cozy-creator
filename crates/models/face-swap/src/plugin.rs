@@ -26,41 +26,37 @@ use cozy_plugin_spec::{
 use face_detailer::{
     CompositeConfig, DetailerConfig, DetectedFace, FaceDetailerPipeline, FaceDetector,
     FaceEmbedder, FaceRefineRequest, FaceRefiner, FeatheredMask, HistogramGeometryEmbedder,
-    ReferenceAugmentConfig, ReferenceAugmentOutput, ReferenceCropConfig, YuNetConfig,
+    ReferenceAugmentConfig, ReferenceAugmentOutput, ReferenceCropConfig, YuNet, YuNetConfig,
     YuNetDetector, augment_references_with_face_crops, color_match_tile,
     infer_yunet_config_from_component, looks_like_yunet_component,
 };
-#[allow(unused_imports)]
-use face_detailer::YuNet;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[cfg(feature = "cuda")]
 use strassen::adapter::QuantPolicy;
+use strassen::author::{decode_f32_slice, encode_f32_slice};
 use strassen::engine::Engine;
+use strassen::tensor::DType;
+use strassen::weights::WeightLoader;
 use strassen_media::image::decode_image_file_rgb;
 use strassen_media::{RgbImage, RoundingMode, resize_bilinear_rgb8};
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, NormalizedModelPlugin, PrepareMeta, PreparedInvocation,
     Result, RunCtx, WeightSlots, emit_rgb8_image,
 };
-use tensorfs::format::Component;
+use tensorfs::format::{Component, Dtype as CozyDtype};
 use tensorfs::store::Checkpoint;
 
 use crate::align::{
     AlignTemplate, SimilarityTransform, estimate_similarity_transform, landmarks_f32_to_f64,
     warp_affine_rgb_onto_base,
 };
-use crate::embedder::{ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder};
-#[allow(unused_imports)]
-use crate::embedder::ArcFaceResNet;
+use crate::embedder::{ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet};
 use crate::occluder::FaceOccluder;
 use crate::pipeline::{FaceSwapConfig, FaceSwapPipeline, SourceIdentity, VideoFrameSwapOutput};
 use crate::swapper::{
-    AdaInLatentSwapper, AdaInSwapperConfig, AlignedDiffusionRefiner,
+    AdaInLatentSwapper, AdaInSwapperConfig, AdaInSwapperNet, AlignedDiffusionRefiner,
     DiffusionFaceSwapBackend, FaceSwapBackend,
 };
-#[allow(unused_imports)]
-use crate::swapper::AdaInSwapperNet;
 use crate::FaceSwapError;
 
 /// Default blend strength for Phase 1 (`refine` / `refine_faces`).
@@ -331,12 +327,53 @@ pub struct BoundFaceComponent<C> {
     pub key_prefix: String,
 }
 
-#[cfg(feature = "cuda")]
 impl<C> BoundFaceComponent<C> {
-    fn loader(&self, engine: &Arc<Engine>) -> Result<strassen::weights::WeightLoader> {
-        Ok(strassen_model::open_component_loader(
-            engine, &self.checkpoint, &self.component_name, QuantPolicy::force_bf16(),
-        )?.pp(&self.key_prefix))
+    fn open_yunet_loader(&self, engine: &Arc<Engine>) -> Result<WeightLoader> {
+        if engine.is_cuda() {
+            return Ok(strassen_model::open_component_loader(
+                engine,
+                &self.checkpoint,
+                &self.component_name,
+                QuantPolicy::force_bf16(),
+            )?
+            .pp(&self.key_prefix));
+        }
+        let comp = self
+            .checkpoint
+            .header()
+            .component(&self.component_name)
+            .ok_or_else(|| {
+                ModelError::Weights(format!(
+                    "missing checkpoint component `{}`",
+                    self.component_name
+                ))
+            })?;
+        let mut map = BTreeMap::new();
+        for t in &comp.tensors {
+            let raw = self
+                .checkpoint
+                .read(&self.component_name, &t.key)
+                .map_err(|e| ModelError::Weights(format!("read {}: {e}", t.key)))?;
+            let bytes = match t.dtype {
+                CozyDtype::F32 => raw,
+                CozyDtype::BF16 => {
+                    let vals = decode_f32_slice(&raw, DType::Bf16)
+                        .map_err(|e| ModelError::Weights(e.to_string()))?;
+                    encode_f32_slice(&vals, DType::F32)
+                        .map_err(|e| ModelError::Weights(e.to_string()))?
+                }
+                CozyDtype::F16 => {
+                    let vals = decode_f32_slice(&raw, DType::Fp16)
+                        .map_err(|e| ModelError::Weights(e.to_string()))?;
+                    encode_f32_slice(&vals, DType::F32)
+                        .map_err(|e| ModelError::Weights(e.to_string()))?
+                }
+                _ => continue,
+            };
+            map.insert(t.key.clone(), bytes);
+        }
+        Ok(WeightLoader::from_host_bytes_map_on_engine(Arc::clone(engine), map, 0)
+            .pp(&self.key_prefix))
     }
 }
 
@@ -1125,7 +1162,13 @@ impl ModelSession for FaceIdentitySession {
     }
 
     fn release_scratch(&mut self) {
-        self.engine.release_ephemeral_buffers();
+        let _ = self.engine.sync_compute();
+        if let Some(ref embedder) = self.models.embedder {
+            embedder.model().drain_ephemeral();
+        }
+        if let Some(ref swapper) = self.models.swapper {
+            swapper.model().drain_ephemeral();
+        }
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -1327,58 +1370,57 @@ impl ModelPlugin for FaceIdentityPlugin {
             weights.checkpoints(),
         );
 
-        #[cfg(feature = "cuda")]
-        {
-            let Some(det_slot) = bindings.face_detector.as_ref() else {
-                return Err(ModelError::Weights(
-                    "Face identity preservation requires face detector model weights to be loaded."
-                        .into(),
-                ));
-            };
-            let det_loader = det_slot.loader(&engine)?;
-            let yunet = YuNet::from_loader(&det_loader, det_slot.config.clone())
-                .map_err(|e| ModelError::Weights(format!("Failed to load face detector weights: {e}")))?;
-            let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
-
-            let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
-                let emb_loader = emb_slot.loader(&engine)?;
-                let net = ArcFaceResNet::from_loader(&emb_loader, emb_slot.config.clone())
-                    .map_err(|e| {
-                        ModelError::Weights(format!("Failed to load face embedder weights: {e}"))
-                    })?;
-                Some(ArcFaceEmbedder::new(net, Arc::clone(&engine)))
-            } else {
-                None
-            };
-
-            let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
-                let swp_loader = swp_slot.loader(&engine)?;
-                let net = AdaInSwapperNet::from_loader(&swp_loader, swp_slot.config.clone())
-                    .map_err(|e| {
-                        ModelError::Weights(format!("Failed to load face swapper weights: {e}"))
-                    })?;
-                Some(AdaInLatentSwapper::new(net, Arc::clone(&engine)))
-            } else {
-                None
-            };
-
-            Ok(Box::new(FaceIdentitySession::new(
-                engine,
-                LoadedFaceIdentityModels {
-                    detector,
-                    embedder,
-                    swapper,
-                },
-            )))
-        }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (engine, bindings);
-            Err(ModelError::Execution(
-                "FaceIdentity live checkpoint loading requires a CUDA build (`--features cuda`)"
+        let Some(det_slot) = bindings.face_detector.as_ref() else {
+            return Err(ModelError::Weights(
+                "Face identity preservation requires face detector model weights to be loaded."
                     .into(),
-            ))
-        }
+            ));
+        };
+        let det_loader = det_slot.open_yunet_loader(&engine)?;
+        let yunet = YuNet::from_loader(&det_loader, det_slot.config.clone())
+            .map_err(|e| ModelError::Weights(format!("Failed to load face detector weights: {e}")))?;
+        let detector = YuNetDetector::new(yunet, Arc::clone(&engine));
+
+        let embedder = if let Some(emb_slot) = bindings.face_embedder.as_ref() {
+            let net = ArcFaceResNet::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(&emb_slot.checkpoint),
+                &emb_slot.component_name,
+                &emb_slot.key_prefix,
+                emb_slot.config.clone(),
+            )
+            .map_err(|e| {
+                ModelError::Weights(format!("Failed to load face embedder weights: {e}"))
+            })?;
+            Some(ArcFaceEmbedder::new(net, Arc::clone(&engine)))
+        } else {
+            None
+        };
+
+        let swapper = if let Some(swp_slot) = bindings.face_swapper.as_ref() {
+            let net = AdaInSwapperNet::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(&swp_slot.checkpoint),
+                &swp_slot.component_name,
+                &swp_slot.key_prefix,
+                swp_slot.config.clone(),
+            )
+            .map_err(|e| {
+                ModelError::Weights(format!("Failed to load face swapper weights: {e}"))
+            })?;
+            Some(AdaInLatentSwapper::new(net, Arc::clone(&engine)))
+        } else {
+            None
+        };
+
+        Ok(Box::new(FaceIdentitySession::new(
+            engine,
+            LoadedFaceIdentityModels {
+                detector,
+                embedder,
+                swapper,
+            },
+        )))
     }
 
     fn prepare(

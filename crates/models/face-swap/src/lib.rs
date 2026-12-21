@@ -59,8 +59,8 @@ pub use align::{
     paste_back_warped_face, warp_affine_rgb_bilinear, warp_face_align,
 };
 pub use embedder::{
-    ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, IrBasicBlock,
-    MultiRefConfig, MultiRefIdentity, PReLU, SeBlock, preprocess_arcface_112,
+    ARCFACE_COMPONENT_NAME, ArcFaceConfig, ArcFaceEmbedder, ArcFaceResNet, MultiRefConfig,
+    MultiRefIdentity, arcface_forward, prelu_forward, preprocess_arcface_112, se_block_forward,
 };
 pub use occluder::{
     FaceOccluder, OccluderMaskConfig, build_landmark_hull_mask, combine_hull_and_occluder_mask,
@@ -82,8 +82,9 @@ pub use plugin::{
     run_face_refine_pass,
 };
 pub use swapper::{
-    AdaInLatentSwapper, AdaInResBlock, AdaInSwapperConfig, AdaInSwapperNet,
-    AlignedDiffusionRefiner, DiffusionFaceSwapBackend, FaceSwapBackend, FnAlignedDiffusionRefiner,
+    AdaInLatentSwapper, AdaInSwapperConfig, AdaInSwapperNet, AlignedDiffusionRefiner,
+    DiffusionFaceSwapBackend, FaceSwapBackend, FnAlignedDiffusionRefiner, adain_2d_nchw,
+    adain_swapper_forward, tanh_nchw,
 };
 pub use temporal::{
     FaceTrack, TemporalFaceTracker, TemporalTrackerConfig, TrackedDetection,

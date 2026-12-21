@@ -1,16 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
+use strassen::author::{decode_f32_slice, encode_f32_slice};
 use strassen::engine::Engine;
+use strassen::exec::{
+    CudaExecBackend, ExecBackend, HardwareBudget, LiveBackendConfig, OomStepDownRunner,
+    ResidencyMode, WeightByteSource, compile_plan_ladder,
+};
 use strassen::noise::Noise;
-use strassen::{QuantLane, SmArch};
-use strassen::DitArchitecture;
 use strassen::tokenizer::Tokenizer;
-use strassen::ctx::StepCtx;
-use strassen::weights::WeightLoader;
+use strassen::{DType, DitArchitecture, SmArch};
 use strassen_media::image::RgbImage;
+use strassen_model::{ErasedModelPlugin, LocalRunHarness, ModelError};
 use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfsTensor};
 
 use crate::config::{
@@ -25,12 +29,16 @@ use crate::layout::{
     PlacedReference, build_interleaved_mrope_cos_sin, build_sequence, canvas_box,
     chw_to_patch_rows, condition_image, patch_rows_to_chw, prepare_layout, reference_size,
 };
-use crate::model::HiDreamO1Weights;
-use crate::pipeline::{HiDreamO1GenerateParams, HiDreamO1Pipeline};
+use crate::model::{record_denoise_graph, sinusoidal_timestep_bf16};
+use crate::pipeline::{HiDreamO1GenerateParams, HiDreamO1Pipeline, HiDreamO1WeightStore};
+use crate::plugin::{HiDreamO1Plugin, HiDreamO1Session};
 use crate::sampling::{
     DEV_TIMESTEPS, DevEulerSampler, FlashSampler, UniPCSampler, noise_stream, unipc_schedule,
 };
-use crate::vision::{fast_pos_embed_interpolate, preprocess_condition_images};
+use crate::vision::{
+    build_vision_2d_rope_cos_sin, fast_pos_embed_interpolate, preprocess_condition_images,
+    record_vision_graph,
+};
 
 /// Minimal Qwen3-VL-compatible ByteLevel BPE `Tokenizer` with all HiDream-O1 special tokens
 /// and small vocabulary (`<= 128`) matching `HiDreamO1Config::tiny_for_tests()`.
@@ -119,7 +127,10 @@ fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
             .iter()
             .map(|v| v.as_u64().expect("u64 dim"))
             .collect();
-        assert!(family_map.insert(k.clone(), sh).is_none(), "duplicate family key {k}");
+        assert!(
+            family_map.insert(k.clone(), sh).is_none(),
+            "duplicate family key {k}"
+        );
     }
     assert!(
         family_map.contains_key(HIDREAM_O1_UNUSED_LM_HEAD_KEY),
@@ -137,7 +148,9 @@ fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
     let mut quantizable_count = 0usize;
     for exp in &expected {
         assert!(
-            manifest_map.insert(exp.key.clone(), exp.shape.clone()).is_none(),
+            manifest_map
+                .insert(exp.key.clone(), exp.shape.clone())
+                .is_none(),
             "duplicate manifest key {}",
             exp.key
         );
@@ -169,7 +182,10 @@ fn manifest_matches_tensorfs_family_758_keys_and_skips_lm_head() {
         .keys()
         .filter(|k| !family_map.contains_key(*k))
         .collect();
-    assert!(extra.is_empty(), "unexpected extra manifest keys: {extra:?}");
+    assert!(
+        extra.is_empty(),
+        "unexpected extra manifest keys: {extra:?}"
+    );
 
     // Group structure: embed_tokens (1) + visual (351) + denoise_heads (10) + 36 layers (396).
     let groups = model.block_groups();
@@ -276,7 +292,10 @@ fn samplers_unipc_flash_and_dev_euler_behave_accurately() {
         ze = euler.step(i, &flow, &ze).unwrap();
     }
     for (got, want) in ze.iter().zip(x0_true.iter()) {
-        assert!((got - want).abs() < 1e-4, "DevEuler mismatch: got {got}, want {want}");
+        assert!(
+            (got - want).abs() < 1e-4,
+            "DevEuler mismatch: got {got}, want {want}"
+        );
     }
 
     // 3. Flash sampler reproducibility & final step (`following == 0.0 -> denoised == x0`).
@@ -376,13 +395,31 @@ fn layout_sizing_boxes_and_mrope_index_match_upstream() {
     assert_eq!(seq_t2i.prefix_len, seq_t2i.ids.len() - 1);
     assert_eq!(seq_t2i.total_len(), seq_t2i.prefix_len + 1 + 4);
     // Target patches start at FIX_POINT = 4096.
-    assert_eq!(seq_t2i.positions[0][seq_t2i.prefix_len + 1], HIDREAM_O1_FIX_POINT as i64);
-    assert_eq!(seq_t2i.positions[1][seq_t2i.prefix_len + 1], HIDREAM_O1_FIX_POINT as i64);
-    assert_eq!(seq_t2i.positions[2][seq_t2i.prefix_len + 1], HIDREAM_O1_FIX_POINT as i64);
+    assert_eq!(
+        seq_t2i.positions[0][seq_t2i.prefix_len + 1],
+        HIDREAM_O1_FIX_POINT as i64
+    );
+    assert_eq!(
+        seq_t2i.positions[1][seq_t2i.prefix_len + 1],
+        HIDREAM_O1_FIX_POINT as i64
+    );
+    assert_eq!(
+        seq_t2i.positions[2][seq_t2i.prefix_len + 1],
+        HIDREAM_O1_FIX_POINT as i64
+    );
     // Patch (1, 1) has t=4096, h=4097, w=4097.
-    assert_eq!(seq_t2i.positions[0][seq_t2i.prefix_len + 4], HIDREAM_O1_FIX_POINT as i64);
-    assert_eq!(seq_t2i.positions[1][seq_t2i.prefix_len + 4], HIDREAM_O1_FIX_POINT as i64 + 1);
-    assert_eq!(seq_t2i.positions[2][seq_t2i.prefix_len + 4], HIDREAM_O1_FIX_POINT as i64 + 1);
+    assert_eq!(
+        seq_t2i.positions[0][seq_t2i.prefix_len + 4],
+        HIDREAM_O1_FIX_POINT as i64
+    );
+    assert_eq!(
+        seq_t2i.positions[1][seq_t2i.prefix_len + 4],
+        HIDREAM_O1_FIX_POINT as i64 + 1
+    );
+    assert_eq!(
+        seq_t2i.positions[2][seq_t2i.prefix_len + 4],
+        HIDREAM_O1_FIX_POINT as i64 + 1
+    );
 
     // With 1 reference (condition merged grid 2x2 = 4 tokens, ref patch grid 2x2 = 4 tokens):
     let seq_i2i = build_sequence(&tok, "edit dog", &[(1, 2, 2)], &[(2, 2)], 2, 2).unwrap();
@@ -390,8 +427,14 @@ fn layout_sizing_boxes_and_mrope_index_match_upstream() {
     assert_eq!(seq_i2i.image_pad_runs[0].1, 4);
     assert_eq!(seq_i2i.total_len(), seq_i2i.prefix_len + 1 + 4 + 4);
     // Target still starts at FIX_POINT = 4096; ref starts at 4098 (max(target) + 1).
-    assert_eq!(seq_i2i.positions[0][seq_i2i.prefix_len + 1], HIDREAM_O1_FIX_POINT as i64);
-    assert_eq!(seq_i2i.positions[0][seq_i2i.prefix_len + 5], HIDREAM_O1_FIX_POINT as i64 + 2);
+    assert_eq!(
+        seq_i2i.positions[0][seq_i2i.prefix_len + 1],
+        HIDREAM_O1_FIX_POINT as i64
+    );
+    assert_eq!(
+        seq_i2i.positions[0][seq_i2i.prefix_len + 5],
+        HIDREAM_O1_FIX_POINT as i64 + 2
+    );
 
     // Interleaved M-RoPE table dimensions
     let tiny = HiDreamO1Config::tiny_for_tests();
@@ -405,11 +448,9 @@ fn layout_sizing_boxes_and_mrope_index_match_upstream() {
 fn vision_tower_and_deepstack_forward_cpu() {
     let cfg = HiDreamO1Config::tiny_for_tests();
     let engine = Engine::cpu(SmArch::Sm90);
-    let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 7);
-    let weights = HiDreamO1Weights::load(&cfg, &loader).unwrap();
-    let vis_mod = weights.visual.as_ref().expect("visual loaded");
+    let store = Arc::new(HiDreamO1WeightStore::synthetic(&cfg, 7, true).unwrap());
 
-    // Two condition images: 16x16 (grid 4x4, merged 2x2=4) and 8x16 (grid 2x4, merged 1x2=2)
+    // Two condition images: 16x16 (grid 4x4, merged 2x2=4) and 16x8 (grid 2x4, merged 1x2=2)
     let img1 = synthetic_rgb(16, 16, 1);
     let img2 = synthetic_rgb(16, 8, 2);
     let vi = preprocess_condition_images(&[img1, img2], &cfg.vision).unwrap();
@@ -421,25 +462,66 @@ fn vision_tower_and_deepstack_forward_cpu() {
     let table: Vec<f32> = (0..16 * cfg.vision.hidden_size)
         .map(|i| (i as f32) * 0.001)
         .collect();
-    let interp = fast_pos_embed_interpolate(&table, 4, cfg.vision.hidden_size, 2, &vi.grid_thw)
-        .unwrap();
+    let interp =
+        fast_pos_embed_interpolate(&table, 4, cfg.vision.hidden_size, 2, &vi.grid_thw).unwrap();
     assert_eq!(interp.len(), vi.total_patches * cfg.vision.hidden_size);
     assert!(interp.iter().all(|v| v.is_finite()));
 
-    let ctx = StepCtx::with_engine(engine, 16 * 1024 * 1024).unwrap();
-    let out = vis_mod
-        .with_pinned(&ctx, |v| v.forward(&ctx, &vi))
-        .expect("vision forward");
-    assert_eq!(out.pooler_output.shape(), &[6, cfg.text.hidden_size]);
+    // Execute recorded `strassen::author::Net` vision graph on `CudaExecBackend` (CPU ref).
+    let vis_graph =
+        record_vision_graph(&cfg.vision, &vi.grid_thw, DType::Bf16, store.as_ref()).unwrap();
+    let mut backend = CudaExecBackend::new(engine);
+    let weight_src: Arc<dyn WeightByteSource> = store.clone();
+    backend.bind_weight_source(weight_src);
+
+    let budget = HardwareBudget {
+        usable_vram_bytes: 512 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
+    let ladder = compile_plan_ladder(&vis_graph, backend.target(), &budget).unwrap();
+    let pos_table = store.load_pos_embed_f32().unwrap();
+    let pos_interp = fast_pos_embed_interpolate(
+        &pos_table,
+        cfg.vision.num_grid_per_side(),
+        cfg.vision.hidden_size,
+        cfg.vision.spatial_merge_size,
+        &vi.grid_thw,
+    )
+    .unwrap();
+    let (cos_f32, sin_f32) = build_vision_2d_rope_cos_sin(&cfg.vision, &vi.grid_thw);
+    let ins = BTreeMap::from([
+        (
+            vis_graph.inputs[0],
+            encode_f32_slice(&vi.pixel_values, DType::Bf16).unwrap(),
+        ),
+        (
+            vis_graph.inputs[1],
+            encode_f32_slice(&pos_interp, DType::Bf16).unwrap(),
+        ),
+        (
+            vis_graph.inputs[2],
+            encode_f32_slice(&cos_f32, DType::F32).unwrap(),
+        ),
+        (
+            vis_graph.inputs[3],
+            encode_f32_slice(&sin_f32, DType::F32).unwrap(),
+        ),
+    ]);
+    let (out, _rec) = OomStepDownRunner::run(&vis_graph, &ladder, &mut backend, &ins).unwrap();
+    assert_eq!(out.allocations_during_run, 0);
     assert_eq!(
-        out.deepstack_features.len(),
-        cfg.vision.deepstack_visual_indexes.len()
+        vis_graph.outputs.len(),
+        1 + cfg.vision.deepstack_visual_indexes.len()
     );
-    let pool_f32 = ctx.to_host_f32(&out.pooler_output).unwrap();
+    let pool_f32 = decode_f32_slice(&out.outputs[&vis_graph.outputs[0]], DType::Bf16).unwrap();
+    assert_eq!(pool_f32.len(), 6 * cfg.text.hidden_size);
     assert!(pool_f32.iter().all(|v| v.is_finite()));
-    for ds in &out.deepstack_features {
-        assert_eq!(ds.shape(), &[6, cfg.text.hidden_size]);
-        let ds_f32 = ctx.to_host_f32(ds).unwrap();
+    for out_id in &vis_graph.outputs[1..] {
+        let ds_f32 = decode_f32_slice(&out.outputs[out_id], DType::Bf16).unwrap();
+        assert_eq!(ds_f32.len(), 6 * cfg.text.hidden_size);
         assert!(ds_f32.iter().all(|v| v.is_finite()));
     }
 }
@@ -452,9 +534,14 @@ fn tiny_synthetic_end_to_end_t2i_edit_and_layout_boxes_cpu() {
 
     // 1. T2I Full (UniPC + CFG + guidance_interval) WITHOUT vision tower loaded!
     {
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 11);
-        let weights = HiDreamO1Weights::load_without_vision(&cfg, &loader).unwrap();
-        let mut pipe = HiDreamO1Pipeline::new(Arc::clone(&engine), weights, Arc::clone(&tok), false);
+        let mut pipe = HiDreamO1Pipeline::synthetic_without_vision(
+            Arc::clone(&engine),
+            cfg.clone(),
+            Arc::clone(&tok),
+            11,
+            false,
+        )
+        .unwrap();
         assert!(!pipe.has_vision_loaded());
 
         let mut params = HiDreamO1GenerateParams::full("red cat", 42);
@@ -474,16 +561,22 @@ fn tiny_synthetic_end_to_end_t2i_edit_and_layout_boxes_cpu() {
         assert_eq!(seen_steps, vec![(1, 3), (2, 3), (3, 3)]);
         assert_eq!(out.image.data.len(), 16 * 16 * 3);
         assert!(out.png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        // Step 1+ reuses compiled plan ladders from cache!
+        assert!(pipe.last_plan_cache_hits() >= 2);
     }
 
-    // 2. Full synthetic pipeline with vision tower: 1-ref edit (Dev Euler) + multi-ref layout boxes (Full UniPC shift=1)
-    let mut pipe =
-        HiDreamO1Pipeline::synthetic(Arc::clone(&engine), cfg.clone(), Arc::clone(&tok), QuantLane::Bf16, 19, false)
-            .unwrap();
+    // 2. Full synthetic pipeline with vision tower: 1-ref edit + multi-ref layout boxes.
+    let mut pipe = HiDreamO1Pipeline::synthetic(
+        Arc::clone(&engine),
+        cfg.clone(),
+        Arc::clone(&tok),
+        19,
+        false,
+    )
+    .unwrap();
     assert!(pipe.has_vision_loaded());
 
-    // 2a. 1-ref edit on Dev (Euler sampler, exercises vision tower + DeepStack injection).
-    // Verify condition_image helper on small step first.
+    // 2a. 1-ref edit (exercises vision tower + DeepStack injection).
     let cond_test = condition_image(&synthetic_rgb(16, 16, 5), 1, 8).unwrap();
     assert_eq!(cond_test.width % 8, 0);
     assert_eq!(cond_test.height % 8, 0);
@@ -532,15 +625,153 @@ fn tiny_synthetic_end_to_end_t2i_edit_and_layout_boxes_cpu() {
     assert!(out_cancel.cancelled);
     assert_eq!(out_cancel.steps_executed, 0);
 
-    // 3. CFG branch StepGraphs carry distinct `slot_namespace` values (prevents CUDA slot collision).
-    let cfg_graphs = crate::pipeline::make_branch_step_graphs(true, 2);
-    assert_eq!(cfg_graphs.len(), 2);
-    assert_eq!(cfg_graphs[0].slot_namespace(), 0);
-    assert_eq!(cfg_graphs[1].slot_namespace(), 1);
-    assert_ne!(cfg_graphs[0].slot_namespace(), cfg_graphs[1].slot_namespace());
+    // 3. Structural OpGraph fingerprints distinguish different branch/geometry shapes
+    //    (replaces legacy `StepGraph::slot_namespace` test after deleting `StepGraph`).
+    let g_cond = record_denoise_graph(&cfg, 10, 4, 0, DType::Bf16, pipe.weight_store().as_ref())
+        .unwrap();
+    let g_uncond =
+        record_denoise_graph(&cfg, 6, 4, 0, DType::Bf16, pipe.weight_store().as_ref()).unwrap();
+    assert_ne!(g_cond.fingerprint, g_uncond.fingerprint);
 
-    // Suppress unused BTreeSet warning if not used elsewhere
     let _: BTreeSet<usize> = BTreeSet::new();
+}
+
+#[test]
+fn hidream_author_warm_cache_oom_stepdown_and_plugin_cancellation() {
+    let cfg = HiDreamO1Config::tiny_for_tests();
+    let tok = Arc::new(tiny_qwen3_vl_tokenizer());
+    let engine = Engine::cpu(SmArch::Sm90);
+
+    // 1. Warm plan-cache reuse & 0 B warm pinned weight movement across repeat invocations.
+    let mut pipe = HiDreamO1Pipeline::synthetic_without_vision(
+        Arc::clone(&engine),
+        cfg.clone(),
+        Arc::clone(&tok),
+        31,
+        false,
+    )
+    .unwrap();
+    let mut params = HiDreamO1GenerateParams::full("red cat", 77);
+    params.explicit_size = Some((16, 16));
+    params.steps = Some(2);
+    params.guidance = Some(1.0);
+
+    let run1 = pipe.generate(&params, |_, _| {}, || false).unwrap();
+    let pinned_after_run1 = pipe.backend_stats().pinned_bytes_uploaded_total;
+    assert!(pinned_after_run1 > 0);
+    assert_eq!(pipe.backend_stats().pinned_bytes_uploaded_last_run, 0);
+
+    let run2 = pipe.generate(&params, |_, _| {}, || false).unwrap();
+    assert_eq!(run1.image.data, run2.image.data);
+    assert_eq!(
+        pipe.backend_stats().pinned_bytes_uploaded_total,
+        pinned_after_run1,
+        "warm repeat run must move 0 B of pinned weights"
+    );
+    assert_eq!(pipe.backend_stats().pinned_bytes_uploaded_last_run, 0);
+    // Warm repeat hits content-addressed prefix cache (skipping prefix pass) and reuses the
+    // compiled denoise plan ladder on both steps.
+    assert_eq!(pipe.last_plan_cache_hits(), 2);
+
+    // 2. OOM step-down parity: force tier 0 (`FullResident`) OOM via `oom_limit_bytes` and
+    //    verify `OomStepDownRunner` steps down to a lower-VRAM tier with bit-identical `x0`!
+    let store = Arc::new(HiDreamO1WeightStore::synthetic(&cfg, 41, false).unwrap());
+    let prefix_len = 4usize;
+    let n_target = 4usize;
+    let graph = record_denoise_graph(&cfg, prefix_len, n_target, 0, DType::Bf16, store.as_ref())
+        .unwrap();
+    let open_budget = HardwareBudget {
+        usable_vram_bytes: 512 * 1024 * 1024,
+        vram_cap_bytes: None,
+        pcie_h2d_gbps: 25.0,
+        steps: 1,
+        block_compute_ms_hint: 5.0,
+    };
+    let ladder = compile_plan_ladder(&graph, strassen::exec::ExecTarget::CpuRef, &open_budget)
+        .unwrap();
+    assert!(
+        ladder.plans.len() >= 2,
+        "expected multi-tier PlanLadder on HiDream denoise, got {}",
+        ladder.plans.len()
+    );
+    let full_peak = ladder.plans[0].peak_total_vram_bytes;
+    let fallback_tier = ladder
+        .plans
+        .iter()
+        .skip(1)
+        .find(|p| p.residency_mode != ResidencyMode::FullResident && p.peak_total_vram_bytes < full_peak)
+        .expect("PlanLadder must contain a lower-VRAM fallback residency tier");
+
+    let denoise_seq = 1 + n_target;
+    let hd = cfg.text.head_dim;
+    let kv_heads = cfg.text.num_key_value_heads;
+    let mut ins = BTreeMap::from([
+        (
+            graph.inputs[0],
+            encode_f32_slice(&vec![0.125_f32; n_target * cfg.patch_dim()], DType::Bf16).unwrap(),
+        ),
+        (
+            graph.inputs[1],
+            sinusoidal_timestep_bf16(cfg.timestep_frequencies, 0.5),
+        ),
+        (
+            graph.inputs[2],
+            encode_f32_slice(&vec![1.0_f32; denoise_seq * (hd / 2)], DType::F32).unwrap(),
+        ),
+        (
+            graph.inputs[3],
+            encode_f32_slice(&vec![0.0_f32; denoise_seq * (hd / 2)], DType::F32).unwrap(),
+        ),
+    ]);
+    let kv_bytes =
+        encode_f32_slice(&vec![0.05_f32; prefix_len * kv_heads * hd], DType::Bf16).unwrap();
+    for idx in 0..cfg.text.num_hidden_layers {
+        ins.insert(graph.inputs[4 + 2 * idx], kv_bytes.clone());
+        ins.insert(graph.inputs[4 + 2 * idx + 1], kv_bytes.clone());
+    }
+
+    let weight_src: Arc<dyn WeightByteSource> = store.clone();
+    let mut full_be = CudaExecBackend::new(Arc::clone(&engine));
+    full_be.bind_weight_source(Arc::clone(&weight_src));
+    let (full_out, full_rec) =
+        OomStepDownRunner::run(&graph, &ladder, &mut full_be, &ins).unwrap();
+    assert_eq!(full_rec.winning_mode, ResidencyMode::FullResident);
+    assert_eq!(full_rec.step_downs, 0);
+    assert_eq!(full_out.allocations_during_run, 0);
+
+    let mut oom_be = CudaExecBackend::with_config(
+        Arc::clone(&engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: Some(fallback_tier.peak_total_vram_bytes),
+        },
+    );
+    oom_be.bind_weight_source(weight_src);
+    let (oom_out, oom_rec) = OomStepDownRunner::run(&graph, &ladder, &mut oom_be, &ins).unwrap();
+    assert!(oom_rec.step_downs >= 1);
+    assert_ne!(oom_rec.winning_mode, ResidencyMode::FullResident);
+    assert_eq!(oom_out.allocations_during_run, 0);
+    assert_eq!(
+        oom_out.outputs[&graph.outputs[0]],
+        full_out.outputs[&graph.outputs[0]],
+        "OOM step-down must produce bit-identical x0 predictions"
+    );
+
+    // 3. `HiDreamO1Plugin` cancellation short-circuits cleanly via `LocalRunHarness`.
+    let plugin = HiDreamO1Plugin::new().with_graphs(false);
+    let sess = HiDreamO1Session::new(Arc::clone(&engine), pipe);
+    let mut harness = LocalRunHarness::new()
+        .with_engine(engine)
+        .with_session(Box::new(sess));
+    harness.cancel.store(true, Ordering::Release);
+    let mut ctx = harness.ctx().unwrap();
+    let err = plugin
+        .run_wire(&mut ctx, "generate", json!({ "prompt": "red cat", "steps": 2 }))
+        .unwrap_err();
+    assert!(
+        matches!(err, ModelError::Cancelled),
+        "expected Cancelled, got {err:?}"
+    );
 }
 
 #[test]

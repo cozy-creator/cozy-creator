@@ -1,18 +1,14 @@
-//! Qwen3-VL ViT vision tower (`model.visual.*`) with 2D RoPE, 27 ViT blocks, 3 DeepStack
-//! mergers (`layers 8, 16, 24`, post-shuffle `LayerNorm(4608)` + exact `gelu`), and final
-//! `merger` (pre-shuffle `LayerNorm(1152)` + exact `gelu`).
+//! Qwen3-VL ViT vision tower (`model.visual.*`) authored cleanly on `strassen::author::Net`:
+//! 2D SplitHalf RoPE, 27 ViT blocks (`gelu_tanh`), 3 DeepStack mergers (`layers 8, 16, 24`,
+//! post-shuffle `LayerNorm(4608)` + exact `gelu_erf`), and final `merger` (pre-shuffle
+//! `LayerNorm(1152)` + exact `gelu_erf`).
 //!
-//! Stage-scoped [`strassen::v1::weights::PinnedModule`]: only pinned (and on live CUDA,
-//! lazily loaded) when a request supplies reference images; never touched on T2I.
+//! One single forward definition ([`vision_forward`]) drives manifest derivation, shape
+//! validation, residency planning, and live CPU/CUDA execution via `CudaExecBackend`.
 
-use strassen::ctx::StepCtx;
-use strassen::nn::{
-    AttnSpec, Attention, LayerNorm, Linear, RopeLayout, RopeTable, UlyssesMode, add_in_place, cat,
-    contiguous, gelu, gelu_tanh,
-};
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::tensor::Tensor;
-use strassen::weights::{WeightLoader, WeightTensor};
+use strassen::DType;
+use strassen::author::{AuthorError, AuthorResult, Net, Value, WeightResolver};
+use strassen::exec::{AttentionMask, AttentionParams, OpGraph, TensorDesc};
 use strassen::{Error, Result};
 use strassen_media::image::RgbImage;
 
@@ -32,14 +28,16 @@ pub struct VisionInputs {
     pub total_patches: usize,
 }
 
-/// Output of [`Qwen3VlVision::forward`]: final merged tokens (`pooler_output`) and per-DeepStack
-/// intermediate merged features (`deepstack_features`, injected after decoder layers `0, 1, 2`).
-#[derive(Debug)]
-pub struct VisionOutputs {
-    /// `[N_merged, out_hidden_size]` BF16 visual tokens replacing `<|image_pad|>` in prefix.
-    pub pooler_output: Tensor,
-    /// `Vec<[N_merged, out_hidden_size]>` BF16 DeepStack features (3 entries canonically).
-    pub deepstack_features: Vec<Tensor>,
+/// Output bytes of the vision stage: final merged tokens (`pooler_bytes`) and per-DeepStack
+/// intermediate merged features (`deepstack_bytes`, injected after decoder layers `0, 1, 2`).
+#[derive(Debug, Clone)]
+pub struct VisionOutputBytes {
+    /// `[n_merged, out_hidden_size]` BF16 raw bytes replacing `<|image_pad|>` in prefix.
+    pub pooler_bytes: Vec<u8>,
+    /// `Vec<[n_merged, out_hidden_size]>` BF16 raw bytes (3 entries canonically).
+    pub deepstack_bytes: Vec<Vec<u8>>,
+    /// Number of merged visual tokens (`total_patches / merge^2`).
+    pub n_merged: usize,
 }
 
 /// Preprocess condition RGB images into Qwen3-VL patch vectors (`Qwen2VLImageProcessor`).
@@ -260,315 +258,191 @@ pub fn build_vision_2d_rope_cos_sin(
     (cos_out, sin_out)
 }
 
+// ============================================================================
+// Pure Qwen3-VL ViT Forward on `strassen::author::Net`
+// ============================================================================
+
 /// One Qwen3-VL ViT block (`model.visual.blocks.{i}.*`, 12 tensors).
-#[derive(Debug, Clone)]
-pub struct Qwen3VlVisionBlock {
-    pub norm1: LayerNorm,
-    pub norm2: LayerNorm,
-    pub qkv: Linear,
-    pub proj: Linear,
-    pub fc1: Linear,
-    pub fc2: Linear,
-    pub attn: Attention,
-    pub hidden_size: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-}
+fn vision_block_forward<'p>(
+    blk: &Net<'p>,
+    x: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    img_spans: &[(usize, usize)],
+    cfg: &HiDreamO1VisionConfig,
+) -> AuthorResult<Value<'p>> {
+    let total = blk.shape(x)?[0];
+    let d = cfg.hidden_size;
+    let h = cfg.num_heads;
+    let hd = cfg.head_dim();
+    let ff = cfg.intermediate_size;
+    let eps = cfg.layer_norm_eps;
+    let theta = cfg.rope_theta as f32;
 
-impl Qwen3VlVisionBlock {
-    fn load(cfg: &HiDreamO1VisionConfig, g: &WeightLoader) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let ff = cfg.intermediate_size;
-        let eps = cfg.layer_norm_eps;
-        let attn_g = g.pp("attn");
-        let mlp_g = g.pp("mlp");
-        Ok(Self {
-            norm1: g.layer_norm("norm1", d, eps, true)?,
-            norm2: g.layer_norm("norm2", d, eps, true)?,
-            qkv: attn_g.linear_bias_no_quant("qkv", d, 3 * d)?,
-            proj: attn_g.linear_bias_no_quant("proj", d, d)?,
-            fc1: mlp_g.linear_bias_no_quant("linear_fc1", d, ff)?,
-            fc2: mlp_g.linear_bias_no_quant("linear_fc2", ff, d)?,
-            attn: Attention::new(cfg.num_heads, cfg.head_dim()),
-            hidden_size: d,
-            num_heads: cfg.num_heads,
-            head_dim: cfg.head_dim(),
-        })
-    }
+    let n1 = blk.layer_norm("norm1", x, eps, true)?;
+    let attn = blk.sub("attn");
+    let qkv = attn.linear_bias("qkv", n1, 3 * d)?;
+    let q = attn.reshape(attn.slice(qkv, 1, 0, d)?, [1, total, h, hd])?;
+    let k = attn.reshape(attn.slice(qkv, 1, d, d)?, [1, total, h, hd])?;
+    let v = attn.reshape(attn.slice(qkv, 1, 2 * d, d)?, [1, total, h, hd])?;
 
-    fn forward(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        rope: &RopeTable,
-        img_spans: &[(usize, usize)],
-    ) -> Result<()> {
-        let total = x.dim(0)?;
-        let d = self.hidden_size;
-        ctx.scope(|s| {
-            let n1 = self.norm1.forward(s, x)?;
-            let qkv = self.qkv.forward(s, &n1)?;
-            // HF `qkv(x).reshape(N, 3, H, D_h).permute(1, 0, 2, 3)`:
-            // for each token `n`, `[q(D), k(D), v(D)]`.
-            let mut q = contiguous(s, &qkv.narrow(1, 0, d)?)?
-                .view([1, total, self.num_heads, self.head_dim])?;
-            let mut k = contiguous(s, &qkv.narrow(1, d, d)?)?
-                .view([1, total, self.num_heads, self.head_dim])?;
-            let v = contiguous(s, &qkv.narrow(1, 2 * d, d)?)?
-                .view([1, total, self.num_heads, self.head_dim])?;
+    let q = attn.rope(q, cos, sin, false, theta)?;
+    let k = attn.rope(k, cos, sin, false, theta)?;
 
-            rope.apply_qk_in_place(s, &mut q, &mut k, None, None)?;
-
-            let attn_out = if img_spans.len() == 1 {
-                self.attn.forward(
-                    s,
-                    &q,
-                    &k,
-                    &v,
-                    AttnSpec::new()
-                        .with_ulysses(UlyssesMode::Disabled)
-                        .with_exact_layer(true),
-                )?
-            } else {
-                let mut outs = Vec::with_capacity(img_spans.len());
-                for &(start, len) in img_spans {
-                    let qs = contiguous(s, &q.narrow(1, start, len)?)?;
-                    let ks = contiguous(s, &k.narrow(1, start, len)?)?;
-                    let vs = contiguous(s, &v.narrow(1, start, len)?)?;
-                    outs.push(self.attn.forward(
-                        s,
-                        &qs,
-                        &ks,
-                        &vs,
-                        AttnSpec::new()
-                            .with_ulysses(UlyssesMode::Disabled)
-                            .with_exact_layer(true),
-                    )?);
-                }
-                let refs: Vec<&Tensor> = outs.iter().collect();
-                cat(s, &refs, 1)?
-            };
-
-            let attn_flat = attn_out.view([total, d])?;
-            let proj_out = self.proj.forward(s, &attn_flat)?;
-            add_in_place(s, x, &proj_out)?;
-
-            let n2 = self.norm2.forward(s, x)?;
-            let h1 = self.fc1.forward(s, &n2)?;
-            let act = gelu_tanh(s, &h1)?;
-            let mlp_out = self.fc2.forward(s, &act)?;
-            add_in_place(s, x, &mlp_out)
-        })
-    }
-}
-
-/// Qwen3-VL spatial patch merger (`model.visual.merger` or `deepstack_merger_list.{0..2}`).
-#[derive(Debug, Clone)]
-pub struct Qwen3VlPatchMerger {
-    pub use_postshuffle_norm: bool,
-    pub norm: LayerNorm,
-    pub fc1: Linear,
-    pub fc2: Linear,
-    pub merged_dim: usize,
-}
-
-impl Qwen3VlPatchMerger {
-    fn load(
-        cfg: &HiDreamO1VisionConfig,
-        g: &WeightLoader,
-        use_postshuffle_norm: bool,
-    ) -> Result<Self> {
-        let merged = cfg.merged_hidden_size();
-        let norm_dim = if use_postshuffle_norm {
-            merged
-        } else {
-            cfg.hidden_size
-        };
-        Ok(Self {
-            use_postshuffle_norm,
-            norm: g.layer_norm("norm", norm_dim, cfg.layer_norm_eps, true)?,
-            fc1: g.linear_bias_no_quant("linear_fc1", merged, merged)?,
-            fc2: g.linear_bias_no_quant("linear_fc2", merged, cfg.out_hidden_size)?,
-            merged_dim: merged,
-        })
-    }
-
-    /// Merge `[N, D_v]` into `[N / merge^2, out_hidden_size]` using exact `nn::gelu`.
-    fn forward(&self, ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-        let n = x.dim(0)?;
-        let d_v = x.dim(1)?;
-        let merge_sq = self.merged_dim / d_v;
-        if !n.is_multiple_of(merge_sq) {
-            return Err(Error::Config(format!(
-                "Qwen3VlPatchMerger: token count {n} not divisible by merge^2 ({merge_sq})"
-            )));
+    let params = AttentionParams {
+        heads: h,
+        kv_heads: h,
+        head_dim: hd,
+        mask: AttentionMask::Dense,
+        scale: None,
+    };
+    let attn_out = if img_spans.len() == 1 {
+        attn.attention(q, k, v, params)?
+    } else {
+        let mut outs = Vec::with_capacity(img_spans.len());
+        for &(start, len) in img_spans {
+            let qs = attn.slice(q, 1, start, len)?;
+            let ks = attn.slice(k, 1, start, len)?;
+            let vs = attn.slice(v, 1, start, len)?;
+            outs.push(attn.attention(qs, ks, vs, params.clone())?);
         }
-        let n_merged = n / merge_sq;
-        let out_dim = self.fc2.out_features;
-        ctx.scoped_out([n_merged, out_dim], x.dtype(), |s, out| {
-            let h = if self.use_postshuffle_norm {
-                let reshaped = x.view([n_merged, self.merged_dim])?;
-                self.norm.forward(s, &reshaped)?
-            } else {
-                let normed = self.norm.forward(s, x)?;
-                normed.view([n_merged, self.merged_dim])?
-            };
-            let h1 = self.fc1.forward(s, &h)?;
-            let act = gelu(s, &h1)?;
-            self.fc2.forward_into(s, &act, out)
-        })
+        attn.concat(&outs, 1)?
+    };
+
+    let attn_flat = attn.reshape(attn_out, [total, d])?;
+    let proj_out = attn.linear_bias("proj", attn_flat, d)?;
+    let x = blk.add(x, proj_out)?;
+
+    let n2 = blk.layer_norm("norm2", x, eps, true)?;
+    let mlp = blk.sub("mlp");
+    let h1 = mlp.linear_bias("linear_fc1", n2, ff)?;
+    let act = mlp.gelu(h1)?;
+    let mlp_out = mlp.linear_bias("linear_fc2", act, d)?;
+    blk.add(x, mlp_out)
+}
+
+/// Qwen3-VL spatial patch merger (`model.visual.merger` or `deepstack_merger_list.{0..2}`):
+/// merges `[N, D_v]` into `[N / merge^2, out_hidden_size]` using exact `gelu_erf`.
+fn vision_patch_merger_forward<'p>(
+    m: &Net<'p>,
+    x: Value<'p>,
+    cfg: &HiDreamO1VisionConfig,
+    use_postshuffle_norm: bool,
+) -> AuthorResult<Value<'p>> {
+    let shape = m.shape(x)?;
+    let n = shape[0];
+    let d_v = shape[1];
+    let merged_dim = cfg.merged_hidden_size();
+    let merge_sq = merged_dim / d_v;
+    if !n.is_multiple_of(merge_sq) {
+        return Err(AuthorError::InvalidShape {
+            op: "vision_patch_merger".to_owned(),
+            detail: format!("token count {n} not divisible by merge^2 ({merge_sq})"),
+        });
     }
+    let n_merged = n / merge_sq;
+
+    let h = if use_postshuffle_norm {
+        let reshaped = m.reshape(x, [n_merged, merged_dim])?;
+        m.layer_norm("norm", reshaped, cfg.layer_norm_eps, true)?
+    } else {
+        let normed = m.layer_norm("norm", x, cfg.layer_norm_eps, true)?;
+        m.reshape(normed, [n_merged, merged_dim])?
+    };
+    let h1 = m.linear_bias("linear_fc1", h, merged_dim)?;
+    let act = m.gelu_erf(h1)?;
+    m.linear_bias("linear_fc2", act, cfg.out_hidden_size)
 }
 
-/// Complete Qwen3-VL ViT vision tower (`model.visual.*`, 351 tensors canonically).
-#[derive(Debug, Clone)]
-pub struct Qwen3VlVision {
-    pub config: HiDreamO1VisionConfig,
-    /// `Conv3d(3 -> 1152, kernel=(2,16,16), stride=(2,16,16))` reshaped as `Linear(1536 -> 1152)`
-    /// while preserving its exact 5D `[1152, 3, 2, 16, 16]` checkpoint shape in the manifest.
-    pub patch_embed: Linear,
-    pub pos_embed: WeightTensor,
-    pub blocks: Vec<Qwen3VlVisionBlock>,
-    pub merger: Qwen3VlPatchMerger,
-    pub deepstack_mergers: Vec<Qwen3VlPatchMerger>,
-}
+/// Complete Qwen3-VL ViT vision tower forward (`model.visual.*`).
+///
+/// Returns `[pooler_output, deepstack_0, deepstack_1, ...]` where every output has shape
+/// `[total_patches / merge^2, out_hidden_size]`.
+pub fn vision_forward<'p>(
+    net: &Net<'p>,
+    patches: Value<'p>,
+    pos_embed_interp: Value<'p>,
+    cos: Value<'p>,
+    sin: Value<'p>,
+    img_spans: &[(usize, usize)],
+    cfg: &HiDreamO1VisionConfig,
+) -> AuthorResult<Vec<Value<'p>>> {
+    let vis = net.sub("model.visual");
+    let pe = vis
+        .sub("patch_embed")
+        .linear_bias("proj", patches, cfg.hidden_size)?;
+    let mut x = vis.add(pe, pos_embed_interp)?;
 
-impl Qwen3VlVision {
-    /// Load all 351 `model.visual.*` tensors inside an active `WeightLoader` group.
-    pub fn load(cfg: &HiDreamO1VisionConfig, g: &WeightLoader) -> Result<Self> {
-        let vis = g.pp("model.visual");
-        let pe_g = vis.pp("patch_embed");
-        let pe_weight = pe_g.tensor(
-            "proj.weight",
-            [
-                cfg.hidden_size,
-                cfg.in_channels,
-                cfg.temporal_patch_size,
-                cfg.patch_size,
-                cfg.patch_size,
-            ],
-        )?;
-        let pe_bias = pe_g.tensor("proj.bias", [cfg.hidden_size])?;
-        let patch_embed = Linear {
-            weight: pe_weight,
-            bias: Some(pe_bias),
-            in_features: cfg.patch_in_features(),
-            out_features: cfg.hidden_size,
-            quantizable: false,
-            lora_target: "model.visual.patch_embed.proj".to_owned(),
-        };
-
-        let pos_embed = vis.tensor(
-            "pos_embed.weight",
-            [cfg.num_position_embeddings, cfg.hidden_size],
-        )?;
-
-        let mut blocks = Vec::with_capacity(cfg.depth);
-        for i in 0..cfg.depth {
-            blocks.push(Qwen3VlVisionBlock::load(cfg, &vis.pp(format!("blocks.{i}")))?);
-        }
-
-        let merger = Qwen3VlPatchMerger::load(cfg, &vis.pp("merger"), false)?;
-
-        let mut deepstack_mergers = Vec::with_capacity(cfg.deepstack_visual_indexes.len());
-        for i in 0..cfg.deepstack_visual_indexes.len() {
-            deepstack_mergers.push(Qwen3VlPatchMerger::load(
+    let mut deepstack_outs = Vec::with_capacity(cfg.deepstack_visual_indexes.len());
+    for layer_idx in 0..cfg.depth {
+        x = vis.block(layer_idx, "blocks", |blk| {
+            vision_block_forward(blk, x, cos, sin, img_spans, cfg)
+        })?;
+        if let Some(ds_pos) = cfg
+            .deepstack_visual_indexes
+            .iter()
+            .position(|&idx| idx == layer_idx)
+        {
+            let ds = vision_patch_merger_forward(
+                &vis.sub(format!("deepstack_merger_list.{ds_pos}")),
+                x,
                 cfg,
-                &vis.pp(format!("deepstack_merger_list.{i}")),
                 true,
-            )?);
+            )?;
+            deepstack_outs.push(ds);
         }
-
-        Ok(Self {
-            config: cfg.clone(),
-            patch_embed,
-            pos_embed,
-            blocks,
-            merger,
-            deepstack_mergers,
-        })
     }
 
-    /// Encode preprocessed condition image patches into persistent BF16 `pooler_output`
-    /// and `deepstack_features` tensors. Must be called inside `visual.with_pinned(ctx, ...)`.
-    pub fn forward(&self, ctx: &StepCtx, inputs: &VisionInputs) -> Result<VisionOutputs> {
-        let n_total = inputs.total_patches;
-        let patch_dim = self.config.patch_in_features();
-        let d_v = self.config.hidden_size;
-        let merge_sq = self.config.spatial_merge_size * self.config.spatial_merge_size;
-        let n_merged = n_total / merge_sq;
+    let pooler = vision_patch_merger_forward(&vis.sub("merger"), x, cfg, false)?;
+    let mut outputs = Vec::with_capacity(1 + deepstack_outs.len());
+    outputs.push(pooler);
+    outputs.extend(deepstack_outs);
+    Ok(outputs)
+}
 
-        // Upload patch inputs as BF16 `[N_total, 1536]`.
-        let pv_bf16: Vec<u8> = inputs
-            .pixel_values
-            .iter()
-            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-            .collect();
-        let patches_t = ctx.from_host_bf16(&pv_bf16, [n_total, patch_dim])?;
-
-        // Bilinearly interpolate `[48*48, 1152]` pos_embed -> `[N_total, 1152]` BF16.
-        let pos_table_f32 = ctx.to_host_f32(self.pos_embed.as_tensor())?;
-        let pos_interp_f32 = fast_pos_embed_interpolate(
-            &pos_table_f32,
-            self.config.num_grid_per_side(),
-            d_v,
-            self.config.spatial_merge_size,
-            &inputs.grid_thw,
-        )?;
-        let pos_bf16: Vec<u8> = pos_interp_f32
-            .iter()
-            .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-            .collect();
-        let pos_t = ctx.from_host_bf16(&pos_bf16, [n_total, d_v])?;
-
-        // Build 2D vision RoPE table `[N_total, head_dim / 2]` FP32 (SplitHalf).
-        let (cos_f32, sin_f32) = build_vision_2d_rope_cos_sin(&self.config, &inputs.grid_thw);
-        let head_dim = self.config.head_dim();
-        let rope = RopeTable::from_cos_sin(
-            ctx.from_host_f32(&cos_f32, [n_total, head_dim / 2])?,
-            ctx.from_host_f32(&sin_f32, [n_total, head_dim / 2])?,
-            head_dim,
-            RopeLayout::SplitHalf,
-        )?;
-
-        // Per-image contiguous token spans so multi-image batches never cross-attend.
-        let mut img_spans = Vec::with_capacity(inputs.grid_thw.len());
-        let mut cursor = 0usize;
-        for &(t, h, w) in &inputs.grid_thw {
-            let len = t * h * w;
-            img_spans.push((cursor, len));
-            cursor += len;
-        }
-
-        // Run patch_embed + pos_embed + 27 ViT blocks + DeepStack mergers + final merger.
-        let mut x = self.patch_embed.forward(ctx, &patches_t)?;
-        add_in_place(ctx, &mut x, &pos_t)?;
-
-        let mut deepstack_features = Vec::with_capacity(self.deepstack_mergers.len());
-        for (layer_idx, block) in self.blocks.iter().enumerate() {
-            block.forward(ctx, &mut x, &rope, &img_spans)?;
-            if let Some(ds_pos) = self
-                .config
-                .deepstack_visual_indexes
-                .iter()
-                .position(|&idx| idx == layer_idx)
-            {
-                let feat_scratch = self.deepstack_mergers[ds_pos].forward(ctx, &x)?;
-                let mut feat_persist =
-                    ctx.alloc_persistent([n_merged, self.config.out_hidden_size], feat_scratch.dtype())?;
-                strassen::nn::copy_into(ctx, &feat_scratch, &mut feat_persist)?;
-                deepstack_features.push(feat_persist);
-            }
-        }
-
-        let pool_scratch = self.merger.forward(ctx, &x)?;
-        let mut pooler_output =
-            ctx.alloc_persistent([n_merged, self.config.out_hidden_size], pool_scratch.dtype())?;
-        strassen::nn::copy_into(ctx, &pool_scratch, &mut pooler_output)?;
-
-        Ok(VisionOutputs {
-            pooler_output,
-            deepstack_features,
-        })
+/// Record [`vision_forward`] into an immutable [`OpGraph`].
+///
+/// Input order: `[patches, pos_embed_interp, cos, sin]`.
+/// Output order: `[pooler_output, deepstack_0, ...]`.
+pub fn record_vision_graph(
+    cfg: &HiDreamO1VisionConfig,
+    grid_thw: &[(usize, usize, usize)],
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let mut img_spans = Vec::with_capacity(grid_thw.len());
+    let mut total_patches = 0usize;
+    for &(t, h, w) in grid_thw {
+        let len = t * h * w;
+        img_spans.push((total_patches, len));
+        total_patches += len;
     }
+    if total_patches == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: "record_vision_graph".to_owned(),
+            detail: "grid_thw must contain at least one patch".to_owned(),
+        });
+    }
+
+    let descs = [
+        (
+            "patches",
+            TensorDesc::contiguous(vec![total_patches, cfg.patch_in_features()], dtype),
+        ),
+        (
+            "pos_embed_interp",
+            TensorDesc::contiguous(vec![total_patches, cfg.hidden_size], dtype),
+        ),
+        (
+            "cos",
+            TensorDesc::contiguous(vec![total_patches, cfg.head_dim() / 2], DType::F32),
+        ),
+        (
+            "sin",
+            TensorDesc::contiguous(vec![total_patches, cfg.head_dim() / 2], DType::F32),
+        ),
+    ];
+    Net::record_multi(&descs, resolver, |net, ins| {
+        vision_forward(net, ins[0], ins[1], ins[2], ins[3], &img_spans, cfg)
+    })
 }
