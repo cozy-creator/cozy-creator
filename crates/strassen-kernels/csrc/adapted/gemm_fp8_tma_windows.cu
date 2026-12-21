@@ -52,12 +52,12 @@ inline CUresult encode_tiled(CUtensorMap* map, CUtensorMapDataType type, cuuint3
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cutlass/util/packed_stride.hpp>
 
-#include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
 
 #include "export.h"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "gemm_int8.h"
 #include "../ptx/wgmma_sm90.hpp"
@@ -196,6 +196,9 @@ struct WinFp8TmaGemm {
         typename Mainloop<Schedule>::type>::CollectiveOp;
     using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>,
                                                         CollectiveMainloop, CollectiveEpilogue>;
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&gemm_fp8_tma_windows_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
 
     static cudaError_t run(const void* q, const void* w, const float* xs, const float* ws,
                            const void* bias, void* out, int64_t ldo, int M, int N, int K, int sms,
@@ -207,18 +210,11 @@ struct WinFp8TmaGemm {
         static_assert((kMsvcParamAlign % 128u) == 0u,
                       "MSVC param staging alignment must preserve 128-byte TMA alignment");
 
-        static std::atomic<uint64_t> configured{0};
         int device = 0;
-        cudaGetDevice(&device);
-        const uint64_t bit = uint64_t(1) << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(
-                gemm_fp8_tma_windows_kernel<Kernel>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Kernel::SharedStorageSize);
-            if (e != cudaSuccess) return e;
-            configured.fetch_or(bit);
-        }
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(s, &device);
+        if (attr_err != cudaSuccess) return attr_err;
+        if (!kAttrRegistrar.is_configured(device)) return cudaErrorInvalidConfiguration;
         using StrideA = typename Kernel::StrideA;
         using StrideB = typename Kernel::StrideB;
         using StrideD = typename Kernel::StrideD;

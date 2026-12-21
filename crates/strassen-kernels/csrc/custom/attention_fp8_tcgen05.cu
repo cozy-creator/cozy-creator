@@ -11,11 +11,10 @@
 // Compiled WITHOUT `--use_fast_math`.
 
 #include "attention_common.cuh"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "../ptx/tcgen05_sm100.hpp"
 #include "../ptx/wgmma_sm90.hpp"
-
-#include <atomic>
 
 namespace strassen_attn {
 namespace {
@@ -421,25 +420,24 @@ __global__ void __launch_bounds__(kTcgen05Threads, 1) attention_fp8_tcgen05_kern
 }
 
 template <bool kSparse, bool kReturnLse>
-cudaError_t configure_blackwell_smem() {
-    static std::atomic<uint64_t> configured_mask{0};
+struct BlackwellAttnAttrs {
+    inline static strassen::kernels::KernelAttrRegistrar kRegistrar{
+        reinterpret_cast<const void*>(&attention_fp8_tcgen05_kernel<kSparse, kReturnLse>),
+        static_cast<int>(kBlackwellSmemBytes)};
+};
+
+template <bool kSparse, bool kReturnLse>
+cudaError_t ensure_blackwell_smem(cudaStream_t stream) {
     int dev = 0;
-    cudaError_t err = cudaGetDevice(&dev);
+    const cudaError_t err =
+        strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &dev);
     if (err != cudaSuccess) {
         return err;
     }
-    const uint64_t bit = (dev >= 0 && dev < 64) ? (1ull << dev) : 0ull;
-    if (bit != 0ull && (configured_mask.load(std::memory_order_acquire) & bit) != 0ull) {
-        return cudaSuccess;
+    if (!BlackwellAttnAttrs<kSparse, kReturnLse>::kRegistrar.is_configured(dev)) {
+        return cudaErrorInvalidConfiguration;
     }
-    err = cudaFuncSetAttribute(
-        attention_fp8_tcgen05_kernel<kSparse, kReturnLse>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        static_cast<int>(kBlackwellSmemBytes));
-    if (err == cudaSuccess && bit != 0ull) {
-        configured_mask.fetch_or(bit, std::memory_order_release);
-    }
-    return err;
+    return cudaSuccess;
 }
 
 }  // namespace
@@ -571,7 +569,7 @@ cudaError_t launch_attn_tcgen05_sm100(
     // 4. Native Blackwell sm_100a/sm_103a tcgen05 FP8 attention forward.
     const dim3 attn_grid(active_q_ctas, heads, batch);
     if (sparse_mode) {
-        err = configure_blackwell_smem<true, false>();
+        err = ensure_blackwell_smem<true, false>(stream);
         if (err != cudaSuccess) {
             return err;
         }
@@ -596,7 +594,7 @@ cudaError_t launch_attn_tcgen05_sm100(
     }
 
     if (lse_out != nullptr) {
-        err = configure_blackwell_smem<false, true>();
+        err = ensure_blackwell_smem<false, true>(stream);
         if (err != cudaSuccess) {
             return err;
         }
@@ -608,7 +606,7 @@ cudaError_t launch_attn_tcgen05_sm100(
             layout.q_tiles_256, layout.k_tiles_128, layout.seq_q_pad, layout.seq_k_pad,
             o_seq_stride, scale_log2);
     } else {
-        err = configure_blackwell_smem<false, false>();
+        err = ensure_blackwell_smem<false, false>(stream);
         if (err != cudaSuccess) {
             return err;
         }

@@ -12,10 +12,12 @@ namespace {
 template <typename OutT, int BM, int BN, int BK, int WM, int WN, int STAGES>
 int run(const conv8::ConvParams &p, cudaStream_t stream) {
   if (!conv8::conv_fits<BK, STAGES>(p.C)) return -1;
-  int device = 0, optin = 0;
-  cudaGetDevice(&device);
-  cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
-  if (conv8::conv_smem<OutT, BM, BN, BK, WM, WN, STAGES>() > static_cast<size_t>(optin)) return -1;
+  int device = 0;
+  const cudaError_t init_err =
+      strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+  if (init_err != cudaSuccess) return static_cast<int>(init_err);
+  const int optin = strassen::kernels::device_max_optin_smem(device);
+  if (optin <= 0 || conv8::conv_smem<OutT, BM, BN, BK, WM, WN, STAGES>() > static_cast<size_t>(optin)) return -1;
   return conv8::launch_conv<OutT, BM, BN, BK, WM, WN, STAGES>(p, stream);
 }
 
@@ -46,11 +48,31 @@ extern "C" int conv3d_int8_mma_impl(const int8_t *x, const float *xs, const int8
   return half ? conv_config<__half>(prm, config, stream) : conv_config<__nv_bfloat16>(prm, config, stream);
 }
 
-extern "C" int group_norm_stats_int8(const void *x, double *acc, int n, int64_t voxels, int c, int groups, bool half, int sms,
-                                cudaStream_t stream) {
-  return half ? conv8::launch_gn_stats<__half>(static_cast<const __half *>(x), acc, n, voxels, c, groups, sms, stream)
-              : conv8::launch_gn_stats<__nv_bfloat16>(static_cast<const __nv_bfloat16 *>(x), acc, n, voxels, c, groups,
-                                                      sms, stream);
+extern "C" int group_norm_stats_int8_workspace_bytes(int n, int64_t voxels, int c, int groups, int sms,
+                                                     size_t *out_bytes) {
+  if (out_bytes == nullptr || n < 0 || voxels < 0 || c <= 0 || (c % 8) != 0 || groups <= 0 ||
+      (c % groups) != 0 || ((c / groups) % 8) != 0) {
+    return static_cast<int>(cudaErrorInvalidValue);
+  }
+  if (n == 0 || voxels == 0) {
+    *out_bytes = 0;
+    return static_cast<int>(cudaSuccess);
+  }
+  if (c / 8 > 256) {
+    *out_bytes = 0;
+    return static_cast<int>(cudaErrorNotSupported);
+  }
+  *out_bytes = conv8::gn_stats_workspace_bytes(n, voxels, c, groups, sms);
+  return static_cast<int>(cudaSuccess);
+}
+
+extern "C" int group_norm_stats_int8(const void *x, double *acc, void *workspace, size_t workspace_bytes,
+                                     int n, int64_t voxels, int c, int groups, bool half, int sms,
+                                     cudaStream_t stream) {
+  return half ? conv8::launch_gn_stats<__half>(static_cast<const __half *>(x), acc, workspace, workspace_bytes,
+                                               n, voxels, c, groups, sms, stream)
+              : conv8::launch_gn_stats<__nv_bfloat16>(static_cast<const __nv_bfloat16 *>(x), acc, workspace,
+                                                      workspace_bytes, n, voxels, c, groups, sms, stream);
 }
 
 extern "C" int group_norm_silu_quantize_int8_impl(const void *x, const float *a, const float *b, int8_t *q, float *qs, int64_t voxels,

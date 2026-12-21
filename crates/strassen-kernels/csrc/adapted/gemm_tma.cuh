@@ -38,10 +38,10 @@ inline CUresult encode_tiled(CUtensorMap* map, CUtensorMapDataType type, cuuint3
 #include <cutlass/gemm/kernel/gemm_universal.hpp>
 #include <cutlass/util/packed_stride.hpp>
 
-#include <atomic>
 #include <type_traits>
 
 #include "gemm_int8.h"
+#include "kernel_attrs.cuh"
 
 namespace cozy_int8::COZY_FAMILY {
 
@@ -125,24 +125,21 @@ struct TmaGemm {
     using Kernel = cutlass::gemm::kernel::GemmUniversal<Shape<int, int, int, int>,
                                                         CollectiveMainloop, CollectiveEpilogue>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&cutlass::device_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
 
-    // The adapter's launch, keeping its error: the shared-memory opt-in once per card, then one
-    // `cudaLaunchKernelEx` with the cluster and the programmatic dependency on the quantize
-    // kernel before it (`rotate.cu`).
+    // The adapter's launch, keeping its error: the shared-memory opt-in configured at module load,
+    // then one `cudaLaunchKernelEx` with the cluster and the programmatic dependency on the
+    // quantize kernel before it (`rotate.cu`).
     static cudaError_t run(const void* q, const void* w, const float* xs, const float* ws,
                            const void* bias, void* out, int64_t ldo, int M, int N, int K, int sms,
                            cudaStream_t s) {
-        static std::atomic<uint64_t> configured{0};
         int device = 0;
-        cudaGetDevice(&device);
-        const uint64_t bit = uint64_t(1) << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(cutlass::device_kernel<Kernel>,
-                                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                       Kernel::SharedStorageSize);
-            if (e != cudaSuccess) return e;
-            configured.fetch_or(bit);
-        }
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(s, &device);
+        if (attr_err != cudaSuccess) return attr_err;
+        if (!kAttrRegistrar.is_configured(device)) return cudaErrorInvalidConfiguration;
         using StrideA = typename Kernel::StrideA;
         using StrideB = typename Kernel::StrideB;
         using StrideD = typename Kernel::StrideD;

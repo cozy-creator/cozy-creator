@@ -78,6 +78,7 @@ inline CUresult encode_tiled(
 #include <type_traits>
 
 #include "export.h"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "../ptx/wgmma_sm90.hpp"
 
@@ -253,6 +254,16 @@ struct Sm120Fp8EvtResGate {
         CollectiveEpilogue>;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
 
+#ifdef _MSC_VER
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&strassen_evt_msvc_tma_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
+#else
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&cutlass::device_kernel<Kernel>),
+        static_cast<int>(Kernel::SharedStorageSize)};
+#endif
+
     static typename Kernel::Arguments build_args(
         const void* a_fp8,
         const void* b_fp8,
@@ -413,17 +424,13 @@ struct Sm120Fp8EvtResGate {
 
         auto params = Kernel::to_underlying_arguments(args, cutlass_ws);
 
-        static std::atomic<uint64_t> configured{0};
-        const uint64_t bit = uint64_t{1} << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(
-                strassen_evt_msvc_tma_kernel<Kernel>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Kernel::SharedStorageSize);
-            if (e != cudaSuccess) {
-                return e;
-            }
-            configured.fetch_or(bit, std::memory_order_relaxed);
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+        if (attr_err != cudaSuccess) {
+            return attr_err;
+        }
+        if (!kAttrRegistrar.is_configured(device)) {
+            return cudaErrorInvalidConfiguration;
         }
 
         MsvcSafeParams<Kernel> carrier{};
@@ -469,17 +476,13 @@ struct Sm120Fp8EvtResGate {
 
         auto params = Kernel::to_underlying_arguments(args, workspace);
 
-        static std::atomic<uint64_t> configured{0};
-        const uint64_t bit = uint64_t{1} << (device & 63);
-        if (!(configured.load(std::memory_order_relaxed) & bit)) {
-            const cudaError_t e = cudaFuncSetAttribute(
-                cutlass::device_kernel<Kernel>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                Kernel::SharedStorageSize);
-            if (e != cudaSuccess) {
-                return e;
-            }
-            configured.fetch_or(bit, std::memory_order_relaxed);
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+        if (attr_err != cudaSuccess) {
+            return attr_err;
+        }
+        if (!kAttrRegistrar.is_configured(device)) {
+            return cudaErrorInvalidConfiguration;
         }
 
         cudaLaunchAttribute attributes[2];

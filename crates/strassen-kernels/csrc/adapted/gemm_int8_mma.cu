@@ -18,6 +18,7 @@
 // Imported from cozy-runtime commit b0aa48046191e42d6f70b10334f1e1b95dc15e3c (`kernels/csrc/gemm/gemm_sm80.cu`).
 // Adapted from Comfy-Org/comfy-kitchen v0.2.37 (`cutlass_gemm_int8.cu`) + vLLM sm89 tile (Apache-2.0).
 #include "export.h"
+#include "kernel_attrs.cuh"
 #include "kernel_table.hpp"
 #include "gemm_int8.h"
 
@@ -175,9 +176,16 @@ struct Sm80Gemm {
         cutlass::arch::OpMultiplyAddSaturate, 1>::GemmKernel;
     using Gemm = cutlass::gemm::device::GemmUniversalAdapter<Kernel>;
     static constexpr bool kStreamK = !std::is_same_v<Swizzle, Identity>;
+    static constexpr int kSmemBytes = int(sizeof(typename Kernel::SharedStorage));
+    inline static int kOccupancy[strassen::kernels::kMaxAttrDevices] = {};
+    inline static strassen::kernels::KernelAttrRegistrar kAttrRegistrar{
+        reinterpret_cast<const void*>(&cutlass::Kernel2<Kernel>),
+        kSmemBytes,
+        Kernel::kThreadCount,
+        &kOccupancy};
 
     // CUTLASS's adapter, without its swallowed launch error: occupancy and the shared-memory
-    // opt-in once per card, then the kernel, whose error the caller gets.
+    // opt-in configured at module load, then the kernel, whose error the caller gets.
     static cudaError_t run(const int8_t* q, const int8_t* w, const float* xs, const float* ws,
                            const Out* bias, Out* out, int64_t ldo, int M, int N, int K, int sms,
                            Workspace workspace, cudaStream_t s) {
@@ -202,22 +210,14 @@ struct Sm80Gemm {
                     int64_t(M) * K, int64_t(N) * K, 0, 0, K, K, 0, 0);
         }();
         if (Kernel::can_implement(args) != cutlass::Status::kSuccess) return cudaErrorNotSupported;
-        constexpr int smem = int(sizeof(typename Kernel::SharedStorage));
-        static int occupancy[64] = {};
+        constexpr int smem = kSmemBytes;
         int device = 0;
-        cudaGetDevice(&device);
-        int& blocks = occupancy[device & 63];
-        if (blocks == 0) {
-            if (smem >= (48 << 10)) {
-                const cudaError_t e = cudaFuncSetAttribute(
-                    cutlass::Kernel2<Kernel>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-                if (e != cudaSuccess) return e;
-            }
-            const cudaError_t e = cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-                &blocks, cutlass::Kernel2<Kernel>, Kernel::kThreadCount, smem,
-                cudaOccupancyDisableCachingOverride);
-            if (e != cudaSuccess) return e;
-        }
+        const cudaError_t attr_err =
+            strassen::kernels::ensure_kernel_attrs_for_current_device(s, &device);
+        if (attr_err != cudaSuccess) return attr_err;
+        if (!kAttrRegistrar.is_configured(device)) return cudaErrorInvalidConfiguration;
+        const int blocks = kOccupancy[device];
+        if (blocks <= 0) return cudaErrorInvalidConfiguration;
         typename Kernel::Params params(args, sms, blocks);
         const size_t bytes = params.get_workspace_size();
         void* scratch = bytes ? workspace.allocate(bytes, workspace.context) : nullptr;
