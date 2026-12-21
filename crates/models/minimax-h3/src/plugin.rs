@@ -488,7 +488,7 @@ pub struct MinimaxH3Inputs {
     pub carried_frames: i64,
     pub seed: Option<u64>,
     #[cozy(
-        type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"},{\"default\":null,\"name\":\"beats_from\",\"type\":{\"union\":[\"float\",\"null\"]},\"wire\":\"optional\"}]}}]}"
+        type_json = "{\"union\":[\"null\",{\"pickup\":{\"fields\":[{\"name\":\"take\",\"type\":{\"fields\":[{\"default\":null,\"name\":\"latents\",\"type\":{\"union\":[\"null\",{\"asset\":\"latents\"}]},\"wire\":\"optional\"},{\"default\":false,\"name\":\"own\",\"type\":\"bool\",\"wire\":\"optional\"}],\"media\":\"video\"}},{\"extra\":{\"snap\":{\"every\":17,\"first\":124,\"offset\":5}},\"name\":\"out_frame\",\"type\":\"int\"}]}}]}"
     )]
     pub pickup: Option<Value>,
 }
@@ -925,10 +925,9 @@ impl ModelPlugin for MinimaxH3Plugin {
         &self,
         application: &str,
         entrypoint: &str,
-        payload: &Value,
+        _payload: &Value,
     ) -> Option<&'static str> {
-        crate::plugin_video_req::is_orbit_request(application, entrypoint, payload)
-            .then_some("orbit")
+        crate::plugin_video_req::is_orbit_request(application, entrypoint).then_some("orbit")
     }
 
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
@@ -996,9 +995,30 @@ impl ModelPlugin for MinimaxH3Plugin {
                 ModelError::Execution("unexpected MinimaxH3Plugin prepared payload type".into())
             })?;
         req.resolve_staged(staged).map_err(ModelError::Schema)?;
-        if let MinimaxH3PreparedRequest::Orbit(orbit) = req {
-            prepared.features.insert("width".into(), Value::from(orbit.width));
-            prepared.features.insert("height".into(), Value::from(orbit.height));
+        match req {
+            MinimaxH3PreparedRequest::Standard(std_req) => {
+                prepared
+                    .features
+                    .insert("width".into(), Value::from(std_req.width));
+                prepared
+                    .features
+                    .insert("height".into(), Value::from(std_req.height));
+                prepared
+                    .features
+                    .insert("num_frames".into(), Value::from(std_req.num_frames));
+                prepared
+                    .features
+                    .insert("duration_s".into(), Value::from(std_req.duration_s));
+            }
+            MinimaxH3PreparedRequest::Orbit(orbit) => {
+                prepared
+                    .features
+                    .insert("width".into(), Value::from(orbit.width));
+                prepared
+                    .features
+                    .insert("height".into(), Value::from(orbit.height));
+            }
+            MinimaxH3PreparedRequest::Upscale(_) => {}
         }
         prepared.geometry = Some(req.denoise_geometry());
         Ok(())

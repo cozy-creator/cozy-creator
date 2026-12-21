@@ -5249,7 +5249,7 @@ mod lazy_vae_tests {
         assert_eq!((minimax_h3_request_needs_video_encoder(&retake), minimax_h3_request_needs_audio_encoder(&retake)), (true, true));
 
         let mut pickup = t2va;
-        pickup.pickup = Some(PickupRequest { take_video: Some(src()), latents: None, own: false, out_frame: 24, beats_from: None, carry_frames: 24 });
+        pickup.pickup = Some(PickupRequest { take_video: Some(src()), latents: None, own: false, out_frame: 24, carry_frames: 24 });
         assert_eq!((minimax_h3_request_needs_video_encoder(&pickup), minimax_h3_request_needs_audio_encoder(&pickup)), (true, true));
     }
 

@@ -29,11 +29,15 @@ use crate::plugin_video_exec::{
     minimax_h3_adapter_keys, resolve_upscale_draft_hw,
 };
 use crate::plugin_video_req::{
-    H3LoraRequest, MediaSource, MinimaxH3Request, MinimaxH3UpscaleRequest, OrbitRequest,
+    H3LoraRequest, MediaSource, MinimaxH3PreparedRequest, MinimaxH3Request,
+    MinimaxH3UpscaleRequest, OrbitRequest, is_orbit_request, parse_minimax_h3_wire_request,
+    resolve_plate_default_frames,
 };
 use crate::ref2va::RefKind;
 use crate::regenerate::{Regenerate2kPlan, RegeneratePreset, RegenerateResolution};
-use crate::{H3_MAX_DURATION_S, H3_MAX_FRAMES, MinimaxH3Variant, frames_for_duration};
+use crate::{
+    H3_MAX_DURATION_S, H3_MAX_FRAMES, H3_MIN_FRAMES, MinimaxH3Variant, frames_for_duration,
+};
 
 fn make_staged(entries: &[(&str, MediaKind, &str)]) -> StagedInputs {
     let mut s = StagedInputs::new();
@@ -535,9 +539,16 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
     .unwrap();
     assert_eq!((req_9_16.width, req_9_16.height), (768, 1344));
     assert_eq!(req_9_16.duration_s, 7);
+    assert!(
+        req_9_16
+            .effective_prompt
+            .starts_with("integrated_multimodal_description: ")
+    );
     assert!(req_9_16.effective_prompt.contains("Neon rain in Tokyo."));
     assert!(req_9_16.effective_prompt.contains("[Shot 1] Wide shot of wet crosswalk."));
     assert!(req_9_16.effective_prompt.contains("non_diegetic_music: N/A"));
+    assert!(!req_9_16.effective_prompt.contains("audio: N/A"));
+    assert!(!req_9_16.effective_prompt.contains("overall_soundscape"));
 
     let explicit_steps = MinimaxH3Request::from_payload(
         &json!({ "prompt": "misty cedar ridge", "turbo": true, "steps": 50 }),
@@ -590,8 +601,7 @@ fn minimax_h3_upscale_draft_hw_and_profile_attention_and_beats_and_pickup() {
                     "latents": "pickup.take.latents",
                     "own": true
                 },
-                "out_frame": 124,
-                "beats_from": 5.0
+                "out_frame": 124
             },
             "carried_frames": 39,
             "attention_backend": "int8-mma"
@@ -707,6 +717,221 @@ fn minimax_h3_plate_edit_omitting_duration_defaults_to_max_frames_without_5s_tru
     .unwrap();
     assert_eq!(plain_gen.duration_s, 5);
     assert_eq!(plain_gen.num_frames, frames_for_duration(5).unwrap());
+}
+
+#[test]
+fn minimax_h3_base_and_ref2va_templates_never_force_silence_and_emit_keyframe_alignment() {
+    let inputs = StagedInputs::new();
+
+    // T2VA: colon-terminated `integrated_multimodal_description:` with prose audio preserved.
+    let t2va = MinimaxH3Request::from_payload(
+        &json!({ "prompt": "Ocean waves crashing on rocks under golden light." }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert!(
+        t2va.effective_prompt
+            .starts_with("integrated_multimodal_description: Ocean waves crashing on rocks under golden light.")
+    );
+    assert!(t2va.effective_prompt.ends_with("\n\nnon_diegetic_music: N/A"));
+    assert!(!t2va.effective_prompt.contains("audio: N/A"));
+    assert!(!t2va.effective_prompt.contains("overall_soundscape"));
+
+    // I2VA: emits verbatim upstream first-frame instruction line.
+    let i2va = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "[Shot 1] Cyclist lifts umbrella while rain patters steadily.",
+            "first_frame": "first.png"
+        }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert!(i2va.effective_prompt.starts_with(
+        "For the target video, at 0.00 seconds into the target video, \
+         <Picture 1> (from [Shot 1]) is fully referenced.\n\n\
+         integrated_multimodal_description: [Shot 1]"
+    ));
+    assert!(!i2va.effective_prompt.contains("audio: N/A"));
+    assert!(!i2va.effective_prompt.contains("overall_soundscape"));
+
+    // FL2VA: emits verbatim upstream first+last alignment line with Shot N and S.SS duration.
+    let fl2va = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "[Shot 1] Opens umbrella. [Shot 2] At 00:04.000, steps into frame.",
+            "first_frame": "first.png",
+            "last_frame": "last.png",
+            "duration_s": 8
+        }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert!(fl2va.effective_prompt.starts_with(
+        "How the reference pictures align with the target video \u{2014} \
+         Picture 1 (from Shot 1) aligns with the 0.00-second mark of the target video; \
+         Picture 2 (from Shot 2) aligns with the 8.00-second mark of the target video.\n\n\
+         integrated_multimodal_description: [Shot 1]"
+    ));
+    assert!(!fl2va.effective_prompt.contains("audio: N/A"));
+    assert!(!fl2va.effective_prompt.contains("overall_soundscape"));
+
+    // L2VA: emits verbatim upstream last-frame alignment line with S.SS duration.
+    let l2va = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": "[Shot 1] Glass tips off counter and shatters on wood.",
+            "last_frame": "last.png",
+            "duration_s": 6
+        }),
+        "generate",
+        &inputs,
+    )
+    .unwrap();
+    assert!(l2va.effective_prompt.starts_with(
+        "How the reference pictures align with the target video \u{2014} \
+         <Picture 1> (from [Shot 1]) aligns with the 6.00-second mark of the target video.\n\n\
+         integrated_multimodal_description: [Shot 1]"
+    ));
+    assert!(!l2va.effective_prompt.contains("audio: N/A"));
+    assert!(!l2va.effective_prompt.contains("overall_soundscape"));
+
+    // Ref2VA with prose audio NEVER forces `overall_soundscape:\nN/A`.
+    let staged_ref = make_staged(&[
+        ("prompt.references.0.file", MediaKind::Image, "/spool/hero.png"),
+    ]);
+    let ref2va = MinimaxH3Request::from_payload(
+        &json!({
+            "prompt": {
+                "text": "<Hero> stands on the sea wall as waves crashing on rocks echo below.",
+                "references": [
+                    { "key": "Hero", "type": "image", "file": "prompt.references.0.file" }
+                ]
+            }
+        }),
+        "generate",
+        &staged_ref,
+    )
+    .unwrap();
+    assert!(ref2va.effective_prompt.contains("subject_definitions:"));
+    assert!(ref2va.effective_prompt.contains("detailed_description:"));
+    assert!(ref2va.effective_prompt.contains("non_diegetic_music:\nN/A"));
+    assert!(!ref2va.effective_prompt.contains("overall_soundscape:\nN/A"));
+    assert!(!ref2va.effective_prompt.contains("overall_soundscape: N/A"));
+    assert!(!ref2va.effective_prompt.contains("audio: N/A"));
+}
+
+#[test]
+fn minimax_h3_orbit_routing_is_strict_and_rejects_heuristics() {
+    assert!(is_orbit_request("_/orbit", "generate"));
+    assert!(is_orbit_request("orbit:app", "generate"));
+    assert!(is_orbit_request("h3:app", "orbit"));
+    assert!(is_orbit_request("", "orbit"));
+
+    // String/payload heuristics MUST NEVER hijack non-orbit apps or entrypoints.
+    assert!(!is_orbit_request("acme/orbital-cam", "generate"));
+    assert!(!is_orbit_request("h3:app", "turn"));
+    assert!(!is_orbit_request("h3:app", "turntable"));
+    assert!(!is_orbit_request("h3:app", "orb360"));
+    assert!(!is_orbit_request("h3:app", "orbit_preview"));
+
+    let staged = StagedInputs::new();
+    let (non_orbit_req, _) = parse_minimax_h3_wire_request(
+        "generate",
+        &json!({"prompt": "smooth camera arc around a lighthouse"}),
+        &staged,
+        "acme/orbital-cam",
+    )
+    .expect("acme/orbital-cam calling generate must route as standard H3, not orbit");
+    assert!(matches!(non_orbit_req, MinimaxH3PreparedRequest::Standard(_)));
+
+    let hijack_err = parse_minimax_h3_wire_request(
+        "generate",
+        &json!({"prompt": "cat", "orbit": true}),
+        &staged,
+        "h3:app",
+    )
+    .expect_err("payload `orbit: true` must not hijack generate into orbit");
+    assert!(hijack_err.contains("unknown field"), "got: {hijack_err}");
+
+    let (orbit_by_id, _) = parse_minimax_h3_wire_request(
+        "generate",
+        &json!({"image": {"asset": "img0"}, "prompt": "turn"}),
+        &staged,
+        "_/orbit",
+    )
+    .expect("_/orbit catalog ID must route to Orbit");
+    assert!(matches!(orbit_by_id, MinimaxH3PreparedRequest::Orbit(_)));
+}
+
+#[test]
+fn minimax_h3_plate_edit_probes_24fps_frame_count_during_prepare() {
+    let inline_video = |num_frames: usize, fps: f64| MediaSource::InlineVideo {
+        width: 64,
+        height: 64,
+        rgb_frames: Vec::new(),
+        num_frames,
+        fps,
+        audio_stereo: None,
+    };
+
+    // 5 s plate (120 frames @ 24 fps, or 150 frames @ 30 fps) plans <= 124 frames, NOT 362!
+    let v5_24 = inline_video(120, 24.0);
+    assert_eq!(resolve_plate_default_frames(Some(&v5_24)), (5, H3_MIN_FRAMES));
+    let v5_30 = inline_video(150, 30.0);
+    assert_eq!(resolve_plate_default_frames(Some(&v5_30)), (5, H3_MIN_FRAMES));
+
+    // 8 s plate (192 frames @ 24 fps) aligns to 192 frames (8 s); 20 s clamps to 362 (15 s).
+    let v8 = inline_video(192, 24.0);
+    assert_eq!(resolve_plate_default_frames(Some(&v8)), (8, 192));
+    let v20 = inline_video(480, 24.0);
+    assert_eq!(resolve_plate_default_frames(Some(&v20)), (H3_MAX_DURATION_S, H3_MAX_FRAMES));
+
+    // Very short (2 s) plate clamps to H3's trained 5 s (124-frame) minimum; unprobed falls back to 362.
+    let v2 = inline_video(48, 24.0);
+    assert_eq!(resolve_plate_default_frames(Some(&v2)), (5, H3_MIN_FRAMES));
+    assert_eq!(resolve_plate_default_frames(None), (H3_MAX_DURATION_S, H3_MAX_FRAMES));
+
+    // `refresh_plate_frames_from_media` shrinks an unprobed plate edit from 362 -> 124 frames
+    // (and shrinks `denoise_geometry().frames` for Stage-2 admission) once the 5 s plate resolves.
+    let mut edit_req = MinimaxH3Request::from_payload(
+        &json!({
+            "plate": "plate_5s.mp4",
+            "edit": "vfx_edit",
+            "prompt": "Add gentle snowfall."
+        }),
+        "edit",
+        &StagedInputs::new(),
+    )
+    .unwrap();
+    assert_eq!(edit_req.num_frames, H3_MAX_FRAMES);
+    edit_req.guide_video = Some(v5_24.clone());
+    edit_req.refresh_plate_frames_from_media();
+    assert_eq!(edit_req.duration_s, 5);
+    assert!(edit_req.num_frames <= H3_MIN_FRAMES);
+    assert_eq!(
+        MinimaxH3PreparedRequest::Standard(Box::new(edit_req))
+            .denoise_geometry()
+            .frames,
+        H3_MIN_FRAMES
+    );
+
+    // Explicit `duration_s` is preserved even when the plate probes shorter.
+    let mut explicit_req = MinimaxH3Request::from_payload(
+        &json!({
+            "plate": "plate_5s.mp4",
+            "edit": "vfx_edit",
+            "prompt": "Add gentle snowfall.",
+            "duration_s": 8
+        }),
+        "edit",
+        &StagedInputs::new(),
+    )
+    .unwrap();
+    explicit_req.guide_video = Some(v5_24);
+    explicit_req.refresh_plate_frames_from_media();
+    assert_eq!(explicit_req.duration_s, 8);
+    assert_eq!(explicit_req.num_frames, frames_for_duration(8).unwrap());
 }
 
 #[test]
