@@ -17,7 +17,7 @@ use strassen::engine::Engine;
 use strassen::exec::HardwareBudget;
 use strassen::nn;
 use strassen::noise::Noise;
-use strassen::tensor::{DType, Layout};
+use strassen::tensor::Layout;
 use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_components::vae::qwen_image::{QwenImage21Vae, RowStripConfig};

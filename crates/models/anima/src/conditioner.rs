@@ -353,7 +353,7 @@ impl AnimaTextConditioner {
         let embed_t = checkpoint
             .tensor(ANIMA_CONDITIONER_COMPONENT, "embed.weight")
             .map_err(|e| Error::Config(format!("text_conditioner missing `embed.weight`: {e}")))?;
-        let embed_dtype = match embed_t.dtype {
+        let embed_dtype = match &embed_t.dtype {
             CozyDtype::BF16 => DType::Bf16,
             CozyDtype::F16 => DType::Fp16,
             CozyDtype::F32 => DType::F32,
