@@ -23,6 +23,7 @@ pub mod output;
 pub mod plugin;
 pub mod prepare;
 pub mod preview;
+pub mod reference;
 pub mod session;
 pub mod text_encoder;
 pub mod vram;

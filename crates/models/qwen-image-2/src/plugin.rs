@@ -32,23 +32,16 @@ use strassen::model::RunCallbacks;
 use strassen::noise::Noise;
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DenoiseGeometry, Error};
-use strassen_components::media::SourceImage;
 use strassen_media::aspect::DEFAULT_IMAGE_MEGAPIXELS;
-use strassen_media::edit_frame::{
-    EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
-    prepare_edit_frame_rgba8, resolve_inherited_canvas_aspect,
-};
-use strassen_media::edit_preserve::{KeepUnchangedConfig, preserve_unchanged_rgba8_masked};
+use strassen_media::edit_frame::{EditFrame, aspect_ratio_mismatches, resolve_inherited_canvas_aspect};
 use strassen_media::fit::SizeRule;
-use strassen_media::image::composite_rgba8_over_white;
-use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
 use strassen_model::NormalizedModelPlugin;
 use strassen_model::output::{ImageTaps, emit_rgba8_image_with_taps};
-use strassen_model::media::decode_staged_image_rgba;
+use strassen_model::reference::rgba_references;
 use strassen_model::{
-    ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, BoundReferenceRecord, ModelError,
+    ADAPTER_SLOTS_RESOURCE_KEY, AdapterCheckpointSlot, ModelError,
     ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx, RunProgressSink,
-    SlotPool, TextEncodeRefMedia, TextEncodeRequest, TextEncodeRgbImage, WarmSessionKeySpec,
+    SlotPool, TextEncodeRefMedia, TextEncodeRequest, WarmSessionKeySpec,
     WeightSlots,
 };
 use tensorfs::store::Checkpoint;
@@ -1003,50 +996,6 @@ fn consume_upscale_inputs(inputs: UpscaleInput) -> Result<NormalizedQwenImage2Re
 // Image Decoding / Resize / VAE Retry Helpers
 // ============================================================================
 
-fn resize_rgba8_and_rgb8(
-    rgba: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Result<(Vec<u8>, Vec<u8>)> {
-    let expected_rgba = (src_w as usize)
-        .checked_mul(src_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| ModelError::InvalidInput("Qwen-Image 2.1 RGBA byte length overflow".into()))?;
-    if rgba.len() != expected_rgba {
-        return Err(ModelError::InvalidInput(format!(
-            "Qwen-Image 2.1 RGBA buffer length {} != expected {expected_rgba} for {src_w}x{src_h}",
-            rgba.len()
-        )));
-    }
-    let rgb_over_white = composite_rgba8_over_white(rgba);
-    if src_w == dst_w && src_h == dst_h {
-        return Ok((rgba.to_vec(), rgb_over_white));
-    }
-    let resized_rgba = resize_cover_crop_rgba8(
-        rgba,
-        src_w as usize,
-        src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-        RoundingMode::TiesToEven,
-    )
-    .map_err(|e| {
-        ModelError::InvalidInput(format!("Qwen-Image 2.1 premultiplied RGBA resize failed: {e}"))
-    })?;
-    let resized_rgb_over_white = resize_cover_crop_rgb8(
-        &rgb_over_white,
-        src_w as usize,
-        src_h as usize,
-        dst_w as usize,
-        dst_h as usize,
-        RoundingMode::TiesToEven,
-    )
-    .map_err(|e| ModelError::InvalidInput(format!("Qwen-Image 2.1 VLM RGB resize failed: {e}")))?;
-    Ok((resized_rgba, resized_rgb_over_white))
-}
-
 fn normalize_qwen2_attention_mask(mask: Option<&[u8]>) -> Option<Vec<bool>> {
     mask.and_then(|m| {
         if m.iter().all(|&b| b != 0) {
@@ -1264,126 +1213,26 @@ impl QwenImage2Plugin {
 
         let align = vae_scale.max(QWEN2_SIZE_MULTIPLE.min(vae_scale * 2));
 
-        // 1. Decode staged RGBA reference images & resolve target canvas dimensions.
-        let mut ref_decoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(req.references.len());
-        let mut bound_refs: Vec<BoundReferenceRecord> = Vec::with_capacity(req.references.len());
-        for (idx, r) in req.references.iter().enumerate() {
-            let (w, h, rgba, digest) = decode_staged_image_rgba(r)?;
-            ref_decoded.push((w, h, rgba));
-            bound_refs.push(BoundReferenceRecord {
-                digest,
-                role: if req.has_edit_target && idx == 0 {
-                    "edit".to_owned()
-                } else {
-                    "reference".to_owned()
-                },
-            });
-        }
-
-        let edit_src_raw_dims = ref_decoded.first().map(|(w, h, _)| (*w, *h));
-        let (eff_w, eff_h) = req.resolve_effective_dimensions(edit_src_raw_dims)?;
-        if !eff_w.is_multiple_of(align) || !eff_h.is_multiple_of(align) {
-            return Err(ModelError::InvalidInput(format!(
-                "Qwen-Image 2.1 dimensions ({eff_w}x{eff_h}) must be multiples of {align}"
-            )));
-        }
-
-        let mut ref_sources: Vec<SourceImage> = Vec::with_capacity(ref_decoded.len());
-        let mut ref_rgb_for_llm: Vec<TextEncodeRefMedia> = Vec::with_capacity(ref_decoded.len());
-        let mut raw_edit_source: Option<SourceImage> = None;
-        let mut outpaint_mask: Option<Vec<u8>> = None;
-
-        for (idx, (w, h, rgba)) in ref_decoded.into_iter().enumerate() {
-            let is_primary_edit =
-                idx == 0 && !req.upscale && (req.has_edit_target || req.edit_frame.is_some());
-            if is_primary_edit && let Some(effective_frame) = req.edit_frame {
-                let needs_framing = !effective_frame.is_identity()
-                    || aspect_ratio_mismatches(w, h, eff_w, eff_h);
-                if needs_framing {
-                    let rgb_over_white = composite_rgba8_over_white(&rgba);
-                    let prepared_full = prepare_edit_frame(
-                        &rgb_over_white,
-                        w,
-                        h,
-                        &effective_frame,
-                        eff_w,
-                        eff_h,
-                    )
-                    .map_err(ModelError::InvalidInput)?;
-                    outpaint_mask = prepared_full.mask_gray;
-                    let full_rgba = prepare_edit_frame_rgba8(
-                        &rgba,
-                        w,
-                        h,
-                        &effective_frame,
-                        eff_w,
-                        eff_h,
-                    )
-                    .map_err(ModelError::InvalidInput)?;
-                    if req.has_edit_target
-                        && outpaint_paste_allowed(
-                            outpaint_mask.as_deref(),
-                            &effective_frame,
-                            w,
-                            h,
-                            eff_w,
-                            eff_h,
-                        )
-                    {
-                        raw_edit_source = Some(
-                            SourceImage::rgba8(eff_w as usize, eff_h as usize, full_rgba.clone())
-                                .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-                        );
-                    }
-                    let (ref_w, ref_h) =
-                        req.resolve_reference_encode_dimensions(idx, w, h, eff_w, eff_h)?;
-                    let (vlm_rgb, vae_rgba) = if (ref_w, ref_h) == (eff_w, eff_h) {
-                        (prepared_full.rgb, full_rgba)
-                    } else {
-                        let prepared_ref = prepare_edit_frame(
-                            &rgb_over_white,
-                            w,
-                            h,
-                            &effective_frame,
-                            ref_w,
-                            ref_h,
-                        )
-                        .map_err(ModelError::InvalidInput)?;
-                        let ref_rgba = prepare_edit_frame_rgba8(
-                            &rgba,
-                            w,
-                            h,
-                            &effective_frame,
-                            ref_w,
-                            ref_h,
-                        )
-                        .map_err(ModelError::InvalidInput)?;
-                        (prepared_ref.rgb, ref_rgba)
-                    };
-                    ref_rgb_for_llm.push(TextEncodeRefMedia::Image(TextEncodeRgbImage::validated(
-                        ref_w, ref_h, vlm_rgb,
-                    )?));
-                    ref_sources.push(
-                        SourceImage::rgba8(ref_w as usize, ref_h as usize, vae_rgba)
-                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-                    );
-                    continue;
+        let ((eff_w, eff_h), mut references) = rgba_references(
+            &req.references,
+            req.has_edit_target && !req.upscale,
+            if req.upscale { None } else { req.edit_frame },
+            |source| {
+                let (w, h) = req.resolve_effective_dimensions(source)?;
+                if !w.is_multiple_of(align) || !h.is_multiple_of(align) {
+                    return Err(ModelError::InvalidInput(format!(
+                        "Qwen-Image 2.1 dimensions ({w}x{h}) must be multiples of {align}"
+                    )));
                 }
-            }
-            let (target_w, target_h) =
-                req.resolve_reference_encode_dimensions(idx, w, h, eff_w, eff_h)?;
-            let (resized_rgba, resized_rgb) =
-                resize_rgba8_and_rgb8(&rgba, w, h, target_w, target_h)?;
-            ref_rgb_for_llm.push(TextEncodeRefMedia::Image(TextEncodeRgbImage::validated(
-                target_w,
-                target_h,
-                resized_rgb,
-            )?));
-            ref_sources.push(
-                SourceImage::rgba8(target_w as usize, target_h as usize, resized_rgba)
-                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?,
-            );
-        }
+                Ok((w, h))
+            },
+            |i, (w, h), (cw, ch)| {
+                if ctx.is_cancelled() {
+                    return Err(ModelError::Cancelled);
+                }
+                req.resolve_reference_encode_dimensions(i, w, h, cw, ch)
+            },
+        )?;
 
         // 2. Encode the prompt via Qwen3-VL `qwen_image_2` mode (`pre_final_norm = true`,
         //    `return_image_pad_mask = true`).
@@ -1393,7 +1242,7 @@ impl QwenImage2Plugin {
             .text_encoder()
             .encode(&qwen_image_2_text_encode_request(
                 &effective_prompt,
-                ref_rgb_for_llm,
+                references.take_vision(),
                 0,
                 Some(expected_ctx_dim),
             ))?;
@@ -1439,11 +1288,9 @@ impl QwenImage2Plugin {
 
         // 3. Encode optional reference images via `QwenImage21Vae` with VRAM guard + exact halo
         //    row-strip OOM fallback.
-        let (ref_grids, ref_latents_bf16) = if !ref_sources.is_empty() {
-            let refs: Vec<&SourceImage> = ref_sources.iter().collect();
-            let max_ref_w = ref_sources.iter().map(|s| s.width as u32).max().unwrap_or(0);
-            let max_ref_h = ref_sources.iter().map(|s| s.height as u32).max().unwrap_or(0);
-            let needed = QwenImage21Vae::estimate_untiled_encode_vram_bytes(max_ref_w, max_ref_h);
+        let (ref_grids, ref_latents_bf16) = if !references.sources().is_empty() {
+            let refs: Vec<_> = references.sources().iter().collect();
+            let needed = references.peak_encode_bytes(QwenImage21Vae::estimate_untiled_encode_vram_bytes);
             let (grids, bytes) =
                 run_qwen2_vae_with_oom_retry(ctx, &engine, "encode", needed, |sess, strip| {
                     sess.pipeline
@@ -1454,6 +1301,7 @@ impl QwenImage2Plugin {
             (Vec::new(), None)
         };
 
+        let (bound_refs, outpaint) = references.finish();
         let h_lat = (eff_h / vae_scale) as usize;
         let w_lat = (eff_w / vae_scale) as usize;
         let img_tokens = h_lat * w_lat;
@@ -1565,27 +1413,8 @@ impl QwenImage2Plugin {
             let out_w = decoded.width;
             let out_h = decoded.height;
             let mut rgba = decoded.into_rgba8();
-            let keep_src = if req.has_edit_target && !req.upscale {
-                raw_edit_source.as_ref()
-            } else {
-                None
-            };
-            if let Some(mask) = outpaint_mask.as_deref()
-                && let Some(src) = keep_src
-            {
-                let cfg_keep = KeepUnchangedConfig::default();
-                let (preserved, _kept) = preserve_unchanged_rgba8_masked(
-                    src,
-                    Some(mask),
-                    rgba,
-                    out_w as usize,
-                    out_h as usize,
-                    &cfg_keep,
-                )
-                .map_err(|e| {
-                    ModelError::Execution(format!("qwen-image-2 edit pixel preservation failed: {e}"))
-                })?;
-                rgba = preserved;
+            if let Some(source) = &outpaint {
+                rgba = source.preserve(rgba, out_w, out_h)?;
             }
 
             let artifact = emit_rgba8_image_with_taps(
