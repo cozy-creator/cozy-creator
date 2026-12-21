@@ -121,9 +121,19 @@ pub type FnKernelTable = unsafe extern "C" fn() -> *const RawKernelTable;
 ///
 /// All resolved function pointers are kept private and borrowed strictly through `&self`
 /// accessors inside `strassen` so no function pointer can ever outlive the backing `Library`.
+/// Loaded dynamic library paired with its open backing file descriptor (on Linux) so the
+/// `/proc/self/fd/<fd>` path passed to `dlopen` can never be recycled and aliased in glibc's
+/// `link_map` while this library remains loaded. Field order guarantees `dlclose` runs BEFORE
+/// `close(fd)`.
+#[cfg(feature = "cuda")]
+struct OpenSidecarLib {
+    lib: Library,
+    _backing_file: Option<std::fs::File>,
+}
+
 #[cfg(feature = "cuda")]
 pub struct KernelSidecarBundle {
-    _lib: Library,
+    _lib: OpenSidecarLib,
     built_sm: crate::SmArch,
     sha256: String,
     schema_hash: u64,
@@ -314,23 +324,26 @@ pub struct SidecarProbeInfo {
 }
 
 #[cfg(feature = "cuda")]
-fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<Library> {
+fn dlopen_open_sidecar(file: std::fs::File, path: &Path) -> Result<OpenSidecarLib> {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd as _;
         let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
         // SAFETY: Loading the exact open fd whose bytes were just hashed/verified (zero TOCTOU).
+        // Keep `file` open inside `OpenSidecarLib` until after `dlclose` so Linux cannot reuse the
+        // numeric fd and cause glibc `dlopen("/proc/self/fd/<fd>")` to return a cached handle for
+        // a different sidecar file.
         let lib = unsafe { Library::new(&fd_path) }
             .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {} (via {fd_path}): {e}", path.display())))?;
-        drop(file);
-        Ok(lib)
+        Ok(OpenSidecarLib { lib, _backing_file: Some(file) })
     }
     #[cfg(not(target_os = "linux"))]
     {
         drop(file);
         // SAFETY: Loading a native Strassen kernel sidecar library at `path`.
-        unsafe { Library::new(path) }
-            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {e}", path.display())))
+        let lib = unsafe { Library::new(path) }
+            .map_err(|e| Error::Kernel(format!("failed to load Strassen kernel sidecar {}: {e}", path.display())))?;
+        Ok(OpenSidecarLib { lib, _backing_file: None })
     }
 }
 
@@ -351,9 +364,9 @@ pub fn probe_sidecar_abi(
     expected_arch: Option<crate::SmArch>,
 ) -> Result<SidecarProbeInfo> {
     let (file, sha256) = open_and_hash_sidecar(path)?;
-    let lib = dlopen_open_sidecar(file, path)?;
+    let open_lib = dlopen_open_sidecar(file, path)?;
     let effective_expected = expected_arch.or_else(|| expected_arch_from_sidecar_filename(path));
-    let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
+    let (table, built_sm) = load_raw_kernel_table(&open_lib.lib, path, effective_expected)?;
     Ok(SidecarProbeInfo { abi_version: table.abi_version, schema_hash: table.schema_hash, built_sm, sha256 })
 }
 
@@ -475,7 +488,7 @@ impl KernelSidecarBundle {
             expected_sha_lookup,
         )?;
         let lib = dlopen_open_sidecar(file, path)?;
-        let (table, built_sm) = load_raw_kernel_table(&lib, path, effective_expected)?;
+        let (table, built_sm) = load_raw_kernel_table(&lib.lib, path, effective_expected)?;
         *LOADED_SIDECAR_IDENTITY
             .write()
             .unwrap_or_else(|e| e.into_inner()) = Some(LoadedSidecarIdentity {
@@ -1181,7 +1194,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
         let attn_sol = StrassenAttnSolBundle::from_table(&empty);
         let quant = StrassenQuantOpsBundle::from_table(&empty);
         let bundle = KernelSidecarBundle {
-            _lib: this_lib,
+            _lib: OpenSidecarLib { lib: this_lib, _backing_file: None },
             built_sm: crate::SmArch::Sm120,
             sha256: String::new(),
             schema_hash: empty.schema_hash,

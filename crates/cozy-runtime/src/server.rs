@@ -17348,8 +17348,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             Some(expected_schema.as_str())
         );
 
-        // Overwrite the on-disk file AFTER dlopen; Hello must continue reporting the loaded handle's digest.
-        fs::write(&so_path, b"replaced-after-dlopen").expect("overwrite sidecar on disk");
+        // Atomically replace the on-disk file AFTER dlopen (never truncating the mapped inode
+        // in place, which triggers SIGBUS on Linux); Hello must keep reporting the loaded handle.
+        let staged_corrupt = dir.path().join("staged_corrupt.so");
+        fs::write(&staged_corrupt, b"replaced-after-dlopen").expect("stage corrupt sidecar");
+        fs::rename(&staged_corrupt, &so_path).expect("atomically replace sidecar on disk");
         let sha_disk =
             strassen::internal::kernels::pins::sha256_file(&so_path).expect("hash replaced file");
         assert_ne!(sha_loaded, sha_disk);
