@@ -7746,7 +7746,7 @@ impl ExecutorSession {
         match self.admit_plan_with_busy_retry(&plan, target_devs, construction, request_id, &protected) {
             Ok((reservation, gang_guard)) => {
                 let regimes = target_devs.iter().enumerate().map(|(r, &dev)| {
-                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, plan_rank_activation_bytes(&plan, profile, r)))
+                    self.vram_authority.get_or_create_device(dev, 0).select_regime(profile.to_regime_input(0, crate::gpu_residency::plan_rank_activation_bytes(&plan, profile, r)))
                 }).collect();
                 Ok((plan, reservation, gang_guard, regimes, full_plan))
             }
@@ -9060,36 +9060,6 @@ fn default_denoise_geometry_for_family(family: &str) -> DenoiseGeometry {
 )]
 pub(crate) const MIN_DRIVER_OVERHEAD_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Non-pinned dynamic/state/workspace/graph/collective working bytes for `rank` derived from a
-/// Stage-2 [`DevicePrepPlan`] without double-counting `profile.pinned_weight_bytes` or streamed
-/// block transfers (`transfer_peak_bytes`).
-fn plan_rank_activation_bytes(
-    plan: &DevicePrepPlan,
-    profile: RegimeWeightProfile,
-    rank: usize,
-) -> u64 {
-    let rank_total = plan
-        .per_rank_total_bytes
-        .get(rank)
-        .copied()
-        .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let shared_base = plan
-        .working_activation_bytes()
-        .saturating_add(plan.transfer_peak_bytes)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes);
-    let rank_collective = rank_total.saturating_sub(shared_base);
-    let non_pinned_persistent = plan
-        .persistent_state_bytes
-        .saturating_sub(strassen::plan::round_up_vmm_page(profile.pinned_weight_bytes));
-    plan.activation_peak_bytes
-        .saturating_add(plan.dynamic_bound_peak_bytes)
-        .saturating_add(non_pinned_persistent)
-        .saturating_add(plan.vendor_workspace_bytes)
-        .saturating_add(plan.graph_cost_bytes)
-        .saturating_add(rank_collective)
-}
-
 /// Compute exact live free VRAM headroom (bytes) required before invoking a construction
 /// purely from its Stage-2 [`DevicePrepPlan`], selected [`varena::ExecutionRegime`], and
 /// live currently-mapped `resident_weight_bytes` (zero magic safety constants or GPU-size gates).
@@ -9110,7 +9080,7 @@ fn plan_required_free_vram_bytes(
         .first()
         .copied()
         .unwrap_or_else(|| plan.max_rank_peak_bytes());
-    let dynamic_peak = plan_rank_activation_bytes(plan, profile, 0);
+    let dynamic_peak = crate::gpu_residency::plan_rank_activation_bytes(plan, profile, 0);
     let (weight_target, regime_peak) = match regime {
         varena::ExecutionRegime::FullResident => {
             let w = profile.total_weight_bytes;

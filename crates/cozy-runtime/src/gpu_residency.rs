@@ -216,6 +216,36 @@ impl RegimeWeightProfile {
     }
 }
 
+/// Non-pinned dynamic/state/workspace/graph/collective working bytes for `rank` derived from a
+/// Stage-2 [`DevicePrepPlan`] without double-counting `profile.pinned_weight_bytes` or streamed
+/// block transfers (`transfer_peak_bytes`).
+pub(crate) fn plan_rank_activation_bytes(
+    plan: &DevicePrepPlan,
+    profile: RegimeWeightProfile,
+    rank: usize,
+) -> u64 {
+    let rank_total = plan
+        .per_rank_total_bytes
+        .get(rank)
+        .copied()
+        .unwrap_or_else(|| plan.max_rank_peak_bytes());
+    let shared_base = plan
+        .working_activation_bytes()
+        .saturating_add(plan.transfer_peak_bytes)
+        .saturating_add(plan.vendor_workspace_bytes)
+        .saturating_add(plan.graph_cost_bytes);
+    let rank_collective = rank_total.saturating_sub(shared_base);
+    let non_pinned_persistent = plan
+        .persistent_state_bytes
+        .saturating_sub(strassen::plan::round_up_vmm_page(profile.pinned_weight_bytes));
+    plan.activation_peak_bytes
+        .saturating_add(plan.dynamic_bound_peak_bytes)
+        .saturating_add(non_pinned_persistent)
+        .saturating_add(plan.vendor_workspace_bytes)
+        .saturating_add(plan.graph_cost_bytes)
+        .saturating_add(rank_collective)
+}
+
 /// Output of [`prepare_and_admit_tape`] (`DevicePrepPlan::prepare` -> `check_admission` -> `select_regime`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TapeAdmissionOutcome {
@@ -263,7 +293,8 @@ pub fn admit_plan_with_reclaim_retry(
     }
 }
 
-/// Live Stage-2 pipeline: `DevicePrepPlan::prepare` -> `admit_device_prep_plan` -> `varena::select_regime`.
+/// Standalone Stage-2 admission helper. Shares the worker’s per-rank activation calculation.
+/// `DevicePrepPlan::prepare` -> `admit_device_prep_plan` -> `varena::select_regime`.
 pub fn prepare_and_admit_tape(
     tape: &DryRunTape,
     resolver: &dyn WorkspaceResolver,
@@ -273,8 +304,8 @@ pub fn prepare_and_admit_tape(
     let plan = DevicePrepPlan::prepare(tape, resolver, capacities.len().max(1));
     let reservation = admit_device_prep_plan(&plan, capacities)?;
     let regime_per_rank = capacities.iter().enumerate().map(|(r, cap)| {
-        let peak = plan.per_rank_total_bytes.get(r).copied().unwrap_or(plan.max_rank_peak_bytes());
-        varena::select_regime(profile.to_regime_input(cap.usable_bytes.unwrap_or(0), peak.saturating_sub(plan.persistent_state_bytes)))
+        let activation = plan_rank_activation_bytes(&plan, profile, r);
+        varena::select_regime(profile.to_regime_input(cap.usable_bytes.unwrap_or(0), activation))
     }).collect();
     Ok(TapeAdmissionOutcome { plan, reservation, regime_per_rank })
 }
@@ -1409,12 +1440,47 @@ mod tests {
     }
 
     #[test]
+    fn regime_budget_excludes_the_streamed_block_and_charges_real_activations() {
+        use strassen::plan::{OfflineUnknownResolver, ScratchArenaEvent};
+        use varena::ExecutionRegime::{DoubleBuffered, SingleBlock};
+
+        let profile = RegimeWeightProfile {
+            total_weight_bytes: 18 * GIB,
+            pinned_weight_bytes: 2 * GIB,
+            max_block_bytes: 1536 * MIB,
+            tiled_activation_bytes: 256 * MIB,
+        };
+        let capacities = [DeviceRankCapacity { rank: 0, total_bytes: Some(6 * GIB), usable_bytes: Some(6 * GIB) }];
+        let decide = |tape: &DryRunTape| {
+            let result = prepare_and_admit_tape(tape, &OfflineUnknownResolver, &capacities, profile).unwrap();
+            let choice = &result.regime_per_rank[0];
+            (choice.regime, choice.required_bytes as u64)
+        };
+        let mut tape = DryRunTape::new("streamed-block");
+        tape.set_persistent_bytes(2 * GIB);
+        tape.record_transfer("block", 1536 * MIB, 0, 0);
+        // Pinned weights + two resident blocks. Transfer is one of those two blocks.
+        assert_eq!(decide(&tape), (DoubleBuffered, 5 * GIB));
+        // An additional 512 MiB of persistent state belongs to the live working set.
+        tape.set_persistent_bytes(2 * GIB + 512 * MIB);
+        assert_eq!(decide(&tape), (DoubleBuffered, 5 * GIB + 512 * MIB));
+        tape.record_scratch_event(ScratchArenaEvent::Alloc {
+            arena: 1, alias_group: 1, aligned_bytes: GIB, epoch: 1,
+        });
+        assert_eq!(decide(&tape), (SingleBlock, 5 * GIB));
+    }
+
+    #[test]
     fn prepare_and_admit_tape_selects_four_regimes_across_6g_16g_32g_and_tracks_gpu_uuid() {
         use strassen::plan::OfflineUnknownResolver;
 
         let mut tape = DryRunTape::new("regime-sweep");
         tape.set_persistent_bytes(2 * GIB);
-        tape.record_transfer("block", 1536 * MIB, 0, 0);
+        // This four-way sweep needs actual scratch pressure. Streamed weights alone
+        // are already charged by select_regime and have their own control above.
+        tape.record_scratch_event(strassen::plan::ScratchArenaEvent::Alloc {
+            arena: 1, alias_group: 1, aligned_bytes: 1536 * MIB, epoch: 1,
+        });
         let profile = RegimeWeightProfile { total_weight_bytes: 18 * GIB, pinned_weight_bytes: 2 * GIB, max_block_bytes: 1536 * MIB, tiled_activation_bytes: 256 * MIB };
         let run = |gb: u64| prepare_and_admit_tape(&tape, &OfflineUnknownResolver, &[DeviceRankCapacity { rank: 0, total_bytes: Some(gb * GIB), usable_bytes: Some(gb * GIB) }], profile).unwrap().regime_per_rank[0].regime;
         assert_eq!([run(4), run(6), run(16), run(32)], [varena::ExecutionRegime::TiledFallback, varena::ExecutionRegime::SingleBlock, varena::ExecutionRegime::DoubleBuffered, varena::ExecutionRegime::FullResident]);
