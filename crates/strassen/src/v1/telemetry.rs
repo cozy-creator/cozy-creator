@@ -25,6 +25,7 @@ pub struct DispatchSnapshot {
     pub attn_cudnn9_causal: u64,
     pub attn_cudnn9_fallback_fa2: u64,
     pub attn_fa2_mma: u64,
+    pub attn_fa2_causal_d128: u64,
     pub attn_fa2_fp16: u64,
     pub attn_fa2_scalar: u64,
     pub attn_tiled_single_head: u64,
@@ -79,6 +80,7 @@ pub(crate) struct CapturedKernelOps {
     pub attn_cudnn9_causal: u64,
     pub attn_cudnn9_fallback_fa2: u64,
     pub attn_fa2_mma: u64,
+    pub attn_fa2_causal_d128: u64,
     pub attn_fa2_fp16: u64,
     pub attn_fa2_scalar: u64,
     pub attn_tiled_single_head: u64,
@@ -118,6 +120,7 @@ impl CapturedKernelOps {
             attn_cudnn9_causal: d.attn_cudnn9_causal,
             attn_cudnn9_fallback_fa2: d.attn_cudnn9_fallback_fa2,
             attn_fa2_mma: d.attn_fa2_mma,
+            attn_fa2_causal_d128: d.attn_fa2_causal_d128,
             attn_fa2_fp16: d.attn_fa2_fp16,
             attn_fa2_scalar: d.attn_fa2_scalar,
             attn_tiled_single_head: d.attn_tiled_single_head,
@@ -171,6 +174,7 @@ impl CapturedKernelOps {
         add_if_nz!(target.attn_cudnn9_causal, self.attn_cudnn9_causal);
         add_if_nz!(target.attn_cudnn9_fallback_fa2, self.attn_cudnn9_fallback_fa2);
         add_if_nz!(target.attn_fa2_mma, self.attn_fa2_mma);
+        add_if_nz!(target.attn_fa2_causal_d128, self.attn_fa2_causal_d128);
         add_if_nz!(target.attn_fa2_fp16, self.attn_fa2_fp16);
         add_if_nz!(target.attn_fa2_scalar, self.attn_fa2_scalar);
         add_if_nz!(target.attn_tiled_single_head, self.attn_tiled_single_head);
@@ -211,6 +215,7 @@ struct AtomicCounters {
     attn_cudnn9_causal: AtomicU64,
     attn_cudnn9_fallback_fa2: AtomicU64,
     attn_fa2_mma: AtomicU64,
+    attn_fa2_causal_d128: AtomicU64,
     attn_fa2_fp16: AtomicU64,
     attn_fa2_scalar: AtomicU64,
     attn_tiled_single_head: AtomicU64,
@@ -259,6 +264,7 @@ impl AtomicCounters {
             attn_cudnn9_causal: AtomicU64::new(0),
             attn_cudnn9_fallback_fa2: AtomicU64::new(0),
             attn_fa2_mma: AtomicU64::new(0),
+            attn_fa2_causal_d128: AtomicU64::new(0),
             attn_fa2_fp16: AtomicU64::new(0),
             attn_fa2_scalar: AtomicU64::new(0),
             attn_tiled_single_head: AtomicU64::new(0),
@@ -306,6 +312,7 @@ impl AtomicCounters {
             attn_cudnn9_causal: self.attn_cudnn9_causal.load(Ordering::Relaxed),
             attn_cudnn9_fallback_fa2: self.attn_cudnn9_fallback_fa2.load(Ordering::Relaxed),
             attn_fa2_mma: self.attn_fa2_mma.load(Ordering::Relaxed),
+            attn_fa2_causal_d128: self.attn_fa2_causal_d128.load(Ordering::Relaxed),
             attn_fa2_fp16: self.attn_fa2_fp16.load(Ordering::Relaxed),
             attn_fa2_scalar: self.attn_fa2_scalar.load(Ordering::Relaxed),
             attn_tiled_single_head: self.attn_tiled_single_head.load(Ordering::Relaxed),
@@ -470,6 +477,9 @@ impl DispatchSnapshot {
                 .attn_cudnn9_fallback_fa2
                 .saturating_sub(before.attn_cudnn9_fallback_fa2),
             attn_fa2_mma: self.attn_fa2_mma.saturating_sub(before.attn_fa2_mma),
+            attn_fa2_causal_d128: self
+                .attn_fa2_causal_d128
+                .saturating_sub(before.attn_fa2_causal_d128),
             attn_fa2_fp16: self.attn_fa2_fp16.saturating_sub(before.attn_fa2_fp16),
             attn_fa2_scalar: self.attn_fa2_scalar.saturating_sub(before.attn_fa2_scalar),
             attn_tiled_single_head: self
@@ -544,6 +554,7 @@ impl DispatchSnapshot {
             ("cudnn-gqa", self.attn_cudnn9_gqa),
             ("cudnn-causal", self.attn_cudnn9_causal),
             ("flash-attention", self.attn_fa2_mma),
+            ("flash-attention-d128-causal", self.attn_fa2_causal_d128),
             ("fp16-accum", self.attn_fa2_fp16),
             ("flash-attention-scalar", self.attn_fa2_scalar),
             ("tiled-single-head", self.attn_tiled_single_head),
@@ -591,6 +602,7 @@ impl DispatchSnapshot {
             + self.attn_cudnn9_gqa
             + self.attn_cudnn9_causal
             + self.attn_fa2_mma
+            + self.attn_fa2_causal_d128
             + self.attn_fa2_fp16
             + self.attn_fa2_scalar
             + self.attn_tiled_single_head
@@ -622,6 +634,7 @@ impl DispatchSnapshot {
             + self.attn_cudnn9_gqa
             + self.attn_cudnn9_causal
             + self.attn_fa2_mma
+            + self.attn_fa2_causal_d128
             + self.attn_fa2_fp16
             + self.attn_fa2_scalar
             + self.attn_tiled_single_head
@@ -653,7 +666,9 @@ impl DispatchSnapshot {
         match val.as_str() {
             "auto" => self.total_attention_calls() > 0,
             "cudnn" => (self.attn_cudnn9 + self.attn_cudnn9_gqa + self.attn_cudnn9_causal) > 0,
-            "flash-attention" => (self.attn_fa2_mma + self.attn_fa2_scalar) > 0,
+            "flash-attention" => {
+                (self.attn_fa2_mma + self.attn_fa2_causal_d128 + self.attn_fa2_scalar) > 0
+            }
             "fp16-accum" => self.attn_fa2_fp16 > 0,
             "int8-mma" => self.attn_int8_dense > 0,
             "int8-fp8-wgmma" => self.attn_sage2_fp8 > 0,
@@ -702,6 +717,11 @@ pub(crate) fn inc_attn_cudnn9_fallback_fa2() {
 #[inline]
 pub(crate) fn inc_attn_fa2_mma() {
     bump_counter(|c| &c.attn_fa2_mma, 1);
+}
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[inline]
+pub(crate) fn inc_attn_fa2_causal_d128() {
+    bump_counter(|c| &c.attn_fa2_causal_d128, 1);
 }
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 #[inline]

@@ -708,6 +708,13 @@ impl KernelSidecarBundle {
     }
 
     #[inline]
+    pub fn has_flash_sdpa_d128_causal(&self) -> bool {
+        self.elementwise
+            .as_ref()
+            .is_some_and(|e| e.flash_sdpa_d128_causal.is_some())
+    }
+
+    #[inline]
     pub fn has_vae_3d(&self) -> bool {
         self.vae_3d.is_some()
     }
@@ -994,7 +1001,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}\n",
     fn generated_kernel_table_and_abi_structs_match_v3_layout() {
         assert_eq!(SIDECAR_ABI_VERSION, 3);
         assert_ne!(SIDECAR_SCHEMA_HASH, 0);
-        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 246);
+        assert_eq!(KERNEL_TABLE_SLOT_COUNT, 247);
         assert_eq!(
             size_of::<RawKernelTable>(),
             24 + KERNEL_TABLE_SLOT_COUNT * size_of::<usize>(),

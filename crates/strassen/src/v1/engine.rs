@@ -2343,7 +2343,7 @@ impl Engine {
                     DType::Fp16 => true,
                     other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")),
                 };
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, is_f16).map_err(|e| e.to_string())
+                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, causal, false, is_f16).map_err(|e| e.to_string())
             }
             ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
                 if groups != 1 || dtype == DType::F32 {
@@ -2501,6 +2501,17 @@ impl Engine {
             return cuda.ops.cudnn_sdpa_causal_available();
         }
         false
+    }
+
+    /// Whether this engine can execute bottom-right causal BF16 `head_dim == 128` SDPA natively
+    /// on device (cuDNN 9 causal SDPA or `flash_attention_d128_causal` on CUDA; native on CPU/Metal).
+    pub fn has_sdpa_causal_d128(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        if let EngineBackend::Cuda(cuda) = &self.backend {
+            let _ = self.bind_current_thread_context();
+            return cuda.ops.cudnn_sdpa_causal_available() || cuda.ops.has_flash_sdpa_d128_causal();
+        }
+        true
     }
 
     /// Whether the active CUDA sidecar exports `strassen_row_softmax_bf16`.

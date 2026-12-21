@@ -1780,9 +1780,12 @@ impl Attention {
         }
 
         if !ran_native_gqa {
-            if spec.causal && !cuda.ops().cudnn_sdpa_causal_available() {
+            if spec.causal
+                && !cuda.ops().cudnn_sdpa_causal_available()
+                && !(d == 128 && cuda.ops().has_flash_sdpa_d128_causal())
+            {
                 return Err(Error::Unsupported(
-                    "CUDA causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256)".into(),
+                    "CUDA causal SDPA requires cuDNN 9 bottom-right causal SDPA support (head_dim <= 256) or flash_attention_d128_causal (head_dim == 128)".into(),
                 ));
             }
             // Transparent fallback when GQA could not use native cuDNN 9 GQA (e.g. Fa2 forced,

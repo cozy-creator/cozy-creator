@@ -31,11 +31,13 @@ use strassen_components::vae::qwen_image::{
 use crate::{
     PrefixKvCacheSpec, PrefixKvPlacement, PrefixScatterRun, PrefixSegment, QWEN2_SIZE_MULTIPLE,
     QWEN2_VAE_SCALE_FACTOR, QwenImage2Config, QwenImage2Error, QwenImage2Model, Result,
-    block_causal_sdpa_segment_bf16, build_joint_layout, qwen2_model_timestep,
-    timestep_sinusoidal_bf16,
+    build_joint_layout, qwen2_model_timestep, timestep_sinusoidal_bf16,
 };
 #[cfg(test)]
-use crate::{QWEN2_FUN_ACC_SIGMAS, QwenImage2SchedulerConfig, build_qwen2_schedule};
+use crate::{
+    QWEN2_FUN_ACC_SIGMAS, QwenImage2SchedulerConfig, block_causal_sdpa_segment_bf16,
+    build_qwen2_schedule,
+};
 #[cfg(test)]
 use strassen_components::fixture::deterministic_bf16_vec_xor as deterministic_bf16_vec;
 
@@ -319,81 +321,26 @@ impl QwenImage2Block {
         v: &Tensor,
         prefix_segments: &[PrefixSegment],
     ) -> strassen::Result<Tensor> {
-        let p_len = prefix_segments.last().map_or(0, |seg| seg.end);
-        let native_causal_avail = !s.engine().is_cuda() || s.engine().has_cudnn_sdpa_causal();
-        let mut host_qkv: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
-
-        let mut run_host_causal_fallback =
-            |seg: PrefixSegment, seg_len: usize| -> strassen::Result<Tensor> {
-                if host_qkv.is_none() {
-                    let q_p = q.narrow(1, 0, p_len)?;
-                    let k_p = k.narrow(1, 0, p_len)?;
-                    let v_p = v.narrow(1, 0, p_len)?;
-                    host_qkv = Some((
-                        q_p.contiguous(s)?.to_host_bytes(s)?,
-                        k_p.contiguous(s)?.to_host_bytes(s)?,
-                        v_p.contiguous(s)?.to_host_bytes(s)?,
-                    ));
-                }
-                let (q_b, k_b, v_b) = host_qkv.as_ref().expect("host_qkv initialized");
-                let out_b = block_causal_sdpa_segment_bf16(
-                    q_b,
-                    k_b,
-                    v_b,
-                    seg.start,
-                    seg.end,
-                    seg.end,
-                    self.attn.heads,
-                    self.attn.head_dim,
-                    seg.is_text,
-                );
-                s.from_host_bf16(&out_b, [1, seg_len, self.attn.heads, self.attn.head_dim])
-            };
-
         let mut seg_outs = Vec::with_capacity(prefix_segments.len());
         for &seg in prefix_segments {
             let seg_len = seg.end - seg.start;
             if seg_len == 0 {
                 continue;
             }
-            let out_seg = if !seg.is_text {
-                // Bidirectional reference-image segment over `0..seg.end` (100% GPU-native on CUDA & CPU).
-                let q_seg = q.narrow(1, seg.start, seg_len)?;
-                let k_seg = k.narrow(1, 0, seg.end)?;
-                let v_seg = v.narrow(1, 0, seg.end)?;
-                self.attn.forward(
-                    s,
-                    &q_seg,
-                    &k_seg,
-                    &v_seg,
-                    AttnSpec::new()
-                        .with_layer(idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps),
-                )?
-            } else if native_causal_avail {
-                // Bottom-right causal text segment over `0..seg.end` (cuDNN 9 GPU & CPU).
-                let q_seg = q.narrow(1, seg.start, seg_len)?;
-                let k_seg = k.narrow(1, 0, seg.end)?;
-                let v_seg = v.narrow(1, 0, seg.end)?;
-                match self.attn.forward(
-                    s,
-                    &q_seg,
-                    &k_seg,
-                    &v_seg,
-                    AttnSpec::new()
-                        .with_layer(idx)
-                        .with_step(step_idx)
-                        .with_total_steps(total_steps)
-                        .with_causal(true),
-                ) {
-                    Ok(t) => t,
-                    Err(strassen::Error::Unsupported(_)) => run_host_causal_fallback(seg, seg_len)?,
-                    Err(err) => return Err(err),
-                }
-            } else {
-                run_host_causal_fallback(seg, seg_len)?
-            };
+            let q_seg = q.narrow(1, seg.start, seg_len)?;
+            let k_seg = k.narrow(1, 0, seg.end)?;
+            let v_seg = v.narrow(1, 0, seg.end)?;
+            let out_seg = self.attn.forward(
+                s,
+                &q_seg,
+                &k_seg,
+                &v_seg,
+                AttnSpec::new()
+                    .with_layer(idx)
+                    .with_step(step_idx)
+                    .with_total_steps(total_steps)
+                    .with_causal(seg.is_text),
+            )?;
             seg_outs.push(out_seg);
         }
 
