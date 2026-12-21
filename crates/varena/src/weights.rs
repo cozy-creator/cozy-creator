@@ -4,15 +4,16 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::thread::ThreadId;
 
 use crate::backend::{VmmBackend, align_up, next_id};
 use crate::chunk_slab::{ChunkSha256, PhysicalVmmSlab, SlabFillClaim};
 use crate::error::{Error, Result};
-use crate::manager::{GpuMemoryManager, ReclaimProtect};
+use crate::manager::{GpuMemoryManager, ReclaimProtect, ReclaimRequestor};
 use crate::persistent::TrackedEvent;
+pub use crate::regime::{PinClass, PrefixPinSummary, ResidencyPriority};
 
 /// 3-state residency machine for every [`WeightRegion`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,18 @@ pub enum RegionState {
     Pinned,
 }
 
-/// Physical 2 MiB slab backing one slice of a [`WeightRegion`].
+/// Persistent cyclic-loop membership metadata stored on a [`WeightRegion`] so Belady-optimal
+/// tail ring eviction and back-to-front prefix eviction remain active even when no [`LoopPlan`]
+/// is currently armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LoopOrderTag {
+    pub(crate) group_id: u64,
+    pub(crate) index: usize,
+    pub(crate) total: usize,
+}
+
+/// Physical VMM allocation backing one contiguous slice (normally the full region) of a
+/// [`WeightRegion`].
 pub(crate) enum PhysicalSlab {
     Shared(Arc<PhysicalVmmSlab<u64>>),
     Owned { handle: u64, bytes: usize },
@@ -39,24 +51,6 @@ impl PhysicalSlab {
             Self::Owned { bytes, .. } => *bytes,
         }
     }
-}
-
-/// Derive a deterministic per-2MiB-slab content key for multi-slab SHA-256 deduplication.
-fn derive_slab_sha(base: ChunkSha256, slab_idx: usize, total_slabs: usize) -> ChunkSha256 {
-    if total_slabs <= 1 && slab_idx == 0 {
-        return base;
-    }
-    // Mix slab index + total slabs into the 32-byte digest deterministically (FNV-1a / XOR fold).
-    let mut out = base;
-    let idx_bytes = (slab_idx as u64).to_le_bytes();
-    let tot_bytes = (total_slabs as u64).to_le_bytes();
-    for i in 0..8 {
-        out[i] ^= idx_bytes[i].wrapping_mul(0x9e).wrapping_add(i as u8);
-        out[8 + i] ^= tot_bytes[i].wrapping_mul(0x37).wrapping_add(0x5a);
-        out[16 + i] = out[16 + i].wrapping_add(idx_bytes[i] ^ 0xa5);
-        out[24 + i] = out[24 + i].wrapping_add(tot_bytes[i] ^ 0x3c);
-    }
-    out
 }
 
 /// Data source supplying bytes for a [`WeightRegion`] and optional D2H capture before eviction.
@@ -425,6 +419,8 @@ pub(crate) struct RegionInner {
     pub(crate) last_used_seq: u64,
     /// True if filled ahead of demand and not yet consumed.
     pub(crate) prefetched_unused: bool,
+    /// Persistent cyclic-loop membership metadata (`group_id`, `index`, `total`).
+    pub(crate) loop_order: Option<LoopOrderTag>,
 }
 
 struct RegionSyncWaitGuard<'a> {
@@ -551,6 +547,8 @@ pub struct WeightRegion {
     pub(crate) granularity: usize,
     pub(crate) evict_capture_needed: AtomicBool,
     pub(crate) high_priority: AtomicBool,
+    pub(crate) pin_class: AtomicU8,
+    pub(crate) pin_class_explicit: AtomicBool,
     pub(crate) inner: Mutex<RegionInner>,
     pub(crate) fill_done: Condvar,
 }
@@ -587,6 +585,8 @@ impl WeightRegion {
             granularity: gran,
             evict_capture_needed: AtomicBool::new(false),
             high_priority: AtomicBool::new(false),
+            pin_class: AtomicU8::new(PinClass::Evictable as u8),
+            pin_class_explicit: AtomicBool::new(false),
             inner: Mutex::new(RegionInner {
                 state: RegionState::Unmapped,
                 pin_count: 0,
@@ -601,6 +601,7 @@ impl WeightRegion {
                 quarantined_resources: Vec::new(),
                 last_used_seq: 0,
                 prefetched_unused: false,
+                loop_order: None,
             }),
             fill_done: Condvar::new(),
         });
@@ -636,6 +637,11 @@ impl WeightRegion {
     #[inline]
     pub fn rounded_bytes(&self) -> usize {
         self.rounded_bytes
+    }
+
+    #[inline]
+    pub fn granularity(&self) -> usize {
+        self.granularity
     }
 
     #[inline]
@@ -675,7 +681,7 @@ impl WeightRegion {
         self.evict_capture_needed.load(Ordering::Acquire)
     }
 
-    /// Mark this region as high priority (kept resident ahead of streamed blocks during Rung 3).
+    /// Mark this region as high priority (kept resident ahead of streamed blocks during Rung 2).
     #[inline]
     pub fn set_high(&self, high: bool) {
         self.high_priority.store(high, Ordering::Release);
@@ -684,6 +690,66 @@ impl WeightRegion {
     #[inline]
     pub fn is_high(&self) -> bool {
         self.high_priority.load(Ordering::Acquire)
+    }
+
+    /// Persistent residency priority class ([`PinClass::LoopPrefix`], [`PinClass::StreamTail`],
+    /// or [`PinClass::Evictable`]).
+    #[inline]
+    pub fn pin_class(&self) -> PinClass {
+        PinClass::from_u8(self.pin_class.load(Ordering::Acquire))
+    }
+
+    /// Explicitly assign a persistent [`PinClass`] to this region (takes precedence over
+    /// automatic `LoopPlan` prefix inference).
+    #[inline]
+    pub fn set_pin_class(&self, class: PinClass) {
+        self.pin_class.store(class as u8, Ordering::Release);
+        self.pin_class_explicit.store(true, Ordering::Release);
+    }
+
+    /// Clear any explicit [`PinClass`] override and reset to [`PinClass::Evictable`].
+    #[inline]
+    pub fn reset_pin_class(&self) {
+        self.pin_class.store(PinClass::Evictable as u8, Ordering::Release);
+        self.pin_class_explicit.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_pin_class_explicit(&self) -> bool {
+        self.pin_class_explicit.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_pin_class_auto(&self, class: PinClass) {
+        if !self.pin_class_explicit.load(Ordering::Acquire) {
+            self.pin_class.store(class as u8, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn set_loop_order(&self, order: Option<LoopOrderTag>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.loop_order = order;
+    }
+
+    pub(crate) fn set_loop_order_if_unset(&self, order: LoopOrderTag) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.loop_order.is_none() || !self.pin_class_explicit.load(Ordering::Acquire) {
+            inner.loop_order = Some(order);
+        }
+    }
+
+    pub(crate) fn loop_order(&self) -> Option<LoopOrderTag> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).loop_order
+    }
+
+    pub(crate) fn reclaim_requestor(&self) -> ReclaimRequestor {
+        let order = self.loop_order();
+        ReclaimRequestor {
+            region_id: self.id,
+            pin_class: self.pin_class(),
+            loop_group_id: order.map(|o| o.group_id),
+            loop_index: order.map(|o| o.index),
+        }
     }
 
     /// Returns `true` if this region is protected from eviction/unmapping because it overlaps an
@@ -746,9 +812,10 @@ impl WeightRegion {
                 }
                 inner.pin_count += 1;
                 inner.state = RegionState::Pinned;
+                let was_prefetched_unused = inner.prefetched_unused;
                 inner.prefetched_unused = false;
                 inner.last_used_seq = self.manager.next_lru_seq();
-                self.manager.record_weight_hit();
+                self.manager.record_weight_hit(!was_prefetched_unused);
                 drop(inner);
                 let _ = self.manager.notify_region_used(self);
                 return Ok(Pin {
@@ -814,9 +881,10 @@ impl WeightRegion {
             if matches!(inner.state, RegionState::Mapped | RegionState::Pinned) {
                 inner.pin_count += 1;
                 inner.state = RegionState::Pinned;
+                let was_prefetched_unused = inner.prefetched_unused;
                 inner.prefetched_unused = false;
                 inner.last_used_seq = self.manager.next_lru_seq();
-                self.manager.record_weight_hit();
+                self.manager.record_weight_hit(!was_prefetched_unused);
                 Some(inner.producer_fences.clone())
             } else {
                 inner.filling = true;
@@ -977,18 +1045,22 @@ impl WeightRegion {
         self.manager.reclaim_single_region(self.id, sync_fences)
     }
 
-    /// Map 2 MiB physical slabs (using `ChunkSlabPool` SHA-256 dedup when `content_sha` is set)
-    /// and invoke `source.fill(...)` if any slab still needs population.
+    /// Map ONE contiguous physical VMM handle of `self.rounded_bytes` (aligned to 2 MiB
+    /// granularity, using `ChunkSlabPool` SHA-256 dedup when `content_sha` is set) and invoke
+    /// `source.fill(...)` if the backing still needs population.
     ///
-    /// Guarantees (`var-045` & `var-046`):
-    /// - Every fresh physical slab reserves and commits its accounting token 1-to-1 inside `create`
-    ///   so concurrent dedup losers undo their OWN charge with zero underflow.
-    /// - Non-deduplicated multi-slab regions reserve the ENTIRE `self.rounded_bytes` atomically
-    ///   before allocating any physical page.
-    /// - Deduplicated slabs with an in-flight [`SlabAsyncFence`] ALWAYS propagate that fence onto
-    ///   this region and order `consumer_stream` behind the producer event before returning a `Pin`.
-    /// - Mixed hit/miss multi-slab fills NEVER overwrite an already-shared `AlreadyReady` slab
-    ///   (replacing any pre-existing shared slab with a private owned slab before invoking `source.fill`).
+    /// Guarantees (`var-045`, `var-046`, Owner decision 2026-12-21):
+    /// - Eliminates the per-2 MiB slab VMM ioctl storm (`1` `cuMemCreate` + `1` `cuMemMap` + `1`
+    ///   `cuMemSetAccess` per region instead of `rounded_bytes / 2 MiB` × 3 = 100×–200× fewer
+    ///   driver calls, and at most 1 `check_foreign_pressure` query per region).
+    /// - Every fresh physical handle reserves and commits its accounting token 1-to-1 inside
+    ///   `create` so concurrent dedup losers undo their OWN charge with zero underflow.
+    /// - Deduplicated handles with an in-flight [`SlabAsyncFence`] ALWAYS propagate that fence
+    ///   onto this region and order `consumer_stream` behind the producer event before returning
+    ///   a `Pin`.
+    /// - If a concurrent writer aborts/cancels mid-fill on a deduplicated handle, waiting
+    ///   borrowers cleanly re-claim `SlabFillClaim::Claimed` and complete the fill instead of
+    ///   failing with `Error::Busy`.
     fn map_and_fill(
         self: &Arc<Self>,
         consumer_stream: Option<u64>,
@@ -996,8 +1068,8 @@ impl WeightRegion {
         margin_bytes: usize,
     ) -> Result<Option<Pin>> {
         // Close the TOCTOU window between `is_stream_capturing(stream)` and `create_physical` +
-        // `map` (`var-048`): while `_vmm_guard` is held, `enter_capture(stream)` waits until all
-        // physical slabs for this region finish mapping before starting capture.
+        // `map` (`var-048`): while `_vmm_guard` is held, `enter_capture(stream)` waits until the
+        // physical backing for this region finishes mapping before starting capture.
         let _vmm_guard = match consumer_stream {
             Some(stream) => Some(
                 self.manager
@@ -1005,149 +1077,124 @@ impl WeightRegion {
             ),
             None => None,
         };
-        let gran = self.granularity;
-        let num_slabs = self.rounded_bytes / gran;
-        let mut slabs: Vec<PhysicalSlab> = Vec::with_capacity(num_slabs);
+        let bytes = self.rounded_bytes;
+        let requestor = self.reclaim_requestor();
+        let mut slabs: Vec<PhysicalSlab> = Vec::with_capacity(1);
         let mut claimed_shared: Vec<Arc<PhysicalVmmSlab<u64>>> = Vec::new();
-        let mut claimed_indices: Vec<bool> = vec![false; num_slabs];
         let mut inherited_fences: Vec<(usize, Arc<SlabAsyncFence>)> = Vec::new();
-        let mut all_ready_from_dedup = self.content_sha.is_some();
+        let mut all_ready_from_dedup = false;
 
         if let Some(base_sha) = self.content_sha {
-            for idx in 0..num_slabs {
-                let va = self.base_va + (idx * gran) as u64;
-                let slab_sha = derive_slab_sha(base_sha, idx, num_slabs);
-                let backend_for_release = Arc::clone(&self.backend);
-                let manager_for_release = Arc::clone(&self.manager);
-                let acq = self.manager.chunk_slab_pool().get_or_try_create(
-                    slab_sha,
-                    gran,
-                    || {
-                        let mut reservation = if free_only {
-                            let need = gran.saturating_add(margin_bytes);
-                            if self.manager.free_bytes() < need {
-                                return Err(Error::OutOfMemory {
-                                    requested_bytes: gran,
-                                });
-                            }
-                            self.manager
-                                .try_reserve_vram_no_reclaim_on_stream(gran, consumer_stream)?
-                        } else {
-                            self.manager.reserve_vram_with_reclaim_on_stream(
-                                gran,
-                                ReclaimProtect::NONE,
-                                consumer_stream,
-                            )?
-                        };
-                        let handle = if free_only {
-                            reservation.allocate_physical_slab_no_reclaim(gran)?
-                        } else {
-                            reservation.allocate_physical_slab(gran, ReclaimProtect::NONE)?
-                        };
-                        // Commit accounting 1-to-1 with `handle` creation so both the winner's
-                        // final drop AND any concurrent dedup loser's immediate `fallback_release`
-                        // pair cleanly with zero underflow (`var-046`).
-                        reservation.commit_to_weight(gran);
-                        Ok(handle)
-                    },
-                    move |handle, bytes| {
-                        let _ = backend_for_release.release_physical(handle);
-                        manager_for_release.account_weight_sub(bytes);
-                    },
-                );
-                let acq = match acq {
-                    Ok(a) => a,
-                    Err(err) => {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(err);
-                    }
-                };
+            let backend_for_release = Arc::clone(&self.backend);
+            let manager_for_release = Arc::clone(&self.manager);
+            let acq = self.manager.chunk_slab_pool().get_or_try_create(
+                base_sha,
+                bytes,
+                || {
+                    let mut reservation = if free_only {
+                        let need = bytes.saturating_add(margin_bytes);
+                        if self.manager.free_bytes() < need {
+                            return Err(Error::OutOfMemory {
+                                requested_bytes: bytes,
+                            });
+                        }
+                        self.manager
+                            .try_reserve_vram_no_reclaim_on_stream(bytes, consumer_stream)?
+                    } else {
+                        self.manager.reserve_vram_with_reclaim_on_stream_for_region(
+                            bytes,
+                            ReclaimProtect::NONE,
+                            consumer_stream,
+                            Some(requestor),
+                        )?
+                    };
+                    let handle = if free_only {
+                        reservation.allocate_physical_slab_no_reclaim(bytes)?
+                    } else {
+                        reservation.allocate_physical_slab_for_region(
+                            bytes,
+                            ReclaimProtect::NONE,
+                            Some(requestor),
+                        )?
+                    };
+                    // Commit accounting 1-to-1 with `handle` creation so both the winner's final
+                    // drop AND any concurrent dedup loser's immediate `fallback_release` pair
+                    // cleanly with zero underflow (`var-046`).
+                    reservation.commit_to_weight(bytes);
+                    Ok(handle)
+                },
+                move |handle, slab_bytes| {
+                    let _ = backend_for_release.release_physical(handle);
+                    manager_for_release.account_weight_sub(slab_bytes);
+                },
+            )?;
+            loop {
                 match acq.slab.try_begin_fill() {
                     SlabFillClaim::AlreadyReady => {
-                        if let Err(err) =
-                            self.inspect_shared_slab_fence(idx, &acq.slab, &mut inherited_fences)
-                        {
-                            self.rollback_partial_map(&slabs, &claimed_shared);
-                            return Err(err);
-                        }
+                        self.inspect_shared_slab_fence(0, &acq.slab, &mut inherited_fences)?;
+                        all_ready_from_dedup = true;
+                        break;
                     }
                     SlabFillClaim::Claimed => {
                         all_ready_from_dedup = false;
-                        claimed_indices[idx] = true;
                         claimed_shared.push(Arc::clone(&acq.slab));
+                        break;
                     }
                     SlabFillClaim::Busy => {
-                        // Wait for concurrent writer on aliased SHA slab.
+                        // Wait for concurrent writer on aliased SHA slab. If that writer
+                        // aborted/cancelled (`Empty`), loop and re-attempt `try_begin_fill()` so
+                        // this borrower cleanly completes the shared fill instead of failing!
                         acq.slab.wait_while_filling();
-                        if !acq.slab.is_ready() {
-                            self.rollback_partial_map(&slabs, &claimed_shared);
-                            return Err(Error::Busy);
-                        }
-                        if let Err(err) =
-                            self.inspect_shared_slab_fence(idx, &acq.slab, &mut inherited_fences)
-                        {
-                            self.rollback_partial_map(&slabs, &claimed_shared);
-                            return Err(err);
+                        if acq.slab.is_ready() {
+                            self.inspect_shared_slab_fence(0, &acq.slab, &mut inherited_fences)?;
+                            all_ready_from_dedup = true;
+                            break;
                         }
                     }
                 }
-                if let Err(err) = self.backend.map(va, gran, acq.slab.handle()) {
-                    self.rollback_partial_map(&slabs, &claimed_shared);
-                    return Err(err);
-                }
-                slabs.push(PhysicalSlab::Shared(acq.slab));
             }
+            if let Err(err) = self.backend.map(self.base_va, bytes, acq.slab.handle()) {
+                self.rollback_partial_map(&slabs, &claimed_shared);
+                return Err(err);
+            }
+            slabs.push(PhysicalSlab::Shared(acq.slab));
         } else {
-            // Non-deduplicated region: reserve the ENTIRE physical span upfront (`var-046`).
+            // Non-deduplicated region: reserve and allocate ONE contiguous physical VMM handle!
             let mut reservation = if free_only {
-                if self.manager.free_bytes() < self.rounded_bytes.saturating_add(margin_bytes) {
+                if self.manager.free_bytes() < bytes.saturating_add(margin_bytes) {
                     return Err(Error::OutOfMemory {
-                        requested_bytes: self.rounded_bytes,
+                        requested_bytes: bytes,
                     });
                 }
                 self.manager
-                    .try_reserve_vram_no_reclaim_on_stream(self.rounded_bytes, consumer_stream)?
+                    .try_reserve_vram_no_reclaim_on_stream(bytes, consumer_stream)?
             } else {
-                self.manager.reserve_vram_with_reclaim_on_stream(
-                    self.rounded_bytes,
+                self.manager.reserve_vram_with_reclaim_on_stream_for_region(
+                    bytes,
                     ReclaimProtect::NONE,
                     consumer_stream,
+                    Some(requestor),
                 )?
             };
-            for idx in 0..num_slabs {
-                let va = self.base_va + (idx * gran) as u64;
-                let handle = if free_only {
-                    match reservation.allocate_physical_slab_no_reclaim(gran) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.rollback_partial_map(&slabs, &claimed_shared);
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
-                        Ok(h) => h,
-                        Err(err) => {
-                            self.rollback_partial_map(&slabs, &claimed_shared);
-                            return Err(err);
-                        }
-                    }
-                };
-                if let Err(err) = self.backend.map(va, gran, handle) {
-                    let _ = self.backend.release_physical(handle);
-                    self.rollback_partial_map(&slabs, &claimed_shared);
-                    return Err(err);
-                }
-                reservation.commit_to_weight(gran);
-                slabs.push(PhysicalSlab::Owned {
-                    handle,
-                    bytes: gran,
-                });
+            let handle = if free_only {
+                reservation.allocate_physical_slab_no_reclaim(bytes)?
+            } else {
+                reservation.allocate_physical_slab_for_region(
+                    bytes,
+                    ReclaimProtect::NONE,
+                    Some(requestor),
+                )?
+            };
+            if let Err(err) = self.backend.map(self.base_va, bytes, handle) {
+                let _ = self.backend.release_physical(handle);
+                return Err(err);
             }
+            reservation.commit_to_weight(bytes);
+            slabs.push(PhysicalSlab::Owned { handle, bytes });
         }
 
-        // If EVERY 2 MiB slab hit ChunkSlabPool as already Ready -> ZERO PCIe H2D copy!
-        // Still MUST order `consumer_stream` behind every inherited async producer fence (`var-045`).
+        // If the deduplicated physical handle hit `ChunkSlabPool` as already Ready -> ZERO PCIe H2D!
+        // Still MUST order `consumer_stream` behind any inherited async producer fence (`var-045`).
         if all_ready_from_dedup {
             let fences: Vec<Arc<SlabAsyncFence>> =
                 inherited_fences.into_iter().map(|(_, f)| f).collect();
@@ -1180,86 +1227,8 @@ impl WeightRegion {
             }
         }
 
-        // Mixed hit/miss multi-slab region: `source.fill(...)` writes the entire contiguous
-        // `[base_va .. base_va + len)`, so NEVER overwrite an already-shared `AlreadyReady` slab
-        // that another live region may be reading (`var-045`)! Replace any non-claimed shared
-        // slabs with private owned slabs before handing `Fill` to `source.fill`.
-        for idx in 0..slabs.len() {
-            let is_already_shared =
-                matches!(slabs[idx], PhysicalSlab::Shared(_)) && !claimed_indices[idx];
-            if !is_already_shared {
-                continue;
-            }
-            let va = self.base_va + (idx * gran) as u64;
-            let mut reservation = if free_only {
-                if self.manager.free_bytes() < gran.saturating_add(margin_bytes) {
-                    self.rollback_partial_map(&slabs, &claimed_shared);
-                    return Err(Error::OutOfMemory {
-                        requested_bytes: gran,
-                    });
-                }
-                match self
-                    .manager
-                    .try_reserve_vram_no_reclaim_on_stream(gran, consumer_stream)
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(err);
-                    }
-                }
-            } else {
-                match self.manager.reserve_vram_with_reclaim_on_stream(
-                    gran,
-                    ReclaimProtect::NONE,
-                    consumer_stream,
-                ) {
-                    Ok(r) => r,
-                    Err(err) => {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(err);
-                    }
-                }
-            };
-            let handle = if free_only {
-                match reservation.allocate_physical_slab_no_reclaim(gran) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(err);
-                    }
-                }
-            } else {
-                match reservation.allocate_physical_slab(gran, ReclaimProtect::NONE) {
-                    Ok(h) => h,
-                    Err(err) => {
-                        self.rollback_partial_map(&slabs, &claimed_shared);
-                        return Err(err);
-                    }
-                }
-            };
-            if let Err(err) = self.backend.unmap(va, gran) {
-                let _ = self.backend.release_physical(handle);
-                self.manager.mark_poisoned(&err);
-                self.rollback_partial_map(&slabs, &claimed_shared);
-                return Err(err);
-            }
-            if let Err(err) = self.backend.map(va, gran, handle) {
-                let _ = self.backend.release_physical(handle);
-                // Re-map failure leaves VA unmapped; remove the replaced slot cleanly on rollback.
-                slabs.remove(idx);
-                self.rollback_partial_map(&slabs, &claimed_shared);
-                return Err(err);
-            }
-            reservation.commit_to_weight(gran);
-            slabs[idx] = PhysicalSlab::Owned {
-                handle,
-                bytes: gran,
-            };
-        }
-
-        // Install slabs before running Source::fill off-lock, and release `_vmm_guard` once
-        // physical slab mapping is complete (any driver VMM `cuMemCreate`/`cuMemMap` is done).
+        // Install physical handle before running `Source::fill` off-lock, and release `_vmm_guard`
+        // once driver VMM `cuMemCreate`/`cuMemMap` is done.
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.slabs = slabs;
@@ -1324,12 +1293,15 @@ impl WeightRegion {
         for s in claimed_shared {
             s.abort_fill();
         }
-        for (idx, slab) in mapped.iter().enumerate() {
-            let va = self.base_va + (idx * self.granularity) as u64;
-            if let Err(err) = self.backend.unmap(va, slab.bytes()) {
+        let mut va = self.base_va;
+        for slab in mapped {
+            let bytes = slab.bytes();
+            if let Err(err) = self.backend.unmap(va, bytes) {
                 self.manager.mark_poisoned(&err);
+                va = va.saturating_add(bytes as u64);
                 continue;
             }
+            va = va.saturating_add(bytes as u64);
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(*handle);
                 self.manager.account_weight_sub(*bytes);
@@ -1353,12 +1325,15 @@ impl WeightRegion {
                 return;
             }
         };
-        for (idx, slab) in old_slabs.into_iter().enumerate() {
-            let va = self.base_va + (idx * self.granularity) as u64;
-            if let Err(err) = self.backend.unmap(va, slab.bytes()) {
+        let mut va = self.base_va;
+        for slab in old_slabs {
+            let bytes = slab.bytes();
+            if let Err(err) = self.backend.unmap(va, bytes) {
                 self.manager.mark_poisoned(&err);
+                va = va.saturating_add(bytes as u64);
                 continue;
             }
+            va = va.saturating_add(bytes as u64);
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(handle);
                 self.manager.account_weight_sub(bytes);
@@ -1616,16 +1591,18 @@ impl WeightRegion {
         };
         let mut freed = 0usize;
         let mut unmap_failed = false;
-        for (idx, slab) in slabs.into_iter().enumerate() {
-            let va = self.base_va + (idx * self.granularity) as u64;
+        let mut va = self.base_va;
+        for slab in slabs {
             let bytes = slab.bytes();
             if let Err(err) = self.backend.unmap(va, bytes) {
                 self.manager.mark_poisoned(&err);
                 // Keep still-mapped slab handle alive so physical backing is never freed while mapped.
                 std::mem::forget(slab);
                 unmap_failed = true;
+                va = va.saturating_add(bytes as u64);
                 continue;
             }
+            va = va.saturating_add(bytes as u64);
             match slab {
                 PhysicalSlab::Owned { handle, bytes } => {
                     let _ = self.backend.release_physical(handle);
@@ -1687,12 +1664,15 @@ impl Drop for WeightRegion {
             std::mem::forget(leaked_slabs);
             return;
         }
-        for (idx, slab) in inner.slabs.drain(..).enumerate() {
-            let va = self.base_va + (idx * self.granularity) as u64;
-            if self.backend.unmap(va, slab.bytes()).is_err() {
+        let mut va = self.base_va;
+        for slab in inner.slabs.drain(..) {
+            let bytes = slab.bytes();
+            if self.backend.unmap(va, bytes).is_err() {
                 std::mem::forget(slab);
+                va = va.saturating_add(bytes as u64);
                 continue;
             }
+            va = va.saturating_add(bytes as u64);
             if let PhysicalSlab::Owned { handle, bytes } = slab {
                 let _ = self.backend.release_physical(handle);
                 self.manager.account_weight_sub(bytes);
@@ -1855,6 +1835,12 @@ impl Fill {
     #[inline]
     pub fn device(&self) -> i32 {
         self.region.device()
+    }
+
+    /// Persistent [`PinClass`] of the destination [`WeightRegion`].
+    #[inline]
+    pub fn pin_class(&self) -> PinClass {
+        self.region.pin_class()
     }
 
     /// Commit a synchronous fill whose H2D copies have already completed on the GPU.
@@ -2087,6 +2073,7 @@ impl Drop for FillSession {
 
 struct LoopPhase {
     name: String,
+    group_id: u64,
     regions: Vec<Arc<WeightRegion>>,
     id_positions: BTreeMap<u64, usize>,
 }
@@ -2138,8 +2125,18 @@ impl LoopPlan {
                     deduped.push(r);
                 }
             }
+            let group_id = next_id();
+            let total = deduped.len();
+            for (pos, r) in deduped.iter().enumerate() {
+                r.set_loop_order_if_unset(LoopOrderTag {
+                    group_id,
+                    index: pos,
+                    total,
+                });
+            }
             phases.push(LoopPhase {
                 name,
+                group_id,
                 regions: deduped,
                 id_positions,
             });
@@ -2161,13 +2158,47 @@ impl LoopPlan {
         self.manager.device_ordinal()
     }
 
+    /// Explicitly pin the maximum [`PinClass::LoopPrefix`] prefix of phase `name` that fits
+    /// within `budget_bytes` (marking remaining tail blocks [`PinClass::StreamTail`]).
+    pub fn pin_prefix(&self, name: &str, budget_bytes: usize) -> Result<PrefixPinSummary> {
+        let phase = self
+            .phases
+            .iter()
+            .find(|p| p.name == name)
+            .ok_or(Error::Invalid("unknown phase in LoopPlan"))?;
+        let ids: Vec<u64> = phase.regions.iter().map(|r| r.id()).collect();
+        Ok(self.manager.pin_loop_prefix(&ids, budget_bytes))
+    }
+
     /// Activate phase `name` on this plan's [`GpuMemoryManager`].
+    ///
+    /// If the phase exceeds currently available weight capacity and its regions have not been
+    /// explicitly classified via [`GpuMemoryManager::pin_loop_prefix`] / [`WeightRegion::set_pin_class`],
+    /// automatically applies persistent `LoopPrefix` / `StreamTail` residency classes so Belady
+    /// prefix retention persists even if the plan is later deactivated during warmup/capture.
     pub fn activate(self: &Arc<Self>, name: &str) -> Result<()> {
         let phase_idx = self
             .phases
             .iter()
             .position(|p| p.name == name)
             .ok_or(Error::Invalid("unknown phase in LoopPlan"))?;
+        let phase = &self.phases[phase_idx];
+        if phase.regions.len() > 1 && !phase.regions.iter().any(|r| r.is_pin_class_explicit()) {
+            let total_phase_bytes: usize = phase
+                .regions
+                .iter()
+                .map(|r| r.rounded_bytes())
+                .fold(0usize, usize::saturating_add);
+            let available_weight_budget = self.manager.auto_prefix_weight_budget_for(&phase.regions);
+            if total_phase_bytes > available_weight_budget && available_weight_budget > 0 {
+                let _ = self.manager.apply_loop_prefix_auto(
+                    phase.group_id,
+                    &phase.regions,
+                    available_weight_budget,
+                    1,
+                );
+            }
+        }
         self.manager.activate_loop_plan(self, phase_idx)
     }
 

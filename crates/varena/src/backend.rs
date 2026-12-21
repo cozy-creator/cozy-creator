@@ -871,6 +871,9 @@ pub(crate) mod mock {
         fail_next_sync_event: Option<Error>,
         fail_next_map_on_call: Option<usize>,
         map_calls: usize,
+        create_physical_calls: usize,
+        total_map_calls: usize,
+        total_unmap_calls: usize,
         on_create_physical: Option<Arc<dyn Fn() + Send + Sync>>,
     }
 
@@ -914,6 +917,9 @@ pub(crate) mod mock {
                     fail_next_sync_event: None,
                     fail_next_map_on_call: None,
                     map_calls: 0,
+                    create_physical_calls: 0,
+                    total_map_calls: 0,
+                    total_unmap_calls: 0,
                     on_create_physical: None,
                 }),
                 on_sync_event: Mutex::new(None),
@@ -1002,6 +1008,18 @@ pub(crate) mod mock {
         pub(crate) fn ctx_synchronize_calls(&self) -> usize {
             self.state.lock().unwrap().ctx_synchronize_calls
         }
+
+        pub(crate) fn create_physical_calls(&self) -> usize {
+            self.state.lock().unwrap().create_physical_calls
+        }
+
+        pub(crate) fn total_map_calls(&self) -> usize {
+            self.state.lock().unwrap().total_map_calls
+        }
+
+        pub(crate) fn total_unmap_calls(&self) -> usize {
+            self.state.lock().unwrap().total_unmap_calls
+        }
     }
 
     impl VmmBackend for MockBackend {
@@ -1055,6 +1073,7 @@ pub(crate) mod mock {
             }
             let h = st.next_handle;
             st.next_handle += 1;
+            st.create_physical_calls += 1;
             st.physical_handles.insert(h, bytes);
             st.allocated_bytes += bytes;
             Ok(h)
@@ -1063,6 +1082,7 @@ pub(crate) mod mock {
         fn map(&self, va: u64, bytes: usize, handle: u64) -> Result<()> {
             let mut st = self.state.lock().unwrap();
             st.map_calls += 1;
+            st.total_map_calls += 1;
             if st.fail_next_map_on_call == Some(st.map_calls) {
                 st.fail_next_map_on_call = None;
                 return Err(Error::Cuda {
@@ -1080,6 +1100,7 @@ pub(crate) mod mock {
         fn unmap(&self, va: u64, _bytes: usize) -> Result<()> {
             let mut st = self.state.lock().unwrap();
             st.mapped_ranges.remove(&va);
+            st.total_unmap_calls += 1;
             *st.unmap_counts.entry(va).or_insert(0) += 1;
             Ok(())
         }
