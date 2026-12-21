@@ -923,13 +923,25 @@ impl Runs {
                 references.extend(crate::published::card_objects(&self.objects, actor, card)?);
             }
         }
-        // cr-359: enforce staged-input allowlist synchronously at admission whenever the callable's
-        // interface is already locally known (installations, builtins, or sent install cards);
-        // `prepare()` enforces the same check unconditionally before any executor sees the run.
+        // cr-359 / N6: refuse retired fields loudly, fold/validate aliases, and enforce staged-input
+        // allowlist synchronously at admission whenever the callable's interface is already locally
+        // known (installations, builtins, or sent install cards); `prepare()` enforces the same
+        // check unconditionally before any executor sees the run.
         if !spec.warm && !spec.remove && spec.set.is_none() && !spec.entrypoint.is_empty() {
             if let Some(interface) = self.draft_interface(actor, spec)? {
                 if let Some(entry) = api::interface::entrypoint(&interface, &spec.entrypoint) {
-                    inputs::validate_request_inputs(entry, &spec.input, &spec.inputs)?;
+                    let package = match &spec.source {
+                        Source::Release { package, .. } => Some(package.as_str()),
+                        Source::Installation(alias) => Some(alias.as_str()),
+                        Source::Models => None,
+                    };
+                    inputs::validate_request_inputs_with_interface(
+                        Some(&interface),
+                        entry,
+                        package,
+                        &spec.input,
+                        &spec.inputs,
+                    )?;
                 }
             }
         }
@@ -1051,6 +1063,7 @@ impl Runs {
                     let origin = if code.starts_with("invalid")
                         || code.ends_with("_absent")
                         || code == executor_api::INPUT_NOT_STAGED_CODE
+                        || code == inputs::OPTION_RETIRED_CODE
                     {
                         6
                     } else {
@@ -1621,7 +1634,13 @@ impl Runs {
         }
         if !spec.warm {
             if let Some(entry) = declared {
-                let ignored = inputs::validate_and_strip_request(entry, &mut spec.input, &spec.inputs)?;
+                let ignored = inputs::validate_and_strip_request_with_interface(
+                    Some(&interface),
+                    entry,
+                    Some(&installation.package),
+                    &mut spec.input,
+                    &spec.inputs,
+                )?;
                 let target = format!("{}/{}", installation.package, spec.entrypoint);
                 if let Some(warning) = inputs::unknown_fields_warning(&target, &ignored) {
                     self.warn(id, "unknown_field", &warning);
