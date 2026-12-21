@@ -688,6 +688,7 @@ pub fn plan_residency_ladder(
         0,
         arena.vmm_window_bytes,
     )?;
+    let mut any_pushed = full_resident_fit;
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
     // Maximizes permanently pinned prefix 0..K to eliminate LRU Belady thrashing!
@@ -702,7 +703,7 @@ pub fn plan_residency_ladder(
                 let stepdown_k = (num_blocks / 2).clamp(1, num_blocks - 3);
                 let k = stepdown_k.min(max_k);
                 if k >= 1 && k + 2 < num_blocks {
-                    let _ = try_push_tier(
+                    any_pushed |= try_push_tier(
                         ResidencyMode::PartialResidentPin {
                             pinned_prefix_blocks: k,
                             tail_ring_slots: 2,
@@ -714,7 +715,7 @@ pub fn plan_residency_ladder(
                 }
             }
         } else if max_k >= 1 && num_blocks - max_k >= 2 {
-            let _ = try_push_tier(
+            any_pushed |= try_push_tier(
                 ResidencyMode::PartialResidentPin {
                     pinned_prefix_blocks: max_k,
                     tail_ring_slots: 2,
@@ -728,7 +729,7 @@ pub fn plan_residency_ladder(
 
     // Tier 3: FullDoubleBuffered { ring_slots: 2 }.
     if num_blocks >= 2 {
-        let _ = try_push_tier(
+        any_pushed |= try_push_tier(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
             2,
@@ -738,7 +739,7 @@ pub fn plan_residency_ladder(
 
     // Tier 4: SingleSlot (1 block resident at a time).
     if num_blocks >= 1 {
-        let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena.vmm_window_bytes)?;
+        any_pushed |= try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena.vmm_window_bytes)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } (when graph is stripeable).
@@ -746,8 +747,8 @@ pub fn plan_residency_ladder(
         let ring_for_striped = usize::from(num_blocks >= 1);
         for stripes in [2usize, 4usize] {
             let striped_vmm = striped_arena_vmm_bytes(arena, stripes)?;
-            if striped_vmm < arena.vmm_window_bytes || plans.is_empty() {
-                let _ = try_push_tier(
+            if striped_vmm < arena.vmm_window_bytes || !any_pushed {
+                any_pushed |= try_push_tier(
                     ResidencyMode::ActivationStriped { stripes },
                     0,
                     ring_for_striped,

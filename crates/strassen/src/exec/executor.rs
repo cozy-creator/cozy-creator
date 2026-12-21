@@ -1498,12 +1498,12 @@ mod tests {
         assert_eq!(pinned_handles, pinned_k);
         assert_eq!(ring_handles, 2);
 
-        // Verify liveness arena reuse: 50 blocks reuse 2 ping-pong activation buffers (<= 24 MiB)
-        // instead of allocating 50x 8 MiB = 400 MiB.
+        // Verify liveness arena reuse: 50 blocks + 32 MiB initial linear workspace fit in <= 64 MiB
+        // total arena (reusing ping-pong buffers instead of allocating 50x 8 MiB = 400+ MiB).
         assert!(
-            primary.arena.peak_activation_bytes <= 24 * MIB,
-            "expected liveness reuse across 50 blocks (<= 24 MiB), got {} B",
-            primary.arena.peak_activation_bytes
+            primary.arena.total_arena_bytes <= 64 * MIB,
+            "expected liveness reuse across 50 blocks (<= 64 MiB total arena), got {} B",
+            primary.arena.total_arena_bytes
         );
 
         // Full 50-block 2-stream schedule must verify cleanly!

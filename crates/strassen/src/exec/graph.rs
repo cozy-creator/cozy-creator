@@ -2012,8 +2012,11 @@ impl GraphBuilder {
         precision: PrecisionReq,
     ) -> ValId {
         let name = name.into();
-        let out_desc = if let Some(v) = self.values.get(input.index()) {
-            let mut shape = v.desc.shape.clone();
+        let out_desc = if let Some((mut shape, dtype, layout)) = self
+            .values
+            .get(input.index())
+            .map(|v| (v.desc.shape.clone(), v.desc.dtype, v.desc.layout))
+        {
             if let Some(last) = shape.last_mut() {
                 if *last != in_features {
                     self.record_error(format!(
@@ -2025,7 +2028,7 @@ impl GraphBuilder {
             } else {
                 self.record_error(format!("linear '{name}': rank-0 input not allowed"));
             }
-            TensorDesc::new(shape, v.desc.dtype, v.desc.layout)
+            TensorDesc::new(shape, dtype, layout)
         } else {
             TensorDesc::contiguous(vec![out_features], DType::F32)
         };
