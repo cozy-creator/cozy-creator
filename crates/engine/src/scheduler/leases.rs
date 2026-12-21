@@ -239,10 +239,14 @@ impl WorkerLeaseTable {
         let mut pending = Vec::new();
         for c in constructions {
             if let Some(rec) = st.resident.remove(&(owner.clone(), c.clone())) {
-                pending.push(rec.lease_id.clone());
                 st.unloading.entry(owner.clone()).or_default().insert(rec.lease_id.clone(), rec);
-            } else if let Some(u) = st.unloading.get(owner) {
-                pending.extend(u.values().filter(|r| &r.construction == c).map(|r| r.lease_id.clone()));
+            }
+            if let Some(u) = st.unloading.get(owner) {
+                for r in u.values().filter(|r| &r.construction == c) {
+                    if !pending.contains(&r.lease_id) {
+                        pending.push(r.lease_id.clone());
+                    }
+                }
             }
         }
         pending
@@ -310,6 +314,12 @@ impl WorkerLeaseTable {
 
     pub(crate) fn resident_constructions(&self, owner: &WorkerLeaseOwner) -> Vec<String> {
         self.state().resident.keys().filter(|(o, _)| o == owner).map(|(_, c)| c.clone()).collect()
+    }
+
+    pub(crate) fn unloading_constructions(&self, owner: &WorkerLeaseOwner) -> Vec<String> {
+        self.state().unloading.get(owner)
+            .map(|m| m.values().map(|r| r.construction.clone()).collect())
+            .unwrap_or_default()
     }
 
     pub(crate) fn has_resident(&self, owner: &WorkerLeaseOwner, construction: &str) -> bool {
