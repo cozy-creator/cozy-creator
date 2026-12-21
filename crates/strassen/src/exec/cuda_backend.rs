@@ -29,7 +29,7 @@ use crate::exec::check::verify_schedule;
 #[cfg(feature = "cuda")]
 use crate::exec::cuda_bind::bind_cuda_plan;
 use crate::exec::executor::{ExecBackend, ExecError, ExecOutput, execute_plan};
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 use crate::exec::graph::GraphFingerprint;
 use crate::exec::graph::{
     AttentionMask, DType, ElementwiseOp, Layout, NodeId, OpGraph, OpKind, OpNode, SlotId,
@@ -48,6 +48,8 @@ use crate::Error;
 use crate::cuda_ffi::{CuDevicePtr, DeviceBuf, DeviceMemView, SyncEvent};
 #[cfg(feature = "cuda")]
 use crate::v1::engine::CudaEngineInner;
+#[cfg(any(feature = "cuda", test))]
+use crate::v1::engine::{GraphSlotKey, GraphSlotLease};
 #[cfg(feature = "cuda")]
 use crate::v1::graph::CaptureSegmentError;
 
@@ -117,11 +119,99 @@ struct CudaStagedSlot {
     offsets: BTreeMap<(String, String), (usize, usize)>,
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 struct CapturedComputeGraph {
     fingerprint: GraphFingerprint,
     arena_va: u64,
-    slot_idx: usize,
+    lease: GraphSlotLease,
+}
+
+/// Engine graph-slot key private to one backend (`backend_ns`), so two backends with the same
+/// plan never share or collide on a slot.
+#[cfg(any(feature = "cuda", test))]
+fn graph_slot_key(backend_ns: usize, fp: GraphFingerprint) -> GraphSlotKey {
+    (
+        0xEE01,
+        backend_ns,
+        0,
+        0,
+        fp.0.iter().fold(0, |acc, &w| acc ^ w),
+    )
+}
+
+/// Slot to replay, or `None` to re-capture: only the exact captured plan, on the same arena,
+/// through a lease the engine's slot table still holds for this backend (an evicted slot may
+/// already hold another owner's graph).
+#[cfg(any(feature = "cuda", test))]
+fn replayable_slot(
+    captured: Option<&CapturedComputeGraph>,
+    fingerprint: GraphFingerprint,
+    arena_va: u64,
+    lease_live: impl Fn(GraphSlotLease) -> bool,
+) -> Option<usize> {
+    let c = captured?;
+    (c.fingerprint == fingerprint && c.arena_va == arena_va && lease_live(c.lease))
+        .then_some(c.lease.slot_idx)
+}
+
+#[cfg(feature = "cuda")]
+static NEXT_GRAPH_NS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+#[cfg(test)]
+mod graph_lease_tests {
+    use std::sync::Arc;
+
+    use super::{CapturedComputeGraph, graph_slot_key, replayable_slot};
+    use crate::exec::graph::GraphFingerprint;
+    use crate::v1::engine::GraphSlotTable;
+
+    #[test]
+    fn replay_refuses_a_slot_evicted_and_reassigned_to_another_owner() {
+        let fp = GraphFingerprint([1, 2, 3, 4]);
+        let (ours, theirs) = (Arc::new(()), Arc::new(()));
+        let mut table = GraphSlotTable::new(1);
+        let (lease, _) = table
+            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&ours), &[], &[])
+            .unwrap();
+        let captured = CapturedComputeGraph {
+            fingerprint: fp,
+            arena_va: 0x1000,
+            lease,
+        };
+        let live = |t: &GraphSlotTable, va| {
+            replayable_slot(Some(&captured), fp, va, |l| t.is_lease_live(l))
+        };
+        assert_eq!(live(&table, 0x1000), Some(lease.slot_idx));
+        assert_eq!(live(&table, 0x2000), None);
+
+        // Another backend's capture LRU-evicts our only slot and takes its index.
+        let (other, evicted) = table
+            .resolve_with_evictions(graph_slot_key(2, fp), &Arc::downgrade(&theirs), &[], &[])
+            .unwrap();
+        assert_eq!(
+            (other.slot_idx, evicted),
+            (lease.slot_idx, vec![lease.slot_idx])
+        );
+        assert_eq!(
+            live(&table, 0x1000),
+            None,
+            "must re-capture, not launch the other owner's graph"
+        );
+    }
+
+    #[test]
+    fn two_live_backends_with_one_plan_get_distinct_slots() {
+        let fp = GraphFingerprint([5, 6, 7, 8]);
+        let (a, b) = (Arc::new(()), Arc::new(()));
+        let mut table = GraphSlotTable::new(4);
+        let (la, _) = table
+            .resolve_with_evictions(graph_slot_key(1, fp), &Arc::downgrade(&a), &[], &[])
+            .unwrap();
+        let (lb, _) = table
+            .resolve_with_evictions(graph_slot_key(2, fp), &Arc::downgrade(&b), &[], &[])
+            .expect("a second live backend with the same plan must not collide");
+        assert_ne!(la.slot_idx, lb.slot_idx);
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -132,6 +222,7 @@ struct CudaExecState {
     staged: BTreeMap<SlotId, CudaStagedSlot>,
     events: BTreeMap<EventId, SyncEvent>,
     graph_owner: Arc<()>,
+    graph_ns: usize,
     captured_plan: Option<CapturedComputeGraph>,
 }
 
@@ -145,6 +236,7 @@ impl CudaExecState {
             staged: BTreeMap::new(),
             events: BTreeMap::new(),
             graph_owner: Arc::new(()),
+            graph_ns: NEXT_GRAPH_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             captured_plan: None,
         }
     }
@@ -433,13 +525,22 @@ impl LiveExecBackend {
             .and_then(|s| s.arena.as_ref())
             .map_or(0, DeviceBuf::ptr);
 
-        // Replay path when the exact `(graph_fingerprint, arena_va)` graph is already captured.
-        let replay_slot = self
-            .cuda_state
-            .as_ref()
-            .and_then(|s| s.captured_plan.as_ref())
-            .filter(|c| c.fingerprint == plan.graph_fingerprint && c.arena_va == arena_va)
-            .map(|c| c.slot_idx);
+        let replay_slot = replayable_slot(
+            self.cuda_state
+                .as_ref()
+                .and_then(|s| s.captured_plan.as_ref()),
+            plan.graph_fingerprint,
+            arena_va,
+            |lease| self.engine.is_graph_slot_live(lease),
+        );
+        if replay_slot.is_none()
+            && let Some(stale) = self
+                .cuda_state
+                .as_mut()
+                .and_then(|s| s.captured_plan.take())
+        {
+            self.engine.destroy_graph_slots(&[stale.lease]);
+        }
 
         if let Some(slot_idx) = replay_slot {
             let cuda = self
@@ -454,34 +555,41 @@ impl LiveExecBackend {
         } else {
             // Attempt to capture the verified compute-only schedule; fall back cleanly to eager
             // execution on the exact same CompiledPlan if capture declines.
-            let fp64 = plan.graph_fingerprint.0[0] ^ plan.graph_fingerprint.0[1];
-            let owner_weak = self
+            let (owner_weak, graph_ns) = self
                 .cuda_state
                 .as_ref()
-                .map(|s| Arc::downgrade(&s.graph_owner))
+                .map(|s| (Arc::downgrade(&s.graph_owner), s.graph_ns))
                 .ok_or_else(|| ExecError::Backend {
                     context: "cuda_graph_capture".to_owned(),
                     detail: "missing CUDA execution state".to_owned(),
                 })?;
-            let slot_lease = {
+            let slot_res = {
                 let cuda = self
                     .engine
                     .cuda_inner()
                     .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?;
-                cuda.graph_slot_for((0xEE01, 0, 0, 0, fp64), &owner_weak, &[], &[])
-                    .map_err(|e| map_strassen_err("cuda_graph_slot", 0, e))?
+                cuda.graph_slot_for(
+                    graph_slot_key(graph_ns, plan.graph_fingerprint),
+                    &owner_weak,
+                    &[],
+                    &[],
+                )
             };
-
-            let begin_res = {
-                let cuda = self
-                    .engine
-                    .cuda_inner()
-                    .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
-                cuda.begin_capture_segment(slot_lease.slot_idx)
+            // No slot (table full of pinned slots) declines capture like any recoverable decline.
+            let begin_res = match slot_res {
+                Ok(slot_lease) => {
+                    let cuda = self
+                        .engine
+                        .cuda_inner()
+                        .map_err(|e| map_strassen_err("cuda_graph_begin", 0, e))?;
+                    cuda.begin_capture_segment(slot_lease.slot_idx)
+                        .map(|guard| (slot_lease, guard))
+                }
+                Err(err) => Err(CaptureSegmentError::RecoverableCapture(err)),
             };
 
             match begin_res {
-                Ok(cap_guard) => {
+                Ok((slot_lease, cap_guard)) => {
                     let body_res = self.run_schedule_compute_only(graph, plan);
                     match body_res {
                         Ok(()) => {
@@ -504,7 +612,7 @@ impl LiveExecBackend {
                                         state.captured_plan = Some(CapturedComputeGraph {
                                             fingerprint: plan.graph_fingerprint,
                                             arena_va,
-                                            slot_idx: slot_lease.slot_idx,
+                                            lease: slot_lease,
                                         });
                                     }
                                     self.stats.cuda_graph_captures =
@@ -1432,7 +1540,9 @@ impl ExecBackend for LiveExecBackend {
             let _ = self.engine.sync_compute();
             let _ = self.engine.sync_copy();
             if let Some(state) = self.cuda_state.as_mut() {
-                state.captured_plan = None;
+                if let Some(captured) = state.captured_plan.take() {
+                    self.engine.destroy_graph_slots(&[captured.lease]);
+                }
                 state.events.clear();
                 state.staged.clear();
                 state.alloc_witness = None;
