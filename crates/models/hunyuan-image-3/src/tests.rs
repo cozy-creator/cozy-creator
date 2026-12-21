@@ -357,7 +357,8 @@ fn kv_group_interleaved_qkv_and_2d_rope_strictly_before_qk_rmsnorm() {
     let loras = Arc::new(std::sync::RwLock::new(strassen::adapter::LoraSet::empty_arc()));
     let src: Arc<dyn WeightByteSource> =
         HunyuanWeightSource::from_memory(weight_map.clone(), DType::Bf16, loras);
-    let mut backend = CudaExecBackend::new(Arc::clone(&engine), src);
+    let mut backend = CudaExecBackend::new(Arc::clone(&engine));
+    backend.bind_weight_source(src);
 
     let seq_len = 6usize; // 2 text + 2x2 image
     let x_vals: Vec<f32> = (0..seq_len * 16).map(|i| ((i as f32) * 0.17).sin()).collect();
@@ -504,7 +505,8 @@ fn hybrid_segment_attention_matches_explicit_4d_mask_reference() {
     let loras = Arc::new(std::sync::RwLock::new(strassen::adapter::LoraSet::empty_arc()));
     let src: Arc<dyn WeightByteSource> =
         HunyuanWeightSource::from_memory(BTreeMap::new(), DType::F32, loras);
-    let mut backend = CudaExecBackend::new(engine, src);
+    let mut backend = CudaExecBackend::new(engine);
+    backend.bind_weight_source(src);
     let ladder = compile_plan_for(&graph, &backend, &default_test_budget()).unwrap();
     let mut inputs = BTreeMap::new();
     inputs.insert(graph.inputs[0], encode_f32_slice(&q_vals, DType::F32).unwrap());
@@ -1146,32 +1148,36 @@ fn single_expert_moe_streaming_and_oom_stepdown_preserve_parity_and_routing_stat
     inputs.insert(graph.inputs[0], px_bytes);
     inputs.insert(graph.inputs[1], pos_bytes);
 
-    let mut full_backend = CudaExecBackend::new(Arc::clone(&engine), Arc::clone(&src));
+    let mut full_backend = CudaExecBackend::new(Arc::clone(&engine));
+    full_backend.bind_weight_source(Arc::clone(&src));
     let full_ladder = compile_plan_for(&graph, &full_backend, &default_test_budget()).unwrap();
     let (full_out, full_receipt) =
         OomStepDownRunner::run(&graph, &full_ladder, &mut full_backend, &inputs).unwrap();
     assert_eq!(full_receipt.step_downs, 0);
 
     // Force an OOM on tier 0 so `OomStepDownRunner` steps down to a lower-memory tier.
+    assert!(
+        full_ladder.plans.len() >= 2,
+        "4-block SigLIP2 graph must emit >= 2 residency ladder tiers"
+    );
     let tier0_peak = full_ladder.plans[0].peak_total_vram_bytes;
-    if full_ladder.plans.len() > 1 {
-        let mut oom_backend = CudaExecBackend::with_config(
-            Arc::clone(&engine),
-            src,
-            LiveBackendConfig {
-                enable_cuda_graphs: false,
-                oom_limit_bytes: Some(tier0_peak.saturating_sub(1)),
-            },
-        );
-        let (step_out, step_receipt) =
-            OomStepDownRunner::run(&graph, &full_ladder, &mut oom_backend, &inputs).unwrap();
-        assert!(step_receipt.step_downs >= 1);
-        assert_eq!(
-            step_out.outputs[&graph.outputs[0]],
-            full_out.outputs[&graph.outputs[0]],
-            "OOM step-down output must match FullResident bit-for-bit"
-        );
-    }
+    let mut oom_backend = CudaExecBackend::with_config(
+        Arc::clone(&engine),
+        LiveBackendConfig {
+            enable_cuda_graphs: false,
+            oom_limit_bytes: Some(tier0_peak.saturating_sub(1)),
+        },
+    );
+    oom_backend.bind_weight_source(src);
+    let (step_out, step_receipt) =
+        OomStepDownRunner::run(&graph, &full_ladder, &mut oom_backend, &inputs).unwrap();
+    assert!(step_receipt.step_downs >= 1);
+    assert!(oom_backend.stats().drain_count >= 1);
+    assert_eq!(
+        step_out.outputs[&graph.outputs[0]],
+        full_out.outputs[&graph.outputs[0]],
+        "OOM step-down output must match FullResident bit-for-bit"
+    );
     assert!(!baseline.is_empty());
 }
 
@@ -1184,7 +1190,8 @@ fn warm_cache_moves_zero_pinned_bytes_on_repeated_dense_layer() {
     let loras = Arc::new(std::sync::RwLock::new(strassen::adapter::LoraSet::empty_arc()));
     let src: Arc<dyn WeightByteSource> =
         HunyuanWeightSource::from_memory(wmap, DType::Bf16, loras);
-    let mut backend = CudaExecBackend::new(engine, src);
+    let mut backend = CudaExecBackend::new(engine);
+    backend.bind_weight_source(src);
 
     let graph =
         record_hunyuan_layer_dense_graph(0, 1, 2, 0, &[], &cfg, DType::Bf16, &resolver).unwrap();

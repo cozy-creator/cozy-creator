@@ -363,7 +363,7 @@ pub fn record_siglip2_vision_graph(
                 } else {
                     v_full
                 };
-                let attn_out = attn.attention(q, k, v, attn_params)?;
+                let attn_out = attn.attention(q, k, v, attn_params.clone())?;
                 let flat = attn.reshape(attn_out, vec![1, seq_len, d])?;
                 let attn_delta = attn.linear_bias("out_proj", flat, d)?;
                 let h = blk.add(hidden, attn_delta)?;

@@ -1932,14 +1932,14 @@ impl HunyuanImage3Pipeline {
         let variant_name = cfg.variant_name();
         let hw_budget = default_hw_budget(&engine);
         let weight_source: Arc<dyn WeightByteSource> = source.clone();
-        let backend = CudaExecBackend::with_config(
+        let mut backend = CudaExecBackend::with_config(
             Arc::clone(&engine),
-            weight_source,
             LiveBackendConfig {
                 enable_cuda_graphs: use_graphs,
                 oom_limit_bytes: None,
             },
         );
+        backend.bind_weight_source(weight_source);
         Ok(Self {
             backend,
             plan_cache: HashMap::new(),
@@ -2059,6 +2059,8 @@ impl HunyuanImage3Pipeline {
         if let Ok(mut guard) = self.loras.write() {
             *guard = next;
         }
+        let weight_source: Arc<dyn WeightByteSource> = self.source.clone();
+        self.backend.bind_weight_source(weight_source);
         self.backend.drain_and_release_ephemeral();
     }
 
