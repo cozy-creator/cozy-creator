@@ -1,9 +1,11 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Args;
+use sha2::{Digest, Sha256};
 use strassen_media::{RgbImage, decode_image_file_rgb};
 
 use cozy_eval::manifest::{ChangeKind, EvalItem, EvalLane, EvalTrack, ModelSpec};
@@ -18,7 +20,7 @@ use cozy_eval::metrics::ssim::{
 };
 use cozy_eval::metrics::video::{
     DEFAULT_VIDEO_KEYFRAMES, VideoEvalConfig, compute_video_face_id_report_multi_ref,
-    evaluate_video_file, save_filmstrip_png,
+    evaluate_video_file, paired_video_psnr, save_filmstrip_png,
 };
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use cozy_eval::protocols::{
@@ -54,6 +56,12 @@ pub(crate) struct ScoreArgs {
     /// Directory containing baseline `<model>/<track>/<item_id>.{png,mp4}` outputs (required for `--eval-lane paired-parity`).
     #[arg(long)]
     baseline_results_dir: Option<PathBuf>,
+    /// Actual change(s) under test. Paired parity requires an explicit post-latent declaration.
+    #[arg(long = "change", value_enum, value_delimiter = ',')]
+    changes: Vec<ChangeKind>,
+    /// Explicit producer identity of the baseline renders (required for paired parity).
+    #[arg(long)]
+    baseline_machine: Option<String>,
     /// Optional comma-separated models to score (defaults to all subdirs in `--results-dir`).
     #[arg(long)]
     models: Option<String>,
@@ -97,9 +105,9 @@ pub(crate) struct ScoreArgs {
     /// Protocol metadata: git SHA.
     #[arg(long, default_value = "unknown")]
     git_sha: String,
-    /// Protocol metadata: machine name.
-    #[arg(long, default_value = "local")]
-    machine: String,
+    /// Producer of the candidate renders (must be explicit for paired parity).
+    #[arg(long)]
+    machine: Option<String>,
     /// Protocol metadata: GPU model.
     #[arg(long, default_value = "unknown")]
     gpu: String,
@@ -271,6 +279,80 @@ fn flush_vlm_batch(
     Ok(())
 }
 
+/// Validate any recorded provenance against the operator declarations. External
+/// renders may have no Cozy receipts. A one-sided or stale receipt is never ignored.
+fn paired_source(
+    protocol: &EvalProtocol,
+    model: &str,
+    item: &EvalItem,
+    baseline: &Path,
+    candidate: &Path,
+) -> Result<String> {
+    let seed = item.seed.unwrap_or(protocol.seed);
+    let receipt = |path: &Path, machine: &str| -> Result<Option<String>> {
+        let meta = path.with_extension("meta.json");
+        let bytes = match fs::read(&meta) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result?,
+        };
+        #[derive(serde::Deserialize)]
+        struct Receipt {
+            #[serde(flatten)]
+            run: RunRecord,
+            render_key: String,
+            output_sha256: String,
+        }
+        let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| {
+            EvalError::Manifest(format!(
+                "invalid paired provenance in {} ({e})",
+                meta.display()
+            ))
+        })?;
+        let run = receipt.run;
+        if !run.status.has_output()
+            || run.seed != seed
+            || run.model != model
+            || run.track != item.track
+            || run.item_id != item.id
+            || run.machine.as_deref().is_some_and(|m| m != machine)
+            || receipt.render_key.is_empty()
+            || receipt.output_sha256.is_empty()
+        {
+            return Err(EvalError::Manifest(format!(
+                "paired provenance disagrees with declared render in {}",
+                meta.display()
+            )));
+        }
+        Ok(Some(receipt.render_key))
+    };
+    cozy_eval::runner::verify_cached_output_digest(
+        &baseline.with_extension("meta.json"),
+        baseline,
+    )?;
+    let key = receipt(
+        baseline,
+        protocol.baseline_machine.as_deref().unwrap_or_default(),
+    )?;
+    if key != receipt(candidate, &protocol.machine)? {
+        return Err(EvalError::Manifest(format!(
+            "paired render inputs differ for {model}/{} (verify seed, references, lane and model)",
+            item.id
+        )));
+    }
+    let mut hash = Sha256::new();
+    hash.update(serde_json_canonicalizer::to_vec(&(model, item, seed, key))?);
+    let mut file = fs::File::open(baseline)?;
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buffer)?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buffer[..n]);
+    }
+    Ok(hex::encode(hash.finalize()))
+}
+
 impl ScoreArgs {
     pub(crate) fn run(self) -> Result<ExitCode> {
         self.native_scorers.validate_retired_flags()?;
@@ -305,6 +387,16 @@ impl ScoreArgs {
                 "--baseline-results-dir does not exist or is not a directory: {}",
                 base_dir.display()
             )));
+        }
+        let mut protocol = EvalProtocol::new(&suite.suite_name, lane, self.changes, self.seed);
+        let mut paired_sources = Vec::new();
+        if lane == EvalLane::PairedParity {
+            protocol.declare_pair(
+                self.machine.unwrap_or_default(),
+                self.baseline_machine.unwrap_or_default(),
+            )?;
+        } else if let Some(machine) = self.machine {
+            protocol.machine = machine;
         }
         let filtered = suite.filter_items(Some(&parsed_tracks), None);
         let selected_models = match self.models {
@@ -397,6 +489,15 @@ impl ScoreArgs {
                 if media_present {
                     let media_path = if is_video_track { &out_mp4 } else { &out_png };
                     cozy_eval::runner::verify_cached_output_digest(&meta_json, media_path)?;
+                    if lane == EvalLane::PairedParity
+                        && let Some(dir) = &self.baseline_results_dir
+                    {
+                        let reference = dir.join(model).join(item.track.as_str())
+                            .join(media_path.file_name().expect("named output"));
+                        if reference.is_file() {
+                            paired_sources.push(paired_source(&protocol, model, item, &reference, media_path)?);
+                        }
+                    }
                 }
 
                 if !media_present
@@ -535,11 +636,15 @@ impl ScoreArgs {
                                         match evaluate_video_file(&base_mp4, &video_cfg) {
                                             Ok(Some((_, base_keyframes)))
                                                 if !base_keyframes.is_empty()
-                                                    && !keyframes.is_empty() =>
+                                                    && base_keyframes.len() == keyframes.len() =>
                                             {
-                                                let pair_n = base_keyframes.len().min(keyframes.len());
+                                                let native = paired_video_psnr(&base_mp4, &out_mp4, &video_cfg)?;
+                                                row.extra_metrics.insert("paired_native_psnr_db".into(), native);
                                                 let mut worst_parity: Option<cozy_eval::CopyPasteReport> = None;
-                                                for (bf, cf) in base_keyframes.iter().zip(keyframes.iter()).take(pair_n) {
+                                                for (bf, cf) in base_keyframes.iter().zip(&keyframes) {
+                                                    if (bf.width, bf.height) != (cf.width, cf.height) {
+                                                        return Err(EvalError::Metric("paired keyframe geometry mismatch".into()));
+                                                    }
                                                     let rep = compute_copy_paste_report(bf, cf, &cp_cfg)?;
                                                     let replace = worst_parity
                                                         .as_ref()
@@ -604,11 +709,19 @@ impl ScoreArgs {
                                         } else {
                                             match decode_image_file_rgb(&base_png) {
                                                 Ok((bw, bh, bdata)) => {
+                                                    if (bw, bh) != (ow, oh) {
+                                                        return Err(EvalError::Metric(format!(
+                                                            "paired geometry mismatch for {model}/{} ({bw}x{bh} vs {ow}x{oh})",
+                                                            item.id
+                                                        )));
+                                                    }
                                                     let base_img = RgbImage::new(
                                                         bw as usize,
                                                         bh as usize,
                                                         bdata,
                                                     )?;
+                                                    let native = cozy_eval::compute_psnr(&base_img, &out_img)?;
+                                                    row.extra_metrics.insert("paired_native_psnr_db".into(), native);
                                                     let parity = compute_copy_paste_report(
                                                         &base_img, &out_img, &cp_cfg,
                                                     )?;
@@ -750,14 +863,11 @@ impl ScoreArgs {
             }
         }
 
-        let changes = match lane {
-            EvalLane::PairedParity => vec![ChangeKind::PostLatent],
-            EvalLane::QualityBenchmark => vec![ChangeKind::NewWeights],
-            EvalLane::TrainingTrajectory => vec![ChangeKind::LoraOrFinetune],
-        };
-        let mut protocol = EvalProtocol::new(&suite.suite_name, lane, changes, self.seed);
+        if !paired_sources.is_empty() {
+            paired_sources.sort_unstable();
+            protocol.paired_source = Some(hex::encode(Sha256::digest(paired_sources.concat())));
+        }
         protocol.git_sha = self.git_sha;
-        protocol.machine = self.machine;
         protocol.gpu_model = self.gpu;
         protocol.vlm_judge = vlm_judge
             .as_ref()

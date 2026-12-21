@@ -17,11 +17,12 @@ fn paired_report(psnr: f64) -> EvalReport {
         "suite_name": "parity", "eval_lane": "paired-parity", "changes": ["post-latent"],
         "git_sha": "abc", "runtime_version": "rc", "machine": "pod-a", "baseline_machine": "pod-a",
         "gpu_model": "rtx-4090", "execution_lane": "default", "seed": 42, "timestamp_utc": "",
-        "same_pod": true
+        "same_pod": true, "paired_source": "test-control"
     }))
     .unwrap();
     let row: ItemEvalScore = serde_json::from_value(json!({
         "model": "example", "track": "t2i", "item_id": "a", "status": "ok",
+        "extra_metrics": {"paired_native_psnr_db": psnr},
         "paired_parity": {
             "ssim_luma": 1., "ssim_rgb": 1., "ms_ssim": 1., "norm_l1": 0.,
             "mse": 0., "psnr_db": psnr, "frac_changed": 0., "edge_diff": 0., "hist_sim": 1.
@@ -105,7 +106,7 @@ fn new_protocol_has_no_implicit_same_pod_claim() {
     assert!(validate_lane_for_changes(EvalLane::PairedParity, &[]).is_err());
     let mut report = paired_report(99.);
     let old = report.clone();
-    report.protocol = proto;
+    report.protocol.same_pod = proto.same_pod;
     assert_ne!(
         compare_reports(&old, &report, &Default::default())
             .unwrap()
@@ -202,4 +203,82 @@ fn paired_cli_rejects_geometry_and_receipt_mismatches_before_pass() {
     let stale = score(dir.path(), PROVENANCE);
     assert!(!stale.status.success());
     assert!(String::from_utf8_lossy(&stale.stderr).contains("provenance"));
+}
+
+#[test]
+fn paired_video_checks_every_timestamp_and_frame() {
+    if ["ffprobe", "ffmpeg"]
+        .into_iter()
+        .any(|tool| Command::new(tool).arg("-version").output().is_err())
+    {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let make = |name: &str, filter: &str| {
+        let file = dir.path().join(name);
+        let out = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=64x64:rate=8:duration=1",
+                "-vf",
+                filter,
+                "-c:v",
+                "mpeg4",
+                "-g",
+                "1",
+                "-threads",
+                "1",
+            ])
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        file
+    };
+    let reference = make("base.mp4", "null");
+    let damaged = make("middle.mp4", "negate=enable=eq(n\\,3)");
+    let short = make("truncated.mp4", "trim=end_frame=7");
+    let psnr = |path: &Path| {
+        cozy_eval::metrics::video::paired_video_psnr(&reference, path, &Default::default())
+    };
+    assert_eq!(psnr(&reference).unwrap(), 99.);
+    assert!(psnr(&damaged).unwrap() < 10.);
+    assert!(psnr(&short).is_err());
+}
+
+#[test]
+fn fine_detail_must_survive_even_when_thumbnail_psnr_is_high() {
+    let dir = tempfile::tempdir().unwrap();
+    pair(dir.path(), 1024);
+    // A 1024x32 alternating +/-10 RGB pattern nearly cancels when rescaled by 2.
+    // At native resolution every channel has |error| = 10, or ~28.13 dB.
+    for (arm, amplitude) in [("before", 0i32), ("after", 10)] {
+        let pixels: Vec<u8> = (0..1024 * 32)
+            .flat_map(|n| {
+                let base = 30 + (n % 1024) / 6;
+                let diff = if n % 2 == 0 { amplitude } else { -amplitude };
+                [(base + diff) as u8; 3]
+            })
+            .collect();
+        fs::write(
+            dir.path().join(arm).join("example/t2i/a.png"),
+            strassen_media::encode_png_rgb(&pixels, 1024, 32).unwrap(),
+        )
+        .unwrap();
+    }
+    assert!(score(dir.path(), PROVENANCE).status.success());
+    let report =
+        cozy_eval::report::load_json_report(&dir.path().join("eval_reports/scores.json")).unwrap();
+    let paired = &report.aggregates["example"].tracks[&EvalTrack::TextToImage];
+    assert!(paired.psnr_db.as_ref().unwrap().mean > 36.);
+    assert!((paired.paired_native_psnr_db.as_ref().unwrap().mean - 28.13).abs() < 0.01);
+    assert_eq!(report.gate.verdict, Verdict::Fail);
 }
