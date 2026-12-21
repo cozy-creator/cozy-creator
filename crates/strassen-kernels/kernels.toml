@@ -1690,6 +1690,24 @@ args = [
 ]
 
 [[kernel]]
+name = "cudnn_compile_stats"
+fn_type = "FnStrassenCudnnCompileStats"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["thread_local_only", "c_int"],
+    ["out_compile_us", "*mut i64"],
+    ["out_compiles", "*mut i64"],
+    ["out_cache_hits", "*mut i64"],
+    ["out_disk_hits", "*mut i64"],
+]
+
+[[kernel]]
 name = "cudnn_conv2d_available"
 fn_type = "FnStrassenCudnnAvailable"
 unit = "shims/cudnn_fe.cpp"
@@ -2614,6 +2632,21 @@ args = [
     ["v_seq_stride", "i64"],
     ["o_seq_stride", "i64"],
     ["causal", "c_int"],
+]
+
+[[kernel]]
+name = "cudnn_set_cache_dir"
+fn_type = "FnStrassenCudnnSetCacheDir"
+unit = "shims/cudnn_fe.cpp"
+group = "cudnn"
+precision = "cudnn"
+sm = ["sm80", "sm86", "sm89", "sm90", "sm100", "sm103", "sm120", "sm121"]
+os = ["linux", "windows"]
+optional = false
+ret = "CuResult"
+args = [
+    ["path_utf8", "*const u8"],
+    ["path_len", "usize"],
 ]
 
 [[kernel]]
@@ -6741,6 +6774,8 @@ fields = [
     ["conv2d_nhwc_f16", "cudnn_conv2d_nhwc_f16", false],
     ["conv3d_ndhwc_f16", "cudnn_conv3d_ndhwc_f16", false],
     ["conv3d_f16_ex", "cudnn_conv3d_f16_ex", false],
+    ["compile_stats", "cudnn_compile_stats", false],
+    ["set_cache_dir", "cudnn_set_cache_dir", false],
 ]
 
 [[bundle]]

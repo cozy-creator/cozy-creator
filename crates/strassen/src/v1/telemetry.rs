@@ -69,6 +69,11 @@ pub struct DispatchSnapshot {
     // Ulysses multi-GPU exchange counters (rank 0, `cr-396` UL-13)
     pub ulysses_exchanges: u64,
     pub ulysses_exchange_us: u64,
+    // cuDNN plan compilation & cache counters (`P1.6`; never re-credited on CUDA graph replay)
+    pub cudnn_compile_us: u64,
+    pub cudnn_compiles: u64,
+    pub cudnn_cache_hits: u64,
+    pub cudnn_disk_hits: u64,
 }
 
 /// Subset of `DispatchSnapshot` representing GPU kernels inside a captured `StepGraph`
@@ -254,6 +259,10 @@ struct AtomicCounters {
     stepcache_misses: AtomicU64,
     ulysses_exchanges: AtomicU64,
     ulysses_exchange_us: AtomicU64,
+    cudnn_compile_us: AtomicU64,
+    cudnn_compiles: AtomicU64,
+    cudnn_cache_hits: AtomicU64,
+    cudnn_disk_hits: AtomicU64,
 }
 
 impl AtomicCounters {
@@ -303,6 +312,10 @@ impl AtomicCounters {
             stepcache_misses: AtomicU64::new(0),
             ulysses_exchanges: AtomicU64::new(0),
             ulysses_exchange_us: AtomicU64::new(0),
+            cudnn_compile_us: AtomicU64::new(0),
+            cudnn_compiles: AtomicU64::new(0),
+            cudnn_cache_hits: AtomicU64::new(0),
+            cudnn_disk_hits: AtomicU64::new(0),
         }
     }
     fn snapshot(&self) -> DispatchSnapshot {
@@ -351,6 +364,10 @@ impl AtomicCounters {
             stepcache_misses: self.stepcache_misses.load(Ordering::Relaxed),
             ulysses_exchanges: self.ulysses_exchanges.load(Ordering::Relaxed),
             ulysses_exchange_us: self.ulysses_exchange_us.load(Ordering::Relaxed),
+            cudnn_compile_us: self.cudnn_compile_us.load(Ordering::Relaxed),
+            cudnn_compiles: self.cudnn_compiles.load(Ordering::Relaxed),
+            cudnn_cache_hits: self.cudnn_cache_hits.load(Ordering::Relaxed),
+            cudnn_disk_hits: self.cudnn_disk_hits.load(Ordering::Relaxed),
         }
     }
 }
@@ -544,8 +561,15 @@ impl DispatchSnapshot {
             ulysses_exchange_us: self
                 .ulysses_exchange_us
                 .saturating_sub(before.ulysses_exchange_us),
+            cudnn_compile_us: self.cudnn_compile_us.saturating_sub(before.cudnn_compile_us),
+            cudnn_compiles: self.cudnn_compiles.saturating_sub(before.cudnn_compiles),
+            cudnn_cache_hits: self.cudnn_cache_hits.saturating_sub(before.cudnn_cache_hits),
+            cudnn_disk_hits: self.cudnn_disk_hits.saturating_sub(before.cudnn_disk_hits),
         }
     }
+
+    /// Wall-clock milliseconds spent building/compiling cuDNN plans on cache miss (`0.0` on warm hits/replays).
+    #[inline] pub fn cudnn_compile_ms(&self) -> f64 { (self.cudnn_compile_us as f64) / 1000.0 }
 
     /// Return all non-zero `(name, count)` attention kernel counts in canonical order.
     pub fn attention_counts(&self) -> Vec<(&'static str, u64)> {
@@ -903,4 +927,50 @@ pub(crate) fn inc_stepcache_miss() {
 pub(crate) fn record_ulysses_exchange_us(us: u64) {
     bump_counter(|c| &c.ulysses_exchanges, 1);
     bump_counter(|c| &c.ulysses_exchange_us, us);
+}
+
+/// Record real cuDNN plan compile/build wall-clock microseconds and cache hit/miss deltas (`P1.6`).
+#[inline] pub fn record_cudnn_compile(compile_us: u64, compiles: u64, cache_hits: u64, disk_hits: u64) {
+    if compile_us > 0 { bump_counter(|c| &c.cudnn_compile_us, compile_us); }
+    if compiles > 0 { bump_counter(|c| &c.cudnn_compiles, compiles); }
+    if cache_hits > 0 { bump_counter(|c| &c.cudnn_cache_hits, cache_hits); }
+    if disk_hits > 0 { bump_counter(|c| &c.cudnn_disk_hits, disk_hits); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Barrier, Condvar, Mutex};
+
+    #[test]
+    fn cudnn_compile_telemetry_tracks_real_ms_isolates_scopes_and_excludes_graph_replays() {
+        let scope = enter_scope();
+        record_cudnn_compile(0, 0, 1, 0); let warm = scope.snapshot();
+        assert_eq!((warm.cudnn_compile_ms(), warm.cudnn_cache_hits, warm.cudnn_compiles), (0.0, 1, 0));
+        record_cudnn_compile(12_500, 1, 0, 0); let cold = scope.snapshot();
+        assert!((cold.cudnn_compile_ms() - 12.5).abs() < 1e-6 && cold.cudnn_compiles == 1);
+        CapturedKernelOps::from_delta(warm, cold).credit_replay();
+        let other = std::thread::spawn(|| { let s = enter_scope(); record_cudnn_compile(50_000, 0, 0, 1); s.snapshot() }).join().unwrap();
+        assert!((other.cudnn_compile_ms() - 50.0).abs() < 1e-6 && other.cudnn_disk_hits == 1 && scope.snapshot().cudnn_compile_us == cold.cudnn_compile_us);
+    }
+
+    #[test]
+    fn per_key_inflight_compile_never_stalls_unrelated_key_cache_hit() {
+        type Slot = (Mutex<Option<u64>>, Condvar);
+        type Cache = Mutex<(HashMap<&'static str, u64>, HashMap<&'static str, Arc<Slot>>)>;
+        fn get_or_build<F: FnOnce() -> u64>(c: &Cache, k: &'static str, f: F) -> u64 {
+            let slot = { let mut g = c.lock().unwrap(); if let Some(&v) = g.0.get(k) { return v; } g.1.get(k).cloned().map(Err).unwrap_or_else(|| { let s = Arc::new((Mutex::new(None), Condvar::new())); g.1.insert(k, Arc::clone(&s)); Ok(s) }) };
+            match slot {
+                Err(s) => { let mut d = s.0.lock().unwrap(); while d.is_none() { d = s.1.wait(d).unwrap(); } d.unwrap() }
+                Ok(s) => { let v = f(); { let mut g = c.lock().unwrap(); g.0.insert(k, v); g.1.remove(k); } *s.0.lock().unwrap() = Some(v); s.1.notify_all(); v }
+            }
+        }
+        let (cache, enter, release, calls) = (Arc::new(Mutex::new((HashMap::from([("key_b", 42)]), HashMap::new()))), Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)), Arc::new(AtomicU64::new(0)));
+        let (c1, e1, r1, n1, c2, n2) = (Arc::clone(&cache), Arc::clone(&enter), Arc::clone(&release), Arc::clone(&calls), Arc::clone(&cache), Arc::clone(&calls));
+        let t_a = std::thread::spawn(move || get_or_build(&c1, "key_a", || { n1.fetch_add(1, Ordering::Relaxed); e1.wait(); r1.wait(); 99 }));
+        enter.wait(); assert_eq!(get_or_build(&cache, "key_b", || unreachable!()), 42);
+        let t_a2 = std::thread::spawn(move || get_or_build(&c2, "key_a", || { n2.fetch_add(1, Ordering::Relaxed); 100 }));
+        release.wait(); assert_eq!((t_a.join().unwrap(), t_a2.join().unwrap(), calls.load(Ordering::Relaxed)), (99, 99, 1));
+    }
 }

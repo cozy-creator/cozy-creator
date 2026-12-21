@@ -616,6 +616,12 @@ pub fn default_shared_gpu() -> bool {
     DEFAULT_SHARED_GPU.load(Ordering::Acquire)
 }
 
+static DEFAULT_CUDNN_CACHE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Configure the persistent on-disk cuDNN execution plan cache directory (`--kernel-cache`, `P1.6`).
+pub fn set_default_cudnn_cache_dir(dir: Option<PathBuf>) { *DEFAULT_CUDNN_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = dir; }
+/// Query the configured persistent on-disk cuDNN execution plan cache directory (`P1.6`).
+pub fn default_cudnn_cache_dir() -> Option<PathBuf> { DEFAULT_CUDNN_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+
 /// Configuration for initializing a live CUDA [`Engine`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -1995,6 +2001,9 @@ impl Engine {
             None => crate::kernels::abi::KernelSidecarBundle::discover_and_load(arch)?,
         });
         let ops = StrassenKernelOps::from_bundle(Arc::clone(&sidecar))?;
+        if let Some(cache_dir) = default_cudnn_cache_dir() {
+            let _ = ops.set_cudnn_cache_dir(&cache_dir);
+        }
         let conv_vae_ops = StrassenConvVaeOps::from_bundle(sidecar).ok();
 
         // Measure and record actual CUDA/cuBLAS/cuDNN/sidecar baseline overhead once after eager
@@ -2156,6 +2165,12 @@ impl Engine {
     #[inline]
     pub fn sm_count(&self) -> i32 {
         self.sm_count
+    }
+
+    /// Clone the loaded CUDA sidecar handle owned by this engine, if any (`P1.6`).
+    #[cfg(feature = "cuda")]
+    pub fn sidecar_bundle(&self) -> Option<Arc<crate::kernels::abi::KernelSidecarBundle>> {
+        match &self.backend { EngineBackend::Cuda(cuda) => Some(Arc::clone(cuda.ops.bundle())), _ => None }
     }
 
     /// Active live [`StepVerificationMode`] configured on this [`Engine`].

@@ -185,6 +185,9 @@ impl PreLlmVramHost for ServerPreLlmVramHost {
     }
 }
 
+#[derive(Default)]
+struct LoadPrewarmEngineCell(#[cfg(feature = "cuda")] std::cell::OnceCell<Option<Arc<strassen::engine::Engine>>>);
+
 /// Configuration for the `cozy-runtime` executor server process.
 #[derive(Clone)]
 pub struct ServerConfig {
@@ -202,6 +205,7 @@ pub struct ServerConfig {
     pub target_arch_explicit: bool,
     pub transport_challenge: String,
     pub root: Option<PathBuf>,
+    pub kernel_cache: Option<PathBuf>,
     pub sidecar_path: Option<PathBuf>,
     /// Optional explicit host-RAM cap (bytes) for retaining demoted `Map(Level::Ram)` warm
     /// runners in host memory for fast PCIe/unified-memory reload. When `None`, workers derive a
@@ -239,6 +243,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("target_arch", &self.target_arch)
             .field("target_arch_explicit", &self.target_arch_explicit)
             .field("root", &self.root)
+            .field("kernel_cache", &self.kernel_cache)
             .field("sidecar_path", &self.sidecar_path)
             .field("wasm_module", &self.wasm_module)
             .field("wasm_sha256", &self.wasm_sha256)
@@ -262,6 +267,7 @@ impl Default for ServerConfig {
             target_arch_explicit: false,
             transport_challenge: String::new(),
             root: None,
+            kernel_cache: None,
             sidecar_path: None,
             host_ram_budget_bytes: None,
             llm_client: LlmClientConfig {
@@ -2300,6 +2306,9 @@ impl ExecutorSession {
         if config.llm_client.companion_root.is_none() {
             config.llm_client.companion_root = config.root.clone();
         }
+        if let Some(ref cache_root) = config.kernel_cache {
+            strassen::engine::set_default_cudnn_cache_dir(Some(cache_root.join("cudnn_plans")));
+        }
         let devices = initial_devices.unwrap_or_default();
         let primary_gpu = if devices.trim().is_empty() {
             0
@@ -4083,6 +4092,9 @@ impl ExecutorSession {
             }
         }
 
+        let load_tel = strassen::telemetry::enter_scope();
+        let load_primary_dev = first_device_ordinal(&load.devices).or_else(|| first_device_ordinal(&self.devices)).unwrap_or(0);
+        let load_cuda_eng = LoadPrewarmEngineCell::default();
         let header = primary_checkpoint.header();
         let (dit_plan, stored_bytes, dominant_lane) = if let Some(arch) = model.as_dit() {
             let weights = match CheckpointResolver::resolve(header, arch) {
@@ -4110,7 +4122,8 @@ impl ExecutorSession {
             let dry_run_act_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<u64, (&'static str, String)> {
                 let tape = self.build_dry_run_tape_for_slots(family, geom, &dry_run_slots, 1, 0, None, &load_dry_run_opts)
                     .map_err(|detail| ("dry_run_plan_failed", detail))?;
-                Ok(DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1).working_activation_bytes())
+                let resolver = self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng);
+                Ok(DevicePrepPlan::prepare(&tape, resolver.as_ref(), 1).working_activation_bytes())
             };
             let plan_for_geom = |geom: &DenoiseGeometry| -> std::result::Result<
                 (BlockStreamSchedule, ScheduleVerification, u64),
@@ -4264,12 +4277,24 @@ impl ExecutorSession {
         let load_regime = varena::select_regime(load_profile.to_regime_input(load_usable, load_peak_act));
         tracing::info!(construction = %load.construction, family, regime = execution_regime_name(load_regime.regime), fits = load_regime.fits, "varena::select_regime evaluated load");
 
-        let prepare_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Pre-warm cuDNN plans for non-DiT models whose default dry-run tape carries vendor ops (`P1.6`).
+        if loaded_ref.dit_plan.is_none() && self.plugin_host.registry().contains(family)
+            && let Ok(tape) = self.build_dry_run_tape_for_slots(family, &default_denoise_geometry_for_family(family), &loaded_ref.dry_run_weight_slots_excluding(&BTreeMap::new()), 1, 0, None, &strassen_model::plugin::DryRunOptions::default().with_vram_budget_bytes(self.vram_budget_bytes))
+        {
+            let _ = DevicePrepPlan::prepare(&tape, self.resolve_load_workspace_resolver(load_primary_dev, &tape, &load_cuda_eng).as_ref(), 1);
+        }
+        let load_dispatch = load_tel.snapshot();
+        let (cudnn_warm_ms, prepare_ms) = (load_dispatch.cudnn_compile_ms(), t0.elapsed().as_secs_f64() * 1000.0);
+        let mut stages = vec![("resolve_cozytensors_and_vmm_plan".into(), prepare_ms)];
+        if load_dispatch.cudnn_compiles + load_dispatch.cudnn_disk_hits + load_dispatch.cudnn_cache_hits > 0 {
+            stages.push(("prewarm_cudnn_plans".into(), cudnn_warm_ms));
+            tracing::info!(construction = %load.construction, family, cudnn_compile_ms = format_args!("{cudnn_warm_ms:.2}"), compiles = load_dispatch.cudnn_compiles, disk_hits = load_dispatch.cudnn_disk_hits, cache_hits = load_dispatch.cudnn_cache_hits, "pre-warmed cuDNN plans at model load");
+        }
         let facts = LoadFacts {
             cuda_init_ms: Some(0.0),
             prepare_ms: Some(prepare_ms),
-            stages: vec![("resolve_cozytensors_and_vmm_plan".into(), prepare_ms)],
-            warm_ms: Some(0.0),
+            stages,
+            warm_ms: Some(cudnn_warm_ms),
             filled_bytes: Some(stored_bytes),
             device_free_bytes: Some(self.vram_budget_bytes as i64),
             device_total_bytes: Some(self.vram_budget_bytes as i64),
@@ -7363,16 +7388,38 @@ impl ExecutorSession {
         Ok((tape, profile))
     }
 
+    #[cfg(feature = "cuda")]
+    fn pin_loaded_sidecar_from_engine(&self, eng: &strassen::engine::Engine) {
+        if let Some(b) = eng.sidecar_bundle() { let mut s = self.loaded_sidecar.lock().unwrap_or_else(|e| e.into_inner()); if s.is_none() { *s = Some(b); } }
+    }
+
+    /// Stage-2 load-time [`WorkspaceResolver`] pre-warming catalog default cuDNN plans (`P1.6`).
+    fn resolve_load_workspace_resolver(&self, primary_dev: i32, tape: &DryRunTape, engine_cell: &LoadPrewarmEngineCell) -> Box<dyn WorkspaceResolver> {
+        #[cfg(test)]
+        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return r; }
+        #[cfg(feature = "cuda")]
+        {
+            if CudaFallbackWorkspaceResolver::covers_tape_without_cudnn(tape) { return Box::new(CudaFallbackWorkspaceResolver); }
+            if tape.ops.iter().any(|op| op.vendor_plan_tag.is_some())
+                && let Some(eng) = engine_cell.0.get_or_init(|| {
+                    if let Some(e) = self.constructions.values().find_map(|c| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev)) { return Some(e); }
+                    if self.devices.trim().is_empty() { return None; }
+                    let sm = strassen::internal::cuda_ffi::CudaBlockGraphRuntime::query_device_sm_code(primary_dev).ok()?;
+                    let sidecar = discover_sidecar_path(self.config.sidecar_path.as_deref(), resolve_live_sm_arch(sm, self.config.target_arch, self.config.target_arch_explicit).ok()?)?;
+                    let eng = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(primary_dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes)).ok()?;
+                    self.pin_loaded_sidecar_from_engine(&eng);
+                    Some(eng)
+                })
+            { return Box::new(CudaWorkspaceResolver::new(eng)); }
+        }
+        #[cfg(not(feature = "cuda"))] let _ = (primary_dev, tape, engine_cell);
+        #[cfg(all(feature = "metal", not(feature = "cuda")))] { Box::new(MetalWorkspaceResolver) }
+        #[cfg(not(all(feature = "metal", not(feature = "cuda"))))] { Box::new(OfflineUnknownResolver) }
+    }
+
     fn resolve_workspace_resolver_for_tape(&self, construction: &str, primary_dev: i32, tape: &DryRunTape) -> Box<dyn WorkspaceResolver> {
         #[cfg(test)]
-        if let Some(ref resolver) = self.test_hooks.workspace_resolver {
-            struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
-            impl WorkspaceResolver for ArcResolver {
-                fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
-                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
-            }
-            return Box::new(ArcResolver(Arc::clone(resolver)));
-        }
+        if let Some(r) = self.test_hooks.boxed_workspace_resolver() { return r; }
         #[cfg(feature = "cuda")]
         {
             let find_eng = |c: &LoadedConstruction| c.warm_runner.with_runner(WarmRunner::engines).into_iter().flatten().find(|e| e.is_cuda() && e.device_ordinal() == primary_dev);
@@ -7387,6 +7434,7 @@ impl ExecutorSession {
                 && let Ok((dev, sidecar)) = probe_plugin_device(loaded, &format!("cuda:{primary_dev}"), self.config.target_arch, self.config.target_arch_explicit, self.config.sidecar_path.as_deref())
                 && let Ok(eng) = strassen::engine::Engine::cuda(strassen::engine::EngineConfig::new().with_device(dev).with_sidecar_path(&sidecar).with_optional_vram_budget_bytes(self.vram_cap_bytes))
             {
+                self.pin_loaded_sidecar_from_engine(&eng);
                 return Box::new(CudaWorkspaceResolver::new(&eng));
             }
         }
@@ -8299,6 +8347,11 @@ fn attach_invoke_telemetry(
         );
     }
 
+    let cudnn_compile_ms = delta.cudnn_compile_ms();
+    if delta.cudnn_compiles + delta.cudnn_cache_hits + delta.cudnn_disk_hits > 0 {
+        obs.push(json!({ "name": "kernel.cudnn_cache", "value": format!("compile_ms={cudnn_compile_ms:.2} compiles={} cache_hits={} disk_hits={}", delta.cudnn_compiles, delta.cudnn_cache_hits, delta.cudnn_disk_hits), "fields": { "component": family, "compile_ms": cudnn_compile_ms, "compiles": delta.cudnn_compiles, "cache_hits": delta.cudnn_cache_hits, "disk_hits": delta.cudnn_disk_hits } }));
+    }
+
     if !obs.is_empty() {
         frame.observations = Value::Array(obs);
     }
@@ -8309,14 +8362,17 @@ fn attach_invoke_telemetry(
         primary_gpu.into_iter().collect()
     };
     let degree = participating_gpus.len().max(1);
-    if !attn_counts.is_empty() || !requested_pin.is_empty() || degree > 1 {
+    if !attn_counts.is_empty() || !requested_pin.is_empty() || degree > 1 || delta.cudnn_compile_us > 0 {
+        let first_cudnn_idx = attn_counts.iter().position(|&(name, _)| name.starts_with("cudnn"));
         let mut kernels: Vec<Value> = attn_counts
             .iter()
-            .map(|&(name, calls)| {
+            .enumerate()
+            .map(|(idx, &(name, calls))| {
                 json!({
                     "kernel": name,
                     "state": "served",
                     "served": true,
+                    "compile_ms": if first_cudnn_idx == Some(idx) { cudnn_compile_ms } else { 0.0 },
                     "detail": format!("{calls} calls"),
                 })
             })
@@ -8326,10 +8382,11 @@ fn attach_invoke_telemetry(
                 "kernel": "cudnn->flash-attention-fallback",
                 "state": "fallback",
                 "served": false,
+                "compile_ms": 0.0,
                 "detail": format!("{} calls", delta.attn_cudnn9_fallback_fa2),
             }));
         }
-        let gpus_json: Vec<Value> = if participating_gpus.is_empty() {
+        let mut gpus_json: Vec<Value> = if participating_gpus.is_empty() {
             vec![json!({
                 "gpu": primary_gpu.unwrap_or(0),
                 "uuid": cached_gpu_uuid(primary_gpu.unwrap_or(0)),
@@ -8362,6 +8419,11 @@ fn attach_invoke_telemetry(
                 })
                 .collect()
         };
+        if first_cudnn_idx.is_none() && delta.cudnn_compile_us > 0
+            && let Some(Value::Object(m)) = gpus_json.first_mut()
+        {
+            m.insert("kernels".into(), json!([{ "kernel": "cudnn", "source": if delta.cudnn_compiles > 0 { "compiled" } else { "store" }, "compile_ms": cudnn_compile_ms }]));
+        }
         let mut exec_obj = serde_json::Map::new();
         exec_obj.insert("degree".into(), json!(degree));
         exec_obj.insert("gpus".into(), Value::Array(gpus_json));
@@ -8429,6 +8491,7 @@ fn attach_invoke_telemetry(
             requested_pin,
             attention_applied = frame.attention_applied,
             attn = %attn_str,
+            cudnn_compile_ms = format_args!("{cudnn_compile_ms:.2}"),
             cudnn_fallbacks = delta.attn_cudnn9_fallback_fa2,
             exact_overrides = delta.attn_exact_layer_overrides,
             prefix_exact = delta.attn_prefix_exact_calls,
@@ -19535,6 +19598,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         }
     }
 
+    impl ExecutorTestHooks {
+        pub(super) fn boxed_workspace_resolver(&self) -> Option<Box<dyn WorkspaceResolver>> {
+            struct ArcResolver(Arc<dyn WorkspaceResolver + Send + Sync>);
+            impl WorkspaceResolver for ArcResolver {
+                fn resolve_workspace(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution { self.0.resolve_workspace(q) }
+                fn resolve_workspace_detail(&self, q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolutionDetail { self.0.resolve_workspace_detail(q) }
+            }
+            self.workspace_resolver.as_ref().map(|r| -> Box<dyn WorkspaceResolver> { Box::new(ArcResolver(Arc::clone(r))) })
+        }
+    }
+
     #[test]
     fn option_b_multi_rank_and_h3_policy_admission_through_production_server_path() {
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -19827,5 +19901,36 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(busy_frame.fields.get("required_vram_bytes").and_then(Value::as_u64), Some(20 * GIB));
         assert_eq!(busy_frame.fields.get("usable_vram_bytes").and_then(Value::as_u64), Some(12 * GIB));
         assert_eq!(busy_frame.fields.get("total_vram_bytes").and_then(Value::as_u64), Some(32 * GIB));
+    }
+
+    #[test]
+    fn p1_6_load_prewarms_default_shapes_plumbs_kernel_cache_and_reports_real_compile_ms() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingWarmResolver(Arc<AtomicUsize>);
+        impl WorkspaceResolver for CountingWarmResolver {
+            fn resolve_workspace(&self, _q: &strassen::plan::WorkspaceQuery) -> strassen::plan::WorkspaceResolution {
+                self.0.fetch_add(1, Ordering::Relaxed); strassen::telemetry::record_cudnn_compile(4_200, 1, 0, 0); strassen::plan::WorkspaceResolution::Resolved(0)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (cache_root, hdr, queries) = (dir.path().join("kernel-cache"), dir.path().join("flux2-prewarm.cozytensors"), Arc::new(AtomicUsize::new(0)));
+        fs::write(&hdr, build_synthetic_flux2_header_cbor()).unwrap();
+        let mut session = ExecutorSession::new(ServerConfig { kernel_cache: Some(cache_root.clone()), ..ServerConfig::default() })
+            .with_test_workspace_resolver(Arc::new(CountingWarmResolver(Arc::clone(&queries))));
+        assert_eq!(strassen::engine::default_cudnn_cache_dir(), Some(cache_root.join("cudnn_plans")));
+        let Command::Start(mut start) = sample_start_command() else { unreachable!() };
+        start.gpu_memory_limit = Some(24 * 1024 * 1024 * 1024);
+        assert!(session.handle_command(Command::Start(start)).unwrap().ok);
+        let load = session.handle_command(sample_load_command(&hdr)).unwrap();
+        let facts = load.facts.expect("load facts");
+        assert!(load.ok && queries.load(Ordering::Relaxed) > 0 && facts.warm_ms.unwrap_or(0.0) > 0.0 && facts.stages.iter().any(|(n, ms)| n == "prewarm_cudnn_plans" && *ms > 0.0));
+        let (mut cold_f, mut warm_f, mut conv_f) = (Frame::default(), Frame::default(), Frame::default());
+        attach_invoke_telemetry(&mut cold_f, "req-c", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_compile_us: 15_750, cudnn_compiles: 1, ..Default::default() }, &[], &[], 120.0);
+        attach_invoke_telemetry(&mut warm_f, "req-w", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { attn_cudnn9: 24, cudnn_cache_hits: 24, ..Default::default() }, &[], &[], 80.0);
+        attach_invoke_telemetry(&mut conv_f, "req-v", "flux2", "generate", "", Some(0), &[0], None, SmArch::Sm120, &strassen::telemetry::DispatchSnapshot { cudnn_compile_us: 8_500, cudnn_compiles: 1, ..Default::default() }, &[], &[], 40.0);
+        assert!((cold_f.execution["gpus"][0]["attention"]["kernels"][0]["compile_ms"].as_f64().unwrap() - 15.75).abs() < 1e-6 && cold_f.observations.as_array().unwrap().iter().any(|o| o["name"] == "kernel.cudnn_cache"));
+        assert_eq!(warm_f.execution["gpus"][0]["attention"]["kernels"][0]["compile_ms"].as_f64(), Some(0.0));
+        assert!((conv_f.execution["gpus"][0]["kernels"][0]["compile_ms"].as_f64().unwrap() - 8.5).abs() < 1e-6);
+        strassen::engine::set_default_cudnn_cache_dir(None);
     }
 }
