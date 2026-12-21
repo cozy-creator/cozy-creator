@@ -704,16 +704,16 @@ mod tests {
             let obj = store.put_bytes(tag).unwrap();
             let comp = Component {
                 name: comp_name.into(),
-                class: ClassRef::named("Stub"),
-                config: Config::new(),
-                tensors: vec![Tensor {
+                class: ClassRef::new("test", "1", "VAE"),
+                config: Config::default(),
+                tensors: vec![TfsTensor {
                     key: "dummy".into(),
-                    dtype: Dtype::U8,
-                    shape: vec![tag.len() as u64],
+                    dtype: Dtype::BF16,
+                    shape: vec![1],
                     body: Body::Data(Location {
                         chunk: 0,
                         offset: 0,
-                        length: tag.len() as u64,
+                        length: 2,
                     }),
                 }],
                 assets: BTreeMap::new(),

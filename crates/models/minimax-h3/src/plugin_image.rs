@@ -1869,10 +1869,11 @@ mod tests {
         use tensorfs::format::{
             Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor,
         };
-        use tensorfs::store::StoreWriter;
+        use tensorfs::store::{ReadOnlyStore, StoreWriter};
 
         let dir = tempfile::tempdir().unwrap();
         let store = StoreWriter::open_exclusive(dir.path()).unwrap();
+        let ro = ReadOnlyStore::open(dir.path()).unwrap();
 
         let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
             let obj = store.put_bytes(tag).unwrap();
@@ -1880,16 +1881,16 @@ mod tests {
             for &cname in comp_names {
                 comps.push(Component {
                     name: cname.into(),
-                    class: ClassRef::named("Stub"),
-                    config: Config::new(),
+                    class: ClassRef::new("test", "1", "Stub"),
+                    config: Config::default(),
                     tensors: vec![Tensor {
                         key: "dummy".into(),
-                        dtype: Dtype::U8,
-                        shape: vec![tag.len() as u64],
+                        dtype: Dtype::BF16,
+                        shape: vec![1],
                         body: Body::Data(Location {
                             chunk: 0,
                             offset: 0,
-                            length: tag.len() as u64,
+                            length: 2,
                         }),
                     }],
                     assets: BTreeMap::new(),
@@ -1898,7 +1899,7 @@ mod tests {
             }
             let hdr = Header::new(vec![obj], None, comps, Metadata::new()).unwrap();
             let href = store.put_bytes(&hdr.to_cbor().unwrap()).unwrap();
-            Arc::new(store.checkpoint_by_digest(&href.sha256).unwrap())
+            Arc::new(ro.checkpoint_by_digest(&href.sha256).unwrap())
         };
 
         let primary_int8 = make_ckpt(b"h3-primary-int8-with-decoder", &["transformer", "vae_decoder"]);
