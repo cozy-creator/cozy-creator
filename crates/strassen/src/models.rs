@@ -7,9 +7,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::raw_graph::BlockGraphSpec;
-use crate::raw_weights::QuantLane;
-
 /// Geometry of a denoising request used to size activations, schedules, and block graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
@@ -162,11 +159,4 @@ pub trait DitArchitecture: Send + Sync {
     fn expected_tensors(&self) -> Vec<ExpectedTensor>;
     /// Partition of tensors into pinned shared regions and streamed per-block `CUgraphExec` units.
     fn block_groups(&self) -> Vec<BlockGroupSpec>;
-    /// Explicit kernel capture graph specification for streamed block `block_index`.
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec;
 }

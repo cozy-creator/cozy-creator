@@ -102,7 +102,7 @@ pub use video_vae::{
 pub use plugin::{
     KANDINSKY6_MAX_DURATION_SECS, KANDINSKY6_MIN_DURATION_SECS, Kandinsky6GenerateInputs,
     Kandinsky6GenerateInputsFields, Kandinsky6Plugin, Kandinsky6Session, Kandinsky6UpscaleInputs,
-    Kandinsky6UpscaleInputsFields, build_kandinsky6_dry_run_tape, build_kandinsky6_graph_key,
+    Kandinsky6UpscaleInputsFields, build_kandinsky6_graph_key,
     kandinsky6_text_encode_request, load_wav_mono_44k, resolve_kandinsky6_canvas,
 };
 

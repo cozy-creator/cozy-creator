@@ -183,9 +183,6 @@ fn apply_leaky_relu(ctx: &StepCtx, x: &Tensor, slope: f32) -> Result<Tensor> {
 }
 
 fn adaptive_avg_pool2d_1x1(ctx: &StepCtx, x: &Tensor) -> Result<Tensor> {
-    if ctx.engine().is_dry_run() {
-        return ctx.alloc([x.dim(0)?, x.dim(1)?, 1, 1], x.dtype());
-    }
     nn::adaptive_avg_pool2d_1x1(ctx, x)
 }
 
@@ -338,9 +335,6 @@ impl BatchNorm2d {
                 self.weight.key, self.channels
             )));
         }
-        if ctx.engine().is_dry_run() {
-            return ctx.alloc(x.dim_vec(), x.dtype());
-        }
         nn::batch_norm_eval_nchw(
             ctx,
             x,
@@ -474,51 +468,44 @@ impl SpatialAttention {
             } else {
                 self.pos.forward(s, self.rpe_biases.as_tensor())?
             };
-            let out = if s.engine().is_dry_run() {
-                let nw = (ph / h_sp) * (pw / w_sp);
-                let _ = s.alloc([b * nw, h_sp * w_sp, qkv_branch_blc.dim(2)?], DType::F32)?;
-                let _ = s.alloc([b * nw, h_sp * w_sp, qkv_branch_blc.dim(2)? / 3], DType::F32)?;
-                s.alloc([b, h * w, qkv_branch_blc.dim(2)? / 3], DType::F32)?
-            } else {
-                let qkv_win = nn::window_partition_shift(
-                    s,
-                    qkv_branch_blc,
-                    h,
-                    w,
-                    ph,
-                    pw,
-                    h_sp,
-                    w_sp,
-                    shift_h,
-                    shift_w,
-                )?;
-                let attn_win = nn::window_attention(
-                    s,
-                    &qkv_win,
-                    Some(&pos_t),
-                    self.num_heads,
-                    h_sp,
-                    w_sp,
-                    ph,
-                    pw,
-                    shift_h,
-                    shift_w,
-                    self.scale,
-                )?;
-                nn::window_unpartition_unshift(
-                    s,
-                    &attn_win,
-                    b,
-                    h,
-                    w,
-                    ph,
-                    pw,
-                    h_sp,
-                    w_sp,
-                    shift_h,
-                    shift_w,
-                )?
-            };
+            let qkv_win = nn::window_partition_shift(
+                s,
+                qkv_branch_blc,
+                h,
+                w,
+                ph,
+                pw,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            )?;
+            let attn_win = nn::window_attention(
+                s,
+                &qkv_win,
+                Some(&pos_t),
+                self.num_heads,
+                h_sp,
+                w_sp,
+                ph,
+                pw,
+                shift_h,
+                shift_w,
+                self.scale,
+            )?;
+            let out = nn::window_unpartition_unshift(
+                s,
+                &attn_win,
+                b,
+                h,
+                w,
+                ph,
+                pw,
+                h_sp,
+                w_sp,
+                shift_h,
+                shift_w,
+            )?;
             nn::copy_into(s, &out, dst)
         })
     }
@@ -683,12 +670,14 @@ impl AdaptiveSpatialAttention {
             let channel_map_t = self.aim.forward_channel_interaction(s, &conv_x_t)?;
             let attened_nchw_t = blc_to_nchw_tensor(s, &attened_blc, h, w)?;
             let spatial_map_t = self.aim.forward_spatial_interaction(s, &attened_nchw_t)?;
-            let merged_t = if s.engine().is_dry_run() {
-                let _ = (&conv_x_t, &channel_map_t, &spatial_map_t);
-                s.alloc([b, l, c], DType::F32)?
-            } else {
-                nn::aim_gate_fuse_f32(s, &attened_blc, &conv_x_t, &channel_map_t, &spatial_map_t, false)?
-            };
+            let merged_t = nn::aim_gate_fuse_f32(
+                s,
+                &attened_blc,
+                &conv_x_t,
+                &channel_map_t,
+                &spatial_map_t,
+                false,
+            )?;
             let out = self.proj.forward(s, &merged_t)?;
             nn::copy_into(s, &out, dst)
         })
@@ -742,34 +731,31 @@ impl AdaptiveChannelAttention {
             let v_nchw = nn::contiguous(s, &qkv_4d.slice(2, 2..3)?.permute(&[0, 3, 1, 2])?)?
                 .view([b, c, h, w])?;
 
-            let attened_blc = if s.engine().is_dry_run() {
-                let _ = (&q_bnh, &k_bnh);
-                let _ = s.alloc([b, nh, hd, hd], DType::F32)?;
-                s.alloc([b, n, c], DType::F32)?
-            } else {
-                let q_norm = nn::l2_normalize_rows_f32(s, &q_bnh, L2_NORM_EPS as f32)?;
-                let k_norm = nn::l2_normalize_rows_f32(s, &k_bnh, L2_NORM_EPS as f32)?;
-                let mut scores = nn::bmm_nt_f32(s, &q_norm, &k_norm)?;
-                nn::scale_softmax_rows_in_place_f32(s, &mut scores, Some(self.temperature.as_tensor()))?;
+            let q_norm = nn::l2_normalize_rows_f32(s, &q_bnh, L2_NORM_EPS as f32)?;
+            let k_norm = nn::l2_normalize_rows_f32(s, &k_bnh, L2_NORM_EPS as f32)?;
+            let mut scores = nn::bmm_nt_f32(s, &q_norm, &k_norm)?;
+            nn::scale_softmax_rows_in_place_f32(s, &mut scores, Some(self.temperature.as_tensor()))?;
 
-                // V [B, nh, N, hd] @ scores[B, nh, hd, hd]^T -> [B, nh, N, hd] -> [B, N, C]
-                let v_b_nh_n_hd =
-                    nn::contiguous(s, &v_nchw.view([b, nh, hd, n])?.permute(&[0, 1, 3, 2])?)?;
-                let att_b_nh_n_hd = nn::bmm_nt_f32(s, &v_b_nh_n_hd, &scores)?;
-                nn::contiguous(s, &att_b_nh_n_hd.permute(&[0, 2, 1, 3])?)?.view([b, n, c])?
-            };
+            // V [B, nh, N, hd] @ scores[B, nh, hd, hd]^T -> [B, nh, N, hd] -> [B, N, C]
+            let v_b_nh_n_hd =
+                nn::contiguous(s, &v_nchw.view([b, nh, hd, n])?.permute(&[0, 1, 3, 2])?)?;
+            let att_b_nh_n_hd = nn::bmm_nt_f32(s, &v_b_nh_n_hd, &scores)?;
+            let attened_blc =
+                nn::contiguous(s, &att_b_nh_n_hd.permute(&[0, 2, 1, 3])?)?.view([b, n, c])?;
 
             // Convolution branch + SWAPPED AIM (DCTB order: C-Map from attened_x, S-Map from conv_x).
             let conv_x_t = self.aim.forward_dwconv(s, &v_nchw)?;
             let attened_nchw_t = blc_to_nchw_tensor(s, &attened_blc, h, w)?;
             let channel_map_t = self.aim.forward_channel_interaction(s, &attened_nchw_t)?;
             let spatial_map_t = self.aim.forward_spatial_interaction(s, &conv_x_t)?;
-            let merged_t = if s.engine().is_dry_run() {
-                let _ = (&conv_x_t, &channel_map_t, &spatial_map_t);
-                s.alloc([b, n, c], DType::F32)?
-            } else {
-                nn::aim_gate_fuse_f32(s, &attened_blc, &conv_x_t, &channel_map_t, &spatial_map_t, true)?
-            };
+            let merged_t = nn::aim_gate_fuse_f32(
+                s,
+                &attened_blc,
+                &conv_x_t,
+                &channel_map_t,
+                &spatial_map_t,
+                true,
+            )?;
             let out = self.proj.forward(s, &merged_t)?;
             nn::copy_into(s, &out, dst)
         })
@@ -1159,10 +1145,6 @@ impl UpsampleHead {
                         let out_ch = conv.config.out_channels / (*factor * *factor);
                         h = s.scoped_out([b, out_ch, sh, sw], DType::F32, |s2, dst_st| {
                             let c_out = conv.forward(s2, &h)?;
-                            if s2.engine().is_dry_run() {
-                                let _ = c_out;
-                                return Ok(());
-                            }
                             let ps = nn::pixel_shuffle_2d(s2, &c_out, *factor)?;
                             nn::copy_into(s2, &ps, dst_st)
                         })?;
@@ -1184,10 +1166,6 @@ impl UpsampleHead {
                 let out_c = upsample_conv.config.out_channels / (*scale * *scale);
                 ctx.scoped_out([b, out_c, h_in * *scale, w_in * *scale], DType::F32, |s, dst| {
                     let h = upsample_conv.forward(s, x_nchw)?;
-                    if s.engine().is_dry_run() {
-                        let _ = h;
-                        return Ok(());
-                    }
                     let ps = nn::pixel_shuffle_2d(s, &h, *scale)?;
                     nn::copy_into(s, &ps, dst)
                 })
@@ -1374,9 +1352,6 @@ impl Dat2Model {
         }
 
         self.inner.with_pinned(ctx, |m| {
-            if ctx.engine().is_dry_run() {
-                return self.forward_normalized_inner(m, ctx, x);
-            }
             self.verify_rpe_biases_inner(m, ctx)?;
 
             let mean = self.channel_mean();

@@ -37,7 +37,7 @@ pub use config::{
     ANIMA_MIN_MEGAPIXELS, ANIMA_MIN_STEPS, ANIMA_NUM_TRAIN_TIMESTEPS, ANIMA_PATCH_PX,
     ANIMA_SCHEDULER_SHIFT, ANIMA_SIZE_GRID, ANIMA_TRANSFORMER_COMPONENT,
     ANIMA_VAE_EXPECTED_TENSORS, AnimaConfig, AnimaModel, AnimaTextConditionerConfig,
-    anima_quantizable_for_lane, anima_vae_config, build_anima_step_tape, default_guidance,
+    anima_quantizable_for_lane, anima_vae_config, default_guidance,
     default_steps, looks_like_anima_component, looks_like_anima_conditioner_component,
     resolve_anima_size,
 };

@@ -86,7 +86,7 @@ pub fn embedding_lookup(
     if seq_len == 0 || hidden_dim == 0 {
         return Ok(out);
     }
-    let _verify = ctx.enter_verified_op("embedding_lookup", &[&out]);
+    ctx.note_op_writes(&[&out]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -117,7 +117,6 @@ pub fn embedding_lookup(
         return Ok(out);
     }
 
-    if ctx.record_dry_run_op("embedding_lookup", &[], &[&out], None) { return Ok(out); }
 
     let table = ctx.engine().read_weight_f32_cpu(weight)?;
     let mut gathered = vec![0.0f32; seq_len * hidden_dim];
@@ -180,7 +179,7 @@ pub fn scatter_rows_in_place(
     if src_rows == 0 || d == 0 {
         return Ok(());
     }
-    let _verify = ctx.enter_verified_op("scatter_rows_in_place", &[dst]);
+    ctx.note_op_writes(&[dst]);
 
     #[cfg(feature = "metal")]
     if ctx.engine().is_metal() {
@@ -217,7 +216,6 @@ pub fn scatter_rows_in_place(
         return Ok(());
     }
 
-    if ctx.record_dry_run_op("scatter_rows_in_place", &[dst, src], &[dst], None) { return Ok(()); }
 
     let mut dst_vals = ctx.engine().read_tensor_f32_cpu(dst)?;
     let src_vals = ctx.engine().read_tensor_f32_cpu(src)?;
@@ -271,20 +269,7 @@ pub fn moe_route_topk(
     }
 
     let num_tokens = hidden_states.numel() / hidden_dim;
-    let _verify = ctx.enter_verified_op("moe_route_topk", &[]);
-    if ctx.record_dry_run_op("moe_route_topk", &[hidden_states], &[], None) {
-        let total = num_tokens * top_k;
-        let w = 1.0f32 / (top_k as f32);
-        let topk_indices: Vec<usize> = (0..num_tokens).flat_map(|_| 0..top_k).collect();
-        let order: Vec<usize> = (0..top_k).flat_map(|e| (0..num_tokens).map(move |t| t * top_k + e)).collect();
-        let sorted_token_indices: Vec<usize> = (0..top_k).flat_map(|_| 0..num_tokens).collect();
-        let counts: Vec<usize> = (0..num_experts).map(|e| if e < top_k { num_tokens } else { 0 }).collect();
-        let offsets: Vec<usize> = (0..num_experts).map(|e| e.min(top_k) * num_tokens).collect();
-        return Ok(MoeRouting {
-            num_tokens, num_experts, top_k, topk_weights: vec![w; total], topk_indices,
-            order, sorted_token_indices, sorted_weights: vec![w; total], counts, offsets,
-        });
-    }
+    ctx.note_op_writes(&[]);
     let logits_host: Vec<f32> = if num_tokens == 0 {
         Vec::new()
     } else {
@@ -436,7 +421,7 @@ pub fn moe_gather_rows(
     if n == 0 || d == 0 {
         return Ok(out);
     }
-    let _verify = ctx.enter_verified_op("moe_gather_rows", &[&out]);
+    ctx.note_op_writes(&[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -488,7 +473,6 @@ pub fn moe_gather_rows(
         return Ok(out);
     }
 
-    if ctx.record_dry_run_op("moe_gather_rows", &[&x_c], &[&out], None) { return Ok(out); }
 
     let src_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
     let mut out_vals = vec![0.0f32; n * d];
@@ -526,7 +510,7 @@ pub fn moe_combine_scatter_add(
     if routing.num_tokens == 0 || d == 0 {
         return ctx.alloc([routing.num_tokens, d], dtype);
     }
-    let _verify = ctx.enter_verified_op_bytes("moe_combine_scatter_add", (routing.num_tokens * d * dtype.byte_size()) as u64, false);
+    ctx.note_op_writes_untracked("moe_combine_scatter_add");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -626,13 +610,6 @@ pub fn moe_combine_scatter_add(
         });
     }
 
-    if ctx.engine().is_dry_run() {
-        let exp_c = contiguous(ctx, expert_outputs)?;
-        let out = ctx.alloc([routing.num_tokens, d], dtype)?;
-        ctx.record_dry_run_op("moe_combine_scatter_add", &[&exp_c], &[&out], None);
-        return Ok(out);
-    }
-
     let exp_c = contiguous(ctx, expert_outputs)?;
     let exp_vals = ctx.engine().read_tensor_f32_cpu(&exp_c)?;
     let mut acc = vec![0.0f32; routing.num_tokens * d];
@@ -684,19 +661,12 @@ impl MoeRoutingDevice {
     /// per-expert execution (e.g. `ExpertBank::with_expert` when weights cannot run via grouped
     /// BF16 GEMM).
     ///
-    /// - On `Engine::dry_run`: returns a deterministic synthetic schedule (`top_k` active experts,
-    ///   each with `num_tokens` rows) without touching host memory.
-    /// - On live backends: downloads ONLY the `(num_experts + 1) * 4`-byte `expert_offsets` table
-    ///   (never the `[T, E]` router logits); the grouped BF16 hot path never calls this method
-    ///   and performs zero device-to-host copies per MoE layer.
+    /// Downloads ONLY the `(num_experts + 1) * 4`-byte `expert_offsets` table
+    /// (never the `[T, E]` router logits); the grouped BF16 hot path never calls this method
+    /// and performs zero device-to-host copies per MoE layer.
     pub fn active_expert_schedule(&self, ctx: &StepCtx) -> Result<Vec<(usize, usize, usize)>> {
         if self.num_tokens == 0 {
             return Ok(Vec::new());
-        }
-        if ctx.engine().is_dry_run() {
-            return Ok((0..self.top_k)
-                .map(|e| (e, e * self.num_tokens, self.num_tokens))
-                .collect());
         }
         let off_bytes = ctx.to_host_bytes(&self.expert_offsets)?;
         let expected_bytes = (self.num_experts + 1) * 4;
@@ -827,7 +797,7 @@ pub fn moe_router_logits_f32(
         let h_c = contiguous(s, hidden_states)?;
         let h_2d = h_c.view([num_tokens, hidden_dim])?;
         let h_f32 = to_dtype(s, &h_2d, DType::F32)?;
-        let w_f32 = if s.engine().is_cuda() || s.engine().is_metal() || s.engine().is_dry_run() {
+        let w_f32 = if s.engine().is_cuda() || s.engine().is_metal() {
             to_dtype(s, gate_weight.as_tensor(), DType::F32)?
         } else {
             let w_vals = s.engine().read_weight_f32_cpu(gate_weight)?;
@@ -917,55 +887,6 @@ fn cuda_route_topk_device_inner(
     })
 }
 
-fn dry_run_routing_device(
-    ctx: &StepCtx,
-    input_dep: &Tensor,
-    num_tokens: usize,
-    num_experts: usize,
-    top_k: usize,
-) -> Result<MoeRoutingDevice> {
-    let total_assignments = num_tokens * top_k;
-    let (topk_indices, topk_weights) = (
-        ctx.alloc([total_assignments], DType::I32)?,
-        ctx.alloc([total_assignments], DType::F32)?,
-    );
-    let (expert_counts, expert_offsets) = (
-        ctx.alloc([num_experts], DType::I32)?,
-        ctx.alloc([num_experts + 1], DType::I32)?,
-    );
-    let (sorted_token_indices, sorted_weights, inv_pos) = (
-        ctx.alloc([total_assignments], DType::I32)?,
-        ctx.alloc([total_assignments], DType::F32)?,
-        ctx.alloc([total_assignments], DType::I32)?,
-    );
-    ctx.record_dry_run_op(
-        "moe_route_topk_device",
-        &[input_dep],
-        &[
-            &topk_indices,
-            &topk_weights,
-            &expert_counts,
-            &expert_offsets,
-            &sorted_token_indices,
-            &sorted_weights,
-            &inv_pos,
-        ],
-        None,
-    );
-    Ok(MoeRoutingDevice {
-        num_tokens,
-        num_experts,
-        top_k,
-        topk_indices,
-        topk_weights,
-        expert_counts,
-        expert_offsets,
-        sorted_token_indices,
-        sorted_weights,
-        inv_pos,
-    })
-}
-
 /// GPU-native FP32 top-k MoE router operating directly on precomputed FP32 `logits` (`[T, E]`),
 /// producing 100% device-resident [`MoeRoutingDevice`] tensors with zero host synchronization
 /// or D2H readback on CUDA.
@@ -996,12 +917,7 @@ pub fn moe_route_topk_from_logits_device(
         )));
     }
 
-    let total_assignments = num_tokens * top_k;
-    let _verify = ctx.enter_verified_op_bytes(
-        "moe_route_topk_device",
-        ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64,
-        false,
-    );
+    ctx.note_op_writes_untracked("moe_route_topk_device");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1013,10 +929,6 @@ pub fn moe_route_topk_from_logits_device(
             top_k,
             |s| contiguous(s, logits_f32),
         );
-    }
-
-    if ctx.engine().is_dry_run() {
-        return dry_run_routing_device(ctx, logits_f32, num_tokens, num_experts, top_k);
     }
 
     // CPU / Metal reference path (release-safe CUDA refusal above & here).
@@ -1071,12 +983,7 @@ pub fn moe_route_topk_device(
     }
 
     let num_tokens = hidden_states.numel() / hidden_dim;
-    let total_assignments = num_tokens * top_k;
-    let _verify = ctx.enter_verified_op_bytes(
-        "moe_route_topk_device",
-        ((total_assignments * 5 + num_experts * 2 + 1) * 4) as u64,
-        false,
-    );
+    ctx.note_op_writes_untracked("moe_route_topk_device");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1098,10 +1005,6 @@ pub fn moe_route_topk_device(
                 }
             },
         );
-    }
-
-    if ctx.engine().is_dry_run() {
-        return dry_run_routing_device(ctx, hidden_states, num_tokens, num_experts, top_k);
     }
 
     // CPU / Metal reference path (release-safe CUDA refusal above & here).
@@ -1236,7 +1139,7 @@ pub fn moe_gather_rows_device(
     if total == 0 || d == 0 {
         return Ok(out);
     }
-    let _verify = ctx.enter_verified_op("moe_gather_rows_device", &[&out]);
+    ctx.note_op_writes(&[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1274,7 +1177,6 @@ pub fn moe_gather_rows_device(
         return Ok(out);
     }
 
-    if ctx.record_dry_run_op("moe_gather_rows_device", &[&x_c, &routing.sorted_token_indices], &[&out], None) { return Ok(out); }
 
     // CPU / Metal reference path (release-safe CUDA refusal above & here).
     refuse_cuda_host_fallback(ctx, "moe_gather_rows_device")?;
@@ -1339,7 +1241,7 @@ pub fn moe_grouped_gemm_bf16(
     if total_tokens == 0 || n_out == 0 || k_in == 0 {
         return Ok(out);
     }
-    let _verify = ctx.enter_verified_op("moe_grouped_gemm", &[&out]);
+    ctx.note_op_writes(&[&out]);
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1386,7 +1288,6 @@ pub fn moe_grouped_gemm_bf16(
         return Ok(out);
     }
 
-    if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
 
     // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
     refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_bf16")?;
@@ -1500,7 +1401,7 @@ pub fn moe_grouped_gemm_swiglu_bf16(
     if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, inter_dim], x_c.dtype());
     }
-    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm_swiglu", (total_tokens * inter_dim * x_c.dtype().byte_size()) as u64, false);
+    ctx.note_op_writes_untracked("moe_grouped_gemm_swiglu");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1560,7 +1461,6 @@ pub fn moe_grouped_gemm_swiglu_bf16(
     }
 
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
-    if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, &routing.expert_offsets], &[&out], None) { return Ok(out); }
     // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
     refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
@@ -1665,7 +1565,7 @@ pub fn moe_grouped_gemm_ptrs_bf16(
     if total_tokens == 0 || n_out == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, n_out], x_sorted.dtype());
     }
-    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm", (total_tokens * n_out * x_sorted.dtype().byte_size()) as u64, false);
+    ctx.note_op_writes_untracked("moe_grouped_gemm");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1749,7 +1649,6 @@ pub fn moe_grouped_gemm_ptrs_bf16(
 
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, n_out], x_c.dtype())?;
-    if ctx.record_dry_run_op("moe_grouped_gemm", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
     // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
     refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
@@ -1861,7 +1760,7 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
     if total_tokens == 0 || inter_dim == 0 || k_in == 0 {
         return ctx.alloc([total_tokens, inter_dim], x_sorted.dtype());
     }
-    let _verify = ctx.enter_verified_op_bytes("moe_grouped_gemm_swiglu", (total_tokens * inter_dim * x_sorted.dtype().byte_size()) as u64, false);
+    ctx.note_op_writes_untracked("moe_grouped_gemm_swiglu");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -1955,7 +1854,6 @@ pub fn moe_grouped_gemm_swiglu_ptrs_bf16(
 
     let x_c = contiguous(ctx, x_sorted)?;
     let out = ctx.alloc([total_tokens, inter_dim], x_c.dtype())?;
-    if ctx.record_dry_run_op("moe_grouped_gemm_swiglu", &[&x_c, expert_offsets], &[&out], None) { return Ok(out); }
     // CPU / Metal reference path (release-safe CUDA refusal — never silently falls back to host offset readback).
     refuse_cuda_host_fallback(ctx, "moe_grouped_gemm_swiglu_ptrs_bf16")?;
     let x_vals = ctx.engine().read_tensor_f32_cpu(&x_c)?;
@@ -2030,7 +1928,7 @@ pub fn moe_combine_scatter_add_device(
     if routing.num_tokens == 0 || d == 0 {
         return ctx.alloc([routing.num_tokens, d], dtype);
     }
-    let _verify = ctx.enter_verified_op_bytes("moe_combine_scatter_add_device", (routing.num_tokens * d * dtype.byte_size()) as u64, false);
+    ctx.note_op_writes_untracked("moe_combine_scatter_add_device");
 
     #[cfg(feature = "cuda")]
     if ctx.engine().is_cuda() {
@@ -2075,13 +1973,6 @@ pub fn moe_combine_scatter_add_device(
             cols_i32,
             cuda.compute_stream(),
         )?;
-        return Ok(out);
-    }
-
-    if ctx.engine().is_dry_run() {
-        let exp_c = contiguous(ctx, expert_outputs)?;
-        let out = ctx.alloc([routing.num_tokens, d], dtype)?;
-        ctx.record_dry_run_op("moe_combine_scatter_add_device", &[&exp_c, &routing.inv_pos, &routing.topk_weights], &[&out], None);
         return Ok(out);
     }
 
@@ -2433,31 +2324,5 @@ mod tests {
         assert_eq!(idx_chunk, idx_full);
         assert_eq!(w_chunk, w_full);
         assert_eq!(out_chunk, out_full);
-    }
-
-    #[test]
-    fn moe_device_chunked_dry_run_avoids_host_readback() {
-        let eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
-        let wl = WeightLoader::synthetic_on(Arc::clone(&eng), crate::kernels::QuantLane::Bf16, 3);
-        let wg = wl.tensor("gate.wg", [8, 16]).unwrap();
-        let x = ctx.alloc_persistent([10, 16], DType::Bf16).unwrap();
-        let logits = moe_router_logits_f32(&ctx, &x, &wg).unwrap();
-        let mut chunks_seen = 0usize;
-        moe_for_each_token_chunk_from_logits(&ctx, &x, &logits, 2, 4, |cs, range, x_sub, r| {
-            chunks_seen += 1;
-            let sched = r.active_expert_schedule(cs)?;
-            assert_eq!(sched.len(), 2);
-            assert_eq!(sched[0].2, range.len());
-            let sel = moe_gather_rows_device(cs, x_sub, r)?;
-            let _ = moe_combine_scatter_add_device(cs, &sel, r)?;
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(chunks_seen, 3);
-        let tape = eng.finish_dry_run_tape().unwrap();
-        assert!(tape.ops.iter().any(|o| o.op_name == "moe_route_topk_device"));
-        assert!(tape.ops.iter().any(|o| o.op_name == "moe_gather_rows_device"));
-        assert!(tape.ops.iter().any(|o| o.op_name == "moe_combine_scatter_add_device"));
     }
 }

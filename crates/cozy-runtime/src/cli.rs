@@ -420,13 +420,10 @@ fn run(cli: Cli) -> strassen::Result<()> {
                 report.max_block_bytes as f64 / (1024.0 * 1024.0),
             );
             println!(
-                "Schedule ({:.2} GiB cap): mode={:?} | max_concurrent_blocks={} | peak={:.2} GiB | verified={}",
+                "Budget ({:.2} GiB cap): vram={:.2} GiB | recommended_lookahead_depth={}",
                 inspect_vram_gib,
-                report.schedule_summary.mode,
-                report.schedule_summary.max_concurrent_blocks,
-                report.verification.peak_total_vram_bytes as f64 / gib,
-                report.verification.zero_budget_overflow
-                    && report.verification.zero_use_before_ready,
+                report.vram_bytes as f64 / gib,
+                report.recommended_lookahead_depth,
             );
         }
         return Ok(());

@@ -1256,9 +1256,7 @@ fn minimax_h3_staged_string_and_object_refs_match_in_arrays_and_maps_and_reject_
 }
 
 #[test]
-fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
-    use strassen_model::plugin::DryRunOptions;
-    use crate::plugin::resolve_h3_dry_run_plan;
+fn minimax_h3_guide_window_matches_across_decode_vae_and_packing() {
     use crate::plugin_video_exec::decode_video_source;
     use crate::plugin_video_req::H3GuideWindow;
     use crate::ref2va::{
@@ -1271,7 +1269,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         H3_VAE_SPATIAL_COMPRESSION, audio_latent_num_frames, video_latent_num_frames,
     };
 
-    let (plugin, meta, slots) = (MinimaxH3Plugin::new(), PrepareMeta::default(), WeightSlots::new());
+    let (plugin, meta) = (MinimaxH3Plugin::new(), PrepareMeta::default());
     let (w, h) = (64u32, 64u32);
     let (lh, lw) = (h / H3_VAE_SPATIAL_COMPRESSION, w / H3_VAE_SPATIAL_COMPRESSION);
     let cases = [
@@ -1303,8 +1301,6 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
             req.refresh_plate_frames_from_media();
             req.num_frames
         };
-        let geom = prep.request.downcast_ref::<MinimaxH3PreparedRequest>().unwrap().denoise_geometry().with_text_tokens(4);
-        prep.geometry = Some(geom);
 
         let gw = H3GuideWindow::resolve(
             req_num_frames,
@@ -1316,11 +1312,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         assert_eq!((gw.target_frames, gw.guide_frames, gw.guide_video_latents, gw.guide_audio_rows), (exp_target, exp_target, exp_lat, exp_guide_aud_rows), "{label}");
         assert_eq!(gw.target_video_latents, video_latent_num_frames(exp_target).unwrap(), "{label}");
 
-        // Admission matches guide video latents AND guide audio rows.
-        let adm = resolve_h3_dry_run_plan(SmArch::Sm89, &geom, &slots, Some(&prep), &DryRunOptions::default(), false).unwrap();
-        assert_eq!(adm.geom.audio_tokens, target_aud_rows + exp_guide_aud_rows, "{label}");
-
-        // Windowed decode trims video frames & stereo PCM to admitted cap before VAE encode.
+        // Windowed decode trims video frames & stereo PCM to target cap before VAE encode.
         let decoded = decode_video_source(&guide, w, h, true, true, Some(gw.target_frames as usize)).unwrap();
         assert_eq!(decoded.num_frames, exp_target as usize, "{label}");
         let max_pcm = ((f64::from(exp_target) / f64::from(H3_FPS)) * f64::from(H3_AUDIO_SAMPLING_RATE)).round() as usize;
@@ -1331,7 +1323,7 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
         let vae_lat = enc_plan.num_clips * TOKENS_CHUNK_SIZE - enc_plan.token_drop;
         assert_eq!(vae_lat, exp_lat as usize, "{label}");
 
-        // Ref2VA packing succeeds and matches admission token & audio row counts identically.
+        // Ref2VA packing succeeds and matches expected audio row counts identically.
         let mut plan = Ref2VaPackedPlan::build(&[1u8; 4], &[], w, h, gw.target_frames, H3_PATCH_SIZE, 24 * (H3_PATCH_SIZE[1] * H3_PATCH_SIZE[2]) as usize, 32).unwrap();
         let guide_lat = vec![0.0f32; 24 * vae_lat * (lh as usize) * (lw as usize)];
         let guide_aud = with_audio.then(|| vec![0.0f32; gw.guide_audio_rows * 32]);
@@ -1345,7 +1337,11 @@ fn minimax_h3_guide_window_matches_across_admission_decode_vae_and_packing() {
             &[], 24,
         ).expect("trimmed guide must pack cleanly");
         assert!(packed_rows > 0, "{label}");
-        assert_eq!((plan.num_condition_audio_rows, plan.audio_indices.len(), plan.position_ids.len()), (exp_guide_aud_rows, adm.geom.audio_tokens, adm.geom.total_tokens), "{label}");
+        assert_eq!(
+            (plan.num_condition_audio_rows, plan.audio_indices.len()),
+            (exp_guide_aud_rows, target_aud_rows + exp_guide_aud_rows),
+            "{label}"
+        );
     }
 }
 

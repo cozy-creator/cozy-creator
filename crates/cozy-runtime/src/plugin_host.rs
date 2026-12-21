@@ -775,8 +775,8 @@ pub fn resolve_checkpoint(header: &Header) -> Result<ResolvedCheckpoint> {
     )))
 }
 
-/// Load a `.cozytensors` header file or folder on disk and build a verified offline VMM streaming
-/// + per-block `CUgraphExec` plan across any supported DiT/UNet model.
+/// Load a `.cozytensors` header file or folder on disk and inspect its model weight geometry
+/// and recommended `varena` lookahead depth across any supported DiT/UNet model.
 pub fn inspect_checkpoint(
     path: &Path,
     vram_budget_bytes: u64,
@@ -788,33 +788,11 @@ pub fn inspect_checkpoint(
     let checkpoint = Arc::new(tensorfs::store::Checkpoint::folder(path, None)?);
     let header = checkpoint.header();
     let arch = resolve_architecture(header)?;
-    let registry = PluginRegistry::default_builtin();
-    let plugin = registry.resolve(arch.family()).ok_or_else(|| {
-        Error::UnsupportedArchitecture(format!(
-            "no built-in ModelPlugin registered for family `{}`",
-            arch.family()
-        ))
-    })?;
-    let mut slots = strassen_model::WeightSlots::new();
-    let comp_name = arch.component_name().to_owned();
-    slots.insert_checkpoint("primary", Arc::clone(&checkpoint), Some(comp_name.clone()));
-    slots.insert_checkpoint("model", Arc::clone(&checkpoint), Some(comp_name.clone()));
-    slots.insert_checkpoint(comp_name.clone(), Arc::clone(&checkpoint), Some(comp_name));
-    let tape = plugin
-        .build_dry_run_tape(target_arch, 1, 0, &geom, &slots)
-        .map_err(|e| Error::Config(format!("dry-run tape failed for `{}`: {e}", arch.family())))?;
-    let activation_bytes = strassen::plan::DevicePrepPlan::prepare(
-        &tape,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
     inspect_header_with_architecture(
         header,
         arch.as_ref(),
         vram_budget_bytes,
         geom,
-        activation_bytes,
         steps,
         turbo,
         target_arch,
@@ -2482,28 +2460,6 @@ impl PluginHost {
             let request_id = run_ctx.request_id().to_owned();
             let cancel_token = run_ctx.cancel_token();
             let yield_gate = crate::server::active_yield_gate(&request_id);
-            let step_verify_mode = run_ctx.policies().step_verification_mode;
-            let planned_sdpa = run_ctx.policies().planned_sdpa.clone();
-            let mut mode_engines = lease.session.engines();
-            if !mode_engines.iter().any(|e| Arc::ptr_eq(e, &primary_engine)) {
-                mode_engines.push(Arc::clone(&primary_engine));
-            }
-            for eng in &mode_engines {
-                eng.set_step_verification_mode(step_verify_mode);
-                eng.set_planned_sdpa_bindings(planned_sdpa.clone());
-            }
-            struct StepVerificationModeGuard(Vec<Arc<Engine>>);
-            impl Drop for StepVerificationModeGuard {
-                fn drop(&mut self) {
-                    for eng in &self.0 {
-                        eng.set_step_verification_mode(
-                            strassen::plan::StepVerificationMode::ObserveOnly,
-                        );
-                        eng.set_planned_sdpa_bindings(None);
-                    }
-                }
-            }
-            let _step_verify_mode_guard = StepVerificationModeGuard(mode_engines);
 
             let run_warnings: Vec<Value>;
             let exec_outcome: Result<AppOutputs> = {
@@ -2520,8 +2476,6 @@ impl PluginHost {
                     {
                         existing.set_cancel(Arc::clone(&cancel_token));
                         existing.set_loras(Arc::clone(&lease.active_loras));
-                        existing.set_step_verification_mode(step_verify_mode);
-                        existing.set_planned_sdpa_bindings(planned_sdpa.clone());
                         existing.begin_step();
                         existing
                     }
@@ -2530,9 +2484,7 @@ impl PluginHost {
                         16 * 1024 * 1024,
                     )?
                     .with_cancel(Arc::clone(&cancel_token))
-                    .with_loras(Arc::clone(&lease.active_loras))
-                    .with_step_verification_mode(step_verify_mode)
-                    .with_planned_sdpa_bindings(planned_sdpa),
+                    .with_loras(Arc::clone(&lease.active_loras)),
                 };
                 let fallback_te = strassen_model::NullTextEncoder;
                 let te_ref: &dyn TextEncoderService = match text_encoder.as_ref() {
@@ -2588,10 +2540,6 @@ impl PluginHost {
                     && !returned_step_ctx.is_capturing()
                     && !returned_step_ctx.scratch().is_frozen()
                 {
-                    returned_step_ctx.set_step_verification_mode(
-                        strassen::plan::StepVerificationMode::ObserveOnly,
-                    );
-                    returned_step_ctx.set_planned_sdpa_bindings(None);
                     match returned_step_ctx.release_idle_run_leases() {
                         Ok(()) => {
                             lease.step_ctx = Some(returned_step_ctx);

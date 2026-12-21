@@ -1320,29 +1320,6 @@ impl ModelPlugin for Fibo2Plugin {
         &FIBO2_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| crate::Fibo2Config::from_component(c).ok())
-            .unwrap_or_else(crate::Fibo2Config::edit_turbo);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(crate::BriaFibo2Transformer2DModel::dry_run_step(
-            &cfg, ctx, geom, &loader,
-        )?)
-    }
-
     fn companion_specs(&self) -> &'static [&'static ModelSpec] {
         FIBO2_COMPANION_SPECS
     }
@@ -1618,26 +1595,5 @@ mod plugin_tests {
             Noise::torch_cpu(42).randn_f32(32),
             "Fibo 2.0 initial noise must be torch_cpu(seed)"
         );
-    }
-
-    #[test]
-    fn fibo2_plugin_dry_run_tape_records_real_ops() {
-        let tape = Fibo2Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("Fibo2Plugin::build_dry_run_tape");
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
     }
 }

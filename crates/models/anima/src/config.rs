@@ -5,13 +5,8 @@ use strassen_components::vae::qwen_image::{
     QWEN_IMAGE_RGB_EXPECTED_VAE_TENSORS, QwenImage21VaeConfig,
 };
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupKind, BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver};
-use strassen::weights::WeightLoader;
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use strassen_media::aspect::{AspectGridSpec, BINARY_MEGAPIXEL, parse_aspect_pair};
@@ -815,64 +810,6 @@ pub fn resolve_anima_size(
     Ok((w, h))
 }
 
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
-/// [`crate::model::CosmosTransformer3DModel::dry_run_step`] on `Engine::dry_run`, declaring
-/// Anima's step-4 batch-1 -> batch-2 CFG regime transition (`DynamicBound::RegimeTransition`).
-pub fn build_anima_step_tape(
-    cfg: &AnimaConfig,
-    batch: u32,
-    height: u32,
-    width: u32,
-    text_tokens: u32,
-    cfg_interval_start: f64,
-    total_steps: usize,
-) -> DryRunTape {
-    let transition_step =
-        ((cfg_interval_start.clamp(0.0, 1.0)) * (total_steps.max(1) as f64)) as usize;
-    let b = batch.max(1);
-    let record_for_batch = |eff_batch: u32, extra_b2: Option<u64>| {
-        strassen_model::record_dry_run_tape("anima", strassen::SmArch::Sm89, 1, 0, |ctx| {
-            let loader = WeightLoader::synthetic_on(
-                std::sync::Arc::clone(ctx.engine()),
-                QuantLane::Bf16,
-                0,
-            )
-            .with_vram_budget(u64::MAX, 0);
-            if let Some(extra_bytes) = extra_b2 {
-                ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
-                    regime_name: "batched_cfg_b2".into(),
-                    transition_step,
-                    worst_case_batch: 2,
-                    extra_bytes,
-                });
-            }
-            Ok(crate::model::CosmosTransformer3DModel::dry_run_step(
-                cfg,
-                ctx,
-                eff_batch,
-                height,
-                width,
-                text_tokens,
-                &loader,
-            )?)
-        })
-        .expect("CosmosTransformer3DModel Engine::dry_run step")
-    };
-    let base_tape = record_for_batch(b, None);
-    let base_plan = DevicePrepPlan::prepare(&base_tape, &OfflineUnknownResolver, 1);
-    let b2_plan = if b < 2 {
-        let b2_tape = record_for_batch(2, None);
-        DevicePrepPlan::prepare(&b2_tape, &OfflineUnknownResolver, 1)
-    } else {
-        base_plan.clone()
-    };
-    let extra_bytes = b2_plan
-        .activation_peak_bytes
-        .saturating_sub(base_plan.activation_peak_bytes)
-        .max(base_plan.activation_peak_bytes);
-    record_for_batch(b, Some(extra_bytes))
-}
-
 /// Architecture wrapper implementing [`DitArchitecture`] for `ModelFamily::Anima`.
 #[derive(Debug, Clone)]
 pub struct AnimaModel {
@@ -920,135 +857,5 @@ impl DitArchitecture for AnimaModel {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.config.block_groups()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let tokens = geom.latent_tokens(ANIMA_PATCH_PX).max(1);
-        let text_tokens = (geom.text_tokens as usize).max(ANIMA_MIN_CONDITIONER_SEQ_LEN);
-        let d = self.config.hidden_size();
-        let hd = self.config.attention_head_dim;
-        let heads = self.config.num_attention_heads;
-        let ff = self.config.ff_inner_dim();
-        let td = self.config.text_embed_dim;
-        let p = format!("transformer_blocks.{block_index}");
-
-        let ops = vec![
-            BlockKernelOp::ModulatedNorm {
-                label: "norm1".into(),
-                hidden_dim: d,
-                fused_with_quant: false,
-            },
-            BlockKernelOp::Linear {
-                label: "attn1.to_q".into(),
-                weight_key: format!("{p}.attn1.to_q.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn1.to_k".into(),
-                weight_key: format!("{p}.attn1.to_k.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn1.to_v".into(),
-                weight_key: format!("{p}.attn1.to_v.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::QkRmsNormRope {
-                label: "attn1.qk_rope".into(),
-                heads,
-                head_dim: hd,
-                interleaved: false,
-            },
-            BlockKernelOp::Attention {
-                label: "attn1.sdpa".into(),
-                heads,
-                head_dim: hd,
-                seq_len: tokens,
-            },
-            BlockKernelOp::Linear {
-                label: "attn1.to_out.0".into(),
-                weight_key: format!("{p}.attn1.to_out.0.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::ModulatedNorm {
-                label: "norm2".into(),
-                hidden_dim: d,
-                fused_with_quant: false,
-            },
-            BlockKernelOp::Linear {
-                label: "attn2.to_q".into(),
-                weight_key: format!("{p}.attn2.to_q.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn2.to_k".into(),
-                weight_key: format!("{p}.attn2.to_k.weight"),
-                in_features: td,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::Linear {
-                label: "attn2.to_v".into(),
-                weight_key: format!("{p}.attn2.to_v.weight"),
-                in_features: td,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::Attention {
-                label: "attn2.cross_sdpa".into(),
-                heads,
-                head_dim: hd,
-                seq_len: tokens.max(text_tokens),
-            },
-            BlockKernelOp::Linear {
-                label: "attn2.to_out.0".into(),
-                weight_key: format!("{p}.attn2.to_out.0.weight"),
-                in_features: d,
-                out_features: d,
-                lane,
-            },
-            BlockKernelOp::ModulatedNorm {
-                label: "norm3".into(),
-                hidden_dim: d,
-                fused_with_quant: false,
-            },
-            BlockKernelOp::Linear {
-                label: "ff.net.0.proj".into(),
-                weight_key: format!("{p}.ff.net.0.proj.weight"),
-                in_features: d,
-                out_features: ff,
-                lane,
-            },
-            BlockKernelOp::Linear {
-                label: "ff.net.2".into(),
-                weight_key: format!("{p}.ff.net.2.weight"),
-                in_features: ff,
-                out_features: d,
-                lane,
-            },
-        ];
-
-        BlockGraphSpec {
-            name: p,
-            block_index,
-            region_bytes: 0,
-            estimated_ms: 1.5,
-            ops,
-        }
     }
 }

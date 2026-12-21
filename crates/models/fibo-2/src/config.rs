@@ -3,11 +3,8 @@
 //! [`DitArchitecture`] implementation.
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
@@ -683,127 +680,5 @@ impl DitArchitecture for Fibo2Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.weight_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let img_tokens = geom.latent_tokens(FIBO2_PIXEL_STRIDE);
-        let ref_tokens = geom.reference_tokens as usize;
-        let is_refiner = block_index < self.config.n_refiner_layers;
-        let seq_len = if is_refiner {
-            img_tokens + ref_tokens
-        } else {
-            self.config.max_num_gist_tokens + img_tokens + ref_tokens
-        };
-        let main_idx = block_index.saturating_sub(self.config.n_refiner_layers);
-        let is_injection = !is_refiner && self.config.injection_bundle_index(main_idx).is_some();
-        let block_name = if is_refiner {
-            format!("noise_refiner.{block_index}")
-        } else {
-            format!("layers.{main_idx}")
-        };
-        let d = self.config.dim;
-        let ff = self.config.ffn_hidden_dim;
-        let heads = self.config.n_heads;
-        let head_dim = self.config.head_dim();
-        let fused = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-        let qk_lane = fibo2_tensor_lane(lane, &format!("{block_name}.attention.to_q.weight"));
-        let w2_lane = fibo2_tensor_lane(lane, &format!("{block_name}.feed_forward.w2.weight"));
-        let lin = |label: &str, suf: &str, inf: usize, outf: usize, l: QuantLane| {
-            BlockKernelOp::Linear {
-                label: label.into(),
-                weight_key: format!("{block_name}.{suf}"),
-                in_features: inf,
-                out_features: outf,
-                lane: l,
-            }
-        };
-
-        let mut ops = vec![
-            BlockKernelOp::ModulatedNorm {
-                label: "rmsnorm1_adaln".into(),
-                hidden_dim: d,
-                fused_with_quant: fused,
-            },
-            lin("attn_q", "attention.to_q.weight", d, d, qk_lane),
-            lin("attn_k", "attention.to_k.weight", d, d, qk_lane),
-            lin("attn_v", "attention.to_v.weight", d, d, qk_lane),
-            BlockKernelOp::QkRmsNormRope {
-                label: "qk_rms_rope3d".into(),
-                heads,
-                head_dim,
-                interleaved: true,
-            },
-            BlockKernelOp::Attention {
-                label: "mha_sdpa".into(),
-                heads,
-                head_dim,
-                seq_len,
-            },
-            lin("attn_out", "attention.to_out.0.weight", d, d, qk_lane),
-        ];
-
-        if is_injection {
-            let cap_d = self.config.cap_feat_dim;
-            ops.extend([
-                lin("cross_q", "cross_attention.to_q.weight", d, d, qk_lane),
-                lin("cross_k", "cross_attention.to_k.weight", cap_d, d, qk_lane),
-                lin("cross_v", "cross_attention.to_v.weight", cap_d, d, qk_lane),
-                BlockKernelOp::Attention {
-                    label: "cross_injection_sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin(
-                    "cross_out",
-                    "cross_attention.to_out.0.weight",
-                    d,
-                    d,
-                    qk_lane,
-                ),
-            ]);
-        }
-
-        ops.extend([
-            BlockKernelOp::ModulatedNorm {
-                label: "ffn_rmsnorm1_adaln".into(),
-                hidden_dim: d,
-                fused_with_quant: fused,
-            },
-            lin("ff_w1", "feed_forward.w1.weight", d, ff, qk_lane),
-            lin("ff_w3", "feed_forward.w3.weight", d, ff, qk_lane),
-            BlockKernelOp::GatedMlpResidual {
-                label: "swiglu_tanh_gated_res".into(),
-                hidden_dim: d,
-                ff_dim: ff,
-            },
-            lin("ff_w2", "feed_forward.w2.weight", ff, d, w2_lane),
-        ]);
-
-        let linear_elems = (4 * d * d + 3 * d * ff) as u64
-            + if is_injection {
-                (2 * d * d + 2 * d * self.config.cap_feat_dim) as u64
-            } else {
-                0
-            };
-        let bpe = match qk_lane {
-            QuantLane::Nvfp4 => 1,
-            QuantLane::Int8ConvRot | QuantLane::Fp8Rowwise => 1,
-            _ => 2,
-        };
-        let region_bytes = linear_elems * bpe + (4 * d * self.config.adaln_embed_dim * 2) as u64;
-
-        BlockGraphSpec {
-            block_index,
-            name: block_name,
-            region_bytes,
-            estimated_ms: if is_injection { 7.5 } else { 5.5 },
-            ops,
-        }
     }
 }

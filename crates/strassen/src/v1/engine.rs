@@ -15,13 +15,13 @@ use std::collections::HashMap;
 use std::fmt;
 use std::hash::Hash;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dist::{UlyssesCrossPlan, UlyssesPlan};
+use crate::dist::UlyssesPlan;
 use crate::kernels::{QuantLane, SmArch};
 #[cfg(any(feature = "cuda", test))]
 use crate::models::BlockGroupKind;
@@ -30,9 +30,6 @@ use crate::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use crate::v1::adapter::{
     LoraExecutionMode, LoraSet, QuantBakeSupport, QuantPolicy, canonicalize_module_key,
     choose_lora_execution_mode, f16_bits_to_f32, f32_to_f16_bits,
-};
-use crate::toolkit::plan::{
-    DryRunTape, DynamicBound, PlannedSdpaBindings, ScratchArenaEvent, StepVerificationMode, TapeOp,
 };
 use crate::v1::ctx::DEFAULT_VRAM_BUDGET_BYTES;
 use crate::v1::tensor::{DType, DimVec, PersistentBacking, StorageRef, Tensor};
@@ -633,7 +630,6 @@ pub struct EngineConfig {
     pub shared_gpu: bool,
     pub cublas_workspace_bytes: usize,
     pub max_graph_slots: usize,
-    pub step_verification_mode: StepVerificationMode,
 }
 
 impl Default for EngineConfig {
@@ -646,7 +642,6 @@ impl Default for EngineConfig {
             shared_gpu: false,
             cublas_workspace_bytes: DEFAULT_CUBLAS_WORKSPACE_BYTES,
             max_graph_slots: DEFAULT_MAX_GRAPH_SLOTS,
-            step_verification_mode: StepVerificationMode::ObserveOnly,
         }
     }
 }
@@ -697,11 +692,6 @@ impl EngineConfig {
 
     pub fn with_max_graph_slots(mut self, slots: usize) -> Self {
         self.max_graph_slots = slots;
-        self
-    }
-
-    pub fn with_step_verification_mode(mut self, mode: StepVerificationMode) -> Self {
-        self.step_verification_mode = mode;
         self
     }
 }
@@ -1690,76 +1680,8 @@ impl fmt::Debug for MetalEngineInner {
 }
 
 #[derive(Debug)]
-pub(crate) struct DryRunEngineInner {
-    tape: DryRunTape,
-    in_step: bool,
-    next_alias_group: u64,
-    scratch_generation: u64,
-    arena_slots: HashMap<u64, u64>,
-    next_arena_slot: u64,
-    open_pins: HashMap<u64, (String, u64, usize)>,
-    next_pin_id: u64,
-}
-
-impl DryRunEngineInner {
-    fn new(world_size: usize) -> Self {
-        let mut tape = DryRunTape::new("dry-run");
-        tape.collective_bytes_per_rank = vec![0; world_size.max(1)];
-        Self {
-            tape,
-            in_step: false,
-            next_alias_group: 1,
-            scratch_generation: 0,
-            arena_slots: HashMap::new(),
-            next_arena_slot: 0,
-            open_pins: HashMap::new(),
-            next_pin_id: 1,
-        }
-    }
-
-    fn arena_slot(&mut self, arena_id: u64) -> u64 {
-        if let Some(&slot) = self.arena_slots.get(&arena_id) {
-            return slot;
-        }
-        let slot = self.next_arena_slot;
-        self.next_arena_slot += 1;
-        self.arena_slots.insert(arena_id, slot);
-        slot
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct DryRunPinGuard {
-    engine: Arc<Engine>,
-    pin_id: u64,
-}
-
-impl Drop for DryRunPinGuard {
-    fn drop(&mut self) {
-        self.engine.with_dry_run(|g| {
-            if let Some((label, bytes, start)) = g.open_pins.remove(&self.pin_id) {
-                let fence = g.tape.ops.len().saturating_sub(1).max(start);
-                g.tape.record_transfer(label, bytes, start, fence);
-            }
-        });
-    }
-}
-
-pub(crate) fn ulysses_rank_workspace_bytes(plan: &UlyssesCrossPlan, rank: usize, elem_bytes: usize) -> u64 {
-    let (qp, kvp) = (plan.q_plan(), plan.kv_plan());
-    let (mut qr, mut kvr) = (0usize, 0usize);
-    for peer in (0..plan.world_size()).filter(|&p| p != rank) {
-        qr = qr.saturating_add(qp.transfer_elems(rank, peer));
-        kvr = kvr.saturating_add(kvp.transfer_elems(rank, peer));
-    }
-    let elems = qr.saturating_add(kvr).saturating_add(qp.head_shard_elems(rank)).saturating_add(kvp.head_shard_elems(rank)).saturating_mul(2);
-    (elems as u64).saturating_mul(elem_bytes as u64)
-}
-
-#[derive(Debug)]
 pub(crate) enum EngineBackend {
     Cpu(CpuEngineInner),
-    DryRun(Mutex<DryRunEngineInner>),
     #[cfg(feature = "cuda")]
     Cuda(Box<CudaEngineInner>),
     #[cfg(feature = "metal")]
@@ -1808,28 +1730,14 @@ pub struct Engine {
     /// so live [`crate::v1::ctx::StepCtx`] instances re-materialize their backing slab lazily on
     /// the next `begin_step()` / `alloc()` with a single atomic load on the hot path.
     scratch_slab_epoch: AtomicU64,
-    /// Cumulative persistent tensor bytes allocated/uploaded strictly by THIS [`Engine`]
-    /// instance (engine-local; never polluted by unrelated engines sharing the same GPU).
-    engine_persistent_alloc_bytes: AtomicU64,
     /// Planned denoising step count (`0` = unspecified -> [`DEFAULT_LORA_EXECUTION_STEPS`]) used
     /// by [`choose_lora_execution_mode`] instead of a hardcoded `20`.
     planned_denoise_steps: AtomicUsize,
-    /// Live [`StepVerificationMode`] propagated to all `StepCtx`s and model pipelines backed by
-    /// this [`Engine`] (`0` = `ObserveOnly`, `1` = `Strict`, wired from typed `--verify-plan`).
-    step_verification_mode: AtomicU8,
-    planned_sdpa: RwLock<Option<Arc<PlannedSdpaBindings>>>,
     weight_group_tokens: Mutex<HashMap<String, u64>>,
     pub(crate) backend: EngineBackend,
 }
 
 impl Engine {
-    fn encode_step_verification_mode(mode: StepVerificationMode) -> u8 {
-        match mode {
-            StepVerificationMode::ObserveOnly => 0,
-            StepVerificationMode::Strict => 1,
-        }
-    }
-
     fn new_host_backend(arch: SmArch, vram_budget_bytes: u64, backend: EngineBackend) -> Arc<Self> {
         Arc::new(Self {
             arch,
@@ -1838,16 +1746,13 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
-            engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
-            step_verification_mode: AtomicU8::new(0),
-            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend,
         })
     }
 
-    /// Construct a deterministic CPU reference & dry-run execution engine targeting `arch`.
+    /// Construct a deterministic CPU reference execution engine targeting `arch`.
     pub fn cpu(arch: SmArch) -> Arc<Self> {
         Self::new_host_backend(arch, DEFAULT_VRAM_BUDGET_BYTES, EngineBackend::Cpu(CpuEngineInner::default()))
     }
@@ -1856,27 +1761,6 @@ impl Engine {
     /// 6 GiB streaming & chunking heuristics offline).
     pub fn cpu_with_vram_budget(arch: SmArch, vram_budget_bytes: u64) -> Arc<Self> {
         Self::new_host_backend(arch, vram_budget_bytes, EngineBackend::Cpu(CpuEngineInner::default()))
-    }
-
-    /// Construct a values-free dry-run execution engine targeting `(arch, world_size, rank)` that
-    /// records an exact [`DryRunTape`] with zero CUDA calls and zero backing byte allocations.
-    pub fn dry_run(arch: SmArch, world_size: usize, rank: usize) -> Arc<Self> {
-        let _ = rank;
-        Self::new_host_backend(arch, DEFAULT_VRAM_BUDGET_BYTES, EngineBackend::DryRun(Mutex::new(DryRunEngineInner::new(world_size))))
-    }
-
-    /// Set a human-readable diagnostic label on this dry-run engine's [`DryRunTape`] (never hashed).
-    pub fn set_dry_run_label(&self, label: impl Into<String>) { self.with_dry_run(|g| g.tape.label = label.into()); }
-
-    /// Finalize and return the recorded [`DryRunTape`] from an [`Engine::dry_run`] instance.
-    pub fn finish_dry_run_tape(&self) -> Result<DryRunTape> {
-        self.with_dry_run(|g| {
-            let (mut tape, mut open) = (g.tape.clone(), g.open_pins.iter().collect::<Vec<_>>());
-            open.sort_by_key(|(id, _)| **id);
-            let fence = tape.ops.len().saturating_sub(1);
-            for (_, (l, b, s)) in open { tape.record_transfer(l.clone(), *b, *s, fence.max(*s)); }
-            tape
-        }).ok_or_else(|| Error::Config("Engine::finish_dry_run_tape requires an Engine::dry_run engine".into()))
     }
 
     /// Test-only CPU engine backed by [`VmmSlabMachine<MockVmmOps>`] to deterministically verify
@@ -1913,7 +1797,6 @@ impl Engine {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&arena_id)
                 .map(VmmSlabMachine::ptr),
-            EngineBackend::DryRun(_) => None,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
             #[cfg(feature = "metal")]
@@ -1932,7 +1815,6 @@ impl Engine {
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&arena_id)
                 .map(VmmSlabMachine::mapped_bytes),
-            EngineBackend::DryRun(_) => None,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
             #[cfg(feature = "metal")]
@@ -1944,7 +1826,6 @@ impl Engine {
     pub(crate) fn cpu_vmm_stats(&self) -> Option<MockVmmStats> {
         match &self.backend {
             EngineBackend::Cpu(cpu) => cpu.vmm_test.as_ref().map(|t| t.ops.stats()),
-            EngineBackend::DryRun(_) => None,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => None,
             #[cfg(feature = "metal")]
@@ -2063,12 +1944,7 @@ impl Engine {
                 vram_budget_bytes,
                 next_weight_group_token: AtomicU64::new(1),
                 scratch_slab_epoch: AtomicU64::new(0),
-                engine_persistent_alloc_bytes: AtomicU64::new(0),
                 planned_denoise_steps: AtomicUsize::new(0),
-                step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
-                    config.step_verification_mode,
-                )),
-                planned_sdpa: RwLock::new(None),
                 weight_group_tokens: Mutex::new(HashMap::new()),
                 backend: EngineBackend::Cuda(Box::new(CudaEngineInner {
                     lora_cache: Mutex::new(HashMap::new()),
@@ -2139,12 +2015,7 @@ impl Engine {
             vram_budget_bytes,
             next_weight_group_token: AtomicU64::new(1),
             scratch_slab_epoch: AtomicU64::new(0),
-            engine_persistent_alloc_bytes: AtomicU64::new(0),
             planned_denoise_steps: AtomicUsize::new(0),
-            step_verification_mode: AtomicU8::new(Self::encode_step_verification_mode(
-                config.step_verification_mode,
-            )),
-            planned_sdpa: RwLock::new(None),
             weight_group_tokens: Mutex::new(HashMap::new()),
             backend: EngineBackend::Metal(Box::new(MetalEngineInner {
                 scratch_slabs: Mutex::new(HashMap::new()),
@@ -2175,31 +2046,6 @@ impl Engine {
     #[cfg(feature = "cuda")]
     pub fn sidecar_bundle(&self) -> Option<Arc<crate::kernels::abi::KernelSidecarBundle>> {
         match &self.backend { EngineBackend::Cuda(cuda) => Some(Arc::clone(cuda.ops.bundle())), _ => None }
-    }
-
-    /// Active live [`StepVerificationMode`] configured on this [`Engine`].
-    #[inline]
-    pub fn step_verification_mode(&self) -> StepVerificationMode {
-        match self.step_verification_mode.load(Ordering::Acquire) {
-            1 => StepVerificationMode::Strict,
-            _ => StepVerificationMode::ObserveOnly,
-        }
-    }
-
-    /// Update live [`StepVerificationMode`] on this [`Engine`] (inherited by all attached
-    /// `StepCtx`s and warm model pipelines without rebuilding graphs or caches).
-    #[inline]
-    pub fn set_step_verification_mode(&self, mode: StepVerificationMode) {
-        self.step_verification_mode
-            .store(Self::encode_step_verification_mode(mode), Ordering::Release);
-    }
-
-    /// Bind or query Stage-2 [`PlannedSdpaBindings`] so eager attention obeys the admitted plan (`B1`).
-    pub fn set_planned_sdpa_bindings(&self, bindings: Option<Arc<PlannedSdpaBindings>>) {
-        *self.planned_sdpa.write().unwrap_or_else(|e| e.into_inner()) = bindings;
-    }
-    pub fn planned_sdpa_bindings(&self) -> Option<Arc<PlannedSdpaBindings>> {
-        self.planned_sdpa.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     #[inline]
@@ -2243,211 +2089,6 @@ impl Engine {
     #[inline]
     pub fn is_cpu(&self) -> bool {
         matches!(self.backend, EngineBackend::Cpu(_))
-    }
-
-    #[inline]
-    fn with_dry_run<R>(&self, f: impl FnOnce(&mut DryRunEngineInner) -> R) -> Option<R> {
-        let EngineBackend::DryRun(inner) = &self.backend else { return None };
-        Some(f(&mut inner.lock().unwrap_or_else(|e| e.into_inner())))
-    }
-
-    /// Returns `true` when this engine is a values-free [`Engine::dry_run`] tape recorder.
-    #[inline]
-    pub fn is_dry_run(&self) -> bool { matches!(self.backend, EngineBackend::DryRun(_)) }
-
-    pub(crate) fn dry_run_alloc_scratch(&self, arena_id: u64, aligned_bytes: u64, epoch: u64) -> Option<u64> {
-        self.with_dry_run(|g| {
-            let arena = g.arena_slot(arena_id);
-            let alias_group = g.next_alias_group;
-            g.next_alias_group += 1;
-            g.tape.record_scratch_event(ScratchArenaEvent::Alloc {
-                arena,
-                alias_group,
-                aligned_bytes,
-                epoch,
-            });
-            alias_group
-        })
-    }
-
-    pub(crate) fn dry_run_enter_scope(&self, arena_id: u64, epoch: u64) {
-        self.with_dry_run(|g| {
-            let arena = g.arena_slot(arena_id);
-            g.tape.record_scratch_event(ScratchArenaEvent::EnterScope { arena, epoch });
-        });
-    }
-
-    pub(crate) fn dry_run_record_op(&self, op_name: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: Option<String>) {
-        self.with_dry_run(|g| {
-            let in_shapes: Vec<Vec<usize>> = inputs.iter().map(|t| t.shape().to_vec()).collect();
-            let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
-            if outputs.is_empty() || (all_pers && tag.is_none()) {
-                let dt = outputs.first().or_else(|| inputs.first()).map_or(DType::Bf16, |t| t.dtype());
-                let mut op = TapeOp::new(op_name, in_shapes, Vec::new(), dt);
-                if let Some(t) = tag { op = op.with_vendor_plan(t); }
-                g.tape.record_op(op);
-                return;
-            }
-            let first = outputs[0];
-            let merged = outputs.len() == 1 || (first.alias_group().is_some() && outputs.iter().all(|t| t.alias_group() == first.alias_group() && t.dtype() == first.dtype()));
-            let mut push = |name: String, shapes: Vec<Vec<usize>>, rep: &Tensor, vtag: Option<String>| {
-                let mut op = TapeOp::new(name, in_shapes.clone(), shapes, rep.dtype());
-                if let Some(ag) = rep.alias_group() { op = op.with_alias_group(ag); }
-                if let Some(t) = vtag { op = op.with_vendor_plan(t); }
-                g.tape.record_op(op);
-            };
-            if merged {
-                push(op_name.to_owned(), outputs.iter().map(|t| t.shape().to_vec()).collect(), first, tag);
-            } else {
-                let mut tag_opt = tag;
-                for (i, &o) in outputs.iter().enumerate() {
-                    push(if i == 0 { op_name.to_owned() } else { format!("{op_name}.out{i}") }, vec![o.shape().to_vec()], o, tag_opt.take());
-                }
-            }
-        });
-    }
-
-    pub(crate) fn dry_run_release_epoch(&self, arena_id: u64, epoch: u64) {
-        self.with_dry_run(|g| {
-            let arena = g.arena_slot(arena_id);
-            g.tape.record_scratch_event(ScratchArenaEvent::ReleaseEpoch { arena, epoch });
-        });
-    }
-
-    pub(crate) fn dry_run_release_alias(&self, alias_group: u64) {
-        self.with_dry_run(|g| {
-            g.tape.record_scratch_event(ScratchArenaEvent::ReleaseAlias { alias_group });
-        });
-    }
-
-    pub(crate) fn dry_run_reset_arena(&self, arena_id: u64) {
-        self.with_dry_run(|g| {
-            if let Some(&arena) = g.arena_slots.get(&arena_id) {
-                g.tape.record_scratch_event(ScratchArenaEvent::ResetArena { arena });
-            }
-        });
-    }
-
-    pub(crate) fn dry_run_begin_step(&self, arena_id: u64) {
-        self.with_dry_run(|g| {
-            if let Some(&arena) = g.arena_slots.get(&arena_id) {
-                g.tape.record_scratch_event(ScratchArenaEvent::ResetArena { arena });
-            }
-            g.in_step = true;
-            g.tape.step_persistent_delta_bytes = Some(0);
-        });
-    }
-
-    pub(crate) fn dry_run_op_len(&self) -> Option<usize> {
-        self.with_dry_run(|g| g.tape.ops.len())
-    }
-
-    pub(crate) fn dry_run_record_dynamic_region(&self, bound: DynamicBound, start_op: usize) {
-        self.with_dry_run(|g| {
-            let end_op = g.tape.ops.len();
-            g.tape.record_dynamic_region(bound, start_op, end_op);
-        });
-    }
-
-    pub(crate) fn dry_run_declare_dynamic_bound(&self, bound: DynamicBound) {
-        self.with_dry_run(|g| { g.tape.record_op(TapeOp::new("dynamic_bound", Vec::new(), Vec::new(), DType::U8).with_dynamic_bound(bound)); });
-    }
-    pub(crate) fn dry_run_pin_region(self: &Arc<Self>, label: &str, bytes: u64) -> Option<DryRunPinGuard> {
-        if bytes == 0 { return None; }
-        let pin_id = self.with_dry_run(|g| {
-            let (id, start) = (g.next_pin_id, g.tape.ops.len());
-            g.next_pin_id += 1;
-            g.open_pins.insert(id, (label.to_owned(), bytes, start));
-            id
-        })?;
-        Some(DryRunPinGuard { engine: Arc::clone(self), pin_id })
-    }
-    pub(crate) fn dry_run_record_collective_per_rank(&self, per_rank: &[u64]) {
-        self.with_dry_run(|g| {
-            if g.tape.collective_bytes_per_rank.len() < per_rank.len() { g.tape.collective_bytes_per_rank.resize(per_rank.len(), 0); }
-            for (slot, &b) in g.tape.collective_bytes_per_rank.iter_mut().zip(per_rank) { *slot = (*slot).max(b); }
-        });
-    }
-
-    /// Cumulative persistent tensor bytes allocated/uploaded strictly by THIS [`Engine`]
-    /// instance (engine-local; never polluted by unrelated engines sharing the same GPU).
-    #[inline]
-    pub(crate) fn observed_engine_persistent_bytes(&self) -> u64 {
-        self.engine_persistent_alloc_bytes.load(Ordering::Acquire)
-    }
-
-    /// Query real `cudnn-frontend` workspace bytes for a parsed Stage 1 `vendor_plan_tag` (zero GPU alloc),
-    /// falling back deterministically to Strassen's `im2col` / depthwise scratch formula for F32/grouped
-    /// or cuDNN-declined convolutions (`d1-tape-verifier.md` N3).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn query_vendor_plan_workspace(&self, tag: &crate::toolkit::plan::ParsedVendorPlanTag) -> std::result::Result<Option<u64>, String> {
-        let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
-        let _ctx = cuda.driver.push_context(cuda.context).map_err(|e| format!("failed to push CUDA context: {e}"))?;
-        use crate::toolkit::plan::{ParsedVendorPlanTag, cuda_conv2d_fallback_workspace_bytes, cuda_conv3d_fallback_workspace_bytes};
-        match *tag {
-            ParsedVendorPlanTag::Sdpa { b, sq, sk, hq, hkv, d, causal, has_bias, bias_dims, bias_dtype, strides, dtype, .. } => {
-                let is_f16 = match dtype { DType::Bf16 => false, DType::Fp16 => true, other => return Err(format!("CUDA SDPA requires bf16 or fp16, got `{other}`")) };
-                let bias = has_bias.then(|| crate::cuda_ffi::CudnnSdpaBiasKey { dims: bias_dims.unwrap_or([1, 1, 1, sk]), is_f32: bias_dtype == Some(DType::F32) });
-                cuda.ops.sdpa_workspace_bytes(b, hq, hkv, sq, sk, d, strides, causal, bias, is_f16).map_err(|e| e.to_string())
-            }
-            ParsedVendorPlanTag::Conv2d { n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, groups, is_nhwc, dtype } => {
-                if groups != 1 || dtype == DType::F32 {
-                    return cuda_conv2d_fallback_workspace_bytes(tag).map(Some);
-                }
-                let is_f16 = dtype == DType::Fp16;
-                match cuda.ops.conv2d_workspace_bytes(n, ci, hi, wi, co, kh, kw, sh, sw, ph, pw, dh, dw, is_nhwc, is_f16) {
-                    Ok(Some(bytes)) => Ok(Some(bytes)),
-                    Ok(None) | Err(_) => cuda_conv2d_fallback_workspace_bytes(tag).map(Some),
-                }
-            }
-            ParsedVendorPlanTag::Conv3d { n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype, is_ndhwc } => {
-                let dtype_code = match dtype {
-                    DType::Bf16 => 0,
-                    DType::F32 => 1,
-                    DType::Fp16 => 2,
-                    other => return Err(format!("unsupported CUDA Conv3d dtype `{other}`")),
-                };
-                match cuda.ops.conv3d_workspace_bytes(n, ci, ti, hi, wi, co, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, is_ndhwc) {
-                    Ok(Some(bytes)) => Ok(Some(bytes)),
-                    Ok(None) | Err(_) => cuda_conv3d_fallback_workspace_bytes(tag).map(Some),
-                }
-            }
-        }
-    }
-
-    /// Query exact loaded CUDA sidecar `ScratchArena` workspace bytes for one of the 6 Category-B
-    /// attention kernels (`Int8Mma`, `SolInt8`, `Int8Fp8Wgmma`, `SolWgmma`, `Fp8Tcgen05`, `SolFp8`).
-    #[cfg(feature = "cuda")]
-    pub(crate) fn query_sidecar_attn_workspace(
-        &self,
-        kernel: crate::toolkit::plan::SdpaKernelChoice,
-        desc: &crate::toolkit::plan::SdpaKernelDesc,
-    ) -> std::result::Result<Option<u64>, String> {
-        use crate::kernels::abi::StrassenAttnDesc;
-        use crate::toolkit::plan::SdpaKernelChoice;
-        let EngineBackend::Cuda(cuda) = &self.backend else { return Err("engine is not CUDA-backed".into()); };
-        let mode = match kernel {
-            SdpaKernelChoice::Int8Mma => StrassenAttnDesc::MODE_INT8_DENSE,
-            SdpaKernelChoice::SolInt8 => StrassenAttnDesc::MODE_SOL_INT8,
-            SdpaKernelChoice::Int8Fp8Wgmma => StrassenAttnDesc::MODE_SAGE2_FP8,
-            SdpaKernelChoice::SolWgmma => StrassenAttnDesc::MODE_SOL_WGMMA,
-            SdpaKernelChoice::Fp8Tcgen05 => StrassenAttnDesc::MODE_FP8_DENSE,
-            SdpaKernelChoice::SolFp8 => StrassenAttnDesc::MODE_SOL_FP8,
-            _ => return Ok(None),
-        };
-        if cuda.ops.has_attn_fwd() {
-            return cuda.ops.attn_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, mode)
-                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string());
-        }
-        match kernel {
-            SdpaKernelChoice::Int8Mma if cuda.ops.has_int8_attn() => cuda.ops
-                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, false, false)
-                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
-            SdpaKernelChoice::SolInt8 if cuda.ops.has_sol_attn() => cuda.ops
-                .attn_sol_workspace_bytes(desc.b, desc.hq, desc.sq, desc.sk, desc.d, true, false)
-                .map(|ws| Some(ws as u64)).map_err(|e| e.to_string()),
-            _ => Ok(None),
-        }
     }
 
     /// Returns `true` when CUDA demand-paged VMM streaming is enabled on this engine
@@ -2557,7 +2198,6 @@ impl Engine {
     pub fn graph_scratch_generation(&self) -> u64 {
         match &self.backend {
             EngineBackend::Cpu(cpu) => cpu.scratch_generation.load(Ordering::Acquire),
-            EngineBackend::DryRun(dr) => dr.lock().unwrap_or_else(|e| e.into_inner()).scratch_generation,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda.conv_scratch_generation.load(Ordering::Acquire),
             #[cfg(feature = "metal")]
@@ -2583,14 +2223,14 @@ impl Engine {
         false
     }
 
-    /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::toolkit::plan::select_cuda_sdpa_kernel`].
+    /// Snapshot live CUDA SDPA sidecar capabilities for [`crate::v1::nn::attention::select_cuda_sdpa_kernel`].
     #[cfg(feature = "cuda")]
-    pub(crate) fn cuda_sdpa_caps(&self) -> crate::toolkit::plan::CudaSdpaCaps {
+    pub(crate) fn cuda_sdpa_caps(&self) -> crate::v1::nn::attention::CudaSdpaCaps {
         if let EngineBackend::Cuda(cuda) = &self.backend {
             let _ = self.bind_current_thread_context();
-            crate::toolkit::plan::CudaSdpaCaps::from_ops(&cuda.ops, cuda.conv_vae_ops.is_some())
+            crate::v1::nn::attention::CudaSdpaCaps::from_ops(&cuda.ops, cuda.conv_vae_ops.is_some())
         } else {
-            crate::toolkit::plan::CudaSdpaCaps::default()
+            crate::v1::nn::attention::CudaSdpaCaps::default()
         }
     }
 
@@ -2657,7 +2297,6 @@ impl Engine {
             EngineBackend::Cpu(cpu) => {
                 cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
-            EngineBackend::DryRun(dr) => dr.lock().unwrap_or_else(|e| e.into_inner()).scratch_generation += 1,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 cuda.conv_scratch_generation.fetch_add(1, Ordering::AcqRel);
@@ -3302,7 +2941,6 @@ impl Engine {
                 }
                 total
             }
-            EngineBackend::DryRun(_) => 0,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let mut total = 0u64;
@@ -3525,7 +3163,6 @@ impl Engine {
                 #[cfg(not(test))]
                 cpu.scratch_generation.fetch_add(1, Ordering::AcqRel);
             }
-            EngineBackend::DryRun(dr) => dr.lock().unwrap_or_else(|e| e.into_inner()).scratch_generation += 1,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 // Push this engine's retained CUDA primary context before syncing streams,
@@ -3745,7 +3382,6 @@ impl Engine {
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
             }
-            EngineBackend::DryRun(_) => {}
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
@@ -3899,7 +3535,6 @@ impl Engine {
                 seeds.retain(|(g, _), _| g != group);
                 removed_bufs || seeds.len() != before_s
             }
-            EngineBackend::DryRun(_) => false,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let removed = {
@@ -3981,7 +3616,6 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            EngineBackend::DryRun(_) => 0,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda
                 .weight_regions
@@ -4006,7 +3640,7 @@ impl Engine {
         #[allow(unused_variables)] arena_id: u64,
     ) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) | EngineBackend::DryRun(_) => Ok(()),
+            EngineBackend::Cpu(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _ctx = cuda.driver.push_context(cuda.context).ok();
@@ -4037,7 +3671,7 @@ impl Engine {
     /// `begin_step()`, `alloc()`, or `StepGraph::run()`.
     pub fn release_all_idle_run_leases(&self) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) | EngineBackend::DryRun(_) => {
+            EngineBackend::Cpu(_) => {
                 self.scratch_slab_epoch.fetch_add(1, Ordering::AcqRel);
                 Ok(())
             }
@@ -4171,9 +3805,6 @@ impl Engine {
                         .remove(&arena_id);
                 }
             }
-            EngineBackend::DryRun(_) => {
-                self.dry_run_reset_arena(arena_id);
-            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let (removed, last_arena_dropped) = {
@@ -4239,7 +3870,6 @@ impl Engine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .len(),
-            EngineBackend::DryRun(_) => 0,
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => cuda
                 .scratch_slabs
@@ -4280,7 +3910,7 @@ impl Engine {
     /// Synchronize the compute stream (no-op on CPU).
     pub fn sync_compute(&self) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) | EngineBackend::DryRun(_) => Ok(()),
+            EngineBackend::Cpu(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.sync_compute_stream(),
             #[cfg(feature = "metal")]
@@ -4291,7 +3921,7 @@ impl Engine {
     /// Synchronize the async H2D copy stream (no-op on CPU).
     pub fn sync_copy(&self) -> Result<()> {
         match &self.backend {
-            EngineBackend::Cpu(_) | EngineBackend::DryRun(_) => Ok(()),
+            EngineBackend::Cpu(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(c) => c.driver.synchronize_stream(c.copy_stream),
             #[cfg(feature = "metal")]
@@ -4372,7 +4002,6 @@ impl Engine {
                 }
                 Ok(())
             }
-            EngineBackend::DryRun(_) => Ok(()),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 // Exclude this engine's own `WarmCache` hook during self-triggered scratch growth
@@ -4582,15 +4211,6 @@ impl Engine {
                 0u8;
                 byte_len
             ]))),
-            EngineBackend::DryRun(inner) => {
-                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.tape.persistent_bytes = g.tape.persistent_bytes.saturating_add(byte_len as u64);
-                if g.in_step {
-                    let delta = g.tape.step_persistent_delta_bytes.get_or_insert(0);
-                    *delta = delta.saturating_add(byte_len as u64);
-                }
-                return Ok(PersistentBacking::Empty);
-            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _protect = cuda.varena_owner.protect_reclaim();
@@ -4609,8 +4229,6 @@ impl Engine {
                 PersistentBacking::Metal(buf, Arc::clone(self))
             }
         };
-        self.engine_persistent_alloc_bytes
-            .fetch_add(byte_len as u64, Ordering::AcqRel);
         Ok(backing)
     }
 
@@ -4624,15 +4242,6 @@ impl Engine {
             EngineBackend::Cpu(_) => PersistentBacking::Cpu(Arc::new(Mutex::new(
                 data.to_vec(),
             ))),
-            EngineBackend::DryRun(inner) => {
-                let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-                g.tape.persistent_bytes = g.tape.persistent_bytes.saturating_add(data.len() as u64);
-                if g.in_step {
-                    let delta = g.tape.step_persistent_delta_bytes.get_or_insert(0);
-                    *delta = delta.saturating_add(data.len() as u64);
-                }
-                return Ok(PersistentBacking::Empty);
-            }
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => {
                 let _protect = cuda.varena_owner.protect_reclaim();
@@ -4658,8 +4267,6 @@ impl Engine {
                 PersistentBacking::Metal(buf, Arc::clone(self))
             }
         };
-        self.engine_persistent_alloc_bytes
-            .fetch_add(data.len() as u64, Ordering::AcqRel);
         Ok(backing)
     }
 
@@ -4695,7 +4302,6 @@ impl Engine {
         }
         let view_off = dst.view_byte_offset();
         match (&self.backend, dst.storage()) {
-            (EngineBackend::DryRun(_), StorageRef::Persistent(_) | StorageRef::Scratch { .. }) => Ok(()),
             (EngineBackend::Cpu(_), StorageRef::Persistent(handle)) => {
                 let buf = handle.cpu_buf().ok_or_else(|| {
                     Error::Config("persistent tensor missing CPU buffer backing".into())
@@ -4813,7 +4419,6 @@ impl Engine {
                 let mut map = cpu.weight_bufs.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert((group, key), bytes);
             }
-            EngineBackend::DryRun(_) => {}
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
             #[cfg(feature = "metal")]
@@ -4834,7 +4439,6 @@ impl Engine {
                 let mut map = cpu.weight_seeds.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert((group, key), (seed, shape));
             }
-            EngineBackend::DryRun(_) => {}
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
             #[cfg(feature = "metal")]
@@ -4854,7 +4458,6 @@ impl Engine {
         let byte_len = tensor.byte_len();
         match &self.backend {
             EngineBackend::Cpu(cpu) => read_contiguous_bytes_cpu(cpu, tensor, byte_len),
-            EngineBackend::DryRun(_) => Err(Error::Unsupported("download_tensor_bytes is unavailable on Engine::dry_run".into())),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(cuda) => match tensor.storage() {
                 StorageRef::Host(buf) => {
@@ -4917,7 +4520,6 @@ impl Engine {
         #[allow(clippy::infallible_destructuring_match)]
         let cpu = match &self.backend {
             EngineBackend::Cpu(c) => c,
-            EngineBackend::DryRun(_) => return Err(Error::Unsupported("read_tensor_f32_cpu called on DryRun engine".into())),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {
                 return Err(Error::Config(
@@ -4950,7 +4552,6 @@ impl Engine {
         #[allow(clippy::infallible_destructuring_match)]
         let cpu = match &self.backend {
             EngineBackend::Cpu(c) => c,
-            EngineBackend::DryRun(_) => return Err(Error::Unsupported("write_tensor_f32_cpu called on DryRun engine".into())),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {
                 return Err(Error::Config(
@@ -4983,7 +4584,6 @@ impl Engine {
                     return decode_bytes_to_f32(bytes, w.dtype);
                 }
             }
-            EngineBackend::DryRun(_) => return Err(Error::Unsupported("read_weight_f32_cpu called on DryRun engine".into())),
             #[cfg(feature = "cuda")]
             EngineBackend::Cuda(_) => {}
             #[cfg(feature = "metal")]

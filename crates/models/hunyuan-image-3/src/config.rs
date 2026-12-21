@@ -3,12 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{
-    BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor,
-};
-use strassen::plan::DryRunTape;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::WeightLoader;
 use strassen::{Error, Result};
 use tensorfs::format::Component;
@@ -797,32 +792,6 @@ pub fn resolve_hunyuan_image_3_size(
     Ok((base_w as u32, base_h as u32))
 }
 
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running
-/// [`crate::moe_transformer::HunyuanImage3Transformer::dry_run_step`] on `Engine::dry_run`,
-/// automatically recording all GQA + MoE ops and `DynamicBound::MaxActiveExperts`.
-pub fn build_hunyuan_step_tape(
-    cfg: &HunyuanImage3Config,
-    batch: u32,
-    total_seq_tokens: usize,
-) -> DryRunTape {
-    strassen_model::record_dry_run_tape("hunyuan-image-3", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = WeightLoader::synthetic_on(
-            std::sync::Arc::clone(ctx.engine()),
-            QuantLane::Bf16,
-            0,
-        )
-        .with_vram_budget(u64::MAX, 0);
-        Ok(crate::moe_transformer::HunyuanImage3Transformer::dry_run_step(
-            cfg,
-            ctx,
-            batch,
-            total_seq_tokens,
-            &loader,
-        )?)
-    })
-    .expect("HunyuanImage3Transformer Engine::dry_run step")
-}
-
 /// Structural heuristic identifying a `HunyuanImage3ForCausalMM` component in `cozytensors/1`.
 pub fn looks_like_hunyuan_image_3_component(component: &Component) -> bool {
     if component
@@ -898,85 +867,5 @@ impl DitArchitecture for HunyuanImage3Model {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         self.full_manifest().to_block_group_specs()
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let d = self.config.hidden_size;
-        let qkv_out = (self.config.num_attention_heads + 2 * self.config.num_key_value_heads)
-            * self.config.attention_head_dim;
-        let ff = self.config.moe_intermediate_size;
-        let patch_px = self.config.vae_downsample_factor.0 as u32 * self.config.patch_size as u32;
-        let seq_len = geom.total_sequence_tokens(patch_px.max(1));
-        let p = format!("model.layers.{block_index}");
-        let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-
-        BlockGraphSpec {
-            block_index,
-            name: format!("hunyuan_layer_{block_index}"),
-            region_bytes: 0,
-            estimated_ms: 8.0,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "input_layernorm".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused_quant,
-                },
-                BlockKernelOp::Linear {
-                    label: "qkv_proj".into(),
-                    lane,
-                    weight_key: format!("{p}.self_attn.qkv_proj.weight"),
-                    in_features: d,
-                    out_features: qkv_out,
-                },
-                BlockKernelOp::QkRmsNormRope {
-                    label: "rope2d_then_qk_rms".into(),
-                    heads: self.config.num_attention_heads,
-                    head_dim: self.config.attention_head_dim,
-                    interleaved: false,
-                },
-                BlockKernelOp::Attention {
-                    label: "hybrid_gqa_attn".into(),
-                    heads: self.config.num_attention_heads,
-                    head_dim: self.config.attention_head_dim,
-                    seq_len,
-                },
-                BlockKernelOp::Linear {
-                    label: "o_proj".into(),
-                    lane,
-                    weight_key: format!("{p}.self_attn.o_proj.weight"),
-                    in_features: self.config.num_attention_heads * self.config.attention_head_dim,
-                    out_features: d,
-                },
-                BlockKernelOp::ModulatedNorm {
-                    label: "post_attention_layernorm".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused_quant,
-                },
-                BlockKernelOp::Linear {
-                    label: "shared_gate_up".into(),
-                    lane,
-                    weight_key: format!("{p}.mlp.shared_mlp.gate_and_up_proj.weight"),
-                    in_features: d,
-                    out_features: 2 * ff,
-                },
-                BlockKernelOp::GatedMlpResidual {
-                    label: "moe_swiglu".into(),
-                    hidden_dim: d,
-                    ff_dim: ff,
-                },
-                BlockKernelOp::Linear {
-                    label: "shared_down".into(),
-                    lane,
-                    weight_key: format!("{p}.mlp.shared_mlp.down_proj.weight"),
-                    in_features: ff,
-                    out_features: d,
-                },
-            ],
-        }
     }
 }

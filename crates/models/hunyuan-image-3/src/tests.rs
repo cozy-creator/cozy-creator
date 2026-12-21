@@ -1,9 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use strassen::{QuantLane, SmArch};
-use strassen::graph::VmmBudget;
-use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
-use strassen::plan::DynamicBound;
+use strassen::models::{BlockGroupKind, DitArchitecture};
 use strassen::nn::{Attention, RopeLayout, RopeTable};
 use strassen::noise::Noise;
 use strassen::tokenizer::Tokenizer;
@@ -14,7 +12,7 @@ use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tenso
 
 use crate::config::{
     HUNYUAN_BASE_KEY_COUNT, HUNYUAN_DISTIL_KEY_COUNT, HunyuanImage3Config, HunyuanImage3Model,
-    ResolutionGroup, SIGLIP2_UNUSED_HEAD_KEYS, UNUSED_VISION_HEAD_KEYS, build_hunyuan_step_tape,
+    ResolutionGroup, SIGLIP2_UNUSED_HEAD_KEYS, UNUSED_VISION_HEAD_KEYS,
     looks_like_hunyuan_image_3_component,
 };
 use crate::moe_transformer::{
@@ -1133,100 +1131,4 @@ fn paint_step_yield_gate_preserves_bit_identical_output_and_cancels_cleanly() {
         }
     );
     assert_eq!(cancel_steps.load(Ordering::Relaxed), 1);
-}
-
-#[test]
-fn hunyuan_image_3_activation_estimate_fits_6gib_vmm_budget_for_1mp_and_4mp() {
-    let gib = 1024u64 * 1024 * 1024;
-    let mib = 1024u64 * 1024;
-    let cap_6gib = 6 * gib;
-
-    let model = HunyuanImage3Model::distil();
-    let cfg = &model.config;
-    let geom_1mp = DenoiseGeometry::image(1024, 1024);
-    let geom_4mp = DenoiseGeometry::image(2048, 2048);
-    let patch_px = (cfg.vae_downsample_factor.0 * cfg.patch_size) as u32;
-    let seq_1mp = geom_1mp.total_sequence_tokens(patch_px);
-    assert_eq!(seq_1mp, 4096 + 512);
-
-    // 1. DynamicBound::MaxActiveExperts must price ONLY routed-token activation scratch, never
-    //    double-counting streamed expert weights already priced through `block_groups()`.
-    let expert_weight_slab_bytes =
-        3u64 * (cfg.moe_intermediate_size as u64) * (cfg.hidden_size as u64) * 2;
-    let tape_1mp = build_hunyuan_step_tape(cfg, 1, seq_1mp);
-    match tape_1mp.ops.iter().find_map(|op| op.dynamic_bound.as_ref()) {
-        Some(DynamicBound::MaxActiveExperts {
-            routed_experts,
-            max_active_experts,
-            bytes_per_expert,
-        }) => {
-            assert_eq!((*routed_experts, *max_active_experts), (cfg.moe_topk, cfg.num_experts));
-            let avg_tokens = (seq_1mp * cfg.moe_topk).div_ceil(cfg.num_experts);
-            let expected_act =
-                (avg_tokens as u64) * ((2 * cfg.moe_intermediate_size + cfg.hidden_size) as u64) * 2;
-            assert_eq!(*bytes_per_expert, expected_act);
-            assert!(*bytes_per_expert < expert_weight_slab_bytes);
-        }
-        other => panic!("expected DynamicBound::MaxActiveExperts, got {other:?}"),
-    }
-
-    // 2. Realistic INT8 pinned footprint from manifest (non-stage_only PinnedShared groups).
-    let manifest = model.full_manifest();
-    let by_key: BTreeMap<&str, _> = manifest.weights.iter().map(|w| (w.key.as_str(), w)).collect();
-    let pinned_int8_bytes: u64 = manifest
-        .groups
-        .iter()
-        .filter(|g| g.kind == BlockGroupKind::PinnedShared && !g.stage_only)
-        .flat_map(|g| g.weights.iter())
-        .map(|k| {
-            let w = by_key[k.as_str()];
-            let elems: u64 = w.shape.to_u64_vec().into_iter().product();
-            elems * if w.quantizable { 1 } else { 2 }
-        })
-        .sum();
-
-    // 3. 1 MP fallback (`seq = 4608`) fits cleanly under a 6 GiB VmmBudget alongside INT8 pinned
-    //    weights, leaving room to stream expert slabs (fails before fix at ~5.96 GiB activations).
-    let plugin = crate::HunyuanImage3Plugin::new();
-    let empty_slots = strassen_model::WeightSlots::new();
-    let tape_1mp = <crate::HunyuanImage3Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-        &plugin,
-        SmArch::Sm89,
-        1,
-        0,
-        &geom_1mp,
-        &empty_slots,
-    )
-    .expect("hunyuan 1 MP dry-run tape");
-    let act_1mp = strassen::plan::DevicePrepPlan::prepare(
-        &tape_1mp,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
-    assert!(act_1mp < 2 * gib, "1 MP activations ({act_1mp} B) should stay < 2 GiB");
-    let budget_1mp = VmmBudget::new(cap_6gib, pinned_int8_bytes, act_1mp)
-        .expect("1 MP fallback must fit 6 GiB VmmBudget alongside INT8 pinned weights");
-    assert!(budget_1mp.stream_window_bytes >= expert_weight_slab_bytes);
-
-    // 4. 4 MP default (`seq = 16896`) also fits under a 6 GiB VmmBudget (fails before fix at ~9.85 GiB).
-    let tape_4mp = <crate::HunyuanImage3Plugin as strassen_model::ModelPlugin>::build_dry_run_tape(
-        &plugin,
-        SmArch::Sm89,
-        1,
-        0,
-        &geom_4mp,
-        &empty_slots,
-    )
-    .expect("hunyuan 4 MP dry-run tape");
-    let act_4mp = strassen::plan::DevicePrepPlan::prepare(
-        &tape_4mp,
-        &strassen::plan::OfflineUnknownResolver,
-        1,
-    )
-    .working_activation_bytes();
-    assert!(act_4mp > act_1mp);
-    let budget_4mp = VmmBudget::new(cap_6gib, 256 * mib, act_4mp)
-        .expect("4 MP default must fit 6 GiB VmmBudget");
-    assert!(budget_4mp.stream_window_bytes >= expert_weight_slab_bytes);
 }

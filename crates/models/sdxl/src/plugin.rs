@@ -11,8 +11,7 @@
 //!   fast path + HiDiffusion `eta = 1.0`) / Euler / Euler Karras, `epsilon` + `v_prediction`
 //!   auto-detection, ControlNet Union (all modes + feathered inpaint latent/pixel blending),
 //!   IP-Adapter Plus ViT-H, `EditFrame` crop/outpaint, tiled VAE decode, `StepGraph` keyed by
-//!   [`GraphKey`], Stage-1 [`DryRunTape`] memory planning (zero hand-rolled VRAM formulas),
-//!   [`StepYieldGate`] preemption, and `cr-420` [`TapRecorder`] parity taps.
+//!   [`GraphKey`], [`StepYieldGate`] preemption, and `cr-420` [`TapRecorder`] parity taps.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -40,7 +39,6 @@ use strassen::graph::StepGraph;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::tokenizer::Tokenizer;
 use strassen::nn;
-use strassen::plan::{DevicePrepPlan, DryRunTape, DynamicBound, OfflineUnknownResolver};
 use strassen::tensor::{DType, Layout, Tensor};
 use strassen::DenoiseGeometry;
 use strassen_components::media::encode_image_rgba;
@@ -924,57 +922,8 @@ fn discover_sdxl_controlnet_checkpoint(
 }
 
 // ============================================================================
-// Stage-1 DryRunTape & Deterministic GraphKey (cr-415 / cr-416)
+// Deterministic GraphKey (cr-416)
 // ============================================================================
-
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running [`SdxlUnet::dry_run_step`] on
-/// `Engine::dry_run` and declaring dynamic bounds for HiDiffusion / tiled VAE when active.
-#[allow(clippy::too_many_arguments)]
-pub fn build_sdxl_dry_run_tape(
-    cfg: &SdxlConfig,
-    width: u32,
-    height: u32,
-    batch: usize,
-    hidiffusion: bool,
-    _has_controlnet: bool,
-    _has_ip_adapter: bool,
-) -> DryRunTape {
-    let b = batch.max(1);
-    let geom = DenoiseGeometry::image(width.max(64), height.max(64))
-        .with_batch(b as u32)
-        .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
-    strassen_model::record_dry_run_tape("sdxl", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = strassen::WeightLoader::synthetic_on(
-            Arc::clone(ctx.engine()),
-            strassen::QuantLane::Bf16,
-            0,
-        )
-        .with_vram_budget(u64::MAX, 0);
-        if hidiffusion {
-            let h1 = ((height.max(64) / SDXL_LATENT_SCALE) / 2).max(1) as u64;
-            let w1 = ((width.max(64) / SDXL_LATENT_SCALE) / 2).max(1) as u64;
-            ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
-                regime_name: "hidiffusion_raunet".into(),
-                transition_step: 0,
-                worst_case_batch: b,
-                extra_bytes: (b as u64)
-                    .saturating_mul(cfg.block_out_channels[1])
-                    .saturating_mul(h1)
-                    .saturating_mul(w1)
-                    .saturating_mul(2),
-            });
-        }
-        let tile_px = 512usize.min(width.max(height) as usize);
-        ctx.declare_dynamic_bound(DynamicBound::TilePlanBound {
-            max_tiles: ((width as usize).div_ceil(tile_px.max(1)))
-                * ((height as usize).div_ceil(tile_px.max(1))),
-            tile_activation_bytes: (tile_px as u64).saturating_mul(tile_px as u64).saturating_mul(256),
-            spatial_overlap_bytes: (tile_px as u64).saturating_mul(1024),
-        });
-        Ok(SdxlUnet::dry_run_step(cfg, ctx, &geom, &loader)?)
-    })
-    .expect("SdxlUnet Engine::dry_run step")
-}
 
 fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
     const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -2960,25 +2909,14 @@ impl SdxlPlugin {
                 (None, None)
             };
 
-            // Phase 3: Load SDXL UNet using DryRunTape-derived activation budget (zero hand-rolled formulas).
-            let tape = build_sdxl_dry_run_tape(
-                &model_cfg,
-                eff_w,
-                eff_h,
-                conditioning.batch,
-                hidiffusion_applied,
-                cn_ckpt_opt.is_some(),
-                ip_cks_opt.is_some(),
-            );
-            let act_reserve =
-                DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1).max_rank_peak_bytes();
+            // Phase 3: Load SDXL UNet with streaming activation reserve.
             let unet_loader = strassen_model::open_component_loader(
                 &engine,
                 &primary_checkpoint,
                 "unet",
                 sdxl_unet_default_quant_policy(),
             )?
-            .with_vram_budget(engine.vram_budget_bytes(), act_reserve);
+            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
             let mut unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
             let ip_attn_local = match ip_cks_opt.as_ref() {
                 Some(ip_cks) => Some(load_sdxl_ip_adapter_attn(&engine, &model_cfg, ip_cks)?),
@@ -3166,28 +3104,6 @@ impl ModelPlugin for SdxlPlugin {
         &SDXL_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("unet")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("unet").ok())
-            .and_then(|c| SdxlConfig::from_component(c).ok())
-            .or_else(|| weights.resource::<SdxlConfig>("unet_config").map(|c| (*c).clone()))
-            .unwrap_or_else(SdxlConfig::base_1_0);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["unet", "model"],
-            "unet",
-        )?;
-        Ok(SdxlUnet::dry_run_step(&cfg, ctx, geom, &loader)?)
-    }
-
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
             "" | "generate" => Some(GenerateInput::FIELDS),
@@ -3256,11 +3172,6 @@ impl ModelPlugin for SdxlPlugin {
             )
         })?;
 
-        // Budget UNet activations for 4 MP (`2048x2048`, CFG batch 2) using Stage-1 DryRunTape
-        // (zero hand-rolled VRAM formulas!).
-        let tape = build_sdxl_dry_run_tape(&model_cfg, 2048, 2048, 2, false, false, false);
-        let act_reserve =
-            DevicePrepPlan::prepare(&tape, &OfflineUnknownResolver, 1).max_rank_peak_bytes();
         let quant_policy = weights
             .resource::<QuantPolicy>("quant_policy")
             .map(|p| (*p).clone())
@@ -3271,7 +3182,7 @@ impl ModelPlugin for SdxlPlugin {
             "unet",
             quant_policy,
         )?
-        .with_vram_budget(engine.vram_budget_bytes(), act_reserve);
+        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
         let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
         let vae_dec_loader = strassen_model::open_component_loader(
             &engine,
@@ -3555,7 +3466,7 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_plugin_spec_parity_dry_run_tape_and_graph_key() {
+    fn sdxl_plugin_spec_parity_and_graph_key() {
         let plugin = SdxlPlugin::new();
         let spec = plugin.spec();
         assert_eq!(spec.id, "_/sdxl");
@@ -3569,16 +3480,6 @@ mod tests {
         assert_eq!(GenerateInput::ENTRYPOINT, "generate");
         assert_eq!(ImageInput::ENTRYPOINT, "image");
         assert_eq!(UpscaleInput::ENTRYPOINT, "upscale");
-
-        // Verify Stage-1 DryRunTape produces non-zero 2 MiB-page-aligned quote without hand-rolled formulas.
-        let cfg = SdxlConfig::base_1_0();
-        let tape_1mp = build_sdxl_dry_run_tape(&cfg, 1024, 1024, 2, false, false, false);
-        let tape_4mp_hd = build_sdxl_dry_run_tape(&cfg, 2048, 2048, 2, true, true, true);
-        let plan_1mp = DevicePrepPlan::prepare(&tape_1mp, &OfflineUnknownResolver, 1);
-        let plan_4mp_hd = DevicePrepPlan::prepare(&tape_4mp_hd, &OfflineUnknownResolver, 1);
-        assert!(plan_1mp.max_rank_peak_bytes() > 0);
-        assert!(plan_4mp_hd.max_rank_peak_bytes() > plan_1mp.max_rank_peak_bytes());
-        assert!(plan_4mp_hd.dynamic_bound_peak_bytes > 0);
 
         // Verify GraphKey distinguishes lora_epoch, resolution, and batch cleanly.
         let k0 = build_sdxl_graph_key(0, 1, 2, 128, 128, 77, 0, 123);

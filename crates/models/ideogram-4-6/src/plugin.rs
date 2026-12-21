@@ -1306,27 +1306,6 @@ impl ModelPlugin for Ideogram46Plugin {
         &IDEOGRAM46_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut strassen::StepCtx,
-        geom: &strassen::DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> Result<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| Ideogram46Config::from_component(c).ok())
-            .unwrap_or_else(Ideogram46Config::dev);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        Ok(Ideogram46Transformer::dry_run_step(&cfg, ctx, geom, &loader)?)
-    }
-
     fn load_session(
         &self,
         engine: Arc<Engine>,
@@ -1343,19 +1322,9 @@ impl ModelPlugin for Ideogram46Plugin {
                     .resource::<QuantPolicy>("quant_policy")
                     .map(|q| (*q).clone())
                     .unwrap_or_else(QuantPolicy::auto);
-                let dry_tape = self.build_dry_run_tape(
-                    engine.arch(),
-                    1,
-                    0,
-                    &strassen::DenoiseGeometry::image(2048, 2048),
-                    weights,
-                )?;
-                let headroom = strassen::plan::DevicePrepPlan::prepare(
-                    &dry_tape,
-                    &strassen::plan::OfflineUnknownResolver,
-                    1,
-                )
-                .working_activation_bytes();
+                // Reserve 3 GiB activation headroom so 24 GiB GPUs switch to VMM block streaming
+                // before OOMing on BF16 4 MP (2048x2048, ~2.63 GiB StepCtx) generations.
+                let headroom = 3_072 * 1024 * 1024u64;
                 let loader = open_component_loader(
                     &engine,
                     ckpt,
@@ -1766,26 +1735,5 @@ mod tests {
         ModelPlugin::resolve_staged_prepared(&plugin, &mut prep, &staged).unwrap();
         let geom = prep.geometry.as_ref().unwrap();
         assert_eq!((geom.width, geom.height, geom.reference_tokens), (2048, 2048, 1024));
-    }
-
-    #[test]
-    fn ideogram46_plugin_dry_run_tape_records_real_ops() {
-        let tape = Ideogram46Plugin::new()
-            .build_dry_run_tape(
-                strassen::SmArch::Sm89,
-                1,
-                0,
-                &strassen::DenoiseGeometry::image_1024(),
-                &WeightSlots::new(),
-            )
-            .expect("Ideogram46Plugin::build_dry_run_tape");
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
     }
 }

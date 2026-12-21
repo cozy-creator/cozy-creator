@@ -58,7 +58,7 @@ pub use config::{
     HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HY_NOMAS_TEXT_EMBED_DIM,
     HY_NOMAS_TRANSLATION_SCALE, HyNomasConfig, HyNomasKvAdmission, HyNomasMemoryBreakdown,
     HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest, HyNomasVariant,
-    build_hy_nomas_step_tape, build_hy_nomas_step_tape_for_kv, estimate_hy_nomas_memory_breakdown,
+    estimate_hy_nomas_memory_breakdown,
     estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_decoder_working_bytes,
     hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
     hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes, hy_nomas_tensor_lane,

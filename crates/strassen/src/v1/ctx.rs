@@ -13,11 +13,6 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::kernels::SmArch;
-use crate::toolkit::plan::{
-    CudaSdpaCaps, DynamicBound, PlannedSdpaBindings, SdpaKernelDesc, SelectedCudaSdpaKernel,
-    StepVerificationMode, StepVerificationReport, StepVerifier, VerificationFailure,
-    resolve_planned_or_select_cuda_sdpa_kernel,
-};
 use crate::toolkit::quant_cache::QuantActCache;
 use crate::v1::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
 use crate::v1::engine::{
@@ -29,7 +24,11 @@ use crate::v1::graph::{
     ActiveCaptureState, EagerThunk, GraphKey, GraphSegment, StepGraph, StepGraphStats,
     io_tensors_sig,
 };
-use crate::v1::tensor::{DType, IntoShape, PersistentHandle, StorageRef, Tensor};
+#[cfg(feature = "cuda")]
+use crate::v1::nn::attention::{
+    CudaSdpaCaps, SdpaKernelDesc, SelectedCudaSdpaKernel, select_cuda_sdpa_kernel,
+};
+use crate::v1::tensor::{DType, IntoShape, PersistentHandle, Tensor};
 use crate::{Error, Result};
 
 /// Alignment of every bump allocation inside [`ScratchArena`] (matches CUDA TMA / vectorized
@@ -304,7 +303,7 @@ impl ScratchArena {
     pub fn reset_scratch(&self) -> u64 { self.reset_state(false) }
 
     /// Conservatively advance the scratch write version and invalidate [`QuantActCache`] for ops
-    /// that mutate tensors in-place without passing output handles into `enter_verified_op`
+    /// that mutate tensors in-place without passing output handles into `note_op_writes`
     /// (`cr-416` N9: e.g. `RMSNorm::forward_residual_adaln_fp8`, `rms_norm_2d`, `group_norm`).
     pub(crate) fn invalidate_quant_act_write_version(&self) -> u64 {
         let ver = {
@@ -571,24 +570,6 @@ impl StepTelemetry {
     }
 }
 
-/// RAII guard for top-level verified op execution (zero overhead when no [`StepVerifier`] is attached).
-#[must_use]
-pub(crate) struct VerifiedOpGuard<'a>(Option<&'a StepCtx>);
-
-struct DryRunScopeGuard { engine: Arc<Engine>, arena_id: u64, epoch: u64 }
-impl Drop for DryRunScopeGuard {
-    fn drop(&mut self) { self.engine.dry_run_release_epoch(self.arena_id, self.epoch); }
-}
-
-impl Drop for VerifiedOpGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(ctx) = self.0 {
-            ctx.verifier_op_depth.fetch_sub(1, Ordering::AcqRel);
-            ctx.with_verifier(|v| v.observe_engine_persistent(ctx.engine.observed_engine_persistent_bytes()));
-        }
-    }
-}
-
 /// Panic-safe RAII lease holding a [`StepCtx`]-owned [`StepGraph`] during graphed execution.
 pub(crate) struct OwnedStepGraphLease {
     graph: Option<StepGraph>,
@@ -639,12 +620,6 @@ pub struct StepCtx {
     /// Last observed [`Engine::scratch_slab_epoch`]; mismatch after
     /// [`Engine::release_ephemeral_buffers`] triggers transparent slab re-materialization.
     last_slab_epoch: AtomicU64,
-    step_verification_mode: StepVerificationMode,
-    planned_sdpa: Option<Arc<PlannedSdpaBindings>>,
-    active_schedule_step: AtomicU64,
-    verifier_active: AtomicBool,
-    verifier_op_depth: AtomicUsize,
-    verifier: Mutex<Option<StepVerifier>>,
     telemetry: Mutex<StepTelemetry>,
 }
 
@@ -667,7 +642,6 @@ impl Drop for StepCtx {
 impl StepCtx {
     fn from_parts(engine: Arc<Engine>, scratch: ScratchArena, slab_epoch: u64, vram_budget_bytes: u64) -> Self {
         let cap = scratch.capacity_bytes();
-        let step_verification_mode = engine.step_verification_mode();
         Self {
             engine, dist: None, scratch, quant_policy: QuantPolicy::auto(), attn_policy: AttentionPolicy::auto(),
             loras: LoraSet::empty_arc(), cancel: Arc::new(AtomicBool::new(false)),
@@ -676,11 +650,6 @@ impl StepCtx {
             step_graph: Arc::new(Mutex::new(None)), graph_invalidation_pending: Arc::new(AtomicBool::new(false)),
             active_step_geom_hash: Arc::new(Mutex::new(None)), timeline_enabled: Arc::new(AtomicBool::new(false)),
             vram_budget_bytes, last_slab_epoch: AtomicU64::new(slab_epoch),
-            step_verification_mode,
-            planned_sdpa: None,
-            active_schedule_step: AtomicU64::new(u64::MAX),
-            verifier_active: AtomicBool::new(false), verifier_op_depth: AtomicUsize::new(0),
-            verifier: Mutex::new(None),
             telemetry: Mutex::new(StepTelemetry { scratch_capacity_bytes: cap, ..StepTelemetry::default() }),
         }
     }
@@ -706,14 +675,14 @@ impl StepCtx {
         Ok(Self::from_parts(engine, scratch, slab_epoch, vram_budget_bytes))
     }
 
-    /// Enable or disable [`StepCtx`]-owned CUDA Graph capture/replay (auto-disabled during `DryRun` / `StepVerifier`).
+    /// Enable or disable [`StepCtx`]-owned CUDA Graph capture/replay.
     pub fn with_cuda_graphs(mut self, enabled: bool) -> Self { self.set_cuda_graphs_enabled(enabled); self }
 
     /// Toggle [`StepCtx`]-owned CUDA Graph capture/replay at runtime, destroying captured slots on disable.
     pub fn set_cuda_graphs_enabled(&mut self, enabled: bool) {
         self.cuda_graphs_enabled.store(enabled, Ordering::Release);
         let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
-        if enabled && !self.engine.is_dry_run() {
+        if enabled {
             match slot.as_mut() {
                 Some(g) if g.is_enabled() => {}
                 Some(g) => { g.clear_and_destroy(&self.engine); *slot = Some(StepGraph::new(true)); }
@@ -724,10 +693,10 @@ impl StepCtx {
         }
     }
 
-    /// True when owned CUDA Graphs are enabled and neither [`Engine::is_dry_run`] nor [`Self::has_step_verifier`] is active.
+    /// True when owned CUDA Graphs are enabled.
     #[inline]
     pub fn cuda_graphs_enabled(&self) -> bool {
-        self.cuda_graphs_enabled.load(Ordering::Acquire) && !self.engine.is_dry_run() && !self.has_step_verifier()
+        self.cuda_graphs_enabled.load(Ordering::Acquire)
             && self.step_graph.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_none_or(StepGraph::is_enabled)
     }
 
@@ -736,7 +705,7 @@ impl StepCtx {
         let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut g) = *slot {
             g.clear_and_destroy(&self.engine);
-        } else if self.cuda_graphs_enabled.load(Ordering::Acquire) && !self.engine.is_dry_run() {
+        } else if self.cuda_graphs_enabled.load(Ordering::Acquire) {
             self.graph_invalidation_pending.store(true, Ordering::Release);
         }
     }
@@ -768,7 +737,7 @@ impl StepCtx {
     }
 
     pub(crate) fn take_owned_graph_for_auto_step(&mut self) -> Option<(u64, OwnedStepGraphLease)> {
-        if !self.cuda_graphs_enabled.load(Ordering::Acquire) || self.engine.is_dry_run() || self.has_step_verifier() || self.is_capturing() {
+        if !self.cuda_graphs_enabled.load(Ordering::Acquire) || self.is_capturing() {
             return None;
         }
         let geom_hash = self.active_step_geom_hash()?;
@@ -860,38 +829,9 @@ impl StepCtx {
         self
     }
 
-    /// Configure the [`StepVerificationMode`] propagated to live pipeline verifiers
-    /// ([`StepVerificationMode::ObserveOnly`] in production, [`StepVerificationMode::Strict`] in
-    /// qualification / `cozy-eval` / GPU journeys / tests).
-    pub fn with_step_verification_mode(mut self, mode: StepVerificationMode) -> Self {
-        self.step_verification_mode = mode;
-        self
-    }
-
-    /// Update the [`StepVerificationMode`] on this [`StepCtx`] in-place.
-    pub fn set_step_verification_mode(&mut self, mode: StepVerificationMode) {
-        self.step_verification_mode = mode;
-    }
-
-    /// Active [`StepVerificationMode`] configured on this [`StepCtx`] or its backing [`Engine`].
-    #[inline]
-    pub fn step_verification_mode(&self) -> StepVerificationMode {
-        if self.step_verification_mode == StepVerificationMode::Strict
-            || self.engine.step_verification_mode() == StepVerificationMode::Strict
-        {
-            StepVerificationMode::Strict
-        } else {
-            StepVerificationMode::ObserveOnly
-        }
-    }
-
-    /// Bind Stage-2 [`PlannedSdpaBindings`] so eager SDPA obeys the admitted plan (`B1`).
-    pub fn with_planned_sdpa_bindings(mut self, bindings: Option<Arc<PlannedSdpaBindings>>) -> Self { self.planned_sdpa = bindings; self }
-    pub fn set_planned_sdpa_bindings(&mut self, bindings: Option<Arc<PlannedSdpaBindings>>) { self.planned_sdpa = bindings; }
-    pub fn planned_sdpa_bindings(&self) -> Option<Arc<PlannedSdpaBindings>> { self.engine.planned_sdpa_bindings().or_else(|| self.planned_sdpa.clone()) }
-    pub fn resolve_cuda_sdpa_kernel(&self, desc: &SdpaKernelDesc, caps: &CudaSdpaCaps) -> Result<SelectedCudaSdpaKernel> {
-        let planned = self.planned_sdpa_bindings();
-        resolve_planned_or_select_cuda_sdpa_kernel(planned.as_deref(), desc, caps).map_err(Error::Unsupported)
+    #[cfg(feature = "cuda")]
+    pub(crate) fn resolve_cuda_sdpa_kernel(&self, desc: &SdpaKernelDesc, caps: &CudaSdpaCaps) -> Result<SelectedCudaSdpaKernel> {
+        select_cuda_sdpa_kernel(desc, caps).map_err(Error::Unsupported)
     }
 
     /// Enable lightweight `memory_viz`-style arena scope & VMM pin/eviction timeline recording
@@ -968,23 +908,8 @@ impl StepCtx {
 
     /// Reset scratch bump cursor to `0` for a fresh denoising step.
     pub fn begin_step(&self) -> u64 {
-        self.begin_step_inner(None)
-    }
-
-    /// Reset scratch bump cursor to `0` for explicit 0-based request schedule step `schedule_step`
-    /// (`0..N`), ensuring warm [`StepCtx`] reuse across consecutive requests keeps
-    /// [`DynamicBound::RegimeTransition`](crate::toolkit::plan::DynamicBound::RegimeTransition)
-    /// aligned to the request's schedule step rather than the lifetime `begin_step` counter (`cr-415` N2).
-    pub fn begin_schedule_step(&self, schedule_step: u64) -> u64 {
-        self.begin_step_inner(Some(schedule_step))
-    }
-
-    fn begin_step_inner(&self, explicit_schedule_step: Option<u64>) -> u64 {
         let _ = self.engine.bind_current_thread_context();
-        self.engine.dry_run_begin_step(self.scratch.arena_id());
         let step = self.scratch.begin_step();
-        self.active_schedule_step
-            .store(explicit_schedule_step.unwrap_or(u64::MAX), Ordering::Release);
         *self
             .active_step_geom_hash
             .lock()
@@ -997,16 +922,13 @@ impl StepCtx {
             let mut t = self.telemetry.lock().unwrap_or_else(|e| e.into_inner());
             t.step_index = step;
         }
-        self.with_verifier(|v| {
-            v.on_begin_step(
-                step,
-                explicit_schedule_step,
-                self.scratch.high_water_bytes(),
-                self.engine.observed_engine_persistent_bytes(),
-            )
-        });
         self.record_timeline_event("begin_step", None);
         step
+    }
+
+    /// Reset scratch bump cursor to `0` for explicit 0-based request schedule step `schedule_step`.
+    pub fn begin_schedule_step(&self, _schedule_step: u64) -> u64 {
+        self.begin_step()
     }
 
     /// Reset scratch bump cursor to `0`, invalidate all prior scratch epochs, and clear
@@ -1015,7 +937,6 @@ impl StepCtx {
     /// If the scratch arena's device base VA changed since graphs were captured, also destroys
     /// all [`StepCtx`]-owned captured CUDA graphs automatically.
     pub fn reset_scratch(&self) -> u64 {
-        self.engine.dry_run_reset_arena(self.scratch.arena_id());
         let epoch = self.scratch.reset_scratch();
         let cur_ptr = self.sync_scratch_base_device_ptr();
         let mut slot = self.step_graph.lock().unwrap_or_else(|e| e.into_inner());
@@ -1079,9 +1000,15 @@ impl StepCtx {
                     .set_base_device_ptr(self.engine.scratch_base_device_ptr(arena_id));
                 Ok(())
             })?;
-        self.with_verifier(|v| v.observe_scratch_cursor(alloc.byte_offset.saturating_add(alloc.aligned_bytes)));
-        let alias_group = self.engine.dry_run_alloc_scratch(alloc.arena_id, alloc.aligned_bytes as u64, alloc.epoch);
-        Ok(Tensor::from_scratch(alloc.arena_id, alloc.byte_offset, alloc.byte_len, alloc.epoch, shape, dtype, self.scratch.tracker())?.with_alias_group(alias_group))
+        Tensor::from_scratch(
+            alloc.arena_id,
+            alloc.byte_offset,
+            alloc.byte_len,
+            alloc.epoch,
+            shape,
+            dtype,
+            self.scratch.tracker(),
+        )
     }
 
     /// Allocate a temporary scratch tensor matching `other`'s shape and dtype.
@@ -1101,7 +1028,6 @@ impl StepCtx {
         let byte_len = shape.byte_len(dtype)?;
         let id = NEXT_PERSISTENT_ID.fetch_add(1, Ordering::Relaxed);
         let backing = self.engine.alloc_persistent_backing(byte_len)?;
-        self.observe_verifier_persistent(byte_len as u64);
         let handle = Arc::new(PersistentHandle::with_backing(id, byte_len, None, backing));
         Tensor::from_persistent(handle, shape, dtype)
     }
@@ -1126,10 +1052,10 @@ impl StepCtx {
     /// Execute `f` inside a lexical scratch [`Scope`]. Every temporary `alloc()` made inside `f`
     /// rewinds cleanly on exit (even if `f` returns an error), and its epoch is invalidated.
     pub fn scope<R>(&self, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
-        let (guard, dry_guard) = self.enter_scope_with_dry_run();
+        let guard = self.scratch.enter_scope();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop((guard, dry_guard));
+        drop(guard);
         self.record_timeline_event("scope_exit", None);
         res
     }
@@ -1137,146 +1063,31 @@ impl StepCtx {
     /// Mutable variant of [`Self::scope`] allowing [`Self::no_graph`] calls inside a lexical
     /// scratch scope while still rewinding every temporary allocation on exit or panic.
     pub fn scope_mut<R>(&mut self, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
-        let (guard, dry_guard) = self.enter_scope_with_dry_run();
+        let guard = self.scratch.enter_scope();
         self.record_timeline_event("scope_enter", None);
         let res = f(self);
-        drop((guard, dry_guard));
+        drop(guard);
         self.record_timeline_event("scope_exit", None);
         res
     }
 
-    fn enter_scope_with_dry_run(&self) -> (Scope, DryRunScopeGuard) {
-        let guard = self.scratch.enter_scope();
-        let (arena_id, epoch) = (self.scratch.arena_id(), guard.epoch());
-        self.engine.dry_run_enter_scope(arena_id, epoch);
-        (guard, DryRunScopeGuard { engine: Arc::clone(&self.engine), arena_id, epoch })
-    }
-
-    /// Declare an explicit worst-case dynamic memory bound inside a model forward pass
-    /// (zero-cost no-op outside [`Engine::dry_run`]).
+    /// Bump write versions on `outputs` so [`QuantActCache`] never serves stale quantized
+    /// activations for mutated buffers (`cr-416`).
     #[inline]
-    pub fn declare_dynamic_bound(&self, bound: DynamicBound) {
-        if self.engine.is_dry_run() { self.engine.dry_run_declare_dynamic_bound(bound); }
-    }
-
-    /// Execute `f` inside an explicitly scoped [`crate::toolkit::plan::DynamicRegion`] on
-    /// [`Engine::dry_run`] (zero-cost no-op on live execution backends).
-    pub fn dynamic_region<R>(&self, bound: DynamicBound, f: impl FnOnce(&StepCtx) -> Result<R>) -> Result<R> {
-        let start_op = self.engine.dry_run_op_len();
-        let res = f(self);
-        if let Some(s) = start_op { self.engine.dry_run_record_dynamic_region(bound, s); }
-        res
-    }
-
-    /// Mutable variant of [`Self::dynamic_region`].
-    pub fn dynamic_region_mut<R>(&mut self, bound: DynamicBound, f: impl FnOnce(&mut StepCtx) -> Result<R>) -> Result<R> {
-        let start_op = self.engine.dry_run_op_len();
-        let res = f(self);
-        if let Some(s) = start_op { self.engine.dry_run_record_dynamic_region(bound, s); }
-        res
-    }
-
-    /// Record one virtual op onto the active [`DryRunTape`] when running on [`Engine::dry_run`].
-    #[inline]
-    pub(crate) fn record_dry_run_op(&self, op_name: &str, inputs: &[&Tensor], outputs: &[&Tensor], tag: Option<String>) -> bool {
-        if !self.engine.is_dry_run() { return false; }
-        self.engine.dry_run_record_op(op_name, inputs, outputs, tag);
-        true
-    }
-
-    /// Attach a live [`StepVerifier`] to this [`StepCtx`] (zero overhead when detached).
-    pub fn attach_step_verifier(&self, mut verifier: StepVerifier) {
-        let sched = self.active_schedule_step.load(Ordering::Acquire);
-        let explicit_schedule_step = (sched != u64::MAX).then_some(sched);
-        verifier.bind_baselines(
-            self.step_index(),
-            explicit_schedule_step,
-            self.scratch.cursor(),
-            self.scratch.high_water_bytes(),
-            self.engine.observed_engine_persistent_bytes(),
-        );
-        *self.verifier.lock().unwrap_or_else(|e| e.into_inner()) = Some(verifier);
-        self.verifier_op_depth.store(0, Ordering::Release);
-        self.verifier_active.store(true, Ordering::Release);
-    }
-
-    /// Attach a live [`StepVerifier`] pinned explicitly to 0-based request schedule step `schedule_step`.
-    pub fn attach_step_verifier_for_step(&self, verifier: StepVerifier, schedule_step: u64) {
-        self.attach_step_verifier(verifier.with_schedule_step(schedule_step));
-    }
-    #[inline] pub fn has_step_verifier(&self) -> bool { self.verifier_active.load(Ordering::Acquire) }
-    pub fn detach_step_verifier(&self) -> Option<StepVerifier> {
-        self.verifier_active.store(false, Ordering::Release);
-        self.verifier_op_depth.store(0, Ordering::Release);
-        self.verifier.lock().unwrap_or_else(|e| e.into_inner()).take()
-    }
-    /// Finalize & detach the active [`StepVerifier`] against real unclamped `ScratchArena` + engine-local persistent peaks.
-    pub fn finish_step_verification(&self) -> std::result::Result<StepVerificationReport, VerificationFailure> {
-        let Some(mut v) = self.detach_step_verifier() else {
-            return Err(VerificationFailure::detached("no StepVerifier attached to StepCtx"));
-        };
-        v.finish_with_observed(
-            self.scratch.high_water_bytes() as u64,
-            self.engine.observed_engine_persistent_bytes(),
-        )
-    }
-    #[inline]
-    fn with_verifier(&self, f: impl FnOnce(&mut StepVerifier)) {
-        if self.verifier_active.load(Ordering::Relaxed)
-            && let Some(v) = self.verifier.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-        { f(v); }
-    }
-    #[inline]
-    pub(crate) fn enter_verified_op<'a>(&'a self, op_name: &str, outputs: &[&Tensor]) -> VerifiedOpGuard<'a> {
+    pub(crate) fn note_op_writes(&self, outputs: &[&Tensor]) {
         for t in outputs {
             t.bump_write_version();
         }
-        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
-        let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
-        let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
-        self.enter_verified_op_cold(op_name, out_bytes, all_pers)
     }
+
+    /// Conservatively bump scratch write versions and clear [`QuantActCache`] for ops that
+    /// mutate buffers without passing output `&Tensor` handles (`cr-416`). Pure out-of-place
+    /// copy/cast helpers never mutate inputs and preserve sibling cache hits.
     #[inline]
-    pub(crate) fn enter_verified_op_bytes<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
-        // Ops entering by byte-size without output `&Tensor` slices (e.g. `rms_norm_fp8` which
-        // mutates `residual` in-place, `rms_norm_2d`, `group_norm`) conservatively bump scratch
-        // write versions and clear `QuantActCache` so neither scratch nor persistent mutated
-        // tensors can ever yield a stale cached quantized activation (`cr-416` N9). Pure
-        // out-of-place copy/cast helpers never mutate inputs and preserve sibling cache hits.
+    pub(crate) fn note_op_writes_untracked(&self, op_name: &str) {
         if !matches!(op_name, "contiguous" | "to_dtype" | "to_layout") {
             self.scratch.invalidate_quant_act_write_version();
         }
-        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
-        self.enter_verified_op_cold(op_name, out_bytes, all_pers)
-    }
-    #[cold]
-    fn enter_verified_op_cold<'a>(&'a self, op_name: &str, out_bytes: u64, all_pers: bool) -> VerifiedOpGuard<'a> {
-        if self.verifier_op_depth.fetch_add(1, Ordering::AcqRel) == 0 {
-            self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_engine_persistent_bytes()));
-        }
-        VerifiedOpGuard(Some(self))
-    }
-    #[cfg(feature = "cuda")]
-    #[inline]
-    pub(crate) fn suppress_verified_ops(&self) -> VerifiedOpGuard<'_> {
-        if !self.verifier_active.load(Ordering::Relaxed) { return VerifiedOpGuard(None); }
-        self.verifier_op_depth.fetch_add(1, Ordering::AcqRel);
-        VerifiedOpGuard(Some(self))
-    }
-    #[cfg(feature = "cuda")]
-    #[inline]
-    pub(crate) fn record_verified_op(&self, op_name: &str, outputs: &[&Tensor]) {
-        for t in outputs {
-            t.bump_write_version();
-        }
-        if !self.verifier_active.load(Ordering::Relaxed) || self.verifier_op_depth.load(Ordering::Acquire) != 0 { return; }
-        let out_bytes = outputs.iter().fold(0u64, |acc, t| acc.saturating_add(t.byte_len() as u64));
-        let all_pers = !outputs.is_empty() && outputs.iter().all(|t| matches!(t.storage(), StorageRef::Persistent(_)));
-        self.with_verifier(|v| v.record_live_op(op_name, out_bytes, all_pers, self.scratch.cursor(), self.engine.observed_engine_persistent_bytes()));
-    }
-    #[inline]
-    fn observe_verifier_persistent(&self, bytes: u64) {
-        self.with_verifier(|v| v.observe_persistent_alloc(bytes, self.engine.observed_engine_persistent_bytes()));
     }
 
     /// Breakable CUDA Graph escape hatch (`Capturing -> Eager -> Capturing`).
@@ -1501,31 +1312,23 @@ impl StepCtx {
     ) -> Result<Tensor> {
         struct ScopedOutRollback<'a> {
             arena: &'a ScratchArena,
-            engine: &'a Engine,
             pre_cursor: usize,
-            out_alias_group: Option<u64>,
             armed: bool,
         }
         impl Drop for ScopedOutRollback<'_> {
             fn drop(&mut self) {
                 if self.armed {
                     self.arena.rewind_cursor(self.pre_cursor);
-                    if let Some(ag) = self.out_alias_group {
-                        self.engine.dry_run_release_alias(ag);
-                    }
                 }
             }
         }
 
         let mut rollback = ScopedOutRollback {
             arena: &self.scratch,
-            engine: &self.engine,
             pre_cursor: self.scratch.cursor(),
-            out_alias_group: None,
             armed: true,
         };
         let mut out = self.alloc(out_shape, dtype)?;
-        rollback.out_alias_group = out.alias_group();
         self.scope(|s| f(s, &mut out))?;
         out.validate_live()?;
         rollback.armed = false;
@@ -1902,19 +1705,11 @@ impl StepCtx {
                 .checked_mul(pg.world_size())
                 .ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
             let out = self.alloc(full_shape, local_c.dtype())?;
-            let _verify = self.enter_verified_op("all_gather", &[&out]);
+            self.note_op_writes(&[&out]);
             let cuda = self.engine.cuda_inner()?;
             let send_va = cuda.resolve_va(&local_c)?;
             let recv_va = cuda.resolve_va(&out)?;
             pg.all_gather_bytes(&self.engine, send_va, recv_va, local_c.byte_len())?;
-            return Ok(out);
-        }
-        if self.engine.is_dry_run() {
-            let (mut shape, ax) = (local.dim_vec(), if local.ndim() == 4 { 1 } else { 0 });
-            shape.as_mut_slice()[ax] = shape[ax].checked_mul(pg.world_size()).ok_or_else(|| Error::Config("gather_sequence output shape overflow".into()))?;
-            let out = self.alloc(shape, local.dtype())?;
-            self.engine.dry_run_record_collective_per_rank(&vec![out.byte_len() as u64; pg.world_size()]);
-            self.engine.dry_run_record_op("all_gather", &[local], &[&out], None);
             return Ok(out);
         }
         Err(Error::Unsupported(format!(
@@ -2068,10 +1863,9 @@ impl StepCtx {
             } else {
                 None
             };
-            let _verify = match out_opt.as_ref() {
-                Some(o) => self.enter_verified_op("gather_ragged", &[o]),
-                None => self.enter_verified_op("gather_ragged", &[]),
-            };
+            if let Some(o) = out_opt.as_ref() {
+                self.note_op_writes(&[o]);
+            }
             let cuda = self.engine.cuda_inner()?;
             let send_va = match local_c.as_ref() {
                 Some(t) => Some(cuda.resolve_va(t)?),
@@ -2090,20 +1884,6 @@ impl StepCtx {
                 dst_rank,
             )?;
             return Ok(out_opt);
-        }
-        if self.engine.is_dry_run() {
-            let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
-            let per_rank: Vec<u64> = (0..world_size).map(|r| if r == dst_rank { total_bytes } else { rank_byte_counts[r] as u64 }).collect();
-            self.engine.dry_run_record_collective_per_rank(&per_rank);
-            if rank == dst_rank {
-                let mut shape = local.dim_vec();
-                shape.as_mut_slice()[seq_axis] = total_rows;
-                let out = self.alloc(shape, local.dtype())?;
-                self.engine.dry_run_record_op("gather_ragged", &[local], &[&out], None);
-                return Ok(Some(out));
-            }
-            self.engine.dry_run_record_op("gather_ragged", &[local], &[], None);
-            return Ok(None);
         }
         Err(Error::Unsupported(format!(
             "gather_sequence_ragged with world_size={} requires a live multi-GPU NCCL ProcessGroup",
@@ -2200,7 +1980,7 @@ impl StepCtx {
             let mut full_shape = local.dim_vec();
             full_shape.as_mut_slice()[seq_axis] = total_rows;
             let out = self.alloc(full_shape, local.dtype())?;
-            let _verify = self.enter_verified_op("all_gather_ragged", &[&out]);
+            self.note_op_writes(&[&out]);
             if total_rows > 0 && row_bytes > 0 {
                 let cuda = self.engine.cuda_inner()?;
                 let send_va = match local_c.as_ref() {
@@ -2216,15 +1996,6 @@ impl StepCtx {
                     recv_va,
                 )?;
             }
-            return Ok(out);
-        }
-        if self.engine.is_dry_run() {
-            let total_bytes = (total_rows as u64).saturating_mul(row_bytes as u64);
-            self.engine.dry_run_record_collective_per_rank(&vec![total_bytes; world_size]);
-            let mut shape = local.dim_vec();
-            shape.as_mut_slice()[seq_axis] = total_rows;
-            let out = self.alloc(shape, local.dtype())?;
-            self.engine.dry_run_record_op("all_gather_ragged", &[local], &[&out], None);
             return Ok(out);
         }
         Err(Error::Unsupported(format!(
@@ -2700,175 +2471,8 @@ mod tests {
     }
 
     #[test]
-    fn step_verifier_live_execution_passes_matching_tape_and_rejects_overshoot_or_undeclared_op() {
-        use crate::kernels::QuantLane;
-        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
-        use crate::v1::{nn, weights::WeightLoader};
-
-        let run_block = |ctx: &StepCtx, rms: &nn::RMSNorm, lin: &nn::Linear, x: &mut Tensor| -> Result<()> {
-            ctx.scope(|s| {
-                let h = rms.forward(s, x)?;
-                let act = nn::silu(s, &lin.forward(s, &h)?)?;
-                nn::add_in_place(s, x, &act)
-            })
-        };
-        let setup = |eng: Arc<Engine>| {
-            let ctx = StepCtx::with_engine(Arc::clone(&eng), 64 * 1024).unwrap();
-            let wl = WeightLoader::synthetic_on(eng, QuantLane::Bf16, 19);
-            let x = ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-            (ctx, wl.rms_norm("rms", 32, 1e-6).unwrap(), wl.linear("proj", 32, 32).unwrap(), x)
-        };
-
-        // 1. Stage 1 DryRun tape + Stage 2 plan.
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let (dry_ctx, dry_rms, dry_lin, mut dry_x) = setup(Arc::clone(&dry_eng));
-        dry_ctx.begin_step();
-        run_block(&dry_ctx, &dry_rms, &dry_lin, &mut dry_x).unwrap();
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-        // 2. Real CPU execution matching the dry-run tape PASSES live StepVerifier.
-        let (real_ctx, real_rms, real_lin, mut real_x) = setup(Engine::cpu(SmArch::Sm89));
-        assert!(real_ctx.finish_step_verification().is_err());
-        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        assert!(real_ctx.has_step_verifier());
-        real_ctx.begin_step();
-        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
-        let report = real_ctx.finish_step_verification().expect("matching real step must pass");
-        assert!(!real_ctx.has_step_verifier());
-        assert_eq!((report.observed_op_count, report.observed_op_fingerprint), (4, report.expected_op_fingerprint));
-        assert!(report.observed_bytes <= report.planned_bytes);
-
-        // 3. Injecting an extra undeclared scratch allocation (> planned peak) FAILS loudly!
-        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        real_ctx.begin_step();
-        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
-        real_ctx.scope(|s| s.alloc([1, 4096, 2048], DType::Bf16).map(|_| ())).unwrap();
-        let err = real_ctx.finish_step_verification().unwrap_err();
-        assert!(err.observed_bytes > err.planned_bytes && matches!(Error::from(err), Error::Config(_)));
-
-        // 4. Injecting an extra undeclared op OR wrong op FAILS loudly with structural mismatch!
-        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        real_ctx.begin_step();
-        run_block(&real_ctx, &real_rms, &real_lin, &mut real_x).unwrap();
-        let _ = nn::silu(&real_ctx, &real_x).unwrap();
-        assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.is_some());
-
-        real_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        real_ctx.begin_step();
-        real_ctx.scope(|s| {
-            let act = nn::gelu_tanh(s, &real_lin.forward(s, &real_rms.forward(s, &real_x)?)?)?;
-            nn::add_in_place(s, &mut real_x, &act)
-        }).unwrap();
-        assert!(real_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("gelu_tanh")));
-    }
-
-    #[test]
-    fn dry_run_arena_scratch_peak_matches_live_cursor_across_all_lifetime_cases() {
-        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
-        use crate::v1::nn;
-        const MIB: u64 = 1024 * 1024;
-        // [1, 2048, 2048] Bf16 = 8 MiB, [1, 1024, 2048] Bf16 = 4 MiB, [1, 1536, 2048] Bf16 = 6 MiB
-        let check_case = |label: &str, expected_mib: u64, run: fn(&StepCtx) -> Result<()>| {
-            let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-            let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
-            dry_ctx.begin_step();
-            run(&dry_ctx).unwrap();
-            let tape = dry_eng.finish_dry_run_tape().unwrap();
-            let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-            let cpu_eng = Engine::cpu(SmArch::Sm89);
-            let cpu_ctx = StepCtx::with_engine(cpu_eng, 64 * 1024).unwrap();
-            cpu_ctx.begin_step();
-            run(&cpu_ctx).unwrap();
-            let live_hwm = cpu_ctx.scratch().high_water_bytes() as u64;
-
-            assert_eq!(live_hwm, expected_mib * MIB, "{label}: live ScratchArena HWM");
-            assert_eq!(tape.scratch_peak_bytes(), live_hwm, "{label}: dry-run exact scratch peak");
-            assert_eq!(plan.activation_peak_bytes, expected_mib * MIB, "{label}: plan activation peak");
-        };
-
-        // (a) Delayed use: outer 8 MiB + nested 8 MiB temp, outer first read AFTER scope pop -> 16 MiB!
-        check_case("delayed_use", 16, |ctx| {
-            let outer = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
-            ctx.scope(|s| {
-                let _nested = s.alloc([1, 2048, 2048], DType::Bf16)?; // +8 MiB -> 16 MiB live
-                Ok(())
-            })?;
-            let mut dst = ctx.alloc_persistent([1, 2048, 2048], DType::Bf16)?;
-            nn::add_in_place(ctx, &mut dst, &outer)
-        });
-
-        // (b) Untouched root allocation: survives untouched AND across a subsequent begin_step() -> 8 MiB!
-        check_case("untouched_root", 8, |ctx| {
-            let _untouched = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
-            ctx.begin_step();
-            let _smaller = ctx.alloc([1, 1024, 2048], DType::Bf16)?; // 4 MiB after reset -> peak stays 8 MiB
-            Ok(())
-        });
-
-        // (c) Narrowed output/view write: full 8 MiB backing, first write into 1 MiB narrow slice -> 8 MiB!
-        check_case("narrowed_view_write", 8, |ctx| {
-            let full = ctx.alloc([1, 2048, 2048], DType::Bf16)?; // 8 MiB
-            let mut slice_1mib = full.narrow(1, 0, 256)?; // 1 MiB view sharing alias_group
-            let src = ctx.alloc_persistent([1, 256, 2048], DType::Bf16)?;
-            nn::add_in_place(ctx, &mut slice_1mib, &src)
-        });
-
-        // (d) Sibling sequential scopes: two sequential 8 MiB scopes reuse cursor -> 8 MiB (NOT 16 MiB)!
-        check_case("sibling_scopes", 8, |ctx| {
-            ctx.scope(|s| s.alloc([1, 2048, 2048], DType::Bf16).map(|_| ()))?;
-            ctx.scope(|s| s.alloc([1, 2048, 2048], DType::Bf16).map(|_| ()))
-        });
-
-        // (e) scoped_out escape: 4 MiB output survives inner 4 MiB temp pop; +6 MiB afterward -> 10 MiB
-        //     (proves both output survival > 8 MiB and inner-temp release < 14 MiB!).
-        check_case("scoped_out_escape", 10, |ctx| {
-            let _out = ctx.scoped_out([1, 1024, 2048], DType::Bf16, |s, _out| {
-                let _inner = s.alloc([1, 1024, 2048], DType::Bf16)?; // 4 + 4 = 8 MiB
-                Ok(())
-            })?;
-            let _after = ctx.alloc([1, 1536, 2048], DType::Bf16)?; // 4 + 6 = 10 MiB
-            Ok(())
-        });
-
-        // (e2) scoped_out error rollback frees the escaped output allocation cleanly -> 8 MiB (NOT 10 MiB)!
-        check_case("scoped_out_rollback", 8, |ctx| {
-            let _ = ctx.scoped_out([1, 1024, 2048], DType::Bf16, |s, _out| {
-                let _inner = s.alloc([1, 1024, 2048], DType::Bf16)?; // 4 + 4 = 8 MiB peak
-                Err(Error::Config("simulated rollback".into()))
-            });
-            let _after = ctx.alloc([1, 1536, 2048], DType::Bf16)?; // 0 + 6 = 6 MiB <= 8 MiB
-            Ok(())
-        });
-
-        // StepCtx::dynamic_region scopes TilePlanBound to inner ops while keeping outer ops strict!
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
-        let x = dry_ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-        let _ = nn::silu(&dry_ctx, &x).unwrap();
-        dry_ctx.dynamic_region(DynamicBound::TilePlanBound { max_tiles: 4, tile_activation_bytes: 0, spatial_overlap_bytes: 0 }, |c| {
-            let _ = nn::gelu_tanh(c, &x)?;
-            Ok(())
-        }).unwrap();
-        let _ = nn::silu(&dry_ctx, &x).unwrap();
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-        let cpu_ctx = StepCtx::with_engine(Engine::cpu(SmArch::Sm89), 64 * 1024).unwrap();
-        let cx = cpu_ctx.alloc_persistent([1, 16, 32], DType::Bf16).unwrap();
-        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        let _ = (nn::silu(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap());
-        assert!(cpu_ctx.finish_step_verification().is_ok());
-        cpu_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        let _ = (nn::gelu_tanh(&cpu_ctx, &cx).unwrap(), nn::silu(&cpu_ctx, &cx).unwrap()); // missing pre silu!
-        assert!(cpu_ctx.finish_step_verification().unwrap_err().op_mismatch.as_deref().is_some_and(|m| m.contains("index 0") && m.contains("silu")));
-    }
-
-    #[test]
-    fn step_ctx_owned_step_graph_lifecycle_invalidation_and_dry_run_verifier_guards() {
-        use crate::toolkit::plan::{DevicePrepPlan, MapWorkspaceResolver};
+    fn step_ctx_owned_step_graph_lifecycle_and_invalidation() {
         use crate::v1::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
-        use crate::v1::nn;
 
         let mut ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
         assert!(ctx.cuda_graphs_enabled() && ctx.active_step_geom_hash().is_none());
@@ -2902,111 +2506,10 @@ mod tests {
         assert!(rewarmed);
         ctx.invalidate_graphs();
         assert!(ctx.cuda_graphs_enabled());
-
-        // DryRun & StepVerifier disable owned graphs automatically.
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let mut dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap().with_cuda_graphs(true);
-        assert!(!dry_ctx.cuda_graphs_enabled() && dry_ctx.graph_stats().is_none());
-        let dry_x = dry_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        dry_ctx.run_step("denoise", &[&dry_x], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &dry_x).map(|_| ()))).unwrap();
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-        let mut v_ctx = StepCtx::new(64 * 1024).with_cuda_graphs(true);
-        let vx = v_ctx.alloc_persistent([1, 8, 16], DType::Bf16).unwrap();
-        v_ctx.attach_step_verifier(StepVerifier::strict(&tape, &plan));
-        assert!(!v_ctx.cuda_graphs_enabled());
-        v_ctx.run_step("denoise", &[&vx], |c| c.run_graphed_unit(0, |gc| nn::silu(gc, &vx).map(|_| ()))).unwrap();
-        assert!(v_ctx.finish_step_verification().is_ok());
-        assert!(v_ctx.graph_stats().unwrap().warmups == 0 && v_ctx.cuda_graphs_enabled());
     }
 
     #[test]
-    fn step_verifier_warm_ctx_schedule_step_and_engine_local_persistent_delta() {
-        use crate::toolkit::plan::{
-            DevicePrepPlan, DynamicBound, MapWorkspaceResolver, StepVerificationMode,
-            VerificationLimitKind, step_verifier_mismatch_count,
-        };
-        use crate::v1::nn;
-
-        // 1. Record a DryRun tape with pre-step persistent state and a RegimeTransition at step 4.
-        let dry_eng = Engine::dry_run(SmArch::Sm89, 1, 0);
-        let dry_ctx = StepCtx::with_engine(Arc::clone(&dry_eng), 64 * 1024).unwrap();
-        let dry_x = dry_ctx.alloc_persistent([1, 64, 64], DType::Bf16).unwrap();
-        dry_ctx.begin_step();
-        dry_ctx.declare_dynamic_bound(DynamicBound::RegimeTransition {
-            regime_name: "sparse@4".into(),
-            transition_step: 4,
-            worst_case_batch: 1,
-            extra_bytes: 0,
-        });
-        dry_ctx.scope(|s| nn::silu(s, &dry_x).map(|_| ())).unwrap();
-        let tape = dry_eng.finish_dry_run_tape().unwrap();
-        assert_eq!(tape.step_persistent_delta_bytes, Some(0));
-        assert!(tape.persistent_bytes >= dry_x.byte_len() as u64);
-        let plan = DevicePrepPlan::prepare(&tape, &MapWorkspaceResolver::new(), 1);
-
-        // 2. Warm StepCtx reused across 2 consecutive requests (request #1 advances lifetime
-        //    begin_step counter past transition_step=4; request #2 schedule step 0 MUST STILL
-        //    enforce strict op-structure checking!).
-        let eng_a = Engine::cpu(SmArch::Sm89);
-        let ctx_a = StepCtx::with_engine(Arc::clone(&eng_a), 64 * 1024).unwrap();
-        let x_a = ctx_a.alloc_persistent([1, 64, 64], DType::Bf16).unwrap();
-        for s in 0..8u64 {
-            ctx_a.begin_schedule_step(s);
-        }
-        assert!(ctx_a.step_index() >= 8, "lifetime StepCtx counter must exceed transition_step=4");
-
-        // Request #2, schedule step 0: wrong op (`gelu_tanh` instead of `silu`) MUST FAIL in Strict!
-        ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
-        ctx_a.scope(|s| nn::gelu_tanh(s, &x_a).map(|_| ())).unwrap();
-        let err = ctx_a.finish_step_verification().expect_err(
-            "warm StepCtx at request #2 schedule step 0 must not skip op-structure verification",
-        );
-        assert!(err.op_mismatch.as_deref().is_some_and(|m| m.contains("gelu_tanh")));
-
-        // Request #2, schedule step 0 in ObserveOnly: logs + increments counter + returns report!
-        let mismatches_before = step_verifier_mismatch_count();
-        ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::observe_only(&tape, &plan), 0);
-        ctx_a.scope(|s| nn::gelu_tanh(s, &x_a).map(|_| ())).unwrap();
-        let obs_report = ctx_a
-            .finish_step_verification()
-            .expect("ObserveOnly must not abort user render on drift");
-        assert_eq!(obs_report.mode, StepVerificationMode::ObserveOnly);
-        assert_eq!(obs_report.schedule_step_index, 0);
-        assert!(obs_report.has_mismatch());
-        assert!(step_verifier_mismatch_count() > mismatches_before);
-
-        // 3. Engine-local persistent delta: an unrelated Engine B allocating 4 MiB persistent
-        //    memory concurrently MUST NOT trigger a failure on Engine A's verified step, whereas
-        //    an unplanned persistent allocation on Engine A itself MUST fail with PersistentBytes!
-        let eng_b = Engine::cpu(SmArch::Sm89);
-        let ctx_b = StepCtx::with_engine(Arc::clone(&eng_b), 64 * 1024).unwrap();
-        ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
-        let _unrelated = ctx_b.alloc_persistent([1, 1024, 2048], DType::Bf16).unwrap();
-        ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
-        let clean = ctx_a
-            .finish_step_verification()
-            .expect("unrelated Engine persistent alloc must not fail Engine A");
-        assert!(clean.is_clean() && clean.observed_persistent_bytes == 0);
-
-        ctx_a.begin_schedule_step(0);
-        ctx_a.attach_step_verifier_for_step(StepVerifier::strict(&tape, &plan), 0);
-        let _unplanned_same_eng = ctx_a.alloc_persistent([1, 256, 256], DType::Bf16).unwrap();
-        ctx_a.scope(|s| nn::silu(s, &x_a).map(|_| ())).unwrap();
-        let pers_err = ctx_a
-            .finish_step_verification()
-            .expect_err("unplanned in-step persistent alloc on same Engine must fail Strict");
-        assert_eq!(pers_err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
-        assert_eq!(pers_err.planned_persistent_bytes, 0);
-        assert_eq!(pers_err.observed_persistent_bytes, 256 * 256 * 2);
-    }
-
-    #[test]
-    fn enter_verified_op_bytes_bumps_write_version_and_invalidates_quant_act_cache() {
+    fn note_op_writes_untracked_bumps_write_version_and_invalidates_quant_act_cache() {
         use crate::toolkit::quant_cache::{CachedQuantAct, QuantActKey, QuantScheme, ROTATION_CONVROT_256};
 
         let ctx = StepCtx::new(512 * 1024);
@@ -3031,21 +2534,17 @@ mod tests {
             assert!(s.quant_act_cache().get(&k_persist).is_some());
 
             // Pure out-of-place layout/cast helpers do NOT mutate inputs and preserve sibling cache.
-            {
-                let _g = s.enter_verified_op_bytes("contiguous", 4096, false);
-            }
+            s.note_op_writes_untracked("contiguous");
             assert_eq!(scratch_t.write_version(), v_scratch_before);
             assert!(s.quant_act_cache().get(&k_scratch).is_some());
             assert!(s.quant_act_cache().get(&k_persist).is_some());
 
             // Ops like `rms_norm_fp8` (in-place residual mutation) MUST bump scratch write_version
             // AND invalidate cached entries for both scratch and persistent tensors (N9)!
-            {
-                let _g = s.enter_verified_op_bytes("rms_norm_fp8", 4096, false);
-            }
+            s.note_op_writes_untracked("rms_norm_fp8");
             assert!(
                 scratch_t.write_version() > v_scratch_before,
-                "enter_verified_op_bytes must bump scratch write_version"
+                "note_op_writes_untracked must bump scratch write_version"
             );
             assert!(
                 s.quant_act_cache().get(&k_scratch).is_none(),

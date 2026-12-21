@@ -4,9 +4,8 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use strassen::graph::BlockGraphSpec;
-use strassen::kernels::{BlockKernelOp, QuantLane};
-use strassen::models::{BlockGroupSpec, DenoiseGeometry, DitArchitecture, ExpectedTensor};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::weights::{WeightLoader, WeightManifest};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
@@ -716,79 +715,6 @@ impl Flux3KleinModel {
     pub fn component_name(&self) -> &'static str {
         "transformer"
     }
-
-    /// Ordered kernel capture plan for streamed block `block_index` (`0..43`).
-    pub fn block_graph_spec_for_seq(
-        &self,
-        block_index: usize,
-        seq_len: usize,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let n_mode = self.config.num_mode_blocks;
-        let (prefix, est_ms) = if block_index < n_mode {
-            (format!("mode_blocks.image.{block_index}"), 3.5)
-        } else if block_index < 2 * n_mode {
-            (format!("mode_blocks.image_cond.{}", block_index - n_mode), 3.0)
-        } else if block_index < 3 * n_mode {
-            (format!("txt_mode_blocks.{}", block_index - 2 * n_mode), 2.5)
-        } else {
-            (
-                format!("single_transformer_blocks.{}", block_index - 3 * n_mode),
-                4.5,
-            )
-        };
-
-        let d = self.config.dim;
-        let ff = self.config.ff_inner_dim();
-        let heads = self.config.num_heads;
-        let head_dim = self.config.head_dim;
-        let fused_quant = !matches!(lane, QuantLane::Bf16 | QuantLane::Fp16);
-
-        let lin = |label: &str, key: String, i: usize, o: usize| BlockKernelOp::Linear {
-            label: label.into(),
-            lane: flux3_klein_tensor_lane(lane, &key),
-            weight_key: key,
-            in_features: i,
-            out_features: o,
-        };
-
-        BlockGraphSpec {
-            block_index,
-            name: prefix.clone(),
-            region_bytes: 0,
-            estimated_ms: est_ms,
-            ops: vec![
-                BlockKernelOp::ModulatedNorm {
-                    label: "adaln_layernorm".into(),
-                    hidden_dim: d,
-                    fused_with_quant: fused_quant,
-                },
-                lin("to_q", format!("{prefix}.attn.to_q.weight"), d, d),
-                lin("to_k", format!("{prefix}.attn.to_k.weight"), d, d),
-                lin("to_v", format!("{prefix}.attn.to_v.weight"), d, d),
-                BlockKernelOp::QkRmsNormRope {
-                    label: "qk_rmsnorm_rope_4d_fp32".into(),
-                    heads,
-                    head_dim,
-                    interleaved: true,
-                },
-                BlockKernelOp::Attention {
-                    label: "sdpa".into(),
-                    heads,
-                    head_dim,
-                    seq_len,
-                },
-                lin("to_out", format!("{prefix}.attn.to_out.0.weight"), d, d),
-                lin("ff_in", format!("{prefix}.ff.linear_in.weight"), d, 2 * ff),
-                BlockKernelOp::GatedMlpResidual {
-                    label: "parallel_swiglu_residual".into(),
-                    hidden_dim: d,
-                    ff_dim: ff,
-                },
-                lin("ff_out", format!("{prefix}.ff.linear_out.weight"), ff, d),
-            ],
-        }
-    }
 }
 
 impl DitArchitecture for Flux3KleinModel {
@@ -810,24 +736,5 @@ impl DitArchitecture for Flux3KleinModel {
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
         Flux3KleinModel::block_groups(self)
-    }
-
-    fn block_graph_spec(
-        &self,
-        block_index: usize,
-        geom: &DenoiseGeometry,
-        lane: QuantLane,
-    ) -> BlockGraphSpec {
-        let n_mode = self.config.num_mode_blocks;
-        let seq_len = if block_index < n_mode {
-            geom.latent_tokens(FLUX3_PATCH_PX)
-        } else if block_index < 2 * n_mode {
-            (geom.reference_tokens as usize).max(1)
-        } else if block_index < 3 * n_mode {
-            geom.text_tokens as usize
-        } else {
-            geom.total_sequence_tokens(FLUX3_PATCH_PX)
-        };
-        self.block_graph_spec_for_seq(block_index, seq_len, lane)
     }
 }

@@ -492,7 +492,6 @@ fn validate_tensor_arg(
             StorageRef::Weight(_) => {}
             StorageRef::Host(_) => unreachable!("Host rejected above"),
         },
-        EngineBackend::DryRun(_) => {}
         #[cfg(feature = "cuda")]
         EngineBackend::Cuda(cuda) => {
             if let StorageRef::Persistent(handle) = tensor.storage()
@@ -560,7 +559,7 @@ impl CustomKernelModule {
         let format = detect_and_validate_kernel_module(bytes)?;
         let module_bytes_len = bytes.len();
         match &engine.backend {
-            EngineBackend::Cpu(_) | EngineBackend::DryRun(_) => Err(Error::Unsupported(format!(
+            EngineBackend::Cpu(_) => Err(Error::Unsupported(format!(
                 "custom GPU kernel execution ({format:?}) requires a live CUDA or Metal Engine"
             ))),
             #[cfg(feature = "cuda")]

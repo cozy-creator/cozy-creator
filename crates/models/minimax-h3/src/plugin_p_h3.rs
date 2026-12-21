@@ -15,7 +15,7 @@
 //!   `PH3ImageVaeBridge` (`H3ViTDecoder(PH3Image3d)`, lazy `H3VaeEncoder` on refs/upscale) with
 //!   dynamic MP-scaled staged VAE headroom relief + 1× OOM retry via
 //!   [`strassen_model::VramReliever`], `strassen_media::edit_frame` + `edit_preserve`,
-//!   `DryRunTape`, `GraphKey`, `StepYieldGate`, and `cr-420` `TapRecorder` parity taps.
+//!   `GraphKey`, `StepYieldGate`, and `cr-420` `TapRecorder` parity taps.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -41,9 +41,8 @@ use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
 use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
-use strassen::toolkit::plan::DryRunTape;
 use strassen::weights::WeightLoader;
-use strassen::{DType, DenoiseGeometry, Error, QuantLane};
+use strassen::{DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{
     EditFrame, aspect_ratio_mismatches, outpaint_paste_allowed, prepare_edit_frame,
     resolve_inherited_canvas_aspect,
@@ -521,106 +520,8 @@ pub fn resolve_p_h3_image_components_from_weights(
 }
 
 // ============================================================================
-// DryRunTape & GraphKey Builders
+// GraphKey Builder
 // ============================================================================
-
-fn run_ph3_image_dry_run_step(
-    cfg: &MinimaxH3Config,
-    ctx: &mut StepCtx,
-    width: u32,
-    height: u32,
-    text_tokens: usize,
-    ref_tokens: usize,
-    loader: &WeightLoader,
-) -> ModelResult<()> {
-    let hidden = cfg.hidden_size as usize;
-    let heads = cfg.num_attention_heads as usize;
-    let hd = cfg.attention_head_dim as usize;
-    let attn_inner = cfg.attn_inner_dim() as usize;
-    let patch_dim = cfg.video_patch_dim() as usize;
-    let text_dim = cfg.text_dim as usize;
-    let lat_h = (height / 16).max(2) as usize;
-    let lat_w = (width / 16).max(2) as usize;
-    let target_tokens = (lat_h / 2) * (lat_w / 2);
-    let total_tokens = text_tokens.max(1) + ref_tokens + 4 + target_tokens;
-
-    let mut weights = MinimaxH3Weights::load(cfg, loader)?;
-    let mut packed_hidden = ctx.alloc_persistent([total_tokens, hidden], DType::Bf16)?;
-    let x_in = ctx.alloc_persistent([target_tokens, patch_dim], DType::F32)?;
-    let txt_in = ctx.alloc_persistent([text_tokens.max(1), text_dim], DType::Bf16)?;
-    let rope = strassen::nn::RopeTable::from_1d(
-        ctx,
-        total_tokens,
-        hd,
-        cfg.rope_theta,
-        strassen::nn::RopeLayout::SplitHalf,
-    )?;
-
-    weights.pinned.with_pinned(ctx, |p| {
-        ctx.scope(|s| {
-            let _ = p.proj_in.forward(s, &x_in)?;
-            let h_txt = p.context_embedder.forward(s, &txt_in)?;
-            let _ = p.refiner_final_norm.forward(s, &h_txt)?;
-            Ok(())
-        })
-    })?;
-
-    weights.blocks.for_each(ctx, None, |s, idx, blk| {
-        let a = &*blk.attn;
-        s.scope(|as_ctx| {
-            let x_norm = a.norm1.forward(as_ctx, &packed_hidden)?;
-            let mut q = a.to_q.forward(as_ctx, &x_norm)?.view([1, total_tokens, heads, hd])?;
-            let mut k = a.to_k.forward(as_ctx, &x_norm)?.view([1, total_tokens, heads, hd])?;
-            let v = a.to_v.forward(as_ctx, &x_norm)?.view([1, total_tokens, heads, hd])?;
-            rope.apply_qk_in_place(as_ctx, &mut q, &mut k, Some(&a.norm_q), Some(&a.norm_k))?;
-            let attn_out = a
-                .attn
-                .forward(
-                    as_ctx,
-                    &q,
-                    &k,
-                    &v,
-                    strassen::nn::AttnSpec::new().with_layer(idx).with_step(0).with_total_steps(8),
-                )?
-                .view([total_tokens, attn_inner])?;
-            let proj = a.to_out.forward(as_ctx, &attn_out)?;
-            strassen::nn::add_in_place(as_ctx, &mut packed_hidden, &proj)
-        })?;
-        let f = &*blk.ffn;
-        s.scope(|fs| {
-            let x_norm = f.norm2.forward(fs, &packed_hidden)?;
-            let ff0 = f.ff_in.forward(fs, &x_norm)?;
-            let ff_out = f.ff_out.forward_with_swiglu_prologue(fs, &ff0, false)?;
-            strassen::nn::add_in_place(fs, &mut packed_hidden, &ff_out)
-        })
-    })?;
-
-    weights.pinned.with_pinned(ctx, |p| {
-        ctx.scope(|s| {
-            let tgt = packed_hidden.narrow(0, total_tokens - target_tokens, target_tokens)?;
-            let normed = p.norm_out_norm.forward(s, &tgt)?;
-            let _ = p.proj_out.forward(s, &normed)?;
-            Ok(())
-        })
-    })?;
-    Ok(())
-}
-
-/// Record a real Stage-1 [`DryRunTape`] (`cr-415`) by running one P-H3-Image DiT forward pass
-/// on `Engine::dry_run`.
-pub fn build_ph3_image_dry_run_tape(width: u32, height: u32, num_refs: usize) -> DryRunTape {
-    let cfg = MinimaxH3Config::fl2va();
-    let lat_h = (height / 16).max(2) as usize;
-    let lat_w = (width / 16).max(2) as usize;
-    let target_tokens = (lat_h / 2) * (lat_w / 2);
-    let ref_tokens = num_refs * target_tokens.min(1024);
-    strassen_model::record_dry_run_tape("p-h3-image", strassen::SmArch::Sm89, 1, 0, |ctx| {
-        let loader = WeightLoader::synthetic_on(Arc::clone(ctx.engine()), QuantLane::Bf16, 0)
-            .with_vram_budget(u64::MAX, 0);
-        run_ph3_image_dry_run_step(&cfg, ctx, width, height, 128, ref_tokens, &loader)
-    })
-    .expect("PH3ImagePlugin Engine::dry_run step")
-}
 
 /// Build the canonical [`GraphKey`] for P-H3-Image CUDA Graph caching.
 pub fn build_ph3_image_graph_key(
@@ -1296,35 +1197,6 @@ impl ModelPlugin for PH3ImagePlugin {
         &PH3_IMAGE_SPEC
     }
 
-    fn dry_run_step(
-        &self,
-        ctx: &mut StepCtx,
-        geom: &DenoiseGeometry,
-        weights: &WeightSlots,
-    ) -> ModelResult<()> {
-        let cfg = weights
-            .checkpoint("transformer")
-            .or_else(|| weights.checkpoint("model"))
-            .and_then(|ck| ck.component("transformer").ok())
-            .and_then(|c| MinimaxH3Config::from_component(c).ok())
-            .unwrap_or_else(MinimaxH3Config::fl2va);
-        let loader = strassen_model::dry_run_weight_loader(
-            ctx.engine(),
-            weights,
-            &["transformer", "model"],
-            "transformer",
-        )?;
-        run_ph3_image_dry_run_step(
-            &cfg,
-            ctx,
-            geom.width,
-            geom.height,
-            (geom.text_tokens as usize).max(1),
-            geom.reference_tokens as usize,
-            &loader,
-        )
-    }
-
     fn wire_fields_for_entrypoint(&self, entrypoint: &str) -> Option<&'static [InputFieldSpec]> {
         match entrypoint {
             "" | "generate" | "image" => Some(PH3ImageGenerateInputs::FIELDS),
@@ -1814,7 +1686,7 @@ mod tests {
     }
 
     #[test]
-    fn ph3_image_edit_frame_and_plain_edit_target_and_dry_run() {
+    fn ph3_image_edit_frame_and_plain_edit_target_and_graph_key() {
         let framed = prepare_ph3(
             "generate",
             json!({
@@ -1923,34 +1795,6 @@ mod tests {
         assert_eq!(q_int8.backend, AttentionBackend::Int8Mma);
         assert_eq!(q_int8.outlier_layers, vec![0]);
 
-        let tape = build_ph3_image_dry_run_tape(2048, 2048, 1);
-        assert!(tape.ops.len() > 10);
-        assert!(tape.ops.iter().any(|o| o.vendor_plan_tag.as_deref().is_some_and(|t| t.starts_with("sdpa:"))));
-        let plan = strassen::plan::DevicePrepPlan::prepare(
-            &tape,
-            &strassen::plan::OfflineUnknownResolver,
-            1,
-        );
-        assert!(plan.activation_peak_bytes > 0);
-        let plugin_tape = ModelPlugin::build_dry_run_tape(
-            &PH3ImagePlugin::new(),
-            strassen::SmArch::Sm89,
-            1,
-            0,
-            &DenoiseGeometry::image_1024(),
-            &WeightSlots::new(),
-        )
-        .expect("PH3ImagePlugin::build_dry_run_tape");
-        assert!(plugin_tape.ops.len() > 10);
-        assert!(
-            strassen::plan::DevicePrepPlan::prepare(
-                &plugin_tape,
-                &strassen::plan::OfflineUnknownResolver,
-                1,
-            )
-            .activation_peak_bytes
-                > 0
-        );
         let k_gen = build_ph3_image_graph_key(2048, 2048, 128, 0, false, 1, 0);
         let k_up = build_ph3_image_graph_key(2048, 2048, 128, 0, true, 1, 0);
         assert_ne!(k_gen, k_up);

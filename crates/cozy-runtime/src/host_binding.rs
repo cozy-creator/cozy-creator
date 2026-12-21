@@ -216,8 +216,6 @@ pub struct RunPolicies {
     pub profile: InferenceProfile,
     pub attention_backend: Option<AttentionBackend>,
     pub quant_policy: QuantPolicy,
-    pub step_verification_mode: strassen::plan::StepVerificationMode,
-    pub planned_sdpa: Option<Arc<strassen::plan::PlannedSdpaBindings>>,
 }
 
 /// Device & budget context passed into warm session loading.

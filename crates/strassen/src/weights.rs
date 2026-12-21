@@ -6829,8 +6829,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::raw_graph::BlockGraphSpec;
-    use crate::models::{BlockGroupSpec, DenoiseGeometry, ExpectedTensor};
+    use crate::models::{BlockGroupSpec, ExpectedTensor};
 
     struct TestDitArch {
         blocks: usize,
@@ -6899,21 +6898,6 @@ mod tests {
                 });
             }
             groups
-        }
-
-        fn block_graph_spec(
-            &self,
-            block_index: usize,
-            _geom: &DenoiseGeometry,
-            _lane: QuantLane,
-        ) -> BlockGraphSpec {
-            BlockGraphSpec {
-                block_index,
-                name: format!("block_{block_index}"),
-                region_bytes: 0,
-                estimated_ms: 1.0,
-                ops: Vec::new(),
-            }
         }
     }
 
