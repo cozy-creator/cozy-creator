@@ -61,6 +61,12 @@ pub struct EvalProtocol {
     pub seed: u64,
     pub timestamp_utc: String,
     pub same_pod: bool,
+    /// Equal, concrete producer identities are required for paired qualification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_machine: Option<String>,
+    /// Digest of the selected suite items, effective seeds and baseline media bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_source: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub vlm_judge: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -99,7 +105,9 @@ impl EvalProtocol {
             execution_lane: "default".to_owned(),
             seed,
             timestamp_utc: Timestamp::now().to_string(),
-            same_pod: true,
+            same_pod: false,
+            baseline_machine: None,
+            paired_source: None,
             vlm_judge: "disabled".to_owned(),
             vlm_preset: String::new(),
             face_id_backend: "disabled".to_owned(),
@@ -109,11 +117,45 @@ impl EvalProtocol {
         }
     }
 
+    /// Stamp the two explicit render locations. A routing selector is not a machine.
+    pub fn declare_pair(&mut self, candidate: String, baseline: String) -> Result<()> {
+        validate_lane_for_changes(self.eval_lane, &self.changes)?;
+        if !concrete_machine(&candidate) || !concrete_machine(&baseline) {
+            return Err(EvalError::Config(
+                "paired-parity requires explicit --machine and --baseline-machine render identities".into(),
+            ));
+        }
+        self.same_pod = baseline == candidate;
+        self.machine = candidate;
+        self.baseline_machine = Some(baseline);
+        Ok(())
+    }
+
+    fn has_paired_provenance(&self) -> bool {
+        self.same_pod
+            && concrete_machine(&self.machine)
+            && self.baseline_machine.as_ref() == Some(&self.machine)
+            && self.paired_source.as_ref().is_some_and(|h| !h.is_empty())
+            && validate_lane_for_changes(self.eval_lane, &self.changes).is_ok()
+    }
+
     /// Compute a deterministic RFC 8785 canonical JSON SHA-256 digest (`sha256:<hex>`).
     pub fn canonical_digest(&self) -> Result<String> {
         let canonical = serde_json_canonicalizer::to_vec(self)?;
-        Ok(format!("sha256:{}", hex::encode(Sha256::digest(&canonical))))
+        Ok(format!(
+            "sha256:{}",
+            hex::encode(Sha256::digest(&canonical))
+        ))
     }
+}
+
+fn concrete_machine(id: &str) -> bool {
+    id == id.trim()
+        && !matches!(
+            id.to_ascii_lowercase().as_str(),
+            "" | "any" | "unknown" | "new"
+        )
+        && !id.starts_with("new:")
 }
 
 /// Enforce the core trajectory-validity invariant: `EvalLane::PairedParity` is ONLY valid when
@@ -123,6 +165,11 @@ impl EvalProtocol {
 /// fine-tunes, or new weights returns [`EvalError::LaneViolation`].
 pub fn validate_lane_for_changes(lane: EvalLane, changes: &[ChangeKind]) -> Result<()> {
     if lane == EvalLane::PairedParity {
+        if changes.is_empty() {
+            return Err(EvalError::Config(
+                "paired-parity requires the actual --change (only post-latent is eligible)".into(),
+            ));
+        }
         let perturbing: Vec<ChangeKind> = changes
             .iter()
             .copied()
@@ -364,6 +411,9 @@ pub struct TrackAggregate {
     pub dinov2_subject_consistency: Option<MetricStats>,
     pub ssim_luma: Option<MetricStats>,
     pub psnr_db: Option<MetricStats>,
+    /// Native resolution, over every decoded frame. Other PSNR values are diagnostic only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_native_psnr_db: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub motion_energy: Option<MetricStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -692,6 +742,11 @@ fn aggregate_slice(track: EvalTrack, slice: &[&ItemEvalScore]) -> TrackAggregate
                     .collect::<Vec<_>>(),
             )
         },
+        paired_native_psnr_db: MetricStats::from_values(
+            &ok_items.iter().filter(|r| r.paired_parity.is_some())
+                .filter_map(|r| r.extra_metrics.get("paired_native_psnr_db").copied())
+                .collect::<Vec<_>>(),
+        ),
         psnr_db: if has_paired_parity {
             MetricStats::from_values(
                 &ok_items
@@ -1017,9 +1072,9 @@ pub fn evaluate_gate(
     let mut any_fail = false;
     let mut any_indeterminate = false;
 
-    if !protocol.same_pod && protocol.eval_lane == EvalLane::PairedParity {
+    if protocol.eval_lane == EvalLane::PairedParity && !protocol.has_paired_provenance() {
         any_indeterminate = true;
-        reasons.push("cross-pod paired parity comparison cannot pass".to_owned());
+        reasons.push("paired parity requires matching machines and baseline provenance".to_owned());
     }
 
     for (model, agg) in aggregates {
@@ -1132,18 +1187,21 @@ pub fn evaluate_gate(
 
         if protocol.eval_lane == EvalLane::PairedParity {
             for t in agg.tracks.values() {
-                if t.ok > 0 && t.psnr_db.is_none() {
+                if t.paired_native_psnr_db
+                    .as_ref()
+                    .is_none_or(|s| s.count != t.total || !s.mean.is_finite())
+                {
                     any_fail = true;
                     reasons.push(format!(
-                        "{model}/{}: paired-parity lane missing baseline output PSNR comparison",
+                        "{model}/{}: incomplete full-resolution baseline output PSNR coverage",
                         t.track
                     ));
-                } else if let Some(ref psnr) = t.psnr_db
+                } else if let Some(ref psnr) = t.paired_native_psnr_db
                     && psnr.mean < thresholds.min_paired_psnr_db
                 {
                     any_fail = true;
                     reasons.push(format!(
-                        "{model}/{}: paired PSNR {:.2} dB < min {:.2} dB",
+                        "{model}/{}: full-resolution paired PSNR {:.2} dB < min {:.2} dB",
                         t.track, psnr.mean, thresholds.min_paired_psnr_db
                     ));
                 }
@@ -1301,7 +1359,12 @@ pub struct ComparisonReport {
     pub candidate_suite: String,
     pub baseline_git_sha: String,
     pub candidate_git_sha: String,
+    /// Qualification requires both a relative pass and an absolute candidate pass.
     pub verdict: Verdict,
+    #[serde(default)]
+    pub candidate_verdict: Option<Verdict>,
+    #[serde(default)]
+    pub relative_verdict: Option<Verdict>,
     pub models: Vec<ModelComparison>,
     pub regressions: Vec<String>,
     pub improvements: Vec<String>,
@@ -1411,6 +1474,18 @@ pub fn compare_reports(
         ));
     }
 
+    if candidate.protocol.eval_lane == EvalLane::PairedParity {
+        let (a, b) = (&baseline.protocol, &candidate.protocol);
+        if !a.has_paired_provenance()
+            || !b.has_paired_provenance()
+            || a.paired_source != b.paired_source
+            || a.machine != b.machine
+            || a.seed != b.seed
+        {
+            warnings.push("paired source, machine or seed missing or mismatched".to_owned());
+        }
+    }
+
     let common_models: Vec<String> = baseline
         .aggregates
         .keys()
@@ -1426,6 +1501,8 @@ pub fn compare_reports(
             baseline_git_sha: baseline.protocol.git_sha.clone(),
             candidate_git_sha: candidate.protocol.git_sha.clone(),
             verdict: Verdict::Indeterminate,
+            relative_verdict: Some(Verdict::Indeterminate),
+            candidate_verdict: Some(candidate.gate.verdict),
             models: Vec::new(),
             regressions: Vec::new(),
             improvements: Vec::new(),
@@ -1741,7 +1818,7 @@ pub fn compare_reports(
         });
     }
 
-    let verdict = if !all_regressions.is_empty() {
+    let relative = if !all_regressions.is_empty() {
         Verdict::Fail
     } else if !warnings.is_empty() {
         Verdict::Indeterminate
@@ -1749,12 +1826,25 @@ pub fn compare_reports(
         Verdict::Pass
     };
 
+    if candidate.gate.verdict != Verdict::Pass {
+        warnings.push(format!(
+            "absolute candidate gate {:?} ({})",
+            candidate.gate.verdict,
+            candidate.gate.reasons.join(", ")
+        ));
+    }
     Ok(ComparisonReport {
         baseline_suite: baseline.protocol.suite_name.clone(),
         candidate_suite: candidate.protocol.suite_name.clone(),
         baseline_git_sha: baseline.protocol.git_sha.clone(),
         candidate_git_sha: candidate.protocol.git_sha.clone(),
-        verdict,
+        verdict: match (relative, candidate.gate.verdict) {
+            (Verdict::Fail, _) => Verdict::Fail,
+            (_, Verdict::Pass) => relative,
+            (_, absolute) => absolute,
+        },
+        relative_verdict: Some(relative),
+        candidate_verdict: Some(candidate.gate.verdict),
         models: model_rows,
         regressions: all_regressions,
         improvements: all_improvements,

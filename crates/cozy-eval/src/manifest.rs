@@ -229,7 +229,19 @@ impl FromStr for EvalLane {
 }
 
 /// Nature of the change being evaluated, used to enforce valid [`EvalLane`] selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    clap::ValueEnum,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum ChangeKind {
     /// Strictly post-latent change (VAE decode dtype, tiling, output resize, color conversion).

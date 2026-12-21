@@ -1190,6 +1190,129 @@ pub fn probe_video_file(path: &Path, timeout_secs: u64) -> Result<Option<VideoPr
     }))
 }
 
+/// Minimum full-resolution RGB PSNR over every frame, separate from keyframe diagnostics.
+/// Verify stream metadata and decoded timestamps before FFmpeg can synchronize or pad a pair.
+pub fn paired_video_psnr(reference: &Path, candidate: &Path, cfg: &VideoEvalConfig) -> Result<f64> {
+    let input = |path: &Path| -> [OsString; 6] {
+        [
+            "-protocol_whitelist".into(),
+            "file".into(),
+            "-format_whitelist".into(),
+            ALLOWED_FFMPEG_FORMATS.into(),
+            "-i".into(),
+            safe_ffmpeg_input_path(path),
+        ]
+    };
+    let run = |tool: &str, args: Vec<OsString>| -> Result<String> {
+        let timeout = Duration::from_secs(cfg.ffmpeg_timeout_secs.max(1));
+        match run_tool_bounded(tool, &args, timeout)? {
+            ToolRun::Completed(out)
+                if out.exit_code == Some(0)
+                    && !out.timed_out
+                    && out.stderr.trim().is_empty()
+                    && out.stdout.len() < MAX_SUBPROCESS_CAPTURE_BYTES =>
+            {
+                Ok(out.stdout)
+            }
+            _ => Err(EvalError::Metric(format!(
+                "incomplete paired video inspection by {tool}"
+            ))),
+        }
+    };
+    #[derive(Deserialize, PartialEq)]
+    struct Stream {
+        time_base: String,
+        start_pts: i64,
+        duration_ts: u64,
+        nb_frames: String,
+        width: u32,
+        height: u32,
+    }
+    #[derive(Deserialize, PartialEq)]
+    struct Frame {
+        pts: i64,
+        duration: Option<u64>,
+        pkt_duration: Option<u64>,
+        width: u32,
+        height: u32,
+    }
+    #[derive(Deserialize, PartialEq)]
+    struct Timeline {
+        streams: [Stream; 1],
+        frames: Vec<Frame>,
+    }
+    let probe = |path: &Path| -> Result<Timeline> {
+        let mut args = vec![
+            "-v".into(), "error".into(), "-select_streams".into(), "v:0".into(),
+            "-show_entries".into(),
+            "stream=time_base,start_pts,duration_ts,nb_frames,width,height:frame=pts,duration,pkt_duration,width,height".into(),
+            "-of".into(), "json".into(),
+        ];
+        args.extend(input(path));
+        let raw = run("ffprobe", args)?;
+        let timeline: Timeline = serde_json::from_str(&raw).map_err(|e| {
+            EvalError::Metric(format!(
+                "missing paired video timeline for {} ({e})",
+                path.display()
+            ))
+        })?;
+        let s = &timeline.streams[0];
+        if timeline.frames.is_empty()
+            || s.duration_ts == 0
+            || s.width == 0
+            || s.height == 0
+            || s.nb_frames.parse().ok() != Some(timeline.frames.len())
+            || timeline.frames.windows(2).any(|p| p[0].pts >= p[1].pts)
+            || timeline.frames.iter().any(|f| {
+                f.duration.or(f.pkt_duration).unwrap_or(0) == 0
+                    || (f.width, f.height) != (s.width, s.height)
+            })
+        {
+            return Err(EvalError::Metric(
+                "incomplete paired video timeline or geometry".into(),
+            ));
+        }
+        Ok(timeline)
+    };
+    let timeline = probe(reference)?;
+    if timeline != probe(candidate)? {
+        return Err(EvalError::Metric(
+            "paired video timeline or geometry mismatch".into(),
+        ));
+    }
+    let mut args = vec!["-v".into(), "error".into(), "-xerror".into()];
+    for path in [reference, candidate] {
+        args.extend(input(path));
+    }
+    args.extend([
+        "-filter_complex_threads", "1", "-filter_complex",
+        "[0:v:0]format=gbrp[a];[1:v:0]format=gbrp[b];[a][b]psnr=stats_file=-:shortest=1:repeatlast=0",
+        "-an", "-f", "null", "-",
+    ].map(OsString::from));
+    let raw = run("ffmpeg", args)?;
+    let mut lines = raw.lines();
+    let mut worst = 99.0_f64;
+    for n in 1..=timeline.frames.len() {
+        let mut fields = lines.next().unwrap_or_default().split_ascii_whitespace();
+        let index = fields
+            .next()
+            .and_then(|s| s.strip_prefix("n:")?.parse::<usize>().ok());
+        let value = fields.find_map(|s| s.strip_prefix("psnr_avg:")?.parse::<f64>().ok());
+        match (index, value) {
+            (Some(i), Some(psnr)) if i == n && psnr >= 0.0 => worst = worst.min(psnr),
+            _ => {
+                return Err(EvalError::Metric(format!(
+                    "missing or invalid paired frame {n}"
+                )));
+            }
+        }
+    }
+    if lines.next().is_some() {
+        return Err(EvalError::Metric("unexpected extra paired frames".into()));
+    }
+    Ok(worst)
+}
+
 /// Extract bounded, evenly spaced RGB keyframes (explicitly including frame `0` and the last /
 /// near-end frame) + optional PCM audio (preserving mono or stereo channels) from `path`.
 ///
