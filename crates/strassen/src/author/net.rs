@@ -29,6 +29,9 @@ use crate::exec::kernels::PlanError;
 use crate::raw_weights::quant_lane_from_tensor;
 use crate::kernels::QuantLane;
 
+#[cfg(test)]
+mod f32_tests;
+
 /// Typed authoring, recording, validation, planning, and execution error surface for thin models.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthorError {
@@ -2067,16 +2070,40 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
-    /// Strict-FP32 row-wise L2 normalization along the last dimension (`x / max(||x||_2, eps)`).
+    fn check_dense_f32(op: &str, operand: &str, desc: &TensorDesc) -> AuthorResult<()> {
+        if desc.dtype != DType::F32 || desc.layout == Layout::Strided || desc.shape.contains(&0) {
+            return Err(AuthorError::InvalidShape {
+                op: op.to_owned(),
+                detail: format!(
+                    "{operand} requires dense, nonempty F32 data, got {:?} ({} {:?})",
+                    desc.shape, desc.dtype, desc.layout
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    // The row kernels launch one block per row and use signed 32-bit column
+    // indices. Scaled softmax also computes B * H * R in a signed int.
+    fn check_f32_rows(op: &str, desc: &TensorDesc) -> AuthorResult<()> {
+        Self::check_dense_f32(op, "input", desc)?;
+        let rows = desc.leading_rows()?;
+        if desc.shape.last().is_none_or(|&cols| i32::try_from(cols).is_err())
+            || i32::try_from(rows).is_err()
+        {
+            return Err(AuthorError::InvalidShape {
+                op: op.to_owned(),
+                detail: format!("expected rows and columns in 1..=i32::MAX, got {:?}", desc.shape),
+            });
+        }
+        Ok(())
+    }
+
+    /// Normalize dense F32 rows along the last dimension (`x / max(||x||_2, eps)`).
     pub fn l2_normalize_rows(&self, x: Value<'p>, eps: f32) -> AuthorResult<Value<'p>> {
         let x_desc = self.desc(x)?;
         let op_name = self.anon_op_name("l2_norm");
-        if x_desc.shape.is_empty() {
-            return Err(AuthorError::InvalidShape {
-                op: op_name,
-                detail: "l2_normalize_rows requires rank >= 1".to_owned(),
-            });
-        }
+        Self::check_f32_rows(&op_name, &x_desc)?;
         let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
         let outs = self.sink.push_op(
             op_name.clone(),
@@ -2092,11 +2119,14 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
-    /// Batched strict-FP32 matrix multiply `a[..., M, K] @ b[..., N, K]^T -> [..., M, N]`.
+    /// Dense F32 matrix multiply `a[..., M, K] @ b[..., N, K]^T -> [..., M, N]`
+    /// with matching batch dimensions.
     pub fn bmm_nt(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
         let a_desc = self.desc(a)?;
         let b_desc = self.desc(b)?;
         let op_name = self.anon_op_name("bmm_nt");
+        Self::check_dense_f32(&op_name, "left operand", &a_desc)?;
+        Self::check_dense_f32(&op_name, "right operand", &b_desc)?;
         let rank = a_desc.shape.len();
         if rank < 2
             || b_desc.shape.len() != rank
@@ -2124,7 +2154,8 @@ impl<'p> Net<'p> {
         Ok(self.wrap_val(outs[0]))
     }
 
-    /// Strict-FP32 per-head temperature scaling + row-wise softmax over `[B, H, R, C]`.
+    /// Dense F32 per-head temperature scaling and softmax over `[B, H, R, C]`.
+    /// Optional scales must supply one F32 per head, shaped `[H, 1, 1]` when known.
     pub fn scale_softmax_rows(
         &self,
         x: Value<'p>,
@@ -2135,15 +2166,32 @@ impl<'p> Net<'p> {
             Some(k) => self.scoped_op_name(k),
             None => self.anon_op_name("softmax"),
         };
-        if x_desc.shape.len() != 4 {
+        if x_desc.shape.len() != 4 || !matches!(x_desc.layout, Layout::Contiguous | Layout::Bhsd) {
             return Err(AuthorError::InvalidShape {
                 op: op_name,
-                detail: format!("scale_softmax_rows expects 4D [B, H, R, C], got {:?}", x_desc.shape),
+                detail: format!(
+                    "scale_softmax_rows expects [B, H, R, C], got {:?} ({:?})",
+                    x_desc.shape, x_desc.layout
+                ),
             });
         }
+        Self::check_f32_rows(&op_name, &x_desc)?;
         let num_heads = x_desc.shape[1];
         let scales = match scales_key {
-            Some(k) => Some(self.resolve_weight_checked(k, Some(&[num_heads, 1, 1]))?),
+            Some(k) => {
+                let weight = self.resolve_weight_checked(k, Some(&[num_heads, 1, 1]))?;
+                let expected_bytes = TensorDesc::contiguous([num_heads], DType::F32).byte_len()?;
+                if weight.encoding != WeightEncoding::F32 || weight.bytes != expected_bytes {
+                    return Err(AuthorError::InvalidOp {
+                        op: op_name,
+                        detail: format!(
+                            "scale {}:{} requires {num_heads} F32 values ({expected_bytes} bytes), got {} ({} bytes)",
+                            weight.slot, weight.key, weight.encoding, weight.bytes
+                        ),
+                    });
+                }
+                Some(weight)
+            }
             None => None,
         };
         let prec = self.precision.unwrap_or_else(|| match &scales {
