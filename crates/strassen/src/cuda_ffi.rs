@@ -6927,6 +6927,7 @@ impl StrassenKernelOps {
         workspace: Option<&DeviceBuf>,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_f16", batch, heads, seq_q, seq_k, head_dim)?;
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_f16".into())
         })?;
@@ -7011,6 +7012,7 @@ impl StrassenKernelOps {
         v_seq_stride: i64,
         o_seq_stride: i64,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_prepare", batch, heads, seq_q, seq_k, head_dim)?;
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Unsupported(
                 "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
@@ -7067,6 +7069,7 @@ impl StrassenKernelOps {
         workspace: Option<&DeviceBuf>,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("cudnn_sdpa_causal_bf16", batch, heads, seq_q, seq_k, head_dim)?;
         if let Some(cudnn) = self.sidecar.cudnn()
             && let Some(func) = cudnn.sdpa_causal_bf16
         {
@@ -7804,6 +7807,7 @@ impl StrassenKernelOps {
         scale: f32,
         stream: StreamHandle,
     ) -> Result<()> {
+        validate_causal_sdpa_dims("flash_attention_d128_causal", batch, heads, seq_q, seq_k, head_dim)?;
         let func = self.ew().flash_sdpa_d128_causal.ok_or_else(|| {
             Error::Unsupported(
                 "loaded sidecar does not export flash_attention_d128_causal; rebuild sidecar".into(),
@@ -7837,6 +7841,18 @@ impl StrassenKernelOps {
         check_cu("flash_attention_d128_causal", rc)?;
         crate::v1::telemetry::inc_attn_fa2_causal_d128();
         Ok(())
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn raw_flash_sdpa_d128_causal_rc(
+        &self, q: CuDevicePtr, k: CuDevicePtr, v: CuDevicePtr, out: CuDevicePtr,
+        batch: i32, heads: i32, seq_q: i32, seq_k: i32, head_dim: i32,
+        qs: i64, ks: i64, vs: i64, os: i64, scale: f32, stream: StreamHandle,
+    ) -> Result<CuResult> {
+        let func = self.ew().flash_sdpa_d128_causal.ok_or_else(|| Error::Unsupported("sidecar lacks flash_attention_d128_causal".into()))?;
+        // SAFETY: Caller supplies valid device buffers for direct sidecar launch-guard verification.
+        Ok(unsafe { func(q as *const c_void, k as *const c_void, v as *const c_void, out as *mut c_void, batch, heads, seq_q, seq_k, head_dim, qs, ks, vs, os, scale, stream.raw()) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -18373,6 +18389,18 @@ pub struct GgmlRopeLaunch {
     pub inplace: bool,
 }
 
+/// Validate bottom-right causal SDPA sequence geometry (`seq_q <= seq_k`) and positive dims
+/// so neither cuDNN causal SDPA nor `flash_attention_d128_causal` can silently write zero rows.
+fn validate_causal_sdpa_dims(op: &'static str, batch: i32, heads: i32, seq_q: i32, seq_k: i32, head_dim: i32) -> Result<()> {
+    if batch <= 0 || heads <= 0 || seq_q <= 0 || seq_k <= 0 || head_dim <= 0 {
+        return Err(Error::Config(format!("{op} requires positive dims (got B={batch}, H={heads}, S_q={seq_q}, S_k={seq_k}, D={head_dim})")));
+    }
+    if seq_q > seq_k {
+        return Err(Error::Unsupported(format!("{op} requires seq_q <= seq_k for bottom-right causal mask (got S_q={seq_q}, S_k={seq_k})")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod perf_fuse_ffi_tests {
     use super::*;
@@ -18592,6 +18620,17 @@ mod perf_fuse_ffi_tests {
             let err = classify_cudnn_try_outcome("strassen_cudnn_sdpa_bf16_ex", CudnnLaunchResult::Status(rc))
                 .expect_err("non-801 CUDA error must return Err, never Ok(false)");
             assert!(err.to_string().contains(sym), "expected {sym} for CUresult {rc}, got: {err}");
+        }
+    }
+
+    #[test]
+    fn causal_sdpa_dims_validation_refuses_sq_gt_sk_and_non_positive_dims() {
+        assert!(validate_causal_sdpa_dims("flash_attention_d128_causal", 1, 4, 64, 64, 128).is_ok());
+        assert!(validate_causal_sdpa_dims("flash_attention_d128_causal", 2, 4, 37, 113, 128).is_ok());
+        assert!(matches!(validate_causal_sdpa_dims("flash_attention_d128_causal", 1, 4, 65, 64, 128), Err(Error::Unsupported(_))));
+        assert!(matches!(validate_causal_sdpa_dims("cudnn_sdpa_causal_bf16", 1, 4, 16, 8, 128), Err(Error::Unsupported(_))));
+        for (b, h, sq, sk, d) in [(0, 4, 8, 8, 128), (1, 0, 8, 8, 128), (1, 4, 0, 8, 128), (1, 4, 8, 0, 128), (1, 4, 8, 8, 0)] {
+            assert!(matches!(validate_causal_sdpa_dims("flash_attention_d128_causal", b, h, sq, sk, d), Err(Error::Config(_))));
         }
     }
 }

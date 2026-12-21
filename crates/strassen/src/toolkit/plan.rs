@@ -699,6 +699,12 @@ pub fn select_cuda_sdpa_kernel(
     if desc.b <= 0 || desc.sq <= 0 || desc.sk <= 0 || desc.hq <= 0 || desc.hkv <= 0 || desc.d <= 0 || desc.hq % desc.hkv != 0 {
         return Err("invalid SDPA dims".into());
     }
+    if desc.causal && desc.sq > desc.sk {
+        return Err(format!(
+            "CUDA bottom-right causal SDPA requires seq_q <= seq_k (got seq_q={}, seq_k={})",
+            desc.sq, desc.sk
+        ));
+    }
     if !matches!(desc.dtype, DType::Bf16 | DType::Fp16) {
         return Err(format!("CUDA SDPA requires bf16 or fp16, got `{}`", desc.dtype));
     }
@@ -752,9 +758,6 @@ pub fn select_cuda_sdpa_kernel(
 
     // Row 1: additive row_bias strictly requires cuDNN 9 Composite Flash SDPA (no native fallback).
     if desc.has_bias {
-        if desc.causal && desc.sq > desc.sk {
-            return Err("CUDA causal SDPA with row_bias requires seq_q <= seq_k".into());
-        }
         if !caps.cudnn_sdpa {
             return Err("CUDA SDPA with row_bias requires cuDNN 9 Composite Flash SDPA (cuDNN unavailable)".into());
         }
@@ -2755,10 +2758,23 @@ mod tests {
             ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=64,causal=1,dtype=bf16,backend=auto", Some("cudnn_sdpa_causal"), Ok(None)),
             ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=128,causal=0,dtype=bf16,backend=cudnn", Some("cudnn_sdpa"), Err("cuda OOM".into())),
             ("sdpa:b=1,sq=64,sk=64,hq=8,hkv=8,d=640,causal=0,dtype=bf16,backend=auto", None, Ok(None)),
+            ("sdpa:b=1,sq=65,sk=64,hq=8,hkv=8,d=128,causal=1,dtype=bf16,backend=auto", None, Ok(Some(0))),
+            ("sdpa:b=1,sq=65,sk=64,hq=8,hkv=8,d=128,causal=1,dtype=bf16,backend=flash-attention", None, Ok(Some(0))),
         ] {
-            let (out, _) = run_sdpa(tag, DType::Bf16, caps_sm120, res);
+            let (out, called) = run_sdpa(tag, DType::Bf16, caps_sm120, res);
             assert!(matches!(out, WorkspaceResolutionDetail::Unknown { ref kernel, workspace_bytes: None, .. } if kernel.as_deref() == exp_k), "tag={tag} out={out:?}");
+            if exp_k.is_none() {
+                assert_eq!(called, 0, "refused selector tag={tag} must not query cuDNN");
+            }
         }
+        let (fp16_sq_gt_sk, fp16_called) = run_sdpa(
+            "sdpa:b=1,sq=65,sk=64,hq=8,hkv=8,d=128,causal=1,dtype=fp16,backend=auto",
+            DType::Fp16,
+            caps_sm120,
+            Ok(Some(0)),
+        );
+        assert!(matches!(fp16_sq_gt_sk, WorkspaceResolutionDetail::Unknown { kernel: None, workspace_bytes: None, .. }));
+        assert_eq!(fp16_called, 0);
 
         // DevicePrepPlan records chosen kernels in `planned_kernel_counts` & `resolved_vendor_ops`.
         struct MockCudaResolver(CudaSdpaCaps);
