@@ -7633,6 +7633,9 @@ fn measured<S: Serialize, M: Serialize>(plan: &Plan, reply: &Frame, software: S,
     if let Some(mismatches) = reply.metrics.as_ref().and_then(|m| m.plan_verification_mismatches) {
         out["plan_verification_mismatches"] = serde_json::json!(mismatches);
     }
+    if let Some(checked_steps) = reply.metrics.as_ref().and_then(|m| m.plan_verification_checked_steps) {
+        out["plan_verification_checked_steps"] = serde_json::json!(checked_steps);
+    }
     out
 }
 

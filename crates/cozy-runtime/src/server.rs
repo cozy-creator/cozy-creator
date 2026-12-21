@@ -6766,6 +6766,7 @@ impl ExecutorSession {
             strassen::plan::StepVerificationMode::ObserveOnly
         };
         let plan_mismatches_before = strassen::plan::step_verifier_mismatch_count();
+        let plan_checked_before = strassen::plan::step_verifier_checked_steps_count();
         let mut result: io::Result<Frame> = (|| {
         // Never check out `llm_client_cache` across the whole `on_invoke`: non-LLM models
         // (`Sdxl`, `BiRefNet`, `RelayVsr`, `UpscaleDat2`) never touch it, and LLM-backed families
@@ -7025,11 +7026,12 @@ impl ExecutorSession {
         })();
         let plan_verification_mismatches = strassen::plan::step_verifier_mismatch_count()
             .saturating_sub(plan_mismatches_before);
+        let plan_verification_checked_steps = strassen::plan::step_verifier_checked_steps_count()
+            .saturating_sub(plan_checked_before);
         if let Ok(ref mut frame) = result {
-            frame
-                .metrics
-                .get_or_insert_with(Metrics::default)
-                .plan_verification_mismatches = Some(plan_verification_mismatches);
+            let metrics = frame.metrics.get_or_insert_with(Metrics::default);
+            metrics.plan_verification_mismatches = Some(plan_verification_mismatches);
+            metrics.plan_verification_checked_steps = Some(plan_verification_checked_steps);
         }
         if let Ok(ref mut frame) = result
             && let Some(reason) = frame_cuda_poisoned_reason(frame)

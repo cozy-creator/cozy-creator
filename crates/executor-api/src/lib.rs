@@ -1203,6 +1203,8 @@ pub struct Metrics {
     pub shape_cell: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_verification_mismatches: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_verification_checked_steps: Option<u64>,
 }
 
 /// A load reply's `facts`: its timings and the device and host memory after it.

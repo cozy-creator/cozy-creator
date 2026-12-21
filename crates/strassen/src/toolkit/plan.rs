@@ -1177,12 +1177,16 @@ impl FusionRule {
     }
 }
 
-/// Enforcement policy for live [`StepVerifier`] checks (`cr-415` N2).
+/// Enforcement policy for live [`StepVerifier`] checks (`cr-415` N2 / B4).
 ///
-/// Normal production user runs default to [`Self::ObserveOnly`] so benign plan drift logs
-/// structured telemetry, increments [`step_verifier_mismatch_count`], and records the mismatch
-/// on [`StepVerificationReport`] instead of aborting a runnable user render. Qualification runs,
-/// unit tests, `cozy-eval`, and GPU journeys use [`Self::Strict`] with zero relaxed tolerances.
+/// Exceeding any planned memory reservation (`TotalBytes`, `ScratchBytes`, or `PersistentBytes`)
+/// ALWAYS fails and stops the run in EVERY mode, including [`Self::ObserveOnly`].
+///
+/// In [`Self::ObserveOnly`] (the production default), ONLY op-marker drift that stays within
+/// the reserved memory budget is telemetry-only: it logs structured telemetry, increments
+/// [`step_verifier_mismatch_count`], and records the mismatch on [`StepVerificationReport`]
+/// without aborting the render. Qualification runs, unit tests, `cozy-eval`, and GPU journeys
+/// use [`Self::Strict`], which also fails on op-marker drift.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StepVerificationMode {
@@ -1192,11 +1196,18 @@ pub enum StepVerificationMode {
 }
 
 static STEP_VERIFIER_MISMATCHES: AtomicU64 = AtomicU64::new(0);
+static STEP_VERIFIER_CHECKED_STEPS: AtomicU64 = AtomicU64::new(0);
 
 /// Cumulative live [`StepVerifier`] mismatches observed in this process (`cr-415` N2).
 #[inline]
 pub fn step_verifier_mismatch_count() -> u64 {
     STEP_VERIFIER_MISMATCHES.load(Ordering::Relaxed)
+}
+
+/// Cumulative live [`StepVerifier`] step checks completed in this process (`cr-415` B4).
+#[inline]
+pub fn step_verifier_checked_steps_count() -> u64 {
+    STEP_VERIFIER_CHECKED_STEPS.load(Ordering::Relaxed)
 }
 
 /// Increment and return the cumulative live [`StepVerifier`] mismatch counter (used for both
@@ -1276,7 +1287,8 @@ impl StepVerificationReport {
     #[inline]
     pub fn is_clean(&self) -> bool { self.mismatch.is_none() }
 
-    /// True when [`StepVerificationMode::ObserveOnly`] recorded a non-fatal plan drift.
+    /// True when [`StepVerificationMode::ObserveOnly`] recorded non-fatal op-marker drift within
+    /// the reserved memory budget.
     #[inline]
     pub fn has_mismatch(&self) -> bool { self.mismatch.is_some() }
 }
@@ -1662,6 +1674,7 @@ impl StepVerifier {
         } else {
             None
         };
+        STEP_VERIFIER_CHECKED_STEPS.fetch_add(1, Ordering::Relaxed);
         if let Some(fail) = failure {
             let total_mismatches = STEP_VERIFIER_MISMATCHES.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
@@ -1683,6 +1696,12 @@ impl StepVerifier {
                 total_mismatches,
                 "StepVerifier observed plan drift"
             );
+            // Any memory reservation breach (`TotalBytes`, `ScratchBytes`, or `PersistentBytes`)
+            // stops the run in EVERY mode (`cr-415` B4). Only op-marker drift within the reserved
+            // budget (`limit_kind.is_none()`) is telemetry-only in `ObserveOnly`.
+            if fail.limit_kind.is_some() {
+                return Err(fail);
+            }
             return match self.mode {
                 StepVerificationMode::Strict => Err(fail),
                 StepVerificationMode::ObserveOnly => Ok(StepVerificationReport {
@@ -2206,8 +2225,15 @@ mod tests {
         assert_eq!(base_v.planned_step_persistent_delta_bytes(), 0);
         assert_eq!(base_v.planned_bytes(), plan.activation_peak_bytes);
 
-        // Unexpected in-step persistent delta fails Strict with PersistentBytes, even when total fits.
-        let before_count = step_verifier_mismatch_count();
+        // (d) Clean step verification increments `step_verifier_checked_steps_count()`.
+        let checked_before = step_verifier_checked_steps_count();
+        let mut clean = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        clean.record_op("rms_norm", 2 * MIB);
+        assert!(clean.finish_with_observed(plan.activation_peak_bytes, 0).expect("clean step passes").is_clean());
+        assert!(step_verifier_checked_steps_count() > checked_before);
+
+        // (b) Unexpected in-step persistent delta fails BOTH Strict AND ObserveOnly (`PersistentBytes`).
+        let (before_count, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
         let mut strict_pers = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
         strict_pers.record_op("rms_norm", 2 * MIB);
         strict_pers.observe_persistent_alloc(MIB, MIB);
@@ -2215,26 +2241,59 @@ mod tests {
         assert_eq!(err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
         assert_eq!((err.planned_persistent_bytes, err.observed_persistent_bytes), (0, MIB));
         assert!(err.to_string().contains("persistent_bytes_exceeded"));
-        assert!(step_verifier_mismatch_count() > before_count);
+        assert!(step_verifier_mismatch_count() > before_count && step_verifier_checked_steps_count() > checked_before);
 
-        // Default ObserveOnly records mismatch & increments mismatch counter without aborting the run!
-        let before_obs = step_verifier_mismatch_count();
+        let checked_before = step_verifier_checked_steps_count();
+        let mut obs_pers = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        obs_pers.record_op("rms_norm", 2 * MIB);
+        obs_pers.observe_persistent_alloc(MIB, MIB);
+        let err = obs_pers.finish_with_observed(MIB, MIB).expect_err("ObserveOnly must stop on persistent breach");
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::PersistentBytes));
+        assert!(err.to_string().contains("persistent_bytes_exceeded") && step_verifier_checked_steps_count() > checked_before);
+
+        // (a) Exceeding reserved total memory MUST stop in ObserveOnly (`TotalBytes`, B4).
+        let (before_total, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
+        let mut obs_total = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
+        obs_total.record_op("wrong_op", 2 * MIB);
+        let err = obs_total.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0)
+            .expect_err("ObserveOnly must stop when reserved total memory is exceeded");
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::TotalBytes));
+        assert!(err.to_string().contains("total_bytes_exceeded") && err.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
+        assert!(step_verifier_mismatch_count() > before_total && step_verifier_checked_steps_count() > checked_before);
+
+        // (b) Exceeding scratch ceiling within total budget MUST stop in ObserveOnly (`ScratchBytes`).
+        let mut scratch_tape = DryRunTape::new("policy-scratch-ceiling");
+        scratch_tape.record_op(TapeOp::new("rms_norm", vec![], vec![vec![1, 1024, 1024]], DType::Bf16));
+        scratch_tape.set_persistent_bytes(4 * MIB);
+        let scratch_plan = DevicePrepPlan::prepare(&scratch_tape, &MapWorkspaceResolver::new(), 1);
+        let checked_before = step_verifier_checked_steps_count();
+        let mut obs_scratch = StepVerifier::for_rank(&scratch_tape, &scratch_plan, 0).with_schedule_step(0);
+        obs_scratch.record_op("rms_norm", 2 * MIB);
+        let err = obs_scratch.finish_with_observed(scratch_plan.activation_peak_bytes + MIB, 0)
+            .expect_err("ObserveOnly must stop when scratch ceiling is exceeded");
+        assert_eq!(err.limit_kind, Some(VerificationLimitKind::ScratchBytes));
+        assert!(err.to_string().contains("scratch_bytes_exceeded") && step_verifier_checked_steps_count() > checked_before);
+
+        // (c) Op-marker drift WITHIN reserved budget is telemetry-only in ObserveOnly and fails in Strict.
+        let (before_obs, checked_before) = (step_verifier_mismatch_count(), step_verifier_checked_steps_count());
         let mut obs = StepVerifier::for_rank(&tape, &plan, 0).with_schedule_step(0);
         obs.record_op("wrong_op", 2 * MIB);
-        let report = obs
-            .finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0)
-            .expect("ObserveOnly mode must report drift without failing the step");
-        assert_eq!(report.mode, StepVerificationMode::ObserveOnly);
-        assert_eq!(report.schedule_step_index, 0);
+        let report = obs.finish_with_observed(plan.activation_peak_bytes, 0)
+            .expect("ObserveOnly must record op-marker drift within reserved memory");
+        assert_eq!((report.mode, report.schedule_step_index), (StepVerificationMode::ObserveOnly, 0));
         assert!(report.has_mismatch() && !report.is_clean());
         let fail = report.mismatch.as_ref().expect("recorded failure");
-        assert_eq!(fail.limit_kind, Some(VerificationLimitKind::TotalBytes));
+        assert_eq!(fail.limit_kind, None);
         assert!(fail.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
-        assert!(step_verifier_mismatch_count() > before_obs);
+        assert!(step_verifier_mismatch_count() > before_obs && step_verifier_checked_steps_count() > checked_before);
 
-        // Strict mode on the exact same drift MUST hard-fail.
+        let checked_before = step_verifier_checked_steps_count();
         let mut strict = StepVerifier::strict(&tape, &plan).with_schedule_step(0);
         strict.record_op("wrong_op", 2 * MIB);
-        assert!(strict.finish_with_observed(plan.activation_peak_bytes + 4 * MIB, 0).is_err());
+        let strict_err = strict.finish_with_observed(plan.activation_peak_bytes, 0)
+            .expect_err("Strict must hard-fail op-marker drift within budget");
+        assert_eq!(strict_err.limit_kind, None);
+        assert!(strict_err.op_mismatch.as_deref().is_some_and(|m| m.contains("wrong_op")));
+        assert!(step_verifier_checked_steps_count() > checked_before);
     }
 }
