@@ -706,7 +706,7 @@ impl LiveExecBackend {
         }
 
         let mut outputs = BTreeMap::new();
-        for &out_val in &graph.outputs {
+        for out_val in graph.unique_outputs() {
             let slice = plan
                 .arena
                 .value_slices
