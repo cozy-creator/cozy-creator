@@ -283,7 +283,6 @@ impl DeviceMemView for ArenaSliceMemView {
 /// Real Strassen execution backend bridging [`CompiledPlan`] to Strassen's [`Engine`] on CPU
 /// and (under `--features cuda`) live CUDA GPUs.
 pub struct LiveExecBackend {
-    engine: Arc<Engine>,
     config: LiveBackendConfig,
     stats: LiveBackendStats,
     host_weights: BTreeMap<(String, String), Vec<u8>>,
@@ -300,6 +299,9 @@ pub struct LiveExecBackend {
     pub inject_oom_once_at_node: Option<NodeId>,
     /// Optional one-shot unplanned-allocation injection (negative control).
     pub inject_unplanned_alloc_at_node: Option<NodeId>,
+    // Fields drop in declaration order. DeviceBuf records its final event on an engine
+    // stream, so release all CUDA state before dropping the last owner of those streams.
+    engine: Arc<Engine>,
 }
 
 impl LiveExecBackend {
