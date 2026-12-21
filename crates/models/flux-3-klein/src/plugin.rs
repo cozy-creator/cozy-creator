@@ -771,6 +771,7 @@ impl Flux3KleinPlugin {
     }
 
     fn execute_normalized(&self, ctx: &mut RunCtx<'_>, req: NormalizedFlux3Request) -> Result<ModelOutput> {
+        strassen_model::require_exact_dense_policies(ctx, FLUX3_KLEIN_SPEC.id)?;
         let ctx_loras = Arc::clone(ctx.loras());
         let (dit_cfg, act_dtype, vae, vae_engine, model_fp, lora_epoch) = {
             let weights = ctx.weights().clone();
@@ -1297,5 +1298,25 @@ mod normalize_and_noise_tests {
         let g1 = prep.geometry.as_ref().unwrap();
         assert!(g1.width > g1.height);
         assert_eq!(g1.reference_tokens, (g1.width / FLUX3_PATCH_PX) * (g1.height / FLUX3_PATCH_PX));
+    }
+
+    #[test]
+    fn fast_profile_is_refused_before_any_stage() {
+        use strassen_model::ErasedModelPlugin;
+
+        let mut harness = strassen_model::LocalRunHarness::new()
+            .with_engine(Engine::cpu(strassen::SmArch::Sm120));
+        harness.profile = strassen::adapter::InferenceProfile::Fast;
+        let err = {
+            let mut ctx = harness.ctx().unwrap();
+            Flux3KleinPlugin::new()
+                .run_wire(&mut ctx, "generate", json!({"prompt": "a red apple", "seed": 1}))
+                .expect_err("FLUX.3 Klein cannot run 8-bit Fast attention")
+        };
+        assert!(
+            matches!(err, ModelError::Strassen(strassen::Error::Unsupported(ref m)) if m.contains("profile")),
+            "{err:?}"
+        );
+        assert!(harness.sink.stages.is_empty(), "{:?}", harness.sink.stages);
     }
 }

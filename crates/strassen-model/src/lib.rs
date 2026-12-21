@@ -21,6 +21,7 @@ pub mod media;
 pub mod oracle;
 pub mod output;
 pub mod plugin;
+pub mod policy;
 pub mod prepare;
 pub mod preview;
 pub mod session;
@@ -52,6 +53,7 @@ pub use crate::plugin::{
     CompanionSlotSpec, ErasedModelPlugin, ModelPlugin, ModelSession, PrepareMeta,
     PreparedDelegation, PreparedInvocation, StatelessSession, WarmSessionKeySpec,
 };
+pub use crate::policy::require_exact_dense_policies;
 pub use crate::prepare::{NormalizedModelPlugin, check_retired_fields, normalize_reference_maps};
 pub use crate::preview::{LatentRgbPreviewer, PreviewFrame};
 pub use crate::text_encoder::{

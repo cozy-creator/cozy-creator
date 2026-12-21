@@ -1155,6 +1155,7 @@ impl QwenImage2Plugin {
         ctx: &mut RunCtx<'_>,
         req: NormalizedQwenImage2Request,
     ) -> Result<ModelOutput> {
+        strassen_model::require_exact_dense_policies(ctx, QWEN_IMAGE_2_SPEC.id)?;
         let engine = Arc::clone(ctx.engine());
         let usable_vram_hint = ctx
             .weights()
@@ -2140,11 +2141,24 @@ mod plugin_tests {
         harness.sink.stages.clear();
         {
             let mut ctx = harness.ctx().unwrap();
-            let _ = plugin.execute_normalized(&mut ctx, req).unwrap();
+            let _ = plugin.execute_normalized(&mut ctx, req.clone()).unwrap();
         }
         assert_eq!(
             harness.sink.stages,
             vec!["encoding prompt", "denoising", "decoding"]
         );
+
+        // The warm session cannot run Fast's 8-bit attention on sm_120: refused before any stage.
+        harness.sink.stages.clear();
+        harness.profile = InferenceProfile::Fast;
+        let err = {
+            let mut ctx = harness.ctx().unwrap();
+            plugin.execute_normalized(&mut ctx, req).expect_err("Fast must be refused")
+        };
+        assert!(
+            matches!(err, ModelError::Strassen(Error::Unsupported(ref m)) if m.contains("profile")),
+            "{err:?}"
+        );
+        assert!(harness.sink.stages.is_empty(), "{:?}", harness.sink.stages);
     }
 }
