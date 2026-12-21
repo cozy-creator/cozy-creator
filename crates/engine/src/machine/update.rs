@@ -556,9 +556,17 @@ struct SidecarContext {
     allow_unpinned_kernels: bool,
 }
 
+struct UpdateState {
+    status: Option<Status>,
+    /// True once this service has proved readiness and settled any boot activation (`pending.json`).
+    /// Guarded by the same mutex as `status` so checking readiness in `request()` and flipping
+    /// readiness + draining `queued` in `commit_and_ready()` are strictly atomic (no lost wakeup).
+    ready: bool,
+}
+
 pub(crate) struct Updates {
     paths: Paths,
-    status: Mutex<Option<Status>>,
+    state: Mutex<UpdateState>,
     /// Updates submitted while another runs, in order (`queued.json`): each starts when the one
     /// before it ends, after the restart that one ends with too. None is ever refused for it.
     queued: Mutex<Vec<Queued>>,
@@ -608,11 +616,27 @@ impl Updates {
             stopped.enter("failed");
             write_json(&paths.update("status.json"), stopped)?;
         }
-        let queued = read_json(&paths.update("queued.json")).unwrap_or_default();
-        let ended = read_json(&paths.update("ended.json")).unwrap_or_default();
+        let mut queued: Vec<Queued> = read_json(&paths.update("queued.json")).unwrap_or_default();
+        let mut ended: Vec<Status> = read_json(&paths.update("ended.json")).unwrap_or_default();
+        // Migrate any stale terminal entries (e.g. canceled under an older binary) out of
+        // `queued.json` into `ended.json` so they remain queryable without blocking future updates.
+        if queued.iter().any(|q| q.status.terminal()) {
+            queued.retain(|q| {
+                if q.status.terminal() {
+                    ended.push(q.status.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            let over = ended.len().saturating_sub(16);
+            ended.drain(..over);
+            let _ = write_json(&paths.update("ended.json"), &ended);
+            let _ = write_json(&paths.update("queued.json"), &queued);
+        }
         Ok(Arc::new(Self {
             paths,
-            status: Mutex::new(status),
+            state: Mutex::new(UpdateState { status, ready: false }),
             queued: Mutex::new(queued),
             ended: Mutex::new(ended),
             engine,
@@ -752,7 +776,7 @@ impl Updates {
         let is_bad = |s: &Status| {
             s.operation == operation && matches!(s.state.as_str(), "rolled_back" | "failed")
         };
-        if self.status.lock().unwrap().as_ref().is_some_and(is_bad) {
+        if self.state.lock().unwrap().status.as_ref().is_some_and(is_bad) {
             return true;
         }
         self.ended.lock().unwrap().iter().any(is_bad)
@@ -803,7 +827,7 @@ impl Updates {
             manual_strassen: false,
             strassen: strassen_backups.clone(),
         };
-        let previous_status = self.status.lock().unwrap().take();
+        let previous_status = self.state.lock().unwrap().status.take();
         self.end(previous_status);
         self.record("pending.json", &pending)?;
         if let Err(error) = (|| -> io::Result<()> {
@@ -813,7 +837,7 @@ impl Updates {
             }
             super::binary::swap(launch, staged)?;
             self.record("status.json", &status)?;
-            *self.status.lock().unwrap() = Some(status);
+            self.state.lock().unwrap().status = Some(status);
             Ok(())
         })() {
             let _ = rollback_pending(&self.paths, &format!("rc boot binary swap failed: {error}"));
@@ -834,11 +858,37 @@ impl Updates {
     pub(crate) fn commit(&self) -> io::Result<()> {
         let result = self.commit_pending();
         if let Err(error) = &result {
-            if let Some(status) = self.status.lock().unwrap().as_mut().filter(|s| !s.terminal()) {
+            if let Some(status) = self
+                .state
+                .lock()
+                .unwrap()
+                .status
+                .as_mut()
+                .filter(|s| !s.terminal())
+            {
                 // This is a live diagnostic, not an invented durable failure. The service can
                 // remain healthy while observers learn why this activation cannot settle.
                 status.error = format!("update_commit_blocked: {error}");
             }
+        }
+        result
+    }
+
+    /// Commits any boot activation (`pending.json`), runs `on_committed` (e.g. reporting
+    /// readiness to the supervisor before a queued update can trigger another restart), then
+    /// atomically marks this service ready and starts the next queued update under the same
+    /// mutex so no concurrent `request()` can queue behind an already-finished readiness handoff.
+    pub(crate) fn commit_and_ready(
+        self: &Arc<Self>,
+        on_committed: impl FnOnce(),
+        exit: fn(i32),
+    ) -> io::Result<()> {
+        let result = self.commit();
+        on_committed();
+        let mut state = self.state.lock().unwrap();
+        if result.is_ok() || state.status.as_ref().is_some_and(|s| s.state == "succeeded") {
+            state.ready = true;
+            self.next_locked(&mut state, exit);
         }
         result
     }
@@ -892,20 +942,37 @@ impl Updates {
     fn commit_status(&self, status: Status) -> io::Result<()> {
         // Keep the next request out until cleanup finishes; otherwise its new pending record
         // could be removed by this previous operation's cleanup.
-        let mut current = self.status.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         self.record("status.json", &status)?;
-        *current = Some(status);
-        remove_pending(&self.paths)
+        state.status = Some(status);
+        let removed = remove_pending(&self.paths);
+        drop(state);
+        crate::activity::status_changed();
+        removed
     }
 
-    /// The update `operation` names, if it is this machine's latest.
-    /// The update in progress (none without one).
+    /// The update in progress, or the head non-terminal queued update if none is active yet.
     pub(crate) fn current(&self) -> Option<Status> {
-        self.status.lock().unwrap().clone().filter(|s| !s.terminal())
+        let state = self.state.lock().unwrap();
+        if let Some(active) = state.status.as_ref().filter(|s| !s.terminal()) {
+            return Some(active.clone());
+        }
+        self.queued
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|q| !q.status.terminal())
+            .map(|q| q.status.clone())
     }
 
     pub(crate) fn update(&self, operation: &str) -> Option<Status> {
-        let current = self.status.lock().unwrap().clone().filter(|s| s.operation == operation);
+        let current = self
+            .state
+            .lock()
+            .unwrap()
+            .status
+            .clone()
+            .filter(|s| s.operation == operation);
         current
             .or_else(|| self.queued.lock().unwrap().iter().find(|q| q.status.operation == operation).map(|q| q.status.clone()))
             .or_else(|| self.ended.lock().unwrap().iter().rev().find(|s| s.operation == operation).cloned())
@@ -914,23 +981,44 @@ impl Updates {
     /// Cancels update `operation` before it activates: it ends `canceled`, its candidate is
     /// removed and admission reopens. Once activating it ends on its own (ResourceBusy).
     pub(crate) fn cancel(&self, operation: &str) -> io::Result<Status> {
-        let mut current = self.status.lock().unwrap();
-        // A queued one ends now; the next to start skips it.
+        let mut state = self.state.lock().unwrap();
+        // A queued update ends now and moves out of `queued.json` into `ended.json` so it stays
+        // queryable without leaving a dead entry that could block subsequent updates.
         let mut queued = self.queued.lock().unwrap();
-        if let Some(waiting) = queued.iter_mut().find(|q| q.status.operation == operation) {
-            if !waiting.status.terminal() {
-                waiting.status.error = "canceled by its owner".into();
-                waiting.status.enter("canceled");
+        if let Some(pos) = queued.iter().position(|q| q.status.operation == operation) {
+            let mut canceled = queued[pos].status.clone();
+            if !canceled.terminal() {
+                canceled.error = "canceled by its owner".into();
+                canceled.enter("canceled");
             }
-            let canceled = waiting.status.clone();
-            self.record("queued.json", &*queued)?;
+            let mut next_queued = queued.clone();
+            next_queued.remove(pos);
+            self.record("queued.json", &next_queued)?;
+            self.end(Some(canceled.clone()));
+            *queued = next_queued;
+            drop(queued);
+            drop(state);
+            crate::activity::status_changed();
             return Ok(canceled);
         }
         drop(queued);
-        let status = current
-            .as_mut()
-            .filter(|s| s.operation == operation)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "this machine has no such update"))?;
+        let Some(status) = state.status.as_mut().filter(|s| s.operation == operation) else {
+            if let Some(ended) = self
+                .ended
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|s| s.operation == operation)
+                .cloned()
+            {
+                return Ok(ended);
+            }
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "this machine has no such update",
+            ));
+        };
         if status.terminal() {
             return Ok(status.clone());
         }
@@ -949,6 +1037,8 @@ impl Updates {
         self.stop.lock().unwrap().cancel();
         // A drain waiting on the runs in flight ends at once.
         self.engine.notify_activity();
+        drop(state);
+        crate::activity::status_changed();
         Ok(canceled)
     }
 
@@ -1019,12 +1109,11 @@ impl Updates {
     }
 
     /// POST /v1/machine/runtime/update: accepts one operation and runs it in the background, or
-    /// queues it behind an update in progress, or (`ready` false: the service has not proved its
-    /// start yet) until it has (`next`).
+    /// queues it behind an update in progress or until this service proves readiness and settles
+    /// any boot activation (`commit_and_ready`).
     pub(crate) fn request(
         self: &Arc<Self>,
         request: Request,
-        ready: bool,
         exit: fn(i32),
     ) -> Result<Status, (u16, String)> {
         let valid = !request.operation.is_empty()
@@ -1037,16 +1126,24 @@ impl Updates {
         if !valid {
             return Err((400, "an update requires operation and native engine (`--engine`), Strassen runtime (`--strassen`), or machine settings".into()));
         }
-        let mut current = self.status.lock().unwrap();
-        if let Some(status) = current.as_ref().filter(|s| s.operation == request.operation) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(status) = state.status.as_ref().filter(|s| s.operation == request.operation) {
             return Ok(status.clone());
         }
         let mut queued = self.queued.lock().unwrap();
         if let Some(waiting) = queued.iter().find(|q| q.status.operation == request.operation) {
             return Ok(waiting.status.clone());
         }
-        // Another update runs, or waits to, or the service is starting: this one waits behind them.
-        if !ready || self.building.load(std::sync::atomic::Ordering::Acquire) || current.as_ref().is_some_and(|s| !s.terminal()) || !queued.is_empty() {
+        if let Some(ended) = self.ended.lock().unwrap().iter().rev().find(|s| s.operation == request.operation) {
+            return Ok(ended.clone());
+        }
+        // Another update runs, or waits to, or the service has not settled boot readiness yet:
+        // this one waits behind them and starts once `commit_and_ready` or the active update ends.
+        if !state.ready
+            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || state.status.as_ref().is_some_and(|s| !s.terminal())
+            || queued.iter().any(|q| !q.status.terminal())
+        {
             let mut status = Status {
                 operation: request.operation.clone(),
                 pinned: request.pin.unwrap_or(false),
@@ -1055,17 +1152,28 @@ impl Updates {
             status.enter("queued");
             queued.push(Queued { request, status: status.clone() });
             self.record("queued.json", &*queued).map_err(server)?;
+            drop(queued);
+            drop(state);
+            crate::activity::status_changed();
             return Ok(status);
         }
         drop(queued);
-        self.start(&mut current, request, Vec::new(), exit)
+        self.start(&mut state.status, request, Vec::new(), exit)
     }
 
     /// The next queued update starts once the one before it has ended: from that update's own
-    /// end, or (when it ended in a restart) from the restarted service once it proves readiness.
+    /// end, or (when it ended in a restart) from the restarted service once it proves readiness
+    /// via [`Self::commit_and_ready`].
     pub(crate) fn next(self: &Arc<Self>, exit: fn(i32)) {
-        let mut current = self.status.lock().unwrap();
-        if self.building.load(std::sync::atomic::Ordering::Acquire) || current.as_ref().is_some_and(|s| !s.terminal()) {
+        let mut state = self.state.lock().unwrap();
+        self.next_locked(&mut state, exit);
+    }
+
+    fn next_locked(self: &Arc<Self>, state: &mut UpdateState, exit: fn(i32)) {
+        if !state.ready
+            || self.building.load(std::sync::atomic::Ordering::Acquire)
+            || state.status.as_ref().is_some_and(|s| !s.terminal())
+        {
             return;
         }
         loop {
@@ -1079,21 +1187,23 @@ impl Updates {
             }
             drop(queued);
             if status.terminal() {
+                self.end(Some(status));
                 continue;
             }
             let operation = request.operation.clone();
-            match self.start(&mut current, request, status.history.clone(), exit) {
+            match self.start(&mut state.status, request, status.history.clone(), exit) {
                 Ok(_) => return,
                 Err((_, why)) => {
                     tracing::warn!("queued update {operation} did not start: {why}");
                     let mut failed = status;
                     failed.error = why;
                     failed.enter("failed");
-                    self.end(current.take());
+                    self.end(state.status.take());
                     if let Err(error) = self.record("status.json", &failed) {
                         tracing::warn!("update status: {error}");
                     }
-                    *current = Some(failed);
+                    state.status = Some(failed);
+                    crate::activity::status_changed();
                 }
             }
         }
@@ -1173,14 +1283,19 @@ impl Updates {
 
     /// Changes the running update's status; one a cancel ended stays ended (Interrupted).
     fn set(&self, change: impl FnOnce(&mut Status)) -> io::Result<()> {
-        let mut current = self.status.lock().unwrap();
-        if let Some(mut status) = current.clone() {
+        let mut state = self.state.lock().unwrap();
+        if let Some(mut status) = state.status.clone() {
             if status.state == "canceled" {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "the update was canceled"));
             }
             change(&mut status);
+            let terminal = status.terminal();
             self.record("status.json", &status)?;
-            *current = Some(status);
+            state.status = Some(status);
+            drop(state);
+            if terminal {
+                crate::activity::status_changed();
+            }
         }
         Ok(())
     }
@@ -1381,7 +1496,7 @@ impl Updates {
             None
         };
         let pending = Pending {
-            status: self.status.lock().unwrap().clone().unwrap_or_default(),
+            status: self.state.lock().unwrap().status.clone().unwrap_or_default(),
             sdk_before: previous_link(&self.paths.current_sdk_link())?,
             binary: binary.as_ref().map(|b| b.launch.clone()),
             dev: binary.as_ref().is_some_and(|b| b.dev),
@@ -1418,7 +1533,7 @@ impl Updates {
                 }
                 Ok(_) => {
                     *self.strassen_sha256.lock().unwrap() = None;
-                    *self.status.lock().unwrap() = Some(latest(&self.paths, pending.status)?);
+                    self.state.lock().unwrap().status = Some(latest(&self.paths, pending.status)?);
                     crate::activity::status_changed();
                 }
                 Err(rollback) => {
@@ -1662,7 +1777,7 @@ impl Updates {
                 })?;
                 seen = Some(running);
             }
-            if self.status.lock().unwrap().as_ref().is_some_and(Status::terminal) {
+            if self.state.lock().unwrap().status.as_ref().is_some_and(Status::terminal) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "the update was canceled"));
             }
             self.engine.wait_activity(activity, None);
@@ -2434,6 +2549,9 @@ mod tests {
         let engine = crate::execution::Engine::open(&engine_dir, store).unwrap();
         let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), lib_dir.clone());
         let updates = Updates::open(paths, engine, None, None).unwrap();
+        updates
+            .commit_and_ready(|| {}, |_| panic!("exit must never be called"))
+            .unwrap();
 
         let restarts = Arc::new(AtomicUsize::new(0));
         let retires = Arc::new(AtomicUsize::new(0));
@@ -2476,7 +2594,7 @@ mod tests {
             sha256: sha.clone(),
             ..Default::default()
         });
-        updates.request(req, true, |_| panic!("exit must never be called")).unwrap();
+        updates.request(req, |_| panic!("exit must never be called")).unwrap();
 
         // Wait for background update thread to settle (bounded 10s).
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -2519,7 +2637,7 @@ mod tests {
             sha256: sha.clone(),
             ..Default::default()
         });
-        updates.request(req2, true, |_| panic!("exit must never be called")).unwrap();
+        updates.request(req2, |_| panic!("exit must never be called")).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let noop_status = loop {
             if let Some(st) = updates.update("op-strassen-hotswap-2") {
@@ -2808,5 +2926,166 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"dll-v3");
         assert!(!prev1.exists());
         assert!(!prev2.exists());
+    }
+
+    fn wait_terminal(updates: &Updates, operation: &str) -> Status {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(status) = updates.update(operation) {
+                if status.terminal() {
+                    return status;
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for update {operation} to reach terminal state (current: {:?})",
+                updates.update(operation).map(|s| s.state),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn noop_cozy_request(operation: &str) -> Request {
+        Request { operation: operation.into(), cozy: Some(VERSION.into()), ..empty_request() }
+    }
+
+    fn queued_entry(operation: &str, state: &str) -> Queued {
+        let mut status = Status { operation: operation.into(), ..Default::default() };
+        status.enter(state);
+        Queued { request: noop_cozy_request(operation), status }
+    }
+
+    fn open_test_updates(dir: &Path, paths: Paths) -> Arc<Updates> {
+        let store = crate::storage::open(&dir.join("store")).unwrap();
+        let engine = crate::execution::Engine::open(&dir.join("engine"), store).unwrap();
+        Updates::open(paths, engine, None, None).unwrap()
+    }
+
+    #[test]
+    fn queued_updates_drain_after_boot_commit_and_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine_dir, bin_dir) = (dir.path().join("engine"), dir.path().join("bin"));
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_launch = bin_dir.join(BINARY);
+        fs::write(&fake_launch, b"fake-cozy").unwrap();
+        let paths = Paths::new(&engine_dir, dir.path()).with_strassen_dirs(bin_dir.clone(), bin_dir);
+
+        // Simulate a restarted service booting with an uncommitted activation (`pending.json` +
+        // `status.json` in `"starting"`) and an update already persisted in `queued.json`.
+        let mut boot_status = Status { operation: "op-boot-1".into(), ..Default::default() };
+        boot_status.enter("starting");
+        let pending = Pending {
+            status: boot_status.clone(),
+            sdk_before: None,
+            binary: Some(fake_launch),
+            dev: false,
+            manual_engine: false,
+            manual_strassen: false,
+            strassen: None,
+        };
+        write_json(&paths.update("status.json"), &boot_status).unwrap();
+        write_json(&paths.update("pending.json"), &pending).unwrap();
+        write_json(&paths.update("queued.json"), &[queued_entry("op-persisted-2", "queued")]).unwrap();
+
+        let updates = open_test_updates(dir.path(), paths.clone());
+        // An update arriving before readiness + boot commit must queue without racing `pending.json`.
+        let during_boot = updates.request(noop_cozy_request("op-during-boot-3"), |_| panic!("exit")).unwrap();
+        assert_eq!(during_boot.state, "queued");
+        assert!(paths.update("pending.json").is_file());
+
+        let mut callback_ran = false;
+        updates
+            .commit_and_ready(
+                || {
+                    callback_ran = true;
+                    assert!(!paths.update("pending.json").exists(), "pending.json must be removed first");
+                },
+                |_| panic!("exit"),
+            )
+            .unwrap();
+        assert!(callback_ran);
+        assert_eq!(wait_terminal(&updates, "op-persisted-2").state, "succeeded");
+        assert_eq!(wait_terminal(&updates, "op-during-boot-3").state, "succeeded");
+        assert_eq!(updates.update("op-boot-1").unwrap().state, "succeeded");
+        assert!(updates.current().is_none());
+        assert!(read_json::<Vec<Queued>>(&paths.update("queued.json")).unwrap_or_default().is_empty());
+
+        updates.request(noop_cozy_request("op-after-ready-4"), |_| panic!("exit")).unwrap();
+        assert_eq!(wait_terminal(&updates, "op-after-ready-4").state, "succeeded");
+    }
+
+    #[test]
+    fn queued_update_drains_on_boot_without_pending_activation() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+
+        let mut crashed = Status { operation: "op-crashed-1".into(), ..Default::default() };
+        crashed.enter("preparing");
+        write_json(&paths.update("status.json"), &crashed).unwrap();
+        write_json(&paths.update("queued.json"), &[queued_entry("op-queued-2", "queued")]).unwrap();
+
+        let updates = open_test_updates(dir.path(), paths.clone());
+        assert_eq!(updates.update("op-crashed-1").unwrap().state, "failed");
+        assert_eq!(
+            updates.current().map(|s| (s.operation, s.state)),
+            Some(("op-queued-2".into(), "queued".into()))
+        );
+
+        updates.commit_and_ready(|| {}, |_| panic!("exit")).unwrap();
+        assert_eq!(wait_terminal(&updates, "op-queued-2").state, "succeeded");
+        assert!(updates.current().is_none());
+        assert!(read_json::<Vec<Queued>>(&paths.update("queued.json")).unwrap_or_default().is_empty());
+    }
+
+    #[test]
+    fn canceling_queued_update_does_not_block_subsequent_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine_dir = dir.path().join("engine");
+        fs::create_dir_all(engine_dir.join("update")).unwrap();
+        let paths = Paths::new(&engine_dir, dir.path());
+
+        // Legacy dead canceled entry on disk is migrated to `ended.json` on open.
+        write_json(&paths.update("queued.json"), &[queued_entry("op-legacy-canceled", "canceled")]).unwrap();
+        let updates = open_test_updates(dir.path(), paths.clone());
+        assert_eq!(updates.update("op-legacy-canceled").unwrap().state, "canceled");
+        assert!(updates.current().is_none());
+
+        let queued = updates.request(noop_cozy_request("op-cancel-me"), |_| panic!("exit")).unwrap();
+        assert_eq!(queued.state, "queued");
+        assert_eq!(updates.cancel("op-cancel-me").unwrap().state, "canceled");
+        assert_eq!(updates.update("op-cancel-me").unwrap().state, "canceled");
+        assert_eq!(updates.cancel("op-cancel-me").unwrap().state, "canceled");
+        assert!(updates.current().is_none());
+        assert!(read_json::<Vec<Queued>>(&paths.update("queued.json")).unwrap_or_default().is_empty());
+
+        updates.commit_and_ready(|| {}, |_| panic!("exit")).unwrap();
+        updates.request(noop_cozy_request("op-after-cancel"), |_| panic!("exit")).unwrap();
+        assert_eq!(wait_terminal(&updates, "op-after-cancel").state, "succeeded");
+    }
+
+    #[test]
+    fn concurrent_request_and_commit_and_ready_never_stalls_in_queue() {
+        for iter in 0..8 {
+            let dir = tempfile::tempdir().unwrap();
+            let engine_dir = dir.path().join("engine");
+            fs::create_dir_all(&engine_dir).unwrap();
+            let updates = open_test_updates(dir.path(), Paths::new(&engine_dir, dir.path()));
+
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let op = format!("op-race-{iter}");
+            let (updates_req, barrier_req, op_req) = (updates.clone(), barrier.clone(), op.clone());
+            let submitter = std::thread::spawn(move || {
+                barrier_req.wait();
+                updates_req.request(noop_cozy_request(&op_req), |_| panic!("exit")).unwrap()
+            });
+
+            barrier.wait();
+            updates.commit_and_ready(|| {}, |_| panic!("exit")).unwrap();
+            let _ = submitter.join().unwrap();
+            assert_eq!(wait_terminal(&updates, &op).state, "succeeded");
+        }
     }
 }
