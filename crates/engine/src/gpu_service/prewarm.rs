@@ -569,7 +569,7 @@ mod tests {
     #[test]
     fn overlapped_stage_reads_next_model_chunks_into_page_cache_and_stops_when_active_loads() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = crate::storage::Store::open(dir.path()).expect("open store");
+        let store = crate::storage::Store::shared(dir.path()).expect("open store");
         let payload = vec![0x5Au8; 64 * 1024];
         let chunk = store.put_bytes(&payload).expect("put chunk");
         let header = Header::new(

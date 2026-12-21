@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn ipc_read_through_coalesces_parallel_misses_and_heals_chunk_and_asset() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let ref_chunk0: Vec<u8> = (0u32..4096).map(|i| ((i * 7 + 3) % 251) as u8).collect();
         let ref_chunk1: Vec<u8> = (0u32..4096).map(|i| ((i * 11 + 5) % 241) as u8).collect();

@@ -8371,7 +8371,7 @@ mod option_b_pool_tests {
         use tensorfs::format::{Body, Component, Dtype, Header, Location, Tensor};
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let chunk = store.put_bytes(&vec![0u8; 16384]).expect("put chunk");
         let header = Header::new(
             vec![chunk],
@@ -8671,7 +8671,7 @@ mod option_b_pool_tests {
     #[test]
     fn disk_stalled_and_figures_isolate_same_run_id_across_scopes() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let mut cfg: GpuConfig =
             serde_json::from_value(serde_json::json!({ "devices": "0" })).expect("gpu config");
         cfg.inventory = vec![crate::machine::receipt::Gpu {
@@ -8774,7 +8774,7 @@ mod option_b_pool_tests {
     #[test]
     fn option_b_hello_probe_unlocks_advertised_ulysses_degrees_and_caps_unadvertised() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let cfg_2gpu: GpuConfig =
             serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("2-gpu config");
         let pool = Pool::new(&dir.path().join("pool"), cfg_2gpu, store).expect("pool");
@@ -8952,7 +8952,7 @@ if __name__ == "__main__":
         let argv_log = dir.path().join("worker-argv.jsonl");
         let runtime_bin =
             write_mock_cozy_runtime_recording_argv(dir.path(), "mock-cozy-inc", &argv_log);
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let pool_root = dir.path().join("pool");
         let make_cfg = || {
             let mut cfg: GpuConfig =
@@ -9088,7 +9088,7 @@ if __name__ == "__main__":
         assert_eq!(corrupt_err.kind(), io::ErrorKind::InvalidData);
 
         // Pool::new must also fail closed when worker-incarnations.json is corrupt.
-        let store = Arc::new(Store::open(dir.path().join("store")).expect("store"));
+        let store = Arc::new(Store::shared(dir.path().join("store")).expect("store"));
         let cfg: GpuConfig =
             serde_json::from_value(serde_json::json!({ "devices": "0,1" })).expect("cfg");
         let open_err = Pool::new(root, cfg.clone(), store.clone())

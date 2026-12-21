@@ -12899,7 +12899,7 @@ mod tests {
         }
 
         // 3. Invalid non-hex / short snapshot digest rejected in `open_binding_checkpoint`.
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
         let bad_binding = Binding {
             store: store.root().to_string_lossy().into_owned(),
             snapshot: "sha256:../etc/passwd".into(),
@@ -14870,7 +14870,7 @@ mod tests {
         //    `image.models.model`, `select_active_dit_and_vae` must pick the bound slot matching
         //    `turbo` AND its embedded `vae` (never touching an unbound sibling slot).
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
         let make_ckpt = |tag: &[u8], with_vae: bool| -> Arc<Checkpoint> {
             use tensorfs::format::{
                 Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata,
@@ -15033,7 +15033,7 @@ mod tests {
     #[test]
     fn open_binding_checkpoint_missing_header_reports_slot_model_and_object_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let _store = Store::open(dir.path()).unwrap();
+        let _store = Store::shared(dir.path()).unwrap();
         let missing_sha = "3764057e9d42925dcc58097f7e564fadc5fbb1c7123ad92d097a4e310092b93a";
         let binding = executor_api::Binding {
             model: "briaai/fibo-2-dev".into(),
@@ -16229,7 +16229,7 @@ mod tests {
         };
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
         let make_ckpt = |tag: &[u8], comp_names: &[&str]| -> Arc<Checkpoint> {
             let obj = store.put_bytes(tag).unwrap();
             let comps = comp_names
@@ -16378,7 +16378,7 @@ mod tests {
         use minimax_h3::plates::PlateMode;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let header = store
             .put_bytes(&build_synthetic_minimax_h3_header_cbor())
             .unwrap();
@@ -16445,7 +16445,7 @@ mod tests {
         use minimax_h3::plates::PlateMode;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let header = store
             .put_bytes(&build_synthetic_minimax_h3_header_cbor())
             .unwrap();
@@ -16529,7 +16529,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Metadata, Tensor};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let mut chunk = Vec::new();
         let mut push_f32 = |vals: &[f32]| -> (u64, u64) {
@@ -16748,7 +16748,7 @@ mod tests {
         assert_eq!(via_invoke_over_root[0].1.id().sha256, edit_ck.id().sha256);
         assert!(
             !non_store_root.path().join("format").exists(),
-            "non-store store_root must never be mutated by Store::open"
+            "non-store store_root must never be mutated by Store::shared"
         );
     }
 
@@ -16757,7 +16757,7 @@ mod tests {
         use tensorfs::format::{ClassRef, Component, Config, Header, Metadata, ObjectRef};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let make_sized_ck = |tag_byte: u8, obj_len: u64| -> Arc<Checkpoint> {
             let obj = ObjectRef {
                 sha256: format!("{:02x}", tag_byte).repeat(32),
@@ -16929,7 +16929,7 @@ mod tests {
         use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Header, Location, Tensor};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         // 1. Missing `orb360` LoRA MUST fail loudly (P1-3).
         let empty_weights = strassen_model::WeightSlots::new();
@@ -17428,7 +17428,7 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let tok_bytes = serde_json::to_vec(&json!({
             "version": "1.0",
             "truncation": null,
@@ -19154,7 +19154,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 _object: &str,
             ) -> tensorfs::store::Result<()> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                let store = Store::open(&self.store_dir)?;
+                let store = Store::shared(&self.store_dir)?;
                 store.put_bytes(&self.payload)?;
                 Ok(())
             }
@@ -19165,7 +19165,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 _objects: &[String],
             ) -> tensorfs::store::Result<()> {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                let store = Store::open(&self.store_dir)?;
+                let store = Store::shared(&self.store_dir)?;
                 store.put_bytes(&self.payload)?;
                 Ok(())
             }
@@ -19173,7 +19173,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         let dir = tempfile::tempdir().unwrap();
         let store_dir = dir.path().join("store");
-        let store = Store::open(&store_dir).unwrap();
+        let store = Store::shared(&store_dir).unwrap();
 
         // Build a primary checkpoint (already materialized).
         let primary_obj = store.put_bytes(b"primary-stub").unwrap();
@@ -19979,7 +19979,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     }
 
     #[test]
-    fn zero_live_rw_store_open_calls_in_cozy_runtime_src() {
+    fn zero_live_rw_store_shared_calls_in_cozy_runtime_src() {
         fn walk_rs(dir: &Path, out: &mut Vec<PathBuf>) {
             for e in fs::read_dir(dir).unwrap().flatten() {
                 let p = e.path();
@@ -19995,17 +19995,17 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
             let prod = text.split("\n#[cfg(test)]\nmod tests").next().unwrap_or(&text);
             for (idx, raw) in prod.lines().enumerate() {
                 let mut rest = raw.split("//").next().unwrap_or("");
-                while let Some(pos) = rest.find("Store::open(") {
+                while let Some(pos) = rest.find("Store::shared(") {
                     let prev = pos.checked_sub(1).and_then(|i| rest[..=i].chars().next_back());
                     if !matches!(prev, Some(c) if c.is_ascii_alphanumeric() || c == '_') {
                         violations.push(format!("{}:{}: {}", file.display(), idx + 1, raw.trim()));
                         break;
                     }
-                    rest = &rest[pos + "Store::open(".len()..];
+                    rest = &rest[pos + "Store::shared(".len()..];
                 }
             }
         }
-        assert!(violations.is_empty(), "Live RW Store::open( outside #[cfg(test)]:\n{}", violations.join("\n"));
+        assert!(violations.is_empty(), "Live RW Store::shared( outside #[cfg(test)]:\n{}", violations.join("\n"));
     }
 
     #[test]

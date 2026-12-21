@@ -527,7 +527,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
         let make_ckpt = |tag: &[u8], with_vae: bool| -> Arc<Checkpoint> {
             let obj = store.put_bytes(tag).unwrap();
             let mut comps = vec![Component {

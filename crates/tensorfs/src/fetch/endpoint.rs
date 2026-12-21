@@ -205,7 +205,7 @@ impl Endpoint {
         let base = match &self.at {
             At::Http(base) => base,
             At::Dir(root, _) => {
-                // Read refs directly from `root/refs/...` without calling `Store::open` so a
+                // Read refs directly from `root/refs/...` without calling `Store::shared` so a
                 // read-only or blob-only directory endpoint / mirror is never mutated.
                 let Some(model) = Store::read_ref_in(root, name).map_err(crate::store::Error::refusal)? else {
                     return refuse(Code::REF_NOT_FOUND, format!("no model {name} at {}", self.url));
@@ -494,8 +494,7 @@ impl Endpoint {
             return Ok(store);
         }
         // An endpoint's store is an origin: what it holds is published, never cache to evict.
-        #[allow(deprecated)]
-        let opened = Store::open(root).map_err(crate::store::Error::refusal)?.origin();
+        let opened = Store::shared(root).map_err(crate::store::Error::refusal)?.origin();
         Ok(store.get_or_init(|| opened))
     }
 

@@ -1034,7 +1034,7 @@ mod tests {
     #[test]
     fn extract_and_load_standalone_and_composed_loras_for_h3_image_and_flux3_klein() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let d = 8usize;
         let r = 2usize;
@@ -1265,7 +1265,7 @@ mod tests {
     #[test]
     fn extract_plugin_lora_slots_handles_model_component_per_module_alpha_and_companions() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         let d = 8usize;
         let r = 2usize;

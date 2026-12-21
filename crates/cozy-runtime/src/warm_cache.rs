@@ -1479,7 +1479,7 @@ mod tests {
         use minimax_h3::plugin_video_req::{H3LoraRequest, MinimaxH3Request};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let make_dummy_ck = |tag: &str| -> Arc<tensorfs::store::Checkpoint> {
             let obj = store.put_bytes(tag.as_bytes()).unwrap();
             let comp = Component {
@@ -1786,7 +1786,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let vae_chunk = store.put_bytes(&[7u8; 64]).unwrap();
         let diff_vae_chunk = store.put_bytes(&[9u8; 64]).unwrap();
         let meta_a = store.put_bytes(b"{\"source\":\"flux-2\"}").unwrap();

@@ -1221,7 +1221,7 @@ mod tests {
     #[test]
     fn promote_if_needed_steps_monotonically_and_skips_started_or_settled() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
         let machine = Machine::new(store, None).unwrap();
         let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
         let missing_obj = ObjectRef::of(b"pending-chunk-not-in-store");
@@ -1285,7 +1285,7 @@ mod tests {
     #[test]
     fn failed_hint_exits_watch_and_drops_activity_guard() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(tmp.path().join("store")).unwrap());
+        let store = Arc::new(Store::shared(tmp.path().join("store")).unwrap());
         let machine = Machine::new(store, None).unwrap();
         let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
         let missing_obj = ObjectRef::of(b"hinted-chunk-that-fails-to-locate");

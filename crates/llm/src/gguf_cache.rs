@@ -1225,7 +1225,7 @@ mod tests {
     /// and verify bit-exact GGUF payloads.
     fn make_transcoded_fixture_checkpoint() -> (tempfile::TempDir, Checkpoint) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         let mut chunk = Vec::<u8>::new();
         let align4k = |buf: &mut Vec<u8>| {

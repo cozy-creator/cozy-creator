@@ -1804,7 +1804,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = ScopedTempDir::new("fun-acc");
-        let store = Store::open(&dir.0).unwrap();
+        let store = Store::shared(&dir.0).unwrap();
 
         let steps = 4usize;
         let out_c = 8usize;

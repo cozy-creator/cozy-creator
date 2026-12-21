@@ -9347,7 +9347,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let w_shared = store.put_bytes(&[42u8; 64]).unwrap();
         let w_other = store.put_bytes(&[99u8; 64]).unwrap();
         let tok_heretic = store.put_bytes(b"{\"chat_template\":\"heretic\"}").unwrap();
@@ -9581,7 +9581,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let gib = 1024u64 * 1024 * 1024;
         let hdr = Header::new(
             vec![ObjectRef {
@@ -10196,7 +10196,7 @@ mod tests {
 
         let gib = 1024u64 * 1024 * 1024;
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("store")).unwrap();
+        let store = Store::shared(dir.path().join("store")).unwrap();
 
         // 1. Bundled checkpoint: `transformer` (48 GiB tensors) + `text_encoder` (10 GiB GGUF asset, 0 tensors).
         let mut te_assets = BTreeMap::new();

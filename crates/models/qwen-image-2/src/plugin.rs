@@ -2008,7 +2008,7 @@ mod plugin_tests {
         );
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
         let mk = |name: &str, cls: &str| {
             let comp = Component {
                 name: name.into(), class: ClassRef::new("qwen2", "1", cls),

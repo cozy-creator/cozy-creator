@@ -7447,7 +7447,7 @@ mod tests {
     #[test]
     fn pack_checkpoint_region_bytes_batches_multipart_reads_and_rejects_overlap() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         // Two chunks (12 KiB each) with deterministic distinct byte patterns and 4 KiB-aligned offsets.
         let c0: Vec<u8> = (0u32..12288).map(|i| ((i * 7 + 5) % 251) as u8).collect();
@@ -7667,7 +7667,7 @@ mod tests {
     #[test]
     fn pack_checkpoint_region_bytes_parallel_conversion_matches_sequential_bit_for_bit() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let mut chunk = vec![0u8; 6 * 4096];
         let mut comp_tensors = Vec::new();
@@ -7817,7 +7817,7 @@ mod tests {
     #[test]
     fn missing_tensorfs_chunk_surfaces_component_tensor_region_and_object_hash() {
         let dir = tempfile::tempdir().unwrap();
-        let store = tensorfs::store::Store::open(dir.path()).unwrap();
+        let store = tensorfs::store::Store::shared(dir.path()).unwrap();
 
         let present_chunk = vec![0u8; 4096];
         let present_obj = store.put_bytes(&present_chunk).unwrap();
@@ -7987,7 +7987,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path()).unwrap();
+        let store = Store::shared(dir.path()).unwrap();
 
         // Build a two-chunk block checkpoint with a cross-chunk spanning tensor and an encoded
         // `int8.convrot` tensor (`weight` + `scale`).
@@ -8181,7 +8181,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
 
         // Chunk 0: 256 F32 norm weights (1024 B) + raw BF16 linear weights (4096 B) + 128 BF16 scales (256 B)
         let mut c0 = Vec::new();
@@ -8369,7 +8369,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let mib = 1usize << 20;
 
         // Build two large chunks (~10 MiB + ~8 MiB = 18 MiB) so `fill_window` exercises the
@@ -8486,7 +8486,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let shared_payload = vec![0x3Cu8; 4096];
         let unique_a = vec![0x11u8; 4096];
         let unique_b = vec![0x22u8; 4096];
@@ -8617,7 +8617,7 @@ mod tests {
         use tensorfs::store::Store;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::open(dir.path()).expect("open store");
+        let store = Store::shared(dir.path()).expect("open store");
         let raw_weights = vec![0x42u8; 256];
         let scale_a = vec![0x01u8; 32];
         let scale_b = vec![0x02u8; 32];

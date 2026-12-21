@@ -39,8 +39,7 @@ pub(crate) fn open_writer(root: &Path, zero_trace: bool, over: Option<&str>) -> 
 /// Opens (or creates) the machine store at `root`; one in an older format is refused.
 /// It holds this machine's runs' inputs and outputs with its models: its owner's alone to read.
 pub(crate) fn open(root: &Path) -> io::Result<Arc<Store>> {
-    #[allow(deprecated)]
-    let store = Store::open(root).map_err(io_error)?;
+    let store = Store::shared(root).map_err(io_error)?;
     if let Err(error) = platform::durable::set_mode(store.root(), 0o700) {
         tracing::warn!("{} stays readable by other users: {error}", store.root().display());
     }

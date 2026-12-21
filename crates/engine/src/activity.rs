@@ -549,7 +549,7 @@ mod tests {
     #[test]
     fn look_drops_absent_failed_object_and_clears_frozen_bytes() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = Arc::new(crate::storage::Store::open(tmp.path().join("store")).unwrap());
+        let store = Arc::new(crate::storage::Store::shared(tmp.path().join("store")).unwrap());
         let machine = Machine::new(store, None).unwrap();
         let remote = Remote { origin: Arc::new(DummyOrigin), trust: None };
         let obj = ObjectRef::of(b"failed-activity-object");
