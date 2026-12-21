@@ -70,8 +70,6 @@ use crate::{
     QwenImage2Error, QwenImage2SchedulerConfig, build_qwen2_schedule,
 };
 
-const QWEN2_SEED_SALT: u64 = 0x5157_454e_3200_0001;
-
 /// Maximum number of reference images supported by Qwen-Image 2.1.
 pub const QWEN2_MAX_REFERENCES: usize = 10;
 
@@ -664,19 +662,6 @@ fn shift_qwen_image_2_upscale_ref_labels(prompt: &str, extra_refs: usize) -> Str
 // Normalized Internal Request
 // ============================================================================
 
-/// Noise PRNG selection for Qwen-Image 2.1 initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum QwenImage2NoiseSource {
-    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `QWEN2_SEED_SALT`,
-    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
-    #[default]
-    Xorshift64Star,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Qwen-Image 2.1 salt).
-    SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
-}
-
 #[derive(Debug, Clone)]
 struct NormalizedQwenImage2Request {
     entrypoint: String,
@@ -1222,7 +1207,6 @@ impl ModelSession for QwenImage2Session {
 /// Strassen v1 [`ModelPlugin`] implementation for `_/qwen-image-2`.
 #[derive(Debug, Clone)]
 pub struct QwenImage2Plugin {
-    noise_source: QwenImage2NoiseSource,
     use_graphs: bool,
 }
 
@@ -1235,14 +1219,8 @@ impl Default for QwenImage2Plugin {
 impl QwenImage2Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: QwenImage2NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
-    }
-
-    pub fn with_noise_source(mut self, source: QwenImage2NoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
@@ -1250,16 +1228,8 @@ impl QwenImage2Plugin {
         self
     }
 
-    fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
-        match self.noise_source {
-            QwenImage2NoiseSource::Xorshift64Star => {
-                Noise::xorshift64star(seed ^ QWEN2_SEED_SALT).randn_f32(count)
-            }
-            QwenImage2NoiseSource::SplitMix64 => {
-                Noise::splitmix64(seed ^ QWEN2_SEED_SALT).randn_f32(count)
-            }
-            QwenImage2NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
-        }
+    fn sample_noise_f32(seed: u64, count: usize) -> Vec<f32> {
+        Noise::torch_cpu(seed).randn_f32(count)
     }
 
     fn execute_normalized(
@@ -1512,7 +1482,7 @@ impl QwenImage2Plugin {
                 return Err(ModelError::Cancelled);
             }
             let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-            let noise_f32 = self.sample_noise_f32(img_seed, img_tokens * in_c);
+            let noise_f32 = Self::sample_noise_f32(img_seed, img_tokens * in_c);
             let latents_bf16: Vec<u8> = noise_f32
                 .iter()
                 .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
@@ -2034,8 +2004,8 @@ mod plugin_tests {
 
         let plugin = QwenImage2Plugin::new();
         assert_eq!(
-            plugin.sample_noise_f32(42, 32),
-            strassen::noise::legacy_xorshift64star_gaussian_f32(42 ^ QWEN2_SEED_SALT, 32),
+            QwenImage2Plugin::sample_noise_f32(42, 32),
+            Noise::torch_cpu(42).randn_f32(32),
         );
 
         let dir = tempfile::tempdir().unwrap();

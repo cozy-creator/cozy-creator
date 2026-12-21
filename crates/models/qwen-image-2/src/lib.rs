@@ -19,9 +19,9 @@ pub mod runner;
 
 pub use plugin::{
     QWEN2_MAX_REFERENCES, QWEN2_TRANSPARENT_PROMPT_PREFIX, QWEN2_TRANSPARENT_PROMPT_SUFFIX,
-    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QwenImage2NoiseSource,
-    QwenImage2Plugin, QwenImage2Session, calculate_qwen2_reference_dimensions, default_steps,
-    estimate_qwen2_text_tokens, qwen_image_2_text_encode_request, resolve_qwen_image_2_size,
+    QWEN2_UPSCALE_MAX_EXTRA_REFERENCES, QwenImage2Plugin, QwenImage2Session,
+    calculate_qwen2_reference_dimensions, default_steps, estimate_qwen2_text_tokens,
+    qwen_image_2_text_encode_request, resolve_qwen_image_2_size,
     wrap_qwen_image_2_transparent_prompt,
 };
 pub use strassen_media::edit_preserve::SourceImage;
