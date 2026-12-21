@@ -153,19 +153,6 @@ pub fn resolve_ideogram_4_6_size(
 // Normalized Internal Request & Qwen3-VL-8B Text Encode Builder
 // ============================================================================
 
-/// Noise PRNG selection for Ideogram 4.6 initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Ideogram46NoiseSource {
-    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star`, reproducing Cozy 0.28 /
-    /// `54bf79feb5` saved seeds bit-for-bit).
-    #[default]
-    Xorshift64Star,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64`).
-    SplitMix64,
-}
-
 #[derive(Debug, Clone)]
 struct PreparedReference {
     media: StagedMedia,
@@ -627,7 +614,6 @@ impl ModelSession for Ideogram46Session {
 /// Strassen v1 [`ModelPlugin`] implementation for `_/ideogram-4-6`.
 #[derive(Debug, Clone)]
 pub struct Ideogram46Plugin {
-    noise_source: Ideogram46NoiseSource,
     use_graphs: bool,
 }
 
@@ -640,14 +626,8 @@ impl Default for Ideogram46Plugin {
 impl Ideogram46Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Ideogram46NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
-    }
-
-    pub fn with_noise_source(mut self, source: Ideogram46NoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
@@ -655,12 +635,8 @@ impl Ideogram46Plugin {
         self
     }
 
-    fn sample_initial_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
-        match self.noise_source {
-            Ideogram46NoiseSource::Xorshift64Star => Noise::xorshift64star(seed).randn_f32(count),
-            Ideogram46NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
-            Ideogram46NoiseSource::SplitMix64 => Noise::splitmix64(seed).randn_f32(count),
-        }
+    fn sample_initial_noise_f32(seed: u64, count: usize) -> Vec<f32> {
+        Noise::torch_cpu(seed).randn_f32(count)
     }
 
     fn execute_normalized(
@@ -1092,7 +1068,7 @@ impl Ideogram46Plugin {
                 }
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
                 let init_latents_f32 =
-                    self.sample_initial_noise_f32(img_seed, num_img * IDEOGRAM46_IN_CHANNELS);
+                    Self::sample_initial_noise_f32(img_seed, num_img * IDEOGRAM46_IN_CHANNELS);
 
                 // Upload initial FP32 noise into fixed-VA SLOT_LATENTS_F32.
                 {
@@ -1765,13 +1741,13 @@ mod tests {
     }
 
     #[test]
-    fn ideogram46_probed_reference_tokens_and_54bf79feb5_rng_parity() {
+    fn ideogram46_probed_reference_tokens_and_torch_cpu_noise() {
         use cozy_plugin_spec::ResolvedStagedMedia;
 
         let plugin = Ideogram46Plugin::new();
         assert_eq!(
-            plugin.sample_initial_noise_f32(42, 32),
-            strassen::noise::legacy_xorshift64star_gaussian_f32(42, 32),
+            Ideogram46Plugin::sample_initial_noise_f32(42, 32),
+            Noise::torch_cpu(42).randn_f32(32),
         );
 
         let mut prep = plugin

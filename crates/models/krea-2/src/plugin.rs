@@ -109,8 +109,6 @@ pub const KREA2_TURBO_DEFAULT_MEGAPIXELS: f64 = DEFAULT_IMAGE_MEGAPIXELS;
 /// Maximum output megapixels when Krea 2's Identity Edit (`edit`) adapter is armed.
 pub const KREA2_EDIT_MAX_MEGAPIXELS: f64 = 2.0;
 
-const KREA2_SEED_SALT: u64 = 0x4b52_4541_3200_0001;
-
 /// Default step count for Krea 2 Raw (`52`) or Turbo (`8`).
 pub fn default_steps(variant: &str, turbo: bool) -> usize {
     if turbo || variant.contains("turbo") {
@@ -714,19 +712,6 @@ fn load_krea2_adapters(
 // ============================================================================
 // Normalized Internal Request
 // ============================================================================
-
-/// Noise PRNG selection for Krea 2 initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Krea2NoiseSource {
-    /// Legacy xorshift64* + Box-Muller (`Noise::xorshift64star` with `KREA2_SEED_SALT`,
-    /// reproducing Cozy 0.28 / `54bf79feb5` saved seeds bit-for-bit).
-    #[default]
-    Xorshift64Star,
-    /// Explicit SplitMix64 + Box-Muller (`Noise::splitmix64` with Krea 2 seed salt).
-    SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
-}
 
 #[derive(Debug, Clone)]
 struct NormalizedKrea2Request {
@@ -1772,7 +1757,6 @@ impl ModelSession for Krea2Session {
 /// Strassen v1 [`ModelPlugin`] for Krea 2 (Raw & Turbo) (`_/krea-2`).
 #[derive(Debug, Clone)]
 pub struct Krea2Plugin {
-    noise_source: Krea2NoiseSource,
     use_graphs: bool,
 }
 
@@ -1785,14 +1769,8 @@ impl Default for Krea2Plugin {
 impl Krea2Plugin {
     pub fn new() -> Self {
         Self {
-            noise_source: Krea2NoiseSource::Xorshift64Star,
             use_graphs: true,
         }
-    }
-
-    pub fn with_noise_source(mut self, source: Krea2NoiseSource) -> Self {
-        self.noise_source = source;
-        self
     }
 
     pub fn with_graphs(mut self, use_graphs: bool) -> Self {
@@ -1800,14 +1778,8 @@ impl Krea2Plugin {
         self
     }
 
-    fn sample_noise_f32(&self, seed: u64, count: usize) -> Vec<f32> {
-        match self.noise_source {
-            Krea2NoiseSource::Xorshift64Star => {
-                Noise::xorshift64star(seed ^ KREA2_SEED_SALT).randn_f32(count)
-            }
-            Krea2NoiseSource::SplitMix64 => Noise::splitmix64(seed ^ KREA2_SEED_SALT).randn_f32(count),
-            Krea2NoiseSource::TorchCpu => Noise::torch_cpu(seed).randn_f32(count),
-        }
+    fn sample_noise_f32(seed: u64, count: usize) -> Vec<f32> {
+        Noise::torch_cpu(seed).randn_f32(count)
     }
 
     fn execute_normalized(
@@ -2205,7 +2177,7 @@ impl Krea2Plugin {
                 }
 
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_f32 = self.sample_noise_f32(img_seed, img_tokens * cfg.in_channels);
+                let noise_f32 = Self::sample_noise_f32(img_seed, img_tokens * cfg.in_channels);
                 let start_f32: Vec<f32> = match (&img2img_clean_f32, img2img_denoise) {
                     (Some(clean), Some(_)) => {
                         let t0 = schedule.sigmas()[0] as f32;
@@ -2745,13 +2717,13 @@ mod plugin_tests {
                 .is_err()
         );
 
-        // 5. Default seed is deterministic `42` and default noise matches 54bf79feb5 bit-for-bit.
+        // 5. Default seed is `42`; initial noise is `torch_cpu(seed)`.
         assert_eq!(prep.features.get("seed"), Some(&json!(42)));
         assert_eq!(prep_t.features.get("seed"), Some(&json!(42)));
         assert_eq!(
-            plugin.sample_noise_f32(42, 32),
-            strassen::noise::legacy_xorshift64star_gaussian_f32(42 ^ KREA2_SEED_SALT, 32),
-            "Krea 2 default noise must match 54bf79feb5 bit-for-bit"
+            Krea2Plugin::sample_noise_f32(42, 32),
+            Noise::torch_cpu(42).randn_f32(32),
+            "Krea 2 initial noise must be torch_cpu(seed)"
         );
     }
 
