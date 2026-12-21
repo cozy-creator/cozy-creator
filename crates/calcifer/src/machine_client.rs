@@ -739,6 +739,11 @@ impl Machine {
         }).await?).await
     }
 
+    /// Every package this machine can run (`GET /v1/packages`, cr-426).
+    pub(crate) async fn packages(&self) -> Result<api::registry::Registry, Error> {
+        json(self.send_control(|| self.request(Method::GET, path::PACKAGES, &[])).await?).await
+    }
+
     pub(crate) async fn remove_model(&self, asked: &api::machine::RemoveModel) -> Result<api::machine::RemovedModel, Error> {
         json(self.send_control(|| self.request(Method::POST, path::MODELS_REMOVE, &[]).json(asked)).await?).await
     }

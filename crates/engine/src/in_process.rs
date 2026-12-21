@@ -1563,6 +1563,12 @@ impl InProcessMachine {
         Ok(evicted)
     }
 
+    /// Every package this machine can run (`GET /v1/packages`, cr-426).
+    pub async fn packages(&self) -> Result<Arc<::api::registry::Registry>, InProcessError> {
+        let live = self.live()?;
+        Ok(blocking(&live.runs, |runs| crate::registry::packages(&runs.service)).await?)
+    }
+
     /// Deterministically replays the active boot of `Engine::NodeScheduler`'s WAL (`cl-1443`).
     pub async fn scheduler_replay(&self, from_seq: Option<u64>) -> Result<v1::SchedulerReplayReport, InProcessError> {
         if self.private.is_some() {

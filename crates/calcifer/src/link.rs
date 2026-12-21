@@ -256,6 +256,11 @@ impl Link {
         Ok(self.machine.scheduler_replay(from_seq).await?)
     }
 
+    /// Every package the machine can run (`GET /v1/packages`, cr-426).
+    pub(crate) async fn packages(&self) -> Result<std::sync::Arc<api::registry::Registry>, LinkError> {
+        Ok(self.machine.packages().await?)
+    }
+
     pub(crate) async fn remove_model(&self, asked: &v1::RemoveModel) -> Result<v1::RemovedModel, LinkError> {
         Ok(self.machine.remove_model(asked).await?)
     }

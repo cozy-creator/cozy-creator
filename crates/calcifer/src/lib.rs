@@ -45,6 +45,7 @@ mod play;
 mod project;
 mod prompts_route;
 mod rentals;
+mod registry;
 mod reports;
 mod responses;
 mod enhance_prep;

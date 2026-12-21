@@ -6,7 +6,11 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{interface::Interface, names::ROOT};
+use crate::{
+    calcifer::tool::{self, Tool},
+    interface::Interface,
+    names::ROOT,
+};
 
 /// The format tag of `cozy __cozy_runtime --describe` output.
 pub const DESCRIBE_FORMAT: &str = "cozy.describe/1";
@@ -36,6 +40,38 @@ pub struct Entry {
     /// The `cozy.package/1` document.
     pub interface: Value,
     pub source: Source,
+}
+
+impl Entry {
+    pub fn summary(&self) -> &str {
+        self.interface["summary"].as_str().unwrap_or_default()
+    }
+
+    /// `llm` (served by cozy-llama) or `strassen` (the runtime), from the interface's family.
+    pub fn runtime(&self) -> &'static str {
+        if self.interface["family"] == "llm" {
+            "llm"
+        } else {
+            "strassen"
+        }
+    }
+
+    pub fn title(&self) -> String {
+        tool::package_title(&self.package, self.summary())
+    }
+
+    /// Its canvas tools, each carrying the package's title.
+    pub fn tools(&self) -> Vec<Tool> {
+        let Ok(interface) = Interface::parse(&self.interface) else {
+            return Vec::new();
+        };
+        let title = self.title();
+        let mut tools = tool::tools_of(&self.package, &self.release, &interface, self.summary());
+        for tool in &mut tools {
+            tool.package_title.clone_from(&title);
+        }
+        tools
+    }
 }
 
 /// Every package a machine can run, sorted by package, each name owned by one package.
@@ -142,6 +178,11 @@ impl Registry {
         Ok(Self { packages })
     }
 
+    /// Every package's canvas tools.
+    pub fn tools(&self) -> Vec<Tool> {
+        self.packages.iter().flat_map(Entry::tools).collect()
+    }
+
     /// By canonical name, short name, versioned ref or alias.
     pub fn find(&self, name: &str) -> Option<&Entry> {
         let needle = normalize(name);
@@ -221,6 +262,22 @@ mod tests {
         }
         assert!(registry.find("nonexistent-model").is_none());
         assert!(registry.find_by_application("flux_2").is_none());
+    }
+
+    #[test]
+    fn tools_titles_and_runtimes_match_the_builtins() {
+        let registry = builtins();
+        let mut tools = registry.tools();
+        let mut expected = crate::builtins::tools();
+        tools.sort_by(|a, b| a.id.cmp(&b.id));
+        expected.sort_by(|a, b| a.id.cmp(&b.id));
+        assert_eq!(tools, expected);
+        for builtin in crate::builtins::all() {
+            let entry = registry.find(builtin.package).expect(builtin.package);
+            assert_eq!(entry.title(), builtin.title());
+            assert_eq!(entry.summary(), builtin.summary);
+            assert_eq!(entry.runtime(), builtin.runtime.as_str());
+        }
     }
 
     #[test]

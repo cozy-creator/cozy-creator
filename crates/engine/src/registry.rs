@@ -119,6 +119,26 @@ impl Builtins {
     }
 }
 
+/// Every package this machine can run, as `GET /v1/packages` answers it.
+pub(crate) fn packages(
+    service: &crate::service::Service,
+) -> Result<Arc<Registry>, api::error::Error> {
+    use api::error::Error;
+    let runtime = crate::native_executor::NativeDiscovery::from_env()
+        .runtime_bin
+        .map_err(|refusal| Error::unavailable(refusal.code, refusal.detail))?
+        .ok_or_else(|| {
+            Error::unavailable(
+                "runtime_unavailable",
+                "this process has no runtime binary to describe",
+            )
+        })?;
+    service
+        .registry
+        .current(&runtime)
+        .map_err(|e| Error::internal("describe_failed", e.to_string()))
+}
+
 fn sha256_file(path: &Path) -> io::Result<String> {
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();

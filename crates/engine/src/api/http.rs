@@ -539,15 +539,7 @@ async fn gpus(State(m): State<Machine>, headers: HeaderMap) -> Answer {
 async fn packages(State(m): State<Machine>, headers: HeaderMap) -> Answer {
     let caller = m.caller(&headers)?;
     caller.machine()?;
-    let registry = m
-        .call(|runs| {
-            let runtime = crate::native_executor::NativeDiscovery::from_env()
-                .runtime_bin
-                .map_err(|refusal| Error::unavailable(refusal.code, refusal.detail))?
-                .ok_or_else(|| Error::unavailable("runtime_unavailable", "this process has no runtime binary to describe"))?;
-            runs.service.registry.current(&runtime).map_err(|e| Error::internal("describe_failed", e.to_string()))
-        })
-        .await?;
+    let registry = m.call(|runs| crate::registry::packages(&runs.service)).await?;
     Ok(json(StatusCode::OK, &*registry))
 }
 

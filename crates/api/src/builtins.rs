@@ -94,10 +94,7 @@ impl BuiltinPackage {
 
     /// Human-readable package title (`FLUX.2 Klein`, `MiniMax H3`, `Qwen Image 2.1`).
     pub fn title(&self) -> String {
-        if self.package == "_/flux-2" {
-            return "FLUX.2 Klein".to_owned();
-        }
-        tool::title(&self.shown(), self.summary)
+        tool::package_title(self.package, self.summary)
     }
 
     /// Project the canonical `cozy.package/1` manifest JSON directly from [`Self::spec`].

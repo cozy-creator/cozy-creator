@@ -115,7 +115,7 @@ pub(crate) async fn listed_for(
 async fn list_tools(api: &Arc<Api>, asked: Asked) -> Result<Json<Tools>, Refusal> {
     let hub = runs::hub(api, asked.hub.as_deref().unwrap_or_default());
     let q = asked.q.as_deref().map(str::trim).filter(|q| !q.is_empty());
-    let built_in: Vec<Tool> = builtins::tools();
+    let built_in: Vec<Tool> = api.registry.current(&api.calcifer).await.map_err(Refusal)?.tools();
     let seen_packages: BTreeSet<String> = built_in.iter().map(|tool| tool.package.clone()).collect();
     let wasm_tools: Vec<Tool> = api
         .packages
@@ -495,7 +495,8 @@ pub(crate) async fn browse(
 pub(crate) async fn installed_packages(
     State(api): State<Arc<Api>>,
 ) -> Result<Json<InstalledPackages>, Refusal> {
-    let packages = api.packages.list_installed().map_err(Refusal)?;
+    let registry = api.registry.current(&api.calcifer).await.map_err(Refusal)?;
+    let packages = api.packages.list_installed(&registry).map_err(Refusal)?;
     Ok(Json(InstalledPackages { packages }))
 }
 
@@ -1113,6 +1114,8 @@ mod tests {
         let machines = crate::machines::Machines::start(calcifer.clone(), home, root.path(), &config);
         machines.close();
         let api = Api::new(calcifer, machines, "toolbox-wasm-test");
+        api.registry
+            .hold(::api::registry::Registry::from_describe(&builtins::described(), "test").unwrap());
         (root, api)
     }
 

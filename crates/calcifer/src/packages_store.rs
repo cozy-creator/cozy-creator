@@ -28,6 +28,7 @@ use std::{
 
 use api::{
     builtins,
+    registry::{Entry, Registry},
     calcifer::{
         StagedInput, node,
         tool::{self, InstalledPackage, PackageSource, Tool, UninstalledPackage},
@@ -533,13 +534,10 @@ impl PackagesStore {
         })
     }
 
-    /// List every installed package: all embedded built-in Strassen/LLM packages first, followed by
+    /// List every installed package: the local machine's built-in packages first, followed by
     /// locally installed `.wasm` packages from `~/.cozy/packages/installed.json`.
-    pub(crate) fn list_installed(&self) -> Result<Vec<InstalledPackage>, Error> {
-        let mut out: Vec<InstalledPackage> = builtins::all()
-            .iter()
-            .map(builtin_to_installed)
-            .collect();
+    pub(crate) fn list_installed(&self, registry: &Registry) -> Result<Vec<InstalledPackage>, Error> {
+        let mut out: Vec<InstalledPackage> = registry.packages.iter().map(builtin_to_installed).collect();
 
         let index = self.read_index()?;
         for record in index.packages.values() {
@@ -921,15 +919,15 @@ impl InstalledRecord {
     }
 }
 
-fn builtin_to_installed(builtin: &builtins::BuiltinPackage) -> InstalledPackage {
+fn builtin_to_installed(builtin: &Entry) -> InstalledPackage {
     InstalledPackage {
-        package: builtin.package.to_owned(),
-        name: builtin.shown(),
+        package: builtin.package.clone(),
+        name: shown(&builtin.package),
         title: builtin.title(),
-        summary: builtin.summary.to_owned(),
+        summary: builtin.summary().to_owned(),
         source: PackageSource::Builtin,
-        runtime: Some(builtin.runtime.as_str().to_owned()),
-        version: builtin.release.to_owned(),
+        runtime: Some(builtin.runtime().to_owned()),
+        version: builtin.release.clone(),
         sha256: None,
         size_bytes: None,
         wit_version: None,
@@ -1225,7 +1223,8 @@ mod tests {
         let store = PackagesStore::new(dir.path().join("packages"));
 
         // Initially lists all built-ins and zero wasm tools.
-        let initial = store.list_installed().unwrap();
+        let described = Registry::from_describe(&builtins::described(), "test").unwrap();
+        let initial = store.list_installed(&described).unwrap();
         assert_eq!(initial.len(), builtins::all().len());
         assert!(initial.iter().all(|p| p.source == PackageSource::Builtin && !p.removable));
         assert!(store.tools().is_empty());
@@ -1448,7 +1447,7 @@ mod tests {
         )
         .unwrap();
         let dangling_store = PackagesStore::new(dangling_root);
-        let err = dangling_store.list_installed().unwrap_err();
+        let err = dangling_store.list_installed(&Registry::default()).unwrap_err();
         assert_eq!(err.code, "package_store_symlink");
 
         // Oversized interface.json fails cleanly with package_interface_too_large.

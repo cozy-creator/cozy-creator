@@ -1022,6 +1022,14 @@ pub fn first_of(word: &str) -> String {
     format!("{word}_1")
 }
 
+/// A package's title in the toolbox: [`title`] of its shown name, except FLUX.2's, whose summary doesn't name it.
+pub fn package_title(package: &str, summary: &str) -> String {
+    if package == "_/flux-2" {
+        return "FLUX.2 Klein".to_owned();
+    }
+    title(&crate::names::shown(package), summary)
+}
+
 /// A package in words: its name as its own description (`summary`) writes it, `minimax-h3`'s "MiniMax H3 video with sound…" MiniMax H3 and
 /// `qwen-image-2`'s "…with Qwen Image 2.1" Qwen Image 2.1. One whose description doesn't name it: its last part's words, `krea-2` Krea 2,
 /// and a word with no vowel upper case, `sdxl` SDXL.
