@@ -63,6 +63,9 @@ pub trait WeightByteSource: Send + Sync {
     fn load_weight_bytes(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError>;
 }
 
+#[cfg(test)]
+mod rebind_tests;
+
 /// Runtime configuration for [`LiveExecBackend`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveBackendConfig {
@@ -355,8 +358,10 @@ impl LiveExecBackend {
         &self.stats
     }
 
-    /// Attach an external [`WeightByteSource`] (e.g., TensorFS checkpoint store).
+    /// Publish a new source version. Rebind even the same provider after changing
+    /// its contents. Explicitly registered weights continue to take precedence.
     pub fn bind_weight_source(&mut self, source: Arc<dyn WeightByteSource>) {
+        self.invalidate_weight_bindings(None);
         self.weight_source = Some(source);
     }
 
@@ -367,7 +372,42 @@ impl LiveExecBackend {
         key: impl Into<String>,
         bytes: Vec<u8>,
     ) {
-        self.host_weights.insert((slot.into(), key.into()), bytes);
+        let binding = (slot.into(), key.into());
+        if self.host_weights.get(&binding) == Some(&bytes) {
+            return;
+        }
+        self.invalidate_weight_bindings(Some(&binding));
+        self.host_weights.insert(binding, bytes);
+    }
+
+    /// Plans keep their keys and shapes across value changes. Retire a single
+    /// override or all keys backed by the outgoing provider.
+    fn invalidate_weight_bindings(&mut self, replaced: Option<&(String, String)>) {
+        let affected = |key: &(String, String)| match replaced {
+            Some(binding) => key == binding,
+            None => !self.host_weights.contains_key(key),
+        };
+        if let Some(binding) = replaced {
+            self.cpu_pinned.remove(binding);
+        } else {
+            self.cpu_pinned.retain(|key, _| !affected(key));
+        }
+        for slot in self.cpu_staged.values_mut() {
+            slot.offsets.retain(|key, _| !affected(key));
+        }
+        #[cfg(feature = "cuda")]
+        if let Some(state) = &mut self.cuda_state {
+            if state.pinned.keys().any(affected) {
+                // A captured graph can reference these addresses. Drain both
+                // streams and retire replay before releasing their storage.
+                self.drain_and_release_ephemeral();
+            } else {
+                // Staged values are never captured. Keep the ring allocation.
+                for slot in state.staged.values_mut() {
+                    slot.offsets.retain(|key, _| !affected(key));
+                }
+            }
+        }
     }
 
     /// Register `f32` host weights encoded as little-endian `F32` bytes.
