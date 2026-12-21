@@ -27,6 +27,9 @@ struct KernelAttrEntry {
     int block_threads;
     int (*occupancy_out)[kMaxAttrDevices];
     std::atomic<uint64_t> configured_mask;
+    std::atomic<uint64_t> ready_ctx_token[kMaxAttrDevices];
+    std::atomic<uint64_t> failed_ctx_token[kMaxAttrDevices];
+    std::atomic<int> last_error[kMaxAttrDevices];
     KernelAttrEntry* next;
 
     KernelAttrEntry(const void* fn, int smem_bytes, int threads, int (*occ_out)[kMaxAttrDevices]) noexcept
@@ -35,12 +38,21 @@ struct KernelAttrEntry {
           block_threads(threads),
           occupancy_out(occ_out),
           configured_mask(0ull),
-          next(nullptr) {}
+          next(nullptr) {
+        for (int i = 0; i < kMaxAttrDevices; ++i) {
+            ready_ctx_token[i].store(0ull, std::memory_order_relaxed);
+            failed_ctx_token[i].store(0ull, std::memory_order_relaxed);
+            last_error[i].store(static_cast<int>(cudaSuccess), std::memory_order_relaxed);
+        }
+    }
 };
+
+struct KernelAttrRegistrar;
 
 void register_kernel_attr(KernelAttrEntry* entry) noexcept;
 void init_registered_kernel_attrs_for_current_context() noexcept;
-cudaError_t ensure_kernel_attrs_for_current_device(cudaStream_t stream, int* out_device = nullptr) noexcept;
+cudaError_t ensure_kernel_attrs_for_current_device(
+    KernelAttrRegistrar& registrar, cudaStream_t stream, int* out_device = nullptr) noexcept;
 int device_max_optin_smem(int device) noexcept;
 
 struct KernelAttrRegistrar {
@@ -88,7 +100,7 @@ using FnCuCtxGetCurrent = int (*)(void**);
 using FnCuCtxGetId = int (*)(void*, unsigned long long*);
 
 std::atomic<KernelAttrEntry*> g_attr_head{nullptr};
-std::atomic<uint64_t> g_configured_ctx_token[kMaxAttrDevices];
+std::atomic<uint64_t> g_device_init_ctx_token[kMaxAttrDevices];
 uint64_t g_active_ctx_token[kMaxAttrDevices];  // guarded by attr_init_mutex()
 std::atomic<int> g_optin_smem[kMaxAttrDevices];
 std::atomic<FnCuCtxGetCurrent> g_cu_ctx_get_current{nullptr};
@@ -166,7 +178,45 @@ uint64_t probe_cuda_context_token(bool* out_driver_loaded) noexcept {
                : uint64_t{1};
 }
 
-cudaError_t init_registered_kernel_attrs_for_device(int dev) {
+cudaError_t configure_entry_locked(KernelAttrEntry* e, int dev, uint64_t bit, int optin) noexcept {
+    if (e->func == nullptr || e->max_dynamic_smem_bytes > optin) {
+        e->configured_mask.fetch_and(~bit, std::memory_order_release);
+        return cudaSuccess;
+    }
+    if ((e->configured_mask.load(std::memory_order_acquire) & bit) != 0ull) return cudaSuccess;
+    if (e->max_dynamic_smem_bytes >= kDefaultDynamicSmemLimit) {
+        const cudaError_t attr_err = cudaFuncSetAttribute(
+            e->func, cudaFuncAttributeMaxDynamicSharedMemorySize, e->max_dynamic_smem_bytes);
+        if (attr_err != cudaSuccess) { (void)cudaGetLastError(); return attr_err; }
+    }
+    if (e->occupancy_out != nullptr && e->block_threads > 0) {
+        int blocks = 0;
+        const cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
+            &blocks, e->func, e->block_threads, static_cast<size_t>(e->max_dynamic_smem_bytes),
+            cudaOccupancyDisableCachingOverride);
+        if (occ_err != cudaSuccess || blocks <= 0) {
+            (void)cudaGetLastError();
+            return occ_err != cudaSuccess ? occ_err : cudaErrorInvalidConfiguration;
+        }
+        (*e->occupancy_out)[dev] = blocks;
+    }
+    e->configured_mask.fetch_or(bit, std::memory_order_release);
+    return cudaSuccess;
+}
+
+void publish_entry_locked(KernelAttrEntry* e, int dev, uint64_t tok, cudaError_t err) noexcept {
+    if (tok == kUnconfiguredCtxToken) return;
+    if (err == cudaSuccess) {
+        e->ready_ctx_token[dev].store(tok, std::memory_order_release);
+        e->failed_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_relaxed);
+    } else {
+        e->last_error[dev].store(static_cast<int>(err), std::memory_order_relaxed);
+        e->ready_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_relaxed);
+        e->failed_ctx_token[dev].store(tok, std::memory_order_release);
+    }
+}
+
+cudaError_t init_registered_kernel_attrs_for_device(int dev, KernelAttrEntry* target = nullptr) {
     if (dev < 0 || dev >= kMaxAttrDevices) return cudaErrorInvalidDevice;
     const uint64_t bit = uint64_t{1} << static_cast<unsigned>(dev);
 
@@ -175,8 +225,8 @@ cudaError_t init_registered_kernel_attrs_for_device(int dev) {
     bool driver_loaded = false;
     const uint64_t pre_ctx_token = probe_cuda_context_token(&driver_loaded);
     const uint64_t pre_expected = driver_loaded ? pre_ctx_token : kNoDriverCtxToken;
-    if (pre_expected != kUnconfiguredCtxToken &&
-        g_configured_ctx_token[dev].load(std::memory_order_acquire) == pre_expected) {
+    if (target != nullptr && pre_expected != kUnconfiguredCtxToken &&
+        target->ready_ctx_token[dev].load(std::memory_order_acquire) == pre_expected) {
         return cudaSuccess;
     }
 
@@ -185,13 +235,26 @@ cudaError_t init_registered_kernel_attrs_for_device(int dev) {
     // readiness bits so every eligible kernel is reconfigured on the recreated context.
     if (g_active_ctx_token[dev] != kUnconfiguredCtxToken &&
         (pre_expected == kUnconfiguredCtxToken || g_active_ctx_token[dev] != pre_expected)) {
-        g_configured_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_release);
+        g_device_init_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_release);
+        g_optin_smem[dev].store(0, std::memory_order_release);
         for (KernelAttrEntry* e = g_attr_head.load(std::memory_order_acquire);
              e != nullptr; e = e->next) {
+            e->ready_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_release);
+            e->failed_ctx_token[dev].store(kUnconfiguredCtxToken, std::memory_order_release);
+            e->last_error[dev].store(static_cast<int>(cudaSuccess), std::memory_order_relaxed);
             e->configured_mask.fetch_and(~bit, std::memory_order_acq_rel);
             if (e->occupancy_out != nullptr) (*e->occupancy_out)[dev] = 0;
         }
         g_active_ctx_token[dev] = kUnconfiguredCtxToken;
+    }
+
+    if (pre_expected != kUnconfiguredCtxToken &&
+        g_device_init_ctx_token[dev].load(std::memory_order_acquire) == pre_expected) {
+        if (target == nullptr) return cudaSuccess;
+        const cudaError_t err =
+            configure_entry_locked(target, dev, bit, g_optin_smem[dev].load(std::memory_order_acquire));
+        publish_entry_locked(target, dev, pre_expected, err);
+        return err;
     }
 
     int optin = 0;
@@ -200,42 +263,13 @@ cudaError_t init_registered_kernel_attrs_for_device(int dev) {
     if (optin_err != cudaSuccess) return optin_err;
     g_optin_smem[dev].store(optin, std::memory_order_release);
 
-    bool all_ok = true;
-    cudaError_t first_err = cudaSuccess;
-    for (KernelAttrEntry* e = g_attr_head.load(std::memory_order_acquire);
-         e != nullptr; e = e->next) {
-        if (e->func == nullptr || e->max_dynamic_smem_bytes > optin) continue;
-        if ((e->configured_mask.load(std::memory_order_acquire) & bit) != 0ull) continue;
-        bool ok = true;
-        if (e->max_dynamic_smem_bytes >= kDefaultDynamicSmemLimit) {
-            const cudaError_t attr_err = cudaFuncSetAttribute(
-                e->func, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                e->max_dynamic_smem_bytes);
-            if (attr_err != cudaSuccess) {
-                ok = false;
-                all_ok = false;
-                if (first_err == cudaSuccess) first_err = attr_err;
-                (void)cudaGetLastError();
-            }
-        }
-        if (ok && e->occupancy_out != nullptr && e->block_threads > 0) {
-            int blocks = 0;
-            const cudaError_t occ_err = cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
-                &blocks, e->func, e->block_threads,
-                static_cast<size_t>(e->max_dynamic_smem_bytes),
-                cudaOccupancyDisableCachingOverride);
-            if (occ_err == cudaSuccess && blocks > 0) {
-                (*e->occupancy_out)[dev] = blocks;
-            } else {
-                ok = false;
-                all_ok = false;
-                if (first_err == cudaSuccess) {
-                    first_err = (occ_err != cudaSuccess) ? occ_err : cudaErrorInvalidConfiguration;
-                }
-                (void)cudaGetLastError();
-            }
-        }
-        if (ok) e->configured_mask.fetch_or(bit, std::memory_order_release);
+    KernelAttrEntry* const head = g_attr_head.load(std::memory_order_acquire);
+    cudaError_t first_err = cudaSuccess, target_err = cudaSuccess;
+    for (KernelAttrEntry* e = head; e != nullptr; e = e->next) {
+        const cudaError_t err = configure_entry_locked(e, dev, bit, optin);
+        e->last_error[dev].store(static_cast<int>(err), std::memory_order_relaxed);
+        if (err != cudaSuccess && first_err == cudaSuccess) first_err = err;
+        if (e == target) target_err = err;
     }
 
     // Re-probe after runtime calls (which may lazily create a primary context after reset).
@@ -244,15 +278,15 @@ cudaError_t init_registered_kernel_attrs_for_device(int dev) {
     const uint64_t post_token = post_driver_loaded ? post_ctx_token : kNoDriverCtxToken;
     if (post_token != kUnconfiguredCtxToken) {
         g_active_ctx_token[dev] = post_token;
+        for (KernelAttrEntry* e = head; e != nullptr; e = e->next) {
+            publish_entry_locked(
+                e, dev, post_token,
+                static_cast<cudaError_t>(e->last_error[dev].load(std::memory_order_relaxed)));
+        }
+        g_device_init_ctx_token[dev].store(post_token, std::memory_order_release);
     }
 
-    if (!all_ok) {
-        return first_err != cudaSuccess ? first_err : cudaErrorUnknown;
-    }
-    if (post_token != kUnconfiguredCtxToken) {
-        g_configured_ctx_token[dev].store(post_token, std::memory_order_release);
-    }
-    return cudaSuccess;
+    return target != nullptr ? target_err : first_err;
 }
 
 }  // namespace
@@ -286,18 +320,20 @@ void init_registered_kernel_attrs_for_current_context() noexcept {
     }
 }
 
-cudaError_t ensure_kernel_attrs_for_current_device(cudaStream_t stream, int* out_device) noexcept {
+cudaError_t ensure_kernel_attrs_for_current_device(
+    KernelAttrRegistrar& registrar, cudaStream_t stream, int* out_device) noexcept {
     int dev = 0;
     const cudaError_t dev_err = cudaGetDevice(&dev);
     if (dev_err != cudaSuccess) return dev_err;
     if (out_device != nullptr) *out_device = dev;
     if (dev < 0 || dev >= kMaxAttrDevices) return cudaErrorInvalidDevice;
 
+    KernelAttrEntry& entry = registrar.entry;
     bool driver_loaded = false;
     const uint64_t ctx_token = probe_cuda_context_token(&driver_loaded);
     const uint64_t expected_token = driver_loaded ? ctx_token : kNoDriverCtxToken;
     if (expected_token != kUnconfiguredCtxToken &&
-        g_configured_ctx_token[dev].load(std::memory_order_acquire) == expected_token) {
+        entry.ready_ctx_token[dev].load(std::memory_order_acquire) == expected_token) {
         return cudaSuccess;
     }
 
@@ -310,10 +346,16 @@ cudaError_t ensure_kernel_attrs_for_current_device(cudaStream_t stream, int* out
         return cap_err;
     }
     if (cap_status != cudaStreamCaptureStatusNone) {
+        if (expected_token != kUnconfiguredCtxToken &&
+            entry.failed_ctx_token[dev].load(std::memory_order_acquire) == expected_token) {
+            const auto err = static_cast<cudaError_t>(
+                entry.last_error[dev].load(std::memory_order_relaxed));
+            return err != cudaSuccess ? err : cudaErrorUnknown;
+        }
         return cudaErrorStreamCaptureUnsupported;
     }
     try {
-        return init_registered_kernel_attrs_for_device(dev);
+        return init_registered_kernel_attrs_for_device(dev, &entry);
     } catch (...) {
         return cudaErrorUnknown;
     }

@@ -267,8 +267,8 @@ cudaError_t run(const Args& a, cudaStream_t stream) {
     auto* kernel = &gemm_w4a8_mma_kernel<BM, BN, WM, WN, Stages, Out>;
     if constexpr (smem >= strassen::kernels::kDefaultDynamicSmemLimit) {
         int device = 0;
-        const cudaError_t e =
-            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+        const cudaError_t e = strassen::kernels::ensure_kernel_attrs_for_current_device(
+            W4A8KernelAttrs<BM, BN, WM, WN, Stages, Out>::kRegistrar, stream, &device);
         if (e != cudaSuccess) return e;
         if (!W4A8KernelAttrs<BM, BN, WM, WN, Stages, Out>::kRegistrar.is_configured(device)) {
             return cudaErrorInvalidConfiguration;

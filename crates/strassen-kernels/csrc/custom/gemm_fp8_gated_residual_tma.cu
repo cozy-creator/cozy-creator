@@ -425,7 +425,7 @@ struct Sm120Fp8EvtResGate {
         auto params = Kernel::to_underlying_arguments(args, cutlass_ws);
 
         const cudaError_t attr_err =
-            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+            strassen::kernels::ensure_kernel_attrs_for_current_device(kAttrRegistrar, stream, &device);
         if (attr_err != cudaSuccess) {
             return attr_err;
         }
@@ -477,7 +477,7 @@ struct Sm120Fp8EvtResGate {
         auto params = Kernel::to_underlying_arguments(args, workspace);
 
         const cudaError_t attr_err =
-            strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+            strassen::kernels::ensure_kernel_attrs_for_current_device(kAttrRegistrar, stream, &device);
         if (attr_err != cudaSuccess) {
             return attr_err;
         }

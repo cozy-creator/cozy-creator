@@ -558,8 +558,8 @@ struct HopperAttnAttrs {
 template <bool kSparse, bool kReturnLse>
 cudaError_t ensure_hopper_smem(cudaStream_t stream) {
     int dev = 0;
-    const cudaError_t err =
-        strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &dev);
+    const cudaError_t err = strassen::kernels::ensure_kernel_attrs_for_current_device(
+        HopperAttnAttrs<kSparse, kReturnLse>::kRegistrar, stream, &dev);
     if (err != cudaSuccess) {
         return err;
     }

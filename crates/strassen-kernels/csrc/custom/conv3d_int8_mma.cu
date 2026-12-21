@@ -13,8 +13,8 @@ template <typename OutT, int BM, int BN, int BK, int WM, int WN, int STAGES>
 int run(const conv8::ConvParams &p, cudaStream_t stream) {
   if (!conv8::conv_fits<BK, STAGES>(p.C)) return -1;
   int device = 0;
-  const cudaError_t init_err =
-      strassen::kernels::ensure_kernel_attrs_for_current_device(stream, &device);
+  const cudaError_t init_err = strassen::kernels::ensure_kernel_attrs_for_current_device(
+      conv8::ConvKernelAttrs<OutT, BM, BN, BK, WM, WN, STAGES>::kRegistrar, stream, &device);
   if (init_err != cudaSuccess) return static_cast<int>(init_err);
   const int optin = strassen::kernels::device_max_optin_smem(device);
   if (optin <= 0 || conv8::conv_smem<OutT, BM, BN, BK, WM, WN, STAGES>() > static_cast<size_t>(optin)) return -1;
