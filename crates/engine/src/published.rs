@@ -1222,7 +1222,7 @@ impl Publisher {
                         .map(|m| (sha256::hex(&m.digest), m.length)),
                     c.source,
                     c.profiles,
-                    // Adapter order and scale are part of what the slot runs.
+                    // Adapter order and strength are part of what the slot runs.
                     c.adapters
                         .iter()
                         .map(|a| [
@@ -1232,7 +1232,7 @@ impl Publisher {
                             &a.manifest,
                             &a.component,
                             &a.source_component,
-                            &a.scale,
+                            &a.strength,
                             &a.source
                         ])
                         .collect::<Vec<_>>()
@@ -3122,6 +3122,7 @@ fn apply_adapters(
     };
     let (mut selections, mut names, mut unread) = (vec![], vec![], vec![]);
     for adapter in &choice.adapters {
+        adapter.refuse_retired_scale()?;
         let mut name = if adapter.source.is_empty() { adapter.model.clone() } else { adapter.source.clone() };
         // The Hub model whose card says its recommended strength: a named one's, or a held one's as it was pulled.
         let mut carded = (adapter.source.is_empty() && !adapter.model.starts_with("local/")).then(|| adapter.model.clone());
@@ -3169,7 +3170,7 @@ fn apply_adapters(
             made.header.id()
         };
         // Given none (a call's `Lora(ref)`), its release's recommended strength, else 1 (cl-1281; Calcifer fills a request's).
-        let strength = if adapter.scale.is_empty() {
+        let strength = if adapter.strength.is_empty() {
             match carded.zip(source).map(|(model, source)| release_strength(source, &model)) {
                 Some(Ok(strength)) => strength.unwrap_or(1.0),
                 Some(Err(why)) => {
@@ -3179,10 +3180,10 @@ fn apply_adapters(
                 None => 1.0,
             }
         } else {
-            adapter.scale.parse::<f64>().map_err(|_| {
+            adapter.strength.parse::<f64>().map_err(|_| {
                 (
                     "model_override_invalid",
-                    format!("adapter scale {:?} is not a decimal", adapter.scale),
+                    format!("adapter strength {:?} is not a decimal", adapter.strength),
                 )
             })?
         };

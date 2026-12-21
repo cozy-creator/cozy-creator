@@ -575,7 +575,7 @@ pub(crate) async fn recommended_groups(
             for adapter in models
                 .iter()
                 .flat_map(|choice| choice.adapters.iter())
-                .filter(|a| a.scale.is_empty())
+                .filter(|a| a.strength.is_empty())
             {
                 if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
                     && org != "local"
@@ -642,7 +642,7 @@ pub(crate) async fn recommended_groups(
         for adapter in models
             .iter_mut()
             .flat_map(|choice| choice.adapters.iter_mut())
-            .filter(|a| a.scale.is_empty())
+            .filter(|a| a.strength.is_empty())
         {
             let mut strength = None;
             if let (true, Some((org, name))) = (adapter.source.is_empty(), adapter.model.split_once('/'))
@@ -664,7 +664,7 @@ pub(crate) async fn recommended_groups(
                     });
                 }
             }
-            adapter.scale = strength
+            adapter.strength = strength
                 .and_then(|s| refs::strength(&s.to_string()).ok())
                 .unwrap_or_else(|| "1".to_owned());
         }

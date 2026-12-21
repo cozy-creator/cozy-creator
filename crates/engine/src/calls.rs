@@ -1551,7 +1551,7 @@ fn model_choices(
                 _ => return Err(refuse(format!("for {name}: a LoRA's strength is not a number"))),
             };
             choice.adapters.push(match held(raw) {
-                Some(header) => api::machine::Adapter { manifest: header, scale: strength, ..Default::default() },
+                Some(header) => api::machine::Adapter { manifest: header, strength, ..Default::default() },
                 None => ModelRef::parse(raw).map_err(invalid)?.adapter(&strength),
             });
         }

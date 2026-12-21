@@ -51,8 +51,7 @@ struct ComposedAdapterLayer {
 struct ComposedAdapterRef {
     #[serde(rename = "ref", default)]
     reference: String,
-    #[serde(default)]
-    scale: f64,
+    strength: f64,
     #[serde(default)]
     component: String,
 }
@@ -437,7 +436,7 @@ fn load_composed_view_loras_for_component(
             .filter(|a| a.component.is_empty() || a.component == comp_name)
             .collect();
         if !relevant_adapters.is_empty()
-            && relevant_adapters.iter().all(|a| a.scale == 0.0)
+            && relevant_adapters.iter().all(|a| a.strength == 0.0)
         {
             return Ok(Vec::new());
         }
@@ -456,7 +455,7 @@ fn load_composed_view_loras_for_component(
         }
         let alias = format!("adapter_{idx}");
         if layers_by_alias.contains_key(&alias) {
-            ordered_aliases.push((alias, ad.reference.clone(), ad.scale as f32));
+            ordered_aliases.push((alias, ad.reference.clone(), ad.strength as f32));
         }
     }
     for alias in layers_by_alias.keys() {
@@ -1279,7 +1278,7 @@ mod tests {
 
         // Composed adapter view (`transformer/model_adapters.json` created by UI/CLI `--lora`).
         let graph = json!({
-            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "scale": 0.85, "component": "transformer"}],
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "strength": 0.85, "component": "transformer"}],
             "layers": [{
                 "component": "transformer",
                 "target": "mode_blocks.image.0.ff.linear_in",
@@ -1352,9 +1351,9 @@ mod tests {
         assert_eq!(dual_slots[1].0, "image.models.identity_lora");
 
         // Regression test: zero-strength composed view (`--lora foo:0.0` -> `layers: []`,
-        // `scale: 0.0`) must load cleanly as an empty `LoraSet` instead of failing.
+        // `strength: 0.0`) must load cleanly as an empty `LoraSet` instead of failing.
         let zero_graph = json!({
-            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "scale": 0.0, "component": "transformer"}],
+            "adapters": [{"ref": "anwoj/flux3-klein-identity-v1@0.1.0", "strength": 0.0, "component": "transformer"}],
             "layers": []
         });
         let zero_graph_obj = store
