@@ -407,6 +407,67 @@ impl Drop for CtxPushGuard<'_> {
     }
 }
 
+/// Owned RAII retention lease on one CUDA device's primary context (`cuDeviceGet` +
+/// `cuDevicePrimaryCtxRetain` paired with `cuDevicePrimaryCtxRelease_v2` on drop, `cr-422`).
+/// Keeps the primary context alive for the full lifetime of dependent handles (such as
+/// `NcclProcessRankComm`) even on fresh workers where `varena` has not been opened yet.
+pub struct PrimaryCtxLease {
+    driver: CudaDriver,
+    dev: CuDevice,
+    ctx: CuContext,
+}
+
+// SAFETY: `CudaDriver` is `Send + Sync`; `CuDevice` is a handle and `CuContext` stays retained
+// until `Drop` releases the process-wide primary context reference count.
+unsafe impl Send for PrimaryCtxLease {}
+// SAFETY: CUDA primary context retention count is process-wide and thread-safe.
+unsafe impl Sync for PrimaryCtxLease {}
+
+impl PrimaryCtxLease {
+    /// Resolve `ordinal` via `cuDeviceGet`, retain its primary CUDA context, and verify it carries
+    /// no sticky fatal fault (`varena` poison state + `cuCtxSynchronize()`).
+    pub fn retain_checked(ordinal: c_int, op_name: &str) -> Result<Self> {
+        if let Some(mgr) = varena::GpuMemoryManager::get(ordinal) && mgr.is_poisoned() {
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: varena GPU memory manager on device {ordinal} is poisoned before {op_name}"
+            )));
+        }
+        let driver = CudaDriver::load()?;
+        let dev = driver.device_get(ordinal)?;
+        let ctx = driver.device_primary_ctx_retain(dev)?;
+        if ctx.is_null() {
+            // SAFETY: Balances `device_primary_ctx_retain(dev)`.
+            let _ = unsafe { driver.device_primary_ctx_release(dev) };
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: null primary context for device {ordinal}"
+            )));
+        }
+        let lease = Self { driver, dev, ctx };
+        lease.with_pushed(|| {
+            let Some(sync_fn) = lease.driver.cu_ctx_synchronize else {
+                return Ok(());
+            };
+            // SAFETY: `lease.ctx` is bound as current context on this thread by `with_pushed`.
+            CudaDriver::check_ctx_sync_result(ordinal, op_name, unsafe { sync_fn() })
+        })?;
+        Ok(lease)
+    }
+
+    /// Push this retained primary context onto the current thread for the duration of `f`.
+    pub fn with_pushed<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        // SAFETY: `self.ctx` stays retained in `self` until after `_push` drops.
+        let _push = unsafe { self.driver.ctx_push_current(self.ctx) }?;
+        f()
+    }
+}
+
+impl Drop for PrimaryCtxLease {
+    fn drop(&mut self) {
+        // SAFETY: Balances `device_primary_ctx_retain(self.dev)` after dependent handles drop.
+        let _ = unsafe { self.driver.device_primary_ctx_release(self.dev) };
+    }
+}
+
 impl CudaDriver {
     /// Load `nvcuda.dll` (Windows) or `libcuda.so.1` / `libcuda.so` (Linux) and resolve
     /// context/stream/graph/mem entrypoints.
@@ -1326,6 +1387,22 @@ impl CudaDriver {
         };
         // SAFETY: Caller guarantees an active CUDA context on the calling thread.
         check_cu("cuCtxSynchronize", unsafe { sync_fn() })
+    }
+
+    /// Classify a raw `cuCtxSynchronize()` `CUresult`: returns `Ok(())` on `0`,
+    /// `Error::DeviceFault("cuda_context_poisoned: ...")` ONLY on sticky fatal `CUresult` codes,
+    /// and regular non-poisoning [`check_cu`] (`OutOfMemory` / `Kernel`) on non-sticky errors.
+    fn check_ctx_sync_result(ordinal: c_int, op_name: &str, rc: c_int) -> Result<()> {
+        if rc == 0 {
+            return Ok(());
+        }
+        if crate::cuda_errors::is_sticky_cu_result(rc) || rc == 721 {
+            return Err(Error::DeviceFault(format!(
+                "cuda_context_poisoned: device {ordinal} primary context unhealthy before {op_name}: {}",
+                crate::cuda_errors::format_cu_error("cuCtxSynchronize", rc)
+            )));
+        }
+        check_cu("cuCtxSynchronize", rc)
     }
 
     /// # Safety
@@ -18837,5 +18914,18 @@ mod conv2d_fallback_tests {
         let ptr = backing.as_ptr();
         let slab = RegisteredHostSlab::register_or_fallback(None, backing);
         assert!(!slab.is_cuda_registered() && slab.len() == 4096 && slab.as_ptr() == ptr && slab.as_slice()[0] == 0x5A);
+    }
+
+    #[test]
+    fn cr422_ctx_sync_classifier_only_poisons_on_sticky_cu_results() {
+        assert!(CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 0).is_ok());
+        for sticky in [214, 700, 709, 710, 719, 721, 999] {
+            let err = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", sticky).unwrap_err();
+            assert!(err.is_device_fault() && err.to_string().contains("cuda_context_poisoned"), "code {sticky}: {err}");
+        }
+        let oom = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 2).unwrap_err();
+        assert!(oom.is_oom() && !oom.is_device_fault());
+        let non_sticky = CudaDriver::check_ctx_sync_result(0, "ncclCommInitRank", 900).unwrap_err();
+        assert!(!non_sticky.is_device_fault() && !non_sticky.to_string().contains("cuda_context_poisoned"));
     }
 }
