@@ -50,7 +50,7 @@ use crate::plugin_video_exec::{
     resolve_orbit_orb360_lora_from_weights, select_minimax_h3_checkpoints_from_weights,
 };
 use crate::plugin_video_req::{
-    H3_DEFAULT_FULL_STEPS, H3_DEFAULT_TURBO_STEPS, MinimaxH3PreparedRequest,
+    H3_DEFAULT_FULL_STEPS, H3_DEFAULT_TURBO_STEPS, H3GuideWindow, MinimaxH3PreparedRequest,
     parse_minimax_h3_wire_request, resolve_canvas_from_media_dims, wire_fields_for_h3_entrypoint,
 };
 use crate::ref2va::{Ref2VaPackedPlan, RefKind, RefLayoutEntry, clip_latent_frames, clip_size};
@@ -738,13 +738,13 @@ fn build_h3_geometry_and_segments_for_dry_run(
     Ok((h3_geom, segs))
 }
 
-struct ResolvedH3DryRunPlan {
-    requested_trunk: Option<MinimaxH3Variant>,
-    geom: H3SequenceGeometry,
-    segs: Vec<RefSegmentMeta>,
-    sched: H3DualSchedule,
-    attn_policy: Option<AttentionPolicy>,
-    has_active_loras: bool,
+pub(crate) struct ResolvedH3DryRunPlan {
+    pub(crate) requested_trunk: Option<MinimaxH3Variant>,
+    pub(crate) geom: H3SequenceGeometry,
+    pub(crate) segs: Vec<RefSegmentMeta>,
+    pub(crate) sched: H3DualSchedule,
+    pub(crate) attn_policy: Option<AttentionPolicy>,
+    pub(crate) has_active_loras: bool,
 }
 
 fn h3_latent_hw(width: u32, height: u32) -> (u32, u32) {
@@ -756,7 +756,7 @@ fn h3_audio_rows(frames: u32) -> usize {
     (audio_latent_num_frames(frames.max(H3_MIN_FRAMES)) as usize) * (H3_AUDIO_CHANNELS as usize)
 }
 
-fn resolve_h3_dry_run_plan(
+pub(crate) fn resolve_h3_dry_run_plan(
     arch: SmArch, geom: &DenoiseGeometry, weights: &WeightSlots,
     prepared: Option<&PreparedInvocation>, options: &DryRunOptions, ctx_has_loras: bool,
 ) -> ModelResult<ResolvedH3DryRunPlan> {
@@ -797,12 +797,21 @@ fn resolve_h3_dry_run_plan(
                         RefKind::Audio => refs.push(RefLayoutEntry::audio(h3_audio_rows(r.num_frames))),
                     }
                 }
-                if let Some(ref guide) = r.guide_video {
-                    let (vw, vh) = guide.probe_video_dimensions().unwrap_or((r.width, r.height));
-                    let (gh, gw) = clip_size(vw, vh, true).unwrap_or((r.height, r.width));
-                    let t_lat = video_latent_num_frames(align_num_frames(r.num_frames.max(H3_MIN_FRAMES)).unwrap_or(H3_MIN_FRAMES)).unwrap_or(5);
-                    let (lh, lw) = h3_latent_hw(gw, gh);
-                    refs.push(RefLayoutEntry::video(t_lat, lh, lw, 0));
+                let mut effective_frames = r.num_frames;
+                if let Some(ref guide) = r.guide_video
+                    && r.retake.is_none()
+                {
+                    let probed_frames = guide.probe_video_24fps_frame_count().map(|(c, _)| c);
+                    let has_audio = guide.probe_video_has_audio().unwrap_or(true);
+                    let gw = H3GuideWindow::resolve(r.num_frames, probed_frames, has_audio);
+                    effective_frames = gw.target_frames;
+                    let (lh, lw) = h3_latent_hw(r.width, r.height);
+                    refs.push(RefLayoutEntry::video(
+                        gw.guide_video_latents,
+                        lh,
+                        lw,
+                        gw.guide_audio_rows,
+                    ));
                 }
                 for (carry_f, carry_a) in r.continuation.as_ref().map(|c| (c.carry_frames, c.carry_audio)).into_iter()
                     .chain(r.pickup.as_ref().map(|p| (p.carry_frames, true)))
@@ -811,7 +820,7 @@ fn resolve_h3_dry_run_plan(
                     let (lh, lw) = h3_latent_hw(r.width, r.height);
                     refs.push(RefLayoutEntry::context(Some([video_latent_num_frames(aligned).unwrap_or(5), lh, lw]), if carry_a { h3_audio_rows(aligned) } else { 0 }));
                 }
-                let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(r.width, r.height, r.num_frames, text_tokens, keyframes, &refs)?;
+                let (h3_geom, segs) = build_h3_geometry_and_segments_for_dry_run(r.width, r.height, effective_frames, text_tokens, keyframes, &refs)?;
                 let sched = H3DualSchedule::build(r.steps, r.turbo).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
                 let wl = if r.turbo { ModelWorkload::H3Turbo } else { ModelWorkload::H3Regular };
                 return Ok(ResolvedH3DryRunPlan {

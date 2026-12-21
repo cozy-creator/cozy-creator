@@ -225,8 +225,12 @@ pub fn starts_with_section_header(text: &str) -> bool {
 /// into canonical Ref2VA `<section>:` headers without dropping user text or touching `[Shot N]` /
 /// `[task]` tags.
 pub fn normalize_prompt_headers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for raw in text.split_inclusive('\n') {
+    let body = match split_alignment_instruction(text) {
+        (Some(_), rest) => rest,
+        (None, _) => text,
+    };
+    let mut out = String::with_capacity(body.len());
+    for raw in body.split_inclusive('\n') {
         let (line, nl) = raw.strip_suffix('\n').map_or((raw, false), |s| (s, true));
         let clean = line.strip_suffix('\r').unwrap_or(line);
         if let Some(p) = parse_section_line(clean)
@@ -331,20 +335,18 @@ pub fn fl2va_prompt(
     duration_s: f64,
 ) -> String {
     let stripped = strip_ref2va_headings(text);
-    let (existing_inst, rest) = split_alignment_instruction(&stripped);
+    let (_, rest) = split_alignment_instruction(&stripped);
     let body = if rest.is_empty() || has_imd_header(rest) || starts_with_base_audio_header(rest) {
         rest.to_owned()
     } else {
         format!("integrated_multimodal_description: {rest}")
     };
-    let inst_owned = existing_inst.map(str::to_owned).or_else(|| {
-        keyframe_alignment_instruction(
-            has_first_frame,
-            has_last_frame,
-            final_shot_index(text),
-            duration_s,
-        )
-    });
+    let inst_owned = keyframe_alignment_instruction(
+        has_first_frame,
+        has_last_frame,
+        final_shot_index(rest),
+        duration_s,
+    );
     let combined = match (inst_owned, body.is_empty()) {
         (Some(inst), true) => inst,
         (Some(inst), false) => format!("{inst}\n\n{body}"),
@@ -1155,6 +1157,62 @@ fn strip_ref2va_headings(text: &str) -> String {
     out
 }
 
+fn parse_ascii_digits(s: &str) -> Option<&str> {
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    (n > 0).then(|| &s[n..])
+}
+
+fn parse_ascii_decimal(s: &str) -> Option<&str> {
+    let rest = parse_ascii_digits(s)?;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        parse_ascii_digits(after_dot)
+    } else {
+        Some(rest)
+    }
+}
+
+/// Strictly match only the exact structured alignment instruction templates emitted by
+/// [`keyframe_alignment_instruction`] (I2VA / FL2VA / L2VA). Arbitrary user prose starting with
+/// `"For the target video,"` or `"How the reference pictures align..."` never matches.
+fn is_generated_alignment_instruction(line: &str) -> bool {
+    if line == I2VA_ALIGNMENT_INSTRUCTION {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix("For the target video, at ")
+        && let Some(rest) = parse_ascii_decimal(rest)
+        && let Some(rest) =
+            rest.strip_prefix(" seconds into the target video, <Picture 1> (from [Shot ")
+        && let Some(rest) = parse_ascii_digits(rest)
+        && rest == "]) is fully referenced."
+    {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix(
+        "How the reference pictures align with the target video \u{2014} Picture 1 (from Shot ",
+    ) && let Some(rest) = parse_ascii_digits(rest)
+        && let Some(rest) = rest.strip_prefix(") aligns with the ")
+        && let Some(rest) = parse_ascii_decimal(rest)
+        && let Some(rest) =
+            rest.strip_prefix("-second mark of the target video; Picture 2 (from Shot ")
+        && let Some(rest) = parse_ascii_digits(rest)
+        && let Some(rest) = rest.strip_prefix(") aligns with the ")
+        && let Some(rest) = parse_ascii_decimal(rest)
+        && rest == "-second mark of the target video."
+    {
+        return true;
+    }
+    if let Some(rest) = line.strip_prefix(
+        "How the reference pictures align with the target video \u{2014} <Picture 1> (from [Shot ",
+    ) && let Some(rest) = parse_ascii_digits(rest)
+        && let Some(rest) = rest.strip_prefix("]) aligns with the ")
+        && let Some(rest) = parse_ascii_decimal(rest)
+        && rest == "-second mark of the target video."
+    {
+        return true;
+    }
+    false
+}
+
 fn split_alignment_instruction(body: &str) -> (Option<&str>, &str) {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -1165,10 +1223,7 @@ fn split_alignment_instruction(body: &str) -> (Option<&str>, &str) {
         None => (trimmed, ""),
     };
     let clean = first_line.strip_suffix('\r').unwrap_or(first_line).trim();
-    let lower = clean.to_ascii_lowercase();
-    if lower.starts_with("for the target video,")
-        || lower.starts_with("how the reference pictures align with the target video")
-    {
+    if is_generated_alignment_instruction(clean) {
         (Some(clean), rest.trim_start())
     } else {
         (None, trimmed)
@@ -1438,5 +1493,45 @@ detailed_description:
         assert!(vcall.warnings.iter().any(|w| w.contains("[video editing]")));
         assert!(vcall.prompt.contains("<Audio 1> is the synchronized audio track of <Video 1>."));
         assert!(vcall.prompt.contains("[reference generation + audio reuse]"));
+    }
+
+    #[test]
+    fn alignment_detection_preserves_user_prose_and_recomputes_on_reformat() {
+        // Ordinary prose starting with "For the target video," or "How the reference pictures align..."
+        // must NEVER be stripped or mistaken for a generated alignment header.
+        let dog_prose = "For the target video, a dog runs across a sunlit park.\nThen it leaps into a creek.";
+        let t2va = fl2va_prompt(dog_prose, false, false, 5.0);
+        assert_eq!(t2va, format!("integrated_multimodal_description: {dog_prose}\n\nnon_diegetic_music: N/A"));
+        let i2va = fl2va_prompt(dog_prose, true, false, 5.0);
+        assert_eq!(
+            i2va,
+            format!("{I2VA_ALIGNMENT_INSTRUCTION}\n\nintegrated_multimodal_description: {dog_prose}\n\nnon_diegetic_music: N/A")
+        );
+        let diagram_prose = "How the reference pictures align with the target video is sketched on a chalkboard.";
+        assert!(fl2va_prompt(diagram_prose, false, false, 5.0).starts_with(&format!("integrated_multimodal_description: {diagram_prose}")));
+        assert_eq!(normalize_prompt_headers(dog_prose), dog_prose);
+
+        // Re-formatting an already-formatted FL2VA prompt recomputes alignment from current frames & duration.
+        let orig = fl2va_prompt("[Shot 1] Rain begins. [Shot 2] Lantern glows.", true, true, 8.0);
+        assert!(orig.contains("Shot 2) aligns with the 8.00-second mark"));
+
+        let longer = fl2va_prompt(&orig, true, true, 12.0);
+        assert!(longer.contains("Shot 2) aligns with the 12.00-second mark") && !longer.contains("8.00-second mark"));
+
+        let edited_one_shot = orig.replace(" [Shot 2] Lantern glows.", "");
+        let shrunk = fl2va_prompt(&edited_one_shot, true, true, 5.0);
+        assert!(shrunk.contains("Picture 2 (from Shot 1) aligns with the 5.00-second mark"));
+
+        let to_i2va = fl2va_prompt(&orig, true, false, 12.0);
+        assert!(to_i2va.starts_with(I2VA_ALIGNMENT_INSTRUCTION) && !to_i2va.contains("Picture 2"));
+
+        let to_l2va = fl2va_prompt(&orig, false, true, 6.0);
+        assert!(to_l2va.starts_with("How the reference pictures align with the target video \u{2014} <Picture 1> (from [Shot 2]) aligns with the 6.00-second mark"));
+
+        let to_t2va = fl2va_prompt(&orig, false, false, 12.0);
+        assert!(to_t2va.starts_with("integrated_multimodal_description: [Shot 1]") && !to_t2va.contains("aligns with"));
+
+        let to_ref2va = normalize_prompt_headers(&orig);
+        assert!(to_ref2va.starts_with("detailed_description:\n[Shot 1]") && !to_ref2va.contains("aligns with"));
     }
 }
