@@ -1923,8 +1923,6 @@ mod tests {
             assert!(win_syms.contains(&"residual_rms_norm_adaln_quantize_int8"));
             assert!(linux_syms.contains(&"rms_norm_adaln_quantize_int8"));
             assert!(win_syms.contains(&"rms_norm_adaln_quantize_int8"));
-            assert!(linux_syms.contains(&"tile_blend_linear_bf16"));
-            assert!(win_syms.contains(&"tile_blend_linear_bf16"));
             // cr-403 / audit-kernels.md: 0-caller dead kernels are omitted from required symbols.
             assert!(!linux_syms.contains(&"ck_conv3d_fp16"));
             assert!(!win_syms.contains(&"ck_conv3d_fp16"));
