@@ -4285,9 +4285,16 @@ impl SharedLlmClientCache {
                     // Warm idle CUDA context residual only; soft-unload frees 0 bytes and
                     // `reclaim_idle_if_above(SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES)` will not kill it.
                     0
-                } else if let Some(rpc) = rpc_bytes {
+                } else if let Some(rpc) = rpc_bytes
+                    && rpc > 0
+                    && bytes.saturating_sub(rpc) <= SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES
+                {
+                    // `bytes` is just our known RPC weight bytes + warm CUDA context residual;
+                    // soft-unload frees `rpc` bytes while leaving the warm context.
                     rpc.min(bytes)
                 } else {
+                    // Either no RPC snapshot or a sibling reloaded the shared daemon above our
+                    // stale RPC snapshot: full bare-metal NVML footprint is reclaimable.
                     bytes
                 }
             }

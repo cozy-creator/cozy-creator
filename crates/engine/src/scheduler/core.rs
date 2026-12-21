@@ -30,6 +30,10 @@ pub(super) struct GpuRecord {
     #[serde(default)] pub(super) can_serve_concurrent_borrower: bool,
     /// `None` = no real VRAM telemetry reported yet; `Some(0)` = truthful reported zero free bytes (`B4b`).
     pub(super) nvml_free: Option<u64>, pub(super) reclaimable: u64,
+    /// `true` once a live mid-invoke `ResidencyReport` has arrived for the current `Busy` job;
+    /// cleared on `Exclusive` dispatch, `JobFinished`, and respawn so Tier-1 co-residency never
+    /// counts stale quiescent idle-TE/pinned reclaimability while a job is running (`cl-1443`).
+    #[serde(default)] pub(super) busy_report_received: bool,
     pub(super) pinned: u64, pub(super) nccl_comm: u64, pub(super) host_used: u64, pub(super) warm_models: BTreeSet<String>,
     pub(super) remaining_ms: Option<u64>, pub(super) last_step_ms: Option<u64>,
 }
@@ -37,6 +41,13 @@ impl GpuRecord {
     fn from_info(i: &GpuDeviceInfo) -> Self { Self { ordinal: i.ordinal, total_vram: i.total_vram_bytes, incarnation: 1, nvml_free: None, ..Default::default() } }
     pub(super) fn avail_vram(&self) -> u64 {
         let raw = self.nvml_free.map_or(self.total_vram, |f| f.saturating_add(self.reclaimable));
+        if self.total_vram > 0 { raw.min(self.total_vram) } else { raw }
+    }
+    /// Available VRAM while `Busy` for Tier-1 co-residency: only adds `reclaimable` after a live
+    /// mid-invoke `ResidencyReport` has arrived for the active job (never stale quiescent TE bytes).
+    pub(super) fn busy_avail_vram(&self) -> u64 {
+        let rec = if self.busy_report_received { self.reclaimable } else { 0 };
+        let raw = self.nvml_free.map_or(self.total_vram, |f| f.saturating_add(rec));
         if self.total_vram > 0 { raw.min(self.total_vram) } else { raw }
     }
     pub(super) fn is_live(&self) -> bool { self.registered && !matches!(self.state, GpuState::Out { .. }) }
@@ -179,7 +190,8 @@ impl Core {
                 GpuState::Busy { job_id, gang_gpus, phase } if !phase.is_peak() => (
                     gang_gpus.len() == 1 && !self.coresident_by_gpu.contains_key(gpu)
                         && r.total_vram >= SHARED_INTERACTIVE_MIN_GPU_BYTES
-                        && r.nvml_free.is_some_and(|free| free.saturating_add(r.reclaimable) >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES),
+                        && r.nvml_free.is_some()
+                        && r.busy_avail_vram() >= SHARED_INTERACTIVE_MIN_AVAIL_BYTES,
                     // Owner decision (2026-12-20): only single-GPU jobs are yieldable for Tier 2 preemption;
                     // multi-GPU gangs never pause for interactive requests.
                     (gang_gpus.len() == 1
@@ -228,6 +240,7 @@ impl Core {
             },
             Event::ResidencyReport { gpu, worker_incarnation, residency } => if let Some(r) = self.gpus.get_mut(&gpu).filter(|r| r.incarnation == worker_incarnation) {
                 (r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (Some(residency.nvml_free_bytes), residency.varena_reclaimable_bytes, residency.varena_pinned_bytes, residency.nccl_comm_bytes, residency.host_ram_used_bytes);
+                r.busy_report_received = matches!(r.state, GpuState::Busy { .. });
                 r.warm_models = residency.resident_models.into_iter().filter(|m| m.tier == ResidencyTier::Gpu && !m.construction.is_empty()).map(|m| m.construction).collect();
                 self.pump(at, &mut cmds);
             },
@@ -292,6 +305,7 @@ impl Core {
                 } else {
                     if self.preemptions.contains_key(&job_id) { self.on_victim_finished_early(at, job_id); }
                     for g in &run.gang_gpus { if let Some(r) = self.gpus.get_mut(g).filter(|r| matches!(r.state, GpuState::Busy { job_id: jid, .. } if jid == job_id)) {
+                        r.busy_report_received = false;
                         if let Some(co_id) = self.coresident_by_gpu.remove(g) { (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: co_id, gang_gpus: vec![g.clone()], phase: StagePhase::Encode }, None, None); if let Some(co) = self.running.get_mut(&co_id) { co.coresident_on = None; } }
                         else { (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Healthy { idle_since: at }, None, None); }
                     } }
@@ -409,7 +423,7 @@ impl Core {
         if exited_inc.is_some_and(|inc| inc < r.incarnation) { return; }
         let respawn = exited_inc.map(|_| {
             r.incarnation = r.incarnation.saturating_add(1);
-            (r.registered, r.can_serve_concurrent_borrower, r.nvml_free, r.reclaimable, r.pinned, r.nccl_comm, r.host_used) = (false, false, None, 0, 0, 0, 0);
+            (r.registered, r.can_serve_concurrent_borrower, r.nvml_free, r.reclaimable, r.busy_report_received, r.pinned, r.nccl_comm, r.host_used) = (false, false, None, 0, false, 0, 0, 0);
             r.warm_models.clear();
             r.incarnation
         });
@@ -728,10 +742,11 @@ impl Core {
             let r = self.gpus.get_mut(gpu).expect("valid gpu");
             match mode {
                 DispatchMode::Exclusive => {
-                    // Clear prior quiescent `reclaimable` bytes (which may include idle TE sidecar
-                    // and quiescent pinned weights) so Tier-1 co-residency never relies on stale
-                    // between-invoke reclaimability while this job is active (`cl-1443`).
-                    r.reclaimable = 0;
+                    // Preserve quiescent `r.reclaimable` across standalone-LLM runs that do not
+                    // emit a permanent-worker `ResidencyReport` on finish, while clearing
+                    // `busy_report_received` so Tier-1 co-residency ignores stale quiescent
+                    // reclaimability until a live mid-invoke report arrives (`cl-1443`).
+                    r.busy_report_received = false;
                     (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: spec.id, gang_gpus: gang_gpus.clone(), phase: StagePhase::Encode }, rem, None);
                 }
                 DispatchMode::Borrowed { victim_job_id } => r.state = GpuState::Suspended { victim_job_id, lending_gpu: gpu.clone(), borrower_job_id: Some(spec.id) },
@@ -1267,9 +1282,11 @@ mod tests {
     }
 
     #[test]
-    fn exclusive_dispatch_clears_stale_quiescent_reclaimable_for_tier1() {
+    fn exclusive_dispatch_ignores_stale_quiescent_reclaimable_for_tier1_without_deadlocking_next_llm() {
+        // (a) On an 80 GiB GPU, prior quiescent report has 12 GiB free + 16 GiB idle TE/pinned
+        //     reclaimable (sum 28 GiB >= 24 GiB). While Job 1 is actively `Busy` without a live
+        //     mid-invoke report, Tier-1 co-residency MUST ignore stale quiescent `reclaimable`.
         let mut c = boot(1, PairwiseTopology::SingleGpu, 80, 128);
-        // Prior quiescent report had 12 GiB free + 16 GiB idle TE/pinned reclaimable (sum 28 GiB >= 24 GiB).
         let _ = c.apply(Tick(5), Event::ResidencyReport {
             gpu: gpu(0),
             worker_incarnation: 1,
@@ -1282,12 +1299,41 @@ mod tests {
                 ..Default::default()
             },
         });
-        // Exclusive dispatch must clear stale quiescent `reclaimable` so Tier-1 co-residency
-        // does not assume the idle TE is reclaimable while Job 1 is actively running.
         let disp = c.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "ltx", vec![1])));
         assert_eq!(dispatched(&disp), vec![JobId(1)]);
-        let ov = &c.gpu_status_overlays()[&gpu(0)];
-        assert_eq!(ov.varena_reclaimable_bytes, 0);
-        assert!(!ov.tier1_capable, "stale quiescent reclaimable must not enable Tier-1 co-residency");
+        assert!(!c.gpu_status_overlays()[&gpu(0)].tier1_capable, "stale quiescent reclaimable must not enable Tier-1 co-residency");
+        let mut intr = job(2, JobPriority::Interactive, "qwen4", vec![1]);
+        intr.independent_borrower_path = true;
+        intr.per_rank_vram_bytes = 18 * GIB;
+        intr.concurrent_vram_bytes = 18 * GIB;
+        assert!(c.apply(Tick(11), Event::SubmitJob(intr)).is_empty(), "interactive job must not Tier-1 co-reside on stale quiescent reclaimable");
+
+        // (b) On a 32 GiB GPU (`UI-4` `ltx-2.5 -> qwen4/ask #1 -> qwen4/ask #2`), `qwen4/ask #1`
+        //     (22 GiB standalone LLM, no post-finish permanent ResidencyReport) finishes cleanly
+        //     and `qwen4/ask #2` (22 GiB) MUST dispatch immediately without deadlocking.
+        let mut s = boot(1, PairwiseTopology::SingleGpu, 32, 128);
+        let _ = s.apply(Tick(5), Event::ResidencyReport {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            residency: GpuResidency {
+                gpu: gpu(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 15 * GIB,
+                varena_reclaimable_bytes: 16 * GIB,
+                ..Default::default()
+            },
+        });
+        let mut ask1 = job(10, JobPriority::Interactive, "qwen4", vec![1]);
+        ask1.per_rank_vram_bytes = 22 * GIB;
+        assert_eq!(dispatched(&s.apply(Tick(10), Event::SubmitJob(ask1))), vec![JobId(10)]);
+        let _ = s.apply(Tick(20), Event::JobFinished { job_id: JobId(10), ok: true, detail: String::new() });
+        let mut ask2 = job(11, JobPriority::Interactive, "qwen4", vec![1]);
+        ask2.per_rank_vram_bytes = 22 * GIB;
+        assert_eq!(
+            dispatched(&s.apply(Tick(21), Event::SubmitJob(ask2))),
+            vec![JobId(11)],
+            "2nd 22 GiB standalone LLM turn must dispatch immediately after 1st finishes without a permanent ResidencyReport"
+        );
     }
 }

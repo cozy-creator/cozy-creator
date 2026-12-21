@@ -19682,16 +19682,22 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
 
         // 6. Missing Unix socket for detached shared daemon returns 0 when NVML returns None/Some(0).
         drop(sock_file);
-        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(0)), 0);
-        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 0);
+        #[cfg(unix)]
+        {
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(0)), 0);
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 0);
+        }
 
-        // 7. After synchronous unload confirms 0 VRAM (and NVML <= 1.5 GiB context), report 0.
+        // 7. After synchronous unload confirms 0 VRAM (and NVML <= 1.5 GiB context), report 0,
+        //    but if a sibling reloads 14 GiB into the shared daemon (`probed > 1.5 GiB` while our
+        //    stale RPC snapshot is 0), bare-metal NVML must still report the 14 GiB as reclaimable.
         cache.record_memory_snapshot(Some(crate::llm_client::LlmMemorySnapshot {
             vram_live_bytes: Some(0),
             resident_vram_bytes: Some(0),
             ..Default::default()
         }));
         assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(512 << 20)), 0);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 14 * GIB_U64);
     }
 
     #[test]
