@@ -89,6 +89,10 @@ pub struct Core {
     #[serde(default)] comm_use_seq: u64,
     pub(super) active_comm_init: Option<CommKey>, pending_comm_inits: VecDeque<PendingCommInit>,
     #[serde(with = "btreemap_entries")] aborting_ranks: BTreeMap<CommKey, (u64, u64, BTreeSet<PhysicalGpuId>)>,
+    /// GPUs currently awaiting `NcclCommAborted` or `WorkerExited` for an aborted `Initializing`
+    /// communicator (`cr-422`): excluded from immediate placement so a 1-GPU job never lands on a
+    /// peer still wedged inside `ncclCommInitRank` before the shell kills & respawns it.
+    #[serde(default)] aborting_init_gpus: BTreeMap<PhysicalGpuId, (u64, u64)>,
     host_ram_by_job: BTreeMap<JobId, u64>, shared_slabs: BTreeMap<String, (u64, BTreeSet<JobId>)>,
     gpu_attached_slabs: BTreeMap<PhysicalGpuId, BTreeMap<String, usize>>,
     next_comm_id: u64, next_comm_generation: u64, next_attempt_id: u64,
@@ -358,10 +362,23 @@ impl Core {
             }
             Event::NcclCommAborted { comm_id, comm_generation, gang_gpus, gpu, worker_incarnation } => {
                 let key = CommKey::new(gang_gpus);
-                if self.gpus.get(&gpu).is_some_and(|r| r.incarnation == worker_incarnation) && self.aborting_ranks.get_mut(&key).is_some_and(|(c, g, p)| (*c, *g) == (comm_id, comm_generation) && { p.remove(&gpu); p.is_empty() }) {
-                    self.aborting_ranks.remove(&key);
-                    if matches!(self.comms.get(&key), Some(CommState::Aborting { comm_id: c, comm_generation: g }) if (*c, *g) == (comm_id, comm_generation)) { self.comms.remove(&key); self.comm_last_used.remove(&key); }
-                    self.pump_all(at, &mut cmds);
+                if self.gpus.get(&gpu).is_some_and(|r| r.incarnation == worker_incarnation) {
+                    let mut should_pump = self
+                        .aborting_init_gpus
+                        .get(&gpu)
+                        .is_some_and(|&ids| ids == (comm_id, comm_generation))
+                        && self.aborting_init_gpus.remove(&gpu).is_some();
+                    if self.aborting_ranks.get_mut(&key).is_some_and(|(c, g, p)| (*c, *g) == (comm_id, comm_generation) && { p.remove(&gpu); p.is_empty() }) {
+                        self.aborting_ranks.remove(&key);
+                        if matches!(self.comms.get(&key), Some(CommState::Aborting { comm_id: c, comm_generation: g }) if (*c, *g) == (comm_id, comm_generation)) {
+                            self.comms.remove(&key);
+                            self.comm_last_used.remove(&key);
+                        }
+                        should_pump = true;
+                    }
+                    if should_pump {
+                        self.pump_all(at, &mut cmds);
+                    }
                 }
             }
             Event::GangStepStopped { stamp, gpu, step_idx, collectives_drained } => self.on_gang_step_stopped(at, stamp, gpu, step_idx, collectives_drained, &mut cmds),
@@ -400,6 +417,7 @@ impl Core {
             r.gpu_faulted = true;
         }
         (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Out { reason: reason.clone() }, None, None);
+        self.aborting_init_gpus.remove(&gpu);
         if respawn.is_some() { self.gpu_attached_slabs.remove(&gpu); }
         self.isolate_gpu_fault(at, &gpu, &reason, cmds);
         if let Some(next_incarnation) = respawn { cmds.push(Command::SpawnWorker { gpu, next_incarnation }); }
@@ -439,10 +457,14 @@ impl Core {
         cmds.push(Command::FailJob { job_id, reason: reason.to_owned() });
     }
     pub(super) fn abort_comm_peers(&mut self, key: &CommKey, comm_id: u64, comm_generation: u64, exclude: Option<&PhysicalGpuId>, reason: &str, cmds: &mut Vec<Command>) {
+        let from_init = matches!(self.comms.get(key), Some(CommState::Initializing { .. }));
         let mut waiting = BTreeSet::new();
         for peer in key.0.iter().filter(|p| exclude != Some(*p)) {
             if let Some(r) = self.gpus.get(peer).filter(|r| r.is_live()) {
                 waiting.insert(peer.clone());
+                if from_init {
+                    self.aborting_init_gpus.insert(peer.clone(), (comm_id, comm_generation));
+                }
                 cmds.push(Command::AbortNcclComm { gpu: peer.clone(), worker_incarnation: r.incarnation, comm_id, comm_generation, gang_gpus: key.0.clone(), reason: reason.to_owned() });
             }
         }
@@ -581,7 +603,7 @@ impl Core {
             let r = &self.gpus[g];
             let idle = matches!(r.state, GpuState::Healthy { .. }) || matches!(r.state, GpuState::DrainingForGang { target_job } if target_job == spec.id);
             let vram = r.total_vram >= spec.per_rank_vram_bytes && (!matches!(r.state, GpuState::Healthy { .. }) || r.avail_vram() >= spec.per_rank_vram_bytes);
-            if idle_only { r.registered && idle && vram && r.avail_vram() >= spec.per_rank_vram_bytes } else { r.is_live() && vram }
+            if idle_only { r.registered && idle && vram && r.avail_vram() >= spec.per_rank_vram_bytes && !self.aborting_init_gpus.contains_key(g) } else { r.is_live() && vram }
         }).collect()
     }
     fn gpu_score(&self, gpu: &PhysicalGpuId, spec: &JobSpec) -> (bool, bool, bool, i64) {
@@ -720,19 +742,25 @@ impl Core {
         self.running.insert(spec.id, RunningJob { attempt_id, priority: spec.priority, gang_gpus, comm, per_rank_host_ram_bytes: spec.per_rank_host_ram_bytes, per_rank_host_ram_credit_bytes: credit_ceiling, slab_id, canceling: None, not_yieldable: None, borrowed_from_victim, coresident_on, resumed_awaiting_progress: false });
     }
     fn pump_pending_comm_inits(&mut self, at: Tick, cmds: &mut Vec<Command>) {
+        let mut idx = 0usize;
         while self.active_comm_init.is_none() {
-            let Some(p) = self.pending_comm_inits.front().cloned() else { break };
+            let Some(p) = self.pending_comm_inits.get(idx).cloned() else { break };
             if !self.queued.contains_key(&p.job_id) || !p.key.0.iter().all(|g| self.gpus.get(g).is_some_and(GpuRecord::is_live)) {
-                self.pending_comm_inits.pop_front();
+                self.pending_comm_inits.remove(idx);
+                continue;
+            }
+            if p.key.0.iter().any(|g| self.aborting_init_gpus.contains_key(g)) {
+                idx += 1;
                 continue;
             }
             if let Some(&CommState::Ready { comm_id, comm_generation, .. }) = self.comms.get(&p.key) {
-                self.pending_comm_inits.pop_front();
+                self.pending_comm_inits.remove(idx);
                 if let Some(e) = self.queued.remove(&p.job_id) { self.dispatch_job(at, e.spec, p.key.0, Some((comm_id, comm_generation)), cmds); }
                 continue;
             }
             if matches!(self.comms.get(&p.key), Some(CommState::Aborting { .. } | CommState::Minting { .. } | CommState::Initializing { .. })) {
-                break;
+                idx += 1;
+                continue;
             }
             // Enforce per-GPU live communicator ceiling (`MAX_LIVE_COMMS_PER_GPU == 2`, `B3b`):
             // evict LRU unused `Ready` comms with acknowledgment before initializing a 3rd group.
@@ -752,8 +780,8 @@ impl Core {
                     self.abort_comm_peers(&vk, vcid, vcgen, None, "evict_comm_slot_limit", cmds);
                 }
             }
-            if blocked_by_slots { break; }
-            self.pending_comm_inits.pop_front();
+            if blocked_by_slots { idx += 1; continue; }
+            self.pending_comm_inits.remove(idx);
             (self.next_comm_id, self.next_comm_generation) = (self.next_comm_id + 1, self.next_comm_generation + 1);
             let (comm_id, comm_generation, rank0) = (self.next_comm_id, self.next_comm_generation, p.key.rank0().expect("gang").clone());
             self.active_comm_init = Some(p.key.clone());
@@ -1189,5 +1217,46 @@ mod tests {
         });
         assert_eq!(dispatched(&drop_cmds), vec![JobId(31)]);
         assert_eq!(dual.queued_len(), 0);
+    }
+
+    #[test]
+    fn cr422_aborting_init_peer_blocks_placement_and_overlapping_comm_mint() {
+        // 1. 1-GPU job does not land on aborting-init GPU-1 until GPU-1 respawns at incarnation 2.
+        let mut c = boot(2, PairwiseTopology::NvSwitchFull, 24, 64);
+        let mut gang = job(1, JobPriority::Normal, "h3", vec![2]);
+        gang.preferred_gpus = vec![gpu(0), gpu(1)];
+        let m = c.apply(Tick(10), Event::SubmitJob(gang));
+        let (cid, cgen) = match &m[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
+        let _ = c.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid, comm_generation: cgen, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 });
+        assert!(c.apply(Tick(12), Event::SubmitJob(job(2, JobPriority::Normal, "birefnet", vec![1]))).is_empty());
+        let ex0 = c.apply(Tick(13), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "cuda error".into() });
+        assert!(ex0.iter().any(|x| matches!(x, Command::AbortNcclComm { gpu: g, comm_id, .. } if *g == gpu(1) && *comm_id == cid)));
+        assert!(dispatched(&ex0).is_empty() && c.gpu_state(&gpu(1)) == Some(&GpuState::Healthy { idle_since: Tick(13) }));
+        let ex1 = c.apply(Tick(14), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: "wedged in init".into() });
+        assert!(ex1.iter().any(|x| matches!(x, Command::SpawnWorker { gpu: g, next_incarnation: 2 } if *g == gpu(1))));
+        let reg1 = c.apply(Tick(15), Event::WorkerRegistered { gpu: gpu(1), worker_incarnation: 2, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
+        assert!(reg1.iter().any(|x| matches!(x, Command::DispatchGangRank { job_id: JobId(2), gpu: g, worker_incarnation: 2, .. } if *g == gpu(1))));
+
+        // 2. Overlapping Gang B [GPU1, GPU2] queued behind Initializing Gang A [GPU0, GPU1] MUST NOT
+        //    receive MintNcclUniqueId on dying GPU1 (inc 1) while GPU1 is in aborting_init_gpus!
+        let mut c3 = boot(3, PairwiseTopology::NvSwitchFull, 24, 96);
+        let (mut ga, mut gb) = (job(10, JobPriority::Normal, "h3", vec![2]), job(11, JobPriority::Normal, "h3", vec![2]));
+        (ga.preferred_gpus, gb.preferred_gpus) = (vec![gpu(0), gpu(1)], vec![gpu(1), gpu(2)]);
+        let ma = c3.apply(Tick(10), Event::SubmitJob(ga));
+        let (cid_a, cgen_a) = match &ma[0] { Command::MintNcclUniqueId { comm_id, comm_generation, .. } => (*comm_id, *comm_generation), o => panic!("{o:?}") };
+        let _ = c3.apply(Tick(11), Event::NcclUniqueIdMinted { comm_id: cid_a, comm_generation: cgen_a, gang_gpus: vec![gpu(0), gpu(1)], unique_id_b64: "U".into(), worker_incarnation: 1 });
+        assert!(c3.apply(Tick(12), Event::SubmitJob(gb)).is_empty());
+        // Also seed PendingCommInit directly to exercise pump_pending_comm_inits deferral on overlapping GPU1!
+        let ex_a0 = c3.apply(Tick(13), Event::WorkerExited { gpu: gpu(0), worker_incarnation: 1, reason: "cuda error".into() });
+        assert!(ex_a0.iter().any(|x| matches!(x, Command::AbortNcclComm { gpu: g, comm_id, .. } if *g == gpu(1) && *comm_id == cid_a)));
+        assert!(!ex_a0.iter().any(|x| matches!(x, Command::MintNcclUniqueId { .. })), "Gang B must not mint on dying GPU1: {ex_a0:?}");
+        c3.pending_comm_inits.push_back(PendingCommInit { key: CommKey::new(vec![gpu(1), gpu(2)]), job_id: JobId(11) });
+        let mut deferred = Vec::new();
+        c3.pump_pending_comm_inits(Tick(14), &mut deferred);
+        assert!(deferred.is_empty(), "pump_pending_comm_inits must defer overlapping aborting_init_gpus: {deferred:?}");
+        c3.pending_comm_inits.clear();
+        let _ = c3.apply(Tick(15), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: "wedged in init".into() });
+        let reg_b1 = c3.apply(Tick(16), Event::WorkerRegistered { gpu: gpu(1), worker_incarnation: 2, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
+        assert!(reg_b1.iter().any(|x| matches!(x, Command::MintNcclUniqueId { gpu: g, worker_incarnation: 2, gang_gpus, .. } if *g == gpu(1) && *gang_gpus == vec![gpu(1), gpu(2)])));
     }
 }

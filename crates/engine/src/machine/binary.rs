@@ -122,6 +122,34 @@ fn is_unsupported_self_check_error(err: &io::Error) -> bool {
             || msg.contains("unknown option"))
 }
 
+fn stderr_reports_visible_cuda_devices(lower: &str) -> bool {
+    let mut rest = lower;
+    while let Some(pos) = rest.find("found ") {
+        let after = &rest[pos + "found ".len()..];
+        let digits_len = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0
+            && after[..digits_len].parse::<u32>().is_ok_and(|count| count > 0)
+            && after[digits_len..].starts_with(" cuda device")
+        {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Returns `true` when `cozy-llama --self-check --require-gpu` failed solely due to a transient
+/// CUDA VRAM allocation OOM on a busy GPU (`cr-422`), rather than a broken binary, missing shared
+/// library, driver mismatch, SM/PTX fault, or missing GPU.
+fn is_transient_cuda_oom_self_check_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::TimedOut {
+        return false;
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("cudamalloc failed: out of memory")
+        || (lower.contains("out of memory") && stderr_reports_visible_cuda_devices(&lower))
+}
+
 /// Result of probing a `cozy-llama` binary's `--self-check` capability (`cl-1433`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CozyLlamaCheck {
@@ -167,18 +195,26 @@ impl LlamaCheckError {
 /// true), distinguishing modern `--self-check`-capable binaries from legacy `--version`-only builds.
 ///
 /// Fails closed on missing shared libs, glibc mismatch, stub builds, or real `--self-check`
-/// failures (`cr-361`).
+/// failures (`cr-361`), retrying non-GPU `--self-check` on transient busy-GPU CUDA OOM (`cr-422`).
 pub(crate) fn probe_cozy_llama_self_check(
     path: &Path,
     lib_dirs: &[&Path],
     require_gpu: bool,
 ) -> Result<CozyLlamaCheck, String> {
     check_native_header(path)?;
+    probe_cozy_llama_self_check_with(path, require_gpu, |args| probe_command_progressing(path, args, lib_dirs))
+}
+
+fn probe_cozy_llama_self_check_with(
+    path: &Path,
+    require_gpu: bool,
+    mut run_probe: impl FnMut(&[&std::ffi::OsStr]) -> io::Result<String>,
+) -> Result<CozyLlamaCheck, String> {
     let mut args = vec![std::ffi::OsStr::new("--self-check")];
     if require_gpu {
         args.push(std::ffi::OsStr::new("--require-gpu"));
     }
-    match probe_command_progressing(path, &args, lib_dirs) {
+    match run_probe(&args) {
         Ok(out) => Ok(CozyLlamaCheck::SelfCheck(out)),
         Err(e) => {
             if let Some((need, have)) = glibc_needed(path) {
@@ -186,17 +222,20 @@ pub(crate) fn probe_cozy_llama_self_check(
                     "requires glibc {need}, but this machine only has {have}"
                 ));
             }
+            if require_gpu && is_transient_cuda_oom_self_check_error(&e) {
+                tracing::warn!(target: crate::config::MACHINE, path = %path.display(), error = %e, "cozy-llama --self-check --require-gpu hit transient CUDA OOM on busy GPU; retrying --self-check without --require-gpu");
+                return run_probe(&[std::ffi::OsStr::new("--self-check")]).map(CozyLlamaCheck::SelfCheck).map_err(|fb_err| match glibc_needed(path) {
+                    Some((need, have)) => format!("requires glibc {need}, but this machine only has {have}"),
+                    None => format!("{} failed self-check after transient GPU OOM fallback: {fb_err}", path.display()),
+                });
+            }
             if is_unsupported_self_check_error(&e) {
                 tracing::warn!(
                     target: crate::config::MACHINE,
                     path = %path.display(),
                     "cozy-llama binary predates --self-check; falling back to --version verification"
                 );
-                return probe_command_progressing(
-                    path,
-                    &[std::ffi::OsStr::new("--version")],
-                    lib_dirs,
-                )
+                return run_probe(&[std::ffi::OsStr::new("--version")])
                 .map(CozyLlamaCheck::LegacyVersionOnly)
                 .map_err(|ver_err| match glibc_needed(path) {
                     Some((need, have)) => {
@@ -629,5 +668,41 @@ mod tests {
             ok,
             CozyLlamaCheck::LegacyVersionOnly("cozy-llama 0.29.0".into())
         );
+    }
+
+    #[test]
+    fn cr422_self_check_transient_cuda_oom_falls_back_while_real_failures_fail_closed() {
+        let fake = Path::new("/nonexistent/cozy-llama");
+        for oom_stderr in [
+            "exited exit status: 1 (stdout=\"\", stderr=\"ggml_cuda_init: found 4 CUDA devices:\\ncudaMalloc failed: out of memory\")",
+            "exited exit status: 1 (stdout=\"\", stderr=\"ggml_cuda_init: found 1 CUDA devices:\\nCUDA error: out of memory\")",
+        ] {
+            let mut seen: Vec<Vec<String>> = Vec::new();
+            let ok = probe_cozy_llama_self_check_with(fake, true, |args| {
+                seen.push(args.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+                if args.iter().any(|a| *a == "--require-gpu") { Err(io::Error::other(oom_stderr)) } else { Ok("cozy-llama 0.30.0 self-check ok".into()) }
+            }).expect("transient CUDA OOM must fall back to non-GPU --self-check");
+            assert_eq!(ok, CozyLlamaCheck::SelfCheck("cozy-llama 0.30.0 self-check ok".into()));
+            assert_eq!(seen, vec![vec!["--self-check".to_owned(), "--require-gpu".to_owned()], vec!["--self-check".to_owned()]]);
+        }
+        // Failed non-GPU fallback still fails closed.
+        let err_fb = probe_cozy_llama_self_check_with(fake, true, |args| {
+            Err(io::Error::other(if args.iter().any(|a| *a == "--require-gpu") { "cudaMalloc failed: out of memory" } else { "self-check failed: stub build" }))
+        }).expect_err("failed non-GPU fallback must fail closed");
+        assert!(err_fb.contains("transient GPU OOM fallback"));
+        // Real binary/driver/missing-GPU/timeout failures MUST NOT retry and MUST fail closed.
+        for (kind, msg) in [
+            (io::ErrorKind::Other, "error while loading shared libraries: libllama.so: cannot open shared object file"),
+            (io::ErrorKind::Other, "exited exit status: 1 (stdout=\"\", stderr=\"ggml_cuda_init: found 0 CUDA devices:\\nself-check failed: no CUDA GPUs visible\")"),
+            (io::ErrorKind::Other, "exited exit status: 1 (stdout=\"\", stderr=\"ggml_cuda_init: found 0 CUDA devices:\\nout of memory\")"),
+            (io::ErrorKind::Other, "exited exit status: 1 (stdout=\"\", stderr=\"ggml_cuda_init: found 1 CUDA devices:\\nggml GPU kernel self-check failed (check CUDA SM/PTX compatibility)\")"),
+            (io::ErrorKind::Other, "exited exit status: 1 (stdout=\"\", stderr=\"self-check failed: CUDA driver version is insufficient\")"),
+            (io::ErrorKind::Other, "exited exit status: 1 (stdout=\"\", stderr=\"out of memory\")"),
+            (io::ErrorKind::TimedOut, "probe stalled (cudaMalloc failed: out of memory)"),
+        ] {
+            let mut calls = 0usize;
+            let err = probe_cozy_llama_self_check_with(fake, true, |_| { calls += 1; Err(io::Error::new(kind, msg)) }).expect_err("real failure must fail closed");
+            assert_eq!(calls, 1, "real failure must not retry fallback: {err}");
+        }
     }
 }

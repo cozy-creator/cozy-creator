@@ -3123,6 +3123,39 @@ impl ExecutorSession {
         }
     }
 
+    /// Check whether this worker's CUDA context is latched poisoned or fails a live primary-context
+    /// `cuCtxSynchronize` health check after an NCCL failure/abort or aborted invoke (`cr-422`).
+    fn check_cuda_context_health(&self, devices: &[i32], probe_device0_if_empty: bool) -> Option<String> {
+        if let Some(reason) = self.worker_state.cuda_poisoned_reason_for(devices) {
+            return Some(reason);
+        }
+        if self.is_cuda_poisoned() {
+            return Some("CUDA context poisoned".into());
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let probe_devs: Vec<i32> = if !devices.is_empty() { devices.to_vec() } else if probe_device0_if_empty { vec![0] } else { Vec::new() };
+            for dev in probe_devs {
+                if let Err(err) = strassen::internal::cuda_ffi::PrimaryCtxLease::retain_checked(dev, "context health check")
+                    && (err.is_device_fault() || is_sticky_cuda_fault(&err.to_string()))
+                {
+                    return Some(err.to_string());
+                }
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        let _ = probe_device0_if_empty;
+        None
+    }
+
+    fn nccl_init_poisoned_frame(&mut self, devs: &[i32], comm_id: u64, comm_generation: u64, gang_gpus: Vec<executor_api::PhysicalGpuId>, detail: String, reason: String) -> Frame {
+        self.poison_cuda_context_for(devs, &reason);
+        let mut frame = self.nccl_init_failed_frame("init_nccl_comm", CUDA_CONTEXT_POISONED_CODE, comm_id, comm_generation, gang_gpus, detail);
+        frame.quiescent = false;
+        frame.poisoned = reason;
+        frame
+    }
+
     fn on_init_nccl_comm(&mut self, cmd: executor_api::InitNcclComm) -> Frame {
         let gpu = self.worker_state.gpu_uuid();
         let inc = self.worker_state.worker_incarnation();
@@ -3137,6 +3170,10 @@ impl ExecutorSession {
             );
         }
         let comm_id = cmd.effective_comm_id();
+        let devs = self.session_devices();
+        if let Some(reason) = self.check_cuda_context_health(&devs, false) {
+            return self.nccl_init_poisoned_frame(&devs, comm_id, cmd.comm_generation, cmd.gang_gpus, reason.clone(), reason);
+        }
         match self.worker_state.init_nccl_comm_with_ranks(
             comm_id,
             cmd.comm_generation,
@@ -3162,14 +3199,19 @@ impl ExecutorSession {
                 },
                 ..Frame::default()
             },
-            Err(err) => self.nccl_init_failed_frame(
-                "init_nccl_comm",
-                "nccl_init_failed",
-                comm_id,
-                cmd.comm_generation,
-                cmd.gang_gpus,
-                err,
-            ),
+            Err(err) => {
+                if let Some(reason) = is_nccl_cuda_error_message(&err).then(|| err.clone()).or_else(|| self.check_cuda_context_health(&devs, true)) {
+                    return self.nccl_init_poisoned_frame(&devs, comm_id, cmd.comm_generation, cmd.gang_gpus, err, reason);
+                }
+                self.nccl_init_failed_frame(
+                    "init_nccl_comm",
+                    "nccl_init_failed",
+                    comm_id,
+                    cmd.comm_generation,
+                    cmd.gang_gpus,
+                    err,
+                )
+            }
         }
     }
 
@@ -3180,11 +3222,15 @@ impl ExecutorSession {
         let _ = self
             .worker_state
             .abort_nccl_comm_by_id(comm_id, cmd.comm_generation, &cmd.reason);
+        let devs = self.session_devices();
+        let poisoned = self.check_cuda_context_health(&devs, true);
+        if let Some(ref reason) = poisoned { self.poison_cuda_context_for(&devs, reason); }
         Frame {
             event: Some(Event::NcclCommAborted),
             reply: "abort_nccl_comm".into(),
             ok: true,
-            quiescent: true,
+            quiescent: poisoned.is_none(),
+            poisoned: poisoned.unwrap_or_default(),
             comm_id,
             gang_gpus: cmd.gang_gpus,
             comm_generation: cmd.comm_generation,
@@ -7140,7 +7186,11 @@ impl ExecutorSession {
             metrics.plan_verification_mode = Some(step_verification_mode.as_str().to_owned());
         }
         if let Ok(ref mut frame) = result
-            && let Some(reason) = frame_cuda_poisoned_reason(frame)
+            && let Some(reason) = frame_cuda_poisoned_reason(frame).or_else(|| {
+                (!frame.ok || !frame.quiescent || frame.outcome.as_ref().is_none_or(|o| o.terminal != "succeeded"))
+                    .then(|| self.check_cuda_context_health(&target_devs, false))
+                    .flatten()
+            })
         {
             frame.quiescent = false;
             if frame.poisoned.is_empty() {
@@ -11032,6 +11082,19 @@ impl Drop for ActiveYieldGuard {
     }
 }
 
+/// Returns `true` when an `InitNcclComm` failure string indicates a CUDA driver error or
+/// poisoned CUDA context requiring worker retirement & respawn (`cr-422`).
+fn is_nccl_cuda_error_message(msg: &str) -> bool {
+    if is_sticky_cuda_fault(msg) {
+        return true;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unhandled cuda error")
+        || lower.contains("cuda_context_poisoned")
+        || lower.contains("cuda_error_")
+        || lower.contains("ncclunhandledcudaerror")
+}
+
 /// Shared split-stream IPC reader/writer loop powering both [`serve_stream_split`] and
 /// [`serve_stream_split_owned`]. Keeps `Command::Cancel`, `Command::Prewarm`,
 /// `Command::AbortNcclComm`, and the 8-step Option B gang preemption commands (`SuspendGang`,
@@ -11105,12 +11168,21 @@ fn serve_stream_split_impl<R: Read + Send + 'static, W: Write + Send>(
                                     let comm_id = abort.effective_comm_id();
                                     let _ = reader_worker_state
                                         .abort_nccl_comm_by_id(comm_id, abort.comm_generation, &abort.reason);
+                                    let poison_reason = reader_worker_state
+                                        .cuda_poisoned_reason_for(&[0])
+                                        .or_else(|| {
+                                            reader_worker_state
+                                                .is_cuda_poisoned()
+                                                .then(|| "CUDA context poisoned".into())
+                                        });
                                     if let Some(ref sink) = yield_sink {
                                         let frame = Frame {
                                             event: Some(Event::NcclCommAborted),
                                             comm_id,
                                             comm_generation: abort.comm_generation,
                                             gang_gpus: abort.gang_gpus,
+                                            quiescent: poison_reason.is_none(),
+                                            poisoned: poison_reason.unwrap_or_default(),
                                             hello: executor_api::Hello {
                                                 gpu_uuid: reader_worker_state.gpu_uuid().0,
                                                 worker_incarnation: reader_worker_state
@@ -12032,6 +12104,7 @@ fn refusal(reply: &str, code: &str, detail: &str) -> Frame {
     Frame {
         reply: reply.into(),
         ok: false,
+        quiescent: true,
         code: code.into(),
         detail: detail.into(),
         terminal: "refused".into(),
@@ -19511,6 +19584,21 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert_eq!(init_err.gang_gpus, gang);
         assert!(!init_err.hello.gpu_uuid.is_empty());
 
+        // 1b. cr-422: CUDA error classifier & poisoned session fail closed on InitNcclComm/AbortNcclComm.
+        assert!(is_nccl_cuda_error_message("ncclCommInitRank(rank=0, world=2) failed: ncclResult 1: unhandled cuda error"));
+        assert!(is_nccl_cuda_error_message("cuda_context_poisoned: prior fault") && is_nccl_cuda_error_message("CUDA_ERROR_ILLEGAL_ADDRESS"));
+        assert!(!is_nccl_cuda_error_message("exceeded 2-communicator per-GPU limit") && !is_nccl_cuda_error_message("invalid base64 ncclUniqueId"));
+        let mut poisoned_sess = ExecutorSession::new(ServerConfig::default());
+        poisoned_sess.poison_cuda_context("sticky fault prior to nccl init");
+        let p_init = poisoned_sess.handle_command(Command::InitNcclComm(executor_api::InitNcclComm {
+            comm_id: 21, gang_gpus: gang.clone(), comm_generation: 5, rank: 0, world_size: 2, ordered_physical_ranks: vec![0, 1], unique_id_b64: "A".repeat(172), worker_incarnation: 0,
+        })).expect("poisoned init reply");
+        assert!(p_init.event == Some(Event::NcclInitFailed) && !p_init.ok && !p_init.quiescent && p_init.code == CUDA_CONTEXT_POISONED_CODE && p_init.poisoned.contains("sticky fault"));
+        let p_abort = poisoned_sess.handle_command(Command::AbortNcclComm(executor_api::AbortNcclComm {
+            comm_id: 21, gang_gpus: gang.clone(), comm_generation: 5, worker_incarnation: 0, reason: "peer failed".into(),
+        })).expect("poisoned abort reply");
+        assert!(p_abort.event == Some(Event::NcclCommAborted) && !p_abort.quiescent && p_abort.poisoned.contains("sticky fault"));
+
         // 2. Invoke referencing unknown group_generation fails closed with nccl_comm_missing and emits Event::ResidencyReport.
         let spool = dir.path().join("spool-missing-comm");
         let mut inv = match sample_invoke_command("req-missing-comm", &spool) {
@@ -20070,7 +20158,7 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
         assert!(gpu0.snapshot().accounted_free_vram_bytes < 4 * GIB);
         let slab_bytes = 8 * (MIB as usize);
         let host_budget = strassen::internal::weights::GlobalPinnedHostBudget::with_limit(slab_bytes);
-        let reg_slab = |sha: &str, b: &Arc<strassen::internal::weights::GlobalPinnedHostBudget>| {
+        let reg_slab = |sha: &str, b: &strassen::internal::weights::GlobalPinnedHostBudget| {
             let s = Arc::new(strassen::internal::weights::EvictablePinnedSlot::new(strassen::internal::weights::direct_pinned_owner_tag(sha, "transformer", "denoise"), slab_bytes));
             strassen::internal::weights::global_pinned_slab_registry().register(Arc::downgrade(&s) as std::sync::Weak<dyn strassen::internal::weights::EvictablePinnedEntry>);
             s.set(Arc::new(b.try_reserve(slab_bytes).expect("fill host budget")));
