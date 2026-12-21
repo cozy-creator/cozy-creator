@@ -402,12 +402,22 @@ impl HunyuanKvCache {
 }
 
 /// Routing statistics collected across layers during a `think` or `paint` stage.
+/// Separates measured active expert counts (streamed route) from theoretical upper bounds on
+/// zero-D2H full-bank grouped BF16 layers.
 #[derive(Debug, Clone, Default)]
 pub struct RoutingStats {
     pub forwards: usize,
+    /// Total measured per-layer active expert invocations (streamed/host-scheduled layers only).
     pub total_expert_invocations: usize,
     pub total_routed_tokens: usize,
+    /// Measured per-layer active expert counts (excludes unmeasured zero-D2H grouped layers).
     pub per_layer_active_counts: Vec<usize>,
+    /// Layers executed via the zero-D2H full-bank grouped BF16 path.
+    pub grouped_full_bank_layers: usize,
+    /// Sum of `min(num_tokens * top_k, num_experts)` upper bounds across zero-D2H grouped layers.
+    pub grouped_upper_bound_expert_invocations: usize,
+    /// Per-layer active-expert upper bounds for zero-D2H grouped layers.
+    pub per_layer_grouped_upper_bounds: Vec<usize>,
 }
 
 impl RoutingStats {
@@ -416,23 +426,32 @@ impl RoutingStats {
         self.record_layer(layer_idx, routing.num_tokens * routing.top_k, active);
     }
 
-    /// Record per-layer routing telemetry without requiring host-side router readback.
+    /// Record exact measured per-layer active expert routing telemetry.
     pub fn record_layer(&mut self, layer_idx: usize, routed_tokens: usize, active_experts: usize) {
-        if layer_idx == 0 {
-            self.forwards += 1;
-        }
+        if layer_idx == 0 { self.forwards += 1; }
         self.total_expert_invocations += active_experts;
         self.total_routed_tokens += routed_tokens;
         self.per_layer_active_counts.push(active_experts);
     }
 
+    /// Record a zero-D2H full-bank grouped layer strictly in the upper-bound counters without
+    /// fabricating a measured active-expert count.
+    pub fn record_grouped_layer_upper_bound(&mut self, layer_idx: usize, routed_tokens: usize, max_active_experts: usize) {
+        if layer_idx == 0 { self.forwards += 1; }
+        self.total_routed_tokens += routed_tokens;
+        self.grouped_full_bank_layers += 1;
+        self.grouped_upper_bound_expert_invocations += max_active_experts;
+        self.per_layer_grouped_upper_bounds.push(max_active_experts);
+    }
+
     pub fn mean_active_experts_per_layer(&self) -> f64 {
-        if self.per_layer_active_counts.is_empty() {
-            0.0
-        } else {
-            let sum: usize = self.per_layer_active_counts.iter().sum();
-            sum as f64 / (self.per_layer_active_counts.len() as f64)
-        }
+        if self.per_layer_active_counts.is_empty() { 0.0 }
+        else { self.per_layer_active_counts.iter().sum::<usize>() as f64 / (self.per_layer_active_counts.len() as f64) }
+    }
+
+    pub fn mean_grouped_upper_bound_per_layer(&self) -> f64 {
+        if self.per_layer_grouped_upper_bounds.is_empty() { 0.0 }
+        else { self.per_layer_grouped_upper_bounds.iter().sum::<usize>() as f64 / (self.per_layer_grouped_upper_bounds.len() as f64) }
     }
 }
 
@@ -680,10 +699,11 @@ impl HunyuanDecoderLayerDense {
 
     /// Execute `shared_mlp` + sparse top-k routed `ExpertBank` MoE for this layer.
     ///
-    /// Routes strictly via Strassen's device-side router (`moe_router_logits_f32` once across
-    /// the full sequence + per-chunk `moe_route_topk_from_logits_device`, zero host-readback
-    /// `moe_route_topk` calls) and executes the grouped BF16 SwiGLU hot path 100% on-device
-    /// with zero device-to-host copies per MoE layer.
+    /// Routes via Strassen's device-side router (`moe_router_logits_f32` once across the full
+    /// sequence + per-chunk `moe_route_topk_from_logits_device`), taking the zero-D2H full-bank
+    /// grouped BF16 SwiGLU path ONLY when [`ExpertBank::can_pin_full_layer_bank`] admits it
+    /// (already GPU-resident or explicitly admitted within VRAM headroom); otherwise streams
+    /// only active experts via `ExpertBank::with_expert`.
     fn forward_moe(
         &self,
         ctx: &StepCtx,
@@ -762,11 +782,12 @@ impl HunyuanDecoderLayerDense {
                     &out_flat,
                     experts,
                     num_experts,
+                    max_active_experts,
                     max_chunk_tokens,
                 )?
             {
                 if let Some(st) = stats {
-                    st.record_layer(
+                    st.record_grouped_layer_upper_bound(
                         self.layer_idx,
                         num_tokens * self.moe_topk,
                         max_active_experts,
@@ -832,8 +853,8 @@ impl HunyuanDecoderLayerDense {
     /// Execute routed MoE FFN 100% device-side with persistent BF16 grouped GEMMs
     /// (`moe_grouped_gemm_swiglu_ptrs_bf16` + `moe_grouped_gemm_ptrs_bf16`) and zero D2H copies.
     ///
-    /// Returns `Ok(true)` when all experts in `self.layer_idx` pinned simultaneously and ran, or
-    /// `Ok(false)` when VRAM cannot pin the full layer bank simultaneously.
+    /// Guards full-bank pinning via [`ExpertBank::can_pin_full_layer_bank`]: returns `Ok(false)`
+    /// cleanly without pinning/evicting unless already GPU-resident or explicitly admitted in VRAM.
     #[allow(clippy::too_many_arguments)]
     fn try_forward_moe_grouped_bf16(
         &self,
@@ -843,8 +864,10 @@ impl HunyuanDecoderLayerDense {
         out_flat: &Tensor,
         experts: &ExpertBank<HunyuanExpert>,
         num_experts: usize,
+        max_active_experts: usize,
         max_chunk_tokens: usize,
     ) -> Result<bool> {
+        if !experts.can_pin_full_layer_bank(ctx, self.layer_idx, max_active_experts)? { return Ok(false); }
         let d = x_flat.dim(1)?;
         let all_expert_ids: Vec<usize> = (0..num_experts).collect();
         let ran =
@@ -1243,6 +1266,7 @@ mod tests {
                         copy_into(sc, &shared, dst)
                     })?;
                     let out_flat = out.view([b * s, d])?;
+                    let max_active = (b * s * cfg.moe_topk).min(cfg.num_experts);
                     assert!(layer.try_forward_moe_grouped_bf16(
                         &ctx,
                         &x_flat,
@@ -1250,6 +1274,7 @@ mod tests {
                         &out_flat,
                         &transformer.experts,
                         cfg.num_experts,
+                        max_active,
                         chunk,
                     )?);
                     ctx.to_host_f32(&out)
@@ -1273,5 +1298,46 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+
+    #[test]
+    fn grouped_bf16_full_bank_guard_rejects_tight_budget_and_partial_active() {
+        // 1. Canonical 64-expert Hunyuan-Image-3 (64 × 72 MiB = 4,608 MiB/layer) rejects full-bank
+        //    pin under the default 6 GiB budget for both 1-token (8 active) and 64 active experts.
+        let distil_t = HunyuanImage3Transformer::load(&WeightLoader::manifest(), &HunyuanImage3Config::distil()).unwrap();
+        let default_ctx = StepCtx::new(64 * 1024);
+        assert_eq!(distil_t.experts.layer_bytes(0).unwrap(), 64 * 72 * 1024 * 1024);
+        assert!(!distil_t.experts.can_pin_full_layer_bank(&default_ctx, 0, 8).unwrap());
+        assert!(!distil_t.experts.can_pin_full_layer_bank(&default_ctx, 0, 64).unwrap());
+
+        // 2. Tiny runnable model: 1-token decode (max_active=2 < 8) rejects full-bank grouped pin
+        //    and routes to streamed execution; full active count (8) fits budget and is eligible.
+        let mut cfg = HunyuanImage3Config::tiny(true);
+        (cfg.num_hidden_layers, cfg.hidden_size, cfg.intermediate_size, cfg.moe_intermediate_size, cfg.num_experts, cfg.moe_topk) = (1, 16, 8, 8, 8, 2);
+        let engine = Engine::cpu(SmArch::Sm89);
+        let transformer = HunyuanImage3Transformer::load(&WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 53), &cfg).unwrap();
+        let ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
+        let x1 = ctx.from_host_f32_as_bf16(&vec![0.25f32; cfg.hidden_size], [1, 1, cfg.hidden_size]).unwrap();
+
+        transformer.decoder_dense.with_pinned(&ctx, |dense| {
+            let (layer, x_flat) = (&dense.layers[0], x1.view([1, cfg.hidden_size])?);
+            let logits = moe_router_logits_f32(&ctx, &x_flat, &layer.gate_wg)?;
+            let out_buf = ctx.alloc([1, cfg.hidden_size], DType::Bf16)?;
+            assert!(!layer.try_forward_moe_grouped_bf16(&ctx, &x_flat, &logits, &out_buf, &transformer.experts, cfg.num_experts, cfg.moe_topk, 64)?);
+            assert_eq!(transformer.experts.total_runs(), 0);
+
+            let mut stats = RoutingStats::default();
+            let _ = layer.forward_moe_with_chunk(&ctx, &x1, &transformer.experts, Some(&mut stats), 64)?;
+            assert_eq!((stats.total_expert_invocations, stats.grouped_full_bank_layers, transformer.experts.total_runs()), (cfg.moe_topk, 0, cfg.moe_topk as u64));
+            assert_eq!(stats.per_layer_active_counts, vec![cfg.moe_topk]);
+            assert!(transformer.experts.can_pin_full_layer_bank(&ctx, 0, cfg.num_experts)?);
+            Ok(())
+        }).unwrap();
+
+        // 3. RoutingStats separates zero-D2H grouped upper bounds from measured active counts.
+        let mut s = RoutingStats::default();
+        s.record_grouped_layer_upper_bound(0, 8192, 64);
+        assert_eq!((s.forwards, s.total_routed_tokens, s.total_expert_invocations, s.grouped_full_bank_layers, s.grouped_upper_bound_expert_invocations), (1, 8192, 0, 1, 64));
+        assert_eq!((s.mean_active_experts_per_layer(), s.mean_grouped_upper_bound_per_layer()), (0.0, 64.0));
     }
 }

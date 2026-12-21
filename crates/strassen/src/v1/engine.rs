@@ -6109,6 +6109,21 @@ impl CudaEngineInner {
         base.varena_region()
     }
 
+    /// Check whether `group`'s effective region (active LoRA overlay or `base`) is already GPU-resident.
+    pub(crate) fn is_group_region_resident(&self, group: &str, base: &Arc<BoundBlockRegion>, loras: &LoraSet) -> bool {
+        let fp = active_lora_overlay_fingerprint(loras);
+        if fp == 0 { return base.holds_contents(); }
+        if self.active_baked_fp.load(Ordering::Acquire) != fp { return false; }
+        if let Some(overlay) = self.active_baked_overlay(group) {
+            return overlay.lora_fingerprint == fp && overlay.region.holds_contents() && !overlay.is_unbacked_evicted();
+        }
+        self.baked_block_no_targets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&(group.to_owned(), fp))
+            && base.holds_contents()
+    }
+
     /// Whether any group in `groups` currently has a live `BakedBlockOverlay` for `loras`.
     pub(crate) fn has_any_baked_overlay_for_groups(
         &self,
