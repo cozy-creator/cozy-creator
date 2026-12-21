@@ -1067,17 +1067,17 @@ impl Checkpoint {
         let mut files: BTreeMap<usize, (File, PathBuf)> = BTreeMap::new();
         let mut total_file_bytes = 0usize;
         for (chunk, start, dst) in spans {
-            if let Objects::ReadOnlyMemory { own, .. } = &self.objects
-                && let Some(bytes) = self.header.chunks.get(chunk).and_then(|o| own.get(&o.sha256))
-            {
-                let lo = usize::try_from(start)
-                    .map_err(|_| invalid("memory", "chunk offset overflows"))?;
-                let hi = lo
-                    .checked_add(dst.len())
-                    .filter(|&h| h <= bytes.len())
-                    .ok_or_else(|| invalid("memory", "chunk slice out of bounds"))?;
-                dst.copy_from_slice(&bytes[lo..hi]);
-                continue;
+            if let Objects::ReadOnlyMemory { own, .. } = &self.objects {
+                if let Some(bytes) = self.header.chunks.get(chunk).and_then(|o| own.get(&o.sha256)) {
+                    let lo = usize::try_from(start)
+                        .map_err(|_| invalid("memory", "chunk offset overflows"))?;
+                    let hi = lo
+                        .checked_add(dst.len())
+                        .filter(|&h| h <= bytes.len())
+                        .ok_or_else(|| invalid("memory", "chunk slice out of bounds"))?;
+                    dst.copy_from_slice(&bytes[lo..hi]);
+                    continue;
+                }
             }
             if let std::collections::btree_map::Entry::Vacant(e) = files.entry(chunk) {
                 let file = self.chunk_for_component(chunk, component_hint)?;
