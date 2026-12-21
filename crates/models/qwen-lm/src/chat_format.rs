@@ -285,12 +285,13 @@ mod tests {
         use tensorfs::{format::{ClassRef, Component, Config, Header}, store::{ReadOnlyStore, StoreWriter}};
         let tmp = std::env::temp_dir().join(format!("qwen_lm_cf_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let mut w = StoreWriter::open_exclusive(&tmp).unwrap();
-        let mut put_ck = |mt: &str, assets: &[(&str, &[u8])]| {
+        let w = StoreWriter::open_exclusive(&tmp).unwrap();
+        let h = w.handle();
+        let put_ck = |mt: &str, assets: &[(&str, &[u8])]| {
             let mut cfg = Config::new(); cfg.insert("model_type".into(), json!(mt));
-            let amap = assets.iter().map(|&(k, v)| (k.into(), w.put_bytes(v).unwrap())).collect();
+            let amap = assets.iter().map(|&(k, v)| (k.into(), h.put_bytes(v).unwrap())).collect();
             let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("t", "1", "M"), config: cfg, tensors: vec![], assets: amap, config_file: None }], Default::default()).unwrap();
-            ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap()
+            ReadOnlyStore::open(&tmp).unwrap().checkpoint(&h.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap()
         };
         let u_ck = put_ck("gemma4_unified", &[("system_prompt.txt", b"  Be brief.\n")]);
         let g_ck = put_ck("gemma4", &[(H3_IMAGE_PE_T2I_SYSTEM_ASSET, b" T2I sys "), (H3_IMAGE_PE_T2I_TASK_ASSET, b"T: {}"), (H3_IMAGE_PE_EDIT_TASK_ASSET, b"E: ")]);

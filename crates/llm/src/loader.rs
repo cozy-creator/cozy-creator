@@ -80,13 +80,14 @@ pub fn open_checkpoint_by_id_read_only(
 /// Build a spec-valid `ggml.q4_0` + OCP `mxfp4` test checkpoint (`(header_ref, header_bytes, tree_ref)`).
 #[cfg(test)]
 pub(crate) fn test_q4_0_mxfp4_fixture(
-    writer: &mut tensorfs::store::StoreWriter,
+    writer: &tensorfs::store::StoreWriter,
 ) -> (tensorfs::format::ObjectRef, Vec<u8>, tensorfs::format::ObjectRef) {
     use tensorfs::format::{ClassRef, Config, Encoding, Header, Tree, Value as FmtValue};
 
+    let handle = writer.handle();
     let mut chunk = vec![0u8; 12288];
     (chunk[8192], chunk[8193]) = (127, 127); // F8_E8M0 exponent 127 = 2^0 = 1.0
-    let chunk_ref = writer.put_bytes(&chunk).expect("put chunk");
+    let chunk_ref = handle.put_bytes(&chunk).expect("put chunk");
     let header = Header::new(
         vec![chunk_ref],
         None,
@@ -142,9 +143,9 @@ pub(crate) fn test_q4_0_mxfp4_fixture(
     )
     .expect("header");
     let header_bytes = header.to_cbor().expect("cbor");
-    let header_ref = writer.put_bytes(&header_bytes).expect("put header");
+    let header_ref = handle.put_bytes(&header_bytes).expect("put header");
     let tree = Tree::of("q4_0", header_ref.clone(), &BTreeMap::new()).expect("tree");
-    let tree_ref = writer.put_bytes(&tree.to_json().expect("tree json")).expect("put tree");
+    let tree_ref = handle.put_bytes(&tree.to_json().expect("tree json")).expect("put tree");
     (header_ref, header_bytes, tree_ref)
 }
 

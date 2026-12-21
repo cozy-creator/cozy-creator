@@ -347,8 +347,9 @@ mod tests {
     fn resident_lease_bounds_ids_rejects_retired_commits_and_tracks_confirmed_unload() {
         let dir = tempfile::tempdir().expect("tempdir");
         let writer = open_active_writer(dir.path());
-        let obj_a = writer.lock().unwrap().put_bytes(&vec![0x11u8; 4096]).expect("put a");
-        let obj_b = writer.lock().unwrap().put_bytes(&vec![0x22u8; 8192]).expect("put b");
+        let handle = writer.lock().unwrap().handle();
+        let obj_a = handle.put_bytes(&vec![0x11u8; 4096]).expect("put a");
+        let obj_b = handle.put_bytes(&vec![0x22u8; 8192]).expect("put b");
         let digests_a = BTreeSet::from([obj_a.sha256.clone()]);
         let digests_ab = BTreeSet::from([obj_a.sha256.clone(), obj_b.sha256.clone()]);
         let gpu0 = PhysicalGpuId::new("GPU-00000000-0000-0000-0000-000000000000");

@@ -34,15 +34,10 @@ pub(crate) fn parse(bytes: &[u8]) -> io::Result<BTreeMap<String, ObjectRef>> {
     Ok(files.map(|(path, Member { length, sha256, .. })| (path, ObjectRef { sha256, length })).collect())
 }
 
-/// A run's products use its admitted store even on background execution threads.
-#[allow(dead_code)]
-pub(crate) fn put_for(engine: &Engine, run: &str, owner: &str, files: BTreeMap<String, ObjectRef>) -> io::Result<Tree> {
-    put_for_pinned(engine, run, owner, files).map(|(tree, _pin)| tree)
-}
-
-/// Same as [`put_for`], returning an RAII [`StorePin`] protecting the newly admitted manifest,
-/// every referenced file, and the `uses/<owner_hash>` lane until the caller durably roots them.
-/// Returns `None` in encrypted fallback mode where blobs live in the sealed vault.
+/// A run's products use its admitted store even on background execution threads, returning an
+/// RAII [`StorePin`] protecting the newly admitted manifest, every referenced file, and the
+/// `uses/<owner_hash>` lane until the caller durably roots them. Returns `None` in encrypted
+/// fallback mode where blobs live in the sealed vault.
 pub(crate) fn put_for_pinned(
     engine: &Engine,
     run: &str,

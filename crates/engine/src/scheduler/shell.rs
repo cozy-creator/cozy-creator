@@ -4216,9 +4216,10 @@ mod tests {
         use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
         let dir = tempfile::tempdir().expect("tempdir");
         let writer = open_active_writer(dir.path());
-        let blob_a = writer.lock().unwrap().put_bytes(&vec![0xA1u8; 4096]).expect("put a");
-        let blob_b = writer.lock().unwrap().put_bytes(&vec![0xB2u8; 8192]).expect("put b");
-        let blob_extra = writer.lock().unwrap().put_bytes(&vec![0xE3u8; 2048]).expect("put extra");
+        let handle = writer.lock().unwrap().handle();
+        let blob_a = handle.put_bytes(&vec![0xA1u8; 4096]).expect("put a");
+        let blob_b = handle.put_bytes(&vec![0xB2u8; 8192]).expect("put b");
+        let blob_extra = handle.put_bytes(&vec![0xE3u8; 2048]).expect("put extra");
         let model_digests = BTreeSet::from([blob_a.sha256.clone(), blob_b.sha256.clone()]);
         let expected_bytes = 4096 + 8192;
 
@@ -4267,8 +4268,9 @@ mod tests {
         use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
         let dir = tempfile::tempdir().expect("tempdir");
         let writer = open_active_writer(dir.path());
-        let blob_a = writer.lock().unwrap().put_bytes(&vec![0x33u8; 4096]).expect("put a");
-        let blob_extra = writer.lock().unwrap().put_bytes(&vec![0x44u8; 1024]).expect("put extra");
+        let handle = writer.lock().unwrap().handle();
+        let blob_a = handle.put_bytes(&vec![0x33u8; 4096]).expect("put a");
+        let blob_extra = handle.put_bytes(&vec![0x44u8; 1024]).expect("put extra");
         let digests = BTreeSet::from([blob_a.sha256.clone()]);
 
         let spawner = MockSpawner::new();
@@ -4312,8 +4314,9 @@ mod tests {
         use super::super::leases::test_helpers::{lease_counts, lease_snapshot, open_active_writer};
         let dir = tempfile::tempdir().expect("tempdir");
         let writer = open_active_writer(dir.path());
-        let blob_a = writer.lock().unwrap().put_bytes(&vec![0x55u8; 4096]).expect("put a");
-        let blob_b = writer.lock().unwrap().put_bytes(&vec![0x66u8; 8192]).expect("put b");
+        let handle = writer.lock().unwrap().handle();
+        let blob_a = handle.put_bytes(&vec![0x55u8; 4096]).expect("put a");
+        let blob_b = handle.put_bytes(&vec![0x66u8; 8192]).expect("put b");
         let digests_a = BTreeSet::from([blob_a.sha256.clone()]);
         let digests_b = BTreeSet::from([blob_b.sha256.clone()]);
         let digests_ab = BTreeSet::from([blob_a.sha256.clone(), blob_b.sha256.clone()]);
@@ -4583,7 +4586,7 @@ mod tests {
             use super::super::leases::test_helpers::{lease_counts, open_active_writer};
             let dir = tempfile::tempdir().expect("tempdir");
             let writer = open_active_writer(dir.path());
-            let blob = writer.lock().unwrap().put_bytes(&vec![0x77u8; 4096]).expect("put blob");
+            let blob = writer.lock().unwrap().handle().put_bytes(&vec![0x77u8; 4096]).expect("put blob");
             let digests = BTreeSet::from([blob.sha256]);
             let mut child = std::process::Command::new("sleep").arg("30").spawn().expect("spawn sleep");
             let sp_ev = MockSpawner::new();

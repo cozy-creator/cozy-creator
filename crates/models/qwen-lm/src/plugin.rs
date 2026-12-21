@@ -672,9 +672,9 @@ mod tests {
             ("ask", "qwen4:app", json!({"prompt": "hi", "thinking": true, "reasoning_effort": "off"}), "conflicting"), ("ask", "qwen4:app", json!({"prompt": "hi", "thinking": false, "reasoning_effort": "high"}), "conflicting"),
         ] { assert!(p.prepare(ep, v, &meta(app)).unwrap_err().to_string().contains(needle), "expected {needle}"); }
         let tmp = std::env::temp_dir().join(format!("qwen_lm_plugin_g4_{}", std::process::id())); let _ = std::fs::remove_dir_all(&tmp);
-        let mut w = StoreWriter::open_exclusive(&tmp).unwrap(); let mut cfg = Config::new(); cfg.insert("model_type".into(), json!("gemma4_unified"));
+        let w = StoreWriter::open_exclusive(&tmp).unwrap(); let mut cfg = Config::new(); cfg.insert("model_type".into(), json!("gemma4_unified"));
         let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("t", "1", "M"), config: cfg, tensors: vec![], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap();
-        let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
+        let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.handle().put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
         let mut slots = WeightSlots::new(); slots.insert_checkpoint("model", ck, Some("model".into()));
         let enc_meta = PrepareMeta { encode_only: true, ..meta("qwen4:app") };
         assert!(p.prepare("ask", json!({"prompt": "hi"}), &enc_meta).unwrap_err().to_string().contains("encode_only_checkpoint"));
@@ -751,12 +751,13 @@ mod tests {
         let p = NativeLlmPlugin;
         let tmp = std::env::temp_dir().join(format!("qwen_lm_a5b_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        let mut w = StoreWriter::open_exclusive(&tmp).unwrap();
-        let mut make_slots = |v: Value| -> WeightSlots {
+        let w = StoreWriter::open_exclusive(&tmp).unwrap();
+        let h = w.handle();
+        let make_slots = |v: Value| -> WeightSlots {
             let mut cfg = Config::new();
             for (k, val) in v.as_object().unwrap() { cfg.insert(k.clone(), val.clone()); }
             let hdr = Header::new(vec![], None, vec![Component { name: "model".into(), class: ClassRef::new("cozy", "1", "Qwen"), config: cfg, tensors: vec![], assets: BTreeMap::new(), config_file: None }], Metadata::new()).unwrap();
-            let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&w.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
+            let ck = Arc::new(ReadOnlyStore::open(&tmp).unwrap().checkpoint(&h.put_bytes(&hdr.to_cbor().unwrap()).unwrap()).unwrap());
             let mut slots = WeightSlots::new(); slots.insert_checkpoint("model", ck, Some("model".into())); slots
         };
         let plan_for = |slots: &WeightSlots, g: DenoiseGeometry| {

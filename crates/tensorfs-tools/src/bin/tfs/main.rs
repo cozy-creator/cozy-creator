@@ -333,9 +333,9 @@ async fn run(args: &Args) -> Done {
             return repack::run(&client, args, src_ref, dst_ref).await;
         }
         ["table", "attach", src_ref, dst_ref] => {
-            let mut writer = open_writer(&root)?;
+            let writer = open_writer(&root)?;
             let client = Client::with_store(config, writer.store().clone())?;
-            return table::attach(&client, &mut writer, args, src_ref, dst_ref).await;
+            return table::attach(&client, &writer, args, src_ref, dst_ref).await;
         }
         ["quantize", _] => {
             let (_writer, client) = if args.get("dest").is_none() || args.get("name").is_some() {
@@ -348,11 +348,11 @@ async fn run(args: &Args) -> Done {
             return quantize::run(&client, &root, args).await;
         }
         ["dev", "ckpt"] => {
-            let mut writer = open_writer(&root)?;
+            let writer = open_writer(&root)?;
             let plain = args.on("plain");
             let scale = args.number("scale", 1)?.max(1);
             let header = dev::ckpt(writer.store(), args.number("blocks", 12)?, scale, plain, !args.on("no-configs"))?;
-            let tree = writer.publish_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
+            let tree = writer.handle().publish_tree(&Tree::of(if plain { "bf16" } else { "mixed" }, header.clone(), &Default::default())?)?;
             let name = args.get("name").unwrap_or("local/ckpt");
             let commit = name_locally(writer.store(), name, &tree)?;
             let objects = writer.store().closure(&tree)?;

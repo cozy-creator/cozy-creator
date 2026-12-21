@@ -9960,7 +9960,7 @@ mod tests {
         writer
             .complete_reconciliation(&std::collections::BTreeSet::new(), &std::collections::BTreeSet::new())
             .expect("reconcile");
-        let (header_ref, header_bytes, tree_ref) = test_q4_0_mxfp4_fixture(&mut writer);
+        let (header_ref, header_bytes, tree_ref) = test_q4_0_mxfp4_fixture(&writer);
 
         let ro = ReadOnlyStore::open(dir.path()).expect("open readonly");
         // Strassen's strict ExecLayout::validate_header invariant MUST remain intact.

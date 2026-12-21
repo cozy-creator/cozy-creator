@@ -9087,8 +9087,9 @@ if __name__ == "__main__":
 
         let dir = tempfile::tempdir().expect("tempdir");
         let writer = open_active_writer(&dir.path().join("store"));
-        let blob_a = writer.lock().unwrap().put_bytes(&vec![0xAAu8; 4096]).expect("put a");
-        let blob_b = writer.lock().unwrap().put_bytes(&vec![0xBBu8; 8192]).expect("put b");
+        let handle = writer.lock().unwrap().handle();
+        let blob_a = handle.put_bytes(&vec![0xAAu8; 4096]).expect("put a");
+        let blob_b = handle.put_bytes(&vec![0xBBu8; 8192]).expect("put b");
         let store = Arc::new(writer.lock().unwrap().store().clone());
         let mut cfg: GpuConfig = serde_json::from_value(serde_json::json!({ "devices": "0" })).unwrap();
         cfg.inventory = vec![crate::machine::receipt::Gpu {

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::gc::Collected;
 use super::retention::list;
-use super::{fail, invalid, normalize_digest, platform, Error, Partial, Result, Store};
+use super::{fail, invalid, normalize_digest, platform, Error, Partial, Result, Store, StorePin};
 use crate::format::{is_digest, is_header, Header, ObjectRef, Tree};
 
 pub const OWNER_LOCK: &str = "owner.lock";
@@ -125,8 +125,9 @@ impl LeaseGate {
 /// Shares the owning [`StoreWriter`]'s OS `owner.lock` guard (`Arc<OwnerLock>`), atomic
 /// boot-reconciliation flag, `LeaseGate`, and staging directory list. Callers that wrap
 /// [`StoreWriter`] in a `Mutex` MUST clone a [`WriterHandle`] (or [`Store`]) and drop the
-/// `StoreWriter` mutex before invoking `Store` I/O (`put_bytes`, `partial`, `used`, `make_room`,
-/// `disk_budget`) so `on_short` callbacks (`Service::reclaim_for`) and worker lease operations
+/// `StoreWriter` mutex before invoking `Store` I/O (`put_bytes`, `put_bytes_pinned`, `partial`,
+/// `used`, `make_room`, `disk_budget`, `publish_header`, `publish_tree`, `admit_folder`,
+/// `admit_file`) so `on_short` callbacks (`Service::reclaim_for`) and worker lease operations
 /// can never deadlock or stall behind disk walks or GC.
 #[derive(Clone, Debug)]
 pub struct WriterHandle {
@@ -187,6 +188,15 @@ impl WriterHandle {
         self.store.put_bytes(bytes)
     }
 
+    pub fn put_bytes_pinned(&self, bytes: &[u8]) -> Result<(ObjectRef, StorePin)> {
+        let obj = ObjectRef::of(bytes);
+        if let Some(pin) = self.store.pin_if_present(&obj)? {
+            return Ok((obj, pin));
+        }
+        self.enforce_budget(obj.length)?;
+        self.store.put_pinned(bytes, Some(&obj))
+    }
+
     pub fn partial(&self, object: &ObjectRef) -> Result<Partial> {
         let existing = self.root().join("tmp").join(format!("partial-{}", object.sha256));
         let already = fs::symlink_metadata(&existing).ok().filter(|m| m.is_file()).map_or(0, |m| m.len());
@@ -197,13 +207,40 @@ impl WriterHandle {
     pub fn used<'a>(&self, name: &str, objects: impl IntoIterator<Item = &'a ObjectRef>) -> Result<()> {
         self.store.used(name, objects)
     }
+
+    pub fn publish_header(&self, header_bytes: &[u8]) -> Result<ObjectRef> {
+        crate::ExecLayout::validate_header(&Header::from_cbor(header_bytes)?)?;
+        self.put_bytes(header_bytes)
+    }
+
+    pub fn publish_tree(&self, tree: &Tree) -> Result<ObjectRef> {
+        let (_, href) = tree.header()?;
+        if self.store.holds(href) {
+            crate::ExecLayout::validate_header(&Header::from_cbor(&self.store.read(href)?)?)?;
+        }
+        self.put_bytes(&tree.to_json()?)
+    }
+
+    pub fn admit_folder(&self, dir: &Path, lane: &str) -> Result<(ObjectRef, Vec<ObjectRef>)> {
+        for p in super::folder_files(dir, "")?.into_iter().filter(|p| is_header(p)) {
+            let at = dir.join(&p);
+            crate::ExecLayout::validate_header(&Header::from_cbor(&fs::read(&at).map_err(fail("read", &at))?)?)?;
+        }
+        self.store.admit_folder(dir, lane)
+    }
+
+    pub fn admit_file(&self, path: &Path, lane: &str) -> Result<ObjectRef> {
+        crate::ExecLayout::validate_header(&super::file::header(path)?.2)?;
+        self.store.admit_file(path, lane)
+    }
 }
 
 /// Single-writer authority for a TensorFS store root (`!Clone`; wrap in `Arc<Mutex<_>>` only at
 /// the single daemon owner). Shares its exclusive OS `owner.lock` guard (`Arc<OwnerLock>`) with
 /// its [`Store`] and [`WriterHandle`] handles so no cloned writable handle can ever outlive OS
-/// lock exclusivity. Callers sharing a `Mutex<StoreWriter>` MUST obtain a [`WriterHandle`] and
-/// drop the mutex before performing `Store` I/O, GC, or disk-budget walks.
+/// lock exclusivity. All `Store` I/O and budget-enforcing writes live exclusively on
+/// [`WriterHandle`] so callers sharing a `Mutex<StoreWriter>` cannot invoke `maintain()` /
+/// `on_short` while holding the writer mutex.
 #[derive(Debug)]
 pub struct StoreWriter {
     store: Store, gate: Arc<Mutex<LeaseGate>>, zero_trace: bool,
@@ -261,9 +298,20 @@ impl StoreWriter {
         }
         let lease_id = next_lease_id();
         let rec = LeaseRecord { lease_id: lease_id.clone(), worker_id: worker_id.into(), digests: normalized, created_at_ms: now_ms() };
-        if !self.zero_trace {
+        let persisted = if self.zero_trace {
+            None
+        } else {
             let path = self.lease_path(&lease_id)?;
-            self.store.commit(&path, &serde_json::to_vec(&rec).map_err(|e| invalid(&path, e))?, true)?;
+            let bytes = serde_json::to_vec(&rec).map_err(|e| invalid(&path, e))?;
+            Some((path, bytes))
+        };
+        // Hold the GC read fence across lease persistence and registration so an active GC sweep
+        // holding `gc_write` cannot snapshot `marked` without this lease and unlink its blobs
+        // after `acquire_lease` returns. Lock order: `Mutex<StoreWriter> -> gc_lock -> leases`
+        // (acyclic: `gc_write` paths never acquire `Mutex<StoreWriter>` or invoke `on_short`).
+        let _gc = self.store.gc_read();
+        if let Some((path, bytes)) = persisted {
+            self.store.commit(&path, &bytes, true)?;
         }
         self.gate().leases.insert(lease_id.clone(), rec);
         Ok(lease_id)
@@ -296,30 +344,6 @@ impl StoreWriter {
 
     pub fn gc(&mut self, need: u64, older_than: Duration) -> Result<Collected> { self.store.ensure_not_reconciling()?; self.store.collect_garbage(need, older_than) }
 
-    pub fn make_room(&mut self, incoming: u64) -> Result<Collected> { self.handle().make_room(incoming) }
-    pub fn put_bytes(&mut self, bytes: &[u8]) -> Result<ObjectRef> { self.handle().put_bytes(bytes) }
-    pub fn partial(&mut self, object: &ObjectRef) -> Result<Partial> { self.handle().partial(object) }
-    pub fn used<'a>(&mut self, name: &str, objects: impl IntoIterator<Item = &'a ObjectRef>) -> Result<()> { self.store.used(name, objects) }
-    pub fn publish_header(&mut self, header_bytes: &[u8]) -> Result<ObjectRef> {
-        crate::ExecLayout::validate_header(&Header::from_cbor(header_bytes)?)?;
-        self.put_bytes(header_bytes)
-    }
-    pub fn publish_tree(&mut self, tree: &Tree) -> Result<ObjectRef> {
-        let (_, href) = tree.header()?;
-        if self.store.holds(href) { crate::ExecLayout::validate_header(&Header::from_cbor(&self.store.read(href)?)?)?; }
-        self.put_bytes(&tree.to_json()?)
-    }
-    pub fn admit_folder(&mut self, dir: &Path, lane: &str) -> Result<(ObjectRef, Vec<ObjectRef>)> {
-        for p in super::folder_files(dir, "")?.into_iter().filter(|p| is_header(p)) {
-            let at = dir.join(&p);
-            crate::ExecLayout::validate_header(&Header::from_cbor(&fs::read(&at).map_err(fail("read", &at))?)?)?;
-        }
-        self.store.admit_folder(dir, lane)
-    }
-    pub fn admit_file(&mut self, path: &Path, lane: &str) -> Result<ObjectRef> {
-        crate::ExecLayout::validate_header(&super::file::header(path)?.2)?;
-        self.store.admit_file(path, lane)
-    }
     fn lease_path(&self, lease_id: &str) -> Result<PathBuf> {
         if !is_valid_lease_id(lease_id) {
             return Err(invalid(self.root(), format!("invalid lease id {lease_id:?}")));
@@ -436,21 +460,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
         w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let h1 = w1.handle();
 
         let chunk_len = 17usize << 20; // 4 × 17 MiB = 68 MiB (>64 MiB logical group)
         let payloads: Vec<Vec<u8>> = (0..4u8).map(|i| { let mut b = vec![0x30u8.wrapping_add(i); chunk_len]; (b[0], b[chunk_len - 1]) = (i, !i); b }).collect();
-        let chunks: Vec<ObjectRef> = payloads.iter().map(|b| w1.put_bytes(b).unwrap()).collect();
+        let chunks: Vec<ObjectRef> = payloads.iter().map(|b| h1.put_bytes(b).unwrap()).collect();
         let tensors = chunks.iter().enumerate().map(|(i, c)| Tensor {
             key: format!("b.{i}.w"), dtype: Dtype::U8, shape: vec![c.length], body: Body::Data(Location { chunk: i as u64, offset: 0, length: c.length }),
         }).collect();
         let hdr = Header::new(chunks.clone(), None, vec![Component { name: "model".into(), class: ClassRef::new("f", "1", "G"), config: Default::default(), tensors, assets: BTreeMap::new(), config_file: None }], BTreeMap::new()).unwrap();
-        let href = w1.publish_header(&hdr.to_cbor().unwrap()).unwrap();
+        let href = h1.publish_header(&hdr.to_cbor().unwrap()).unwrap();
         let group: Vec<ObjectRef> = std::iter::once(href.clone()).chain(chunks).collect();
-        w1.used(&href.sha256, &group).unwrap();
+        h1.used(&href.sha256, &group).unwrap();
 
-        let (unleased, dead) = (w1.put_bytes(&vec![0xAA; 1 << 20]).unwrap(), w1.put_bytes(&vec![0xBB; 1 << 20]).unwrap());
-        w1.used(&unleased.sha256, [&unleased]).unwrap();
-        w1.used(&dead.sha256, [&dead]).unwrap();
+        let (unleased, dead) = (h1.put_bytes(&vec![0xAA; 1 << 20]).unwrap(), h1.put_bytes(&vec![0xBB; 1 << 20]).unwrap());
+        h1.used(&unleased.sha256, [&unleased]).unwrap();
+        h1.used(&dead.sha256, [&dead]).unwrap();
         let orphan_tmp = w1.root().join("tmp").join("put-orphan-9999");
         fs::write(&orphan_tmp, vec![0xCC; 64 << 10]).unwrap();
 
@@ -461,12 +486,13 @@ mod tests {
         ck1.chunk(0).unwrap().read_exact(&mut win).unwrap(); assert_eq!(win, payloads[0][..4096]);
         ck2.chunk(1).unwrap().read_exact(&mut win).unwrap(); assert_eq!(win, payloads[1][..4096]);
 
+        drop(h1);
         drop(w1); // Restart -> Reconciling blocks ALL GC/orphan sweeps.
         let mut w2 = StoreWriter::open_exclusive(dir.path()).unwrap();
         assert_eq!((w2.state(), w2.active_lease_ids()), (WriterState::Reconciling, BTreeSet::from([l1.clone(), l2.clone(), ldead.clone()])));
         backdate_uses(dir.path());
         assert!(matches!(w2.gc(u64::MAX, Duration::ZERO), Err(Error::Reconciling { .. })));
-        assert!(matches!(w2.make_room(128 << 20), Err(Error::Reconciling { .. })));
+        assert!(matches!(w2.handle().make_room(128 << 20), Err(Error::Reconciling { .. })));
         assert!(w2.store().holds(&unleased) && w2.store().holds(&dead) && orphan_tmp.exists());
 
         let rep = w2.complete_reconciliation(&BTreeSet::from([l1.clone(), l2.clone()]), &BTreeSet::new()).unwrap();
@@ -507,9 +533,10 @@ mod tests {
         let lid = w.acquire_lease([ObjectRef::of(b"pin").sha256], "zt").unwrap();
         assert!(!w.root().join(LEASES_DIR).exists() && w.release_lease(&lid).unwrap());
 
-        let m = w.put_bytes(&vec![1u8; 64 << 10]).unwrap();
+        let h = w.handle();
+        let m = h.put_bytes(&vec![1u8; 64 << 10]).unwrap();
         let p = ObjectRef::of(&vec![2u8; 32 << 10]);
-        let _partial = w.partial(&p).unwrap();
+        let _partial = h.partial(&p).unwrap();
         fs::write(ext_staging.join("spool.bin"), vec![3u8; 16 << 10]).unwrap();
         let (slot, page) = (ObjectRef::of(b"s").sha256, ObjectRef::of(b"p").sha256);
         fs::create_dir_all(derived_dir.join(&slot)).unwrap();
@@ -537,7 +564,7 @@ mod tests {
                     ] },
                 }], assets: BTreeMap::new(), config_file: None,
             }], BTreeMap::new()).unwrap().to_cbor().unwrap();
-            assert!(matches!(w.publish_header(&bad), Err(Error::Format(_))) && !w.store().holds(&ObjectRef::of(&bad)));
+            assert!(matches!(h.publish_header(&bad), Err(Error::Format(_))) && !w.store().holds(&ObjectRef::of(&bad)));
         }
     }
 
@@ -561,7 +588,7 @@ mod tests {
         drop(w_a);
         let mut w_b = StoreWriter::open_with_options(dir.path(), takeover_opts.clone()).unwrap();
         w_b.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
-        let written = w_b.put_bytes(b"written-by-b").unwrap();
+        let written = w_b.handle().put_bytes(b"written-by-b").unwrap();
         assert_eq!(w_b.store().read(&written).unwrap(), b"written-by-b");
 
         // While B is active, a third opener C (normal or takeover) MUST fail with StoreBusy.
@@ -623,7 +650,7 @@ mod tests {
         let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
         w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
         {
-            let partial = w1.partial(&obj).unwrap();
+            let partial = w1.handle().partial(&obj).unwrap();
             let mut stretch = partial.writer().unwrap();
             stretch.write_at(0, &payload[..split]).unwrap();
             drop(stretch);
@@ -643,7 +670,7 @@ mod tests {
         assert!(journal_path.exists(), "resumable partial .held journal must survive boot reconciliation");
 
         // Range resume: previously downloaded stretch is still recorded; write only the tail.
-        let resumed = w2.partial(&obj).unwrap();
+        let resumed = w2.handle().partial(&obj).unwrap();
         assert_eq!(
             resumed.held(),
             vec![(0, split as u64)],
@@ -668,7 +695,7 @@ mod tests {
         let valid_payload = vec![0x42u8; 32 << 10];
         let valid_obj = ObjectRef::of(&valid_payload);
         {
-            let p = w1.partial(&valid_obj).unwrap();
+            let p = w1.handle().partial(&valid_obj).unwrap();
             p.writer().unwrap().write_at(0, &valid_payload[..16 << 10]).unwrap();
         }
         let tmp = w1.root().join("tmp");
@@ -741,8 +768,9 @@ mod tests {
         }).unwrap();
         w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
 
-        let model_obj = w1.put_bytes(&model_bytes).unwrap();
-        w1.used(&model_obj.sha256, [&model_obj]).unwrap();
+        let h1 = w1.handle();
+        let model_obj = h1.put_bytes(&model_bytes).unwrap();
+        h1.used(&model_obj.sha256, [&model_obj]).unwrap();
         backdate_uses(&store_dir);
 
         let (slot, page) = (ObjectRef::of(b"slot").sha256, ObjectRef::of(b"page").sha256);
@@ -751,11 +779,12 @@ mod tests {
         fs::write(&derived_page, vec![0x33u8; 48 << 10]).unwrap();
 
         {
-            let p = w1.partial(&partial_obj).unwrap();
+            let p = h1.partial(&partial_obj).unwrap();
             p.writer().unwrap().write_at(0, &partial_payload[..32 << 10]).unwrap();
         }
         let partial_data = w1.root().join("tmp").join(format!("partial-{}", partial_obj.sha256));
         let partial_journal = super::super::journal_path(&partial_data);
+        drop(h1);
         drop(w1);
 
         // Clean restart + boot reconciliation: resumable partial MUST survive with no pressure yet.
@@ -773,28 +802,29 @@ mod tests {
         fs::write(&staging_file, vec![0x44u8; 32 << 10]).unwrap();
 
         // Step 1: Admit 24 KiB -> exceeds cap -> evicts Staging first, keeping Partial/Derived/Model.
-        let n1 = w2.put_bytes(&vec![0x51u8; 24 << 10]).unwrap();
-        w2.used(&n1.sha256, [&n1]).unwrap();
+        let h2 = w2.handle();
+        let n1 = h2.put_bytes(&vec![0x51u8; 24 << 10]).unwrap();
+        h2.used(&n1.sha256, [&n1]).unwrap();
         assert!(!staging_file.exists(), "category 1 (Staging) must be evicted first");
         assert!(partial_data.exists() && partial_journal.exists(), "Partial must survive while Staging covered pressure");
         assert!(derived_page.exists(), "Derived must survive");
         assert!(w2.store().holds(&model_obj), "Model must survive");
 
         // Step 2: Admit 32 KiB -> exceeds cap -> evicts resumable Partial second, keeping Derived/Model.
-        let n2 = w2.put_bytes(&vec![0x52u8; 32 << 10]).unwrap();
-        w2.used(&n2.sha256, [&n2]).unwrap();
+        let n2 = h2.put_bytes(&vec![0x52u8; 32 << 10]).unwrap();
+        h2.used(&n2.sha256, [&n2]).unwrap();
         assert!(!partial_data.exists() && !partial_journal.exists(), "category 2 (Partial) must be evicted before Derived/Model");
         assert!(derived_page.exists(), "Derived must survive while Partial covered pressure");
         assert!(w2.store().holds(&model_obj), "Model must survive");
 
         // Step 3: Admit 64 KiB -> exceeds cap -> evicts Derived third, keeping Model.
-        let n3 = w2.put_bytes(&vec![0x53u8; 64 << 10]).unwrap();
-        w2.used(&n3.sha256, [&n3]).unwrap();
+        let n3 = h2.put_bytes(&vec![0x53u8; 64 << 10]).unwrap();
+        h2.used(&n3.sha256, [&n3]).unwrap();
         assert!(!derived_page.exists(), "category 3 (Derived) must be evicted before Model");
         assert!(w2.store().holds(&model_obj), "Model must survive while Derived covered pressure");
 
         // Step 4: Admit 64 KiB -> exceeds cap -> evicts LRU Model fourth.
-        let _n4 = w2.put_bytes(&vec![0x54u8; 64 << 10]).unwrap();
+        let _n4 = h2.put_bytes(&vec![0x54u8; 64 << 10]).unwrap();
         assert!(!w2.store().holds(&model_obj), "category 4 (LRU Model) must be evicted last");
         assert!(w2.disk_budget().unwrap().total_bytes() <= cap);
     }
@@ -873,9 +903,11 @@ mod tests {
         let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
         w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
 
-        let kept = w1.put_bytes(b"pinned-by-valid-lease").unwrap();
-        w1.used(&kept.sha256, [&kept]).unwrap();
+        let h1 = w1.handle();
+        let kept = h1.put_bytes(b"pinned-by-valid-lease").unwrap();
+        h1.used(&kept.sha256, [&kept]).unwrap();
         let valid_lease = w1.acquire_lease([kept.sha256.clone()], "worker-valid-pid-100").unwrap();
+        drop(h1);
         drop(w1);
 
         let leases_dir = dir.path().join(LEASES_DIR);
@@ -970,5 +1002,99 @@ mod tests {
         assert!(collected.objects >= 1);
         assert!(w.store().holds(&stranded_ref_obj));
         assert!(!w.store().holds(&stranded_unref_obj));
+    }
+
+    #[test]
+    fn acquire_lease_respects_gc_write_fence_and_survives_concurrent_gc_storm() {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = StoreWriter::open_exclusive(dir.path()).unwrap();
+        raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let writer = Arc::new(Mutex::new(raw));
+        let handle = writer.lock().unwrap().handle();
+        let store = handle.store().clone();
+
+        // Part 1: Active `gc_write` fence MUST block `acquire_lease` until GC finishes so a lease
+        // cannot be registered after `collect()` snapshotted `marked` and before `discard()`.
+        let payload = vec![0xABu8; 8192];
+        let blob = handle.put_bytes(&payload).unwrap();
+        let gc_guard = store.gc_write();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let writer_bg = Arc::clone(&writer);
+        let sha_bg = blob.sha256.clone();
+        let acquirer = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let id = writer_bg
+                .lock()
+                .unwrap()
+                .acquire_lease([sha_bg], "worker-gc-fence-pid-1")
+                .unwrap();
+            let _ = done_tx.send(id);
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(done_rx.recv_timeout(Duration::from_millis(100)), Err(RecvTimeoutError::Timeout)),
+            "acquire_lease must block while gc_write fence is held"
+        );
+
+        drop(gc_guard);
+        let lease_id = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire_lease must unblock once gc_write releases");
+        acquirer.join().unwrap();
+
+        assert!(store.leased_digests().contains(&blob.sha256));
+        assert_eq!(store.collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
+        assert_eq!(store.read(&blob).unwrap(), payload);
+        assert!(writer.lock().unwrap().release_lease(&lease_id).unwrap());
+        let freed = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(freed.objects, 1);
+        assert!(!store.holds(&blob));
+
+        // Part 2: Concurrent `put_bytes_pinned` -> `acquire_lease` vs aggressive GC storm has zero
+        // deadlocks, zero lost leased blobs, and 100% reclamation once leases release.
+        let stop = Arc::new(AtomicBool::new(false));
+        let gc_runs = Arc::new(AtomicU64::new(0));
+        let mut leased: Vec<(LeaseId, ObjectRef, Vec<u8>)> = Vec::new();
+        std::thread::scope(|s| {
+            let _stop_guard = StopOnDrop(Arc::clone(&stop));
+            let (st_bg, stop_bg, runs_bg) = (store.clone(), Arc::clone(&stop), Arc::clone(&gc_runs));
+            s.spawn(move || {
+                while !stop_bg.load(Ordering::Acquire) {
+                    let _ = st_bg.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+                    runs_bg.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            });
+            for i in 0..16u32 {
+                let data = format!("leased-blob-{i:02}-{}", "z".repeat(4096)).into_bytes();
+                let (obj, pin) = handle.put_bytes_pinned(&data).unwrap();
+                let id = writer
+                    .lock()
+                    .unwrap()
+                    .acquire_lease([obj.sha256.clone()], format!("worker-storm-pid-{i}"))
+                    .unwrap();
+                drop(pin);
+                assert_eq!(store.read(&obj).unwrap(), data);
+                leased.push((id, obj, data));
+            }
+        });
+
+        assert!(gc_runs.load(Ordering::Relaxed) > 0, "GC thread must have run");
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        for (id, obj, data) in leased {
+            assert_eq!(store.read(&obj).unwrap(), data, "leased blob must survive GC storm");
+            assert!(writer.lock().unwrap().release_lease(&id).unwrap());
+        }
+        let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(handle.disk_budget().unwrap().model_bytes, 0);
     }
 }
