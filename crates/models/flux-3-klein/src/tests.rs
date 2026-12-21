@@ -9,8 +9,8 @@ use strassen::author::{AuthorError, decode_f32_slice, encode_f32_slice};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::exec::{
-    CudaExecBackend, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig, NodeId,
-    OomStepDownRunner, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, WeightEncoding,
+    CudaExecBackend, ElementwiseOp, ExecBackend, ExecError, HardwareBudget, LiveBackendConfig,
+    NodeId, OomStepDownRunner, OpKind, ResidencyMode, VMM_PAGE_GRANULARITY_BYTES, WeightEncoding,
     compile_plan_ladder, verify_schedule,
 };
 use strassen::models::{BlockGroupKind, DenoiseGeometry, DitArchitecture};
@@ -193,6 +193,38 @@ fn single_projection_shape_mismatch_refuses_at_record_time_before_launch() {
             && expected == &[cfg.dim, cfg.dim]
             && actual == &[cfg.dim, cfg.dim / 2]
     ));
+}
+
+/// BF16 graphs round once where the deleted v1 path did: AdaLN is fused into every consumer
+/// (`fused_adaln_layernorm`: F32 LN and `1 + scale`) and `x + gate * y` is F32 with one cast back.
+#[test]
+fn bf16_adaln_and_gated_residual_round_once_like_v1() {
+    for ref_tokens in [0usize, 2] {
+        let cfg = tiny_config(true);
+        let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm120));
+        let resolver = populate_synthetic_klein_weights(&cfg, 7, DType::Bf16, &mut backend).unwrap();
+        let graph = record_flux3_klein_graph(&cfg, 4, 2, ref_tokens, DType::Bf16, &resolver).unwrap();
+        let out_dtype = |n: &strassen::exec::OpNode| graph.value_desc(n.outputs[0]).unwrap().dtype;
+
+        let mut modulated = 0usize;
+        let mut bf16_casts = 0usize;
+        for node in &graph.nodes {
+            match &node.op {
+                OpKind::LayerNorm { .. } => panic!("unfused LayerNorm {} rounds AdaLN to BF16", node.name),
+                OpKind::ModulateLinear { .. } => modulated += 1,
+                OpKind::Elementwise(ElementwiseOp::Mul) => {
+                    assert_eq!(out_dtype(node), DType::F32, "{} multiplies in BF16", node.name);
+                }
+                OpKind::Cast { target: DType::Bf16 } => bf16_casts += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(modulated, 4 * graph.blocks.len() + 1, "q/k/v/linear_in per block + proj_out head");
+        assert_eq!(bf16_casts, graph.blocks.len(), "one rounding per gated residual");
+
+        let head = graph.nodes.iter().find(|n| n.outputs.contains(&graph.outputs[0])).unwrap();
+        assert!(matches!(&head.op, OpKind::ModulateLinear { weight, .. } if weight.key == "proj_out.weight"));
+    }
 }
 
 #[test]

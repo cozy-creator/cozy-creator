@@ -129,6 +129,8 @@ pub fn timestep_sinusoidal_bytes(value: f32, dim: usize, dtype: DType) -> strass
 // Pure FLUX.3 Klein Forward Mathematics on `strassen::author::Net`
 // ============================================================================
 
+/// One stream's AdaLN modulation: `shift`/`scale` in the activation dtype feed `modulate_linear`
+/// (`[1, D]` rows for a mode stream, per-row `[seq, D]` for the joint stream); `gate` is `[seq, D]` F32.
 #[derive(Clone, Copy)]
 struct ModTriple<'p> {
     shift: Value<'p>,
@@ -155,11 +157,22 @@ fn broadcast_rows<'p>(net: &Net<'p>, row: Value<'p>, count: usize) -> AuthorResu
     if parts.len() == 1 { Ok(parts[0]) } else { net.concat(&parts, 0) }
 }
 
-fn expand_mod<'p>(net: &Net<'p>, mod_row: Value<'p>, d: usize, seq: usize) -> AuthorResult<ModTriple<'p>> {
+fn to_f32<'p>(net: &Net<'p>, x: Value<'p>) -> AuthorResult<Value<'p>> {
+    if net.dtype(x)? == DType::F32 { Ok(x) } else { net.cast(x, DType::F32) }
+}
+
+fn expand_mod<'p>(
+    net: &Net<'p>,
+    mod_row: Value<'p>,
+    d: usize,
+    seq: usize,
+    per_row: bool,
+) -> AuthorResult<ModTriple<'p>> {
+    let (shift, scale) = (net.slice(mod_row, 1, 0, d)?, net.slice(mod_row, 1, d, d)?);
     Ok(ModTriple {
-        shift: broadcast_rows(net, net.slice(mod_row, 1, 0, d)?, seq)?,
-        scale: broadcast_rows(net, net.slice(mod_row, 1, d, d)?, seq)?,
-        gate: broadcast_rows(net, net.slice(mod_row, 1, 2 * d, d)?, seq)?,
+        shift: if per_row { broadcast_rows(net, shift, seq)? } else { shift },
+        scale: if per_row { broadcast_rows(net, scale, seq)? } else { scale },
+        gate: broadcast_rows(net, to_f32(net, net.slice(mod_row, 1, 2 * d, d)?)?, seq)?,
     })
 }
 
@@ -196,6 +209,9 @@ fn embed_timestep<'p>(
 /// Uniform FLUX.3 Klein parallel block (`KleinBlock`, 8 zero-bias weights):
 /// `normed = (1 + scale) * LN_no_affine(x) + shift`; parallel Attention (FP32 Q/K RMSNorm + 4D
 /// interleaved RoPE) + parallel SwiGLU (`gate_first=true`); `x + gate * (attn_out + ff_out)`.
+///
+/// Like the deleted v1 block, AdaLN is fused into each consumer (`modulate_linear`: F32 LN and
+/// `1 + scale`, one rounding) and the gated residual is F32 with one rounding.
 fn klein_parallel_block<'p>(
     blk: &Net<'p>,
     x: Value<'p>,
@@ -205,15 +221,13 @@ fn klein_parallel_block<'p>(
     cfg: &Flux3KleinConfig,
 ) -> AuthorResult<Value<'p>> {
     let seq = blk.shape(x)?[0];
-    let (d, h, hd, ff) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim());
-
-    let ln_x = blk.layer_norm("norm", x, cfg.eps, false)?;
-    let normed = blk.add(blk.add(ln_x, blk.mul(ln_x, mod3.scale)?)?, mod3.shift)?;
+    let (d, h, hd, ff, eps) = (cfg.dim, cfg.num_heads, cfg.head_dim, cfg.ff_inner_dim(), cfg.eps);
+    let act = blk.dtype(x)?;
 
     let attn = blk.sub("attn");
-    let q = attn.reshape(attn.linear("to_q", normed, d)?, [1, seq, h, hd])?;
-    let k = attn.reshape(attn.linear("to_k", normed, d)?, [1, seq, h, hd])?;
-    let v = attn.reshape(attn.linear("to_v", normed, d)?, [1, seq, h, hd])?;
+    let q = attn.reshape(attn.modulate_linear(x, mod3.shift, mod3.scale, "to_q", d, eps)?, [1, seq, h, hd])?;
+    let k = attn.reshape(attn.modulate_linear(x, mod3.shift, mod3.scale, "to_k", d, eps)?, [1, seq, h, hd])?;
+    let v = attn.reshape(attn.modulate_linear(x, mod3.shift, mod3.scale, "to_v", d, eps)?, [1, seq, h, hd])?;
     let (q, k) = attn.qk_norm_rope(q, k, cos, sin, cfg.eps)?;
     let attended = attn.attention(
         q,
@@ -224,11 +238,13 @@ fn klein_parallel_block<'p>(
     let attn_out = attn.sub("to_out").linear("0", attn.reshape(attended, [seq, d])?, d)?;
 
     let ffn = blk.sub("ff");
-    let h_ff = ffn.linear("linear_in", normed, 2 * ff)?;
+    let h_ff = ffn.modulate_linear(x, mod3.shift, mod3.scale, "linear_in", 2 * ff, eps)?;
     let ff_act = ffn.silu_mul(ffn.slice(h_ff, 1, 0, ff)?, ffn.slice(h_ff, 1, ff, ff)?)?;
     let ff_out = ffn.linear("linear_out", ff_act, d)?;
 
-    blk.add(x, blk.mul(mod3.gate, blk.add(attn_out, ff_out)?)?)
+    let branch = to_f32(blk, blk.add(attn_out, ff_out)?)?;
+    let out = blk.add(to_f32(blk, x)?, blk.mul(mod3.gate, branch)?)?;
+    if act == DType::F32 { Ok(out) } else { blk.cast(out, act) }
 }
 
 fn run_mode_blocks<'p>(
@@ -241,7 +257,7 @@ fn run_mode_blocks<'p>(
     cfg: &Flux3KleinConfig,
 ) -> AuthorResult<Value<'p>> {
     let seq = net.shape(h)?[0];
-    let mod3 = expand_mod(net, mod_row, cfg.dim, seq)?;
+    let mod3 = expand_mod(net, mod_row, cfg.dim, seq, false)?;
     for idx in 0..cfg.num_mode_blocks {
         h = net.block(idx, collection, |blk| klein_parallel_block(blk, h, mod3, cos, sin, cfg))?;
     }
@@ -264,11 +280,11 @@ fn run_joint_blocks_and_head<'p>(
     let d = cfg.dim;
     let img_tokens = net.shape(img_h)?[0];
     let txt_tokens = net.shape(txt_h)?[0];
-    let img_m = expand_mod(net, single_mod_img, d, img_tokens)?;
-    let txt_m = expand_mod(net, single_mod_txt, d, txt_tokens)?;
+    let img_m = expand_mod(net, single_mod_img, d, img_tokens, true)?;
+    let txt_m = expand_mod(net, single_mod_txt, d, txt_tokens, true)?;
 
     let (mut joint, joint_mod) = if let Some((ref_h, single_mod_ref)) = ref_pair {
-        let ref_m = expand_mod(net, single_mod_ref, d, net.shape(ref_h)?[0])?;
+        let ref_m = expand_mod(net, single_mod_ref, d, net.shape(ref_h)?[0], true)?;
         (net.concat(&[img_h, txt_h, ref_h], 0)?, concat_mods(net, &[img_m, txt_m, ref_m])?)
     } else {
         (net.concat(&[img_h, txt_h], 0)?, concat_mods(net, &[img_m, txt_m])?)
@@ -280,13 +296,11 @@ fn run_joint_blocks_and_head<'p>(
         })?;
     }
 
-    // Diffusers `AdaLayerNormContinuous` order is `(scale, shift)`.
+    // Diffusers `AdaLayerNormContinuous` order is `(scale, shift)`; fused like the v1 `AdaLnLayerNorm` prologue.
     let target_img = net.slice(joint, 0, 0, img_tokens)?;
-    let final_scale = broadcast_rows(net, net.slice(mod_final, 1, 0, d)?, img_tokens)?;
-    let final_shift = broadcast_rows(net, net.slice(mod_final, 1, d, d)?, img_tokens)?;
-    let ln_out = net.layer_norm("norm_out_ln", target_img, cfg.eps, false)?;
-    let modulated = net.add(net.add(ln_out, net.mul(ln_out, final_scale)?)?, final_shift)?;
-    net.linear("proj_out", modulated, cfg.out_channels)
+    let final_scale = net.slice(mod_final, 1, 0, d)?;
+    let final_shift = net.slice(mod_final, 1, d, d)?;
+    net.modulate_linear(target_img, final_shift, final_scale, "proj_out", cfg.out_channels, cfg.eps)
 }
 
 /// Complete single-recording FLUX.3 Klein DiT forward (`mode_blocks.image`, optional
@@ -535,7 +549,8 @@ impl WeightResolver for ManifestProbeResolver {
     fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
         Ok(WeightMeta::new(2, WeightEncoding::Bf16))
     }
-    fn contains(&self, _slot: &str, _key: &str) -> bool { true }
+    // Klein is zero-bias: `modulate_linear` probes for an optional `.bias`.
+    fn contains(&self, _slot: &str, key: &str) -> bool { !key.ends_with(".bias") }
 }
 
 /// Derive `(ExpectedTensor, BlockGroupSpec)` directly from ONE recording of [`flux3_klein_forward`].
@@ -555,7 +570,8 @@ pub fn derive_manifest_from_author_forward(
     };
     for node in &graph.nodes {
         match &node.op {
-            OpKind::Linear { in_features, out_features, weight, .. } => {
+            OpKind::Linear { in_features, out_features, weight, .. }
+            | OpKind::ModulateLinear { in_features, out_features, weight, .. } => {
                 record(&weight.key, vec![*out_features as u64, *in_features as u64]);
             }
             OpKind::QkNormRope { head_dim, q_weight, k_weight, .. } => {
