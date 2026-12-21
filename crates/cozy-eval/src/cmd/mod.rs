@@ -26,6 +26,7 @@ pub(crate) mod precision_plan;
 pub(crate) mod bench;
 pub(crate) mod compare;
 pub(crate) mod list_models;
+mod ocr;
 pub(crate) mod prompt_expander;
 pub(crate) mod run;
 pub(crate) mod score;

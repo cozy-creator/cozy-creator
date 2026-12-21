@@ -138,7 +138,13 @@ fn opt_in_never_falls_back_when_tesseract_fails_or_text_is_missing() {
             .status
             .success()
     );
-    assert!(!root.join("calls").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
     fs::remove_file(root.join("res/control/t2i/sign.png")).unwrap();
     assert!(
         !score(
@@ -243,4 +249,56 @@ fn ocr_layout_language_assets_and_policy_are_part_of_comparison_identity() {
         let cmp = cozy_eval::compare_reports(&sparse, &read(other), &Default::default()).unwrap();
         assert_eq!(cmp.verdict, cozy_eval::Verdict::Indeterminate);
     }
+}
+
+#[test]
+fn no_implicit_local_ocr_and_invalid_transcripts_do_not_become_scores() {
+    let dir = fixture();
+    let root = dir.path();
+    fake(root, "printf '%05000d' 1");
+    assert!(score(root, "default", &[]).status.success());
+    assert!(!root.join("calls").exists());
+    let over = score(root, "too-long", TESS);
+    assert!(!over.status.success());
+    assert!(String::from_utf8_lossy(&over.stderr).contains("exceeds OCR scoring limits"));
+    fake(root, r"printf '\377'");
+    let invalid = score(root, "invalid", TESS);
+    assert!(!invalid.status.success());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid or truncated"));
+    assert!(!root.join("invalid/scores.json").exists());
+}
+
+#[test]
+fn empty_target_set_is_rejected_and_missing_images_in_a_larger_arm_fail_coverage() {
+    let dir = fixture();
+    let root = dir.path();
+    fake(root, "echo SALE SALE");
+    fs::write(
+        root.join("suite.json"),
+        json!({
+            "suite_name":"test",
+            "items":[{"id":"sign","track":"t2i","prompt":"sign"}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let strict = ["--ocr-backend", "tesseract", "--require-ocr-exact"];
+    let empty = score(root, "empty", &strict);
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no eligible image text"));
+    assert!(!root.join("calls").exists());
+    fs::write(
+        root.join("suite.json"),
+        json!({
+            "suite_name":"test",
+            "items":[{"id":"sign","track":"t2i","prompt":"sign","expected_text":["SALE","SALE"]},
+                {"id":"missing","track":"t2i","prompt":"sign","expected_text":["NOON"]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(!score(root, "partial", &strict).status.success());
+    let result = report(root, "partial");
+    assert_eq!(result["gate"]["verdict"], "FAIL");
+    assert!(result["gate"]["reasons"].to_string().contains("scored 1/2"));
 }

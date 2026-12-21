@@ -24,7 +24,7 @@ use cozy_eval::metrics::video::{
 };
 use cozy_eval::metrics::vlm_judge::{CozyLlamaJudge, VieScoreJudge, VlmBatchItem, VlmBatchMedia};
 use cozy_eval::protocols::{
-    EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item, grade_ocr_item,
+    EvalProtocolMode, compute_protocol_reports, grade_dpg_item, grade_geneval_item,
     parse_protocol_modes,
 };
 use cozy_eval::report::{EvalReport, render_markdown_scorecard, save_json_report};
@@ -84,6 +84,8 @@ pub(crate) struct ScoreArgs {
     /// Comma-separated canonical benchmark protocol graders to enable (`dpg,ocr,geneval,gedit,vbench2,all`).
     #[arg(long)]
     protocol: Option<String>,
+    #[command(flatten)]
+    ocr: super::ocr::OcrArgs,
     /// Path to native Strassen YuNet face detector `.safetensors` weights.
     #[arg(long)]
     yunet_model: Option<PathBuf>,
@@ -399,6 +401,11 @@ impl ScoreArgs {
             protocol.machine = machine;
         }
         let filtered = suite.filter_items(Some(&parsed_tracks), None);
+        let ocr = self.ocr.plan(
+            &filtered,
+            active_protocols.contains(&EvalProtocolMode::Ocr),
+            vlm_judge.is_some(),
+        )?;
         let selected_models = match self.models {
             Some(csv) => parse_csv_list(&csv),
             None => discover_models(&self.results_dir),
@@ -765,6 +772,7 @@ impl ScoreArgs {
                                     }
                                 }
 
+                                ocr.grade(item, &out_img, vlm_judge.as_ref(), &mut row)?;
                                 if let Some(ref judge) = vlm_judge {
                                     if active_protocols.contains(&EvalProtocolMode::Dpg) {
                                         match grade_dpg_item(
@@ -781,27 +789,6 @@ impl ScoreArgs {
                                                 );
                                                 row.protocol_errors
                                                     .insert("dpg".to_owned(), err.to_string());
-                                            }
-                                        }
-                                    }
-                                    let run_ocr = active_protocols.contains(&EvalProtocolMode::Ocr)
-                                        || !item.expected_text.is_empty();
-                                    if run_ocr {
-                                        match grade_ocr_item(
-                                            judge.backend(),
-                                            item,
-                                            &out_img,
-                                            active_protocols.contains(&EvalProtocolMode::Ocr),
-                                            judge.max_side(),
-                                        ) {
-                                            Ok(res) => row.ocr = res,
-                                            Err(err) => {
-                                                eprintln!(
-                                                    "error: OCR grading failed for `{}/{}`: {err}",
-                                                    model, item.id
-                                                );
-                                                row.protocol_errors
-                                                    .insert("ocr".to_owned(), err.to_string());
                                             }
                                         }
                                     }
@@ -890,17 +877,19 @@ impl ScoreArgs {
         protocol.metric_impls = registry.impl_versions();
         protocol.metric_impls.insert("edit_copy".into(), "exact-rgb-or-judge@1".into());
         protocol.metric_impls.insert("ocr_exact".into(), "disjoint-spans@1".into());
+        ocr.stamp(&mut protocol.metric_impls)?;
         if dinov2_scorer.is_some() {
             protocol.metric_impls.insert("dinov2_resize".into(), "hf-bit-floor@1".into());
         }
 
         let aggregates = aggregate_report(&rows, &selected_models, &diversity_by_model);
-        let gate = evaluate_gate(
+        let mut gate = evaluate_gate(
             &protocol,
             &aggregates,
             &thresholds,
             null_ctrl_report.as_ref(),
         )?;
+        let ocr_failed = ocr.failed(&selected_models, &rows, &mut gate);
         let protocol_reports = compute_protocol_reports(&active_protocols, &rows, &selected_models);
         let report = EvalReport::build(
             protocol,
@@ -941,6 +930,6 @@ impl ScoreArgs {
             scorecard_path.display(),
             sheet_count
         );
-        Ok(ExitCode::SUCCESS)
+        Ok(if ocr_failed { ExitCode::FAILURE } else { ExitCode::SUCCESS })
     }
 }

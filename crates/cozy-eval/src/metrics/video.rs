@@ -1651,6 +1651,31 @@ enum ToolRun {
     Completed(ToolOutput),
 }
 
+/// Execute an optional text-producing metric tool with the same capture, timeout
+/// and child-reaping limits as the video probes. No truncated transcripts.
+pub(crate) fn bounded_text_output(
+    program: &str,
+    args: &[OsString],
+    timeout: Duration,
+) -> Result<String> {
+    match run_tool_bounded(program, args, timeout)? {
+        ToolRun::NotInstalled(msg) => Err(EvalError::Config(msg)),
+        ToolRun::Completed(out) if out.timed_out => {
+            Err(EvalError::Metric(format!("{program} timed out")))
+        }
+        ToolRun::Completed(out) if out.exit_code != Some(0) => Err(EvalError::Metric(format!(
+            "{program} exited {:?} ({})", out.exit_code, out.stderr.chars().take(512).collect::<String>()
+        ))),
+        ToolRun::Completed(out) if out.stdout.len() >= MAX_SUBPROCESS_CAPTURE_BYTES
+            || out.stderr.len() >= MAX_SUBPROCESS_CAPTURE_BYTES
+            || out.stdout.contains(['\0', '\u{fffd}']) =>
+        {
+            Err(EvalError::Metric(format!("{program} returned invalid or truncated text")))
+        }
+        ToolRun::Completed(out) => Ok(out.stdout),
+    }
+}
+
 fn run_tool_bounded(program: &str, args: &[OsString], timeout: Duration) -> Result<ToolRun> {
     let mut child = match Command::new(program)
         .args(args)
@@ -1676,10 +1701,12 @@ fn run_tool_bounded(program: &str, args: &[OsString], timeout: Duration) -> Resu
     if let Some(pipe) = child.stdout.take() {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe
+            if pipe
                 .take(MAX_SUBPROCESS_CAPTURE_BYTES as u64)
-                .read_to_end(&mut buf);
-            let _ = tx_out.send(buf);
+                .read_to_end(&mut buf).is_ok()
+            {
+                let _ = tx_out.send(buf);
+            }
         });
     } else {
         let _ = tx_out.send(Vec::new());
@@ -1689,10 +1716,12 @@ fn run_tool_bounded(program: &str, args: &[OsString], timeout: Duration) -> Resu
     if let Some(pipe) = child.stderr.take() {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = pipe
+            if pipe
                 .take(MAX_SUBPROCESS_CAPTURE_BYTES as u64)
-                .read_to_end(&mut buf);
-            let _ = tx_err.send(buf);
+                .read_to_end(&mut buf).is_ok()
+            {
+                let _ = tx_err.send(buf);
+            }
         });
     } else {
         let _ = tx_err.send(Vec::new());
@@ -1704,10 +1733,10 @@ fn run_tool_bounded(program: &str, args: &[OsString], timeout: Duration) -> Resu
             Some(status) => {
                 let out_bytes = rx_out
                     .recv_timeout(Duration::from_secs(2))
-                    .unwrap_or_default();
+                    .map_err(|e| EvalError::Metric(format!("{program} stdout incomplete ({e})")))?;
                 let err_bytes = rx_err
                     .recv_timeout(Duration::from_secs(2))
-                    .unwrap_or_default();
+                    .map_err(|e| EvalError::Metric(format!("{program} stderr incomplete ({e})")))?;
                 return Ok(ToolRun::Completed(ToolOutput {
                     exit_code: status.code(),
                     stdout: String::from_utf8_lossy(&out_bytes).into_owned(),

@@ -30,6 +30,8 @@ use crate::metrics::vlm_judge::{
 use crate::validity::{FailureFlag, ItemEvalScore, MetricStats};
 use crate::{EvalError, Result};
 
+pub mod tesseract;
+
 /// Official GEdit-Bench edit categories.
 pub const GEDIT_OFFICIAL_CATEGORIES: &[&str] = &[
     "background_replace",
