@@ -1895,7 +1895,7 @@ class Kandinsky6GenerateRequest(TypedDict, total=False):
     duration_s: float
     aspect_ratio: str | None
     steps: int | None
-    guidance_scale: float | None
+    guidance: float | None
     seed: int | None
     audio: bool
 

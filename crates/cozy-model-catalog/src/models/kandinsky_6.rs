@@ -26,7 +26,7 @@ pub struct GenerateInput {
     #[cozy(advanced)]
     pub steps: Option<i64>,
     #[cozy(advanced)]
-    pub guidance_scale: Option<f64>,
+    pub guidance: Option<f64>,
     pub seed: Option<u64>,
     #[cozy(default = true, advanced, alias = "decode_audio")]
     pub audio: bool,

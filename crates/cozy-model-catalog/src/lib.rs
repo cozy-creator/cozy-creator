@@ -587,4 +587,19 @@ mod tests {
             Some("igorls/gemma-4-12b-it-heretic-v1-ltx-2.5@0.1.0")
         );
     }
+
+    /// One request vocabulary (xs-282): no field is named by a Diffusers word; Kandinsky-6 takes `guidance` like the rest.
+    #[test]
+    fn no_field_is_named_by_a_diffusers_word() {
+        const DIFFUSERS: [&str; 5] = ["num_inference_steps", "guidance_scale", "init_image", "mask_image", "inpaint_mask"];
+        for spec in CATALOG {
+            for ep in spec.entrypoints {
+                for field in ep.fields {
+                    assert!(!DIFFUSERS.contains(&field.name), "{}/{} declares Diffusers' `{}`", spec.id, ep.name, field.name);
+                }
+            }
+        }
+        let k6 = models::kandinsky_6::GenerateInput::from_wire_value(json!({"guidance": 4.0})).expect("kandinsky-6 takes `guidance`");
+        assert_eq!(k6.guidance, Some(4.0));
+    }
 }

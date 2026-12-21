@@ -272,7 +272,7 @@ fn consume_generate_inputs(inputs: Kandinsky6GenerateInputs) -> Result<Normalize
         duration_s,
         aspect_ratio,
         steps,
-        guidance_scale,
+        guidance,
         seed,
         audio,
     } = catalog.into_fields();
@@ -309,12 +309,12 @@ fn consume_generate_inputs(inputs: Kandinsky6GenerateInputs) -> Result<Normalize
             )));
         }
     };
-    let guidance_scale = match guidance_scale {
+    let guidance_scale = match guidance {
         None => None,
         Some(g) if g.is_finite() && (0.0..=30.0).contains(&g) => Some(g as f32),
         Some(other) => {
             return Err(ModelError::InvalidInput(format!(
-                "Kandinsky 6.0 `guidance_scale` ({other}) must be in [0.0, 30.0]"
+                "Kandinsky 6.0 `guidance` ({other}) must be in [0.0, 30.0]"
             )));
         }
     };
@@ -2349,6 +2349,7 @@ mod tests {
                 "generate",
                 json!({
                     "prompt": {"text": "A cello playing in a sunlit hall", "references": []},
+                    "guidance": 4.0,
                     "duration": 5.0,
                     "steps": 10,
                     "decode_audio": true,
@@ -2387,6 +2388,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.to_string().contains("last_frame"));
+
+        // One request vocabulary (xs-282): `guidance`, never Diffusers' `guidance_scale`.
+        let err = plugin
+            .prepare("generate", json!({"prompt": "hi", "guidance_scale": 4.0}), &meta)
+            .unwrap_err();
+        assert!(matches!(err, ModelError::Schema(SchemaError::UnknownField { .. })));
     }
 
     #[test]

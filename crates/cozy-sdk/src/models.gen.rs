@@ -1220,7 +1220,7 @@ pub struct Kandinsky6GenerateRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub steps: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub guidance_scale: Option<f64>,
+    pub guidance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

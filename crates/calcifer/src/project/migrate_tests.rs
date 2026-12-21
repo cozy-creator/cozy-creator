@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{
     Doc, Read, binder, db, format, history, migrate, new_database, state,
+    folder::{Ask, Folder, Pending, Tried, Version},
     written::{Boxed, Written},
 };
 
@@ -460,5 +461,229 @@ async fn undo_is_not_permanent_after_subsequent_edit_or_new_legacy_box() {
     assert_eq!(after_sync.get("synced_box").unwrap().get("prompt"), Some(&json!("Synced legacy prompt")));
 
     drop(project);
+    api.calcifer.close();
+}
+
+fn vocab_box(name: &str, fields: Vec<(&str, Value)>) -> Boxed {
+    Boxed { name: name.to_owned(), fields: fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(), ..Default::default() }
+}
+
+const VOCAB_FILE: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// xs-282: Diffusers' words leave saved boxes, each box running as it did. Kandinsky-6's declared `guidance_scale` (its own,
+/// an explicit null, or the one `defaults` gave it through the makes map) becomes `guidance`; aliases Calcifer never read go,
+/// said. One undoable entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn diffusers_words_leave_boxes_running_as_they_did() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("vocab_boxes");
+    std::fs::create_dir(&dir).unwrap();
+    let k6 = "kandinsky-6/generate";
+    let mut saved = Written {
+        head: vec![("defaults".into(), json!({"video": {"guidance_scale": 5.0}, "image": {"num_inference_steps": 12}}))],
+        boxes: vec![
+            vocab_box("lighthouse", vec![
+                ("tool", json!("sdxl/generate")),
+                ("prompt", json!("A lighthouse at dusk")),
+                ("num_inference_steps", json!(30)),
+                ("guidance_scale", json!(6.5)),
+            ]),
+            vocab_box("both", vec![("tool", json!("sdxl/generate")), ("steps", json!(20)), ("num_inference_steps", json!(40))]),
+            vocab_box("inpaint", vec![("tool", json!("krea-2/generate")), ("mask_image", json!(VOCAB_FILE))]),
+            vocab_box("cello", vec![
+                ("tool", json!(k6)),
+                ("prompt", json!("A cello in a sunlit hall")),
+                ("guidance_scale", json!(4.0)),
+                ("guidance", json!(9.0)),
+                ("init_image", json!(VOCAB_FILE)),
+            ]),
+            vocab_box("inherits", vec![("tool", json!(k6)), ("prompt", json!("A harp"))]),
+            vocab_box("cleared", vec![("tool", json!(k6)), ("prompt", json!("A violin")), ("guidance_scale", Value::Null)]),
+            vocab_box("own_guidance", vec![("tool", json!(k6)), ("prompt", json!("A drum")), ("guidance", json!(7.0))]),
+            vocab_box("canvas", vec![("tool", json!("sdxl/image")), ("num_inference_steps", json!(12))]),
+            vocab_box("custom", vec![("tool", json!("acme/thing/run")), ("guidance_scale", json!(2.0))]),
+            vocab_box("clean", vec![("tool", json!("sdxl/generate")), ("steps", json!(25))]),
+        ],
+    };
+    saved.in_stored_order();
+    new_database(&dir, "project-vocab-boxes", "vocab_boxes", saved.clone()).unwrap();
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    folder.update_lock(|lock| {
+        lock.makes.insert(k6.into(), "video".into());
+        lock.makes.insert("sdxl/generate".into(), "image".into());
+    }).unwrap();
+    drop(folder);
+
+    let project = api.projects.open(&api, &dir).unwrap();
+    let id = project.id.clone();
+    let Json(opened) = state(State(api.clone()), Path(id.clone()), Query(Read { assets: true })).await.unwrap();
+    for (name, said) in [
+        ("lighthouse", "never read its `num_inference_steps` (30)"),
+        ("lighthouse", "never read its `guidance_scale` (6.5)"),
+        ("both", "never read its `num_inference_steps` (40)"),
+        ("cello", "its `guidance` (9.0) was never read"),
+        ("inherits", "its `guidance_scale` from `defaults` (5.0)"),
+    ] {
+        assert!(opened.warnings.iter().any(|w| w.message.contains(name) && w.message.contains(said)), "{name}: {said}: {:?}", opened.warnings);
+    }
+
+    let migrated = project.folder.written().unwrap();
+    let field = |name: &str, key: &str| migrated.get(name).unwrap().get(key).cloned();
+    for (name, key) in [("lighthouse", "num_inference_steps"), ("lighthouse", "guidance_scale"), ("lighthouse", "steps"), ("both", "num_inference_steps"),
+        ("inpaint", "mask_image"), ("inpaint", "mask"), ("cello", "guidance_scale"), ("cello", "init_image"), ("cello", "first_frame"), ("cleared", "guidance_scale")]
+    {
+        assert!(field(name, key).is_none(), "{name} holds `{key}`");
+    }
+    assert_eq!(field("both", "steps"), Some(json!(20)));
+    assert_eq!(field("cello", "guidance"), Some(json!(4.0)));
+    assert_eq!(field("inherits", "guidance"), Some(json!(5.0)));
+    assert_eq!(field("cleared", "guidance"), Some(Value::Null));
+    // A box that already holds `guidance`, a function without the field, a custom package and a clean box stay as written.
+    let as_saved = |written: &Written, name: &str| format::canonical(&Value::Object(written.get(name).unwrap().map()));
+    for name in ["own_guidance", "canvas", "custom", "clean"] {
+        assert_eq!(as_saved(&migrated, name), as_saved(&saved, name), "{name}");
+    }
+
+    // The bound requests run with what ran before: `defaults` still give `guidance_scale`, which Kandinsky-6 no longer reads.
+    let doc = Doc::load(&project.folder).unwrap();
+    let lock = project.folder.lock().unwrap();
+    let guidance = |name: &str| bind_box(&doc, &lock, name, "kandinsky-6", "generate").unwrap().payload.get("guidance").cloned();
+    assert_eq!(
+        (guidance("cello"), guidance("inherits"), guidance("cleared"), guidance("own_guidance")),
+        (Some(json!(4.0)), Some(json!(5.0)), None, Some(json!(7.0)))
+    );
+    assert!(bind_box(&doc, &lock, "lighthouse", "sdxl", "generate").unwrap().payload.get("steps").is_none());
+    assert!(project.folder.integrity().unwrap().is_empty());
+    let ops = project.folder.ops().unwrap();
+    assert_eq!(ops.len(), 1);
+    assert!(ops[0].words.starts_with("Renamed Diffusers request fields on "), "{}", ops[0].words);
+    let seq = project.folder.seq();
+    assert!(migrate::on_open(&project.folder).unwrap().is_empty());
+    assert_eq!(project.folder.seq(), seq);
+
+    // Undo puts the boxes back as saved, and they stay so on open.
+    let Json(undone) = history::undo(State(api.clone()), Path(id.clone()), HeaderMap::new(), Ok(Bytes::new())).await.unwrap();
+    assert!(!undone.already && undone.entries.len() == 1);
+    let restored = project.folder.written().unwrap();
+    for held in &saved.boxes {
+        assert_eq!(as_saved(&restored, &held.name), as_saved(&saved, &held.name), "undo mismatch on {}", held.name);
+    }
+    let seq = project.folder.seq();
+    assert!(migrate::on_open(&project.folder).unwrap().is_empty());
+    assert_eq!(project.folder.seq(), seq);
+
+    drop(project);
+    api.calcifer.close();
+}
+
+/// xs-282: takes (listed, set aside, pending) keep what ran under Cozy's names and are restamped to their box's new key where
+/// made from the box as it stood. A queued render's frozen snapshot, with no pending version, migrates on its own and is
+/// repointed, its id and prompt kept, apart from the newer draft.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn takes_and_queued_renders_keep_what_ran() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = build_test_api(tmp.path());
+    let dir = tmp.path().join("vocab_takes");
+    std::fs::create_dir(&dir).unwrap();
+    let draft = |guidance: f64| Written {
+        head: vec![],
+        boxes: vec![vocab_box("cello", vec![
+            ("tool", json!("kandinsky-6/generate")),
+            ("prompt", json!("A cello in a sunlit hall")),
+            ("guidance_scale", json!(guidance)),
+        ])],
+    };
+    let mut newer = draft(7.0);
+    newer.in_stored_order();
+    new_database(&dir, "project-vocab-takes", "vocab_takes", newer).unwrap();
+    let folder = Folder::open(&dir, &api.machines.home).unwrap();
+    let key_of = |folder: &Folder| {
+        let (doc, lock) = (Doc::load(folder).unwrap(), folder.lock().unwrap());
+        doc.stand(&lock)[doc.find("cello").unwrap()].inputs.clone().unwrap()
+    };
+    let old_key = key_of(&folder);
+    let fields = |value: Value| Some(value.as_object().unwrap().clone());
+    let files = || std::collections::BTreeMap::from([("video".to_owned(), VOCAB_FILE.to_owned())]);
+    let (asked_digest, asked_json) = draft(4.0).snapshot();
+    folder.act(|| {
+        folder.keep_snapshot(&asked_digest, &asked_json)?;
+        folder.update_walk(|walk| walk.walk.asks.push(Ask { id: "ask-1".into(), digest: asked_digest.clone(), ..Default::default() }))
+    }).unwrap();
+    folder.update_lock(|lock| {
+        let held = lock.asset_mut("cello", "video");
+        held.list(Version {
+            id: "take-1".into(),
+            number: 1,
+            inputs: old_key.clone(),
+            files: files(),
+            fields: fields(json!({"prompt": "A cello in a sunlit hall", "guidance_scale": 7.0})),
+            ..Default::default()
+        });
+        held.discarded.push(Version {
+            id: "take-2".into(),
+            number: 2,
+            inputs: "0123456789abcdef".into(),
+            files: files(),
+            tool: Some("_/kandinsky-6/generate@0.4.0".into()),
+            fields: fields(json!({"prompt": "A cello", "guidance_scale": 4.0, "guidance": 9.0})),
+            ..Default::default()
+        });
+        held.numbered = 3;
+        held.tried = Some(Tried { inputs: old_key.clone(), seed: 5 });
+        let version = Version {
+            id: "take-3".into(),
+            number: 3,
+            inputs: old_key.clone(),
+            fields: fields(json!({"prompt": "A cello in a sunlit hall", "guidance_scale": 7.0, "init_image": VOCAB_FILE})),
+            ..Default::default()
+        };
+        lock.pending.insert("take-3".into(), Pending {
+            kind: "video".into(),
+            job: String::new(),
+            ask: String::new(),
+            asset: "cello".into(),
+            version,
+            run: 0,
+            approve: false,
+            words: None,
+            target: Default::default(),
+            verify_plan: false,
+        });
+    }).unwrap();
+
+    migrate::on_open(&folder).unwrap();
+
+    let new_key = key_of(&folder);
+    assert_ne!(new_key, old_key);
+    let lock = folder.lock().unwrap();
+    let held = lock.asset("cello").unwrap();
+    let listed = held.versions[0].fields.as_ref().unwrap();
+    assert_eq!((held.versions[0].inputs.as_str(), listed.get("guidance"), listed.get("guidance_scale")), (new_key.as_str(), Some(&json!(7.0)), None));
+    // Set aside, made from another key: its fields are what ran, its key stays.
+    let aside = &held.discarded[0];
+    assert_eq!((aside.inputs.as_str(), aside.fields.as_ref().unwrap().get("guidance")), ("0123456789abcdef", Some(&json!(4.0))));
+    assert!(aside.warnings.iter().any(|w| w.contains("`guidance` (9.0) was not read")), "{:?}", aside.warnings);
+    assert_eq!(held.tried.as_ref().unwrap().inputs, new_key);
+    let pending = &lock.pending["take-3"].version;
+    assert_eq!((pending.inputs.as_str(), pending.fields.as_ref().unwrap().get("guidance")), (new_key.as_str(), Some(&json!(7.0))));
+    assert!(pending.fields.as_ref().unwrap().get("init_image").is_none());
+    assert!(pending.warnings.iter().any(|w| w.contains("`init_image`")), "{:?}", pending.warnings);
+
+    // The queued render goes by its own migrated snapshot; the newer draft migrated apart.
+    let walk = folder.walk_now().unwrap();
+    let ask = &walk.walk.asks[0];
+    assert_eq!(ask.id, "ask-1");
+    assert_ne!(ask.digest, asked_digest);
+    let frozen = folder.asked(ask).unwrap();
+    let cello = frozen.get("cello").unwrap();
+    assert_eq!((cello.get("guidance"), cello.get("guidance_scale")), (Some(&json!(4.0)), None));
+    assert_eq!(cello.get("prompt"), Some(&json!("A cello in a sunlit hall")));
+    assert_eq!(folder.written().unwrap().get("cello").unwrap().get("guidance"), Some(&json!(7.0)));
+
+    let seq = folder.seq();
+    assert!(migrate::on_open(&folder).unwrap().is_empty());
+    assert_eq!(folder.seq(), seq);
+    drop(folder);
     api.calcifer.close();
 }

@@ -14,6 +14,8 @@ use super::{
     written::{Boxed, Written},
 };
 
+mod request_vocab;
+
 pub(super) const MIGRATION_EDIT_TAG: &str = "migration:prompt_v1";
 
 const INSTRUCTIONS: &str = "instructions";
@@ -37,10 +39,18 @@ pub(super) struct MigrationOutcome {
     pub warnings: Vec<String>,
 }
 
+/// Runs the project-open migrations on `folder`: legacy prompt fields, then Diffusers' request words
+/// (`request_vocab`, xs-282). Each is zero-op where clean.
+pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
+    let mut warnings = prompt_fields_on_open(folder)?;
+    warnings.extend(request_vocab::on_open(folder)?);
+    Ok(warnings)
+}
+
 /// Runs the undoable legacy prompt migration when opening `folder`.
 /// Zero-op (no write lock, no commit, no history entry) if clean or while a migration Undo is
 /// still active on the Redo stack.
-pub(super) fn on_open(folder: &Folder) -> Result<Vec<String>, Error> {
+fn prompt_fields_on_open(folder: &Folder) -> Result<Vec<String>, Error> {
     if !folder.reading_boxes(has_legacy_fields)?
         || history::has_active_undone_tag(folder, MIGRATION_EDIT_TAG)
     {

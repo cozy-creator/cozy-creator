@@ -567,7 +567,7 @@ impl Projects {
         api.calcifer.note_open(RunOwner::of(&project, &api.calcifer));
         // Its deleted boxes looked at as it opens, if it has any.
         purge::opened(&project.id, &project.folder);
-        // One-shot, undoable migration for legacy retired prompt fields (`instructions`, H3 beats).
+        // One-shot, undoable project-open migrations: legacy prompt fields (`instructions`, H3 beats), Diffusers request words.
         match crate::store::blocking(|| migrate::on_open(&project.folder)) {
             Ok(warnings) if !warnings.is_empty() => {
                 let mut told = project.said.lock().expect("said lock");
@@ -582,7 +582,7 @@ impl Projects {
                 warn!(
                     project = %project.id,
                     code = %error.code,
-                    "legacy prompt migration deferred on open: {}",
+                    "project-open migration deferred: {}",
                     error.message
                 );
             }

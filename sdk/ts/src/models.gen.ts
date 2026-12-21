@@ -1698,7 +1698,7 @@ export interface Kandinsky6GenerateRequest {
   duration_s?: number;
   aspect_ratio?: string | null;
   steps?: number | null;
-  guidance_scale?: number | null;
+  guidance?: number | null;
   seed?: number | null;
   audio?: boolean;
 }
