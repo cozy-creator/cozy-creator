@@ -14443,20 +14443,24 @@ mod tests {
         );
 
         // 2. Standalone face-identity construction (only face bindings) resolves to `FaceIdentity`.
-        let load_face = session
-            .handle_command(Command::Load(Box::new(Load {
-                construction: "c-face-standalone".into(),
+        //    Without an application it inherits the session's `flux_2:app`, whose family refuses
+        //    face weights (cr-425); under `face_identity:app` it loads.
+        let face_load = |construction: &str, application: &str| {
+            Command::Load(Box::new(Load {
+                construction: construction.into(),
                 tensorfs: None,
                 actor: String::new(),
                 devices: "cuda:0".into(),
                 models: vec![
                     Binding {
+                        application: application.into(),
                         model_parameter_name: "face_detector".into(),
                         snapshot: yunet_path.to_string_lossy().into_owned(),
                         store: String::new(),
                         ..Default::default()
                     },
                     Binding {
+                        application: application.into(),
                         model_parameter_name: "face_embedder".into(),
                         snapshot: arc_path.to_string_lossy().into_owned(),
                         store: String::new(),
@@ -14465,7 +14469,20 @@ mod tests {
                 ],
                 attention_pin: String::new(),
                 store_leases: Vec::new(),
-            })))
+            }))
+        };
+        let inherited = session
+            .handle_command(face_load("c-face-under-flux2", ""))
+            .unwrap();
+        assert!(!inherited.ok, "face weights loaded under flux_2:app");
+        assert_eq!(
+            inherited.code, "weight_validation_failed",
+            "{}",
+            inherited.detail
+        );
+        assert!(!session.constructions.contains_key("c-face-under-flux2"));
+        let load_face = session
+            .handle_command(face_load("c-face-standalone", "face_identity:app"))
             .unwrap();
         assert!(load_face.ok, "standalone face load failed: {load_face:?}");
         let loaded_face = session
