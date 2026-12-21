@@ -87,7 +87,12 @@ pub mod scheduler {
         }
     }
 }
+pub mod exec;
 pub mod toolkit;
+pub use exec::{
+    CompiledPlan, ExecTarget, GraphBuilder, HardwareBudget, OomStepDownRunner, OpGraph, PlanLadder,
+    ResidencyMode,
+};
 pub use toolkit::{diffusion, graph_cache, noise, plan, quant_cache};
 pub use v1::{
     adapter, chunking, ctx, custom_kernel, engine, graph, model, nn, stepcache, telemetry, tensor,
