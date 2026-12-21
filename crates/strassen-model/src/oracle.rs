@@ -69,6 +69,22 @@ pub struct TapSample {
 }
 
 impl TapSample {
+    fn valid_summary(&self) -> bool {
+        self.shape
+            .iter()
+            .try_fold(1_usize, |size, &dim| size.checked_mul(dim))
+            .is_some_and(|size| self.numel == size)
+            && self.sketch.len() == self.numel.min(DEFAULT_TAP_SKETCH_LEN)
+            && self.sketch.iter().all(|v| v.is_finite())
+            && [self.mean, self.std, self.min, self.max, self.l2_norm]
+                .iter()
+                .all(|v| v.is_finite())
+            && self.l2_norm >= 0.0
+            && self.std >= 0.0
+            && self.min <= self.max
+            && !self.dtype.trim().is_empty()
+    }
+
     /// Summarize a host `f32` tensor slice into a [`TapSample`].
     pub fn from_f32_slice(
         name: impl Into<String>,
@@ -430,7 +446,8 @@ fn psnr_u8(oracle: &[u8], candidate: &[u8]) -> f64 {
 /// - `oracle.taps` or `candidate.taps` is empty (0 comparisons NEVER pass);
 /// - tap count, tap names, step indices, shapes, element counts, or sketch lengths diverge, or
 ///   any tap has 0 elements;
-/// - any oracle or candidate tap contains NaN/Inf;
+/// - any tap has an invalid summary, a truncated sketch, a mismatched dtype, or NaN/Inf;
+/// - exactly one of a pair has zero energy in the observed values, even outside the sketch;
 /// - any tap's cosine similarity drops below `min_cosine` (e.g., flipped CFG sign / wrong mask);
 /// - any tap's PSNR drops below `min_psnr` (e.g., dropped quantization scale where cosine alone
 ///   would remain 1.0!);
@@ -591,6 +608,20 @@ pub fn compare_against_oracle(
             ));
         }
 
+        if o_tap.dtype != c_tap.dtype {
+            failures.push(format!(
+                "tap '{}' dtype mismatch: {} vs {}",
+                o_tap.name, o_tap.dtype, c_tap.dtype
+            ));
+            continue;
+        }
+        if !o_tap.valid_summary() || !c_tap.valid_summary() {
+            failures.push(format!("tap '{}' has invalid statistics, shape or sketch", o_tap.name));
+            continue;
+        }
+        if (o_tap.l2_norm == 0.0) != (c_tap.l2_norm == 0.0) {
+            failures.push(format!("tap '{}' zero energy mismatch", o_tap.name));
+        }
         let cosine = cosine_similarity(&o_tap.sketch, &c_tap.sketch);
         let (psnr_db, max_abs_diff) = psnr_f32(&o_tap.sketch, &c_tap.sketch);
         let l2_norm_ratio = if o_tap.l2_norm > 0.0 {
@@ -867,3 +898,6 @@ mod tests {
         assert_eq!(ok.deltas.len(), 1);
     }
 }
+
+#[cfg(test)]
+mod validation_tests;
