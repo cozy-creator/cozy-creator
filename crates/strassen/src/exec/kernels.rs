@@ -311,6 +311,8 @@ pub struct CandidateRejection {
 /// Unified planning error across kernel selection, liveness arena allocation, and residency planning.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PlanError {
+    #[error("request canceled during planning")]
+    Cancelled,
     #[error(
         "kernel selection refused at node {node_id} ('{node_name}', op={op_tag}, shapes={shapes:?}, target={target}, encoding={encoding:?}): {detail}"
     )]
@@ -677,6 +679,7 @@ pub fn resolve_workspaces(
     mut query: impl FnMut(&OpNode, &KernelChoice) -> Result<u64, PlanError>,
 ) -> Result<(), PlanError> {
     for choice in choices.iter_mut().filter(|c| c.workspace_bytes.is_none()) {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         let node = graph.node(choice.node_id).ok_or_else(|| {
             PlanError::InvalidGraph(format!("kernel choice for unknown node {}", choice.node_id))
         })?;
@@ -701,6 +704,7 @@ pub fn select_kernels_for_graph_with_table(
 ) -> Result<Vec<KernelChoice>, PlanError> {
     let mut choices = Vec::with_capacity(graph.nodes.len());
     for node in &graph.nodes {
+        if super::cancel::requested() { return Err(PlanError::Cancelled); }
         let mut input_descs = Vec::with_capacity(node.inputs.len());
         for &val_id in &node.inputs {
             let desc = graph.value_desc(val_id).ok_or_else(|| {

@@ -30,6 +30,8 @@ use crate::toolkit::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 /// Typed execution failure surface.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExecError {
+    #[error("request canceled during execution")]
+    Cancelled,
     #[error("schedule verification failed before execution: {0}")]
     CheckFailed(#[from] CheckError),
     #[error(

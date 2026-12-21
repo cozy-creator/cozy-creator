@@ -499,17 +499,18 @@ impl LiveExecBackend {
     }
 
     fn load_host_weight(&self, slot: &str, key: &str) -> Result<Vec<u8>, ExecError> {
+        super::cancel::check()?;
         let lookup = (slot.to_owned(), key.to_owned());
-        if let Some(bytes) = self.host_weights.get(&lookup) {
-            return Ok(bytes.clone());
-        }
-        if let Some(src) = &self.weight_source {
-            return src.load_weight_bytes(slot, key);
-        }
-        Err(ExecError::MissingWeight {
-            slot: slot.to_owned(),
-            key: key.to_owned(),
-        })
+        let data = if let Some(bytes) = self.host_weights.get(&lookup) {
+            bytes.clone()
+        } else if let Some(src) = &self.weight_source {
+            src.load_weight_bytes(slot, key)?
+        } else {
+            return Err(ExecError::MissingWeight { slot: lookup.0, key: lookup.1 });
+        };
+        // The provider may have been reading and decoding a large matrix when Cancel arrived.
+        super::cancel::check()?;
+        Ok(data)
     }
 
     fn host_weight_len_hint(&self, w: &WeightRef) -> usize {
@@ -1087,6 +1088,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn prepare(&mut self, graph: &OpGraph, plan: &CompiledPlan) -> Result<(), ExecError> {
+        super::cancel::check()?;
         if let Some(limit) = self.config.oom_limit_bytes {
             if plan.peak_total_vram_bytes > limit {
                 return Err(ExecError::OutOfMemory {
@@ -1156,12 +1158,11 @@ impl ExecBackend for LiveExecBackend {
             if self.cpu_pinned.contains_key(key) {
                 continue;
             }
-            if let Ok(bytes) = self.load_host_weight(&key.0, &key.1) {
-                uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
-                self.cpu_pinned.insert(key.clone(), bytes);
-                self.stats.total_device_allocations =
-                    self.stats.total_device_allocations.saturating_add(1);
-            }
+            let bytes = self.load_host_weight(&key.0, &key.1)?;
+            uploaded_bytes = uploaded_bytes.saturating_add(bytes.len() as u64);
+            self.cpu_pinned.insert(key.clone(), bytes);
+            self.stats.total_device_allocations =
+                self.stats.total_device_allocations.saturating_add(1);
         }
         self.stats.pinned_bytes_uploaded_last_run = uploaded_bytes;
         self.stats.pinned_bytes_uploaded_total = self
@@ -1220,6 +1221,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn write_input(&mut self, slice: &ArenaSlice, bytes: &[u8]) -> Result<(), ExecError> {
+        super::cancel::check()?;
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "write_input".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -1267,6 +1269,7 @@ impl ExecBackend for LiveExecBackend {
     }
 
     fn read_output(&self, slice: &ArenaSlice) -> Result<Vec<u8>, ExecError> {
+        super::cancel::check()?;
         let off = usize::try_from(slice.offset).map_err(|_| ExecError::Backend {
             context: "read_output".to_owned(),
             detail: "slice offset exceeds usize".to_owned(),
@@ -1352,6 +1355,7 @@ impl ExecBackend for LiveExecBackend {
             staged.offsets.clear();
             let mut cursor = 0usize;
             for (key, data) in payloads {
+                super::cancel::check()?;
                 let end = cursor + data.len();
                 if end > staged.capacity_bytes {
                     return Err(ExecError::UnplannedAllocation { count: 1 });
@@ -1470,6 +1474,7 @@ impl ExecBackend for LiveExecBackend {
         workspace_slice: Option<&ArenaSlice>,
         weight_slot: Option<SlotRef>,
     ) -> Result<(), ExecError> {
+        super::cancel::check()?;
         if self.inject_oom_once_at_node == Some(node.id) {
             return Err(ExecError::OutOfMemory {
                 location: format!("execute_node({})", node.id),
@@ -2008,8 +2013,12 @@ impl LiveExecBackend {
         let pending = pinned::stage(
             required_pinned,
             resident,
-            |key| self.load_host_weight(&key.0, &key.1),
+            |key| {
+                super::cancel::check()?;
+                self.load_host_weight(&key.0, &key.1)
+            },
             |data| {
+                super::cancel::check()?;
                 let alloc_len = data.len().max(256);
                 let buf = DeviceBuf::alloc_on_stream(Arc::clone(&driver), device, alloc_len, copy_stream)
                     .map_err(|e| map_strassen_err("prepare_cuda_pinned", alloc_len as u64, e))?;

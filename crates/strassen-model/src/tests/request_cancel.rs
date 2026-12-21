@@ -47,7 +47,7 @@ impl ModelPlugin for WeightedPlugin {
         )
         .unwrap();
         let budget = HardwareBudget {
-            usable_vram_bytes: 16 << 20,
+            usable_vram_bytes: 128 << 20,
             vram_cap_bytes: None,
             pcie_h2d_gbps: 10.0,
             steps: 1,
@@ -62,7 +62,7 @@ impl ModelPlugin for WeightedPlugin {
                 1,
                 "read past cancellation"
             );
-            assert!(result.is_err(), "canceled forward completed");
+            assert!(matches!(result, Err(ExecError::Cancelled)));
             assert_eq!(backend.stats().drain_count, 1);
             return Err(ModelError::Cancelled);
         }
@@ -83,7 +83,18 @@ impl ModelPlugin for WeightedPlugin {
 
 #[test]
 fn erased_worker_cancellation_stops_pinned_reads_and_next_request_runs() {
-    let mut harness = LocalRunHarness::new();
+    exercise_cancellation(LocalRunHarness::new());
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an isolated CUDA worker and matching kernel bundle"]
+fn erased_worker_cancellation_during_live_cuda_preparation() {
+    let engine = strassen::Engine::cuda(strassen::EngineConfig::new()).unwrap();
+    exercise_cancellation(LocalRunHarness::new().with_engine(engine));
+}
+
+fn exercise_cancellation(mut harness: LocalRunHarness) {
     let source = Arc::new(CancelOnRead {
         cancel: Arc::clone(&harness.cancel),
         reads: AtomicUsize::new(0),
