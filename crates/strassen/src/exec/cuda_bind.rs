@@ -2738,12 +2738,27 @@ mod tests {
         .unwrap();
         assert!(refusal(&g).contains("grouped"));
 
-        let g = Net::record(
-            &[("a", bf16(&[1, 4, 8])), ("b", bf16(&[8]))],
-            &r,
-            |net, x| net.add(x[0], x[1]),
-        )
-        .unwrap();
+        // Net rejects implicit broadcasting. A lower-level graph must also
+        // be refused independently at the CUDA binder.
+        let shape = bf16(&[1, 4, 8]);
+        let row = bf16(&[8]);
+        assert!(Net::record(&[("a", shape.clone()), ("b", row.clone())], &r, |net, x| {
+            net.add(x[0], x[1])
+        }).is_err());
+        let mut builder = crate::exec::GraphBuilder::new();
+        let a = builder.input("a", shape.clone());
+        let b = builder.input("b", row);
+        let y = builder.push_op(
+            "add",
+            OpKind::Elementwise(crate::exec::ElementwiseOp::Add),
+            vec![a, b],
+            vec![("y".into(), shape)],
+            crate::exec::PrecisionReq::exact_dense(),
+            &[],
+            &[],
+        );
+        builder.mark_output(y[0]);
+        let g = builder.finish().unwrap();
         assert!(refusal(&g).contains("broadcast"));
 
         // No NVFP4 kernel before Blackwell: refused at planning, before Ready.
