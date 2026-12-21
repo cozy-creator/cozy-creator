@@ -1,5 +1,6 @@
 //! Hy-Nomas (`tencent/Hy-Nomas`) 8.55B Interactive Segment-Autoregressive World Model
-//! implemented in pure Rust Strassen (`#![forbid(unsafe_code)]`).
+//! implemented on `strassen::author` + `CudaExecBackend` + `OomStepDownRunner`
+//! (`#![forbid(unsafe_code)]`).
 //!
 //! ## Architecture & Licensing
 //! - **DiT (`HY-Nomas-G/2-32324-MMDiT`, Apache 2.0):** 8.553B params, 2,268 canonical tensors:
@@ -51,14 +52,13 @@ pub use config::{
     HY_NOMAS_EXPECTED_DIT_TENSORS, HY_NOMAS_EXPECTED_PIXELUMM_TENSORS,
     HY_NOMAS_EXPECTED_TEXT_ENCODER_TENSORS, HY_NOMAS_FLOW_SHIFT, HY_NOMAS_FPS, HY_NOMAS_HEAD_DIM,
     HY_NOMAS_HIDDEN_SIZE, HY_NOMAS_IN_CHANNELS, HY_NOMAS_MAX_FRAMES, HY_NOMAS_MAX_SIDE,
-    HY_NOMAS_MLP_HIDDEN, HY_NOMAS_NUM_HEADS,
-    HY_NOMAS_NUM_LAYERS, HY_NOMAS_OUT_CHANNELS, HY_NOMAS_PAST_FRAMES, HY_NOMAS_QWEN25_VL_LAYER_OUT,
-    HY_NOMAS_QWEN25_VL_MAX_LAYER, HY_NOMAS_ROPE_AXES_DIM, HY_NOMAS_ROPE_THETA,
-    HY_NOMAS_ROTATION_SCALE, HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_SYSTEM_PROMPT_DROP_IDX,
-    HY_NOMAS_TEMPORAL_COMPRESSION, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HY_NOMAS_TEXT_EMBED_DIM,
-    HY_NOMAS_TRANSLATION_SCALE, HyNomasConfig, HyNomasKvAdmission, HyNomasMemoryBreakdown,
-    HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest, HyNomasVariant,
-    estimate_hy_nomas_memory_breakdown,
+    HY_NOMAS_MLP_HIDDEN, HY_NOMAS_NUM_HEADS, HY_NOMAS_NUM_LAYERS, HY_NOMAS_OUT_CHANNELS,
+    HY_NOMAS_PAST_FRAMES, HY_NOMAS_QWEN25_VL_LAYER_OUT, HY_NOMAS_QWEN25_VL_MAX_LAYER,
+    HY_NOMAS_ROPE_AXES_DIM, HY_NOMAS_ROPE_THETA, HY_NOMAS_ROTATION_SCALE,
+    HY_NOMAS_SPATIAL_COMPRESSION, HY_NOMAS_SYSTEM_PROMPT_DROP_IDX, HY_NOMAS_TEMPORAL_COMPRESSION,
+    HY_NOMAS_TEMPORAL_CONTEXT_GAMMA, HY_NOMAS_TEXT_EMBED_DIM, HY_NOMAS_TRANSLATION_SCALE,
+    HyNomasConfig, HyNomasKvAdmission, HyNomasMemoryBreakdown, HyNomasModel, HyNomasPromptSpec,
+    HyNomasTurnMemoryRequest, HyNomasVariant, estimate_hy_nomas_memory_breakdown,
     estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_decoder_working_bytes,
     hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
     hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes, hy_nomas_tensor_lane,
@@ -79,5 +79,5 @@ pub use pixelumm::{
 };
 pub use plugin::{
     BoundedSessionPool, HY_NOMAS_MAX_WARM_SESSIONS, HyNomasPlugin, HyNomasPluginSession,
-    build_hy_nomas_graph_key, hy_nomas_text_encode_request,
+    hy_nomas_text_encode_request,
 };

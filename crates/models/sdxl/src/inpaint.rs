@@ -9,8 +9,6 @@
 //! `mask_blur`, Diffusers `padding_mask_crop`, and dedicated 9-channel SDXL inpainting UNets.
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::tensor::{DType, Layout, Tensor};
 pub use strassen_media::mask::{
     DEFAULT_INPAINT_BOX_BLUR_PASSES as SDXL_INPAINT_BOX_BLUR_PASSES,
     DEFAULT_INPAINT_FADE_PX as SDXL_INPAINT_DEFAULT_FADE_PX,
@@ -432,40 +430,6 @@ pub fn inpaint_blend_euler_step_f32(
     }
 }
 
-/// Strassen `Tensor`-level inpaint latent blend (`[1, C, H, W]` BF16) running identically on CPU & CUDA.
-pub fn blend_inpaint_latents_tensor(
-    ctx: &StepCtx,
-    latents: &mut Tensor,
-    reference_latents: &Tensor,
-    latent_mask: &[f32],
-) -> strassen::Result<()> {
-    latents.validate_live()?;
-    reference_latents.validate_live()?;
-    if latents.shape() != reference_latents.shape() || latents.shape().len() != 4 {
-        return Err(strassen::Error::Config(format!(
-            "blend_inpaint_latents_tensor requires matching 4D [1, C, H, W] shapes, got {:?} vs {:?}",
-            latents.shape(),
-            reference_latents.shape()
-        )));
-    }
-    let (b, c, h, w) = (
-        latents.dim(0)?,
-        latents.dim(1)?,
-        latents.dim(2)?,
-        latents.dim(3)?,
-    );
-    if b != 1 {
-        return Err(strassen::Error::Config(format!(
-            "blend_inpaint_latents_tensor expects batch=1, got {b}"
-        )));
-    }
-    let mut lat_f32 = ctx.to_host_f32(latents)?;
-    let ref_f32 = ctx.to_host_f32(reference_latents)?;
-    blend_inpaint_latents_f32(&mut lat_f32, &ref_f32, latent_mask, c, h, w)
-        .map_err(|e| strassen::Error::Config(e.to_string()))?;
-    ctx.upload_f32_as_bf16_into(latents, &lat_f32)
-}
-
 /// Final pixel-space feathered composite in planar CHW `f32` (`[3, H, W]`):
 /// `out = mask * gen_chw + (1 - mask) * orig_chw`.
 pub fn composite_inpaint_chw_f32(
@@ -579,103 +543,13 @@ pub fn build_inpaint_9ch_unet_input_f32(
     Ok(out)
 }
 
-/// Assemble a `[B, 9, lat_h, lat_w]` (`Layout::Nchw`, BF16) Strassen [`Tensor`] for a dedicated
-/// 9-channel SDXL inpainting UNet (`SdxlUnet::forward_with_conditioning`).
-///
-/// Validates channel dimensions upfront: `scaled_latents` must be `[B, 4, H, W]`, `latent_mask`
-/// must be `[1, 1, H, W]` or `[B, 1, H, W]`, and `masked_image_latents` must be `[1, 4, H, W]`
-/// or `[B, 4, H, W]`.
-pub fn build_inpaint_9ch_unet_input_tensor(
-    ctx: &StepCtx,
-    scaled_latents: &Tensor,
-    latent_mask: &Tensor,
-    masked_image_latents: &Tensor,
-) -> strassen::Result<Tensor> {
-    scaled_latents.validate_live()?;
-    latent_mask.validate_live()?;
-    masked_image_latents.validate_live()?;
-    if scaled_latents.shape().len() != 4
-        || latent_mask.shape().len() != 4
-        || masked_image_latents.shape().len() != 4
-    {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint tensors must be 4D NCHW; got scaled={:?} mask={:?} masked_img={:?}",
-            scaled_latents.shape(),
-            latent_mask.shape(),
-            masked_image_latents.shape()
-        )));
-    }
-    let (b, c_lat, h, w) = (
-        scaled_latents.dim(0)?,
-        scaled_latents.dim(1)?,
-        scaled_latents.dim(2)?,
-        scaled_latents.dim(3)?,
-    );
-    if c_lat != 4 {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint scaled_latents must have 4 channels, got {c_lat}"
-        )));
-    }
-    if latent_mask.dim(1)? != 1 || latent_mask.dim(2)? != h || latent_mask.dim(3)? != w {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint latent_mask must have shape [1|{b}, 1, {h}, {w}], got {:?}",
-            latent_mask.shape()
-        )));
-    }
-    if masked_image_latents.dim(1)? != 4
-        || masked_image_latents.dim(2)? != h
-        || masked_image_latents.dim(3)? != w
-    {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint masked_image_latents must have shape [1|{b}, 4, {h}, {w}], got {:?}",
-            masked_image_latents.shape()
-        )));
-    }
-    if scaled_latents.dtype() != DType::Bf16
-        || latent_mask.dtype() != DType::Bf16
-        || masked_image_latents.dtype() != DType::Bf16
-    {
-        return Err(strassen::Error::Config(
-            "9-ch inpaint input tensors must be BF16".into(),
-        ));
-    }
-
-    let mask_b = if latent_mask.dim(0)? == b {
-        latent_mask.clone()
-    } else if latent_mask.dim(0)? == 1 {
-        let refs: Vec<&Tensor> = (0..b).map(|_| latent_mask).collect();
-        Tensor::cat(ctx, &refs, 0)?.with_layout(Layout::Nchw)
-    } else {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint latent_mask batch {} incompatible with scaled_latents batch {b}",
-            latent_mask.dim(0)?
-        )));
-    };
-    let masked_b = if masked_image_latents.dim(0)? == b {
-        masked_image_latents.clone()
-    } else if masked_image_latents.dim(0)? == 1 {
-        let refs: Vec<&Tensor> = (0..b).map(|_| masked_image_latents).collect();
-        Tensor::cat(ctx, &refs, 0)?.with_layout(Layout::Nchw)
-    } else {
-        return Err(strassen::Error::Config(format!(
-            "9-ch inpaint masked_image_latents batch {} incompatible with scaled_latents batch {b}",
-            masked_image_latents.dim(0)?
-        )));
-    };
-
-    Ok(Tensor::cat(ctx, &[scaled_latents, &mask_b, &masked_b], 1)?.with_layout(Layout::Nchw))
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
+    use strassen::SmArch;
     use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::weights::WeightLoader;
 
     use super::*;
-    use crate::{SdxlStepState, SdxlUnet, deterministic_f32_vec};
+    use crate::{SdxlUnet, deterministic_f32_vec};
 
     #[test]
     fn feathered_mask_box_and_gaussian_are_monotone_in_unit_interval_and_preserve_mask() {
@@ -832,22 +706,6 @@ mod tests {
         assert!((lat_euler[0] - 13.0).abs() < 1e-5);
         assert!((lat_euler[1] - 4.0).abs() < 1e-5);
         assert!((lat_euler[2] - 8.5).abs() < 1e-5);
-
-        // 4. Tensor-level blend on CPU engine
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 64 * 1024).unwrap();
-        ctx.begin_step();
-        let mut t_lat = ctx
-            .from_host_f32_as_bf16(&vec![4.0_f32; c * hw], [1, c, lh, lw])
-            .unwrap();
-        let t_ref = ctx
-            .from_host_f32_as_bf16(&vec![10.0_f32; c * hw], [1, c, lh, lw])
-            .unwrap();
-        blend_inpaint_latents_tensor(&ctx, &mut t_lat, &t_ref, &latent_mask).unwrap();
-        let blended = ctx.to_host_f32(&t_lat).unwrap();
-        assert!((blended[0] - 10.0).abs() < 1e-2);
-        assert!((blended[1] - 4.0).abs() < 1e-2);
-        assert!((blended[2] - 7.0).abs() < 1e-2);
     }
 
     #[test]
@@ -932,40 +790,42 @@ mod tests {
         );
 
         let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 123);
-        let mut unet = SdxlUnet::load(cfg_9ch.clone(), &loader).unwrap();
-        let mut ctx = StepCtx::with_engine(engine, 256 * 1024).unwrap();
-        let mut state = SdxlStepState::allocate(&ctx, &cfg_9ch, 2, 4, 4, 3).unwrap();
-        assert_eq!(state.latent_x.shape(), &[1, 4, 4, 4]);
-        ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &deterministic_f32_vec(2, 2 * 3 * 8, 0.1))
-            .unwrap();
-        ctx.upload_f32_as_bf16_into(&mut state.add_emb_in, &deterministic_f32_vec(3, 2 * 20, 0.1))
-            .unwrap();
-
-        ctx.begin_step();
-        let t_scaled = ctx
-            .from_host_f32_as_bf16(&deterministic_f32_vec(4, 2 * 4 * 4 * 4, 0.5), [2, 4, 4, 4])
-            .unwrap();
-        let t_mask = ctx
-            .from_host_f32_as_bf16(&[0.5_f32; 4 * 4], [1, 1, 4, 4])
-            .unwrap();
-        let t_masked_img = ctx
-            .from_host_f32_as_bf16(&deterministic_f32_vec(5, 4 * 4 * 4, 0.25), [1, 4, 4, 4])
-            .unwrap();
+        let mut unet = SdxlUnet::synthetic(cfg_9ch.clone(), engine, 123).unwrap();
+        let prompt_embeds = deterministic_f32_vec(2, 2 * 3 * 8, 0.1);
+        let add_emb = deterministic_f32_vec(3, 2 * 20, 0.1);
+        let scaled_4ch = deterministic_f32_vec(4, 2 * 4 * 4 * 4, 0.5);
+        let mask_4x4 = [0.5_f32; 4 * 4];
+        let masked_img = deterministic_f32_vec(5, 4 * 4 * 4, 0.25);
         let sample_9ch =
-            build_inpaint_9ch_unet_input_tensor(&ctx, &t_scaled, &t_mask, &t_masked_img).unwrap();
-        assert_eq!(sample_9ch.shape(), &[2, 9, 4, 4]);
+            build_inpaint_9ch_unet_input_f32(&scaled_4ch, &mask_4x4, &masked_img, 2, 4, 4).unwrap();
+        assert_eq!(sample_9ch.len(), 2 * 9 * 4 * 4);
 
-        let noise_pred = unet.forward(&mut ctx, &mut state, None, &sample_9ch, 500.0).unwrap();
-        assert_eq!(noise_pred.shape(), &[2, 4, 4, 4]);
-        let pred_f32 = ctx.to_host_f32(&noise_pred).unwrap();
+        let pred_f32 = unet
+            .forward(&sample_9ch, 2, 4, 4, 500.0, &prompt_embeds, 3, &add_emb)
+            .unwrap();
+        assert_eq!(pred_f32.len(), 2 * 4 * 4 * 4);
         assert!(pred_f32.iter().all(|v| v.is_finite()));
         assert!(pred_f32.iter().any(|&v| v.abs() > 1e-4));
 
         // Calling standard 4-ch `denoise_step` directly on a 9-ch UNet fails loudly with Config error
+        let mut lat4 = vec![0.1_f32; 4 * 4 * 4];
         assert!(
-            unet.denoise_step(&mut ctx, &mut state, None, 500.0, 2.0, 1.0, 7.0)
-                .is_err()
+            unet.denoise_step(
+                &mut lat4,
+                2,
+                4,
+                4,
+                500.0,
+                2.0,
+                1.0,
+                7.0,
+                &prompt_embeds,
+                3,
+                &add_emb,
+                None,
+                None
+            )
+            .is_err()
         );
     }
 

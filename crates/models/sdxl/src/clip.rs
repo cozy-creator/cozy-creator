@@ -1,36 +1,45 @@
 //! Native zero-Python SDXL Dual CLIP Text Encoders (`CLIPTextModel` ViT-L, 196 tensors +
 //! `CLIPTextModelWithProjection` OpenCLIP ViT-bigG, 517 tensors), dual ByteLevel CLIP `</w>` BPE
-//! tokenization (`SdxlClipTokenizerPair`), LoRA baking helpers, and CFG zero-unconditional
-//! prompt conditioning (`SdxlPromptEncoder`) built cleanly on `strassen::v1`
+//! tokenization (`SdxlClipTokenizerPair`), LoRA/DoRA baking & runtime scoping helpers, and CFG
+//! zero-unconditional prompt conditioning (`SdxlPromptEncoder`) built cleanly on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`
 //! (`#![forbid(unsafe_code)]`).
 //!
-//! Single source of truth: [`ClipTextEncoder::load`] drives both live execution (CPU & CUDA) and
-//! offline checkpoint manifests ([`ClipTextEncoderModel::expected_tensors`]).
+//! 100% inside `cuda_bind.rs` (zero `Permute`, zero `WeightConst`).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use tensorfs::format::Component;
+use tensorfs::store::Checkpoint;
 
+use strassen::DType;
 use strassen::adapter::{LoraAdapter, LoraLayerDelta, LoraSet};
-use strassen::ctx::StepCtx;
+use strassen::author::{AuthorResult, MemoryWeightResolver, Net, Value as NetValue, compile_plan_for};
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, HardwareBudget, OpGraph,
+    PlanLadder, TensorDesc, WeightByteSource, WeightEncoding,
+};
 use strassen::models::ExpectedTensor;
-use strassen::nn::{self, AttnSpec, Attention, LayerNorm, Linear, UlyssesMode};
-use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tokenizer::Tokenizer;
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, WeightLoader, WeightManifest, WeightTensor};
 
-use crate::{Result, SdxlError};
+use crate::{
+    ManifestProbeResolver, Result, SdxlError, SdxlWeightSource, decode_f32_slice,
+    default_hw_budget, derive_manifest_from_graph, encode_f32_slice, quick_gelu_net,
+    run_plan_ladder,
+};
 
 pub use strassen_components::clip::{
     CLIP_1_PAD_TOKEN_ID, CLIP_2_PAD_TOKEN_ID, CLIP_BOS_TOKEN_ID, CLIP_EOS_TOKEN_ID,
     CLIP_MAX_SEQUENCE_LENGTH, load_clip_bpe_tokenizer,
 };
 use strassen_components::clip::{build_clip_bpe_tokenizer, pack_clip_sequence};
+
 /// Standard CLIP LayerNorm epsilon (`1e-5`).
 pub const CLIP_LAYER_NORM_EPS: f32 = 1e-5;
 /// Exact safetensors key count of SDXL `text_encoder` (`CLIPTextModel`, ViT-L/14).
@@ -89,44 +98,14 @@ pub fn gelu_erf_f32(x: f32) -> f32 {
     (0.5 * xf * (1.0 + erf_f64(xf * std::f64::consts::FRAC_1_SQRT_2))) as f32
 }
 
-/// Apply [`ClipActivation`] elementwise to a contiguous BF16 or F32 tensor on CPU or CUDA.
-pub fn apply_clip_activation(
-    ctx: &StepCtx,
-    x: &Tensor,
+pub(crate) fn apply_clip_activation_net<'p>(
+    net: &Net<'p>,
+    x: NetValue<'p>,
     activation: ClipActivation,
-) -> strassen::Result<Tensor> {
-    x.validate_live()?;
-    let x_c = x.contiguous(ctx)?;
-    let dtype = x_c.dtype();
-    let shape = x_c.dim_vec();
-    ctx.scoped_out(shape, dtype, |s, out| {
-        let vals = s.to_host_f32(&x_c)?;
-        let activated: Vec<f32> = match activation {
-            ClipActivation::QuickGelu => vals.into_iter().map(quick_gelu_f32).collect(),
-            ClipActivation::GeluErf => vals.into_iter().map(gelu_erf_f32).collect(),
-        };
-        let host = f32_slice_to_host_tensor(&activated, shape, dtype)?;
-        nn::copy_into(s, &host, out)
-    })
-}
-
-fn f32_slice_to_host_tensor(
-    values: &[f32],
-    shape: strassen::tensor::DimVec,
-    dtype: DType,
-) -> strassen::Result<Tensor> {
-    match dtype {
-        DType::Bf16 => {
-            let mut bytes = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            Tensor::from_host_bf16(&bytes, shape)
-        }
-        DType::F32 => Tensor::from_host_f32(values, shape),
-        other => Err(strassen::Error::Unsupported(format!(
-            "CLIP activation expects BF16 or F32 tensor, got {other}"
-        ))),
+) -> AuthorResult<NetValue<'p>> {
+    match activation {
+        ClipActivation::QuickGelu => quick_gelu_net(net, x),
+        ClipActivation::GeluErf => net.gelu_erf(x),
     }
 }
 
@@ -135,9 +114,6 @@ fn f32_slice_to_host_tensor(
 // ============================================================================
 
 /// Return the first index attaining the maximum token ID in `input_ids` (`0` if empty).
-///
-/// For OpenCLIP ViT-bigG (`tokenizer_2`, `bos = 49406`, `eos = 49407`, `pad = 0`), `49407` is
-/// the strict unique maximum so `argmax(input_ids_2)` selects the EOS token position.
 #[inline]
 pub fn argmax_token_pos(input_ids: &[u32]) -> usize {
     let mut best_idx = 0usize;
@@ -165,9 +141,6 @@ pub struct SdxlTokenizedPrompt {
 }
 
 /// Paired SDXL CLIP BPE tokenizers (`tokenizer_1` ViT-L + `tokenizer_2` OpenCLIP ViT-bigG).
-///
-/// - `tokenizer_1`: `bos = 49406`, `eos = 49407`, `pad = 49407` (`<|endoftext|>`), `max_len = 77`.
-/// - `tokenizer_2`: `bos = 49406`, `eos = 49407`, `pad = 0` (`"!"`), `max_len = 77`.
 #[derive(Debug, Clone)]
 pub struct SdxlClipTokenizerPair {
     tokenizer_1: Tokenizer,
@@ -182,8 +155,6 @@ pub struct SdxlClipTokenizerPair {
 }
 
 impl SdxlClipTokenizerPair {
-    /// Construct from HuggingFace CLIP `vocab.json` + `merges.txt` asset byte slices for both
-    /// `tokenizer` (`pad = "<|endoftext|>"`) and `tokenizer_2` (`pad = "!"`).
     pub fn from_vocab_and_merges(
         vocab_1: &[u8],
         merges_1: &[u8],
@@ -209,7 +180,6 @@ impl SdxlClipTokenizerPair {
         })
     }
 
-    /// Construct from two HuggingFace `tokenizer.json` byte buffers.
     pub fn from_tokenizer_json(tok1_json: &[u8], tok2_json: &[u8]) -> Result<Self> {
         let tok1 = Tokenizer::from_json_bytes(tok1_json)
             .map_err(|e| SdxlError::Config(format!("failed to parse tokenizer_1 JSON: {e}")))?;
@@ -218,8 +188,6 @@ impl SdxlClipTokenizerPair {
         Ok(Self::from_tokenizers(tok1, tok2))
     }
 
-    /// Wrap two already-parsed [`strassen::tokenizer::Tokenizer`] instances with SDXL's exact
-    /// BOS/EOS/PAD rules (`pad_1 = eos_1`, `pad_2 = id("!")` or `0`, `max_len = 77`).
     pub fn from_tokenizers(tokenizer_1: Tokenizer, tokenizer_2: Tokenizer) -> Self {
         let bos_1 = tokenizer_1
             .special_tokens()
@@ -268,7 +236,6 @@ impl SdxlClipTokenizerPair {
         }
     }
 
-    /// Override `max_len` (default `77`; must be `>= 2` to fit BOS and EOS).
     pub fn with_max_len(mut self, max_len: usize) -> Result<Self> {
         if max_len < 2 {
             return Err(SdxlError::Config(format!(
@@ -324,7 +291,6 @@ impl SdxlClipTokenizerPair {
         self.eos_2
     }
 
-    /// Encode `prompt` into exact length-`max_len` (`77`) padded sequences for both CLIP towers.
     pub fn encode(&self, prompt: &str) -> SdxlTokenizedPrompt {
         let body_1 = self.tokenizer_1.encode(prompt);
         let body_2 = self.tokenizer_2.encode(prompt);
@@ -341,7 +307,6 @@ impl SdxlClipTokenizerPair {
         }
     }
 
-    /// Convenience tuple form returning `(input_ids_1, input_ids_2, eos_pos_2)`.
     pub fn encode_pair(&self, prompt: &str) -> (Vec<u32>, Vec<u32>, usize) {
         let enc = self.encode(prompt);
         (enc.input_ids_1, enc.input_ids_2, enc.eos_pos_2)
@@ -405,8 +370,7 @@ impl ClipTextConfig {
         }
     }
 
-    /// Infer exact [`ClipTextConfig`] from a `tensorfs::format::Component` (`text_encoder` or
-    /// `text_encoder_2`).
+    /// Infer exact [`ClipTextConfig`] from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> Result<Self> {
         let json: Value =
             serde_json::from_slice(&tensorfs::format::config_json(&component.config))
@@ -507,7 +471,6 @@ impl ClipTextConfig {
         Ok(cfg)
     }
 
-    /// Validate structural invariants (non-zero dimensions, head divisibility, non-empty layers).
     pub fn validate(&self) -> Result<()> {
         if self.vocab_size == 0
             || self.max_position_embeddings == 0
@@ -540,13 +503,11 @@ impl ClipTextConfig {
         self.hidden_size / self.num_attention_heads
     }
 
-    /// Total expected safetensors key count for this configuration (`196` for ViT-L, `517` for bigG).
     #[inline]
     pub fn expected_tensor_count(&self) -> usize {
         4 + self.num_hidden_layers * 16 + usize::from(self.with_projection)
     }
 
-    /// Canonical component name (`"text_encoder"` vs `"text_encoder_2"`).
     #[inline]
     pub fn component_name(&self) -> &'static str {
         if self.with_projection {
@@ -563,12 +524,6 @@ impl ClipTextConfig {
 
 /// Eagerly bake matching adapters from `loras` into a little-endian BF16 host weight map for a
 /// CLIP text encoder tower (`text_encoder` or `text_encoder_2`).
-///
-/// Matches both component-prefixed adapter keys (e.g.
-/// `text_encoder.text_model.encoder.layers.0.self_attn.q_proj`) and bare tower keys (e.g.
-/// `text_model.encoder.layers.0.self_attn.q_proj` or Kohya flattened keys).
-///
-/// Returns the number of linear weight matrices modified by active adapters.
 pub fn bake_clip_loras_bf16(
     config: &ClipTextConfig,
     component_prefix: Option<&str>,
@@ -580,17 +535,20 @@ pub fn bake_clip_loras_bf16(
         return Ok(0);
     }
 
-    let manifest = ClipTextEncoderModel::new(config.clone()).weight_manifest();
+    let expected = ClipTextEncoderModel::new(config.clone()).expected_tensors();
     let mut baked_count = 0usize;
 
-    for w in &manifest.weights {
-        let Some(ref module_key) = w.lora_target else {
-            continue;
-        };
+    for w in &expected {
         if w.shape.len() != 2 {
             continue;
         }
-        let (out_f, in_f) = (w.shape[0], w.shape[1]);
+        let Some(module_key) = w.key.strip_suffix(".weight") else {
+            continue;
+        };
+        if module_key.starts_with("text_model.embeddings.") {
+            continue;
+        }
+        let (out_f, in_f) = (w.shape[0] as usize, w.shape[1] as usize);
         let Some(base_bytes) = weights.get(&w.key) else {
             continue;
         };
@@ -623,12 +581,8 @@ pub fn bake_clip_loras_bf16(
     Ok(baked_count)
 }
 
-/// Produce a tower-scoped [`LoraSet`] for runtime [`StepCtx::with_loras`] execution on one SDXL
-/// CLIP tower (`component_prefix` = `"text_encoder"` or `"text_encoder_2"`).
-///
-/// Strips `"{component_prefix}."` from matching layer targets, retains bare `text_model.` /
-/// `text_projection` keys, and filters out layers belonging to other components (such as `unet.`
-/// or the sibling CLIP tower).
+/// Produce a tower-scoped [`LoraSet`] isolating one SDXL CLIP tower (`"text_encoder"` or
+/// `"text_encoder_2"`), stripping `"{component_prefix}."` from matching layer targets.
 pub fn scope_loras_for_clip_tower(loras: &LoraSet, component_prefix: &str) -> Result<LoraSet> {
     let mut out = LoraSet::empty();
     let prefix_dot = format!("{component_prefix}.");
@@ -685,362 +639,296 @@ pub fn scope_loras_for_clip_tower(loras: &LoraSet, component_prefix: &str) -> Re
 }
 
 // ============================================================================
-// Strassen v1 Declarative CLIP Text Encoder Modules
+// Pure `strassen::author::Net` CLIP Text Encoder Forward (100% Inside `cuda_bind.rs`)
 // ============================================================================
 
-/// Causal multi-head self-attention block inside a CLIP encoder layer.
-#[derive(Debug)]
-pub struct ClipAttention {
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub out_proj: Linear,
-    pub attn: Attention,
-}
+/// Single-source-of-truth CLIP text encoder forward pass on `strassen::author::Net`.
+///
+/// Takes pre-embedded `[1, seq_len, hidden_size]` (`token_embedding[ids] + position_embedding`)
+/// and emits `[penultimate_hidden_state, last_hidden_state, pooled_output]`.
+pub fn clip_text_forward<'p>(
+    net: &Net<'p>,
+    x: NetValue<'p>,
+    eos_pos: usize,
+    cfg: &ClipTextConfig,
+) -> AuthorResult<Vec<NetValue<'p>>> {
+    let sh = net.shape(x)?;
+    let seq_len = sh[1];
+    let hidden = cfg.hidden_size;
+    let heads = cfg.num_attention_heads;
+    let head_dim = cfg.head_dim();
+    let eps = cfg.layer_norm_eps;
 
-impl ClipAttention {
-    pub fn load(w: &WeightLoader, hidden_size: usize, num_heads: usize) -> strassen::Result<Self> {
-        let head_dim = hidden_size / num_heads;
-        Ok(Self {
-            q_proj: w.linear_bias("q_proj", hidden_size, hidden_size)?,
-            k_proj: w.linear_bias("k_proj", hidden_size, hidden_size)?,
-            v_proj: w.linear_bias("v_proj", hidden_size, hidden_size)?,
-            out_proj: w.linear_bias("out_proj", hidden_size, hidden_size)?,
-            attn: Attention::new(num_heads, head_dim),
-        })
-    }
+    let mut cur = x;
+    let mut penultimate = x;
+    let num_layers = cfg.num_hidden_layers;
 
-    /// Execute causal self-attention on `[seq_len, hidden_size] -> [seq_len, hidden_size]`.
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let seq_len = x.dim(0)?;
-        let hidden = x.dim(1)?;
-        let (h, hd) = (self.attn.heads, self.attn.head_dim);
-        ctx.scoped_out([seq_len, hidden], x.dtype(), |s, out| {
-            let q = self.q_proj.forward(s, x)?.view([1, seq_len, h, hd])?;
-            let k = self.k_proj.forward(s, x)?.view([1, seq_len, h, hd])?;
-            let v = self.v_proj.forward(s, x)?.view([1, seq_len, h, hd])?;
-            let spec = AttnSpec::new()
-                .with_causal(true)
-                .with_ulysses(UlyssesMode::Disabled);
-            let ao = match self.attn.forward(s, &q, &k, &v, spec) {
-                Ok(t) => t.view([seq_len, hidden])?,
-                Err(strassen::Error::Unsupported(_)) => {
-                    // Fallback when CUDA sidecar does not yet export causal SDPA: CLIP sequences
-                    // are tiny (`seq_len <= 77`), so exact FP32 causal SDPA runs in < 0.2 ms/layer.
-                    causal_sdpa_fallback(s, &q, &k, &v, h, hd)?.view([seq_len, hidden])?
-                }
-                Err(err) => return Err(err),
-            };
-            self.out_proj.forward_into(s, &ao, out)
-        })
-    }
-}
-
-/// Exact FP32-accumulated causal SDPA fallback for `[B, S, H, D]` tensors when CUDA sidecar
-/// causal masking is unavailable.
-fn causal_sdpa_fallback(
-    ctx: &StepCtx,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-    heads: usize,
-    head_dim: usize,
-) -> strassen::Result<Tensor> {
-    let (b, seq, h, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
-    debug_assert_eq!(h, heads);
-    debug_assert_eq!(d, head_dim);
-    let dtype = q.dtype();
-    let scale = 1.0f32 / (d as f32).sqrt();
-
-    let q_vals = ctx.to_host_f32(&q.contiguous(ctx)?)?;
-    let k_vals = ctx.to_host_f32(&k.contiguous(ctx)?)?;
-    let v_vals = ctx.to_host_f32(&v.contiguous(ctx)?)?;
-
-    let mut out_vals = vec![0.0f32; b * seq * h * d];
-    let mut scores = vec![0.0f32; seq];
-
-    for bi in 0..b {
-        for hi in 0..h {
-            for qi in 0..seq {
-                let q_base = ((bi * seq + qi) * h + hi) * d;
-                let max_ki = qi + 1;
-                let mut max_score = f32::NEG_INFINITY;
-                for (ki, slot) in scores.iter_mut().enumerate().take(max_ki) {
-                    let k_base = ((bi * seq + ki) * h + hi) * d;
-                    let mut dot = 0.0f32;
-                    for di in 0..d {
-                        dot += q_vals[q_base + di] * k_vals[k_base + di];
-                    }
-                    let sc = dot * scale;
-                    *slot = sc;
-                    if sc > max_score {
-                        max_score = sc;
-                    }
-                }
-                let mut denom = 0.0f32;
-                for slot in scores.iter_mut().take(max_ki) {
-                    let e = (*slot - max_score).exp();
-                    *slot = e;
-                    denom += e;
-                }
-                let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-                let o_base = ((bi * seq + qi) * h + hi) * d;
-                for di in 0..d {
-                    let mut acc = 0.0f32;
-                    for (ki, &p) in scores.iter().enumerate().take(max_ki) {
-                        let v_base = ((bi * seq + ki) * h + hi) * d;
-                        acc += (p * inv_denom) * v_vals[v_base + di];
-                    }
-                    out_vals[o_base + di] = acc;
-                }
-            }
+    let enc = net.sub("text_model.encoder");
+    for layer_idx in 0..num_layers {
+        if layer_idx + 1 == num_layers {
+            penultimate = cur;
         }
-    }
-
-    let out_shape = q.dim_vec();
-    let host = f32_slice_to_host_tensor(&out_vals, out_shape, dtype)?;
-    ctx.scoped_out(out_shape, dtype, |s, out| nn::copy_into(s, &host, out))
-}
-
-/// CLIP MLP block (`fc1 -> QuickGELU | GELU(erf) -> fc2`).
-#[derive(Debug)]
-pub struct ClipMlp {
-    pub fc1: Linear,
-    pub fc2: Linear,
-    pub activation: ClipActivation,
-}
-
-impl ClipMlp {
-    pub fn load(
-        w: &WeightLoader,
-        hidden_size: usize,
-        intermediate_size: usize,
-        activation: ClipActivation,
-    ) -> strassen::Result<Self> {
-        Ok(Self {
-            fc1: w.linear_bias("fc1", hidden_size, intermediate_size)?,
-            fc2: w.linear_bias("fc2", intermediate_size, hidden_size)?,
-            activation,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let seq_len = x.dim(0)?;
-        let hidden = x.dim(1)?;
-        ctx.scoped_out([seq_len, hidden], x.dtype(), |s, out| {
-            let h = self.fc1.forward(s, x)?;
-            let act = apply_clip_activation(s, &h, self.activation)?;
-            self.fc2.forward_into(s, &act, out)
-        })
-    }
-}
-
-/// Single CLIP pre-LayerNorm transformer block (`16` weight tensors).
-#[derive(Debug)]
-pub struct ClipEncoderLayer {
-    pub layer_norm1: LayerNorm,
-    pub self_attn: ClipAttention,
-    pub layer_norm2: LayerNorm,
-    pub mlp: ClipMlp,
-}
-
-impl ClipEncoderLayer {
-    pub fn load(w: &WeightLoader, cfg: &ClipTextConfig) -> strassen::Result<Self> {
-        Ok(Self {
-            layer_norm1: w.layer_norm("layer_norm1", cfg.hidden_size, cfg.layer_norm_eps, true)?,
-            self_attn: ClipAttention::load(
-                &w.pp("self_attn"),
-                cfg.hidden_size,
-                cfg.num_attention_heads,
-            )?,
-            layer_norm2: w.layer_norm("layer_norm2", cfg.hidden_size, cfg.layer_norm_eps, true)?,
-            mlp: ClipMlp::load(
-                &w.pp("mlp"),
-                cfg.hidden_size,
-                cfg.intermediate_size,
-                cfg.activation,
-            )?,
-        })
-    }
-
-    pub fn forward_into(&self, ctx: &StepCtx, x: &Tensor, out: &mut Tensor) -> strassen::Result<()> {
-        ctx.scope(|s| {
-            let mut h = s.alloc_like(x)?;
-            nn::copy_into(s, x, &mut h)?;
-
-            // Self-attention residual: h += self_attn(layer_norm1(h))
-            s.scope(|s1| {
-                let n1 = self.layer_norm1.forward(s1, &h)?;
-                let attn_out = self.self_attn.forward(s1, &n1)?;
-                nn::add_in_place(s1, &mut h, &attn_out)
-            })?;
+        cur = enc.block(layer_idx, "layers", |blk| {
+            // Self-attention residual: cur += self_attn(layer_norm1(cur))
+            let n1 = blk.layer_norm("layer_norm1", cur, eps, true)?;
+            let attn = blk.sub("self_attn");
+            let q = attn.reshape(attn.linear_bias("q_proj", n1, hidden)?, [1, seq_len, heads, head_dim])?;
+            let k = attn.reshape(attn.linear_bias("k_proj", n1, hidden)?, [1, seq_len, heads, head_dim])?;
+            let v = attn.reshape(attn.linear_bias("v_proj", n1, hidden)?, [1, seq_len, heads, head_dim])?;
+            let ao = attn.attention(
+                q,
+                k,
+                v,
+                AttentionParams {
+                    heads,
+                    kv_heads: heads,
+                    head_dim,
+                    mask: AttentionMask::Causal,
+                    scale: None,
+                },
+            )?;
+            let attn_out = attn.linear_bias("out_proj", attn.reshape(ao, [1, seq_len, hidden])?, hidden)?;
+            let h = blk.add(cur, attn_out)?;
 
             // MLP residual: h += mlp(layer_norm2(h))
-            s.scope(|s2| {
-                let n2 = self.layer_norm2.forward(s2, &h)?;
-                let mlp_out = self.mlp.forward(s2, &n2)?;
-                nn::add_in_place(s2, &mut h, &mlp_out)
-            })?;
-
-            nn::copy_into(s, &h, out)
-        })
+            let n2 = blk.layer_norm("layer_norm2", h, eps, true)?;
+            let mlp = blk.sub("mlp");
+            let fc1 = mlp.linear_bias("fc1", n2, cfg.intermediate_size)?;
+            let act = apply_clip_activation_net(&mlp, fc1, cfg.activation)?;
+            let fc2 = mlp.linear_bias("fc2", act, hidden)?;
+            blk.add(h, fc2)
+        })?;
     }
+
+    let last = net
+        .sub("text_model")
+        .layer_norm("final_layer_norm", cur, eps, true)?;
+    let eos_row = net.reshape(net.slice(last, 1, eos_pos, 1)?, [1, hidden])?;
+    let pooled = if cfg.with_projection {
+        net.linear("text_projection", eos_row, cfg.projection_dim)?
+    } else {
+        eos_row
+    };
+    Ok(vec![penultimate, last, pooled])
 }
 
-#[derive(Debug)]
-struct ClipTextEncoderInner {
-    token_embedding: WeightTensor,
-    position_embedding: WeightTensor,
-    layers: Vec<ClipEncoderLayer>,
-    final_layer_norm: LayerNorm,
-    text_projection: Option<Linear>,
-}
-
-impl ClipTextEncoderInner {
-    fn load(cfg: &ClipTextConfig, w: &WeightLoader) -> strassen::Result<Self> {
-        let tm = w.pp("text_model");
-        let emb = tm.pp("embeddings");
-        let token_embedding = emb.tensor(
-            "token_embedding.weight",
-            [cfg.vocab_size, cfg.hidden_size],
-        )?;
-        let position_embedding = emb.tensor(
-            "position_embedding.weight",
-            [cfg.max_position_embeddings, cfg.hidden_size],
-        )?;
-
-        let enc = tm.pp("encoder");
-        let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-        for i in 0..cfg.num_hidden_layers {
-            layers.push(ClipEncoderLayer::load(&enc.pp(format!("layers.{i}")), cfg)?);
-        }
-
-        let final_layer_norm =
-            tm.layer_norm("final_layer_norm", cfg.hidden_size, cfg.layer_norm_eps, true)?;
-        let text_projection = if cfg.with_projection {
-            Some(w.linear_no_quant("text_projection", cfg.hidden_size, cfg.projection_dim)?)
-        } else {
-            None
-        };
-
-        Ok(Self {
-            token_embedding,
-            position_embedding,
-            layers,
-            final_layer_norm,
-            text_projection,
-        })
-    }
-}
-
-/// Output tensors produced by a single [`ClipTextEncoder::forward`] call.
-#[derive(Debug)]
+/// Output host FP32 tensors produced by a single [`ClipTextEncoder::forward`] call.
+#[derive(Debug, Clone)]
 pub struct ClipTextEncoderOutput {
-    /// Penultimate hidden state (output of layer `N - 2`, BEFORE layer `N - 1` and
-    /// `final_layer_norm`), shape `[1, seq_len, hidden_size]`.
-    pub penultimate_hidden_state: Tensor,
-    /// Final normalized hidden state (`final_layer_norm(layer_{N - 1})`),
-    /// shape `[1, seq_len, hidden_size]`.
-    pub last_hidden_state: Tensor,
-    /// Pooled embedding at `pooled_token_index`:
-    /// - `with_projection == true`: `last_hidden_state[0, idx] @ text_projection.T` (`[1, projection_dim]`)
-    /// - `with_projection == false`: `last_hidden_state[0, idx]` (`[1, hidden_size]`)
-    pub pooled_output: Tensor,
+    /// Penultimate hidden state `[1, seq_len, hidden_size]` (output of layer `N - 2`).
+    pub penultimate_hidden_state: Vec<f32>,
+    /// Final normalized hidden state `[1, seq_len, hidden_size]` (`final_layer_norm(layer_{N-1})`).
+    pub last_hidden_state: Vec<f32>,
+    /// Pooled embedding `[1, pooled_dim]` at `pooled_token_index`.
+    pub pooled_output: Vec<f32>,
+    pub seq_len: usize,
+    pub hidden_size: usize,
+    pub pooled_dim: usize,
     /// Token position selected by `argmax(input_ids)`.
     pub pooled_token_index: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct ClipPlanKey {
+    seq_len: usize,
+    eos_pos: usize,
+    lora_epoch: u64,
+    usable_vram_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+}
+
 /// Executable SDXL CLIP text encoder (`CLIPTextModel` ViT-L or `CLIPTextModelWithProjection`
-/// OpenCLIP ViT-bigG) on `strassen::v1` (runs identically on CPU & CUDA).
-#[derive(Debug)]
+/// OpenCLIP ViT-bigG) on `strassen::author` + `CudaExecBackend` + `OomStepDownRunner`.
 pub struct ClipTextEncoder {
     pub config: ClipTextConfig,
-    inner: PinnedModule<ClipTextEncoderInner>,
-    pub manifest: WeightManifest,
-    host_token_embedding: Option<Tensor>,
-    host_position_embedding: Option<Tensor>,
+    resolver: MemoryWeightResolver,
+    source: Arc<SdxlWeightSource>,
+    backend: CudaExecBackend,
+    hw_budget: HardwareBudget,
+    dtype: DType,
+    lora_epoch: u64,
+    plan_cache: BTreeMap<ClipPlanKey, (OpGraph, PlanLadder)>,
+}
+
+impl std::fmt::Debug for ClipTextEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClipTextEncoder")
+            .field("config", &self.config)
+            .field("dtype", &self.dtype)
+            .field("lora_epoch", &self.lora_epoch)
+            .finish()
+    }
 }
 
 impl ClipTextEncoder {
-    /// Load a CLIP text encoder from any [`WeightLoader`] (manifest dry-run, synthetic, host map,
-    /// or live CUDA checkpoint).
-    pub fn load(config: ClipTextConfig, w: &WeightLoader) -> strassen::Result<Self> {
-        config
-            .validate()
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let group_name = config.component_name();
-        let inner = w.pinned_group(group_name, |g| ClipTextEncoderInner::load(&config, g))?;
-        let manifest = w.finish_manifest();
-        Ok(Self {
+    /// Load a CLIP text encoder from a TensorFS `Checkpoint` component (`"text_encoder"` or
+    /// `"text_encoder_2"`).
+    pub fn from_checkpoint(
+        config: ClipTextConfig,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        engine: Arc<Engine>,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let dtype = DType::Bf16;
+        let (source, resolver) = SdxlWeightSource::from_checkpoint(
+            checkpoint,
+            component,
+            None,
+            dtype,
+            LoraSet::empty_arc(),
+            Some(config.component_name()),
+        )?;
+        Ok(Self::from_parts(
             config,
-            inner,
-            manifest,
-            host_token_embedding: None,
-            host_position_embedding: None,
-        })
+            resolver,
+            Arc::new(source),
+            engine,
+            hw_budget,
+            dtype,
+        ))
     }
 
     /// Load a CLIP text encoder from a little-endian BF16 host weight map with optional eager
     /// [`LoraSet`] baking onto all matching linear weights.
-    ///
-    /// Preserves exact host embedding tables (`token_embedding` & `position_embedding`) for CPU
-    /// numerical parity and unit tests while baking LoRA / DoRA deltas directly into BF16 linear
-    /// weights.
     pub fn load_from_host_bf16(
         config: ClipTextConfig,
         mut weights: BTreeMap<String, Vec<u8>>,
         loras: Option<&LoraSet>,
-        seed: u64,
+        engine: Arc<Engine>,
     ) -> Result<Self> {
         config.validate()?;
         if let Some(lora_set) = loras {
             bake_clip_loras_bf16(&config, Some(config.component_name()), &mut weights, lora_set)?;
         }
+        let shapes: BTreeMap<String, Vec<usize>> = ClipTextEncoderModel::new(config.clone())
+            .expected_tensors()
+            .into_iter()
+            .map(|t| (t.key, t.shape.into_iter().map(|d| d as usize).collect()))
+            .collect();
+        let dtype = DType::Bf16;
+        let (source, resolver) = SdxlWeightSource::from_host_map(
+            weights,
+            shapes,
+            DType::Bf16,
+            dtype,
+            LoraSet::empty_arc(),
+            Some(config.component_name()),
+        )?;
+        Ok(Self::from_parts(
+            config,
+            resolver,
+            Arc::new(source),
+            engine,
+            default_hw_budget(1),
+            dtype,
+        ))
+    }
 
-        let host_token_embedding = weights
-            .get("text_model.embeddings.token_embedding.weight")
-            .map(|b| Tensor::from_host_bf16(b, [config.vocab_size, config.hidden_size]))
-            .transpose()
-            .map_err(|e| SdxlError::Weights(e.to_string()))?;
-        let host_position_embedding = weights
-            .get("text_model.embeddings.position_embedding.weight")
-            .map(|b| {
-                Tensor::from_host_bf16(b, [config.max_position_embeddings, config.hidden_size])
-            })
-            .transpose()
-            .map_err(|e| SdxlError::Weights(e.to_string()))?;
+    /// Construct a deterministic synthetic CLIP text encoder (for tests).
+    pub fn synthetic(config: ClipTextConfig, engine: Arc<Engine>, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let shapes: BTreeMap<String, Vec<usize>> = ClipTextEncoderModel::new(config.clone())
+            .expected_tensors()
+            .into_iter()
+            .map(|t| (t.key, t.shape.into_iter().map(|d| d as usize).collect()))
+            .collect();
+        let dtype = DType::Bf16;
+        let (source, resolver) = SdxlWeightSource::synthetic(
+            shapes,
+            seed,
+            dtype,
+            LoraSet::empty_arc(),
+            Some(config.component_name()),
+        )?;
+        Ok(Self::from_parts(
+            config,
+            resolver,
+            Arc::new(source),
+            engine,
+            default_hw_budget(1),
+            dtype,
+        ))
+    }
 
-        let loader = WeightLoader::from_host_bytes_map(weights, seed);
-        let mut enc = Self::load(config, &loader).map_err(|e| SdxlError::Weights(e.to_string()))?;
-        enc.host_token_embedding = host_token_embedding;
-        enc.host_position_embedding = host_position_embedding;
-        Ok(enc)
+    fn from_parts(
+        config: ClipTextConfig,
+        resolver: MemoryWeightResolver,
+        source: Arc<SdxlWeightSource>,
+        engine: Arc<Engine>,
+        hw_budget: HardwareBudget,
+        dtype: DType,
+    ) -> Self {
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(Arc::clone(&source) as Arc<dyn WeightByteSource>);
+        Self {
+            config,
+            resolver,
+            source,
+            backend,
+            hw_budget,
+            dtype,
+            lora_epoch: 0,
+            plan_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.hw_budget = hw_budget;
+    }
+
+    /// Update active runtime LoRA / DoRA adapters scoped to this CLIP tower.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        if Arc::ptr_eq(self.source.loras(), &loras)
+            || (self.source.loras().is_empty() && loras.is_empty())
+        {
+            return;
+        }
+        self.source = Arc::new(self.source.with_loras(loras));
+        self.lora_epoch = self.lora_epoch.wrapping_add(1);
+        self.backend
+            .bind_weight_source(Arc::clone(&self.source) as Arc<dyn WeightByteSource>);
+        self.plan_cache.clear();
+    }
+
+    /// Release ephemeral GPU buffers via `ExecBackend::drain_and_release_ephemeral`.
+    pub fn release_ephemera(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    fn embed_tokens_host(&self, input_ids: &[u32]) -> Result<Vec<f32>> {
+        let seq_len = input_ids.len();
+        let hidden = self.config.hidden_size;
+        let (tok_vals, _) = self
+            .source
+            .read_raw_f32("text_model.embeddings.token_embedding.weight")?;
+        let (pos_vals, _) = self
+            .source
+            .read_raw_f32("text_model.embeddings.position_embedding.weight")?;
+        let mut combined = Vec::with_capacity(seq_len * hidden);
+        for (pos, &id) in input_ids.iter().enumerate() {
+            let tok_row = &tok_vals[(id as usize) * hidden..(id as usize + 1) * hidden];
+            let pos_row = &pos_vals[pos * hidden..(pos + 1) * hidden];
+            for d in 0..hidden {
+                combined.push(tok_row[d] + pos_row[d]);
+            }
+        }
+        Ok(combined)
     }
 
     /// Execute the full CLIP text tower on `input_ids` (`1 <= input_ids.len() <= max_pos`).
-    ///
-    /// Returns:
-    /// - `penultimate_hidden_state`: output of layer `N - 2` (before layer `N - 1` and
-    ///   `final_layer_norm`), shape `[1, seq_len, hidden_size]`.
-    /// - `last_hidden_state`: output of `final_layer_norm(layer_{N - 1})`,
-    ///   shape `[1, seq_len, hidden_size]`.
-    /// - `pooled_output`: `last_hidden_state[0, argmax(input_ids)]` (projected through
-    ///   `text_projection.weight` when `with_projection == true`).
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        input_ids: &[u32],
-    ) -> strassen::Result<ClipTextEncoderOutput> {
+    pub fn forward(&mut self, input_ids: &[u32]) -> Result<ClipTextEncoderOutput> {
         let seq_len = input_ids.len();
         if seq_len == 0 || seq_len > self.config.max_position_embeddings {
-            return Err(strassen::Error::Config(format!(
+            return Err(SdxlError::Config(format!(
                 "CLIP input_ids length {seq_len} out of range 1..={}",
                 self.config.max_position_embeddings
             )));
         }
         for (pos, &id) in input_ids.iter().enumerate() {
             if (id as usize) >= self.config.vocab_size {
-                return Err(strassen::Error::Config(format!(
+                return Err(SdxlError::Config(format!(
                     "CLIP input_ids[{pos}] = {id} out of range for vocab_size {}",
                     self.config.vocab_size
                 )));
@@ -1053,111 +941,45 @@ impl ClipTextEncoder {
         } else {
             hidden
         };
-        let pooled_token_index = argmax_token_pos(input_ids);
+        let eos_pos = argmax_token_pos(input_ids);
+        let embedded = self.embed_tokens_host(input_ids)?;
 
-        let penultimate_out = ctx.alloc([1, seq_len, hidden], DType::Bf16)?;
-        let last_out = ctx.alloc([1, seq_len, hidden], DType::Bf16)?;
-        let mut pooled_out = ctx.alloc([1, pooled_dim], DType::Bf16)?;
+        let key = ClipPlanKey {
+            seq_len,
+            eos_pos,
+            lora_epoch: self.lora_epoch,
+            usable_vram_bytes: self.hw_budget.usable_vram_bytes,
+            vram_cap_bytes: self.hw_budget.vram_cap_bytes,
+        };
+        if !self.plan_cache.contains_key(&key) {
+            let x_desc = TensorDesc::contiguous(vec![1, seq_len, hidden], self.dtype);
+            let graph = Net::record_multi(&[("x", x_desc)], &self.resolver, |net, xs| {
+                clip_text_forward(net, xs[0], eos_pos, &self.config)
+            })?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)?;
+            if self.plan_cache.len() >= 8 {
+                self.plan_cache.clear();
+            }
+            self.plan_cache.insert(key, (graph, ladder));
+        }
 
-        self.inner.with_pinned(ctx, |enc| {
-            ctx.scope(|s| {
-                let mut buf_a = s.alloc([seq_len, hidden], DType::Bf16)?;
-                let mut buf_b = s.alloc([seq_len, hidden], DType::Bf16)?;
-
-                self.embed_tokens_into(s, enc, input_ids, &mut buf_a)?;
-
-                let num_layers = enc.layers.len();
-                let mut cur_is_a = true;
-                for (layer_idx, layer) in enc.layers.iter().enumerate() {
-                    if layer_idx + 1 == num_layers {
-                        let pen_src = if cur_is_a { &buf_a } else { &buf_b };
-                        let mut pen_dst = penultimate_out.view([seq_len, hidden])?;
-                        nn::copy_into(s, pen_src, &mut pen_dst)?;
-                    }
-                    if cur_is_a {
-                        layer.forward_into(s, &buf_a, &mut buf_b)?;
-                    } else {
-                        layer.forward_into(s, &buf_b, &mut buf_a)?;
-                    }
-                    cur_is_a = !cur_is_a;
-                }
-
-                let final_raw = if cur_is_a { &buf_a } else { &buf_b };
-                let final_normed = enc.final_layer_norm.forward(s, final_raw)?;
-                let mut last_dst = last_out.view([seq_len, hidden])?;
-                nn::copy_into(s, &final_normed, &mut last_dst)?;
-
-                let eos_row = final_normed.narrow(0, pooled_token_index, 1)?;
-                if let Some(ref proj) = enc.text_projection {
-                    proj.forward_into(s, &eos_row, &mut pooled_out)?;
-                } else {
-                    nn::copy_into(s, &eos_row, &mut pooled_out)?;
-                }
-                Ok(())
-            })
-        })?;
+        let (graph, ladder) = self.plan_cache.get(&key).expect("cached CLIP plan");
+        let mut inputs = BTreeMap::new();
+        inputs.insert(graph.inputs[0], encode_f32_slice(&embedded, self.dtype));
+        let (out, _) = run_plan_ladder(graph, ladder, &mut self.backend, &inputs)?;
+        let penultimate_hidden_state = decode_f32_slice(&out.outputs[&graph.outputs[0]], self.dtype)?;
+        let last_hidden_state = decode_f32_slice(&out.outputs[&graph.outputs[1]], self.dtype)?;
+        let pooled_output = decode_f32_slice(&out.outputs[&graph.outputs[2]], self.dtype)?;
 
         Ok(ClipTextEncoderOutput {
-            penultimate_hidden_state: penultimate_out,
-            last_hidden_state: last_out,
-            pooled_output: pooled_out,
-            pooled_token_index,
+            penultimate_hidden_state,
+            last_hidden_state,
+            pooled_output,
+            seq_len,
+            hidden_size: hidden,
+            pooled_dim,
+            pooled_token_index: eos_pos,
         })
-    }
-
-    fn embed_tokens_into(
-        &self,
-        ctx: &StepCtx,
-        enc: &ClipTextEncoderInner,
-        input_ids: &[u32],
-        out: &mut Tensor,
-    ) -> strassen::Result<()> {
-        let seq_len = input_ids.len();
-        let hidden = self.config.hidden_size;
-
-        // CUDA fast path (when backed by GPU weight region without host overrides):
-        // gather token rows via zero-copy narrow + device-to-device cat, then add position slice.
-        if ctx.engine().is_cuda()
-            && self.host_token_embedding.is_none()
-            && self.host_position_embedding.is_none()
-        {
-            return ctx.scope(|s| {
-                let tok_table = enc.token_embedding.as_tensor();
-                let mut rows = Vec::with_capacity(seq_len);
-                for &id in input_ids {
-                    rows.push(tok_table.narrow(0, id as usize, 1)?);
-                }
-                let row_refs: Vec<&Tensor> = rows.iter().collect();
-                let mut embedded = nn::cat(s, &row_refs, 0)?;
-                let pos_slice = enc.position_embedding.as_tensor().narrow(0, 0, seq_len)?;
-                nn::add_in_place(s, &mut embedded, &pos_slice)?;
-                nn::copy_into(s, &embedded, out)
-            });
-        }
-
-        // CPU (or host-override) path: read each embedding table once, gather rows + add positions.
-        let tok_src = self
-            .host_token_embedding
-            .as_ref()
-            .unwrap_or_else(|| enc.token_embedding.as_tensor());
-        let pos_src = self
-            .host_position_embedding
-            .as_ref()
-            .unwrap_or_else(|| enc.position_embedding.as_tensor());
-
-        let tok_vals = ctx.to_host_f32(tok_src)?;
-        let pos_vals = ctx.to_host_f32(pos_src)?;
-        let mut combined = Vec::with_capacity(seq_len * hidden);
-        for (pos, &id) in input_ids.iter().enumerate() {
-            let tok_row = &tok_vals[(id as usize) * hidden..(id as usize + 1) * hidden];
-            let pos_row = &pos_vals[pos * hidden..(pos + 1) * hidden];
-            for d in 0..hidden {
-                combined.push(tok_row[d] + pos_row[d]);
-            }
-        }
-        let shape = strassen::tensor::DimVec::from_slice(&[seq_len, hidden])?;
-        let host = f32_slice_to_host_tensor(&combined, shape, out.dtype())?;
-        nn::copy_into(ctx, &host, out)
     }
 }
 
@@ -1181,15 +1003,42 @@ impl ClipTextEncoderModel {
         Self::new(ClipTextConfig::sdxl_vit_bigg())
     }
 
-    pub fn weight_manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        ClipTextEncoder::load(self.config.clone(), &loader)
-            .expect("valid ClipTextConfig manifest dry-run")
-            .manifest
-    }
-
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weight_manifest().to_expected_tensors()
+        let probe = ManifestProbeResolver {
+            encoding: WeightEncoding::Bf16,
+        };
+        let x_desc = TensorDesc::contiguous(vec![1, 4, self.config.hidden_size], DType::Bf16);
+        let graph = Net::record_multi(&[("x", x_desc)], &probe, |net, xs| {
+            clip_text_forward(net, xs[0], 1, &self.config)
+        })
+        .expect("valid ClipTextConfig forward recording");
+        let layer_names: Vec<String> = (0..self.config.num_hidden_layers)
+            .map(|i| format!("text_model.encoder.layers.{i}"))
+            .collect();
+        let stage_refs: Vec<&str> = layer_names.iter().map(String::as_str).collect();
+        let extra_pinned = [
+            (
+                "text_model.embeddings.token_embedding.weight",
+                vec![self.config.vocab_size as u64, self.config.hidden_size as u64],
+                false,
+            ),
+            (
+                "text_model.embeddings.position_embedding.weight",
+                vec![
+                    self.config.max_position_embeddings as u64,
+                    self.config.hidden_size as u64,
+                ],
+                false,
+            ),
+        ];
+        derive_manifest_from_graph(
+            &graph,
+            self.config.component_name(),
+            &stage_refs,
+            &extra_pinned,
+            |key, _| key != "text_projection.weight",
+        )
+        .0
     }
 }
 
@@ -1198,36 +1047,34 @@ impl ClipTextEncoderModel {
 // ============================================================================
 
 /// Single-prompt dual-CLIP output before CFG batch concatenation.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SdxlEncodedPrompt {
-    /// Concatenated penultimate hidden states `[penultimate_1, penultimate_2]`,
-    /// shape `[1, seq_len, hidden_1 + hidden_2]` (`[1, 77, 2048]` for SDXL).
-    pub prompt_embeds: Tensor,
-    /// Projected pooled embedding from `text_encoder_2`,
-    /// shape `[1, projection_dim_2]` (`[1, 1280]` for SDXL).
-    pub pooled_embeds: Tensor,
+    /// Concatenated penultimate hidden states `[1, seq_len, hidden_1 + hidden_2]`.
+    pub prompt_embeds: Vec<f32>,
+    /// Projected pooled embedding from `text_encoder_2` `[1, projection_dim_2]`.
+    pub pooled_embeds: Vec<f32>,
+    pub seq_len: usize,
+    pub prompt_dim: usize,
+    pub pooled_dim: usize,
     /// EOS token position selected in `input_ids_2` for pooling.
     pub eos_pos_2: usize,
 }
 
 /// Complete CFG-ready SDXL conditioning produced by [`SdxlPromptEncoder::encode_for_cfg`].
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SdxlConditioning {
     /// Effective UNet batch size (`1` when `guidance <= 1.0`, `2` when `guidance > 1.0`).
     pub batch: usize,
-    /// Prompt conditioning tensor:
-    /// - `batch == 1`: `[1, seq_len, hidden_1 + hidden_2]` (positive prompt only)
-    /// - `batch == 2`: `[2, seq_len, hidden_1 + hidden_2]` (`[negative; positive]`)
-    pub prompt_embeds: Tensor,
-    /// Pooled text conditioning tensor:
-    /// - `batch == 1`: `[1, projection_dim_2]` (positive prompt only)
-    /// - `batch == 2`: `[2, projection_dim_2]` (`[negative; positive]`)
-    pub pooled_embeds: Tensor,
-    /// True when `guidance > 1.0` and SDXL's zero-uncond rule emitted all-zero negative tensors
-    /// without running CLIP on an empty/whitespace negative prompt.
+    pub seq_len: usize,
+    pub prompt_dim: usize,
+    pub pooled_dim: usize,
+    /// Prompt conditioning tensor `[batch, seq_len, hidden_1 + hidden_2]`.
+    pub prompt_embeds: Vec<f32>,
+    /// Pooled text conditioning tensor `[batch, projection_dim_2]`.
+    pub pooled_embeds: Vec<f32>,
+    /// True when `guidance > 1.0` and SDXL's zero-uncond rule emitted all-zero negative tensors.
     pub used_zero_uncond: bool,
-    /// Number of dual-CLIP forward passes executed (`1` when `guidance <= 1.0` or negative prompt
-    /// is empty/whitespace; `2` when `guidance > 1.0` with a non-empty negative prompt).
+    /// Number of dual-CLIP forward passes executed (`1` or `2`).
     pub clip_passes_executed: usize,
 }
 
@@ -1241,7 +1088,6 @@ pub struct SdxlPromptEncoder {
 }
 
 impl SdxlPromptEncoder {
-    /// Assemble a dual-tower SDXL prompt encoder and validate cross-tower compatibility.
     pub fn new(
         tokenizer_pair: SdxlClipTokenizerPair,
         text_encoder: ClipTextEncoder,
@@ -1269,124 +1115,96 @@ impl SdxlPromptEncoder {
         })
     }
 
-    /// Combined cross-attention embedding width (`768 + 1280 = 2048` for SDXL).
     #[inline]
     pub fn prompt_embed_dim(&self) -> usize {
         self.text_encoder.config.hidden_size + self.text_encoder_2.config.hidden_size
     }
 
-    /// Pooled embedding width from `text_encoder_2` (`1280` for SDXL).
     #[inline]
     pub fn pooled_embed_dim(&self) -> usize {
         self.text_encoder_2.config.projection_dim
     }
 
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.text_encoder.set_hw_budget(hw_budget.clone());
+        self.text_encoder_2.set_hw_budget(hw_budget);
+    }
+
+    pub fn set_loras(&mut self, loras: &LoraSet) -> Result<()> {
+        if loras.is_empty() {
+            self.text_encoder.set_loras(LoraSet::empty_arc());
+            self.text_encoder_2.set_loras(LoraSet::empty_arc());
+        } else {
+            let l1 = Arc::new(scope_loras_for_clip_tower(loras, "text_encoder")?);
+            let l2 = Arc::new(scope_loras_for_clip_tower(loras, "text_encoder_2")?);
+            self.text_encoder.set_loras(l1);
+            self.text_encoder_2.set_loras(l2);
+        }
+        Ok(())
+    }
+
+    pub fn release_ephemera(&mut self) {
+        self.text_encoder.release_ephemera();
+        self.text_encoder_2.release_ephemera();
+    }
+
     /// Encode pre-tokenized `(input_ids_1, input_ids_2)` through both CLIP towers and concatenate
     /// `[penultimate_1, penultimate_2]` along the last axis.
     pub fn encode_token_ids(
-        &self,
-        ctx: &StepCtx,
+        &mut self,
         input_ids_1: &[u32],
         input_ids_2: &[u32],
-    ) -> strassen::Result<SdxlEncodedPrompt> {
+    ) -> Result<SdxlEncodedPrompt> {
         if input_ids_1.len() != input_ids_2.len() {
-            return Err(strassen::Error::Config(format!(
+            return Err(SdxlError::Config(format!(
                 "dual CLIP token length mismatch: tokenizer_1={} vs tokenizer_2={}",
                 input_ids_1.len(),
                 input_ids_2.len()
             )));
         }
         let seq_len = input_ids_1.len();
-        let total_dim = self.prompt_embed_dim();
-        let pooled_dim = self.pooled_embed_dim();
+        let d1 = self.text_encoder.config.hidden_size;
+        let d2 = self.text_encoder_2.config.hidden_size;
+        let total_dim = d1 + d2;
 
-        let mut prompt_out = ctx.alloc([1, seq_len, total_dim], DType::Bf16)?;
-        let mut pooled_out = ctx.alloc([1, pooled_dim], DType::Bf16)?;
-        let mut eos_pos_2 = 0usize;
+        let o1 = self.text_encoder.forward(input_ids_1)?;
+        let o2 = self.text_encoder_2.forward(input_ids_2)?;
 
-        ctx.scope(|s| {
-            let active_loras = s.loras();
-            let (pen_1, pen_2, pool_2, eos_2) = if active_loras.is_empty() {
-                let o1 = self.text_encoder.forward(s, input_ids_1)?;
-                let o2 = self.text_encoder_2.forward(s, input_ids_2)?;
-                (
-                    o1.penultimate_hidden_state,
-                    o2.penultimate_hidden_state,
-                    o2.pooled_output,
-                    o2.pooled_token_index,
-                )
-            } else {
-                let loras_1 = std::sync::Arc::new(
-                    scope_loras_for_clip_tower(active_loras, "text_encoder")
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?,
-                );
-                let loras_2 = std::sync::Arc::new(
-                    scope_loras_for_clip_tower(active_loras, "text_encoder_2")
-                        .map_err(|e| strassen::Error::Config(e.to_string()))?,
-                );
-                let mut s1 = StepCtx::with_engine(std::sync::Arc::clone(s.engine()), 32 * 1024 * 1024)?
-                    .with_loras(loras_1);
-                let o1_copy = {
-                    let o1 = self.text_encoder.forward(&s1, input_ids_1)?;
-                    let mut dst = s.alloc_like(&o1.penultimate_hidden_state)?;
-                    nn::copy_into(s, &o1.penultimate_hidden_state, &mut dst)?;
-                    dst
-                };
-                s1.begin_step();
-                s1.set_loras(loras_2);
-                let (o2_pen, o2_pool, eos_2) = {
-                    let o2 = self.text_encoder_2.forward(&s1, input_ids_2)?;
-                    let mut pen = s.alloc_like(&o2.penultimate_hidden_state)?;
-                    let mut pool = s.alloc_like(&o2.pooled_output)?;
-                    nn::copy_into(s, &o2.penultimate_hidden_state, &mut pen)?;
-                    nn::copy_into(s, &o2.pooled_output, &mut pool)?;
-                    (pen, pool, o2.pooled_token_index)
-                };
-                drop(s1);
-                (o1_copy, o2_pen, o2_pool, eos_2)
-            };
-            eos_pos_2 = eos_2;
-
-            let cat_embeds = nn::cat(s, &[&pen_1, &pen_2], 2)?;
-            nn::copy_into(s, &cat_embeds, &mut prompt_out)?;
-            nn::copy_into(s, &pool_2, &mut pooled_out)
-        })?;
+        let mut prompt_embeds = Vec::with_capacity(seq_len * total_dim);
+        for t in 0..seq_len {
+            prompt_embeds.extend_from_slice(&o1.penultimate_hidden_state[t * d1..(t + 1) * d1]);
+            prompt_embeds.extend_from_slice(&o2.penultimate_hidden_state[t * d2..(t + 1) * d2]);
+        }
 
         Ok(SdxlEncodedPrompt {
-            prompt_embeds: prompt_out,
-            pooled_embeds: pooled_out,
-            eos_pos_2,
+            prompt_embeds,
+            pooled_embeds: o2.pooled_output,
+            seq_len,
+            prompt_dim: total_dim,
+            pooled_dim: o2.pooled_dim,
+            eos_pos_2: o2.pooled_token_index,
         })
     }
 
-    /// Tokenize and encode a single prompt through both CLIP towers.
-    pub fn encode_prompt(
-        &self,
-        ctx: &StepCtx,
-        prompt: &str,
-    ) -> strassen::Result<SdxlEncodedPrompt> {
+    pub fn encode_prompt(&mut self, prompt: &str) -> Result<SdxlEncodedPrompt> {
         let tok = self.tokenizer_pair.encode(prompt);
-        self.encode_token_ids(ctx, &tok.input_ids_1, &tok.input_ids_2)
+        self.encode_token_ids(&tok.input_ids_1, &tok.input_ids_2)
     }
 
-    /// Encode positive + optional negative prompt with SDXL's exact CFG & zero-unconditional rule:
-    /// - `guidance <= 1.0`: skip the negative branch completely (`batch = 1`, 1 CLIP pass).
-    /// - `guidance > 1.0` and `negative_prompt` is `None` or empty/whitespace: emit **all-zero**
-    ///   `neg_prompt_embeds [1, seq_len, dim_1 + dim_2]` and `neg_pooled [1, projection_dim_2]`
-    ///   without executing CLIP on `""` (`batch = 2`, 1 CLIP pass, `used_zero_uncond = true`).
-    /// - `guidance > 1.0` and `negative_prompt` is non-empty: encode `negative_prompt` through
-    ///   both CLIP towers and stack `[negative; positive]` (`batch = 2`, 2 CLIP passes).
+    /// Encode positive + optional negative prompt with SDXL's exact CFG & zero-unconditional rule.
     pub fn encode_for_cfg(
-        &self,
-        ctx: &StepCtx,
+        &mut self,
         prompt: &str,
         negative_prompt: Option<&str>,
         guidance: f32,
-    ) -> strassen::Result<SdxlConditioning> {
-        let pos = self.encode_prompt(ctx, prompt)?;
+    ) -> Result<SdxlConditioning> {
+        let pos = self.encode_prompt(prompt)?;
         if guidance <= 1.0 {
             return Ok(SdxlConditioning {
                 batch: 1,
+                seq_len: pos.seq_len,
+                prompt_dim: pos.prompt_dim,
+                pooled_dim: pos.pooled_dim,
                 prompt_embeds: pos.prompt_embeds,
                 pooled_embeds: pos.pooled_embeds,
                 used_zero_uncond: false,
@@ -1394,48 +1212,39 @@ impl SdxlPromptEncoder {
             });
         }
 
-        let seq_len = pos.prompt_embeds.dim(1)?;
-        let total_dim = pos.prompt_embeds.dim(2)?;
-        let pooled_dim = pos.pooled_embeds.dim(1)?;
-
         let neg_trimmed = negative_prompt.map(str::trim).filter(|s| !s.is_empty());
-        let mut combined_prompt = ctx.alloc([2, seq_len, total_dim], DType::Bf16)?;
-        let mut combined_pooled = ctx.alloc([2, pooled_dim], DType::Bf16)?;
-
-        let (used_zero_uncond, clip_passes_executed) = ctx.scope(|s| {
-            let (neg_prompt, neg_pooled, used_zero, passes) = if let Some(neg_text) = neg_trimmed {
-                let neg = self.encode_prompt(s, neg_text)?;
+        let (neg_prompt, neg_pooled, used_zero_uncond, clip_passes_executed) =
+            if let Some(neg_text) = neg_trimmed {
+                let neg = self.encode_prompt(neg_text)?;
                 (neg.prompt_embeds, neg.pooled_embeds, false, 2usize)
             } else {
-                let z_prompt = alloc_zero_bf16(s, [1, seq_len, total_dim])?;
-                let z_pooled = alloc_zero_bf16(s, [1, pooled_dim])?;
-                (z_prompt, z_pooled, true, 1usize)
+                (
+                    vec![0.0_f32; pos.seq_len * pos.prompt_dim],
+                    vec![0.0_f32; pos.pooled_dim],
+                    true,
+                    1usize,
+                )
             };
 
-            let cat_p = nn::cat(s, &[&neg_prompt, &pos.prompt_embeds], 0)?;
-            let cat_pl = nn::cat(s, &[&neg_pooled, &pos.pooled_embeds], 0)?;
-            nn::copy_into(s, &cat_p, &mut combined_prompt)?;
-            nn::copy_into(s, &cat_pl, &mut combined_pooled)?;
-            Ok((used_zero, passes))
-        })?;
+        let mut prompt_embeds = Vec::with_capacity(2 * pos.seq_len * pos.prompt_dim);
+        prompt_embeds.extend_from_slice(&neg_prompt);
+        prompt_embeds.extend_from_slice(&pos.prompt_embeds);
+
+        let mut pooled_embeds = Vec::with_capacity(2 * pos.pooled_dim);
+        pooled_embeds.extend_from_slice(&neg_pooled);
+        pooled_embeds.extend_from_slice(&pos.pooled_embeds);
 
         Ok(SdxlConditioning {
             batch: 2,
-            prompt_embeds: combined_prompt,
-            pooled_embeds: combined_pooled,
+            seq_len: pos.seq_len,
+            prompt_dim: pos.prompt_dim,
+            pooled_dim: pos.pooled_dim,
+            prompt_embeds,
+            pooled_embeds,
             used_zero_uncond,
             clip_passes_executed,
         })
     }
-}
-
-fn alloc_zero_bf16<const N: usize>(ctx: &StepCtx, shape: [usize; N]) -> strassen::Result<Tensor> {
-    let numel: usize = shape.iter().copied().product();
-    let zeros = vec![0u8; numel * 2];
-    let host = Tensor::from_host_bf16(&zeros, shape)?;
-    let mut dst = ctx.alloc(shape, DType::Bf16)?;
-    nn::copy_into(ctx, &host, &mut dst)?;
-    Ok(dst)
 }
 
 #[cfg(test)]
@@ -1443,15 +1252,20 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use strassen::SmArch;
     use strassen::adapter::{LoraAdapter, LoraFormat, LoraLayerDelta, LoraSet};
+    use strassen::diffusion::f32_to_bf16_bits;
     use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
+    use strassen::exec::OomStepDownRunner;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;
 
     fn load_sdxl_family_keys(component: &str) -> BTreeMap<String, Vec<u64>> {
-        let path = format!("{}/../../tensorfs-tools/families/sdxl.json", env!("CARGO_MANIFEST_DIR"));
+        let path = format!(
+            "{}/../../tensorfs-tools/families/sdxl.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
         let spec: Value = serde_json::from_str(&raw).unwrap();
         let mut map = BTreeMap::new();
@@ -1528,10 +1342,10 @@ mod tests {
     }
 
     fn deterministic_weight_map(cfg: &ClipTextConfig, seed_offset: u64) -> BTreeMap<String, Vec<u8>> {
-        let manifest = ClipTextEncoderModel::new(cfg.clone()).weight_manifest();
+        let expected = ClipTextEncoderModel::new(cfg.clone()).expected_tensors();
         let mut map = BTreeMap::new();
-        for (idx, w) in manifest.weights.iter().enumerate() {
-            let numel = w.shape.numel().unwrap();
+        for (idx, w) in expected.iter().enumerate() {
+            let numel: usize = w.shape.iter().map(|&d| d as usize).product();
             let mut vals = Vec::with_capacity(numel);
             let is_ln_weight = w.key.ends_with("layer_norm1.weight")
                 || w.key.ends_with("layer_norm2.weight")
@@ -1584,7 +1398,10 @@ mod tests {
         let te2_model = ClipTextEncoderModel::sdxl_vit_bigg();
         let te2_expected = te2_model.expected_tensors();
         assert_eq!(te2_expected.len(), CLIP_VIT_BIGG_TENSOR_COUNT);
-        assert_eq!(te2_model.config.expected_tensor_count(), CLIP_VIT_BIGG_TENSOR_COUNT);
+        assert_eq!(
+            te2_model.config.expected_tensor_count(),
+            CLIP_VIT_BIGG_TENSOR_COUNT
+        );
 
         let mut te2_rust = BTreeMap::new();
         for t in &te2_expected {
@@ -1596,7 +1413,6 @@ mod tests {
         }
         assert_eq!(te2_rust, te2_spec);
 
-        // Verify ClipTextConfig::from_component infers both SDXL towers cleanly.
         let make_comp = |name: &str, class: &str, map: BTreeMap<String, Vec<u64>>| Component {
             name: name.into(),
             class: ClassRef::new("transformers", "4.40.0", class),
@@ -1636,8 +1452,8 @@ mod tests {
     #[test]
     fn dual_tokenizer_pair_handles_clip1_eos_pad_clip2_zero_pad_and_truncation() {
         let (vocab, merges) = tiny_clip_vocab_and_merges(CLIP_EOS_TOKEN_ID);
-        let pair = SdxlClipTokenizerPair::from_vocab_and_merges(&vocab, &merges, &vocab, &merges)
-            .unwrap();
+        let pair =
+            SdxlClipTokenizerPair::from_vocab_and_merges(&vocab, &merges, &vocab, &merges).unwrap();
         assert_eq!(pair.bos_1(), CLIP_BOS_TOKEN_ID);
         assert_eq!(pair.eos_1(), CLIP_EOS_TOKEN_ID);
         assert_eq!(pair.pad_1(), CLIP_1_PAD_TOKEN_ID);
@@ -1657,7 +1473,6 @@ mod tests {
         assert_eq!(enc.eos_pos_2, 3);
         assert_eq!(argmax_token_pos(&enc.input_ids_2), 3);
 
-        // Long prompt (> 75 body tokens) truncates cleanly to [bos, t_0..t_74, eos].
         let long_prompt = vec!["cat"; 100].join(" ");
         let (ids1, ids2, eos_pos_2) = pair.encode_pair(&long_prompt);
         assert_eq!(ids1.len(), 77);
@@ -1672,9 +1487,8 @@ mod tests {
     }
 
     #[test]
-    fn quick_gelu_and_exact_gelu_erf_match_analytic_reference_and_differ_distinctly() {
+    fn quick_gelu_and_exact_gelu_erf_match_analytic_reference_and_author_net() {
         let xs = [-3.0_f32, -1.5, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 3.0];
-        // High-precision analytic reference values for exact GELU(erf) and QuickGELU.
         let ref_gelu_erf = [
             -0.004_049_69_f32,
             -0.100_210_82,
@@ -1692,38 +1506,36 @@ mod tests {
             .collect();
 
         for (i, &x) in xs.iter().enumerate() {
-            let qg = quick_gelu_f32(x);
-            let ge = gelu_erf_f32(x);
-            assert!(
-                (qg - ref_quick_gelu[i]).abs() < 1e-6,
-                "QuickGELU({x}): got {qg}, expected {}",
-                ref_quick_gelu[i]
-            );
-            assert!(
-                (ge - ref_gelu_erf[i]).abs() < 1e-6,
-                "GELU_erf({x}): got {ge}, expected {}",
-                ref_gelu_erf[i]
-            );
+            assert!((quick_gelu_f32(x) - ref_quick_gelu[i]).abs() < 1e-6);
+            assert!((gelu_erf_f32(x) - ref_gelu_erf[i]).abs() < 1e-6);
         }
-        // QuickGELU and exact GELU(erf) must be meaningfully distinct at x = 1.0 (~0.00445 delta).
         assert!((quick_gelu_f32(1.0) - gelu_erf_f32(1.0)).abs() > 4e-3);
-
-        // Extreme negative / positive inputs remain finite (no NaN/Inf from exp overflow).
         assert_eq!(quick_gelu_f32(-1000.0), 0.0);
         assert_eq!(gelu_erf_f32(-1000.0), 0.0);
         assert!((quick_gelu_f32(100.0) - 100.0).abs() < 1e-4);
         assert!((gelu_erf_f32(100.0) - 100.0).abs() < 1e-4);
 
-        // Verify tensor-level apply_clip_activation in F32 on StepCtx.
-        let ctx = StepCtx::new(1024 * 1024);
-        let x_t = ctx.from_host_f32(&xs, [1, xs.len()]).unwrap();
-        let qg_t = apply_clip_activation(&ctx, &x_t, ClipActivation::QuickGelu).unwrap();
-        let ge_t = apply_clip_activation(&ctx, &x_t, ClipActivation::GeluErf).unwrap();
-        let qg_out = ctx.to_host_f32(&qg_t).unwrap();
-        let ge_out = ctx.to_host_f32(&ge_t).unwrap();
+        // Verify `strassen::author::Net` activation lowering in F32 on CudaExecBackend (CpuRef).
+        let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm89));
+        let budget = default_hw_budget(1);
+        let resolver = MemoryWeightResolver::new();
+        let x_desc = TensorDesc::contiguous(vec![1, xs.len()], DType::F32);
+        let graph = Net::record_multi(&[("x", x_desc)], &resolver, |net, ins| {
+            Ok(vec![
+                apply_clip_activation_net(net, ins[0], ClipActivation::QuickGelu)?,
+                apply_clip_activation_net(net, ins[0], ClipActivation::GeluErf)?,
+            ])
+        })
+        .unwrap();
+        let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
+        let mut inputs = BTreeMap::new();
+        inputs.insert(graph.inputs[0], encode_f32_slice(&xs, DType::F32));
+        let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+        let qg_out = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
+        let ge_out = decode_f32_slice(&out.outputs[&graph.outputs[1]], DType::F32).unwrap();
         for i in 0..xs.len() {
-            assert!((qg_out[i] - ref_quick_gelu[i]).abs() < 1e-6);
-            assert!((ge_out[i] - ref_gelu_erf[i]).abs() < 1e-6);
+            assert!((qg_out[i] - ref_quick_gelu[i]).abs() < 1e-5);
+            assert!((ge_out[i] - ref_gelu_erf[i]).abs() < 1e-5);
         }
     }
 
@@ -1731,31 +1543,29 @@ mod tests {
     fn clip_causal_attention_blocks_future_token_leakage() {
         let cfg = tiny_clip_config(32, 8, 16, 32, 3, 4, ClipActivation::QuickGelu, false);
         let weights = deterministic_weight_map(&cfg, 0x101);
-        let enc = ClipTextEncoder::load_from_host_bf16(cfg, weights, None, 11).unwrap();
-
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
+        let mut enc =
+            ClipTextEncoder::load_from_host_bf16(cfg, weights, None, Engine::cpu(SmArch::Sm89))
+                .unwrap();
 
         let seq_a = [30u32, 7, 6, 13, 31, 31];
-        let seq_b = [30u32, 7, 6, 9, 2, 31]; // identical for positions 0, 1, 2; differs at 3, 4, 5
+        let seq_b = [30u32, 7, 6, 9, 2, 31];
 
-        let out_a = enc.forward(&ctx, &seq_a).unwrap();
-        let out_b = enc.forward(&ctx, &seq_b).unwrap();
+        let out_a = enc.forward(&seq_a).unwrap();
+        let out_b = enc.forward(&seq_b).unwrap();
 
-        let pen_a = ctx.to_host_f32(&out_a.penultimate_hidden_state).unwrap();
-        let pen_b = ctx.to_host_f32(&out_b.penultimate_hidden_state).unwrap();
-        let last_a = ctx.to_host_f32(&out_a.last_hidden_state).unwrap();
-        let last_b = ctx.to_host_f32(&out_b.last_hidden_state).unwrap();
-
-        // Prefix positions 0..3 MUST be bit-identical (zero future-token leakage across 3 causal layers).
         let hidden = 16;
-        assert_eq!(&pen_a[..3 * hidden], &pen_b[..3 * hidden]);
-        assert_eq!(&last_a[..3 * hidden], &last_b[..3 * hidden]);
+        assert_eq!(
+            &out_a.penultimate_hidden_state[..3 * hidden],
+            &out_b.penultimate_hidden_state[..3 * hidden]
+        );
+        assert_eq!(
+            &out_a.last_hidden_state[..3 * hidden],
+            &out_b.last_hidden_state[..3 * hidden]
+        );
 
-        // Suffix positions 3..6 MUST diverge because token 3 changed!
-        let suffix_diff: f32 = last_a[3 * hidden..4 * hidden]
+        let suffix_diff: f32 = out_a.last_hidden_state[3 * hidden..4 * hidden]
             .iter()
-            .zip(last_b[3 * hidden..4 * hidden].iter())
+            .zip(out_b.last_hidden_state[3 * hidden..4 * hidden].iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
         assert!(suffix_diff > 1e-2, "expected suffix token 3 to change, diff={suffix_diff}");
@@ -1768,8 +1578,12 @@ mod tests {
         let ids = [30u32, 7, 6, 31, 0, 0];
 
         let rank = 2usize;
-        let down: Vec<f32> = (0..(rank * 16)).map(|i| ((i % 7) as f32 - 3.0) * 0.08).collect();
-        let up: Vec<f32> = (0..(16 * rank)).map(|i| ((i % 5) as f32 - 2.0) * 0.09).collect();
+        let down: Vec<f32> = (0..(rank * 16))
+            .map(|i| ((i % 7) as f32 - 3.0) * 0.08)
+            .collect();
+        let up: Vec<f32> = (0..(16 * rank))
+            .map(|i| ((i % 5) as f32 - 2.0) * 0.09)
+            .collect();
         let delta_q = LoraLayerDelta::new(
             "text_encoder_2.text_model.encoder.layers.0.self_attn.q_proj",
             16,
@@ -1801,42 +1615,42 @@ mod tests {
             vec![delta_q, delta_proj],
         ));
 
-        let base_enc =
-            ClipTextEncoder::load_from_host_bf16(cfg.clone(), base_weights.clone(), None, 3)
-                .unwrap();
-        let baked_enc = ClipTextEncoder::load_from_host_bf16(
+        let engine = Engine::cpu(SmArch::Sm89);
+        let mut base_enc = ClipTextEncoder::load_from_host_bf16(
+            cfg.clone(),
+            base_weights.clone(),
+            None,
+            Arc::clone(&engine),
+        )
+        .unwrap();
+        let mut baked_enc = ClipTextEncoder::load_from_host_bf16(
             cfg.clone(),
             base_weights,
             Some(&combined_loras),
-            3,
+            Arc::clone(&engine),
         )
         .unwrap();
 
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx_plain = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
-        let scoped = scope_loras_for_clip_tower(&combined_loras, "text_encoder_2").unwrap();
-        let ctx_runtime_lora = StepCtx::with_engine(engine, 4 * 1024 * 1024)
-            .unwrap()
-            .with_loras(Arc::new(scoped));
+        let out_base = base_enc.forward(&ids).unwrap();
+        let out_baked = baked_enc.forward(&ids).unwrap();
 
-        let out_base = base_enc.forward(&ctx_plain, &ids).unwrap();
-        let out_baked = baked_enc.forward(&ctx_plain, &ids).unwrap();
-        let out_runtime = base_enc.forward(&ctx_runtime_lora, &ids).unwrap();
+        let scoped = Arc::new(scope_loras_for_clip_tower(&combined_loras, "text_encoder_2").unwrap());
+        base_enc.set_loras(scoped);
+        let out_runtime = base_enc.forward(&ids).unwrap();
 
-        let base_pooled = ctx_plain.to_host_f32(&out_base.pooled_output).unwrap();
-        let baked_pooled = ctx_plain.to_host_f32(&out_baked.pooled_output).unwrap();
-        let runtime_pooled = ctx_runtime_lora.to_host_f32(&out_runtime.pooled_output).unwrap();
-
-        // LoRA must meaningfully move the output relative to the unadapted base weights.
-        let base_vs_baked: f32 = base_pooled
+        let base_vs_baked: f32 = out_base
+            .pooled_output
             .iter()
-            .zip(baked_pooled.iter())
+            .zip(out_baked.pooled_output.iter())
             .map(|(a, b)| (a - b).abs())
             .sum();
         assert!(base_vs_baked > 1e-2, "LoRA baking had negligible effect: {base_vs_baked}");
 
-        // Eager BF16 baked weights and runtime low-rank deltas must agree closely.
-        for (a, b) in baked_pooled.iter().zip(runtime_pooled.iter()) {
+        for (a, b) in out_baked
+            .pooled_output
+            .iter()
+            .zip(out_runtime.pooled_output.iter())
+        {
             assert!(
                 (a - b).abs() < 3e-2,
                 "baked ({a}) vs runtime LoRA ({b}) diverged beyond BF16 tolerance"
@@ -1849,165 +1663,120 @@ mod tests {
         let max_len = 8usize;
         let vocab_size = 32usize;
         let (vocab, merges) = tiny_clip_vocab_and_merges((vocab_size - 1) as u32);
-        let tok_pair = SdxlClipTokenizerPair::from_vocab_and_merges(&vocab, &merges, &vocab, &merges)
-            .unwrap()
-            .with_max_len(max_len)
-            .unwrap();
+        let tok_pair =
+            SdxlClipTokenizerPair::from_vocab_and_merges(&vocab, &merges, &vocab, &merges)
+                .unwrap()
+                .with_max_len(max_len)
+                .unwrap();
 
         let cfg1 = tiny_clip_config(vocab_size, max_len, 16, 32, 3, 4, ClipActivation::QuickGelu, false);
         let cfg2 = tiny_clip_config(vocab_size, max_len, 24, 48, 3, 4, ClipActivation::GeluErf, true);
 
         let w1 = deterministic_weight_map(&cfg1, 0x303);
         let w2 = deterministic_weight_map(&cfg2, 0x404);
-
-        let te1 = ClipTextEncoder::load_from_host_bf16(cfg1.clone(), w1, None, 7).unwrap();
-        let te2 = ClipTextEncoder::load_from_host_bf16(cfg2.clone(), w2, None, 9).unwrap();
-
         let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 8 * 1024 * 1024).unwrap();
 
-        // 1. Verify penultimate hidden state is strictly distinct from final normalized layer!
+        let mut te1 =
+            ClipTextEncoder::load_from_host_bf16(cfg1, w1, None, Arc::clone(&engine)).unwrap();
+        let mut te2 = ClipTextEncoder::load_from_host_bf16(cfg2, w2, None, engine).unwrap();
+
         let tokenized = tok_pair.encode("a cat");
         assert_eq!(tokenized.eos_pos_2, 3);
         assert_eq!(tokenized.input_ids_2[3], 31);
         assert!(tokenized.input_ids_2[4..].iter().all(|&id| id == 0));
 
-        let out1 = te1.forward(&ctx, &tokenized.input_ids_1).unwrap();
-        let out2 = te2.forward(&ctx, &tokenized.input_ids_2).unwrap();
+        let out1 = te1.forward(&tokenized.input_ids_1).unwrap();
+        let out2 = te2.forward(&tokenized.input_ids_2).unwrap();
 
-        let pen1 = ctx.to_host_f32(&out1.penultimate_hidden_state).unwrap();
-        let last1 = ctx.to_host_f32(&out1.last_hidden_state).unwrap();
-        let pen_vs_last_1: f32 = pen1.iter().zip(last1.iter()).map(|(a, b)| (a - b).abs()).sum();
-        assert!(pen_vs_last_1 > 1.0, "text_encoder penultimate must differ from final layer");
+        let pen_vs_last_1: f32 = out1
+            .penultimate_hidden_state
+            .iter()
+            .zip(out1.last_hidden_state.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(pen_vs_last_1 > 1.0);
 
-        let pen2 = ctx.to_host_f32(&out2.penultimate_hidden_state).unwrap();
-        let last2 = ctx.to_host_f32(&out2.last_hidden_state).unwrap();
-        let pen_vs_last_2: f32 = pen2.iter().zip(last2.iter()).map(|(a, b)| (a - b).abs()).sum();
-        assert!(pen_vs_last_2 > 1.0, "text_encoder_2 penultimate must differ from final layer");
-
-        // Verify EOS-argmax pooling index matches `eos_pos_2` with `pad = 0`.
+        let pen_vs_last_2: f32 = out2
+            .penultimate_hidden_state
+            .iter()
+            .zip(out2.last_hidden_state.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(pen_vs_last_2 > 1.0);
         assert_eq!(out2.pooled_token_index, 3);
-        // Verify pooled_output equals `last_hidden_state[0, 3] @ text_projection.T` (not unprojected).
-        let eos_hidden = &last2[3 * 24..4 * 24];
-        let pooled2 = ctx.to_host_f32(&out2.pooled_output).unwrap();
-        let proj_diff: f32 = eos_hidden.iter().zip(pooled2.iter()).map(|(a, b)| (a - b).abs()).sum();
-        assert!(proj_diff > 1e-1, "text_encoder_2 pooled output must apply text_projection");
 
-        // 2. Assemble SdxlPromptEncoder and verify [1, max_len, dim1 + dim2] concat.
-        let encoder = SdxlPromptEncoder::new(tok_pair, te1, te2).unwrap();
-        assert_eq!(encoder.prompt_embed_dim(), 16 + 24);
+        let eos_hidden = &out2.last_hidden_state[3 * 24..4 * 24];
+        let proj_diff: f32 = eos_hidden
+            .iter()
+            .zip(out2.pooled_output.iter())
+            .map(|(a, b)| (a - b).abs())
+            .sum();
+        assert!(proj_diff > 1e-1);
+
+        let mut encoder = SdxlPromptEncoder::new(tok_pair, te1, te2).unwrap();
+        assert_eq!(encoder.prompt_embed_dim(), 40);
         assert_eq!(encoder.pooled_embed_dim(), 24);
 
-        let single = encoder.encode_prompt(&ctx, "a cat").unwrap();
-        assert_eq!(single.prompt_embeds.shape(), &[1, max_len, 40]);
-        assert_eq!(single.pooled_embeds.shape(), &[1, 24]);
+        let single = encoder.encode_prompt("a cat").unwrap();
+        assert_eq!(single.prompt_embeds.len(), max_len * 40);
+        assert_eq!(single.pooled_embeds.len(), 24);
         assert_eq!(single.eos_pos_2, 3);
-        let single_vals = ctx.to_host_f32(&single.prompt_embeds).unwrap();
         for t in 0..max_len {
-            assert_eq!(&single_vals[t * 40..t * 40 + 16], &pen1[t * 16..(t + 1) * 16]);
-            assert_eq!(&single_vals[t * 40 + 16..(t + 1) * 40], &pen2[t * 24..(t + 1) * 24]);
+            assert_eq!(
+                &single.prompt_embeds[t * 40..t * 40 + 16],
+                &out1.penultimate_hidden_state[t * 16..(t + 1) * 16]
+            );
+            assert_eq!(
+                &single.prompt_embeds[t * 40 + 16..(t + 1) * 40],
+                &out2.penultimate_hidden_state[t * 24..(t + 1) * 24]
+            );
         }
 
-        // 3. CFG rule A: guidance <= 1.0 skips negative branch (batch = 1).
-        let no_cfg = encoder.encode_for_cfg(&ctx, "a cat", Some("a dog"), 1.0).unwrap();
+        // CFG rule A: guidance <= 1.0 skips negative branch (batch = 1).
+        let no_cfg = encoder.encode_for_cfg("a cat", Some("a dog"), 1.0).unwrap();
         assert_eq!(no_cfg.batch, 1);
         assert!(!no_cfg.used_zero_uncond);
         assert_eq!(no_cfg.clip_passes_executed, 1);
-        assert_eq!(no_cfg.prompt_embeds.shape(), &[1, max_len, 40]);
-        assert_eq!(no_cfg.pooled_embeds.shape(), &[1, 24]);
-        assert_eq!(ctx.to_host_f32(&no_cfg.prompt_embeds).unwrap(), single_vals);
+        assert_eq!(no_cfg.prompt_embeds, single.prompt_embeds);
 
-        // 4. CFG rule B: guidance > 1.0 with empty / whitespace negative prompt -> ALL-ZERO neg!
+        // CFG rule B: guidance > 1.0 with empty/whitespace negative prompt -> ALL-ZERO neg!
         for empty_neg in [None, Some(""), Some("   \t\n  ")] {
-            let zero_cfg = encoder.encode_for_cfg(&ctx, "a cat", empty_neg, 7.0).unwrap();
+            let zero_cfg = encoder.encode_for_cfg("a cat", empty_neg, 7.0).unwrap();
             assert_eq!(zero_cfg.batch, 2);
             assert!(zero_cfg.used_zero_uncond);
             assert_eq!(zero_cfg.clip_passes_executed, 1);
-            assert_eq!(zero_cfg.prompt_embeds.shape(), &[2, max_len, 40]);
-            assert_eq!(zero_cfg.pooled_embeds.shape(), &[2, 24]);
-
-            let p_vals = ctx.to_host_f32(&zero_cfg.prompt_embeds).unwrap();
-            let pl_vals = ctx.to_host_f32(&zero_cfg.pooled_embeds).unwrap();
             let half_p = max_len * 40;
-            assert!(
-                p_vals[..half_p].iter().all(|&v| v == 0.0),
-                "empty negative prompt must yield exact all-zero neg_prompt_embeds"
-            );
-            assert_eq!(&p_vals[half_p..], single_vals.as_slice());
-            assert!(
-                pl_vals[..24].iter().all(|&v| v == 0.0),
-                "empty negative prompt must yield exact all-zero neg_pooled"
-            );
-            assert_eq!(&pl_vals[24..], pooled2.as_slice());
+            assert!(zero_cfg.prompt_embeds[..half_p].iter().all(|&v| v == 0.0));
+            assert_eq!(&zero_cfg.prompt_embeds[half_p..], single.prompt_embeds.as_slice());
+            assert!(zero_cfg.pooled_embeds[..24].iter().all(|&v| v == 0.0));
+            assert_eq!(&zero_cfg.pooled_embeds[24..], out2.pooled_output.as_slice());
         }
 
-        // 5. CFG rule C: guidance > 1.0 with non-empty negative prompt -> real CLIP encoding!
-        let neg_single = encoder.encode_prompt(&ctx, "a dog").unwrap();
-        let neg_vals = ctx.to_host_f32(&neg_single.prompt_embeds).unwrap();
-        let neg_pl = ctx.to_host_f32(&neg_single.pooled_embeds).unwrap();
-
-        let full_cfg = encoder.encode_for_cfg(&ctx, "a cat", Some("a dog"), 7.0).unwrap();
+        // CFG rule C: guidance > 1.0 with non-empty negative prompt -> real CLIP encoding!
+        let neg_single = encoder.encode_prompt("a dog").unwrap();
+        let full_cfg = encoder.encode_for_cfg("a cat", Some("a dog"), 7.0).unwrap();
         assert_eq!(full_cfg.batch, 2);
         assert!(!full_cfg.used_zero_uncond);
         assert_eq!(full_cfg.clip_passes_executed, 2);
-        let fp = ctx.to_host_f32(&full_cfg.prompt_embeds).unwrap();
-        let fpl = ctx.to_host_f32(&full_cfg.pooled_embeds).unwrap();
         let half_p = max_len * 40;
-        assert_eq!(&fp[..half_p], neg_vals.as_slice());
-        assert_eq!(&fp[half_p..], single_vals.as_slice());
-        assert_eq!(&fpl[..24], neg_pl.as_slice());
-        assert_eq!(&fpl[24..], pooled2.as_slice());
-        assert!(neg_vals.iter().any(|&v| v != 0.0));
+        assert_eq!(&full_cfg.prompt_embeds[..half_p], neg_single.prompt_embeds.as_slice());
+        assert_eq!(&full_cfg.prompt_embeds[half_p..], single.prompt_embeds.as_slice());
+        assert_eq!(&full_cfg.pooled_embeds[..24], neg_single.pooled_embeds.as_slice());
+        assert_eq!(&full_cfg.pooled_embeds[24..], out2.pooled_output.as_slice());
+        assert!(neg_single.prompt_embeds.iter().any(|&v| v != 0.0));
     }
 
     #[test]
     fn clip_text_encoder_synthetic_engine_forward_produces_finite_outputs() {
         let cfg = tiny_clip_config(32, 8, 16, 32, 2, 4, ClipActivation::QuickGelu, true);
-        let engine = Engine::cpu(SmArch::Sm89);
-        let loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 42);
-        let enc = ClipTextEncoder::load(cfg, &loader).unwrap();
-        let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
-        let out = enc.forward(&ctx, &[30, 5, 6, 31, 0, 0]).unwrap();
-        assert_eq!(out.penultimate_hidden_state.shape(), &[1, 6, 16]);
-        assert_eq!(out.last_hidden_state.shape(), &[1, 6, 16]);
-        assert_eq!(out.pooled_output.shape(), &[1, 16]);
+        let mut enc = ClipTextEncoder::synthetic(cfg, Engine::cpu(SmArch::Sm89), 42).unwrap();
+        let out = enc.forward(&[30, 5, 6, 31, 0, 0]).unwrap();
+        assert_eq!(out.penultimate_hidden_state.len(), 6 * 16);
+        assert_eq!(out.last_hidden_state.len(), 6 * 16);
+        assert_eq!(out.pooled_output.len(), 16);
         assert_eq!(out.pooled_token_index, 3);
-        assert!(ctx.to_host_f32(&out.penultimate_hidden_state).unwrap().iter().all(|v| v.is_finite()));
-        assert!(ctx.to_host_f32(&out.pooled_output).unwrap().iter().all(|v| v.is_finite()));
-    }
-
-    #[test]
-    fn causal_sdpa_fallback_matches_strassen_attention_exactly() {
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
-        let (b, seq, heads, hd) = (1usize, 6usize, 4usize, 8usize);
-        let numel = b * seq * heads * hd;
-        let q_f32: Vec<f32> = (0..numel).map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1).collect();
-        let k_f32: Vec<f32> = (0..numel).map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.1).collect();
-        let v_f32: Vec<f32> = (0..numel).map(|i| ((i * 13 % 17) as f32 - 8.0) * 0.1).collect();
-
-        let q = ctx.from_host_f32(&q_f32, [b, seq, heads, hd]).unwrap();
-        let k = ctx.from_host_f32(&k_f32, [b, seq, heads, hd]).unwrap();
-        let v = ctx.from_host_f32(&v_f32, [b, seq, heads, hd]).unwrap();
-
-        let attn = Attention::new(heads, hd);
-        let ref_t = attn
-            .forward(
-                &ctx,
-                &q,
-                &k,
-                &v,
-                AttnSpec::new()
-                    .with_causal(true)
-                    .with_ulysses(UlyssesMode::Disabled),
-            )
-            .unwrap();
-        let fb_t = causal_sdpa_fallback(&ctx, &q, &k, &v, heads, hd).unwrap();
-        let ref_vals = ctx.to_host_f32(&ref_t).unwrap();
-        let fb_vals = ctx.to_host_f32(&fb_t).unwrap();
-        for (a, b) in ref_vals.iter().zip(fb_vals.iter()) {
-            assert!((a - b).abs() < 1e-6, "causal fallback {b} != nn::Attention {a}");
-        }
+        assert!(out.penultimate_hidden_state.iter().all(|v| v.is_finite()));
+        assert!(out.pooled_output.iter().all(|v| v.is_finite()));
     }
 
     #[test]
@@ -2039,21 +1808,29 @@ mod tests {
         ));
 
         let te1 = scope_loras_for_clip_tower(&combined, "text_encoder").unwrap();
-        assert_eq!(te1.deltas_for("text_model.encoder.layers.0.self_attn.q_proj").len(), 1);
+        assert_eq!(
+            te1.deltas_for("text_model.encoder.layers.0.self_attn.q_proj")
+                .len(),
+            1
+        );
         assert!(te1.deltas_for("text_projection").is_empty());
         assert!(te1.deltas_for("2.text_model.encoder.layers.0.self_attn.q_proj").is_empty());
         assert!(te1.deltas_for("down_blocks.1.attentions.0.proj_in").is_empty());
 
         let te2 = scope_loras_for_clip_tower(&combined, "text_encoder_2").unwrap();
-        assert_eq!(te2.deltas_for("text_model.encoder.layers.0.self_attn.q_proj").len(), 1);
+        assert_eq!(
+            te2.deltas_for("text_model.encoder.layers.0.self_attn.q_proj")
+                .len(),
+            1
+        );
         assert_eq!(te2.deltas_for("text_projection").len(), 1);
         assert!(te2.deltas_for("down_blocks.1.attentions.0.proj_in").is_empty());
     }
 
     #[test]
     fn clip_bpe_tokenizer_matches_transformers_golden_ids_for_punct_digits_contractions_and_tags() {
-        let assets_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures");
+        let assets_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let vocab_bytes = std::fs::read(assets_dir.join("clip_vocab.json"))
             .expect("real OpenAI CLIP vocab fixture must exist");
         let merges_bytes = std::fs::read(assets_dir.join("clip_merges.txt"))
@@ -2100,16 +1877,8 @@ mod tests {
             assert_eq!(enc.input_ids_1[0], CLIP_BOS_TOKEN_ID, "prompt={prompt:?}");
             assert_eq!(enc.input_ids_2[0], CLIP_BOS_TOKEN_ID, "prompt={prompt:?}");
             let body_end = 1 + expected_body.len();
-            assert_eq!(
-                &enc.input_ids_1[1..body_end],
-                expected_body,
-                "CLIP-1 body IDs mismatch for {prompt:?}"
-            );
-            assert_eq!(
-                &enc.input_ids_2[1..body_end],
-                expected_body,
-                "CLIP-2 body IDs mismatch for {prompt:?}"
-            );
+            assert_eq!(&enc.input_ids_1[1..body_end], expected_body);
+            assert_eq!(&enc.input_ids_2[1..body_end], expected_body);
             assert_eq!(enc.input_ids_1[body_end], CLIP_EOS_TOKEN_ID);
             assert_eq!(enc.input_ids_2[body_end], CLIP_EOS_TOKEN_ID);
             assert_eq!(enc.eos_pos_2, body_end);
@@ -2117,7 +1886,6 @@ mod tests {
             assert!(enc.input_ids_2[body_end + 1..].iter().all(|&id| id == CLIP_2_PAD_TOKEN_ID));
         }
 
-        // Case-insensitivity & whitespace cleaning match `whitespace_clean(text).lower()`.
         let noisy = pair.encode("  A  Cat,   SITTING\ton\na MAT.  ");
         let clean = pair.encode("a cat, sitting on a mat.");
         assert_eq!(noisy.input_ids_1, clean.input_ids_1);

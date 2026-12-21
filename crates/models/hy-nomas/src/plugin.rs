@@ -1,10 +1,8 @@
-//! Strassen v1 [`ModelPlugin`] and warm [`ModelSession`] for **`Hy-Nomas`** (`_/hy-nomas`,
-//! `cr-407` Wave 2B).
+//! Thin [`ModelPlugin`] and warm [`ModelSession`] adapter for **`Hy-Nomas`** (`_/hy-nomas`),
+//! delegating all planning, residency, graph capture, and execution directly to [`HyNomasPipeline`]
+//! (`strassen::author::Net` + `CudaExecBackend` + `OomStepDownRunner`).
 //!
-//! Single-source-of-truth schema flattened directly from [`cozy_model_catalog::models::hy_nomas`],
-//! compiled under `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`, and
-//! `#![deny(clippy::rest_pat_in_fully_bound_structs)]` so every advertised field is guaranteed to
-//! be consumed.
+//! Zero `#[cfg(feature = "cuda")]`, zero manual VRAM/graph/reclaim/quant-lane plumbing.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -13,7 +11,7 @@
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cozy_model_catalog::models::hy_nomas::{
     GenerateInput, GenerateInputFields, SPEC as HY_NOMAS_SPEC,
@@ -22,21 +20,21 @@ use cozy_plugin_spec::{
     MediaKind, ModelInputs, ModelOutput, ModelSpec, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
-#[cfg(feature = "cuda")]
-use strassen::adapter::QuantPolicy;
-use strassen::engine::Engine;
-use strassen::graph_cache::{ExecutionRegime, GraphKey, RefSegmentMeta};
-#[cfg(feature = "cuda")]
-use strassen_model::open_component_loader;
-use strassen::yield_gate::StepYieldGate;
+use strassen::DType;
 use strassen::DenoiseGeometry;
+use strassen::QuantLane;
+use strassen::adapter::{
+    AttentionBackend, AttentionTable, LoraSet, ModelWorkload, QuantPreference,
+};
+use strassen::engine::Engine;
+use strassen::exec::HardwareBudget;
+use strassen::yield_gate::StepYieldGate;
 use strassen_model::NormalizedModelPlugin;
 use strassen_model::{
     ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation, Result, RunCtx,
-    RunProgressSink, TextEncodeRequest, WeightSlots,
+    RunProgressSink, TextEncodeRequest, VRAM_BUDGET_BYTES_RESOURCE_KEY,
+    VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
 };
-#[cfg(feature = "cuda")]
 use tensorfs::store::Checkpoint;
 
 use crate::camera::{CameraExtrinsics, CameraPreset, CameraTrajectory, WasdCameraInput};
@@ -47,8 +45,8 @@ use crate::config::{
     HY_NOMAS_TEMPORAL_COMPRESSION, HyNomasConfig, hy_nomas_format_qwen_prompt,
     resolve_hy_nomas_canvas,
 };
-use crate::dcae_v::{DcaeV, DcaeVConfig};
-use crate::dit::HyNomasDiT;
+use crate::dcae_v::{DcaeV, DcaeVConfig, DcaeVEncoder};
+use crate::dit::{HyNomasDiT, default_hw_budget};
 use crate::kv_cache::KvStorageDtype;
 use crate::pipeline::{
     HyNomasCallback, HyNomasConditioning, HyNomasParityTaps, HyNomasPipeline, HyNomasSession,
@@ -56,11 +54,69 @@ use crate::pipeline::{
 };
 use crate::pixelumm::{PixelUmmConfig, PixelUmmDecoder};
 
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Maximum number of concurrent warm Hy-Nomas interactive sessions retained per runner
-/// (LRU eviction prevents unbounded VRAM growth across distinct `session_id`s).
+/// Maximum number of concurrent warm Hy-Nomas interactive sessions retained per runner.
 pub const HY_NOMAS_MAX_WARM_SESSIONS: usize = 8;
+
+// ============================================================================
+// Request Policy Enforcement (#5355 — Never Silently Ignore Unsupported Settings)
+// ============================================================================
+
+/// Refuse request attention, profile, and quantization settings that Hy-Nomas on
+/// `strassen::author` cannot honor because it executes exact dense 16-bit attention over dense
+/// BF16/F32 weights.
+pub(crate) fn require_exact_dense_policies(ctx: &RunCtx<'_>, model: &str) -> Result<()> {
+    let refuse = |setting: &str, detail: String| {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+            "{model}: {setting} {detail}; this model runs exact dense 16-bit attention over dense BF16 weights only"
+        ))))
+    };
+    if let Some(backend) = ctx
+        .attention_backend()
+        .filter(|&b| b != AttentionBackend::Auto)
+    {
+        return refuse(
+            "attention_backend",
+            format!("{backend:?} cannot be selected"),
+        );
+    }
+    let (profile, arch) = (ctx.profile(), ctx.engine().arch());
+    let attn = AttentionTable::policy_for_lane(
+        ModelWorkload::ImageDit,
+        profile,
+        arch,
+        QuantLane::Bf16,
+    );
+    if attn.backend.is_lossy() || attn.dense_step_backend.is_lossy() {
+        return refuse(
+            "profile",
+            format!(
+                "{profile:?} selects {:?} attention on {arch:?}",
+                attn.backend
+            ),
+        );
+    }
+    let quant = ctx.quant_policy();
+    if !matches!(
+        quant.preference,
+        QuantPreference::Auto | QuantPreference::ForceBf16
+    ) {
+        return refuse(
+            "quant_policy",
+            format!("{:?} is not available", quant.preference),
+        );
+    }
+    if let Some((key, lane)) = quant
+        .layer_overrides
+        .iter()
+        .find(|(_, lane)| **lane != QuantLane::Bf16)
+    {
+        return refuse(
+            "quant_policy",
+            format!("override {key:?} -> {lane:?} is not available"),
+        );
+    }
+    Ok(())
+}
 
 // ============================================================================
 // Normalized Internal Request & Qwen2.5-VL Text Encode Builder
@@ -196,7 +252,6 @@ fn consume_generate_inputs(
         } else {
             u64::from(default_h)
         };
-        // Safe u64 clamp + snap via shared SizeRule (no `u64 as u32` truncation, cr-366).
         let rule = strassen_media::fit::SizeRule::new(
             HY_NOMAS_SPATIAL_COMPRESSION,
             64,
@@ -333,60 +388,6 @@ fn build_prepared_invocation(
     }
 }
 
-/// Build the structural [`GraphKey`] (`cr-416`) identifying a Hy-Nomas step geometry
-/// (latent `[T, H, W]`, text length, history KV length, camera active flag, LoRA epoch, and
-/// attention policy).
-#[allow(clippy::too_many_arguments)]
-pub fn build_hy_nomas_graph_key(
-    instance_id: u64,
-    t_lat: usize,
-    h_lat: usize,
-    w_lat: usize,
-    txt_tokens: usize,
-    kv_history_tokens: usize,
-    has_camera: bool,
-    kv_storage: KvStorageDtype,
-    lora_epoch: u64,
-    attn_policy_hash: u64,
-) -> GraphKey {
-    let tag = match (has_camera, kv_storage) {
-        (true, KvStorageDtype::Int8) => "cam_kv_int8",
-        (true, KvStorageDtype::Float) => "cam_kv_float",
-        (false, KvStorageDtype::Int8) => "nocam_kv_int8",
-        (false, KvStorageDtype::Float) => "nocam_kv_float",
-    };
-    let img_tokens = t_lat.saturating_mul(h_lat).saturating_mul(w_lat);
-    let segs = vec![
-        RefSegmentMeta {
-            role_tag: 1,
-            token_len: img_tokens,
-            start_offset: 0,
-        },
-        RefSegmentMeta {
-            role_tag: 2,
-            token_len: txt_tokens,
-            start_offset: img_tokens,
-        },
-        RefSegmentMeta {
-            role_tag: 3,
-            token_len: kv_history_tokens,
-            start_offset: img_tokens + txt_tokens,
-        },
-        RefSegmentMeta {
-            role_tag: 0x484E_0000 | (((t_lat as u32) & 0xff) << 8) | ((h_lat as u32) & 0xff),
-            token_len: w_lat,
-            start_offset: 0,
-        },
-    ];
-    let regime = ExecutionRegime::new(tag).with_segments(segs);
-    GraphKey::builder(0, 0)
-        .model_instance_id(instance_id)
-        .regime(&regime)
-        .lora_epoch(lora_epoch)
-        .attention_policy_hash(attn_policy_hash)
-        .build()
-}
-
 // ============================================================================
 // Bounded LRU Multi-Turn Session Pool & Warm ModelSession
 // ============================================================================
@@ -460,9 +461,7 @@ impl<V> BoundedSessionPool<V> {
 pub struct HyNomasPluginSession {
     pub sessions: BoundedSessionPool<HyNomasSession>,
     pub pipeline: HyNomasPipeline,
-    pub dit_lane: strassen::QuantLane,
-    pub lora_epoch: u64,
-    pub instance_id: u64,
+    pub hw_budget: HardwareBudget,
     pub engine: Arc<Engine>,
 }
 
@@ -470,49 +469,31 @@ impl HyNomasPluginSession {
     pub fn new(
         engine: Arc<Engine>,
         pipeline: HyNomasPipeline,
-        dit_lane: strassen::QuantLane,
+        hw_budget: HardwareBudget,
     ) -> Self {
         Self {
             sessions: BoundedSessionPool::new(HY_NOMAS_MAX_WARM_SESSIONS),
             pipeline,
-            dit_lane,
-            lora_epoch: 0,
-            instance_id: NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
+            hw_budget,
             engine,
         }
     }
 
     /// Lazily switch the active video decoder (`PixelUmm` <-> `DcAeV`) on a warm session without
     /// reloading the 8.5B DiT.
-    #[cfg(feature = "cuda")]
     fn ensure_decoder(&mut self, requested: DecoderKind, weights: &WeightSlots) -> Result<()> {
         if self.pipeline.decoder.kind() == requested {
             return Ok(());
         }
-        let quant_policy = weights
-            .resource::<QuantPolicy>("quant_policy")
-            .map(|q| (*q).clone())
-            .unwrap_or_else(QuantPolicy::auto);
-        let (video_decoder, dcae_encoder) = load_cuda_codec(
+        let (video_decoder, dcae_encoder) = load_codec(
             Arc::clone(&self.engine),
             requested,
             weights,
-            &quant_policy,
+            self.hw_budget.clone(),
         )?;
         self.pipeline.set_decoder(video_decoder);
         if dcae_encoder.is_some() {
             self.pipeline.set_dcae_encoder(dcae_encoder);
-        }
-        Ok(())
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    fn ensure_decoder(&mut self, requested: DecoderKind, _weights: &WeightSlots) -> Result<()> {
-        if self.pipeline.decoder.kind() != requested {
-            return Err(ModelError::Execution(format!(
-                "Hy-Nomas switching to decoder `{}` requires CUDA checkpoint loading",
-                requested.as_str()
-            )));
         }
         Ok(())
     }
@@ -526,7 +507,6 @@ impl ModelSession for HyNomasPluginSession {
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
         let opt = (!loras.is_empty()).then_some(loras);
         self.pipeline.set_loras(opt);
-        self.lora_epoch = self.lora_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -535,7 +515,6 @@ impl ModelSession for HyNomasPluginSession {
             session.kv_cache.release_gpu_active();
         }
         self.pipeline.release_gpu_ephemera();
-        self.engine.release_ephemeral_buffers();
     }
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
@@ -544,7 +523,7 @@ impl ModelSession for HyNomasPluginSession {
 }
 
 // ============================================================================
-// HyNomasPlugin (`ModelPlugin` on Strassen v1)
+// HyNomasPlugin (`ModelPlugin` on `strassen::author`)
 // ============================================================================
 
 struct PluginCallback<'a> {
@@ -572,7 +551,7 @@ impl HyNomasCallback for PluginCallback<'_> {
     }
 }
 
-/// Strassen v1 [`ModelPlugin`] implementation for `_/hy-nomas`.
+/// [`ModelPlugin`] implementation for `_/hy-nomas` on `strassen::author`.
 #[derive(Debug, Clone, Default)]
 pub struct HyNomasPlugin;
 
@@ -589,37 +568,18 @@ impl HyNomasPlugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        require_exact_dense_policies(ctx, "hy-nomas")?;
         ctx.ensure_session::<HyNomasPluginSession>(self)?;
 
-        // Resolve decoder, LoRAs, attention policy, and session state.
         let weights = ctx.weights().clone();
         let engine = Arc::clone(ctx.engine());
-        let quant_policy = ctx.quant_policy().clone();
-        let profile = ctx.profile();
-        let attn_backend = ctx.attention_backend();
         let ctx_loras = Arc::clone(ctx.loras());
 
-        let (text_embed_dim, mut session, lora_epoch, instance_id, attn_policy_hash) = {
+        let (text_embed_dim, mut session) = {
             let sess = ctx.session_as_mut::<HyNomasPluginSession>()?;
             sess.ensure_decoder(req.decoder, &weights)?;
             sess.pipeline.kv_storage = req.kv_storage;
-
-            let resolved_lane = quant_policy.resolve_lane("", sess.dit_lane, engine.arch());
-            let mut attn_policy = AttentionPolicy::from_table_for_lane(
-                ModelWorkload::ImageDit,
-                profile,
-                engine.arch(),
-                resolved_lane,
-            );
-            if let Some(backend) = attn_backend {
-                attn_policy = attn_policy.with_validated_backend(backend, engine.arch())?;
-            }
-            let attn_hash = hash_attention_policy(&attn_policy);
-            sess.pipeline.set_attention_policy(attn_policy);
-
-            if !ctx_loras.is_empty() {
-                sess.pipeline.set_loras(Some(ctx_loras));
-            }
+            sess.pipeline.set_loras((!ctx_loras.is_empty()).then_some(ctx_loras));
 
             if req.reset_session {
                 sess.sessions.remove(&req.session_id);
@@ -631,17 +591,10 @@ impl HyNomasPlugin {
             if req.rollback_turn {
                 let _ = sess.pipeline.rollback_last_turn(&mut session)?;
             }
-            (
-                sess.pipeline.dit.config.text_embed_dim,
-                session,
-                sess.lora_epoch,
-                sess.instance_id,
-                attn_hash,
-            )
+            (sess.pipeline.dit.config.text_embed_dim, session)
         };
 
         let turn_idx = session.committed_turns();
-        let kv_hist_tokens = session.kv_cache.global_frame_counter();
 
         // 1. Extract real `Qwen2.5-VL-7B` hidden states via `ctx.text_encoder()`.
         let text_out = ctx
@@ -664,19 +617,6 @@ impl HyNomasPlugin {
             ctx.tap_f32("text.hidden", None, vec![seq_len, text_embed_dim], &hs_f32);
         }
         let cond = HyNomasConditioning::new(hs_f32, seq_len, text_embed_dim)?;
-
-        let _step_graph_key = build_hy_nomas_graph_key(
-            instance_id,
-            (req.num_frames / HY_NOMAS_TEMPORAL_COMPRESSION).max(1) as usize,
-            (req.width / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as usize,
-            (req.height / HY_NOMAS_SPATIAL_COMPRESSION).max(1) as usize,
-            seq_len,
-            kv_hist_tokens,
-            req.camera.is_active(),
-            req.kv_storage,
-            lora_epoch,
-            attn_policy_hash,
-        );
 
         // 2. Optional Turn-0 I2V `first_frame` reference seeding via `DC-AE-V` encoder.
         let mut effective_w = req.width;
@@ -752,6 +692,7 @@ impl HyNomasPlugin {
         let peak_vram_bytes = engine.mem_info().map_or(0, |(used, _)| used);
         let res = match turn_res {
             Ok(r) => r,
+            Err(strassen::Error::Cancelled) => return Err(ModelError::Cancelled),
             Err(_) if cancel_flag.load(Ordering::Acquire) => return Err(ModelError::Cancelled),
             Err(err) => return Err(ModelError::Strassen(err)),
         };
@@ -770,7 +711,7 @@ impl HyNomasPlugin {
             }
         }
 
-        // 4. Mux RGB8 frames to H.264 MP4 inside host scratch dir (or temp file with cleanup).
+        // 4. Mux RGB8 frames to H.264 MP4 inside host scratch dir.
         let scratch = strassen_model::WorkDirGuard::new(ctx.scratch_dir())?;
         let mp4_path = scratch.path().join("hy_nomas_out.mp4");
         encode_rgb_frames_to_mp4(
@@ -841,74 +782,53 @@ impl ModelPlugin for HyNomasPlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
+        let usable_hint = weights
+            .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let cap_hint = weights
+            .resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY)
+            .map(|v| *v);
+        let hw_budget = default_hw_budget(&engine, usable_hint, cap_hint);
+
         if let Some(dit_ckpt) = weights
             .checkpoint("transformer")
             .or_else(|| weights.checkpoint("model"))
         {
-            #[cfg(feature = "cuda")]
-            {
-                let quant_policy = weights
-                    .resource::<QuantPolicy>("quant_policy")
-                    .map(|q| (*q).clone())
-                    .unwrap_or_else(QuantPolicy::auto);
-                // Fail fast on missing required video codec BEFORE allocating 8.5B DiT GPU VRAM.
-                let initial_decoder = if find_pixelumm_source(weights).is_some() {
-                    DecoderKind::PixelUmm
-                } else if find_dcae_v_source(weights).is_some() {
-                    DecoderKind::DcAeV
-                } else {
-                    return Err(ModelError::Weights(
-                        "Hy-Nomas requires a `decoder` (PixelUMM) or `vae` (DC-AE-V) component"
-                            .into(),
-                    ));
-                };
-
-                let dit_comp_name = if dit_ckpt.header().component("transformer").is_some() {
-                    "transformer"
-                } else {
-                    "model"
-                };
-                let dit_comp = dit_ckpt
-                    .component(dit_comp_name)
-                    .map_err(|e| ModelError::Weights(e.to_string()))?;
-                let mut dit_cfg = HyNomasConfig::from_component(dit_comp)?;
-                dit_cfg.decoder_kind = initial_decoder;
-
-                let dit_loader = open_component_loader(
-                    &engine,
-                    dit_ckpt,
-                    dit_comp_name,
-                    quant_policy.clone(),
-                )?
-                .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-                let dit = HyNomasDiT::load(&dit_cfg, &dit_loader)?;
-                let dit_lane = dit_loader.dominant_lane();
-
-                let (video_decoder, dcae_encoder) = load_cuda_codec(
-                    Arc::clone(&engine),
-                    initial_decoder,
-                    weights,
-                    &quant_policy,
-                )?;
-                let pipeline = HyNomasPipeline::new(
-                    Arc::clone(&engine),
-                    dit,
-                    video_decoder,
-                    dcae_encoder,
-                )
-                .with_quant_policy(quant_policy);
-                return Ok(Box::new(HyNomasPluginSession::new(
-                    engine, pipeline, dit_lane,
-                )));
-            }
-            #[cfg(not(feature = "cuda"))]
-            {
-                let _ = dit_ckpt;
-                return Err(ModelError::Execution(
-                    "Hy-Nomas live checkpoint loading requires a CUDA build (`--features cuda`)"
-                        .into(),
+            let initial_decoder = if find_pixelumm_source(weights).is_some() {
+                DecoderKind::PixelUmm
+            } else if find_dcae_v_source(weights).is_some() {
+                DecoderKind::DcAeV
+            } else {
+                return Err(ModelError::Weights(
+                    "Hy-Nomas requires a `decoder` (PixelUMM) or `vae` (DC-AE-V) component".into(),
                 ));
-            }
+            };
+
+            let dit_comp_name = if dit_ckpt.header().component("transformer").is_some() {
+                "transformer"
+            } else {
+                "model"
+            };
+            let mut dit = HyNomasDiT::from_checkpoint(
+                Arc::clone(&engine),
+                Arc::clone(dit_ckpt),
+                dit_comp_name,
+                hw_budget.clone(),
+            )?;
+            dit.config.decoder_kind = initial_decoder;
+
+            let (video_decoder, dcae_encoder) = load_codec(
+                Arc::clone(&engine),
+                initial_decoder,
+                weights,
+                hw_budget.clone(),
+            )?;
+            let pipeline =
+                HyNomasPipeline::new(Arc::clone(&engine), dit, video_decoder, dcae_encoder)
+                    .with_hw_budget(hw_budget.clone());
+            return Ok(Box::new(HyNomasPluginSession::new(
+                engine, pipeline, hw_budget,
+            )));
         }
 
         if let Some(dit_loader) = weights.loader("transformer") {
@@ -916,46 +836,39 @@ impl ModelPlugin for HyNomasPlugin {
                 .resource::<HyNomasConfig>("transformer_config")
                 .map(|c| (*c).clone())
                 .unwrap_or_else(HyNomasConfig::tiny_test);
-            let dit = HyNomasDiT::load(&dit_cfg, dit_loader)?;
-            let dit_lane = dit_loader.dominant_lane();
-            let (video_decoder, dcae_encoder) = if let Some(px_loader) = weights.loader("decoder") {
-                let px_cfg = weights
-                    .resource::<PixelUmmConfig>("decoder_config")
-                    .map(|c| (*c).clone())
-                    .unwrap_or_else(PixelUmmConfig::tiny_test);
-                let px = PixelUmmDecoder::load(&px_cfg, px_loader)?;
-                let enc = if let Some(vae_loader) = weights.loader("vae") {
-                    let vae_cfg = weights
-                        .resource::<DcaeVConfig>("vae_config")
-                        .map(|c| (*c).clone())
-                        .unwrap_or_else(DcaeVConfig::tiny_test);
-                    DcaeV::load_encoder_only(&vae_cfg, vae_loader)?.encoder
-                } else {
-                    None
-                };
-                (HyNomasVideoDecoder::PixelUmm(px), enc)
-            } else if let Some(vae_loader) = weights.loader("vae") {
-                let vae_cfg = weights
-                    .resource::<DcaeVConfig>("vae_config")
-                    .map(|c| (*c).clone())
-                    .unwrap_or_else(DcaeVConfig::tiny_test);
-                let vae = DcaeV::load_full(&vae_cfg, vae_loader)?;
-                (
-                    HyNomasVideoDecoder::DcAeV(vae.decoder.ok_or_else(|| {
-                        ModelError::Weights("DcaeV decoder missing".into())
-                    })?),
-                    vae.encoder,
-                )
+            let compute_dtype = if engine.is_cuda() {
+                DType::Bf16
+            } else {
+                DType::F32
+            };
+            let dit = HyNomasDiT::synthetic(
+                Arc::clone(&engine),
+                dit_cfg,
+                dit_loader.synthetic_seed().unwrap_or(42),
+                compute_dtype,
+                hw_budget.clone(),
+            )?;
+            let initial_decoder = if weights.loader("decoder").is_some() {
+                DecoderKind::PixelUmm
+            } else if weights.loader("vae").is_some() {
+                DecoderKind::DcAeV
             } else {
                 return Err(ModelError::Weights(
                     "Hy-Nomas requires a `decoder` (PixelUMM) or `vae` (DC-AE-V) loader slot"
                         .into(),
                 ));
             };
+            let (video_decoder, dcae_encoder) = load_codec(
+                Arc::clone(&engine),
+                initial_decoder,
+                weights,
+                hw_budget.clone(),
+            )?;
             let pipeline =
-                HyNomasPipeline::new(Arc::clone(&engine), dit, video_decoder, dcae_encoder);
+                HyNomasPipeline::new(Arc::clone(&engine), dit, video_decoder, dcae_encoder)
+                    .with_hw_budget(hw_budget.clone());
             return Ok(Box::new(HyNomasPluginSession::new(
-                engine, pipeline, dit_lane,
+                engine, pipeline, hw_budget,
             )));
         }
 
@@ -978,8 +891,6 @@ impl ModelPlugin for HyNomasPlugin {
         }
         let mut normalized = self.normalize_request("generate", payload)?;
 
-        // Normalize Calcifer structured prompt objects (`{"text": "..."}`) to plain string
-        // before strict typed `ModelInputs` deserialization.
         let (explicit_width, explicit_height, explicit_duration) =
             if let Some(obj) = normalized.as_object_mut() {
                 if let Some(Value::Object(map)) = obj.get("prompt") {
@@ -1041,8 +952,6 @@ impl ModelPlugin for HyNomasPlugin {
 
         if let Some(ref mut ff) = req.first_frame {
             ff.resolve("first_frame", MediaKind::Image, staged)?;
-            // cr-357: inherit portrait/landscape canvas aspect from `first_frame` when neither
-            // `aspect_ratio` nor explicit `width`/`height` was provided.
             if !req.explicit_dimensions
                 && let Some(path) = ff.resolved().and_then(|r| r.path())
                 && let Some(hdr) = strassen_media::image::probe_file(path)
@@ -1080,10 +989,9 @@ impl ModelPlugin for HyNomasPlugin {
 }
 
 // ============================================================================
-// Internal Helpers
+// Unified Checkpoint & Synthetic Codec Loading (CPU & CUDA Identical)
 // ============================================================================
 
-#[cfg(feature = "cuda")]
 fn has_pixelumm_component(ck: &Checkpoint) -> bool {
     ck.header().component("decoder").is_some()
         || ck.header().components().iter().any(|c| {
@@ -1093,17 +1001,15 @@ fn has_pixelumm_component(ck: &Checkpoint) -> bool {
         })
 }
 
-#[cfg(feature = "cuda")]
 fn has_dcae_v_component(ck: &Checkpoint) -> bool {
     ck.header().component("vae").is_some()
         || ck.header().components().iter().any(|c| {
             c.tensors
                 .iter()
-                .any(|t| t.key == "decoder.project_out.conv.conv.weight")
+                .any(|t| t.key == "decoder.project_out.op_list.2.conv.conv.weight")
         })
 }
 
-#[cfg(feature = "cuda")]
 fn resolve_comp_name(ck: &Checkpoint, preferred: &[&str]) -> Option<String> {
     preferred
         .iter()
@@ -1112,7 +1018,6 @@ fn resolve_comp_name(ck: &Checkpoint, preferred: &[&str]) -> Option<String> {
         .or_else(|| ck.header().components().first().map(|c| c.name.clone()))
 }
 
-#[cfg(feature = "cuda")]
 fn find_pixelumm_source(weights: &WeightSlots) -> Option<(Arc<Checkpoint>, String)> {
     let ck = weights
         .checkpoint("decoder")
@@ -1137,7 +1042,6 @@ fn find_pixelumm_source(weights: &WeightSlots) -> Option<(Arc<Checkpoint>, Strin
     Some((Arc::clone(ck), comp))
 }
 
-#[cfg(feature = "cuda")]
 fn find_dcae_v_source(weights: &WeightSlots) -> Option<(Arc<Checkpoint>, String)> {
     let ck = weights
         .checkpoint("vae")
@@ -1157,69 +1061,122 @@ fn find_dcae_v_source(weights: &WeightSlots) -> Option<(Arc<Checkpoint>, String)
     Some((Arc::clone(ck), comp))
 }
 
-#[cfg(feature = "cuda")]
-fn load_cuda_codec(
+fn load_codec(
     engine: Arc<Engine>,
     requested: DecoderKind,
     weights: &WeightSlots,
-    quant_policy: &QuantPolicy,
-) -> Result<(HyNomasVideoDecoder, Option<crate::dcae_v::DcaeVEncoder>)> {
+    hw_budget: HardwareBudget,
+) -> Result<(HyNomasVideoDecoder, Option<DcaeVEncoder>)> {
+    let compute_dtype = if engine.is_cuda() {
+        DType::Bf16
+    } else {
+        DType::F32
+    };
     match requested {
         DecoderKind::DcAeV => {
-            let (src, vae_comp) = find_dcae_v_source(weights).ok_or_else(|| {
-                ModelError::Weights(
-                    "Hy-Nomas `dcae_v` decoder requires a `vae` component".into(),
-                )
-            })?;
-            let loader = open_component_loader(
-                &engine,
-                &src,
-                &vae_comp,
-                QuantPolicy::force_bf16(),
-            )?;
-            let vae = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &loader)?;
-            Ok((
-                HyNomasVideoDecoder::DcAeV(vae.decoder.ok_or_else(|| {
-                    ModelError::Weights("Hy-Nomas DC-AE-V checkpoint missing decoder".into())
-                })?),
-                vae.encoder,
+            if let Some((src, vae_comp)) = find_dcae_v_source(weights) {
+                let vae = DcaeV::from_checkpoint_full(
+                    engine,
+                    DcaeVConfig::f32t4c32(),
+                    src,
+                    &vae_comp,
+                    hw_budget,
+                )?;
+                return Ok((
+                    HyNomasVideoDecoder::DcAeV(vae.decoder.ok_or_else(|| {
+                        ModelError::Weights("Hy-Nomas DC-AE-V checkpoint missing decoder".into())
+                    })?),
+                    vae.encoder,
+                ));
+            }
+            if let Some(vae_loader) = weights.loader("vae") {
+                let vae_cfg = weights
+                    .resource::<DcaeVConfig>("vae_config")
+                    .map(|c| (*c).clone())
+                    .unwrap_or_else(DcaeVConfig::tiny_test);
+                let vae = DcaeV::synthetic_full(
+                    engine,
+                    vae_cfg,
+                    vae_loader.synthetic_seed().unwrap_or(101),
+                    compute_dtype,
+                    hw_budget,
+                )?;
+                return Ok((
+                    HyNomasVideoDecoder::DcAeV(vae.decoder.ok_or_else(|| {
+                        ModelError::Weights("DcaeV decoder missing".into())
+                    })?),
+                    vae.encoder,
+                ));
+            }
+            Err(ModelError::Weights(
+                "Hy-Nomas `dcae_v` decoder requires a `vae` component or loader slot".into(),
             ))
         }
         DecoderKind::PixelUmm => {
-            let (px_src, px_comp) = find_pixelumm_source(weights).ok_or_else(|| {
-                ModelError::Weights(
-                    "Hy-Nomas default PixelUMM decoder requires a `decoder` component (pass `decoder: \"dcae_v\"` to decode with DC-AE-V)"
-                        .into(),
-                )
-            })?;
-            let px_loader = open_component_loader(
-                &engine,
-                &px_src,
-                &px_comp,
-                quant_policy.clone(),
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let px_dec = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_loader)?;
-            let enc = if let Some((vae_src, _)) = find_dcae_v_source(weights)
-                && vae_src.header().components().iter().any(|c| {
-                    c.tensors
-                        .iter()
-                        .any(|t| t.key == "encoder.project_in.conv.conv.weight")
-                })
-            {
-                let enc_comp = resolve_comp_name(&vae_src, &["vae", "model"])
-                    .unwrap_or_else(|| "vae".to_owned());
-                let enc_loader = open_component_loader(
-                    &engine,
-                    &vae_src,
-                    &enc_comp,
-                    QuantPolicy::force_bf16(),
+            if let Some((px_src, px_comp)) = find_pixelumm_source(weights) {
+                let px_dec = PixelUmmDecoder::from_checkpoint(
+                    Arc::clone(&engine),
+                    PixelUmmConfig::qwen3_8b(),
+                    px_src,
+                    &px_comp,
+                    hw_budget.clone(),
                 )?;
-                DcaeV::load_encoder_only(&DcaeVConfig::f32t4c32(), &enc_loader)?.encoder
-            } else {
-                None
-            };
-            Ok((HyNomasVideoDecoder::PixelUmm(px_dec), enc))
+                let enc = if let Some((vae_src, _)) = find_dcae_v_source(weights)
+                    && vae_src.header().components().iter().any(|c| {
+                        c.tensors
+                            .iter()
+                            .any(|t| t.key == "encoder.project_in.conv.conv.weight")
+                    })
+                {
+                    let enc_comp = resolve_comp_name(&vae_src, &["vae", "model"])
+                        .unwrap_or_else(|| "vae".to_owned());
+                    DcaeV::from_checkpoint_encoder_only(
+                        engine,
+                        DcaeVConfig::f32t4c32(),
+                        vae_src,
+                        &enc_comp,
+                        hw_budget,
+                    )?
+                    .encoder
+                } else {
+                    None
+                };
+                return Ok((HyNomasVideoDecoder::PixelUmm(px_dec), enc));
+            }
+            if let Some(px_loader) = weights.loader("decoder") {
+                let px_cfg = weights
+                    .resource::<PixelUmmConfig>("decoder_config")
+                    .map(|c| (*c).clone())
+                    .unwrap_or_else(PixelUmmConfig::tiny_test);
+                let px = PixelUmmDecoder::synthetic(
+                    Arc::clone(&engine),
+                    px_cfg,
+                    px_loader.synthetic_seed().unwrap_or(77),
+                    compute_dtype,
+                    hw_budget.clone(),
+                )?;
+                let enc = if let Some(vae_loader) = weights.loader("vae") {
+                    let vae_cfg = weights
+                        .resource::<DcaeVConfig>("vae_config")
+                        .map(|c| (*c).clone())
+                        .unwrap_or_else(DcaeVConfig::tiny_test);
+                    DcaeV::synthetic_full(
+                        engine,
+                        vae_cfg,
+                        vae_loader.synthetic_seed().unwrap_or(101),
+                        compute_dtype,
+                        hw_budget,
+                    )?
+                    .encoder
+                } else {
+                    None
+                };
+                return Ok((HyNomasVideoDecoder::PixelUmm(px), enc));
+            }
+            Err(ModelError::Weights(
+                "Hy-Nomas default PixelUMM decoder requires a `decoder` component (pass `decoder: \"dcae_v\"` to decode with DC-AE-V)"
+                    .into(),
+            ))
         }
     }
 }
@@ -1231,22 +1188,12 @@ fn decode_staged_image_rgb(media: &StagedMedia) -> Result<(u32, u32, Vec<u8>)> {
     })
 }
 
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use strassen_model::TapRecorder;
+    use strassen::SmArch;
+    use strassen::adapter::{InferenceProfile, QuantPolicy};
+    use strassen_model::{LocalRunHarness, TapRecorder};
 
     #[test]
     fn model_spec_and_inputs_field_parity() {
@@ -1311,7 +1258,6 @@ mod tests {
         let plugin = HyNomasPlugin::new();
         let meta = PrepareMeta::default();
 
-        // cr-357: portrait first_frame inherits 9:16 canvas on resolve_staged_prepared.
         let dir = tempfile::tempdir().unwrap();
         let portrait_png = dir.path().join("portrait_1080x1920.png");
         let rgb = vec![200u8; 1080 * 1920 * 3];
@@ -1337,7 +1283,6 @@ mod tests {
         assert_eq!(req.width % HY_NOMAS_SPATIAL_COMPRESSION, 0);
         assert_eq!(req.height % HY_NOMAS_SPATIAL_COMPRESSION, 0);
 
-        // cr-366: huge width clamps safely to 4096 without u32 wraparound.
         let huge = (1u64 << 32) + 128;
         let prep_huge = plugin
             .prepare(
@@ -1374,21 +1319,7 @@ mod tests {
     }
 
     #[test]
-    fn graph_key_and_tap_recorder_and_lru_pool() {
-        let k0 = build_hy_nomas_graph_key(1, 30, 22, 40, 128, 0, false, KvStorageDtype::Float, 0, 1);
-        let k_same =
-            build_hy_nomas_graph_key(1, 30, 22, 40, 128, 0, false, KvStorageDtype::Float, 0, 1);
-        let k_hist =
-            build_hy_nomas_graph_key(1, 30, 22, 40, 128, 400, false, KvStorageDtype::Float, 0, 1);
-        let k_cam =
-            build_hy_nomas_graph_key(1, 30, 22, 40, 128, 0, true, KvStorageDtype::Float, 0, 1);
-        let k_lora =
-            build_hy_nomas_graph_key(1, 30, 22, 40, 128, 0, false, KvStorageDtype::Float, 1, 1);
-        assert_eq!(k0, k_same);
-        assert_ne!(k0, k_hist);
-        assert_ne!(k0, k_cam);
-        assert_ne!(k0, k_lora);
-
+    fn tap_recorder_and_lru_pool() {
         let mut pool = BoundedSessionPool::new(2);
         assert!(pool.insert("s1".into(), 1u32).is_none());
         assert!(pool.insert("s2".into(), 2u32).is_none());
@@ -1399,5 +1330,77 @@ mod tests {
         let mut rec = TapRecorder::enabled();
         rec.record_f32("v.step0", Some(0), vec![1, 4, 2, 2, 2], &[0.25_f32; 32]);
         assert!(rec.samples().iter().any(|s| s.name == "v.step0"));
+    }
+
+    #[test]
+    fn exact_dense_policy_refuses_lossy_profile_pinned_backend_and_forced_quant() {
+        let plugin = HyNomasPlugin::new();
+        let meta = PrepareMeta::default();
+
+        // Fast profile on Sm89 selects lossy Int8Mma -> refused BEFORE session/text-encoder!
+        let mut h_fast = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_fast.profile = InferenceProfile::Fast;
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "test"}), &meta)
+            .unwrap();
+        let mut ctx = h_fast.ctx().unwrap();
+        let err = plugin.run_prepared(&mut ctx, prep).unwrap_err();
+        assert!(
+            matches!(err, ModelError::Strassen(strassen::Error::Unsupported(_))),
+            "expected Unsupported for Fast profile on Sm89, got {err:?}"
+        );
+
+        // Explicit AttentionBackend::Int8Mma -> refused loudly.
+        let mut h_attn = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_attn.attention_backend = Some(AttentionBackend::Int8Mma);
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "test"}), &meta)
+            .unwrap();
+        let mut ctx = h_attn.ctx().unwrap();
+        let err = plugin.run_prepared(&mut ctx, prep).unwrap_err();
+        assert!(matches!(
+            err,
+            ModelError::Strassen(strassen::Error::Unsupported(_))
+        ));
+
+        // Forced INT8 quant policy -> refused loudly.
+        let mut h_quant = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "test"}), &meta)
+            .unwrap();
+        let mut ctx = h_quant
+            .ctx()
+            .unwrap()
+            .with_policies(InferenceProfile::Quality, None, QuantPolicy::force_int8());
+        let err = plugin.run_prepared(&mut ctx, prep).unwrap_err();
+        assert!(matches!(
+            err,
+            ModelError::Strassen(strassen::Error::Unsupported(_))
+        ));
+
+        // Exact/Quality on Sm89 and Fast on Sm90 pass the policy check!
+        let mut h_ok = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        let ctx = h_ok
+            .ctx()
+            .unwrap()
+            .with_policies(InferenceProfile::Quality, None, QuantPolicy::force_bf16());
+        assert!(require_exact_dense_policies(&ctx, "hy-nomas").is_ok());
+
+        let mut h_sm90 = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm90));
+        h_sm90.profile = InferenceProfile::Fast;
+        let ctx = h_sm90.ctx().unwrap();
+        assert!(require_exact_dense_policies(&ctx, "hy-nomas").is_ok());
+
+        // Pre-cancelled RunCtx returns ModelError::Cancelled immediately.
+        let mut h_cancel = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_cancel.cancel.store(true, Ordering::Release);
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "test"}), &meta)
+            .unwrap();
+        let mut ctx = h_cancel.ctx().unwrap();
+        assert!(matches!(
+            plugin.run_prepared(&mut ctx, prep),
+            Err(ModelError::Cancelled)
+        ));
     }
 }

@@ -1,5 +1,6 @@
-//! Default **`PixelUMM`** 36-layer Qwen3-8B 1-step DMD2 pixel decoder
-//! (`DecoderKind::PixelUmm`, `#![forbid(unsafe_code)]`).
+//! Default **`PixelUMM`** 36-layer Qwen3-8B 1-step DMD2 pixel decoder (`DecoderKind::PixelUmm`)
+//! authored cleanly on `strassen::author::Net` + `strassen::exec::CudaExecBackend` +
+//! `OomStepDownRunner` (`#![forbid(unsafe_code)]`).
 //!
 //! # Upstream Provenance & Licensing
 //! Upstream `nv-tlabs/PixelUMM` decoder **code** is Apache 2.0, while fine-tuned PixelUMM
@@ -8,34 +9,46 @@
 //! to `PixelUMM` (`DecoderKind::PixelUmm`) and keeps Apache/MIT [`crate::dcae_v::DcaeVDecoder`]
 //! available as an explicit option (`DecoderKind::DcAeV`).
 //!
-//! ## Exact Architecture (`476` tensors canonical)
-//! - Tubelet patchify: `TUBELET = (4, 16, 16)`, `TUBE_DIM = 4 * 16 * 16 * 3 = 3072`.
-//!   Each DC-AE-V latent cell `(4, 32, 32)` maps to `1 × 2 × 2` tubelets (`cond_proj: 32 -> 4*D`).
-//! - Token fusion: `tokens = embed(patchify(x_t)) + cond_proj(latent)` (**no timestep input**;
-//!   noise level is inferred directly from `x_t`!).
+//! ## Exact Architecture (`476` tensors canonical, ZERO `Permute` / ZERO `row_bias`)
+//! - Tubelet patchify/unpatchify on host: `TUBELET = (4, 16, 16)`, `TUBE_DIM = 3072`.
+//! - `cond_proj` 2×2 spatial expansion via 2 `slice` + 1 `concat` (zero `Permute`).
 //! - 36 Qwen3-8B transformer layers (`hidden=4096, intermediate=12288 SwiGLU, 32Q/8KV GQA,
 //!   head_dim=128, RMSNorm eps=1e-6`):
-//!   - **Split FP32 QK-Norm:** `q_norm_t (64)` on `q[..., :64]` + `q_norm_hw (64)` on `q[..., 64:]`
-//!     (and `k_norm_t` / `k_norm_hw`), strictly computed in **FP32**.
+//!   - **Split FP32 QK-Norm:** `q_norm_t (64)` on `[:64]` + `q_norm_hw (64)` on `[64:]` (and
+//!     `k_norm_t`/`k_norm_hw`), weights promoted to `WeightEncoding::F32` so `rms_norm_f32` runs
+//!     strictly in FP32 on both CPU and CUDA.
 //!   - **SenseNova split-half 3D MRoPE:** sections `(64, 32, 32)` (`[T | H | W]`),
-//!     `rope_theta_t = 1_000_000.0`, `rope_theta_hw = 10_000.0`, split-half `_rotate_half` within
-//!     each section in FP32, then cast back to BF16/model dtype.
-//!   - **`3×3` sliding-tile spatial local attention (ZERO `row_bias` on CUDA!):**
-//!     `local_attention_tile_pixels = 128` (`tile = 8` tokens). When the spatial token plane
-//!     exceeds `3×3` tiles, each query tile `(th, tw)` gathers K/V exclusively from its clamped
-//!     `3×3` neighboring spatial tiles `[ch-1..=ch+1] × [cw-1..=cw+1]` across all `T` frames and
-//!     runs exact unmasked GQA `Attention::forward`!
-//! - Output head: `final_norm -> head.norm -> head.linear (D -> TUBE_DIM) -> unpatchify`.
-//! - DMD2 1-step (or multi-step) decode (`denoising_step_list = [0.999, 0.866, 0.634, 0.342]`)
-//!   with `temporal_window_latents = 10`, `temporal_overlap_latents = 5`, cosine overlap blend
-//!   `w(i) = 0.5 - 0.5 * cos(pi * i / (overlap + 1))`.
+//!     `rope_theta_t = 1_000_000.0`, `rope_theta_hw = 10_000.0`, computed strictly in FP32 and cast
+//!     back once.
+//!   - **`3×3` sliding-tile spatial local attention:** pure `reshape` + `slice` + `attention(Dense)`
+//!     + `concat` over `[B, nt, nh, nw, H*D]` (zero `row_bias`, zero `moe_gather_rows`).
+//! - DMD2 1-step (or multi-step) decode with `10`-latent / `5`-overlap cosine temporal windowing.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::nn::{self, Attention, AttnSpec, Linear, RMSNorm, RopeLayout, RopeTable};
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader, WeightTensor};
+use strassen::DType;
+use strassen::author::{
+    AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver, WeightSlot,
+    compile_plan_for, decode_f32_slice, encode_f32_slice,
+};
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, HardwareBudget,
+    OpGraph, OpKind, PlanLadder, TensorDesc, WeightByteSource, WeightEncoding,
+};
+use strassen::models::ExpectedTensor;
 use strassen::{Error, Result};
+use tensorfs::format::Body;
+use tensorfs::store::Checkpoint;
+
+use crate::dit::{
+    cozy_dtype_to_strassen, encoding_for_dtype, execute_plan_with_stepdown, repeat_axis,
+    synthetic_vals,
+};
 
 /// Canonical PixelUMM tubelet `(pT, pH, pW) = (4, 16, 16)`.
 pub const PIXELUMM_TUBELET: (usize, usize, usize) = (4, 16, 16);
@@ -111,7 +124,7 @@ impl PixelUmmConfig {
             rms_norm_eps: 1e-6,
             rope_theta_t: 1_000_000.0,
             rope_theta_hw: 10_000.0,
-            local_attention_tile_pixels: 4, // tile = 2 tokens so >= 4 tiles triggers 3x3 local attn
+            local_attention_tile_pixels: 4,
             denoising_step_list: PIXELUMM_DENOISING_STEPS.to_vec(),
             num_steps: 1,
             temporal_window_latents: 4,
@@ -256,83 +269,102 @@ impl PixelUmmTileLayout {
     }
 }
 
-/// Patchify RGB video `[B, 3, T, H, W]` into `[B, (T/pT)*(H/pH)*(W/pW), pT*pH*pW*3]`
-/// (token order `T, H, W`; tubelet values `(pt, ph, pw, 3)`, max rank <= 6).
-pub fn pixelumm_patchify(
-    ctx: &StepCtx,
-    video: &Tensor,
+/// Patchify RGB video `[B, 3, T, H, W]` FP32 into `[B, (T/pT)*(H/pH)*(W/pW), pT*pH*pW*3]`
+/// (token order `T, H, W`; tubelet values `(pt, ph, pw, 3)`).
+pub fn pixelumm_patchify_f32(
+    video: &[f32],
+    shape: [usize; 5],
     tubelet: (usize, usize, usize),
-) -> Result<Tensor> {
-    let (b, c, t, h, w) = (
-        video.dim(0)?,
-        video.dim(1)?,
-        video.dim(2)?,
-        video.dim(3)?,
-        video.dim(4)?,
-    );
+) -> Result<Vec<f32>> {
+    let [b, c, t, h, w] = shape;
     let (pt, ph, pw) = tubelet;
     if c != 3 || !t.is_multiple_of(pt) || !h.is_multiple_of(ph) || !w.is_multiple_of(pw) {
         return Err(Error::Config(format!(
-            "pixelumm_patchify expects [B, 3, T, H, W] divisible by {tubelet:?}, got {:?}",
-            video.shape()
+            "pixelumm_patchify_f32 expects [B, 3, T, H, W] divisible by {tubelet:?}, got {shape:?}"
         )));
     }
-    let nt = t / pt;
-    let nh = h / ph;
-    let nw = w / pw;
+    if video.len() != b * c * t * h * w {
+        return Err(Error::Config(format!(
+            "pixelumm_patchify_f32 len {} != expected {}",
+            video.len(),
+            b * c * t * h * w
+        )));
+    }
+    let (nt, nh, nw) = (t / pt, h / ph, w / pw);
     let tube_dim = pt * ph * pw * 3;
-    // Stage 1 (rank 6): [B, 3, nt, pt, H, W] -> [B, nt, H, W, pt, 3]
-    let s1 = video
-        .contiguous(ctx)?
-        .view([b, 3, nt, pt, h, w])?
-        .permute(&[0, 2, 4, 5, 3, 1])?
-        .contiguous(ctx)?;
-    // Stage 2 (rank 6): [B*nt, nh, ph, nw, pw, pt*3] -> [B*nt, nh, nw, ph, pw, pt*3]
-    let s2 = s1
-        .view([b * nt, nh, ph, nw, pw, pt * 3])?
-        .permute(&[0, 1, 3, 2, 4, 5])?
-        .contiguous(ctx)?;
-    // Stage 3 (rank 4): [B*nt*nh*nw, ph*pw, pt, 3] -> [B*nt*nh*nw, pt, ph*pw, 3]
-    s2.view([b * nt * nh * nw, ph * pw, pt, 3])?
-        .permute(&[0, 2, 1, 3])?
-        .contiguous(ctx)?
-        .view([b, nt * nh * nw, tube_dim])
+    let mut out = vec![0.0_f32; b * nt * nh * nw * tube_dim];
+    for bi in 0..b {
+        for ti in 0..nt {
+            for hi in 0..nh {
+                for wi in 0..nw {
+                    let tok_base = (((bi * nt + ti) * nh + hi) * nw + wi) * tube_dim;
+                    let mut k = 0usize;
+                    for dt in 0..pt {
+                        let gt = ti * pt + dt;
+                        for dh in 0..ph {
+                            let gh = hi * ph + dh;
+                            for dw in 0..pw {
+                                let gw = wi * pw + dw;
+                                for ci in 0..3 {
+                                    let src = ((((bi * 3 + ci) * t + gt) * h + gh) * w) + gw;
+                                    out[tok_base + k] = video[src];
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
-/// Unpatchify `[B, nt*nh*nw, pT*pH*pW*3]` back into RGB video `[B, 3, nt*pT, nh*pH, nw*pW]`
-/// (exact inverse of [`pixelumm_patchify`], max rank <= 6).
-pub fn pixelumm_unpatchify(
-    ctx: &StepCtx,
-    tokens: &Tensor,
+/// Unpatchify `[B, nt*nh*nw, pT*pH*pW*3]` FP32 back into RGB video `[B, 3, nt*pT, nh*pH, nw*pW]`
+/// (exact inverse of [`pixelumm_patchify_f32`]).
+pub fn pixelumm_unpatchify_f32(
+    tokens: &[f32],
+    batch: usize,
     grid: (usize, usize, usize),
     tubelet: (usize, usize, usize),
-) -> Result<Tensor> {
-    let (b, count, dim) = (tokens.dim(0)?, tokens.dim(1)?, tokens.dim(2)?);
+) -> Result<Vec<f32>> {
     let (nt, nh, nw) = grid;
     let (pt, ph, pw) = tubelet;
     let tube_dim = pt * ph * pw * 3;
-    if count != nt * nh * nw || dim != tube_dim {
+    let expected = batch * nt * nh * nw * tube_dim;
+    if tokens.len() != expected {
         return Err(Error::Config(format!(
-            "pixelumm_unpatchify shape {:?} does not match grid {grid:?} & tube_dim {tube_dim}",
-            tokens.shape()
+            "pixelumm_unpatchify_f32 len {} != expected {expected}",
+            tokens.len()
         )));
     }
-    // Stage 1 (rank 4): [B*nt*nh*nw, pt, ph*pw, 3] -> [B*nt*nh*nw, ph*pw, pt, 3]
-    let s1 = tokens
-        .contiguous(ctx)?
-        .view([b * nt * nh * nw, pt, ph * pw, 3])?
-        .permute(&[0, 2, 1, 3])?
-        .contiguous(ctx)?;
-    // Stage 2 (rank 6): [B*nt, nh, nw, ph, pw, pt*3] -> [B*nt, nh, ph, nw, pw, pt*3]
-    let s2 = s1
-        .view([b * nt, nh, nw, ph, pw, pt * 3])?
-        .permute(&[0, 1, 3, 2, 4, 5])?
-        .contiguous(ctx)?;
-    // Stage 3 (rank 6): [B, nt, H, W, pt, 3] -> [B, 3, nt, pt, H, W] -> [B, 3, nt*pt, H, W]
-    s2.view([b, nt, nh * ph, nw * pw, pt, 3])?
-        .permute(&[0, 5, 1, 4, 2, 3])?
-        .contiguous(ctx)?
-        .view([b, 3, nt * pt, nh * ph, nw * pw])
+    let (t, h, w) = (nt * pt, nh * ph, nw * pw);
+    let mut out = vec![0.0_f32; batch * 3 * t * h * w];
+    for bi in 0..batch {
+        for ti in 0..nt {
+            for hi in 0..nh {
+                for wi in 0..nw {
+                    let tok_base = (((bi * nt + ti) * nh + hi) * nw + wi) * tube_dim;
+                    let mut k = 0usize;
+                    for dt in 0..pt {
+                        let gt = ti * pt + dt;
+                        for dh in 0..ph {
+                            let gh = hi * ph + dh;
+                            for dw in 0..pw {
+                                let gw = wi * pw + dw;
+                                for ci in 0..3 {
+                                    let dst = ((((bi * 3 + ci) * t + gt) * h + gh) * w) + gw;
+                                    out[dst] = tokens[tok_base + k];
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Compute SenseNova 3D MRoPE `(cos, sin)` tables (`[N, head_dim]` FP32, laid out `[T | H | W]`,
@@ -389,8 +421,32 @@ pub fn compute_sensenova_mrope_tables(
     (cos, sin)
 }
 
+/// Extract per-section half `(cos, sin)` tables `[N, dt/2]`, `[N, dh/2]`, `[N, dw/2]` from the full
+/// `[N, head_dim]` SenseNova table.
+fn pack_sensenova_half_tables(
+    n: usize,
+    cos_full: &[f32],
+    sin_full: &[f32],
+    sections: (usize, usize, usize),
+) -> (Vec<f32>, Vec<f32>) {
+    let (dt, dh, dw) = sections;
+    let hd = dt + dh + dw;
+    let half_total = hd / 2;
+    let mut cos_h = Vec::with_capacity(n * half_total);
+    let mut sin_h = Vec::with_capacity(n * half_total);
+    for s in 0..n {
+        let base = s * hd;
+        for &(off, sec_d) in &[(0, dt), (dt, dh), (dt + dh, dw)] {
+            let half = sec_d / 2;
+            cos_h.extend_from_slice(&cos_full[base + off..base + off + half]);
+            sin_h.extend_from_slice(&sin_full[base + off..base + off + half]);
+        }
+    }
+    (cos_h, sin_h)
+}
+
 /// Apply PixelUMM's split FP32 QK-norm (`norm_t` on `[:half]` + `norm_hw` on `[half:]`)
-/// followed by SenseNova split-half 3D MRoPE `(dt, dh, dw)` strictly in FP32!
+/// followed by SenseNova split-half 3D MRoPE `(dt, dh, dw)` strictly in FP32 (CPU reference).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
@@ -417,7 +473,6 @@ pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
                 let base = ((b * seq_len + s) * heads + h) * head_dim;
                 let slice = &mut x[base..base + head_dim];
 
-                // 1. Split FP32 RMSNorm: [:half_d] with norm_t, [half_d:] with norm_hw.
                 let mut ss_t = 0.0_f64;
                 for &val in &slice[..half_d] {
                     let v = f64::from(val);
@@ -438,7 +493,6 @@ pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
                     slice[half_d + i] = slice[half_d + i] * inv_hw * norm_hw_w[i];
                 }
 
-                // 2. Per-section split-half MRoPE in FP32.
                 let mut off = 0usize;
                 for sec_d in [dt, dh, dw] {
                     let half = sec_d / 2;
@@ -459,134 +513,6 @@ pub fn apply_split_fp32_qk_norm_and_mrope_cpu_ref(
     }
 }
 
-/// Device-resident 3-axis SenseNova split-half 3D MRoPE tables (`[T | H | W]`), built once per
-/// `PixelUmmDecoder::forward_window` and reused across all 36 layers with zero host syncs.
-struct PixelUmmMropeTables {
-    rope_t: Option<RopeTable>,
-    rope_h: Option<RopeTable>,
-    rope_w: Option<RopeTable>,
-    sections: (usize, usize, usize),
-}
-
-impl PixelUmmMropeTables {
-    fn from_host_tables(
-        ctx: &StepCtx,
-        seq_len: usize,
-        mrope_cos: &[f32],
-        mrope_sin: &[f32],
-        sections: (usize, usize, usize),
-    ) -> Result<Self> {
-        let (dt, dh, dw) = sections;
-        let head_dim = dt + dh + dw;
-        let build_axis = |off: usize, sec_d: usize| -> Result<Option<RopeTable>> {
-            if sec_d == 0 {
-                return Ok(None);
-            }
-            let half = sec_d / 2;
-            let mut cos_sec = Vec::with_capacity(seq_len * half);
-            let mut sin_sec = Vec::with_capacity(seq_len * half);
-            for s_idx in 0..seq_len {
-                let base = s_idx * head_dim + off;
-                cos_sec.extend_from_slice(&mrope_cos[base..base + half]);
-                sin_sec.extend_from_slice(&mrope_sin[base..base + half]);
-            }
-            let cos_t = ctx.from_host_f32(&cos_sec, [seq_len, half])?;
-            let sin_t = ctx.from_host_f32(&sin_sec, [seq_len, half])?;
-            Ok(Some(RopeTable::from_cos_sin(
-                cos_t,
-                sin_t,
-                sec_d,
-                RopeLayout::SplitHalf,
-            )?))
-        };
-        Ok(Self {
-            rope_t: build_axis(0, dt)?,
-            rope_h: build_axis(dt, dh)?,
-            rope_w: build_axis(dt + dh, dw)?,
-            sections,
-        })
-    }
-}
-
-/// Apply PixelUMM split FP32 RMSNorm (`[:half_d]` with `norm_t_w`, `[half_d:]` with `norm_hw_w`)
-/// natively on device (CUDA & CPU) without host readbacks.
-fn apply_split_fp32_rmsnorm(
-    ctx: &StepCtx,
-    x_4d_f32: &Tensor,
-    norm_t_w: &WeightTensor,
-    norm_hw_w: &WeightTensor,
-    eps: f32,
-) -> Result<Tensor> {
-    let (b, seq_len, heads, head_dim) = (
-        x_4d_f32.dim(0)?,
-        x_4d_f32.dim(1)?,
-        x_4d_f32.dim(2)?,
-        x_4d_f32.dim(3)?,
-    );
-    let half_d = head_dim / 2;
-    let rows = b * seq_len * heads;
-    ctx.scoped_out([b, seq_len, heads, head_dim], DType::F32, |s, dst| {
-        let rms = RMSNorm::no_affine(half_d, eps);
-
-        let x_t = nn::contiguous(s, &x_4d_f32.narrow(3, 0, half_d)?)?;
-        let n_t = rms.forward(s, &x_t)?;
-        let wt_f32 = nn::to_dtype(s, norm_t_w.as_tensor(), DType::F32)?;
-        let scaled_t = nn::mul_spatial_gate_nchw(
-            s,
-            &n_t.view([1, rows, 1, half_d])?,
-            &wt_f32.view([1, 1, 1, half_d])?,
-        )?
-        .view([b, seq_len, heads, half_d])?;
-
-        let x_hw = nn::contiguous(s, &x_4d_f32.narrow(3, half_d, half_d)?)?;
-        let n_hw = rms.forward(s, &x_hw)?;
-        let whw_f32 = nn::to_dtype(s, norm_hw_w.as_tensor(), DType::F32)?;
-        let scaled_hw = nn::mul_spatial_gate_nchw(
-            s,
-            &n_hw.view([1, rows, 1, half_d])?,
-            &whw_f32.view([1, 1, 1, half_d])?,
-        )?
-        .view([b, seq_len, heads, half_d])?;
-
-        let combined = nn::cat(s, &[&scaled_t, &scaled_hw], 3)?;
-        nn::copy_into(s, &combined, dst)
-    })
-}
-
-/// Apply SenseNova per-section split-half 3D MRoPE `(dt, dh, dw)` in FP32 natively on device.
-fn apply_sensenova_mrope_f32(
-    ctx: &StepCtx,
-    q_normed: &Tensor,
-    k_normed: &Tensor,
-    mrope: &PixelUmmMropeTables,
-) -> Result<(Tensor, Tensor)> {
-    let (dt, dh, dw) = mrope.sections;
-    let specs = [
-        (0usize, dt, mrope.rope_t.as_ref()),
-        (dt, dh, mrope.rope_h.as_ref()),
-        (dt + dh, dw, mrope.rope_w.as_ref()),
-    ];
-    let mut q_parts: Vec<Tensor> = Vec::with_capacity(3);
-    let mut k_parts: Vec<Tensor> = Vec::with_capacity(3);
-    for (off, sec_d, rope_opt) in specs {
-        if sec_d == 0 {
-            continue;
-        }
-        let mut qs = nn::contiguous(ctx, &q_normed.narrow(3, off, sec_d)?)?;
-        let mut ks = nn::contiguous(ctx, &k_normed.narrow(3, off, sec_d)?)?;
-        if let Some(rope) = rope_opt {
-            rope.apply_qk_with_suffix_in_place(ctx, &mut qs, Some(&mut ks), 0)?;
-        }
-        q_parts.push(qs);
-        k_parts.push(ks);
-    }
-    let q_refs: Vec<&Tensor> = q_parts.iter().collect();
-    let k_refs: Vec<&Tensor> = k_parts.iter().collect();
-    let q_rot = nn::cat(ctx, &q_refs, 3)?;
-    let k_rot = nn::cat(ctx, &k_refs, 3)?;
-    Ok((q_rot, k_rot))
-}
-
 /// Cosine blend weight for temporal overlap frame `i in 1..=overlap`:
 /// `w(i) = 0.5 - 0.5 * cos(pi * i / (overlap + 1))`.
 #[inline]
@@ -595,332 +521,717 @@ pub fn pixelumm_cosine_blend_weight(step_1based: usize, overlap: usize) -> f32 {
     (0.5 - 0.5 * theta.cos()) as f32
 }
 
-/// Pinned shared modules of `PixelUMMDecoder` (`8` tensors).
-pub struct PixelUmmPinned {
-    pub embed: Linear,
-    pub cond_proj: Linear,
-    pub final_norm: RMSNorm,
-    pub head_norm: RMSNorm,
-    pub head_linear: Linear,
-}
+// ============================================================================
+// Pure `strassen::author::Net` Forward Mathematics (ZERO `Permute`, ZERO `row_bias`)
+// ============================================================================
 
-/// One of the 36 Qwen3-8B `PixelUMM` transformer layers (`13` tensors).
-#[derive(Debug, Clone)]
-pub struct PixelUmmLayer {
-    pub layer_idx: usize,
-    pub num_heads: usize,
-    pub num_kv_heads: usize,
-    pub head_dim: usize,
-    pub rms_norm_eps: f32,
-    pub rope_sections: (usize, usize, usize),
-    pub input_norm: RMSNorm,
-    pub q_proj: Linear,
-    pub k_proj: Linear,
-    pub v_proj: Linear,
-    pub o_proj: Linear,
-    pub q_norm_t: WeightTensor,
-    pub q_norm_hw: WeightTensor,
-    pub k_norm_t: WeightTensor,
-    pub k_norm_hw: WeightTensor,
-    pub post_attn_norm: RMSNorm,
-    pub gate_proj: Linear,
-    pub up_proj: Linear,
-    pub down_proj: Linear,
-}
+/// Apply split FP32 RMSNorm (`norm_t` on `[:half_d]`, `norm_hw` on `[half_d:]`) + SenseNova
+/// split-half 3D MRoPE `(dt, dh, dw)` in exact FP32 inside `Net`.
+#[allow(clippy::too_many_arguments)]
+fn apply_split_fp32_qk_norm_mrope_net<'p>(
+    attn: &Net<'p>,
+    x_4d: Value<'p>,
+    norm_t_name: &str,
+    norm_hw_name: &str,
+    eps: f32,
+    cos_half: Value<'p>,
+    sin_half: Value<'p>,
+    sections: (usize, usize, usize),
+) -> AuthorResult<Value<'p>> {
+    let desc = attn.desc(x_4d)?;
+    let act_dtype = desc.dtype;
+    let [b, seq_len, heads, head_dim] = [desc.shape[0], desc.shape[1], desc.shape[2], desc.shape[3]];
+    let half_d = head_dim / 2;
+    let (dt, dh, dw) = sections;
 
-impl PixelUmmLayer {
-    fn load(loader: &WeightLoader, layer_idx: usize, cfg: &PixelUmmConfig) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let ff = cfg.intermediate_size;
-        let q_dim = cfg.num_heads * cfg.head_dim;
-        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
-        let half_hd = cfg.head_dim / 2;
-        let attn = loader.pp("attn");
-        let mlp = loader.pp("mlp");
-        Ok(Self {
-            layer_idx,
-            num_heads: cfg.num_heads,
-            num_kv_heads: cfg.num_kv_heads,
-            head_dim: cfg.head_dim,
-            rms_norm_eps: cfg.rms_norm_eps,
-            rope_sections: cfg.rope_sections(),
-            input_norm: loader.rms_norm("input_norm", d, cfg.rms_norm_eps)?,
-            q_proj: attn.linear("q_proj", d, q_dim)?,
-            k_proj: attn.linear_no_quant("k_proj", d, kv_dim)?,
-            v_proj: attn.linear_no_quant("v_proj", d, kv_dim)?,
-            o_proj: attn.linear("o_proj", q_dim, d)?,
-            q_norm_t: attn.tensor("q_norm_t.weight", [half_hd])?,
-            q_norm_hw: attn.tensor("q_norm_hw.weight", [half_hd])?,
-            k_norm_t: attn.tensor("k_norm_t.weight", [half_hd])?,
-            k_norm_hw: attn.tensor("k_norm_hw.weight", [half_hd])?,
-            post_attn_norm: loader.rms_norm("post_attn_norm", d, cfg.rms_norm_eps)?,
-            gate_proj: mlp.linear("gate_proj", d, ff)?,
-            up_proj: mlp.linear("up_proj", d, ff)?,
-            down_proj: mlp.linear("down_proj", ff, d)?,
-        })
+    let x_f32 = if act_dtype == DType::F32 {
+        x_4d
+    } else {
+        attn.cast(x_4d, DType::F32)?
+    };
+
+    // 1. Split FP32 RMSNorm (`rms_norm_f32` with F32 weights).
+    let x_t = attn.slice(x_f32, 3, 0, half_d)?;
+    let n_t = attn.rms_norm_weighted(norm_t_name, x_t, eps)?;
+    let x_hw = attn.slice(x_f32, 3, half_d, half_d)?;
+    let n_hw = attn.rms_norm_weighted(norm_hw_name, x_hw, eps)?;
+    let normed = attn.concat(&[n_t, n_hw], 3)?;
+
+    // 2. Per-section split-half 3D MRoPE in FP32 with strict equal-shape binary ops.
+    let mut parts = Vec::with_capacity(3);
+    let mut x_off = 0usize;
+    let mut cs_off = 0usize;
+    for sec_d in [dt, dh, dw] {
+        if sec_d == 0 {
+            continue;
+        }
+        let half = sec_d / 2;
+        let x0 = attn.slice(normed, 3, x_off, half)?;
+        let x1 = attn.slice(normed, 3, x_off + half, half)?;
+
+        let c_s = attn.reshape(attn.slice(cos_half, 1, cs_off, half)?, [1, seq_len, 1, half])?;
+        let s_s = attn.reshape(attn.slice(sin_half, 1, cs_off, half)?, [1, seq_len, 1, half])?;
+        let c_b = repeat_axis(attn, repeat_axis(attn, c_s, 0, b)?, 2, heads)?;
+        let s_b = repeat_axis(attn, repeat_axis(attn, s_s, 0, b)?, 2, heads)?;
+
+        let y0 = attn.subtract(attn.mul(x0, c_b)?, attn.mul(x1, s_b)?)?;
+        let y1 = attn.add(attn.mul(x1, c_b)?, attn.mul(x0, s_b)?)?;
+        parts.push(attn.concat(&[y0, y1], 3)?);
+        x_off += sec_d;
+        cs_off += half;
     }
+    let rot_f32 = if parts.len() == 1 {
+        parts[0]
+    } else {
+        attn.concat(&parts, 3)?
+    };
+    if act_dtype == DType::F32 {
+        Ok(rot_f32)
+    } else {
+        attn.cast(rot_f32, act_dtype)
+    }
+}
 
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        x: &mut Tensor,
-        mrope: &PixelUmmMropeTables,
-        tile_layout: &PixelUmmTileLayout,
-    ) -> Result<()> {
-        let (b, seq_len, _d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let dtype = x.dtype();
-        let q_dim = self.num_heads * self.head_dim;
+/// Expand GQA `[B, S, num_kv_heads, head_dim]` -> `[B, S, num_heads, head_dim]` via `concat`
+/// so `cuda_bind.rs` sees `kv_heads == heads`.
+fn expand_gqa_kv<'p>(
+    net: &Net<'p>,
+    kv: Value<'p>,
+    num_heads: usize,
+    num_kv_heads: usize,
+) -> AuthorResult<Value<'p>> {
+    if num_heads == num_kv_heads {
+        return Ok(kv);
+    }
+    let sh = net.shape(kv)?;
+    let (b, s, hd) = (sh[0], sh[1], sh[3]);
+    let groups = num_heads / num_kv_heads;
+    let r5 = net.reshape(kv, [b, s, num_kv_heads, 1, hd])?;
+    let rep = repeat_axis(net, r5, 3, groups)?;
+    net.reshape(rep, [b, s, num_heads, hd])
+}
 
-        // Scope 1: Attention sub-block (reclaims Q/K/V/attn/proj scratch before SwiGLU MLP!).
-        ctx.scope(|s| {
-            let h = self.input_norm.forward(s, x)?;
-            let q_raw = self.q_proj.forward(s, &h)?;
-            let k_raw = self.k_proj.forward(s, &h)?;
-            let v_raw = self
-                .v_proj
-                .forward(s, &h)?
-                .view([b, seq_len, self.num_kv_heads, self.head_dim])?;
+/// Complete single-recording `PixelUMM` forward on `strassen::author::Net`.
+#[allow(clippy::too_many_arguments)]
+pub fn pixelumm_forward<'p>(
+    net: &Net<'p>,
+    cfg: &PixelUmmConfig,
+    grid: (usize, usize, usize),
+    patches: Value<'p>,
+    lat_last: Value<'p>,
+    cos_half: Value<'p>,
+    sin_half: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let (nt, nh, nw) = grid;
+    let (lh, lw) = (nh / 2, nw / 2);
+    let seq_len = nt * nh * nw;
+    let b = net.shape(patches)?[0];
+    let d = cfg.hidden_size;
+    let ff = cfg.intermediate_size;
+    let q_dim = cfg.num_heads * cfg.head_dim;
+    let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+    let tube_dim = cfg.tube_dim();
+    let sections = cfg.rope_sections();
+    let tile_tokens = cfg.local_attention_tile_tokens();
+    let tile_layout = PixelUmmTileLayout::build(grid, tile_tokens);
 
-            // Split FP32 QK-norm + SenseNova split-half 3D MRoPE on device -> cast to model dtype.
-            let q_4d_f32 = nn::to_dtype(s, &q_raw, DType::F32)?
-                .view([b, seq_len, self.num_heads, self.head_dim])?;
-            let k_4d_f32 = nn::to_dtype(s, &k_raw, DType::F32)?
-                .view([b, seq_len, self.num_kv_heads, self.head_dim])?;
-            let q_normed = apply_split_fp32_rmsnorm(
-                s,
-                &q_4d_f32,
-                &self.q_norm_t,
-                &self.q_norm_hw,
-                self.rms_norm_eps,
+    let dec = net.sub("decoder");
+
+    // 1. Prologue: embed(patches) + 2x2 spatially expanded cond_proj(lat_last) (ZERO Permute!).
+    let emb = dec.linear_bias("embed", patches, d)?;
+    let cond_raw = dec.linear_bias("cond_proj", lat_last, 4 * d)?;
+    let cond5 = dec.reshape(cond_raw, [b * nt, lh, lw, 2, 2 * d])?;
+    let row0 = dec.reshape(dec.slice(cond5, 3, 0, 1)?, [b * nt, lh, 1, lw * 2, d])?;
+    let row1 = dec.reshape(dec.slice(cond5, 3, 1, 1)?, [b * nt, lh, 1, lw * 2, d])?;
+    let cond = dec.reshape(dec.concat(&[row0, row1], 2)?, [b, seq_len, d])?;
+    let mut x = dec.add(emb, cond)?;
+
+    // 2. 36 Qwen3-8B layers.
+    for layer_idx in 0..cfg.num_layers {
+        x = dec.block(layer_idx, "layers", |blk| {
+            let h = blk.rms_norm_weighted("input_norm", x, cfg.rms_norm_eps)?;
+            let attn = blk.sub("attn");
+            let q_raw = attn.reshape(
+                attn.linear("q_proj", h, q_dim)?,
+                [b, seq_len, cfg.num_heads, cfg.head_dim],
             )?;
-            let k_normed = apply_split_fp32_rmsnorm(
-                s,
-                &k_4d_f32,
-                &self.k_norm_t,
-                &self.k_norm_hw,
-                self.rms_norm_eps,
+            let k_raw = attn.reshape(
+                attn.linear("k_proj", h, kv_dim)?,
+                [b, seq_len, cfg.num_kv_heads, cfg.head_dim],
             )?;
-            let (q_rot_f32, k_rot_f32) = apply_sensenova_mrope_f32(s, &q_normed, &k_normed, mrope)?;
-            let q = nn::to_dtype(s, &q_rot_f32, dtype)?;
-            let k = nn::to_dtype(s, &k_rot_f32, dtype)?;
+            let v_raw = attn.reshape(
+                attn.linear("v_proj", h, kv_dim)?,
+                [b, seq_len, cfg.num_kv_heads, cfg.head_dim],
+            )?;
 
-            let attn = Attention::gqa(self.num_heads, self.num_kv_heads, self.head_dim)?;
+            let q = apply_split_fp32_qk_norm_mrope_net(
+                &attn,
+                q_raw,
+                "q_norm_t",
+                "q_norm_hw",
+                cfg.rms_norm_eps,
+                cos_half,
+                sin_half,
+                sections,
+            )?;
+            let k = apply_split_fp32_qk_norm_mrope_net(
+                &attn,
+                k_raw,
+                "k_norm_t",
+                "k_norm_hw",
+                cfg.rms_norm_eps,
+                cos_half,
+                sin_half,
+                sections,
+            )?;
+            let k_exp = expand_gqa_kv(&attn, k, cfg.num_heads, cfg.num_kv_heads)?;
+            let v_exp = expand_gqa_kv(&attn, v_raw, cfg.num_heads, cfg.num_kv_heads)?;
 
-            // Full GQA or exact 3×3 sliding-tile spatial local attention (ZERO row_bias, ZERO host sync!).
             let attn_out = if !tile_layout.use_local {
-                attn.forward(
-                    s,
-                    &q,
-                    &k,
-                    &v_raw,
-                    AttnSpec::new()
-                        .with_layer(self.layer_idx)
-                        .with_exact_layer(true),
-                )?
-                .view([b, seq_len, q_dim])?
+                let ao = attn.attention(
+                    q,
+                    k_exp,
+                    v_exp,
+                    AttentionParams {
+                        heads: cfg.num_heads,
+                        kv_heads: cfg.num_heads,
+                        head_dim: cfg.head_dim,
+                        mask: AttentionMask::Dense,
+                        scale: None,
+                    },
+                )?;
+                attn.reshape(ao, [b, seq_len, q_dim])?
             } else {
-                let q_tok_stride = self.num_heads * self.head_dim;
-                let kv_tok_stride = self.num_kv_heads * self.head_dim;
-                let out_3d = s.alloc([b, seq_len, q_tok_stride], dtype)?;
-                let q_3d = q.view([b, seq_len, q_tok_stride])?;
-                let k_3d = k.view([b, seq_len, kv_tok_stride])?;
-                let v_3d = nn::contiguous(s, &v_raw)?.view([b, seq_len, kv_tok_stride])?;
+                // Exact 3x3 sliding-tile spatial local attention via pure reshape+slice+concat!
+                let q5 = attn.reshape(q, [b, nt, nh, nw, q_dim])?;
+                let k5 = attn.reshape(k_exp, [b, nt, nh, nw, q_dim])?;
+                let v5 = attn.reshape(v_exp, [b, nt, nh, nw, q_dim])?;
+                let th_count = tile_layout.tiles_h;
+                let tw_count = tile_layout.tiles_w;
+                let mut h_strips = Vec::with_capacity(th_count);
 
-                for bi in 0..b {
-                    let q_2d = q_3d.narrow(0, bi, 1)?.squeeze(0)?;
-                    let k_2d = k_3d.narrow(0, bi, 1)?.squeeze(0)?;
-                    let v_2d = v_3d.narrow(0, bi, 1)?.squeeze(0)?;
-                    let mut out_2d = out_3d.narrow(0, bi, 1)?.squeeze(0)?;
+                for th in 0..th_count {
+                    let h0 = th * tile_tokens;
+                    let h_len = tile_tokens.min(nh - h0);
+                    let ch = th.clamp(1, th_count.saturating_sub(2).max(1));
+                    let nh_lo = ch.saturating_sub(1) * tile_tokens;
+                    let nh_hi = (((ch + 1).min(th_count - 1) + 1) * tile_tokens).min(nh);
+                    let nh_len = nh_hi - nh_lo;
 
-                    for (tile_idx, q_indices) in tile_layout.tile_token_indices.iter().enumerate() {
-                        let kv_indices = &tile_layout.neighborhood_token_indices[tile_idx];
-                        let q_len = q_indices.len();
-                        let kv_len = kv_indices.len();
-                        if q_len == 0 || kv_len == 0 {
-                            continue;
-                        }
-                        s.scope(|ts| {
-                            let qt = nn::moe_gather_rows(ts, &q_2d, q_indices)?
-                                .view([1, q_len, self.num_heads, self.head_dim])?;
-                            let kt = nn::moe_gather_rows(ts, &k_2d, kv_indices)?
-                                .view([1, kv_len, self.num_kv_heads, self.head_dim])?;
-                            let vt = nn::moe_gather_rows(ts, &v_2d, kv_indices)?
-                                .view([1, kv_len, self.num_kv_heads, self.head_dim])?;
-                            let o_sub = attn
-                                .forward(
-                                    ts,
-                                    &qt,
-                                    &kt,
-                                    &vt,
-                                    AttnSpec::new()
-                                        .with_layer(self.layer_idx)
-                                        .with_exact_layer(true),
-                                )?
-                                .view([q_len, q_tok_stride])?;
-                            nn::scatter_rows_in_place(ts, &mut out_2d, q_indices, &o_sub)
-                        })?;
+                    let q_h = attn.slice(q5, 2, h0, h_len)?;
+                    let k_h = attn.slice(k5, 2, nh_lo, nh_len)?;
+                    let v_h = attn.slice(v5, 2, nh_lo, nh_len)?;
+
+                    let mut w_tiles = Vec::with_capacity(tw_count);
+                    for tw in 0..tw_count {
+                        let w0 = tw * tile_tokens;
+                        let w_len = tile_tokens.min(nw - w0);
+                        let cw = tw.clamp(1, tw_count.saturating_sub(2).max(1));
+                        let nw_lo = cw.saturating_sub(1) * tile_tokens;
+                        let nw_hi = (((cw + 1).min(tw_count - 1) + 1) * tile_tokens).min(nw);
+                        let nw_len = nw_hi - nw_lo;
+
+                        let qt = attn.reshape(
+                            attn.slice(q_h, 3, w0, w_len)?,
+                            [b, nt * h_len * w_len, cfg.num_heads, cfg.head_dim],
+                        )?;
+                        let kt = attn.reshape(
+                            attn.slice(k_h, 3, nw_lo, nw_len)?,
+                            [b, nt * nh_len * nw_len, cfg.num_heads, cfg.head_dim],
+                        )?;
+                        let vt = attn.reshape(
+                            attn.slice(v_h, 3, nw_lo, nw_len)?,
+                            [b, nt * nh_len * nw_len, cfg.num_heads, cfg.head_dim],
+                        )?;
+                        let ot = attn.attention(
+                            qt,
+                            kt,
+                            vt,
+                            AttentionParams {
+                                heads: cfg.num_heads,
+                                kv_heads: cfg.num_heads,
+                                head_dim: cfg.head_dim,
+                                mask: AttentionMask::Dense,
+                                scale: None,
+                            },
+                        )?;
+                        w_tiles.push(attn.reshape(ot, [b, nt, h_len, w_len, q_dim])?);
                     }
+                    let strip = if w_tiles.len() == 1 {
+                        w_tiles[0]
+                    } else {
+                        attn.concat(&w_tiles, 3)?
+                    };
+                    h_strips.push(strip);
                 }
-                out_3d
+                let grid_out = if h_strips.len() == 1 {
+                    h_strips[0]
+                } else {
+                    attn.concat(&h_strips, 2)?
+                };
+                attn.reshape(grid_out, [b, seq_len, q_dim])?
             };
 
-            let proj = self.o_proj.forward(s, &attn_out)?;
-            nn::add_in_place(s, x, &proj)
-        })?;
+            let proj = attn.linear("o_proj", attn_out, d)?;
+            let x = blk.add(x, proj)?;
 
-        // Scope 2: Post-attention RMSNorm + SwiGLU MLP (reclaims gate/up/swi/mlp_out immediately!).
-        ctx.scope(|s| {
-            let h2 = self.post_attn_norm.forward(s, x)?;
-            let gate = self.gate_proj.forward(s, &h2)?;
-            let up = self.up_proj.forward(s, &h2)?;
-            let swi = nn::swiglu_split(s, &gate, &up)?;
-            let mlp_out = self.down_proj.forward(s, &swi)?;
-            nn::add_in_place(s, x, &mlp_out)
+            let h2 = blk.rms_norm_weighted("post_attn_norm", x, cfg.rms_norm_eps)?;
+            let mlp = blk.sub("mlp");
+            let gate = mlp.linear("gate_proj", h2, ff)?;
+            let up = mlp.linear("up_proj", h2, ff)?;
+            let swi = mlp.silu_mul(gate, up)?;
+            let mlp_out = mlp.linear("down_proj", swi, d)?;
+            blk.add(x, mlp_out)
+        })?;
+    }
+
+    // 3. Epilogue: final_norm -> head.norm -> head.linear.
+    let h = dec.rms_norm_weighted("final_norm", x, cfg.rms_norm_eps)?;
+    let head = dec.sub("head");
+    let h = head.rms_norm_weighted("norm", h, cfg.rms_norm_eps)?;
+    head.linear_bias("linear", h, tube_dim)
+}
+
+pub fn record_pixelumm_graph(
+    cfg: &PixelUmmConfig,
+    batch: usize,
+    nt: usize,
+    lh: usize,
+    lw: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let grid = (nt, lh * 2, lw * 2);
+    let seq_len = nt * (lh * 2) * (lw * 2);
+    let descs = [
+        (
+            "patches",
+            TensorDesc::contiguous(vec![batch, seq_len, cfg.tube_dim()], dtype),
+        ),
+        (
+            "lat_last",
+            TensorDesc::contiguous(vec![batch, nt * lh * lw, cfg.latent_channels], dtype),
+        ),
+        (
+            "cos_half",
+            TensorDesc::contiguous(vec![seq_len, cfg.head_dim / 2], DType::F32),
+        ),
+        (
+            "sin_half",
+            TensorDesc::contiguous(vec![seq_len, cfg.head_dim / 2], DType::F32),
+        ),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        pixelumm_forward(net, cfg, grid, ins[0], ins[1], ins[2], ins[3])
+    })
+}
+
+fn is_pixelumm_f32_qk_norm_key(key: &str) -> bool {
+    key.ends_with(".q_norm_t.weight")
+        || key.ends_with(".q_norm_hw.weight")
+        || key.ends_with(".k_norm_t.weight")
+        || key.ends_with(".k_norm_hw.weight")
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        if is_pixelumm_f32_qk_norm_key(key) {
+            Ok(WeightMeta::new(4, WeightEncoding::F32))
+        } else {
+            Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+        }
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
+    }
+}
+
+/// Derive all 476 canonical `PixelUMM` `ExpectedTensor` entries directly from ONE recording of
+/// [`pixelumm_forward`].
+pub fn derive_pixelumm_manifest(cfg: &PixelUmmConfig) -> Result<Vec<ExpectedTensor>> {
+    cfg.validate()?;
+    let graph = record_pixelumm_graph(cfg, 1, 1, 1, 1, DType::Bf16, &ManifestProbeResolver)
+        .map_err(|e| Error::Config(e.to_string()))?;
+    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+    let mut record = |key: &str, shape: Vec<u64>| {
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+            shapes.insert(key.to_owned(), shape);
+        }
+    };
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            } => {
+                record(&weight.key, vec![*out_features as u64, *in_features as u64]);
+                if let Some(b) = bias {
+                    record(&b.key, vec![*out_features as u64]);
+                }
+            }
+            OpKind::RmsNorm {
+                weight: Some(w), ..
+            } => {
+                let dim = graph
+                    .value_desc(node.inputs[0])
+                    .and_then(|d| d.shape.last().copied())
+                    .unwrap_or(0);
+                record(&w.key, vec![dim as u64]);
+            }
+            _ => {}
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .map(|key| ExpectedTensor {
+            shape: shapes.remove(&key).expect("shape recorded"),
+            quantizable: key.contains(".layers.")
+                && (key.ends_with(".q_proj.weight")
+                    || key.ends_with(".o_proj.weight")
+                    || key.ends_with(".gate_proj.weight")
+                    || key.ends_with(".up_proj.weight")
+                    || key.ends_with(".down_proj.weight")),
+            optional: false,
+            key,
+        })
+        .collect())
+}
+
+// ============================================================================
+// PixelUMM WeightByteSource & Executable `PixelUmmDecoder`
+// ============================================================================
+
+enum PixelUmmBaseStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        key_map: BTreeMap<String, (String, DType)>,
+    },
+    Memory {
+        bytes: BTreeMap<String, Vec<u8>>,
+        src_dtype: DType,
+    },
+}
+
+struct PixelUmmWeightSource {
+    base: PixelUmmBaseStore,
+    target_dtype: DType,
+}
+
+impl WeightByteSource for PixelUmmWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let (raw, raw_dt) = match &self.base {
+            PixelUmmBaseStore::Checkpoint {
+                checkpoint,
+                component,
+                key_map,
+            } => {
+                let (phys, dt) = key_map
+                    .get(key)
+                    .map(|(k, d)| (k.as_str(), *d))
+                    .unwrap_or((key, self.target_dtype));
+                let data = checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{phys})"),
+                    detail: e.to_string(),
+                })?;
+                (data, dt)
+            }
+            PixelUmmBaseStore::Memory { bytes, src_dtype } => {
+                let data = bytes.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                (data, *src_dtype)
+            }
+        };
+        let desired_dt = if is_pixelumm_f32_qk_norm_key(key) {
+            DType::F32
+        } else {
+            self.target_dtype
+        };
+        if raw_dt == desired_dt {
+            return Ok(raw);
+        }
+        let vals = decode_f32_slice(&raw, raw_dt).map_err(|e| ExecError::Backend {
+            context: format!("decode({key})"),
+            detail: e.to_string(),
+        })?;
+        encode_f32_slice(&vals, desired_dt).map_err(|e| ExecError::Backend {
+            context: format!("encode({key})"),
+            detail: e.to_string(),
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PixelUmmPlanKey {
+    batch: usize,
+    nt: usize,
+    lh: usize,
+    lw: usize,
+    dtype: DType,
 }
 
 /// Default 36-layer Qwen3-8B `PixelUMM` 1-step DMD2 decoder (`476` tensors;
-/// upstream weights carry NVIDIA One-Way Noncommercial terms).
+/// upstream weights carry NVIDIA One-Way Noncommercial terms) on `CudaExecBackend`.
 pub struct PixelUmmDecoder {
     pub config: PixelUmmConfig,
-    pub pinned: PinnedModule<PixelUmmPinned>,
-    pub layers: StreamedBlocks<PixelUmmLayer>,
+    pub compute_dtype: DType,
+    pub hw_budget: HardwareBudget,
+    resolver: MemoryWeightResolver,
+    backend: CudaExecBackend,
+    plans: HashMap<PixelUmmPlanKey, (OpGraph, PlanLadder)>,
 }
 
 impl PixelUmmDecoder {
-    /// Load (or dry-run manifest) all `476` canonical `decoder.*` tensors of `PixelUMMDecoder`.
-    pub fn load(config: &PixelUmmConfig, loader: &WeightLoader) -> Result<Self> {
+    /// Load from a TensorFS checkpoint component (`"decoder"`, `"vae"`, or `"model"`).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        config: PixelUmmConfig,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
         config.validate()?;
-        let dec = loader.pp("decoder");
-        let d = config.hidden_size;
-        let tube_dim = config.tube_dim();
-        let pinned = dec.pinned_group("pixelumm_pinned", |g| {
-            Ok(PixelUmmPinned {
-                embed: g.linear_bias_no_quant("embed", tube_dim, d)?,
-                cond_proj: g.linear_bias_no_quant("cond_proj", config.latent_channels, 4 * d)?,
-                final_norm: g.rms_norm("final_norm", d, config.rms_norm_eps)?,
-                head_norm: g.rms_norm("head.norm", d, config.rms_norm_eps)?,
-                head_linear: g.linear_bias_no_quant("head.linear", d, tube_dim)?,
-            })
-        })?;
-        let layers = dec.streamed_blocks(
-            config.num_layers,
-            |i| format!("decoder.layers.{i}"),
-            |i, g| PixelUmmLayer::load(&g.pp(format!("layers.{i}")), i, config),
-        )?;
+        let compute_dtype = if engine.is_cuda() {
+            DType::Bf16
+        } else {
+            DType::F32
+        };
+        let comp = checkpoint
+            .component(component)
+            .map_err(|e| Error::Config(format!("checkpoint missing `{component}` component: {e}")))?;
+        let base_enc = encoding_for_dtype(compute_dtype)?;
+        let mut resolver = MemoryWeightResolver::new();
+        let mut key_map = BTreeMap::new();
+        for t in &comp.tensors {
+            let canon = strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
+            let src_dt = match &t.body {
+                Body::Data(_) => match cozy_dtype_to_strassen(&t.dtype) {
+                    Some(dt) => dt,
+                    None => continue,
+                },
+                Body::Encoded { .. } => {
+                    return Err(Error::Unsupported(format!(
+                        "PixelUMM strassen::author path requires dense weights; tensor `{}` is encoded",
+                        t.key
+                    )));
+                }
+            };
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            let enc = if is_pixelumm_f32_qk_norm_key(&canon) {
+                WeightEncoding::F32
+            } else {
+                base_enc
+            };
+            let bpe = if enc == WeightEncoding::F32 { 4 } else { compute_dtype.byte_size() as u64 };
+            let bytes: u64 = shape.iter().map(|&d| d as u64).product::<u64>() * bpe;
+            if resolver
+                .insert_shaped(WeightSlot::DEFAULT, &canon, shape, enc)
+                .is_err()
+            {
+                resolver.insert(WeightSlot::DEFAULT, &canon, bytes, enc);
+            }
+            key_map.insert(canon, (t.key.clone(), src_dt));
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(PixelUmmWeightSource {
+            base: PixelUmmBaseStore::Checkpoint {
+                checkpoint,
+                component: component.to_owned(),
+                key_map,
+            },
+            target_dtype: compute_dtype,
+        });
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(source);
         Ok(Self {
-            config: config.clone(),
-            pinned,
-            layers,
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            plans: HashMap::new(),
         })
     }
 
-    /// Single PixelUMM network pass `forward(latent [B, C_lat, L, h, w], xt [B, 3, pT*L, 2*pH*h, 2*pW*w]) -> x0`.
-    pub fn forward_window(&mut self, ctx: &mut StepCtx, latent: &Tensor, xt: &Tensor) -> Result<Tensor> {
-        let (b, c_lat, nt, lh, lw) = (
-            latent.dim(0)?,
-            latent.dim(1)?,
-            latent.dim(2)?,
-            latent.dim(3)?,
-            latent.dim(4)?,
-        );
+    /// Construct from a host byte map (for tests & offline fixtures).
+    pub fn from_host_bytes(
+        engine: Arc<Engine>,
+        config: PixelUmmConfig,
+        weights: BTreeMap<String, Vec<u8>>,
+        src_dtype: DType,
+        compute_dtype: DType,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let expected = derive_pixelumm_manifest(&config)?;
+        let base_enc = encoding_for_dtype(compute_dtype)?;
+        let mut resolver = MemoryWeightResolver::new();
+        for exp in &expected {
+            let shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+            let enc = if is_pixelumm_f32_qk_norm_key(&exp.key) {
+                WeightEncoding::F32
+            } else {
+                base_enc
+            };
+            resolver
+                .insert_shaped(WeightSlot::DEFAULT, &exp.key, shape, enc)
+                .map_err(|e| Error::Config(e.to_string()))?;
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(PixelUmmWeightSource {
+            base: PixelUmmBaseStore::Memory {
+                bytes: weights,
+                src_dtype,
+            },
+            target_dtype: compute_dtype,
+        });
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(source);
+        Ok(Self {
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            plans: HashMap::new(),
+        })
+    }
+
+    /// Construct with deterministic synthetic weights.
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: PixelUmmConfig,
+        seed: u64,
+        compute_dtype: DType,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        let expected = derive_pixelumm_manifest(&config)?;
+        let mut map = BTreeMap::new();
+        for (idx, t) in expected.iter().enumerate() {
+            let numel: usize = t.shape.iter().map(|&d| d as usize).product();
+            let vals = synthetic_vals(&t.key, idx, numel, seed);
+            let enc =
+                encode_f32_slice(&vals, compute_dtype).map_err(|e| Error::Config(e.to_string()))?;
+            map.insert(t.key.clone(), enc);
+        }
+        Self::from_host_bytes(engine, config, map, compute_dtype, compute_dtype, hw_budget)
+    }
+
+    pub fn release_ephemera(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    /// Single PixelUMM network pass `forward(latent [B, C_lat, L, h, w], xt [B, 3, pT*L, 2*pH*h, 2*pW*w]) -> x0` in FP32.
+    pub fn forward_window_f32(
+        &mut self,
+        latent_f32: &[f32],
+        latent_shape: [usize; 5],
+        xt_f32: &[f32],
+    ) -> Result<Vec<f32>> {
+        let [b, c_lat, nt, lh, lw] = latent_shape;
         if c_lat != self.config.latent_channels {
             return Err(Error::Config(format!(
                 "PixelUmmDecoder latent channels {c_lat} != configured {}",
                 self.config.latent_channels
             )));
         }
+        let (pt, ph, pw) = self.config.tubelet;
         let nh = lh * 2;
         let nw = lw * 2;
-        let d = self.config.hidden_size;
         let grid = (nt, nh, nw);
+        let seq_len = nt * nh * nw;
+        let out_shape = [b, 3, nt * pt, nh * ph, nw * pw];
+
+        let patches_f32 = pixelumm_patchify_f32(xt_f32, out_shape, self.config.tubelet)?;
+        let patches_bytes = encode_f32_slice(&patches_f32, self.compute_dtype)
+            .map_err(|e| Error::Config(e.to_string()))?;
+
+        // Transpose latent `[B, C_lat, nt, lh, lw] -> [B, nt*lh*lw, C_lat]`.
+        let n_lat = nt * lh * lw;
+        let mut lat_last_f32 = vec![0.0_f32; b * n_lat * c_lat];
+        for bi in 0..b {
+            for pos in 0..n_lat {
+                let dst = (bi * n_lat + pos) * c_lat;
+                for ci in 0..c_lat {
+                    lat_last_f32[dst + ci] = latent_f32[(bi * c_lat + ci) * n_lat + pos];
+                }
+            }
+        }
+        let lat_last_bytes = encode_f32_slice(&lat_last_f32, self.compute_dtype)
+            .map_err(|e| Error::Config(e.to_string()))?;
 
         let sections = self.config.rope_sections();
-        let (mrope_cos, mrope_sin) = compute_sensenova_mrope_tables(
+        let (cos_full, sin_full) = compute_sensenova_mrope_tables(
             grid,
             sections,
             self.config.rope_theta_t,
             self.config.rope_theta_hw,
         );
-        let mrope =
-            PixelUmmMropeTables::from_host_tables(ctx, nt * nh * nw, &mrope_cos, &mrope_sin, sections)?;
-        let tile_layout =
-            PixelUmmTileLayout::build(grid, self.config.local_attention_tile_tokens());
+        let (cos_h, sin_h) = pack_sensenova_half_tables(seq_len, &cos_full, &sin_full, sections);
+        let cos_bytes =
+            encode_f32_slice(&cos_h, DType::F32).map_err(|e| Error::Config(e.to_string()))?;
+        let sin_bytes =
+            encode_f32_slice(&sin_h, DType::F32).map_err(|e| Error::Config(e.to_string()))?;
 
-        let dtype = xt.dtype();
-        let (pt, ph, pw) = self.config.tubelet;
+        let pkey = PixelUmmPlanKey {
+            batch: b,
+            nt,
+            lh,
+            lw,
+            dtype: self.compute_dtype,
+        };
+        if !self.plans.contains_key(&pkey) {
+            let graph = record_pixelumm_graph(
+                &self.config,
+                b,
+                nt,
+                lh,
+                lw,
+                self.compute_dtype,
+                &self.resolver,
+            )
+            .map_err(|e| Error::Config(e.to_string()))?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                .map_err(|e| Error::Runtime(format!("PixelUMM plan failed: {e}")))?;
+            self.plans.insert(pkey, (graph, ladder));
+        }
+        let (graph, ladder) = &self.plans[&pkey];
+        let mut inputs = BTreeMap::new();
+        inputs.insert(graph.inputs[0], patches_bytes);
+        inputs.insert(graph.inputs[1], lat_last_bytes);
+        inputs.insert(graph.inputs[2], cos_bytes);
+        inputs.insert(graph.inputs[3], sin_bytes);
 
-        // 1. Scoped prologue: patchify x_t -> embed + cond_proj(latent) expanded 2×2 in space.
-        let mut tokens = self.pinned.with_pinned(ctx, |p| {
-            ctx.scoped_out([b, nt * nh * nw, d], dtype, |s, out| {
-                let patches = pixelumm_patchify(s, xt, self.config.tubelet)?;
-                let mut emb = p.embed.forward(s, &patches)?;
-
-                // latent: [B, C_lat, nt, lh, lw] -> [B, nt*lh*lw, C_lat] -> linear(4*D)
-                // -> [B*nt, lh, lw, 2, 2, D] (rank 6) -> permute(0,1,3,2,4,5) -> [B, nt*nh*nw, D]
-                let lat_last = latent
-                    .permute(&[0, 2, 3, 4, 1])?
-                    .contiguous(s)?
-                    .view([b, nt * lh * lw, c_lat])?;
-                let cond = p
-                    .cond_proj
-                    .forward(s, &lat_last)?
-                    .view([b * nt, lh, lw, 2, 2, d])?
-                    .permute(&[0, 1, 3, 2, 4, 5])?
-                    .contiguous(s)?
-                    .view([b, nt * nh * nw, d])?;
-                nn::add_in_place(s, &mut emb, &cond)?;
-                nn::copy_into(s, &emb, out)
-            })
-        })?;
-
-        // 2. Stream all 36 Qwen3-8B layers (attention & MLP each run in separate `ctx.scope`s).
-        let _plan_guard = ctx.engine().denoise_plan_guard();
-        self.layers.for_each(ctx, None, |s, _idx, blk| {
-            blk.forward_in_place(s, &mut tokens, &mrope, &tile_layout)
-        })?;
-        drop(_plan_guard);
-
-        // 3. Scoped epilogue: final_norm -> head.norm -> head.linear -> unpatchify.
-        self.pinned.with_pinned(ctx, |p| {
-            ctx.scoped_out([b, 3, nt * pt, nh * ph, nw * pw], dtype, |s, out| {
-                let h = p.final_norm.forward(s, &tokens)?;
-                let h = p.head_norm.forward(s, &h)?;
-                let out_patches = p.head_linear.forward(s, &h)?;
-                let vid = pixelumm_unpatchify(s, &out_patches, grid, self.config.tubelet)?;
-                nn::copy_into(s, &vid, out)
-            })
-        })
+        let (exec_out, _) =
+            execute_plan_with_stepdown(&mut self.backend, graph, ladder, &inputs, false)
+                .map_err(|e| Error::Runtime(format!("PixelUMM exec failed: {e}")))?;
+        let out_patches = decode_f32_slice(&exec_out.outputs[&graph.outputs[0]], self.compute_dtype)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        pixelumm_unpatchify_f32(&out_patches, b, grid, self.config.tubelet)
     }
 
     /// Full DMD2 decode with `temporal_window_latents = 10` / `temporal_overlap_latents = 5`
-    /// cosine temporal windowing and deterministic per-latent-frame initial noise.
-    pub fn decode(&mut self, ctx: &mut StepCtx, latents: &Tensor) -> Result<Tensor> {
-        let (b, _, total_t, lh, lw) = (
-            latents.dim(0)?,
-            latents.dim(1)?,
-            latents.dim(2)?,
-            latents.dim(3)?,
-            latents.dim(4)?,
-        );
+    /// cosine temporal windowing and deterministic per-latent-frame initial noise, returning
+    /// `[B, 3, total_t*pT, lh*2*pH, lw*2*pW]` FP32.
+    pub fn decode_f32(&mut self, latents_f32: &[f32], latent_shape: [usize; 5]) -> Result<Vec<f32>> {
+        let [b, c_lat, total_t, lh, lw] = latent_shape;
         let (pt, ph, pw) = self.config.tubelet;
         let out_h = lh * 2 * ph;
         let out_w = lw * 2 * pw;
         let out_t = total_t * pt;
-        let dtype = latents.dtype();
 
         let win = self.config.temporal_window_latents.max(1);
         let ov = self.config.temporal_overlap_latents.min(win.saturating_sub(1));
         let stride = (win - ov).max(1);
 
         if total_t <= win {
-            return self.decode_dmd2_window(ctx, latents, 0);
+            return self.decode_dmd2_window_f32(latents_f32, latent_shape, 0);
         }
 
-        // Mirror upstream `streaming.py::_window_starts(total_t, win, stride)`:
-        // every window has exact full length `win` (`[tail, total_t)` for the final window)
-        // so non-stride-multiple durations never invoke out-of-distribution short windows.
         let mut starts: Vec<usize> = (0..=total_t - win).step_by(stride).collect();
         let tail = total_t - win;
         if starts.last().copied() != Some(tail) {
@@ -928,16 +1239,24 @@ impl PixelUmmDecoder {
         }
 
         let frame_elems = out_h * out_w;
+        let lat_hw = lh * lw;
         let mut out_buf = vec![0.0_f32; b * 3 * out_t * frame_elems];
         let mut written_frames = 0usize;
 
         for start in starts {
             let end = start + win;
-            let win_vals = ctx.scope_mut(|s| {
-                let sub_lat = latents.narrow(2, start, end - start)?.contiguous(s)?;
-                let win_vid = self.decode_dmd2_window(s, &sub_lat, start)?;
-                s.to_host_f32(&win_vid)
-            })?;
+            let mut sub_lat = vec![0.0_f32; b * c_lat * win * lat_hw];
+            for bi in 0..b {
+                for ci in 0..c_lat {
+                    for ti in 0..win {
+                        let src = ((bi * c_lat + ci) * total_t + (start + ti)) * lat_hw;
+                        let dst = ((bi * c_lat + ci) * win + ti) * lat_hw;
+                        sub_lat[dst..dst + lat_hw].copy_from_slice(&latents_f32[src..src + lat_hw]);
+                    }
+                }
+            }
+            let win_vals =
+                self.decode_dmd2_window_f32(&sub_lat, [b, c_lat, win, lh, lw], start)?;
             let win_frames = (end - start) * pt;
             let dst_frame_start = start * pt;
             let overlap_frames = written_frames.saturating_sub(dst_frame_start);
@@ -965,37 +1284,21 @@ impl PixelUmmDecoder {
             written_frames = written_frames.max(dst_frame_start + win_frames);
         }
 
-        match dtype {
-            DType::Bf16 => ctx.from_host_f32_as_bf16(&out_buf, [b, 3, out_t, out_h, out_w]),
-            DType::F32 => ctx.from_host_f32(&out_buf, [b, 3, out_t, out_h, out_w]),
-            other => {
-                let t = ctx.from_host_f32(&out_buf, [b, 3, out_t, out_h, out_w])?;
-                nn::to_dtype(ctx, &t, other)
-            }
-        }
+        Ok(out_buf)
     }
 
-    fn decode_dmd2_window(
+    fn decode_dmd2_window_f32(
         &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
+        latents_f32: &[f32],
+        latent_shape: [usize; 5],
         global_lat_start: usize,
-    ) -> Result<Tensor> {
-        let (b, _, nt, lh, lw) = (
-            latents.dim(0)?,
-            latents.dim(1)?,
-            latents.dim(2)?,
-            latents.dim(3)?,
-            latents.dim(4)?,
-        );
+    ) -> Result<Vec<f32>> {
+        let [b, _, nt, lh, lw] = latent_shape;
         let (pt, ph, pw) = self.config.tubelet;
-        let out_t = nt * pt;
         let out_h = lh * 2 * ph;
         let out_w = lw * 2 * pw;
-        let dtype = latents.dtype();
 
-        // Deterministic per-latent-frame Gaussian noise so overlapping windows match on shared frames.
-        let noise = deterministic_window_noise(
+        let mut x_cur = deterministic_window_noise(
             self.config.seed,
             global_lat_start,
             b,
@@ -1004,7 +1307,6 @@ impl PixelUmmDecoder {
             out_h,
             out_w,
         );
-        let mut x_dev = ctx.from_host_f32(&noise, [b, 3, out_t, out_h, out_w])?;
         let steps = self
             .config
             .num_steps
@@ -1012,21 +1314,17 @@ impl PixelUmmDecoder {
             .min(self.config.denoising_step_list.len().max(1));
 
         for step in 0..steps {
+            let x0 = self.forward_window_f32(latents_f32, latent_shape, &x_cur)?;
             if step + 1 == steps {
-                let x_t = nn::to_dtype(ctx, &x_dev, dtype)?;
-                return self.forward_window(ctx, latents, &x_t);
+                return Ok(x0);
             }
             let t_cur = self.config.denoising_step_list[step].max(1e-6);
             let t_next = self.config.denoising_step_list[step + 1];
             let ratio = t_next / t_cur;
-            ctx.scope_mut(|s| {
-                let x_t = nn::to_dtype(s, &x_dev, dtype)?;
-                let x0 = self.forward_window(s, latents, &x_t)?;
-                let x0_f32 = nn::to_dtype(s, &x0, DType::F32)?;
-                // x_next = x0 + ratio * (x - x0) = ratio * x + (1 - ratio) * x0.
-                nn::scale_in_place(s, &mut x_dev, ratio)?;
-                nn::euler_step_in_place(s, &mut x_dev, &x0_f32, 1.0 - ratio)
-            })?;
+            let one_minus = 1.0 - ratio;
+            for (xc, &x0v) in x_cur.iter_mut().zip(x0.iter()) {
+                *xc = ratio * *xc + one_minus * x0v;
+            }
         }
         unreachable!("steps >= 1 always returns on final iteration")
     }
@@ -1095,17 +1393,15 @@ fn next_box_muller(state: &mut u64) -> (f32, f32) {
 
 #[cfg(test)]
 mod unit_tests {
-    use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
+    use strassen::SmArch;
+    use strassen::exec::OomStepDownRunner;
 
     use super::*;
+    use crate::dit::default_hw_budget;
 
     #[test]
-    fn device_split_fp32_qk_norm_and_mrope_matches_cpu_ref() {
+    fn author_split_fp32_qk_norm_and_mrope_matches_cpu_ref() {
         let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine.clone(), 4 * 1024 * 1024).unwrap();
-        let wl = WeightLoader::synthetic_on(engine, QuantLane::Bf16, 77);
-
         let grid = (2usize, 2usize, 2usize);
         let seq_len = grid.0 * grid.1 * grid.2;
         let sections = (16usize, 8usize, 8usize);
@@ -1114,10 +1410,33 @@ mod unit_tests {
         let (b, nh, nkv) = (1usize, 4usize, 2usize);
         let eps = 1e-6_f32;
 
-        let qnt = wl.tensor("q_norm_t.weight", [half_d]).unwrap();
-        let qnhw = wl.tensor("q_norm_hw.weight", [half_d]).unwrap();
-        let knt = wl.tensor("k_norm_t.weight", [half_d]).unwrap();
-        let knhw = wl.tensor("k_norm_hw.weight", [half_d]).unwrap();
+        let qnt: Vec<f32> = (0..half_d).map(|i| 0.9 + (i as f32) * 0.01).collect();
+        let qnhw: Vec<f32> = (0..half_d).map(|i| 1.1 - (i as f32) * 0.01).collect();
+        let knt: Vec<f32> = (0..half_d).map(|i| 0.95 + (i as f32) * 0.005).collect();
+        let knhw: Vec<f32> = (0..half_d).map(|i| 1.05 - (i as f32) * 0.005).collect();
+
+        let mut mem = BTreeMap::new();
+        let mut resolver = MemoryWeightResolver::new();
+        for (name, vals) in [
+            ("q_norm_t.weight", &qnt),
+            ("q_norm_hw.weight", &qnhw),
+            ("k_norm_t.weight", &knt),
+            ("k_norm_hw.weight", &knhw),
+        ] {
+            resolver
+                .insert_shaped(WeightSlot::DEFAULT, name, vec![half_d], WeightEncoding::F32)
+                .unwrap();
+            mem.insert(name.to_owned(), encode_f32_slice(vals, DType::F32).unwrap());
+        }
+        let source: Arc<dyn WeightByteSource> = Arc::new(PixelUmmWeightSource {
+            base: PixelUmmBaseStore::Memory {
+                bytes: mem,
+                src_dtype: DType::F32,
+            },
+            target_dtype: DType::F32,
+        });
+        let mut backend = CudaExecBackend::new(Arc::clone(&engine));
+        backend.bind_weight_source(source);
 
         let q_vals: Vec<f32> = (0..(b * seq_len * nh * head_dim))
             .map(|i| ((i as f32) * 0.19).sin())
@@ -1125,48 +1444,47 @@ mod unit_tests {
         let k_vals: Vec<f32> = (0..(b * seq_len * nkv * head_dim))
             .map(|i| ((i as f32) * 0.27).cos())
             .collect();
-
         let (mrope_cos, mrope_sin) =
             compute_sensenova_mrope_tables(grid, sections, 1_000_000.0, 10_000.0);
-        let mrope =
-            PixelUmmMropeTables::from_host_tables(&ctx, seq_len, &mrope_cos, &mrope_sin, sections)
-                .unwrap();
+        let (cos_h, sin_h) = pack_sensenova_half_tables(seq_len, &mrope_cos, &mrope_sin, sections);
 
-        let q_t = ctx.from_host_f32(&q_vals, [b, seq_len, nh, head_dim]).unwrap();
-        let k_t = ctx.from_host_f32(&k_vals, [b, seq_len, nkv, head_dim]).unwrap();
-        let q_normed = apply_split_fp32_rmsnorm(&ctx, &q_t, &qnt, &qnhw, eps).unwrap();
-        let k_normed = apply_split_fp32_rmsnorm(&ctx, &k_t, &knt, &knhw, eps).unwrap();
-        let (q_rot, k_rot) = apply_sensenova_mrope_f32(&ctx, &q_normed, &k_normed, &mrope).unwrap();
-        let got_q = ctx.to_host_f32(&q_rot).unwrap();
-        let got_k = ctx.to_host_f32(&k_rot).unwrap();
+        let graph = Net::record_multi(
+            &[
+                ("q", TensorDesc::contiguous(vec![b, seq_len, nh, head_dim], DType::F32)),
+                ("k", TensorDesc::contiguous(vec![b, seq_len, nkv, head_dim], DType::F32)),
+                ("cos", TensorDesc::contiguous(vec![seq_len, head_dim / 2], DType::F32)),
+                ("sin", TensorDesc::contiguous(vec![seq_len, head_dim / 2], DType::F32)),
+            ],
+            &resolver,
+            |net, ins| {
+                let qr = apply_split_fp32_qk_norm_mrope_net(
+                    net, ins[0], "q_norm_t", "q_norm_hw", eps, ins[2], ins[3], sections,
+                )?;
+                let kr = apply_split_fp32_qk_norm_mrope_net(
+                    net, ins[1], "k_norm_t", "k_norm_hw", eps, ins[2], ins[3], sections,
+                )?;
+                Ok(vec![qr, kr])
+            },
+        )
+        .unwrap();
+        let budget = default_hw_budget(&engine, None, None);
+        let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
+        let mut inputs = BTreeMap::new();
+        inputs.insert(graph.inputs[0], encode_f32_slice(&q_vals, DType::F32).unwrap());
+        inputs.insert(graph.inputs[1], encode_f32_slice(&k_vals, DType::F32).unwrap());
+        inputs.insert(graph.inputs[2], encode_f32_slice(&cos_h, DType::F32).unwrap());
+        inputs.insert(graph.inputs[3], encode_f32_slice(&sin_h, DType::F32).unwrap());
+        let (out, _) = OomStepDownRunner::run(&graph, &ladder, &mut backend, &inputs).unwrap();
+        let got_q = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::F32).unwrap();
+        let got_k = decode_f32_slice(&out.outputs[&graph.outputs[1]], DType::F32).unwrap();
 
         let mut ref_q = q_vals;
         let mut ref_k = k_vals;
         apply_split_fp32_qk_norm_and_mrope_cpu_ref(
-            &mut ref_q,
-            b,
-            seq_len,
-            nh,
-            head_dim,
-            &ctx.to_host_f32(qnt.as_tensor()).unwrap(),
-            &ctx.to_host_f32(qnhw.as_tensor()).unwrap(),
-            eps,
-            &mrope_cos,
-            &mrope_sin,
-            sections,
+            &mut ref_q, b, seq_len, nh, head_dim, &qnt, &qnhw, eps, &mrope_cos, &mrope_sin, sections,
         );
         apply_split_fp32_qk_norm_and_mrope_cpu_ref(
-            &mut ref_k,
-            b,
-            seq_len,
-            nkv,
-            head_dim,
-            &ctx.to_host_f32(knt.as_tensor()).unwrap(),
-            &ctx.to_host_f32(knhw.as_tensor()).unwrap(),
-            eps,
-            &mrope_cos,
-            &mrope_sin,
-            sections,
+            &mut ref_k, b, seq_len, nkv, head_dim, &knt, &knhw, eps, &mrope_cos, &mrope_sin, sections,
         );
 
         for (i, (&g, &r)) in got_q.iter().zip(ref_q.iter()).enumerate() {

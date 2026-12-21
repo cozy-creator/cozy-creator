@@ -1,22 +1,24 @@
 //! End-to-end `HyNomasPipeline`: single-turn T2V, I2V repeated-frame reference seeding,
-//! and persistent multi-turn interactive world continuation (`HyNomasSession`), with
-//! 8-step distilled FlowMatch Euler (`shift = 5.0, CFG = 1.0`, FP32 accumulation),
-//! post-segment noised KV write (`cache_noise_sigma = 0.206897`, `t = 206.897`),
-//! authors' default `PixelUMM` 1-step DMD2 decoder + optional `DC-AE-V` decoder/I2V encoder,
-//! and 24 fps H.264 MP4 muxing via `strassen-media`.
+//! and persistent multi-turn interactive world continuation (`HyNomasSession`), built purely on
+//! `strassen::author` + `CudaExecBackend` + `OomStepDownRunner` (`#![forbid(unsafe_code)]`).
+//!
+//! Preserves 8-step distilled FlowMatch Euler (`shift = 5.0, CFG = 1.0`, FP32 accumulation),
+//! post-segment noised KV write (`cache_noise_sigma = 0.206897`, `t = 206.897`), authors'
+//! default `PixelUMM` 1-step DMD2 decoder + optional `DC-AE-V` decoder/I2V encoder,
+//! cooperative `StepYieldGate`, and 24 fps H.264 MP4 muxing via `strassen-media`.
+
+#![forbid(unsafe_code)]
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+use strassen::DType;
 use strassen::QuantLane;
-use strassen::adapter::{AttentionPolicy, LoraSet, QuantPolicy};
-use strassen::ctx::StepCtx;
+use strassen::adapter::LoraSet;
 use strassen::engine::Engine;
-use strassen::graph::StepGraph;
-use strassen::nn;
+use strassen::exec::HardwareBudget;
 use strassen::noise::Noise;
-use strassen::tensor::{DType, Tensor};
 use strassen::yield_gate::StepYieldGate;
 use strassen::{Error, Result};
 use strassen_media::mux::{Mp4StreamWriter, Mp4StreamWriterConfig};
@@ -31,12 +33,9 @@ use crate::config::{
     hy_nomas_distilled_sigmas, plan_hy_nomas_kv_admission,
 };
 use crate::dcae_v::{DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig};
-use crate::dit::{HyNomasDiT, HyNomasForwardInput};
+use crate::dit::{HyNomasDiT, HyNomasForwardInput, default_hw_budget};
 use crate::kv_cache::{HyNomasKvCache, KvCacheConfig, KvStorageDtype, apply_cache_noise_f32};
 use crate::pixelumm::PixelUmmDecoder;
-
-/// Unique `StepGraph` slot namespace reserved for Hy-Nomas (`"HN"` = `0x484E`).
-pub const HY_NOMAS_GRAPH_SLOT_NAMESPACE: u16 = 0x484E;
 
 /// Active video decoder backend held by [`HyNomasPipeline`].
 ///
@@ -72,15 +71,22 @@ impl HyNomasVideoDecoder {
         }
     }
 
-    pub fn decode(
+    pub fn decode_f32(
         &mut self,
-        ctx: &mut StepCtx,
-        latents: &Tensor,
+        latents_f32: &[f32],
+        latent_shape: [usize; 5],
         tile_config: DcaeVTileConfig,
-    ) -> Result<Tensor> {
+    ) -> Result<Vec<f32>> {
         match self {
-            Self::DcAeV(dec) => dec.decode(ctx, latents, tile_config),
-            Self::PixelUmm(dec) => dec.decode(ctx, latents),
+            Self::DcAeV(dec) => Ok(dec.decode_f32(latents_f32, latent_shape, tile_config)?.0),
+            Self::PixelUmm(dec) => dec.decode_f32(latents_f32, latent_shape),
+        }
+    }
+
+    pub fn release_ephemera(&mut self) {
+        match self {
+            Self::DcAeV(dec) => dec.release_ephemera(),
+            Self::PixelUmm(dec) => dec.release_ephemera(),
         }
     }
 }
@@ -95,8 +101,7 @@ pub struct HyNomasConditioning {
     pub seq_len: usize,
     /// Hidden width per token (`3584` canonical).
     pub hidden_dim: usize,
-    /// Number of leading text-head tokens retained in cross-segment KV history
-    /// (tokens in `text_head_len..seq_len` are action-tail tokens hidden on future turns).
+    /// Number of leading text-head tokens retained in cross-segment KV history.
     pub text_head_len: usize,
 }
 
@@ -166,8 +171,7 @@ pub trait HyNomasCallback {
     fn cancel_token(&self) -> Option<Arc<AtomicBool>> {
         None
     }
-    /// Optional Tier 2 step-boundary VMM yield gate (`xs-262`). Returns `None` when preemption
-    /// is not attached for this invocation (0 ns fast path).
+    /// Optional Tier 2 step-boundary yield gate (`xs-262`).
     fn yield_gate(&self) -> Option<Arc<StepYieldGate>> {
         None
     }
@@ -225,7 +229,7 @@ pub struct HyNomasParityTaps {
     pub latent_final: Option<(Vec<usize>, Vec<f32>)>,
 }
 
-/// Complete Hy-Nomas interactive world-model pipeline.
+/// Complete Hy-Nomas interactive world-model pipeline on `strassen::author`.
 pub struct HyNomasPipeline {
     pub engine: Arc<Engine>,
     pub dit: HyNomasDiT,
@@ -234,11 +238,8 @@ pub struct HyNomasPipeline {
     pub tile_config: DcaeVTileConfig,
     pub kv_storage: KvStorageDtype,
     pub compute_dtype: DType,
-    pub quant_policy: QuantPolicy,
-    pub attention_policy: AttentionPolicy,
-    pub loras: Option<Arc<LoraSet>>,
+    pub hw_budget: HardwareBudget,
     pub yield_gate: Option<Arc<StepYieldGate>>,
-    pub graph: StepGraph,
 }
 
 impl HyNomasPipeline {
@@ -248,12 +249,8 @@ impl HyNomasPipeline {
         decoder: HyNomasVideoDecoder,
         dcae_encoder: Option<DcaeVEncoder>,
     ) -> Self {
-        let compute_dtype = if engine.is_cuda() {
-            DType::Bf16
-        } else {
-            DType::F32
-        };
-        let enable_graphs = engine.is_cuda();
+        let compute_dtype = dit.compute_dtype;
+        let hw_budget = default_hw_budget(&engine, Some(dit.hw_budget.usable_vram_bytes), dit.hw_budget.vram_cap_bytes);
         let tile_config = engine
             .mem_info()
             .map(|(_, total)| DcaeVTileConfig::for_vram(total))
@@ -266,11 +263,8 @@ impl HyNomasPipeline {
             tile_config,
             kv_storage: KvStorageDtype::Float,
             compute_dtype,
-            quant_policy: QuantPolicy::default(),
-            attention_policy: AttentionPolicy::default(),
-            loras: None,
+            hw_budget,
             yield_gate: None,
-            graph: StepGraph::with_slot_namespace(enable_graphs, HY_NOMAS_GRAPH_SLOT_NAMESPACE),
         }
     }
 
@@ -284,62 +278,40 @@ impl HyNomasPipeline {
         self
     }
 
-    pub fn with_quant_policy(mut self, policy: QuantPolicy) -> Self {
-        self.quant_policy = policy;
+    pub fn with_hw_budget(mut self, hw_budget: HardwareBudget) -> Self {
+        self.dit.set_hw_budget(hw_budget.clone());
+        self.hw_budget = hw_budget;
         self
-    }
-
-    pub fn with_attention_policy(mut self, policy: AttentionPolicy) -> Self {
-        self.attention_policy = policy;
-        self
-    }
-
-    /// Update the active [`AttentionPolicy`] on a warm [`HyNomasPipeline`], invalidating captured
-    /// `StepGraph`s only when the policy actually changes.
-    pub fn set_attention_policy(&mut self, policy: AttentionPolicy) {
-        if self.attention_policy != policy {
-            self.graph.clear_and_destroy(&self.engine);
-            self.attention_policy = policy;
-        }
     }
 
     pub fn with_loras(mut self, loras: Option<Arc<LoraSet>>) -> Self {
-        self.loras = loras;
+        self.set_loras(loras);
         self
     }
 
-    /// Replace or clear the active runtime [`LoraSet`] on this pipeline, invalidating any
-    /// captured CUDA graphs so hot-swapped LoRA adapters take effect immediately.
+    /// Replace or clear the active runtime [`LoraSet`] on this pipeline.
     pub fn set_loras(&mut self, loras: Option<Arc<LoraSet>>) {
-        self.graph.clear_and_destroy(&self.engine);
-        self.loras = loras;
+        self.dit.set_loras(loras.unwrap_or_else(LoraSet::empty_arc));
     }
 
-    /// Attach a cooperative Tier 2 [`StepYieldGate`] (`xs-262`) checked lock-free between denoise
-    /// steps so an interactive request can pause and reclaim DiT VMM weight slabs without losing
-    /// latent or KV-cache progress.
+    /// Attach a cooperative Tier 2 [`StepYieldGate`] checked between denoise steps.
     pub fn with_yield_gate(mut self, gate: Arc<StepYieldGate>) -> Self {
         self.yield_gate = Some(gate);
         self
     }
 
-    /// Replace or clear the attached [`StepYieldGate`] on this pipeline without touching cached
-    /// `StepGraph` or session KV-cache state.
     pub fn set_yield_gate(&mut self, gate: Option<Arc<StepYieldGate>>) {
         self.yield_gate = gate;
     }
 
-    /// Return the pipeline-level [`StepYieldGate`], if attached.
     pub fn yield_gate(&self) -> Option<&Arc<StepYieldGate>> {
         self.yield_gate.as_ref()
     }
 
-    /// Replace the active video decoder backend on a warm pipeline without reloading the DiT.
     pub fn set_decoder(&mut self, decoder: HyNomasVideoDecoder) {
         self.decoder = decoder;
     }
 
-    /// Replace or attach the optional `DC-AE-V` I2V reference encoder on a warm pipeline.
     pub fn set_dcae_encoder(&mut self, encoder: Option<DcaeVEncoder>) {
         self.dcae_encoder = encoder;
     }
@@ -361,37 +333,28 @@ impl HyNomasPipeline {
 
     /// Roll back the last committed turn in `session` using the CPU archive ring.
     pub fn rollback_last_turn(&self, session: &mut HyNomasSession) -> Result<bool> {
-        let ctx = self.make_ctx()?;
-        session.kv_cache.rollback_last_turn(&ctx, self.compute_dtype)
+        session.kv_cache.rollback_last_turn(self.compute_dtype)
     }
 
-    /// Release ephemeral scratch / CUDA graph state when demoting to host RAM.
+    /// Release ephemeral workspace and cached backend state across DiT, decoder, and encoder.
     pub fn release_gpu_ephemera(&mut self) {
-        self.graph.clear_and_destroy(&self.engine);
-        self.dit.clear_cached_ropes();
+        self.dit.release_ephemera();
+        self.decoder.release_ephemera();
+        if let Some(enc) = self.dcae_encoder.as_mut() {
+            enc.release_ephemera();
+        }
     }
 
-    fn make_ctx(&self) -> Result<StepCtx> {
-        let scratch = if self.engine.is_cuda() {
-            512 * 1024 * 1024
-        } else {
-            64 * 1024 * 1024
-        };
-        let mut ctx = StepCtx::with_engine(Arc::clone(&self.engine), scratch)?
-            .with_quant_policy(self.quant_policy.clone())
-            .with_attn_policy(self.attention_policy.clone());
-        if let Some(loras) = &self.loras {
-            ctx = ctx.with_loras(Arc::clone(loras));
+    fn effective_budget_bytes(&self) -> u64 {
+        match self.hw_budget.vram_cap_bytes {
+            Some(cap) => self.hw_budget.usable_vram_bytes.min(cap),
+            None => self.hw_budget.usable_vram_bytes,
         }
-        Ok(ctx)
     }
 
     /// I2V reference image seeding (`reference_image.py`):
-    ///
-    /// Repeats a normalized RGB8 reference image `num_frames` times, encodes via `DC-AE-V`
-    /// encoder (`latent_dist.mode()`, no scaling factor), skips the 8 denoising steps, and
-    /// executes the post-segment noised KV write pass (`cache_noise_sigma = 0.206897, t = 206.897`)
-    /// to seed Turn 0's persistent KV cache!
+    /// repeats a normalized RGB8 reference image `num_frames` times, encodes via `DC-AE-V`
+    /// encoder, skips denoising steps, and writes post-segment noised KV cache (`t = 206.897`).
     #[allow(clippy::too_many_arguments)]
     pub fn seed_reference_image(
         &mut self,
@@ -403,11 +366,6 @@ impl HyNomasPipeline {
         cond: &HyNomasConditioning,
         seed: u64,
     ) -> Result<[usize; 5]> {
-        let encoder = self.dcae_encoder.as_ref().ok_or_else(|| {
-            Error::Config(
-                "HyNomasPipeline::seed_reference_image requires a loaded DC-AE-V encoder".into(),
-            )
-        })?;
         let w = width as usize;
         let h = height as usize;
         let nf = num_frames as usize;
@@ -436,62 +394,46 @@ impl HyNomasPipeline {
                 rgb_image.len(),
             )));
         }
-        let s_comp = encoder.config.spatial_compression();
-        let t_comp = encoder.config.temporal_compression();
+        let (s_comp, t_comp) = {
+            let encoder = self.dcae_encoder.as_ref().ok_or_else(|| {
+                Error::Config(
+                    "HyNomasPipeline::seed_reference_image requires a loaded DC-AE-V encoder"
+                        .into(),
+                )
+            })?;
+            (
+                encoder.config.spatial_compression(),
+                encoder.config.temporal_compression(),
+            )
+        };
         if !w.is_multiple_of(s_comp) || !h.is_multiple_of(s_comp) || !nf.is_multiple_of(t_comp) {
             return Err(Error::Config(format!(
                 "I2V geometry ({nf}f, {h}x{w}) must be divisible by DC-AE-V compression (t={t_comp}, s={s_comp})"
             )));
         }
 
-        // Convert RGB8 [H, W, 3] -> NCHW float in [-1, 1] with shape [1, 3, 1, H, W].
         let mut img_f32 = vec![0.0_f32; 3 * h * w];
         for y in 0..h {
             for x in 0..w {
                 let src = (y * w + x) * 3;
                 for c in 0..3 {
-                    let v = (f32::from(rgb_image[src + c]) / 127.5) - 1.0;
-                    img_f32[(c * h + y) * w + x] = v;
+                    img_f32[(c * h + y) * w + x] = (f32::from(rgb_image[src + c]) / 127.5) - 1.0;
                 }
             }
         }
 
-        let mut ctx = self.make_ctx()?;
-        let frame_t = upload_persistent_5d(&ctx, &img_f32, [1, 3, 1, h, w], self.compute_dtype)?;
-        let txt_tensor = upload_persistent_3d(
-            &ctx,
-            &cond.text_hidden_states,
-            [1, cond.seq_len, cond.hidden_dim],
-            self.compute_dtype,
-        )?;
-        ctx.begin_step();
-        let ref_latents =
-            encoder.encode_repeated_reference_image(&ctx, &frame_t, nf, self.tile_config)?;
-        let lat_shape = [
-            ref_latents.dim(0)?,
-            ref_latents.dim(1)?,
-            ref_latents.dim(2)?,
-            ref_latents.dim(3)?,
-            ref_latents.dim(4)?,
-        ];
-        let x0_f32 = ctx.to_host_f32(&ref_latents)?;
+        let tile_cfg = self.tile_config;
+        let (x0_f32, lat_shape) = self
+            .dcae_encoder
+            .as_mut()
+            .expect("encoder verified above")
+            .encode_repeated_reference_image_f32(&img_f32, [1, 3, 1, h, w], nf, tile_cfg)?;
 
-        // Immediately run the post-segment noised KV write pass (`t = 206.897`) with no denoising steps.
-        ctx.begin_step();
-        self.write_noised_kv_segment(
-            &mut ctx,
-            session,
-            &x0_f32,
-            lat_shape,
-            &txt_tensor,
-            cond,
-            None,
-            seed,
-        )?;
+        self.write_noised_kv_segment(session, &x0_f32, lat_shape, cond, None, seed)?;
         Ok(lat_shape)
     }
 
-    /// Generate one segment turn (single-turn T2V or multi-turn interactive continuation on `session`).
+    /// Generate one segment turn (single-turn T2V or multi-turn interactive continuation).
     pub fn generate_turn(
         &mut self,
         session: &mut HyNomasSession,
@@ -550,38 +492,37 @@ impl HyNomasPipeline {
         let global_frame_start = session.global_frame_counter();
 
         let (denoise_floor, decode_floor) = estimate_hy_nomas_resident_weight_floor_bytes(
-            &self.dit.config, self.decoder.kind(), QuantLane::Int8ConvRot, self.engine.is_cuda(),
+            &self.dit.config,
+            self.decoder.kind(),
+            QuantLane::Bf16,
+            self.engine.is_cuda(),
         );
         let kv_admission = plan_hy_nomas_kv_admission(
             &self.dit.config,
             &HyNomasTurnMemoryRequest {
-                batch: 1, frames: params.num_frames, height: params.height, width: params.width,
+                batch: 1,
+                frames: params.num_frames,
+                height: params.height,
+                width: params.width,
                 text_tokens: cond.seq_len.min(u32::MAX as usize) as u32,
                 committed_history_frames: global_frame_start,
                 retained_text_tokens: session.kv_cache.retained_text_tokens(h_lat * w_lat),
                 commit_text_head_tokens: cond.text_head_len,
                 kv_storage: session.kv_cache.config().storage,
-                decoder: self.decoder.kind(), active_dtype: self.compute_dtype,
+                decoder: self.decoder.kind(),
+                active_dtype: self.compute_dtype,
                 update_kv_cache: params.update_kv_cache,
             },
-            self.engine.vram_budget_bytes(), denoise_floor, decode_floor,
+            self.effective_budget_bytes(),
+            denoise_floor,
+            decode_floor,
         )?;
         if kv_admission.downgraded_to_int8 {
             session.kv_cache.set_storage(KvStorageDtype::Int8);
         }
 
-        let mut ctx = self.make_ctx()?;
-        // Stage cross-step conditioning tensors in persistent storage so `ctx.begin_step()` can
-        // safely reset the bump arena to byte 0 before every denoising step (required by StepGraph!).
-        let txt_tensor = upload_persistent_3d(
-            &ctx,
-            &cond.text_hidden_states,
-            [1, cond.seq_len, cond.hidden_dim],
-            self.compute_dtype,
-        )?;
-
-        // Resolve optional SE(3) camera extrinsics -> normalized (2.5x SO(3) rotation scale) -> [1, T_lat, 64].
-        let cam_tensor = match params.camera.resolve_poses(nf, params.fps)? {
+        // Resolve optional SE(3) camera extrinsics -> normalized (2.5x SO(3)) -> [1, T_lat, 64].
+        let cam_aligned = match params.camera.resolve_poses(nf, params.fps)? {
             Some(raw_poses) => {
                 let norm = normalize_camera_extrinsics(
                     &raw_poses,
@@ -589,23 +530,18 @@ impl HyNomasPipeline {
                     self.dit.config.rotation_scale,
                 )?;
                 let (packed, packed_t) = pack_extrinsics_to_latent_frames(&norm)?;
-                // When testing with non-4 temporal compression (e.g. tiny_test t=2), align to t_lat.
-                let aligned = align_packed_camera(&packed, packed_t, t_lat);
-                Some(upload_persistent_3d(&ctx, &aligned, [1, t_lat, 64], self.compute_dtype)?)
+                Some(align_packed_camera(&packed, packed_t, t_lat))
             }
             None => None,
         };
 
-        // 1. Sample deterministic initial Gaussian noise latents in FP32 and keep resident on device.
+        // 1. Sample deterministic initial Gaussian noise latents in FP32.
         let num_lat_elems = c_lat * t_lat * h_lat * w_lat;
-        let init_latents_f32 = Noise::torch_cpu(params.seed).randn_f32(num_lat_elems);
-        let mut latents_dev = ctx.from_host_f32(&init_latents_f32, lat_shape)?;
-        let mut lat_in_buf = ctx.alloc_persistent(lat_shape, self.compute_dtype)?;
+        let mut latents_f32 = Noise::torch_cpu(params.seed).randn_f32(num_lat_elems);
 
         // 2. Distilled FlowMatch Euler denoising loop (`shift = 5.0, CFG = 1.0`, FP32 accumulation).
         let steps = params.steps.max(1);
         let sigmas = hy_nomas_distilled_sigmas(steps, params.flow_shift);
-        let _plan_guard = self.engine.denoise_plan_guard();
         let active_yield_gate = callback
             .as_deref()
             .and_then(|cb| cb.yield_gate())
@@ -617,44 +553,34 @@ impl HyNomasPipeline {
             if let Some(cb) = callback.as_deref_mut()
                 && cb.is_cancelled()
             {
-                return Err(Error::Runtime("hy-nomas generation cancelled".into()));
+                return Err(Error::Cancelled);
             }
-            ctx.begin_step();
             let sigma_cur = sigmas[step];
             let sigma_next = sigmas[step + 1];
             let dt = (sigma_next - sigma_cur) as f32;
             let t_scalar = (sigma_cur * 1000.0) as f32;
 
-            ctx.scope(|s| {
-                let lat_cast = nn::to_dtype(s, &latents_dev, self.compute_dtype)?;
-                nn::copy_into(s, &lat_cast, &mut lat_in_buf)
-            })?;
             let fwd_in = HyNomasForwardInput {
-                latents: &lat_in_buf,
-                text_hidden_states: &txt_tensor,
+                latents_f32: &latents_f32,
+                latent_shape: lat_shape,
+                text_hidden_states_f32: &cond.text_hidden_states,
+                text_shape: [1, cond.seq_len, cond.hidden_dim],
                 timesteps: &[t_scalar],
-                camera_extrinsics: cam_tensor.as_ref(),
+                camera_extrinsics_f32: cam_aligned.as_deref(),
                 global_frame_counter: global_frame_start,
                 update_cache: false,
                 step_idx: step,
                 total_steps: steps,
             };
-            let v_pred = self.dit.forward(
-                &mut ctx,
-                &fwd_in,
-                Some(&mut session.kv_cache),
-                Some(&mut self.graph),
-            )?;
+            let v_pred = self.dit.forward(&fwd_in, Some(&mut session.kv_cache))?;
             if step == 0
                 && let Some(taps) = parity_taps.as_deref_mut()
             {
-                let v0 = ctx.to_host_f32(&v_pred)?;
-                taps.v_step0 = Some((lat_shape.to_vec(), v0));
+                taps.v_step0 = Some((lat_shape.to_vec(), v_pred.clone()));
             }
-            ctx.scope(|s| {
-                let v_f32 = nn::to_dtype(s, &v_pred, DType::F32)?;
-                nn::euler_step_in_place(s, &mut latents_dev, &v_f32, dt)
-            })?;
+            for (lat, &v) in latents_f32.iter_mut().zip(v_pred.iter()) {
+                *lat += dt * v;
+            }
 
             if let Some(cb) = callback.as_deref_mut() {
                 cb.on_step(step + 1, steps);
@@ -662,61 +588,45 @@ impl HyNomasPipeline {
             if let Some(ref gate) = active_yield_gate
                 && step + 1 < steps
             {
-                let allow_plan_activate = !self.graph.is_enabled() || step >= 1;
-                let engine = Arc::clone(&self.engine);
-                let loras = Arc::clone(ctx.loras());
                 gate.maybe_yield_at_step_boundary_with(
                     step,
                     cancel_token.as_deref(),
-                    &mut self.dit.layers,
-                    |layers| {
-                        engine.sync_compute()?;
-                        layers.deactivate_plan();
-                        Ok(engine.reclaim_own_vmm_weights() as u64)
+                    &mut self.dit,
+                    |dit| {
+                        dit.release_ephemera();
+                        Ok(0)
                     },
-                    |layers| layers.resume_plan(&loras, allow_plan_activate),
+                    |_dit| Ok(()),
                 )?;
             }
         }
         drop(_yield_loop_guard);
 
-        // Single host readback after all denoising steps complete.
-        let latents_f32 = ctx.to_host_f32(&latents_dev)?;
         if let Some(taps) = parity_taps {
             taps.latent_final = Some((lat_shape.to_vec(), latents_f32.clone()));
         }
 
         // 3. Post-segment noised KV cache write (`cache_noise_sigma = 0.206897`, `t = 206.897`).
         if params.update_kv_cache {
-            ctx.begin_step();
             let kv_noise_seed = params.seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
             self.write_noised_kv_segment(
-                &mut ctx,
                 session,
                 &latents_f32,
                 lat_shape,
-                &txt_tensor,
                 cond,
-                cam_tensor.as_ref(),
+                cam_aligned.as_deref(),
                 kv_noise_seed,
             )?;
         }
 
         // 4. Decode clean latents via default `PixelUMM` or optional `DC-AE-V`.
-        //    When persistent GPU Float KV + decoder working set exceeds VRAM budget, release the
-        //    GPU KV tensors cleanly to the lossless CPU archive before decoding (lazily rebuilt on
-        //    the next turn by `HyNomasKvCache::ensure_active_ready`).
-        drop(_plan_guard);
         if kv_admission.release_gpu_kv_before_decode {
             session.kv_cache.release_gpu_active();
         }
-        ctx.begin_step();
-        ctx.scope(|s| {
-            let clean_cast = nn::to_dtype(s, &latents_dev, self.compute_dtype)?;
-            nn::copy_into(s, &clean_cast, &mut lat_in_buf)
-        })?;
-        let decoded = self.decoder.decode(&mut ctx, &lat_in_buf, self.tile_config)?;
-        let decoded_f32 = ctx.to_host_f32(&decoded)?;
+        self.dit.release_ephemera();
+        let decoded_f32 = self
+            .decoder
+            .decode_f32(&latents_f32, lat_shape, self.tile_config)?;
         let rgb_frames = video_ncthw_f32_to_rgb8(&decoded_f32, nf, h, w)?;
 
         Ok(HyNomasTurnResult {
@@ -737,38 +647,34 @@ impl HyNomasPipeline {
     #[allow(clippy::too_many_arguments)]
     fn write_noised_kv_segment(
         &mut self,
-        ctx: &mut StepCtx,
         session: &mut HyNomasSession,
         x0_f32: &[f32],
         lat_shape: [usize; 5],
-        txt_tensor: &Tensor,
         cond: &HyNomasConditioning,
-        cam_tensor: Option<&Tensor>,
+        cam_f32: Option<&[f32]>,
         noise_seed: u64,
     ) -> Result<()> {
         let sigma = self.dit.config.cache_noise_sigma;
         let t_cache = sigma * 1000.0;
         let eps = Noise::torch_cpu(noise_seed).randn_f32(x0_f32.len());
         let x_cache_f32 = apply_cache_noise_f32(x0_f32, &eps, sigma)?;
-        let x_cache_t = upload_5d(ctx, &x_cache_f32, lat_shape, self.compute_dtype)?;
         let global_frame_start = session.global_frame_counter();
         let fwd_in = HyNomasForwardInput {
-            latents: &x_cache_t,
-            text_hidden_states: txt_tensor,
+            latents_f32: &x_cache_f32,
+            latent_shape: lat_shape,
+            text_hidden_states_f32: &cond.text_hidden_states,
+            text_shape: [1, cond.seq_len, cond.hidden_dim],
             timesteps: &[t_cache],
-            camera_extrinsics: cam_tensor,
+            camera_extrinsics_f32: cam_f32,
             global_frame_counter: global_frame_start,
             update_cache: true,
             step_idx: 0,
             total_steps: 1,
         };
-        let _ = self
-            .dit
-            .forward(ctx, &fwd_in, Some(&mut session.kv_cache), None)?;
+        let _ = self.dit.forward(&fwd_in, Some(&mut session.kv_cache))?;
         let t_lat = lat_shape[2];
         let hw = lat_shape[3] * lat_shape[4];
         session.kv_cache.commit_staged_segment(
-            ctx,
             t_lat,
             hw,
             cond.seq_len,
@@ -842,10 +748,6 @@ pub fn video_ncthw_f32_to_rgb8(
     Ok(out)
 }
 
-// ============================================================================
-// Internal helpers
-// ============================================================================
-
 fn align_packed_camera(packed: &[f32], packed_t: usize, target_t: usize) -> Vec<f32> {
     if packed_t == target_t {
         return packed.to_vec();
@@ -856,54 +758,4 @@ fn align_packed_camera(packed: &[f32], packed_t: usize, target_t: usize) -> Vec<
         out[t * 64..(t + 1) * 64].copy_from_slice(&packed[src_t * 64..(src_t + 1) * 64]);
     }
     out
-}
-
-fn upload_5d(ctx: &StepCtx, vals: &[f32], shape: [usize; 5], dtype: DType) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, shape),
-        DType::F32 => ctx.from_host_f32(vals, shape),
-        other => {
-            let t = ctx.from_host_f32(vals, shape)?;
-            nn::to_dtype(ctx, &t, other)
-        }
-    }
-}
-
-fn upload_persistent_5d(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 5],
-    dtype: DType,
-) -> Result<Tensor> {
-    let mut persistent = ctx.alloc_persistent(shape, dtype)?;
-    ctx.scope(|s| {
-        let scratch = upload_5d(s, vals, shape, dtype)?;
-        nn::copy_into(s, &scratch, &mut persistent)
-    })?;
-    Ok(persistent)
-}
-
-fn upload_persistent_3d(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 3],
-    dtype: DType,
-) -> Result<Tensor> {
-    let mut persistent = ctx.alloc_persistent(shape, dtype)?;
-    ctx.scope(|s| {
-        let scratch = upload_3d(s, vals, shape, dtype)?;
-        nn::copy_into(s, &scratch, &mut persistent)
-    })?;
-    Ok(persistent)
-}
-
-fn upload_3d(ctx: &StepCtx, vals: &[f32], shape: [usize; 3], dtype: DType) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, shape),
-        DType::F32 => ctx.from_host_f32(vals, shape),
-        other => {
-            let t = ctx.from_host_f32(vals, shape)?;
-            nn::to_dtype(ctx, &t, other)
-        }
-    }
 }

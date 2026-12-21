@@ -9,21 +9,21 @@
 //!   segment action-tail tokens at KV-assembly time so CUDA attention requires **zero `row_bias`**.
 //! - **Post-segment noised KV write** helper (`cache_noise_sigma = 0.206897`, `t = 206.897`).
 
+#![forbid(unsafe_code)]
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use strassen::ctx::StepCtx;
-use strassen::nn;
-use strassen::tensor::{DType, Tensor};
+use strassen::author::{decode_f32_slice, encode_f32_slice};
+use strassen::DType;
 use strassen::{Error, Result};
 
 use crate::config::{
     HY_NOMAS_CACHE_NOISE_SIGMA, HY_NOMAS_PAST_FRAMES, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA,
 };
 
-/// Globally unique monotonic counter stamped on [`HyNomasKvCache`] whenever active GPU KV buffers
-/// are allocated, rebuilt, reset, or released so `StepGraph` geometry hashes never alias freed VAs
-/// across sessions, evictions, or turn rollbacks.
+/// Globally unique monotonic counter stamped on [`HyNomasKvCache`] whenever active KV buffers
+/// are allocated, rebuilt, reset, or released.
 static NEXT_KV_BUFFER_GEN: AtomicU64 = AtomicU64::new(1);
 
 #[inline]
@@ -39,7 +39,7 @@ pub enum KvStorageDtype {
     #[default]
     Float,
     /// Per-`(batch, token, head)` symmetric INT8 quantization (`I8` values + `F32` scales),
-    /// halving KV VRAM to ~1.9 GB at 720p (`past_frames = 18`, 54 layers) for single-4090 mode.
+    /// halving KV storage for single-4090 24 GB mode.
     Int8,
 }
 
@@ -108,17 +108,14 @@ pub fn temporal_context_frame_indices(
     let mut distances = Vec::with_capacity(n);
     for i in 0..n {
         let u = (i as f64) / denom;
-        // NumPy/PyTorch `rint`: round-half-to-even; f64::round_ties_even() matches IEEE-754 rint.
         let offset = (span * u.powf(gamma)).round_ties_even() as usize;
         distances.push((i + offset).min(total_frames - 1));
     }
-    // Reverse to chronological order `[T - 1 - d_{N-1}, ..., T - 1 - d_0]`.
     let mut out: Vec<usize> = distances
         .into_iter()
         .rev()
         .map(|d| total_frames - 1 - d)
         .collect();
-    // Deduplicate in the unlikely case of extreme gamma rounding collisions while keeping order.
     out.dedup();
     out
 }
@@ -165,7 +162,6 @@ impl Int8QuantizedKv {
             *scale_slot = scale;
             let inv = 1.0 / scale;
             for d in 0..head_dim {
-                // Rust's `f32::round` is round-half-away-from-zero, matching `int8_kv_cache.py`.
                 let v = (row[d] * inv).round().clamp(-127.0, 127.0) as i8;
                 q[base + d] = v;
             }
@@ -345,14 +341,17 @@ pub struct ArchivedSegment {
     pub layers: Vec<ArchivedLayerKv>,
 }
 
-/// Active per-layer KV history materialized for fast attention reads on the current turn.
+/// Active per-layer KV history stored as compact typed bytes (`Float`) or per-token-head `Int8`,
+/// streamed one layer at a time into `strassen::author` per-layer graphs so peak GPU KV memory
+/// stays strictly at 1 layer (`~130 MiB` staging) instead of pinning all 54 layers in one arena.
 #[derive(Debug, Clone)]
 #[allow(clippy::large_enum_variant)]
 enum ActiveLayerBuffer {
     Empty,
     Float {
-        k: Tensor,
-        v: Tensor,
+        dtype: DType,
+        k: Vec<u8>,
+        v: Vec<u8>,
     },
     Int8 {
         k: Int8QuantizedKv,
@@ -373,12 +372,12 @@ pub struct HyNomasKvCache {
     active_token_len: usize,
     active_frame_ids: Vec<usize>,
     active_layers: Vec<ActiveLayerBuffer>,
-    /// Globally unique buffer generation bumped on `new`, `reset`, `rebuild_active_from_archive`,
-    /// and `release_gpu_active` to guarantee CUDA `StepGraph` invalidation whenever backing VAs change.
+    /// Globally unique monotonic generation bumped on `new`, `reset`, `rebuild_active_from_archive`,
+    /// `set_storage`, and `release_gpu_active`.
     buffer_generation: u64,
-    /// `true` after [`Self::release_gpu_active`] dropped resident GPU KV buffers while retaining
+    /// `true` after [`Self::release_gpu_active`] dropped active Float buffers while retaining
     /// the CPU archive; triggers transparent lazy rebuild on [`Self::ensure_active_ready`].
-    active_gpu_dirty: bool,
+    active_dirty: bool,
     /// Staging buffers populated during the post-segment noised KV write pass (`update_cache = true`).
     staging_layers: Vec<Option<ArchivedLayerKv>>,
     /// CPU archive of every committed segment (supports SWA rebuild + instant turn rollback).
@@ -402,13 +401,13 @@ impl HyNomasKvCache {
             active_frame_ids: Vec::new(),
             active_layers: vec![ActiveLayerBuffer::Empty; n],
             buffer_generation: next_kv_buffer_gen(),
-            active_gpu_dirty: false,
+            active_dirty: false,
             staging_layers: vec![None; n],
             archive: Vec::new(),
         })
     }
 
-    /// Globally unique generation identifying the current resident active KV buffer VAs.
+    /// Globally unique generation identifying the current active KV buffer contents.
     #[inline]
     pub fn buffer_generation(&self) -> u64 {
         self.buffer_generation
@@ -462,7 +461,7 @@ impl HyNomasKvCache {
         self.active_layers.fill(ActiveLayerBuffer::Empty);
         self.staging_layers.fill(None);
         self.archive.clear();
-        self.active_gpu_dirty = false;
+        self.active_dirty = false;
         self.buffer_generation = next_kv_buffer_gen();
     }
 
@@ -474,7 +473,7 @@ impl HyNomasKvCache {
     }
 
     /// Switch active KV storage precision (e.g. automatic `Float` -> `Int8` fallback under tight
-    /// VRAM), releasing any resident GPU Float buffers while preserving the CPU archive for lazy
+    /// VRAM), releasing any active Float buffers while preserving the CPU archive for lazy
     /// rebuild on the next [`Self::ensure_active_ready`] call.
     pub fn set_storage(&mut self, storage: KvStorageDtype) {
         if self.config.storage == storage {
@@ -482,28 +481,28 @@ impl HyNomasKvCache {
         }
         self.config.storage = storage;
         self.active_layers.fill(ActiveLayerBuffer::Empty);
-        self.active_gpu_dirty = !self.archive.is_empty();
+        self.active_dirty = !self.archive.is_empty();
         self.buffer_generation = next_kv_buffer_gen();
     }
 
-    /// Release resident GPU active KV tensors (e.g. on `Map(Level::Ram)` / `release_gpu_ephemera`)
-    /// while preserving the CPU archive and `global_frame_counter` so the next turn lazily rebuilds
-    /// GPU buffers transparently via [`Self::ensure_active_ready`].
+    /// Release active Float KV buffers (e.g. on session idle / before decode) while preserving
+    /// the CPU archive and `global_frame_counter` so the next turn lazily rebuilds them
+    /// transparently via [`Self::ensure_active_ready`].
     pub fn release_gpu_active(&mut self) {
         for buf in &mut self.active_layers {
             if matches!(buf, ActiveLayerBuffer::Float { .. }) {
                 *buf = ActiveLayerBuffer::Empty;
             }
         }
-        self.active_gpu_dirty = !self.archive.is_empty();
+        self.active_dirty = !self.archive.is_empty();
         self.buffer_generation = next_kv_buffer_gen();
     }
 
-    /// Lazily restore resident GPU active KV buffers from the CPU archive if [`Self::release_gpu_active`]
-    /// previously evicted them.
-    pub fn ensure_active_ready(&mut self, ctx: &StepCtx, active_dtype: DType) -> Result<()> {
-        if self.active_gpu_dirty {
-            self.rebuild_active_from_archive(ctx, active_dtype)?;
+    /// Lazily restore active KV buffers from the CPU archive if [`Self::release_gpu_active`]
+    /// or [`Self::set_storage`] previously cleared them.
+    pub fn ensure_active_ready(&mut self, active_dtype: DType) -> Result<()> {
+        if self.active_dirty {
+            self.rebuild_active_from_archive(active_dtype)?;
         }
         Ok(())
     }
@@ -514,27 +513,19 @@ impl HyNomasKvCache {
             .iter()
             .map(|buf| match buf {
                 ActiveLayerBuffer::Empty => 0,
-                ActiveLayerBuffer::Float { k, v } => {
-                    k.numel() * dtype_byte_size(k.dtype()) + v.numel() * dtype_byte_size(v.dtype())
-                }
+                ActiveLayerBuffer::Float { k, v, .. } => k.len() + v.len(),
                 ActiveLayerBuffer::Int8 { k, v } => k.byte_size() + v.byte_size(),
             })
             .sum()
     }
 
-    /// Materialize the active history `(k_hist, v_hist)` (`[B, L_hist, H, D]` in `target_dtype`)
-    /// for `layer_idx` inside the current `StepCtx` scratch scope.
-    ///
-    /// - For `KvStorageDtype::Float`: returns zero-copy clones of the active persistent tensors
-    ///   (cast only if dtype differs).
-    /// - For `KvStorageDtype::Int8`: dequantizes ONLY the valid active prefix into a transient
-    ///   scratch tensor in `target_dtype`, keeping persistent storage at ~1 byte/element!
-    pub fn read_layer_history(
+    /// Materialize the active history `(k_hist_bytes, v_hist_bytes)` (`[B, L_hist, H, D]` encoded
+    /// in `target_dtype`) for `layer_idx`.
+    pub fn read_layer_history_bytes(
         &self,
-        ctx: &StepCtx,
         layer_idx: usize,
         target_dtype: DType,
-    ) -> Result<Option<(Tensor, Tensor)>> {
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if layer_idx >= self.active_layers.len() {
             return Err(Error::Config(format!(
                 "HyNomasKvCache layer_idx {layer_idx} out of bounds (num_layers={})",
@@ -543,71 +534,77 @@ impl HyNomasKvCache {
         }
         match &self.active_layers[layer_idx] {
             ActiveLayerBuffer::Empty => Ok(None),
-            ActiveLayerBuffer::Float { k, v } => {
-                let kf = if k.dtype() == target_dtype {
-                    k.clone()
+            ActiveLayerBuffer::Float { dtype, k, v } => {
+                if *dtype == target_dtype {
+                    Ok(Some((k.clone(), v.clone())))
                 } else {
-                    nn::to_dtype(ctx, k, target_dtype)?
-                };
-                let vf = if v.dtype() == target_dtype {
-                    v.clone()
-                } else {
-                    nn::to_dtype(ctx, v, target_dtype)?
-                };
-                Ok(Some((kf, vf)))
+                    let kf = decode_f32_slice(k, *dtype).map_err(|e| Error::Config(e.to_string()))?;
+                    let vf = decode_f32_slice(v, *dtype).map_err(|e| Error::Config(e.to_string()))?;
+                    let kb = encode_f32_slice(&kf, target_dtype)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    let vb = encode_f32_slice(&vf, target_dtype)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    Ok(Some((kb, vb)))
+                }
             }
             ActiveLayerBuffer::Int8 { k, v } => {
-                let k_f32 = k.dequantize();
-                let v_f32 = v.dequantize();
-                let shape = [k.batch, k.seq_len, k.heads, k.head_dim];
-                let kf = upload_f32_as_dtype(ctx, &k_f32, shape, target_dtype)?;
-                let vf = upload_f32_as_dtype(ctx, &v_f32, shape, target_dtype)?;
-                Ok(Some((kf, vf)))
+                let kf = k.dequantize();
+                let vf = v.dequantize();
+                let kb = encode_f32_slice(&kf, target_dtype)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                let vb = encode_f32_slice(&vf, target_dtype)
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                Ok(Some((kb, vb)))
             }
         }
     }
 
-    /// Record one layer's current-segment `[img_k, txt_k]` / `[img_v, txt_v]` during the
-    /// post-segment noised KV write pass (`cache_noise_sigma = 0.206897`).
-    ///
-    /// After all `num_layers` blocks have called `stage_layer_kv`, call [`Self::commit_staged_segment`]
-    /// to append the segment to the CPU archive, run `temporal_context(past_frames, gamma)` SWA
-    /// eviction, rebuild the active cache, and advance `global_frame_counter`.
-    pub fn stage_layer_kv(
+    /// Record one layer's current-segment `[img_k, txt_k]` / `[img_v, txt_v]` from FP32 buffers
+    /// of shape `[B, S, H, D]` during the post-segment noised KV write pass.
+    pub fn stage_layer_kv_f32(
         &mut self,
-        ctx: &StepCtx,
         layer_idx: usize,
-        k_seg: &Tensor,
-        v_seg: &Tensor,
+        k_vals: Vec<f32>,
+        v_vals: Vec<f32>,
+        shape: [usize; 4],
     ) -> Result<()> {
         if layer_idx >= self.staging_layers.len() {
             return Err(Error::Config(format!(
-                "HyNomasKvCache::stage_layer_kv layer {layer_idx} out of bounds"
+                "HyNomasKvCache::stage_layer_kv_f32 layer {layer_idx} out of bounds"
             )));
         }
-        let (b, s, h, d) = (k_seg.dim(0)?, k_seg.dim(1)?, k_seg.dim(2)?, k_seg.dim(3)?);
+        let [b, s, h, d] = shape;
         if b != self.batch || h != self.config.num_heads || d != self.config.head_dim {
             return Err(Error::Config(format!(
-                "HyNomasKvCache::stage_layer_kv shape mismatch {:?} vs expected [{}, *, {}, {}]",
-                k_seg.shape(),
-                self.batch,
-                self.config.num_heads,
-                self.config.head_dim
+                "HyNomasKvCache::stage_layer_kv_f32 shape mismatch {shape:?} vs expected [{}, *, {}, {}]",
+                self.batch, self.config.num_heads, self.config.head_dim
             )));
         }
-        let k_vals = ctx.to_host_f32(k_seg)?;
-        let v_vals = ctx.to_host_f32(v_seg)?;
-        let archived = ArchivedLayerKv::from_f32(
-            self.config.storage,
-            k_vals,
-            v_vals,
-            b,
-            s,
-            h,
-            d,
-        )?;
+        let expected = b * s * h * d;
+        if k_vals.len() != expected || v_vals.len() != expected {
+            return Err(Error::Config(format!(
+                "HyNomasKvCache::stage_layer_kv_f32 len ({}, {}) != expected {expected}",
+                k_vals.len(),
+                v_vals.len()
+            )));
+        }
+        let archived = ArchivedLayerKv::from_f32(self.config.storage, k_vals, v_vals, b, s, h, d)?;
         self.staging_layers[layer_idx] = Some(archived);
         Ok(())
+    }
+
+    /// Record one layer's current-segment `[img_k, txt_k]` / `[img_v, txt_v]` from raw `dtype` bytes.
+    pub fn stage_layer_kv_bytes(
+        &mut self,
+        layer_idx: usize,
+        k_bytes: &[u8],
+        v_bytes: &[u8],
+        dtype: DType,
+        shape: [usize; 4],
+    ) -> Result<()> {
+        let k_vals = decode_f32_slice(k_bytes, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        let v_vals = decode_f32_slice(v_bytes, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        self.stage_layer_kv_f32(layer_idx, k_vals, v_vals, shape)
     }
 
     /// Commit the staged segment across all layers into the CPU archive, advance
@@ -616,7 +613,6 @@ impl HyNomasKvCache {
     #[allow(clippy::too_many_arguments)]
     pub fn commit_staged_segment(
         &mut self,
-        ctx: &StepCtx,
         num_frames: usize,
         tokens_per_frame: usize,
         text_tokens_total: usize,
@@ -657,27 +653,22 @@ impl HyNomasKvCache {
         };
         self.global_frame_counter += num_frames;
         self.archive.push(seg);
-        self.rebuild_active_from_archive(ctx, active_dtype)
+        self.rebuild_active_from_archive(active_dtype)
     }
 
     /// Roll back the last committed turn from the CPU archive and rebuild active KV history.
-    pub fn rollback_last_turn(&mut self, ctx: &StepCtx, active_dtype: DType) -> Result<bool> {
+    pub fn rollback_last_turn(&mut self, active_dtype: DType) -> Result<bool> {
         if self.archive.is_empty() {
             return Ok(false);
         }
         let target = self.archive.len() - 1;
-        self.rollback_to_turns(ctx, target, active_dtype)?;
+        self.rollback_to_turns(target, active_dtype)?;
         Ok(true)
     }
 
     /// Roll back to exactly `target_turns` committed turns (restoring `global_frame_counter` and
     /// active SWA KV history cleanly from the CPU archive).
-    pub fn rollback_to_turns(
-        &mut self,
-        ctx: &StepCtx,
-        target_turns: usize,
-        active_dtype: DType,
-    ) -> Result<()> {
+    pub fn rollback_to_turns(&mut self, target_turns: usize, active_dtype: DType) -> Result<()> {
         if target_turns > self.archive.len() {
             return Err(Error::Config(format!(
                 "HyNomasKvCache::rollback_to_turns({target_turns}) exceeds committed_turns ({})",
@@ -686,12 +677,12 @@ impl HyNomasKvCache {
         }
         self.archive.truncate(target_turns);
         self.global_frame_counter = self.archive.iter().map(|s| s.num_frames).sum();
-        self.rebuild_active_from_archive(ctx, active_dtype)
+        self.rebuild_active_from_archive(active_dtype)
     }
 
     /// Rebuild active per-layer KV buffers from `self.archive` using
     /// `temporal_context(past_frames, gamma)` eviction and cross-segment action-tail hiding.
-    fn rebuild_active_from_archive(&mut self, ctx: &StepCtx, active_dtype: DType) -> Result<()> {
+    fn rebuild_active_from_archive(&mut self, active_dtype: DType) -> Result<()> {
         let selected_frames = temporal_context_frame_indices(
             self.global_frame_counter,
             self.config.past_frames,
@@ -699,7 +690,7 @@ impl HyNomasKvCache {
         );
         self.active_frame_ids = selected_frames.clone();
 
-        self.active_gpu_dirty = false;
+        self.active_dirty = false;
         self.buffer_generation = next_kv_buffer_gen();
 
         if selected_frames.is_empty() || self.archive.is_empty() {
@@ -708,8 +699,6 @@ impl HyNomasKvCache {
             return Ok(());
         }
 
-        // For each archived segment, determine which local token indices (selected frames +
-        // segment text head tokens if >= 1 frame from that segment survived SWA eviction) are kept.
         let mut seg_selections: Vec<(usize, Vec<usize>)> = Vec::new();
         let mut total_tokens = 0usize;
         for (seg_idx, seg) in self.archive.iter().enumerate() {
@@ -733,8 +722,6 @@ impl HyNomasKvCache {
                     tok_ids.push(start + offset);
                 }
             }
-            // Append segment text tokens: exclude action tail on cross-segment history when
-            // `cross_segment_text_head_only == true`, and skip invalid padded text slots.
             let txt_limit = if self.config.cross_segment_text_head_only {
                 seg.text_head_len
             } else {
@@ -781,9 +768,15 @@ impl HyNomasKvCache {
 
             self.active_layers[layer_idx] = match self.config.storage {
                 KvStorageDtype::Float => {
-                    let k_t = upload_persistent_f32(ctx, &k_all, [b, total_tokens, h, d], active_dtype)?;
-                    let v_t = upload_persistent_f32(ctx, &v_all, [b, total_tokens, h, d], active_dtype)?;
-                    ActiveLayerBuffer::Float { k: k_t, v: v_t }
+                    let k_b = encode_f32_slice(&k_all, active_dtype)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    let v_b = encode_f32_slice(&v_all, active_dtype)
+                        .map_err(|e| Error::Config(e.to_string()))?;
+                    ActiveLayerBuffer::Float {
+                        dtype: active_dtype,
+                        k: k_b,
+                        v: v_b,
+                    }
                 }
                 KvStorageDtype::Int8 => ActiveLayerBuffer::Int8 {
                     k: Int8QuantizedKv::quantize(&k_all, b, total_tokens, h, d)?,
@@ -812,42 +805,4 @@ pub fn apply_cache_noise_f32(x0: &[f32], eps: &[f32], sigma: f32) -> Result<Vec<
         .zip(eps.iter())
         .map(|(&x, &e)| keep * x + sigma * e)
         .collect())
-}
-
-fn dtype_byte_size(dt: DType) -> usize {
-    match dt {
-        DType::F32 | DType::I32 => 4,
-        DType::Bf16 | DType::Fp16 => 2,
-        _ => 1,
-    }
-}
-
-fn upload_f32_as_dtype(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 4],
-    dtype: DType,
-) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, shape),
-        DType::F32 => ctx.from_host_f32(vals, shape),
-        other => {
-            let t = ctx.from_host_f32(vals, shape)?;
-            nn::to_dtype(ctx, &t, other)
-        }
-    }
-}
-
-fn upload_persistent_f32(
-    ctx: &StepCtx,
-    vals: &[f32],
-    shape: [usize; 4],
-    dtype: DType,
-) -> Result<Tensor> {
-    let mut persistent = ctx.alloc_persistent(shape, dtype)?;
-    ctx.scope(|s| {
-        let scratch = upload_f32_as_dtype(s, vals, shape, dtype)?;
-        nn::copy_into(s, &scratch, &mut persistent)
-    })?;
-    Ok(persistent)
 }

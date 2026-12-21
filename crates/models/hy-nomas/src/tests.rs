@@ -1,13 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use strassen::DType;
+use strassen::author::encode_f32_slice;
 use strassen::engine::Engine;
+use strassen::exec::{ExecBackend, HardwareBudget};
 use strassen::{DitArchitecture, QuantLane, SmArch};
-use strassen::diffusion::f32_to_bf16_bits;
-use strassen::ctx::StepCtx;
-use strassen::graph::StepGraph;
-use strassen::tensor::DType;
-use strassen::weights::WeightLoader;
 use tensorfs::format::{Body, ClassRef, Component, Dtype, Location, Tensor as TfsTensor};
 
 use crate::camera::{
@@ -21,13 +19,13 @@ use crate::config::{
     HY_NOMAS_EXPECTED_DIT_TENSORS, HY_NOMAS_EXPECTED_PIXELUMM_TENSORS, HY_NOMAS_FLOW_SHIFT,
     HY_NOMAS_PAST_FRAMES, HY_NOMAS_ROTATION_SCALE, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA,
     HyNomasActionSpan, HyNomasConfig, HyNomasModel, HyNomasPromptSpec, HyNomasTurnMemoryRequest,
-    estimate_hy_nomas_memory_breakdown,
-    estimate_hy_nomas_resident_weight_floor_bytes, hy_nomas_distilled_sigmas,
-    hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt, hy_nomas_persistent_kv_gpu_bytes,
-    hy_nomas_persistent_kv_host_bytes, looks_like_hy_nomas_component, plan_hy_nomas_kv_admission,
+    estimate_hy_nomas_memory_breakdown, estimate_hy_nomas_resident_weight_floor_bytes,
+    hy_nomas_distilled_sigmas, hy_nomas_format_json_prompt, hy_nomas_format_qwen_prompt,
+    hy_nomas_persistent_kv_gpu_bytes, hy_nomas_persistent_kv_host_bytes,
+    looks_like_hy_nomas_component, plan_hy_nomas_kv_admission,
 };
-use crate::dcae_v::{DcaeV, DcaeVConfig, DcaeVTileConfig};
-use crate::dit::{HyNomasDiT, HyNomasForwardInput};
+use crate::dcae_v::{DcaeV, DcaeVConfig, DcaeVTileConfig, derive_dcae_v_manifest};
+use crate::dit::{HyNomasDiT, HyNomasForwardInput, default_hw_budget};
 use crate::kv_cache::{
     HyNomasKvCache, Int8QuantizedKv, KvCacheConfig, KvStorageDtype, apply_cache_noise_f32,
     temporal_context_frame_indices,
@@ -37,8 +35,8 @@ use crate::pipeline::{
 };
 use crate::pixelumm::{
     PixelUmmConfig, PixelUmmDecoder, PixelUmmTileLayout, apply_split_fp32_qk_norm_and_mrope_cpu_ref,
-    compute_sensenova_mrope_tables, pixelumm_cosine_blend_weight, pixelumm_patchify,
-    pixelumm_unpatchify,
+    compute_sensenova_mrope_tables, derive_pixelumm_manifest, pixelumm_cosine_blend_weight,
+    pixelumm_patchify_f32, pixelumm_unpatchify_f32,
 };
 
 const HY_NOMAS_FAMILY_JSON: &str = include_str!("../../../tensorfs-tools/families/hy-nomas.json");
@@ -54,33 +52,6 @@ fn deterministic_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
         out.push(u * scale);
     }
     out
-}
-
-fn make_bf16_bytes(vals: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(vals.len() * 2);
-    for &v in vals {
-        out.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-    }
-    out
-}
-
-fn build_synthetic_weights_from_manifest(
-    dry: WeightLoader,
-    seed: u64,
-) -> BTreeMap<String, Vec<u8>> {
-    let mut map = BTreeMap::new();
-    for (idx, t) in dry.finish_manifest().to_expected_tensors().iter().enumerate() {
-        let numel: usize = t.shape.iter().map(|&d| d as usize).product();
-        let vals = if t.key.contains("norm") && t.key.ends_with(".weight") {
-            vec![1.0_f32; numel]
-        } else if t.key.ends_with(".bias") {
-            vec![0.0_f32; numel]
-        } else {
-            deterministic_vec(numel, seed.wrapping_add(idx as u64 * 17), 0.04)
-        };
-        map.insert(t.key.clone(), make_bf16_bytes(&vals));
-    }
-    map
 }
 
 #[test]
@@ -148,11 +119,8 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     );
 
     // 2. DC-AE-V 340-tensor exact bijection (169 encoder + 171 decoder).
-    let dcae_dry = WeightLoader::manifest();
-    let _ = DcaeV::load_full(&DcaeVConfig::f32t4c32(), &dcae_dry).unwrap();
-    let our_vae: BTreeMap<String, Vec<u64>> = dcae_dry
-        .finish_manifest()
-        .to_expected_tensors()
+    let our_vae: BTreeMap<String, Vec<u64>> = derive_dcae_v_manifest(&DcaeVConfig::f32t4c32())
+        .unwrap()
         .into_iter()
         .map(|t| (t.key, t.shape))
         .collect();
@@ -183,11 +151,8 @@ fn manifest_bijection_2268_dit_340_dcaev_and_476_pixelumm() {
     assert_eq!(our_vae, fam_vae, "DC-AE-V manifest must match hy-nomas.json 340/340");
 
     // 3. Default PixelUMM 476-tensor exact bijection.
-    let px_dry = WeightLoader::manifest();
-    let _ = PixelUmmDecoder::load(&PixelUmmConfig::qwen3_8b(), &px_dry).unwrap();
-    let our_px: BTreeMap<String, Vec<u64>> = px_dry
-        .finish_manifest()
-        .to_expected_tensors()
+    let our_px: BTreeMap<String, Vec<u64>> = derive_pixelumm_manifest(&PixelUmmConfig::qwen3_8b())
+        .unwrap()
         .into_iter()
         .map(|t| (t.key, t.shape))
         .collect();
@@ -249,7 +214,6 @@ fn prompt_json_and_qwen_template_multi_turn() {
 
 #[test]
 fn se3_camera_normalization_rotation_scale_2_5x_and_packing() {
-    // 1. Verify SO(3) rotation scaling by 2.5x via Rodrigues log/exp.
     let theta_deg = 10.0_f64;
     let pose = CameraExtrinsics::from_euler_xyz_t(0.0, theta_deg.to_radians(), 0.0, [0.0; 3]);
     let scaled_r = scale_so3_rotation_matrix(pose.rotation(), HY_NOMAS_ROTATION_SCALE);
@@ -257,11 +221,9 @@ fn se3_camera_normalization_rotation_scale_2_5x_and_packing() {
     let angle = (rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]).sqrt();
     assert!(
         (angle - (theta_deg * 2.5).to_radians()).abs() < 1e-9,
-        "SO(3) angle should scale by 2.5x: got {} rad",
-        angle
+        "SO(3) angle should scale by 2.5x: got {angle} rad",
     );
 
-    // 2. Verify relative-to-first-frame, framewise, displacement normalization, and 2.5x rotation.
     let raw = vec![
         CameraExtrinsics::from_euler_xyz_t(0.0, 0.2, 0.0, [5.0, 1.0, -2.0]),
         CameraExtrinsics::from_euler_xyz_t(0.0, 0.25, 0.0, [5.0, 1.0, 0.0]),
@@ -269,9 +231,7 @@ fn se3_camera_normalization_rotation_scale_2_5x_and_packing() {
     ];
     let norm = normalize_camera_extrinsics(&raw, 1.0, HY_NOMAS_ROTATION_SCALE).unwrap();
     assert_eq!(norm.len(), 3);
-    // Frame 0 must be identity!
     assert_eq!(norm[0], CameraExtrinsics::identity());
-    // Max displacement L2 norm across frames must equal 1.0!
     let max_disp = norm
         .iter()
         .map(|p| {
@@ -280,23 +240,19 @@ fn se3_camera_normalization_rotation_scale_2_5x_and_packing() {
         })
         .fold(0.0_f64, f64::max);
     assert!((max_disp - 1.0).abs() < 1e-9);
-    // Frame 1 delta yaw was 0.05 rad -> scaled by 2.5x -> 0.125 rad!
     let rv1 = so3_log(norm[1].rotation());
     let ang1 = (rv1[0] * rv1[0] + rv1[1] * rv1[1] + rv1[2] * rv1[2]).sqrt();
     assert!((ang1 - 0.125).abs() < 1e-6, "expected 0.125 rad, got {ang1}");
 
-    // 3. Front-padding and 4-frame packing (`[T_lat, 64]`): 5 poses -> pad 3 -> 8 -> T_lat = 2.
     let poses5 = CameraPreset::OrbitLeft.generate_poses(5, 24.0);
     let norm5 = normalize_camera_extrinsics(&poses5, 1.0, HY_NOMAS_ROTATION_SCALE).unwrap();
     let (packed, t_lat) = pack_extrinsics_to_latent_frames(&norm5).unwrap();
     assert_eq!(t_lat, 2);
     assert_eq!(packed.len(), 128);
-    // First 3 padded frames equal frame 0 (identity).
     for pad_i in 0..3 {
         assert_eq!(&packed[pad_i * 16..(pad_i + 1) * 16], &norm5[0].m.map(|v| v as f32));
     }
 
-    // 4. All presets + WASD resolve cleanly.
     for preset in [
         CameraPreset::Static,
         CameraPreset::PanLeft,
@@ -327,7 +283,6 @@ fn se3_camera_normalization_rotation_scale_2_5x_and_packing() {
 
 #[test]
 fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
-    // 1. Verify `temporal_context(past_frames=18, gamma=2.0)` SWA eviction formula.
     let small = temporal_context_frame_indices(10, HY_NOMAS_PAST_FRAMES, HY_NOMAS_TEMPORAL_CONTEXT_GAMMA);
     assert_eq!(small, (0..10).collect::<Vec<_>>());
 
@@ -338,12 +293,10 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
     for w in ev.windows(2) {
         assert!(w[0] < w[1], "selected frame indices must be strictly increasing");
     }
-    // With gamma=2.0, gap near newest frames must be much smaller than gap near frame 0.
     let early_gap = ev[1] - ev[0];
     let late_gap = ev[17] - ev[16];
     assert!(late_gap <= early_gap, "gamma=2.0 must concentrate density on recent frames");
 
-    // 2. Verify INT8 per-(batch, token, head) quantization accuracy & byte reduction.
     let vals = deterministic_vec(6 * 4 * 16, 123, 2.0);
     let q = Int8QuantizedKv::quantize(&vals, 1, 6, 4, 16).unwrap();
     let dq = q.dequantize();
@@ -354,10 +307,6 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
         .fold(0.0_f32, f32::max);
     assert!(max_err < 0.02, "INT8 KV max dequant error too large: {max_err}");
     assert!(q.byte_size() < vals.len() * 2, "INT8 KV must be smaller than BF16");
-
-    // 3. Full multi-segment commit, SWA eviction, cross-segment action-tail hiding, and CPU rollback!
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
-    let ctx = StepCtx::with_engine(Arc::clone(&engine), 16 * 1024 * 1024).unwrap();
 
     for storage in [KvStorageDtype::Float, KvStorageDtype::Int8] {
         let kv_cfg = KvCacheConfig {
@@ -372,28 +321,24 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
         };
         let mut cache = HyNomasKvCache::new(kv_cfg, 1).unwrap();
 
-        // Commit 3 turns, each with 2 latent frames (4 tokens/frame = 8 img) + 5 txt (head=3, tail=2).
         for turn in 0..3 {
             let seq_len = 2 * 4 + 5;
             for l in 0..2 {
                 let kv_data = deterministic_vec(seq_len * 2 * 8, 1000 + (turn * 10 + l) as u64, 1.0);
-                let k = ctx.from_host_f32(&kv_data, [1, seq_len, 2, 8]).unwrap();
-                let v = ctx.from_host_f32(&kv_data, [1, seq_len, 2, 8]).unwrap();
-                cache.stage_layer_kv(&ctx, l, &k, &v).unwrap();
+                cache
+                    .stage_layer_kv_f32(l, kv_data.clone(), kv_data, [1, seq_len, 2, 8])
+                    .unwrap();
             }
             cache
-                .commit_staged_segment(&ctx, 2, 4, 5, 3, None, DType::F32)
+                .commit_staged_segment(2, 4, 5, 3, None, DType::F32)
                 .unwrap();
         }
-        // Total frames = 6 > past_frames = 4 -> SWA retains exactly 4 frames!
         assert_eq!(cache.global_frame_counter(), 6);
         assert_eq!(cache.committed_turns(), 3);
         assert_eq!(cache.active_frame_ids().len(), 4);
         assert_eq!(cache.active_frame_ids()[0], 0);
         assert_eq!(*cache.active_frame_ids().last().unwrap(), 5);
 
-        // Verify cross-segment action-tail hiding: each retained segment contributes ONLY 3 text
-        // head tokens (NOT all 5!).
         let retained_segs: BTreeSet<usize> = cache
             .active_frame_ids()
             .iter()
@@ -403,20 +348,18 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
         assert_eq!(cache.active_token_len(), expected_active_tokens);
 
         let (kh, vh) = cache
-            .read_layer_history(&ctx, 0, DType::F32)
+            .read_layer_history_bytes(0, DType::F32)
             .unwrap()
             .unwrap();
-        assert_eq!(kh.shape(), &[1, expected_active_tokens, 2, 8]);
-        assert_eq!(vh.shape(), &[1, expected_active_tokens, 2, 8]);
+        assert_eq!(kh.len(), expected_active_tokens * 2 * 8 * 4);
+        assert_eq!(vh.len(), expected_active_tokens * 2 * 8 * 4);
 
-        // Rollback last turn (turn 2) -> back to 2 turns, 4 frames (all 4 kept: 4*4 + 2*3 = 22).
-        assert!(cache.rollback_last_turn(&ctx, DType::F32).unwrap());
+        assert!(cache.rollback_last_turn(DType::F32).unwrap());
         assert_eq!(cache.committed_turns(), 2);
         assert_eq!(cache.global_frame_counter(), 4);
         assert_eq!(cache.active_token_len(), 4 * 4 + 2 * 3);
     }
 
-    // 4. Verify post-segment noised KV write math (`sigma = 0.206897`).
     let x0 = vec![1.0_f32; 8];
     let eps = vec![0.0_f32; 8];
     let noised = apply_cache_noise_f32(&x0, &eps, HY_NOMAS_CACHE_NOISE_SIGMA).unwrap();
@@ -424,132 +367,165 @@ fn kv_cache_int8_quant_temporal_context_swa_rollback_and_action_tail_hiding() {
 }
 
 #[test]
-fn dit_forward_camera_rope_shift_and_step_graph() {
+fn dit_forward_camera_rope_shift_warm_plan_cache_and_oom_stepdown() {
     let cfg = HyNomasConfig::tiny_test();
-    let dry = WeightLoader::manifest();
-    let _ = HyNomasDiT::load(&cfg, &dry).unwrap();
-    let weights = build_synthetic_weights_from_manifest(dry, 777);
+    let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
+    let mut dit = HyNomasDiT::synthetic(Arc::clone(&engine), cfg.clone(), 777, DType::F32, budget).unwrap();
 
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
-    let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), weights, 0);
-    let mut dit = HyNomasDiT::load(&cfg, &loader).unwrap();
-
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-    let lat = ctx
-        .from_host_f32(&deterministic_vec(4 * 2 * 2 * 2, 11, 0.5), [1, 4, 2, 2, 2])
-        .unwrap();
-    let txt = ctx
-        .from_host_f32(&deterministic_vec(5 * cfg.text_embed_dim, 22, 0.5), [1, 5, cfg.text_embed_dim])
-        .unwrap();
-    let cam = ctx
-        .from_host_f32(&deterministic_vec(2 * 64, 33, 0.5), [1, 2, 64])
-        .unwrap();
-
-    let mut graph = StepGraph::with_slot_namespace(true, 0x484E);
+    let lat = deterministic_vec(4 * 2 * 2 * 2, 11, 0.5);
+    let txt = deterministic_vec(5 * cfg.text_embed_dim, 22, 0.5);
+    let cam = deterministic_vec(2 * 64, 33, 0.5);
 
     // 1. Forward without camera vs with camera must differ (proves ActionModule runs cleanly).
     let out_no_cam = dit
         .forward(
-            &mut ctx,
             &HyNomasForwardInput {
-                latents: &lat,
-                text_hidden_states: &txt,
+                latents_f32: &lat,
+                latent_shape: [1, 4, 2, 2, 2],
+                text_hidden_states_f32: &txt,
+                text_shape: [1, 5, cfg.text_embed_dim],
                 timesteps: &[500.0],
-                camera_extrinsics: None,
+                camera_extrinsics_f32: None,
                 global_frame_counter: 0,
                 update_cache: false,
                 step_idx: 0,
                 total_steps: 2,
             },
             None,
-            Some(&mut graph),
         )
         .unwrap();
-    assert_eq!(out_no_cam.shape(), &[1, 4, 2, 2, 2]);
+    assert_eq!(out_no_cam.len(), 4 * 2 * 2 * 2);
 
     let out_with_cam = dit
         .forward(
-            &mut ctx,
             &HyNomasForwardInput {
-                latents: &lat,
-                text_hidden_states: &txt,
+                latents_f32: &lat,
+                latent_shape: [1, 4, 2, 2, 2],
+                text_hidden_states_f32: &txt,
+                text_shape: [1, 5, cfg.text_embed_dim],
                 timesteps: &[500.0],
-                camera_extrinsics: Some(&cam),
+                camera_extrinsics_f32: Some(&cam),
                 global_frame_counter: 0,
                 update_cache: false,
                 step_idx: 0,
                 total_steps: 2,
             },
             None,
-            Some(&mut graph),
         )
         .unwrap();
 
-    // 2. Shifted `global_frame_counter = 10` changes 3D RoPE positions.
+    // 2. Warm repeat with identical inputs is bit-identical and reuses the cached plan!
+    let out_warm = dit
+        .forward(
+            &HyNomasForwardInput {
+                latents_f32: &lat,
+                latent_shape: [1, 4, 2, 2, 2],
+                text_hidden_states_f32: &txt,
+                text_shape: [1, 5, cfg.text_embed_dim],
+                timesteps: &[500.0],
+                camera_extrinsics_f32: Some(&cam),
+                global_frame_counter: 0,
+                update_cache: false,
+                step_idx: 1,
+                total_steps: 2,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(out_with_cam, out_warm, "warm plan reuse must be bit-identical");
+
+    // 3. Shifted `global_frame_counter = 10` changes 3D RoPE positions.
     let out_shifted = dit
         .forward(
-            &mut ctx,
             &HyNomasForwardInput {
-                latents: &lat,
-                text_hidden_states: &txt,
+                latents_f32: &lat,
+                latent_shape: [1, 4, 2, 2, 2],
+                text_hidden_states_f32: &txt,
+                text_shape: [1, 5, cfg.text_embed_dim],
                 timesteps: &[500.0],
-                camera_extrinsics: Some(&cam),
+                camera_extrinsics_f32: Some(&cam),
                 global_frame_counter: 10,
                 update_cache: false,
                 step_idx: 1,
                 total_steps: 2,
             },
             None,
-            Some(&mut graph),
         )
         .unwrap();
 
-    let v_no = ctx.to_host_f32(&out_no_cam).unwrap();
-    let v_cam = ctx.to_host_f32(&out_with_cam).unwrap();
-    let v_shift = ctx.to_host_f32(&out_shifted).unwrap();
-    assert!(v_cam.iter().all(|v| v.is_finite()));
-    let cam_diff = v_no
+    assert!(out_with_cam.iter().all(|v| v.is_finite()));
+    let cam_diff = out_no_cam
         .iter()
-        .zip(v_cam.iter())
+        .zip(out_with_cam.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    let shift_diff = v_cam
+    let shift_diff = out_with_cam
         .iter()
-        .zip(v_shift.iter())
+        .zip(out_shifted.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
     assert!(cam_diff > 1e-6, "ActionModule must affect output (diff={cam_diff})");
     assert!(shift_diff > 1e-6, "global_frame_counter RoPE shift must affect output (diff={shift_diff})");
+
+    // 4. OOM step-down parity: tight cap stepping down residency tier matches unrestricted tier 0 bit-exact!
+    let tight_budget = HardwareBudget {
+        usable_vram_bytes: 512 * 1024,
+        vram_cap_bytes: Some(256 * 1024),
+        pcie_h2d_gbps: 25.0,
+        steps: 8,
+        block_compute_ms_hint: 5.0,
+    };
+    let mut dit_tight = HyNomasDiT::synthetic(Arc::clone(&engine), cfg.clone(), 777, DType::F32, tight_budget).unwrap();
+    let out_tight = dit_tight
+        .forward(
+            &HyNomasForwardInput {
+                latents_f32: &lat,
+                latent_shape: [1, 4, 2, 2, 2],
+                text_hidden_states_f32: &txt,
+                text_shape: [1, 5, cfg.text_embed_dim],
+                timesteps: &[500.0],
+                camera_extrinsics_f32: Some(&cam),
+                global_frame_counter: 0,
+                update_cache: false,
+                step_idx: 0,
+                total_steps: 2,
+            },
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        out_with_cam, out_tight,
+        "tight residency tier must produce bit-identical output"
+    );
+    assert_eq!(dit_tight.backend().target(), strassen::exec::ExecTarget::CpuRef);
 }
 
 #[test]
 fn dcae_v_encode_decode_temporal_and_spatial_tiling() {
     let cfg = DcaeVConfig::tiny_test();
-    let dry = WeightLoader::manifest();
-    let _ = DcaeV::load_full(&cfg, &dry).unwrap();
-    let weights = build_synthetic_weights_from_manifest(dry, 321);
+    let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
+    let vae = DcaeV::synthetic_full(Arc::clone(&engine), cfg, 321, DType::F32, budget).unwrap();
+    let mut enc = vae.encoder.unwrap();
+    let mut dec = vae.decoder.unwrap();
 
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
-    let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), weights, 0);
-    let vae = DcaeV::load_full(&cfg, &loader).unwrap();
-    let enc = vae.encoder.unwrap();
-    let dec = vae.decoder.unwrap();
-
-    let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-    // Video: [1, 3, 4 frames, 16x16] -> latent [1, 4, 2, 4, 4] (temporal=2, spatial=4)
-    let vid = ctx
-        .from_host_f32(&deterministic_vec(3 * 4 * 16 * 16, 44, 0.5), [1, 3, 4, 16, 16])
+    let vid = deterministic_vec(3 * 4 * 16 * 16, 44, 0.5);
+    let (lat, lat_shape) = enc
+        .encode_tiled_f32(&vid, [1, 3, 4, 16, 16], DcaeVTileConfig::default())
         .unwrap();
-    let lat = enc.encode_tiled(&ctx, &vid, DcaeVTileConfig::default()).unwrap();
-    assert_eq!(lat.shape(), &[1, 4, 2, 4, 4]);
+    assert_eq!(lat_shape, [1, 4, 2, 4, 4]);
 
-    // Decode untiled + spatially tiled (`spatial_tile_latents = Some(2), overlap = 1`).
-    let recon_full = dec.decode(&ctx, &lat, DcaeVTileConfig::default()).unwrap();
-    assert_eq!(recon_full.shape(), &[1, 3, 4, 16, 16]);
-    let recon_tiled = dec
-        .decode(
-            &ctx,
+    let (recon_full, full_shape) = dec
+        .decode_f32(&lat, lat_shape, DcaeVTileConfig::default())
+        .unwrap();
+    assert_eq!(full_shape, [1, 3, 4, 16, 16]);
+    assert_eq!(recon_full.len(), 3 * 4 * 16 * 16);
+
+    let (recon_tiled, tiled_shape) = dec
+        .decode_f32(
             &lat,
+            lat_shape,
             DcaeVTileConfig {
                 temporal_tile_latents: 1,
                 spatial_tile_latents: Some(2),
@@ -557,35 +533,26 @@ fn dcae_v_encode_decode_temporal_and_spatial_tiling() {
             },
         )
         .unwrap();
-    assert_eq!(recon_tiled.shape(), &[1, 3, 4, 16, 16]);
-    assert!(ctx
-        .to_host_f32(&recon_tiled)
-        .unwrap()
-        .iter()
-        .all(|v| v.is_finite()));
+    assert_eq!(tiled_shape, [1, 3, 4, 16, 16]);
+    assert!(recon_tiled.iter().all(|v| v.is_finite()));
 
-    // I2V repeated reference image seeding: single frame [1, 3, 1, 8, 8] repeated 4x -> [1, 4, 2, 2, 2].
-    let ref_img = ctx
-        .from_host_f32(&deterministic_vec(3 * 8 * 8, 55, 0.5), [1, 3, 1, 8, 8])
+    let ref_img = deterministic_vec(3 * 8 * 8, 55, 0.5);
+    let (_, ref_shape) = enc
+        .encode_repeated_reference_image_f32(&ref_img, [1, 3, 1, 8, 8], 4, DcaeVTileConfig::default())
         .unwrap();
-    let ref_lat = enc
-        .encode_repeated_reference_image(&ctx, &ref_img, 4, DcaeVTileConfig::default())
-        .unwrap();
-    assert_eq!(ref_lat.shape(), &[1, 4, 2, 2, 2]);
+    assert_eq!(ref_shape, [1, 4, 2, 2, 2]);
 }
 
 #[test]
 fn pixelumm_split_norm_mrope_3x3_local_attn_and_cosine_temporal_overlap() {
     let cfg = PixelUmmConfig::tiny_test();
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
-    let mut ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
+    let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
 
     // 1. Tubelet patchify/unpatchify exact round-trip.
     let vid_vals = deterministic_vec(3 * 4 * 8 * 8, 99, 1.0);
-    let vid = ctx.from_host_f32(&vid_vals, [1, 3, 4, 8, 8]).unwrap();
-    let patches = pixelumm_patchify(&ctx, &vid, cfg.tubelet).unwrap();
-    let unpatched = pixelumm_unpatchify(&ctx, &patches, (2, 4, 4), cfg.tubelet).unwrap();
-    let back = ctx.to_host_f32(&unpatched).unwrap();
+    let patches = pixelumm_patchify_f32(&vid_vals, [1, 3, 4, 8, 8], cfg.tubelet).unwrap();
+    let back = pixelumm_unpatchify_f32(&patches, 1, (2, 4, 4), cfg.tubelet).unwrap();
     assert_eq!(vid_vals, back);
 
     // 2. Split FP32 QK-norm + SenseNova split-half 3D MRoPE preserves split RMS norm magnitude.
@@ -610,7 +577,6 @@ fn pixelumm_split_norm_mrope_3x3_local_attn_and_cosine_temporal_overlap() {
         &sin,
         cfg.rope_sections(),
     );
-    // Rotation is orthogonal so RMS of each half must remain ~1.0!
     let half = cfg.head_dim / 2;
     let rms_t = (q[0..half].iter().map(|v| v * v).sum::<f32>() / (half as f32)).sqrt();
     let rms_hw = (q[half..cfg.head_dim].iter().map(|v| v * v).sum::<f32>() / (half as f32)).sqrt();
@@ -618,13 +584,12 @@ fn pixelumm_split_norm_mrope_3x3_local_attn_and_cosine_temporal_overlap() {
     assert!((rms_hw - 1.0).abs() < 1e-4, "split hw RMSNorm violated: {rms_hw}");
 
     // 3. 3×3 sliding-tile local attention triggers when tiles > 3 and clamps border centers inward.
-    let small_layout = PixelUmmTileLayout::build((2, 6, 6), 2); // 3x3 tiles -> full attn
+    let small_layout = PixelUmmTileLayout::build((2, 6, 6), 2);
     assert!(!small_layout.use_local);
-    let large_layout = PixelUmmTileLayout::build((2, 8, 8), 2); // 4x4 tiles -> 3x3 local attn
+    let large_layout = PixelUmmTileLayout::build((2, 8, 8), 2);
     assert!(large_layout.use_local);
     assert_eq!(large_layout.tiles_h, 4);
     assert_eq!(large_layout.tiles_w, 4);
-    // Corner tile (0,0) clamps center to (1,1) -> 3x3 neighborhood = 9 tiles * (2 frames * 2*2) = 72 tokens!
     assert_eq!(large_layout.neighborhood_token_indices[0].len(), 9 * 2 * 4);
 
     // 4. Cosine temporal overlap blend symmetry.
@@ -635,26 +600,13 @@ fn pixelumm_split_norm_mrope_3x3_local_attn_and_cosine_temporal_overlap() {
     assert!((w1 + w5 - 1.0).abs() < 1e-6);
     assert!(w1 > 0.0 && w1 < w3 && w3 < w5 && w5 < 1.0);
 
-    // 5. End-to-end PixelUMM decode exercising BOTH 3x3 local attention (4x4 tiles -> lh=4,lw=4)
-    //    AND multi-window cosine temporal overlap (total_t = 6 > window = 4, overlap = 2)!
-    let dry = WeightLoader::manifest();
-    let _ = PixelUmmDecoder::load(&cfg, &dry).unwrap();
-    let weights = build_synthetic_weights_from_manifest(dry, 888);
-    let loader = WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), weights, 0);
-    let mut decoder = PixelUmmDecoder::load(&cfg, &loader).unwrap();
-
-    // latent [1, 4, 6, 4, 4] -> token grid (6, 8, 8) -> 4x4 tiles (triggers 3x3 local attn!)
-    // and 6 > window 4 (triggers cosine overlap temporal windowing!).
-    let lat = ctx
-        .from_host_f32(&deterministic_vec(4 * 6 * 4 * 4, 701, 0.5), [1, 4, 6, 4, 4])
-        .unwrap();
-    let out = decoder.decode(&mut ctx, &lat).unwrap();
-    assert_eq!(out.shape(), &[1, 3, 12, 16, 16]);
-    assert!(ctx
-        .to_host_f32(&out)
-        .unwrap()
-        .iter()
-        .all(|v| v.is_finite()));
+    // 5. End-to-end PixelUMM decode exercising BOTH 3x3 local attention (4x4 tiles) AND cosine overlap!
+    let mut decoder =
+        PixelUmmDecoder::synthetic(Arc::clone(&engine), cfg, 888, DType::F32, budget).unwrap();
+    let lat = deterministic_vec(4 * 6 * 4 * 4, 701, 0.5);
+    let out = decoder.decode_f32(&lat, [1, 4, 6, 4, 4]).unwrap();
+    assert_eq!(out.len(), 3 * 12 * 16 * 16);
+    assert!(out.iter().all(|v| v.is_finite()));
 }
 
 struct CountingCallback {
@@ -673,28 +625,12 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     let dcae_cfg = DcaeVConfig::tiny_test();
     let px_cfg = PixelUmmConfig::tiny_test();
 
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
+    let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
 
-    let dit_dry = WeightLoader::manifest();
-    let _ = HyNomasDiT::load(&dit_cfg, &dit_dry).unwrap();
-    let dit_weights = build_synthetic_weights_from_manifest(dit_dry, 101);
+    let dit = HyNomasDiT::synthetic(Arc::clone(&engine), dit_cfg.clone(), 101, DType::F32, budget.clone()).unwrap();
+    let dcae = DcaeV::synthetic_full(Arc::clone(&engine), dcae_cfg, 202, DType::F32, budget.clone()).unwrap();
 
-    let dcae_dry = WeightLoader::manifest();
-    let _ = DcaeV::load_full(&dcae_cfg, &dcae_dry).unwrap();
-    let dcae_weights = build_synthetic_weights_from_manifest(dcae_dry, 202);
-
-    let dit = HyNomasDiT::load(
-        &dit_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dit_weights.clone(), 0),
-    )
-    .unwrap();
-    let dcae = DcaeV::load_full(
-        &dcae_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dcae_weights, 0),
-    )
-    .unwrap();
-
-    // 1. Optional Apache/MIT-clean DC-AE-V pipeline with INT8 KV cache.
     let mut pipe = HyNomasPipeline::new(
         Arc::clone(&engine),
         dit,
@@ -743,7 +679,6 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     assert_eq!(session.committed_turns(), 1);
     assert_eq!(session.global_frame_counter(), 2);
 
-    // Turn 2 continuation with new camera trajectory (`PanRight`) + new prompt!
     let cond2 = HyNomasConditioning::new(
         deterministic_vec(3 * dit_cfg.text_embed_dim, 2, 0.5),
         3,
@@ -776,7 +711,6 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     assert_eq!(session.committed_turns(), 2);
     assert_eq!(session.global_frame_counter(), 4);
 
-    // Rollback Turn 2 cleanly -> back to Turn 1 state.
     assert!(pipe.rollback_last_turn(&mut session).unwrap());
     assert_eq!(session.committed_turns(), 1);
     assert_eq!(session.global_frame_counter(), 2);
@@ -816,19 +750,8 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
     assert_eq!(i2v_next.global_frame_end, 4);
 
     // 3. Default PixelUMM pipeline E2E check.
-    let px_dry = WeightLoader::manifest();
-    let _ = PixelUmmDecoder::load(&px_cfg, &px_dry).unwrap();
-    let px_weights = build_synthetic_weights_from_manifest(px_dry, 303);
-    let dit2 = HyNomasDiT::load(
-        &dit_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dit_weights, 0),
-    )
-    .unwrap();
-    let px_dec = PixelUmmDecoder::load(
-        &px_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), px_weights, 0),
-    )
-    .unwrap();
+    let dit2 = HyNomasDiT::synthetic(Arc::clone(&engine), dit_cfg, 101, DType::F32, budget.clone()).unwrap();
+    let px_dec = PixelUmmDecoder::synthetic(Arc::clone(&engine), px_cfg, 303, DType::F32, budget).unwrap();
     let mut px_pipe = HyNomasPipeline::new(
         Arc::clone(&engine),
         dit2,
@@ -859,52 +782,28 @@ fn e2e_multi_turn_t2v_i2v_continuation_default_dcaev_and_optin_pixelumm() {
 }
 
 #[test]
-fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_step_graph() {
-    // Regression test for review fixes #2, #3, #4, #5, #7:
-    // - Multi-step (3 steps -> warmup + capture + replay) with `ctx.begin_step()` per step
-    // - Float KV cache `buffer_generation` strictly monotonic across commit / rollback / release_gpu_active / restore
-    // - `release_gpu_active()` drops GPU active KV buffers while CPU archive transparently restores them
-    // - `StepGraph` enabled across Turn 1 -> Turn 2 -> rollback Turn 2 -> regenerate Turn 2 -> release_gpu_active -> Turn 3
+fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly() {
     let dit_cfg = HyNomasConfig::tiny_test();
     let dcae_cfg = DcaeVConfig::tiny_test();
-    let engine = Arc::new(Engine::cpu(SmArch::Sm80));
+    let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
 
-    let dit_dry = WeightLoader::manifest();
-    let _ = HyNomasDiT::load(&dit_cfg, &dit_dry).unwrap();
-    let dit_weights = build_synthetic_weights_from_manifest(dit_dry, 555);
+    let dit = HyNomasDiT::synthetic(Arc::clone(&engine), dit_cfg.clone(), 555, DType::F32, budget.clone()).unwrap();
+    let mut dcae = DcaeV::synthetic_full(Arc::clone(&engine), dcae_cfg, 666, DType::F32, budget).unwrap();
 
-    let dcae_dry = WeightLoader::manifest();
-    let _ = DcaeV::load_full(&dcae_cfg, &dcae_dry).unwrap();
-    let dcae_weights = build_synthetic_weights_from_manifest(dcae_dry, 666);
-
-    let dit = HyNomasDiT::load(
-        &dit_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dit_weights, 0),
-    )
-    .unwrap();
-    let dcae = DcaeV::load_full(
-        &dcae_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dcae_weights, 0),
-    )
-    .unwrap();
-
-    // Verify safe default DC-AE-V tiling config.
     let def_tile = DcaeVTileConfig::default();
     assert!(def_tile.temporal_tile_latents <= 4);
     assert!(def_tile.spatial_tile_latents.is_some());
 
     // Verify DC-AE-V RmsNorm3d handles batch > 1 cleanly.
     {
-        let enc = dcae.encoder.as_ref().unwrap();
-        let dec = dcae.decoder.as_ref().unwrap();
-        let ctx = StepCtx::with_engine(Arc::clone(&engine), 32 * 1024 * 1024).unwrap();
-        let vid_b2 = ctx
-            .from_host_f32(&deterministic_vec(2 * 3 * 4 * 8 * 8, 909, 0.5), [2, 3, 4, 8, 8])
-            .unwrap();
-        let lat_b2 = enc.encode_tiled(&ctx, &vid_b2, def_tile).unwrap();
-        assert_eq!(lat_b2.shape(), &[2, 4, 2, 2, 2]);
-        let dec_b2 = dec.decode(&ctx, &lat_b2, def_tile).unwrap();
-        assert_eq!(dec_b2.shape(), &[2, 3, 4, 8, 8]);
+        let enc = dcae.encoder.as_mut().unwrap();
+        let dec = dcae.decoder.as_mut().unwrap();
+        let vid_b2 = deterministic_vec(2 * 3 * 4 * 8 * 8, 909, 0.5);
+        let (lat_b2, lat_b2_sh) = enc.encode_tiled_f32(&vid_b2, [2, 3, 4, 8, 8], def_tile).unwrap();
+        assert_eq!(lat_b2_sh, [2, 4, 2, 2, 2]);
+        let (_, dec_b2_sh) = dec.decode_f32(&lat_b2, lat_b2_sh, def_tile).unwrap();
+        assert_eq!(dec_b2_sh, [2, 3, 4, 8, 8]);
     }
 
     let mut pipe = HyNomasPipeline::new(
@@ -914,8 +813,6 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
         dcae.encoder,
     )
     .with_kv_storage(KvStorageDtype::Float);
-    // Explicitly enable StepGraph on CPU dry-run to exercise warmup -> capture -> replay + invalidation!
-    pipe.graph = StepGraph::with_slot_namespace(true, crate::pipeline::HY_NOMAS_GRAPH_SLOT_NAMESPACE);
 
     let mut session = pipe.new_session().unwrap();
     let gen0 = session.kv_cache.buffer_generation();
@@ -933,7 +830,6 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
     )
     .unwrap();
 
-    // Turn 1 (3 steps -> warmup + capture + replay).
     let _ = pipe
         .generate_turn(
             &mut session,
@@ -958,7 +854,6 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
     assert!(gen1 > gen0);
     assert!(session.kv_cache.active_storage_bytes() > 0);
 
-    // Turn 2 (3 steps).
     let _ = pipe
         .generate_turn(
             &mut session,
@@ -982,7 +877,6 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
     let gen2 = session.kv_cache.buffer_generation();
     assert!(gen2 > gen1);
 
-    // Rollback Turn 2 -> bumps buffer_generation -> regenerate Turn 2 with StepGraph active!
     assert!(pipe.rollback_last_turn(&mut session).unwrap());
     let gen_rb = session.kv_cache.buffer_generation();
     assert!(gen_rb > gen2);
@@ -1011,8 +905,6 @@ fn rollback_and_release_gpu_active_bump_generation_and_regenerate_cleanly_with_s
     assert_eq!(turn2_regen.turn_index, 1);
     assert_eq!(session.committed_turns(), 2);
 
-    // Simulate `Map(Level::Ram)` / `release_gpu_ephemera`: release GPU active KV buffers while
-    // keeping CPU archive intact, then continue Turn 3 seamlessly!
     let gen_before_rel = session.kv_cache.buffer_generation();
     session.kv_cache.release_gpu_active();
     assert_eq!(session.kv_cache.active_storage_bytes(), 0);
@@ -1050,25 +942,10 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
     let dit_cfg = HyNomasConfig::tiny_test();
     let dcae_cfg = DcaeVConfig::tiny_test();
     let engine = Engine::cpu(SmArch::Sm80);
+    let budget = default_hw_budget(&engine, None, None);
 
-    let dit_dry = WeightLoader::manifest();
-    let _ = HyNomasDiT::load(&dit_cfg, &dit_dry).unwrap();
-    let dit_weights = build_synthetic_weights_from_manifest(dit_dry, 555);
-
-    let dcae_dry = WeightLoader::manifest();
-    let _ = DcaeV::load_full(&dcae_cfg, &dcae_dry).unwrap();
-    let dcae_weights = build_synthetic_weights_from_manifest(dcae_dry, 666);
-
-    let dit = HyNomasDiT::load(
-        &dit_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dit_weights, 0),
-    )
-    .unwrap();
-    let dcae = DcaeV::load_full(
-        &dcae_cfg,
-        &WeightLoader::from_host_bytes_map_on_engine(Arc::clone(&engine), dcae_weights, 0),
-    )
-    .unwrap();
+    let dit = HyNomasDiT::synthetic(Arc::clone(&engine), dit_cfg.clone(), 555, DType::F32, budget.clone()).unwrap();
+    let dcae = DcaeV::synthetic_full(Arc::clone(&engine), dcae_cfg, 666, DType::F32, budget).unwrap();
 
     let mut pipe = HyNomasPipeline::new(
         Arc::clone(&engine),
@@ -1077,8 +954,6 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
         dcae.encoder,
     )
     .with_kv_storage(KvStorageDtype::Float);
-    pipe.graph =
-        StepGraph::with_slot_namespace(true, crate::pipeline::HY_NOMAS_GRAPH_SLOT_NAMESPACE);
 
     let cond = HyNomasConditioning::new(
         deterministic_vec(4 * dit_cfg.text_embed_dim, 11, 0.5),
@@ -1098,7 +973,6 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
         update_kv_cache: true,
     };
 
-    // 1. Baseline unpreempted turn.
     let mut base_session = pipe.new_session().unwrap();
     let base = pipe
         .generate_turn(&mut base_session, &params, &cond, None)
@@ -1145,7 +1019,6 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
         }
     }
 
-    // 2. Preempted run between step 0 and step 1 must produce bit-identical latents & pixels.
     let gate = StepYieldGate::new_arc();
     let steps_seen = Arc::new(AtomicUsize::new(0));
     let mut cb_yield = YieldTriggerCallback {
@@ -1177,7 +1050,6 @@ fn generate_turn_step_yield_gate_preserves_bit_identical_output_and_cancels_clea
     assert_eq!(yielded.latents_f32, base.latents_f32);
     assert_eq!(yielded.rgb_frames, base.rgb_frames);
 
-    // 3. Cancellation while yielded returns `Error::Cancelled` without running steps 2..3.
     let cancel_gate = StepYieldGate::new_arc();
     let cancel_steps = Arc::new(AtomicUsize::new(0));
     let mut cb_cancel = YieldTriggerCallback {
@@ -1212,7 +1084,6 @@ fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overla
     let model = HyNomasModel::canonical();
     let cfg = &model.config;
 
-    // Exact 54-layer BF16 Float KV: 18*22*40*16*128*4*54 = 7,007,109,120 B (~6.526 GiB).
     let expected_float_kv: u64 = 18 * 22 * 40 * 16 * 128 * 4 * 54;
     let expected_int8_host_kv: u64 = 2 * (18 * 22 * 40) * 16 * (128 + 4) * 54;
     assert_eq!((expected_float_kv, expected_int8_host_kv), (7_007_109_120, 3_613_040_640));
@@ -1220,7 +1091,6 @@ fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overla
     assert_eq!(hy_nomas_persistent_kv_gpu_bytes(cfg, 1, 18, 704, 1280, 0, KvStorageDtype::Int8, DType::Bf16), 0);
     assert_eq!(hy_nomas_persistent_kv_host_bytes(cfg, 1, 18, 704, 1280, 0, KvStorageDtype::Int8), expected_int8_host_kv);
 
-    // 1. Turn 0 (BF16 Float): 0 pre-denoise KV, full 6.526 GiB post-commit KV overlapping decode.
     let turn0_float = HyNomasTurnMemoryRequest {
         batch: 1, frames: HY_NOMAS_DEFAULT_FRAMES, height: HY_NOMAS_DEFAULT_HEIGHT, width: HY_NOMAS_DEFAULT_WIDTH,
         text_tokens: 256, committed_history_frames: 0, retained_text_tokens: 0, commit_text_head_tokens: 0,
@@ -1233,7 +1103,6 @@ fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overla
     assert_eq!(bd0.decode_overlap_peak_gpu_bytes, expected_float_kv + bd0.decoder_working_bytes);
     assert_eq!(bd0.decode_offloaded_peak_gpu_bytes, bd0.decoder_working_bytes);
 
-    // 2. Subsequent turn (30 latent frames -> 18 retained): BF16 Float vs INT8 KV.
     let turn1_float = HyNomasTurnMemoryRequest { committed_history_frames: 30, ..turn0_float };
     let bd1_f = estimate_hy_nomas_memory_breakdown(cfg, &turn1_float);
     assert_eq!(bd1_f.persistent_kv_gpu_bytes, expected_float_kv);
@@ -1246,7 +1115,6 @@ fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overla
     assert_eq!((bd1_i8.persistent_kv_host_bytes, bd1_i8.single_layer_kv_staging_bytes), (expected_int8_host_kv, expected_1layer_hist));
     assert!(bd1_i8.denoise_peak_gpu_bytes < 2 * gib && bd1_i8.decode_overlap_peak_gpu_bytes == bd1_i8.decoder_working_bytes);
 
-    // 3. Admission: 24 GiB keeps Float; 10 GiB offloads GPU KV before decode; 8 GiB -> INT8; 2 GiB -> OOM.
     let (df, decf) = estimate_hy_nomas_resident_weight_floor_bytes(cfg, DecoderKind::PixelUmm, QuantLane::Int8ConvRot, true);
     let a24 = plan_hy_nomas_kv_admission(cfg, &turn1_float, 24 * gib, df, decf).unwrap();
     assert_eq!((a24.effective_storage, a24.downgraded_to_int8, a24.release_gpu_kv_before_decode), (KvStorageDtype::Float, false, false));
@@ -1261,4 +1129,8 @@ fn hy_nomas_54_layer_kv_accounting_first_turn_subsequent_turn_and_decoder_overla
     kv.set_storage(KvStorageDtype::Int8);
     assert_eq!(kv.config().storage, KvStorageDtype::Int8);
     assert!(kv.buffer_generation() > gen0);
+
+    // Unused import guard check via encode_f32_slice round-trip sanity.
+    let raw = encode_f32_slice(&[1.0_f32, -0.5], DType::Bf16).unwrap();
+    assert_eq!(raw.len(), 4);
 }

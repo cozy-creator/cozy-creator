@@ -6,12 +6,11 @@ use serde::{Deserialize, Serialize};
 use strassen::kernels::QuantLane;
 use strassen::models::{BlockGroupSpec, DitArchitecture, ExpectedTensor};
 use strassen::tensor::DType;
-use strassen::weights::{WeightLoader, WeightManifest};
 use strassen::{Error, Result};
 use strassen_components::manifest::ComponentInspector;
 use tensorfs::format::Component;
 
-use crate::dit::HyNomasDiT;
+use crate::dit::derive_hy_nomas_manifest;
 use crate::kv_cache::KvStorageDtype;
 
 /// Canonical tensor count of `HyNomasTransformer3DModel` / `HY-Nomas-G/2-32324-MMDiT` (8.553B).
@@ -850,14 +849,14 @@ pub fn estimate_hy_nomas_memory_breakdown(cfg: &HyNomasConfig, req: &HyNomasTurn
     }
 }
 
-/// Admit a Hy-Nomas turn against `vram_budget_bytes`: automatically falls back to `Int8` KV or
+/// Admit a Hy-Nomas turn against `usable_vram_bytes`: automatically falls back to `Int8` KV or
 /// releases GPU Float KV to the lossless CPU archive before decode when needed, else `OutOfMemory`.
 pub fn plan_hy_nomas_kv_admission(
-    cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest, vram_budget_bytes: u64,
+    cfg: &HyNomasConfig, req: &HyNomasTurnMemoryRequest, usable_vram_bytes: u64,
     denoise_weight_floor_bytes: u64, decode_weight_floor_bytes: u64,
 ) -> Result<HyNomasKvAdmission> {
-    let avail_denoise = vram_budget_bytes.saturating_sub(denoise_weight_floor_bytes);
-    let avail_decode = vram_budget_bytes.saturating_sub(decode_weight_floor_bytes);
+    let avail_denoise = usable_vram_bytes.saturating_sub(denoise_weight_floor_bytes);
+    let avail_decode = usable_vram_bytes.saturating_sub(decode_weight_floor_bytes);
     let bd_req = estimate_hy_nomas_memory_breakdown(cfg, req);
     if bd_req.denoise_peak_gpu_bytes.max(bd_req.post_commit_persistent_kv_gpu_bytes) <= avail_denoise
         && bd_req.decode_offloaded_peak_gpu_bytes <= avail_decode
@@ -877,7 +876,7 @@ pub fn plan_hy_nomas_kv_admission(
     }
     Err(Error::OutOfMemory(format!(
         "Hy-Nomas ({}x{}x{}, {} layers, {:?}) exceeds VRAM budget {} B: denoise={} B (floor={} B), decode={} B (floor={} B)",
-        req.width, req.height, req.frames, cfg.num_layers, req.kv_storage, vram_budget_bytes,
+        req.width, req.height, req.frames, cfg.num_layers, req.kv_storage, usable_vram_bytes,
         bd_req.denoise_peak_gpu_bytes, denoise_weight_floor_bytes, bd_req.decoder_working_bytes, decode_weight_floor_bytes,
     )))
 }
@@ -913,12 +912,11 @@ impl HyNomasModel {
         Ok(model)
     }
 
-    /// Generate the exact tensor manifest and block-group partition via `WeightLoader::manifest`.
-    pub fn weight_manifest(&self) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        let _ = HyNomasDiT::load(&self.config, &loader)
-            .expect("HyNomasConfig validated prior to manifest generation");
-        loader.finish_manifest()
+    /// Derive the exact tensor manifest and block-group partition directly from ONE recording
+    /// of [`crate::dit::hy_nomas_dit_full_forward`].
+    pub fn derived_manifest(&self) -> (Vec<ExpectedTensor>, Vec<BlockGroupSpec>) {
+        derive_hy_nomas_manifest(&self.config)
+            .expect("HyNomasConfig validated prior to manifest generation")
     }
 }
 
@@ -943,10 +941,10 @@ impl DitArchitecture for HyNomasModel {
     }
 
     fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.weight_manifest().to_expected_tensors()
+        self.derived_manifest().0
     }
 
     fn block_groups(&self) -> Vec<BlockGroupSpec> {
-        self.weight_manifest().to_block_group_specs()
+        self.derived_manifest().1
     }
 }

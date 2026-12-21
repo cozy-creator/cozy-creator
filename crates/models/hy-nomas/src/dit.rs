@@ -1,41 +1,54 @@
 //! `HyNomasDiT` (`CPTHYNomasDiffusionTransformer` / `HyNomasTransformer3DModel`, 8.553B,
-//! 2,268 canonical tensors, `#![forbid(unsafe_code)]`).
+//! 2,268 canonical tensors) authored cleanly on `strassen::author::Net` +
+//! `strassen::exec::CudaExecBackend` + `OomStepDownRunner` (`#![forbid(unsafe_code)]`).
 //!
-//! Architecture:
-//! - **Pinned shared group (`54` tensors):**
-//!   - `img_in.proj` (`Conv3d(32 -> 2048, k=(1,1,1), bias=true)`)
-//!   - `time_in` (`Sinusoidal(256, max_period=10000, cos-first) -> Linear(256->2048) -> SiLU -> Linear(2048->2048)`)
-//!   - `txt_in` (`SingleTokenRefinerPerBlock`: `t_embedder`, `c_embedder`, `input_embedder`,
-//!     2× `IndividualTokenRefinerBlock` with affine `LayerNorm`, fused `self_attn_qkv`, `SiLU` MLP,
-//!     and `(gate_msa, gate_mlp)` modulation)
-//!   - `extrinsics_embedding_camctrl` (`64->64`) + residual `c2ws_hidden_states_layer{1,2}` (`64->64`)
-//!   - `final_layer` (`LayerNorm(no_affine, 1e-6)` + `adaLN_modulation.1 (2048->4096)` + `linear (2048->32)`)
-//! - **`54` streamed `HyNomasLayerBlock`s (`StreamedBlocks`, `41` tensors/block = `2,214`):**
-//!   - `double_blocks.{i}` (`32` tensors): `MMDoubleStreamBlock` with AdaLN6, separate
-//!     `img_attn_{q,k,v,proj}` & `txt_attn_{q,k,v,proj}`, `RMSNorm(128)` on Q/K, 3D interleaved
-//!     RoPE `[16, 56, 56]` (`theta = 256.0`, shifted by `global_frame_counter`) on `img_q`/`img_k`
-//!     only, joint attention over `[k_hist, cur_img_k, cur_txt_k]` (with **zero `row_bias`** on
-//!     CUDA via exact valid-token slicing + KV cache pre-filtering!), and `gelu_tanh` FFN.
-//!   - `action_modules.{i}` (`9` tensors, unquantized BF16): SE(3) camera cross-attention
-//!     (`img_attn_q: 2048->1024`, `keyboard_embed: 64->128->128`, `keyboard_attn_kv: 128->2048`,
-//!     `key_attn_{q,k}_norm: RMSNorm(64)`, 1D temporal RoPE `[8, 28, 28]` `theta=256.0`,
-//!     per-frame or segment cross-attention without `row_bias`, `proj_keyboard: 1024->2048`).
+//! One single forward definition drives:
+//! - Weight binding validation & `DitArchitecture` 2,268-tensor / 55-block-group manifest,
+//! - Kernel selection, liveness arena layout, 4-regime residency planning, schedule verification,
+//! - Live CPU & CUDA execution via `compile_plan_for` + `OomStepDownRunner` with zero duplicated
+//!   platform plumbing.
 //!
-//! Uses `ctx.scope` per streamed block, automatic `QuantActCache` sharing for Q/K/V
-//! quantization, and `StepGraph::with_slot_namespace` support during denoising steps.
+//! Two execution layouts share the exact same `Net` block math:
+//! - **Turn-0 / no-KV full graph (`hist_len == 0 && !update_cache`):** all 54 paired
+//!   (`double_blocks.{i}` + `action_modules.{i}`) blocks recorded into ONE `OpGraph` for
+//!   4-regime `PartialResidentPin`/`StreamTail` lookahead and tier-0 CUDA Graph capture.
+//! - **Multi-turn KV / KV-write layer-by-layer mode (`hist_len > 0 || update_cache`):**
+//!   prologue -> 54 cached single-layer graphs -> epilogue on the same `CudaExecBackend`, keeping
+//!   peak GPU KV staging strictly at **1 layer** (~130 MiB) instead of materializing 54 layers of
+//!   KV history inside a single static arena.
 
-use strassen::ctx::StepCtx;
-use strassen::graph::{StepGraph, geometry_hash};
-use strassen::nn::{
-    self, Attention, AttnSpec, Conv3d, Conv3dConfig, LayerNorm, Linear, RMSNorm, RopeLayout,
-    RopeTable,
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, RwLock};
+
+use strassen::DType;
+use strassen::adapter::{LoraDelta, LoraSet};
+use strassen::author::{
+    AuthorResult, MemoryWeightResolver, Net, Value, WeightMeta, WeightResolver, WeightSlot,
+    compile_plan_for, decode_f32_slice, encode_f32_slice,
 };
-use strassen::tensor::{DType, Tensor};
-use strassen::weights::{PinnedModule, StreamedBlocks, WeightLoader};
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, ExecOutput,
+    HardwareBudget, OomStepDownRunner, OpGraph, OpKind, PlanLadder, ResidencyMode,
+    StepDownAttempt, StepDownOutcome, StepDownReceipt, TensorDesc, ValId, WeightByteSource,
+    WeightEncoding,
+};
+use strassen::kernels::QuantLane;
+use strassen::models::{BlockGroupKind, BlockGroupSpec, ExpectedTensor};
 use strassen::{Error, Result};
+use tensorfs::format::{Body, Dtype as CozyDtype};
+use tensorfs::store::Checkpoint;
 
-use crate::config::HyNomasConfig;
+use crate::config::{HY_NOMAS_DEFAULT_STEPS, HyNomasConfig, hy_nomas_tensor_lane};
 use crate::kv_cache::HyNomasKvCache;
+
+const DEFAULT_FALLBACK_VRAM_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+// ============================================================================
+// Sinusoidal Timestep & 3D / Camera Interleaved RoPE Tables (Host FP64 -> F32)
+// ============================================================================
 
 /// Compute Hy-Nomas cos-first sinusoidal timestep embedding (`max_period = 10000.0`) in FP32.
 pub fn hy_nomas_sinusoidal_embedding_f32(timesteps: &[f32], dim: usize) -> Vec<f32> {
@@ -57,653 +70,1324 @@ pub fn hy_nomas_sinusoidal_embedding_f32(timesteps: &[f32], dim: usize) -> Vec<f
     out
 }
 
-/// Build 3D interleaved RoPE table (`axes_dims = [16, 56, 56]`, `theta = 256.0`) over `(T, H, W)`
-/// with temporal positions shifted by `time_offset = global_frame_counter`.
-pub fn build_hy_nomas_3d_rope(
-    ctx: &StepCtx,
+/// Compute N-D interleaved RoPE `(cos, sin)` tables (`[N, sum(axes_dim)/2]` FP32) in FP64.
+pub fn compute_nd_interleaved_rope_cos_sin(
+    positions: &[[f64; 3]],
+    axes_dim: [usize; 3],
+    theta: f64,
+) -> (Vec<f32>, Vec<f32>) {
+    let half_total: usize = axes_dim.iter().sum::<usize>() / 2;
+    let inv_freqs: [Vec<f64>; 3] = std::array::from_fn(|ax| {
+        let d = axes_dim[ax];
+        (0..d / 2)
+            .map(|i| 1.0_f64 / theta.powf(((2 * i) as f64) / (d as f64)))
+            .collect()
+    });
+    let seq = positions.len();
+    let mut cos = vec![0.0_f32; seq * half_total];
+    let mut sin = vec![0.0_f32; seq * half_total];
+    for (s, pos) in positions.iter().enumerate() {
+        let mut off = s * half_total;
+        for ax in 0..3 {
+            let p = pos[ax];
+            for &inv in &inv_freqs[ax] {
+                let ang = p * inv;
+                cos[off] = ang.cos() as f32;
+                sin[off] = ang.sin() as f32;
+                off += 1;
+            }
+        }
+    }
+    (cos, sin)
+}
+
+/// Build 3D interleaved RoPE `(cos, sin)` (`[T*H*W, head_dim/2]` FP32) shifted by `time_offset`.
+pub fn compute_hy_nomas_3d_rope_cos_sin(
     t_len: usize,
     h_len: usize,
     w_len: usize,
     time_offset: usize,
     axes_dim: [usize; 3],
     theta: f64,
-) -> Result<RopeTable> {
+) -> (Vec<f32>, Vec<f32>) {
     let mut positions = Vec::with_capacity(t_len * h_len * w_len);
     for t in 0..t_len {
-        let tf = (t + time_offset) as f32;
+        let tf = (t + time_offset) as f64;
         for h in 0..h_len {
-            let hf = h as f32;
+            let hf = h as f64;
             for w in 0..w_len {
-                positions.push(vec![tf, hf, w as f32]);
+                positions.push([tf, hf, w as f64]);
             }
         }
     }
-    RopeTable::from_nd_axes(ctx, &positions, &axes_dim, theta, RopeLayout::Interleaved)
+    compute_nd_interleaved_rope_cos_sin(&positions, axes_dim, theta)
 }
 
-/// Build 1D temporal camera RoPE table (`axes_dim = [8, 28, 28]`, `theta = 256.0`, spatial `(0, 0)`)
-/// for `t_len` latent frames (`time_offset = 0` by default unless `use_global_camera_rope_offset`).
-pub fn build_camera_temporal_rope(
-    ctx: &StepCtx,
+/// Build 1D temporal camera RoPE `(cos, sin)` (`[t_len, cam_head_dim/2]` FP32).
+pub fn compute_camera_temporal_rope_cos_sin(
     t_len: usize,
     time_offset: usize,
     axes_dim: [usize; 3],
     theta: f64,
-) -> Result<RopeTable> {
-    let positions: Vec<Vec<f32>> = (0..t_len)
-        .map(|t| vec![(t + time_offset) as f32, 0.0_f32, 0.0_f32])
+) -> (Vec<f32>, Vec<f32>) {
+    let positions: Vec<[f64; 3]> = (0..t_len)
+        .map(|t| [(t + time_offset) as f64, 0.0, 0.0])
         .collect();
-    RopeTable::from_nd_axes(ctx, &positions, &axes_dim, theta, RopeLayout::Interleaved)
+    compute_nd_interleaved_rope_cos_sin(&positions, axes_dim, theta)
 }
 
-/// Build spatial-expanded camera temporal RoPE (`[t_len * h_len * w_len, cam_head_dim/2]`)
-/// where every spatial token of frame `t` shares temporal coordinate `t + time_offset` and `(0, 0)`.
-pub fn build_camera_img_rope(
-    ctx: &StepCtx,
+/// Build spatial-expanded camera temporal RoPE (`[t_len * hw, cam_head_dim/2]` FP32).
+pub fn compute_camera_img_rope_cos_sin(
     t_len: usize,
     hw: usize,
     time_offset: usize,
     axes_dim: [usize; 3],
     theta: f64,
-) -> Result<RopeTable> {
+) -> (Vec<f32>, Vec<f32>) {
     let mut positions = Vec::with_capacity(t_len * hw);
     for t in 0..t_len {
-        let tf = (t + time_offset) as f32;
+        let tf = (t + time_offset) as f64;
         for _ in 0..hw {
-            positions.push(vec![tf, 0.0_f32, 0.0_f32]);
+            positions.push([tf, 0.0, 0.0]);
         }
     }
-    RopeTable::from_nd_axes(ctx, &positions, &axes_dim, theta, RopeLayout::Interleaved)
+    compute_nd_interleaved_rope_cos_sin(&positions, axes_dim, theta)
 }
 
-/// Sinusoidal + 2-layer MLP timestep embedder (`time_in` / `txt_in.t_embedder`).
-#[derive(Debug, Clone)]
-pub struct TimestepEmbedder {
-    pub freq_dim: usize,
-    pub mlp_0: Linear,
-    pub mlp_2: Linear,
-}
+// ============================================================================
+// Pure `strassen::author::Net` Helpers & Forward Mathematics
+// ============================================================================
 
-impl TimestepEmbedder {
-    fn load(loader: &WeightLoader, freq_dim: usize, hidden_size: usize) -> Result<Self> {
-        let mlp = loader.pp("mlp");
-        Ok(Self {
-            freq_dim,
-            mlp_0: mlp.linear_bias_no_quant("0", freq_dim, hidden_size)?,
-            mlp_2: mlp.linear_bias_no_quant("2", hidden_size, hidden_size)?,
-        })
+/// Replicate `x` along `axis` `count` times via O(log2(count)) `concat` (strict equal shapes).
+pub(crate) fn repeat_axis<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    axis: usize,
+    count: usize,
+) -> AuthorResult<Value<'p>> {
+    if count <= 1 {
+        return Ok(x);
     }
-
-    pub fn forward(&self, ctx: &StepCtx, timesteps: &[f32], dtype: DType) -> Result<Tensor> {
-        let emb_f32 = hy_nomas_sinusoidal_embedding_f32(timesteps, self.freq_dim);
-        let t_freq = upload_2d_f32(ctx, &emb_f32, timesteps.len(), self.freq_dim, dtype)?;
-        let h = self.mlp_0.forward(ctx, &t_freq)?;
-        let h = nn::silu(ctx, &h)?;
-        self.mlp_2.forward(ctx, &h)
+    let (mut parts, mut cur, mut rem) = (Vec::new(), x, count);
+    while rem > 0 {
+        if rem & 1 == 1 {
+            parts.push(cur);
+        }
+        rem >>= 1;
+        if rem > 0 {
+            cur = net.concat(&[cur, cur], axis)?;
+        }
     }
-}
-
-/// Pooled text MLP embedder (`txt_in.c_embedder`).
-#[derive(Debug, Clone)]
-pub struct TextPooledEmbedder {
-    pub linear_1: Linear,
-    pub linear_2: Linear,
-}
-
-impl TextPooledEmbedder {
-    fn load(loader: &WeightLoader, in_dim: usize, hidden_size: usize) -> Result<Self> {
-        Ok(Self {
-            linear_1: loader.linear_bias_no_quant("linear_1", in_dim, hidden_size)?,
-            linear_2: loader.linear_bias_no_quant("linear_2", hidden_size, hidden_size)?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, pooled: &Tensor) -> Result<Tensor> {
-        let h = self.linear_1.forward(ctx, pooled)?;
-        let h = nn::silu(ctx, &h)?;
-        self.linear_2.forward(ctx, &h)
+    if parts.len() == 1 {
+        Ok(parts[0])
+    } else {
+        net.concat(&parts, axis)
     }
 }
 
-/// One `IndividualTokenRefinerBlock` inside `SingleTokenRefinerPerBlock`.
-#[derive(Debug, Clone)]
-pub struct IndividualTokenRefinerBlock {
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub norm1: LayerNorm,
-    pub norm2: LayerNorm,
-    pub self_attn_qkv: Linear,
-    pub self_attn_proj: Linear,
-    pub mlp_fc1: Linear,
-    pub mlp_fc2: Linear,
-    pub adaln_mod: Linear,
+/// Broadcast `[B, D]` to `[B, seq, D]`.
+fn broadcast_bd_to_bsd<'p>(net: &Net<'p>, v: Value<'p>, seq: usize) -> AuthorResult<Value<'p>> {
+    let sh = net.shape(v)?;
+    let (b, d) = (sh[0], sh[1]);
+    let expanded = net.reshape(v, [b, 1, d])?;
+    repeat_axis(net, expanded, 1, seq)
 }
 
-impl IndividualTokenRefinerBlock {
-    fn load(loader: &WeightLoader, cfg: &HyNomasConfig) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let ff = cfg.mlp_hidden_size;
-        let attn = if cfg.flat_attn_keys {
-            loader.clone()
-        } else {
-            loader.pp("attn")
-        };
-        let mlp = loader.pp("mlp");
-        Ok(Self {
-            num_heads: cfg.num_heads,
+/// Prepare `(shift, scale)` for `net.modulate_linear(x [B, S, D], shift, scale, ...)`:
+/// when `B == 1`, `[1, D]` tiles all `S` rows with zero broadcast; when `B > 1`, broadcast to
+/// `[B, S, D]` so each batch row receives its own modulation slice.
+fn prepare_modulate_pair<'p>(
+    net: &Net<'p>,
+    shift: Value<'p>,
+    scale: Value<'p>,
+    b: usize,
+    seq: usize,
+) -> AuthorResult<(Value<'p>, Value<'p>)> {
+    if b == 1 {
+        Ok((shift, scale))
+    } else {
+        Ok((
+            broadcast_bd_to_bsd(net, shift, seq)?,
+            broadcast_bd_to_bsd(net, scale, seq)?,
+        ))
+    }
+}
+
+/// Exact F32-accumulated gated residual `x + gate * delta` (single rounding back to `act_dtype`,
+/// matching v1 `gate_residual_in_place` and `#5356`/`#5359`).
+fn gated_residual_f32<'p>(
+    net: &Net<'p>,
+    x: Value<'p>,
+    delta: Value<'p>,
+    gate_bd: Value<'p>,
+    seq: usize,
+) -> AuthorResult<Value<'p>> {
+    let act_dtype = net.desc(x)?.dtype;
+    let gate_bsd = broadcast_bd_to_bsd(net, gate_bd, seq)?;
+    if act_dtype == DType::F32 {
+        let scaled = net.mul(delta, gate_bsd)?;
+        net.add(x, scaled)
+    } else {
+        let x_f32 = net.cast(x, DType::F32)?;
+        let d_f32 = net.cast(delta, DType::F32)?;
+        let g_f32 = net.cast(gate_bsd, DType::F32)?;
+        let scaled = net.mul(d_f32, g_f32)?;
+        let sum = net.add(x_f32, scaled)?;
+        net.cast(sum, act_dtype)
+    }
+}
+
+/// `TimestepEmbedder` (`mlp.0 -> SiLU -> mlp.2`).
+fn timestep_embedder_forward<'p>(
+    net: &Net<'p>,
+    t_freq: Value<'p>,
+    hidden_size: usize,
+) -> AuthorResult<Value<'p>> {
+    let mlp = net.sub("mlp");
+    let h = mlp.silu(mlp.linear_bias("0", t_freq, hidden_size)?)?;
+    mlp.linear_bias("2", h, hidden_size)
+}
+
+/// One `IndividualTokenRefinerBlock` inside `txt_in` (pre-LN, bias QKV, no RoPE, SiLU MLP,
+/// F32-accumulated gated residual).
+fn individual_token_refiner_block<'p>(
+    net: &Net<'p>,
+    cfg: &HyNomasConfig,
+    x: Value<'p>,
+    c: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let sh = net.shape(x)?;
+    let (b, s, d) = (sh[0], sh[1], sh[2]);
+    let ff = cfg.mlp_hidden_size;
+    let c_silu = net.silu(c)?;
+    let gates = net.linear_bias("adaLN_modulation.1", c_silu, 2 * d)?;
+    let gate_msa = net.slice(gates, 1, 0, d)?;
+    let gate_mlp = net.slice(gates, 1, d, d)?;
+
+    // 1. Self-attention.
+    let normed1 = net.layer_norm("norm1", x, cfg.norm_eps, true)?;
+    let attn_net = if cfg.flat_attn_keys {
+        net.sub("")
+    } else {
+        net.sub("attn")
+    };
+    let qkv = attn_net.linear_bias("self_attn_qkv", normed1, 3 * d)?;
+    let q = attn_net.reshape(attn_net.slice(qkv, 2, 0, d)?, [b, s, cfg.num_heads, cfg.head_dim])?;
+    let k = attn_net.reshape(attn_net.slice(qkv, 2, d, d)?, [b, s, cfg.num_heads, cfg.head_dim])?;
+    let v = attn_net.reshape(
+        attn_net.slice(qkv, 2, 2 * d, d)?,
+        [b, s, cfg.num_heads, cfg.head_dim],
+    )?;
+    let attn_out = attn_net.attention(
+        q,
+        k,
+        v,
+        AttentionParams {
+            heads: cfg.num_heads,
+            kv_heads: cfg.num_heads,
             head_dim: cfg.head_dim,
-            norm1: loader.layer_norm("norm1", d, cfg.norm_eps, true)?,
-            norm2: loader.layer_norm("norm2", d, cfg.norm_eps, true)?,
-            self_attn_qkv: attn.linear_bias("self_attn_qkv", d, 3 * d)?,
-            self_attn_proj: attn.linear_bias("self_attn_proj", d, d)?,
-            mlp_fc1: mlp.linear_bias("fc1", d, ff)?,
-            mlp_fc2: mlp.linear_bias("fc2", ff, d)?,
-            adaln_mod: loader.linear_bias_no_quant("adaLN_modulation.1", d, 2 * d)?,
-        })
-    }
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let attn_flat = attn_net.reshape(attn_out, [b, s, d])?;
+    let proj = attn_net.linear_bias("self_attn_proj", attn_flat, d)?;
+    let x = gated_residual_f32(net, x, proj, gate_msa, s)?;
 
-    /// Forward on `[B, S_valid, D]` (already sliced to valid tokens `>= 1` -> zero `row_bias`!).
-    pub fn forward_in_place(&self, ctx: &StepCtx, x: &mut Tensor, c: &Tensor) -> Result<()> {
-        let (b, s, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let c_silu = nn::silu(ctx, c)?;
-        let gates = self.adaln_mod.forward(ctx, &c_silu)?; // [B, 2*D]
-
-        // 1. Self-attention (NO QK-norm, NO RoPE, zero row_bias).
-        let normed1 = self.norm1.forward(ctx, x)?;
-        let qkv = self.self_attn_qkv.forward(ctx, &normed1)?; // [B, S, 3*D]
-        let q = qkv
-            .narrow(2, 0, d)?
-            .contiguous(ctx)?
-            .view([b, s, self.num_heads, self.head_dim])?;
-        let k = qkv
-            .narrow(2, d, d)?
-            .contiguous(ctx)?
-            .view([b, s, self.num_heads, self.head_dim])?;
-        let v = qkv
-            .narrow(2, 2 * d, d)?
-            .contiguous(ctx)?
-            .view([b, s, self.num_heads, self.head_dim])?;
-        let attn = Attention::new(self.num_heads, self.head_dim);
-        let attn_out = attn
-            .forward(ctx, &q, &k, &v, AttnSpec::new().with_exact_layer(true))?
-            .view([b, s, d])?;
-        let proj = self.self_attn_proj.forward(ctx, &attn_out)?;
-        apply_batch_gate_residual(ctx, x, &proj, &gates, 0, d)?;
-
-        // 2. SiLU MLP.
-        let normed2 = self.norm2.forward(ctx, x)?;
-        let h = self.mlp_fc1.forward(ctx, &normed2)?;
-        let h = nn::silu(ctx, &h)?;
-        let mlp_out = self.mlp_fc2.forward(ctx, &h)?;
-        apply_batch_gate_residual(ctx, x, &mlp_out, &gates, d, d)?;
-        Ok(())
-    }
+    // 2. SiLU MLP.
+    let normed2 = net.layer_norm("norm2", x, cfg.norm_eps, true)?;
+    let mlp = net.sub("mlp");
+    let h = mlp.silu(mlp.linear_bias("fc1", normed2, ff)?)?;
+    let mlp_out = mlp.linear_bias("fc2", h, d)?;
+    gated_residual_f32(net, x, mlp_out, gate_mlp, s)
 }
 
-/// 2-layer text token refiner (`txt_in: SingleTokenRefinerPerBlock`).
-#[derive(Debug, Clone)]
-pub struct SingleTokenRefinerPerBlock {
-    pub t_embedder: TimestepEmbedder,
-    pub c_embedder: TextPooledEmbedder,
-    pub input_embedder: Linear,
-    pub blocks: Vec<IndividualTokenRefinerBlock>,
-}
+/// Pinned prologue returning `(img, txt, vec_emb, vec_silu, optional cam_emb)`.
+#[allow(clippy::too_many_arguments)]
+pub fn hy_nomas_prologue_forward<'p>(
+    net: &Net<'p>,
+    cfg: &HyNomasConfig,
+    img_tokens_in: Value<'p>,
+    txt_valid: Value<'p>,
+    txt_pooled: Value<'p>,
+    t_freq: Value<'p>,
+    cam_ext: Option<Value<'p>>,
+) -> AuthorResult<(Value<'p>, Value<'p>, Value<'p>, Value<'p>, Option<Value<'p>>)> {
+    let d = cfg.hidden_size;
+    // `img_in.proj` is Conv3d(C_in -> D, k=(1,1,1), bias=true) == exact Linear(C_in -> D) on [B, L_img, C_in].
+    let img = net.linear_bias("img_in.proj", img_tokens_in, d)?;
+    let vec_emb = timestep_embedder_forward(&net.sub("time_in"), t_freq, d)?;
+    let vec_silu = net.silu(vec_emb)?;
 
-impl SingleTokenRefinerPerBlock {
-    fn load(loader: &WeightLoader, cfg: &HyNomasConfig) -> Result<Self> {
-        let mut blocks = Vec::with_capacity(cfg.refiner_depth);
-        let blocks_pp = loader.pp("individual_token_refiner.blocks");
-        for i in 0..cfg.refiner_depth {
-            blocks.push(IndividualTokenRefinerBlock::load(
-                &blocks_pp.pp(i.to_string()),
-                cfg,
-            )?);
-        }
-        Ok(Self {
-            t_embedder: TimestepEmbedder::load(
-                &loader.pp("t_embedder"),
-                cfg.time_freq_dim,
-                cfg.hidden_size,
-            )?,
-            c_embedder: TextPooledEmbedder::load(
-                &loader.pp("c_embedder"),
-                cfg.text_embed_dim,
-                cfg.hidden_size,
-            )?,
-            input_embedder: loader.linear_bias_no_quant(
-                "input_embedder",
-                cfg.text_embed_dim,
-                cfg.hidden_size,
-            )?,
-            blocks,
-        })
+    // `txt_in: SingleTokenRefinerPerBlock`.
+    let txt_in = net.sub("txt_in");
+    let t_emb = timestep_embedder_forward(&txt_in.sub("t_embedder"), t_freq, d)?;
+    let c_emb_net = txt_in.sub("c_embedder");
+    let c_h = c_emb_net.silu(c_emb_net.linear_bias("linear_1", txt_pooled, d)?)?;
+    let c_emb = c_emb_net.linear_bias("linear_2", c_h, d)?;
+    let c = txt_in.add(c_emb, t_emb)?;
+    let mut txt = txt_in.linear_bias("input_embedder", txt_valid, d)?;
+    let blocks_net = txt_in.sub("individual_token_refiner.blocks");
+    for i in 0..cfg.refiner_depth {
+        txt = individual_token_refiner_block(&blocks_net.sub(i.to_string()), cfg, txt, c)?;
     }
 
-    /// Refine valid text hidden states (`[B, L_valid, 3584]`, `L_valid >= 1`) into `[B, L_valid, D]`.
-    pub fn forward(
-        &self,
-        ctx: &StepCtx,
-        txt_valid: &Tensor,
-        timesteps: &[f32],
-    ) -> Result<Tensor> {
-        let dtype = txt_valid.dtype();
-        let (b, l_valid, c_dim) = (txt_valid.dim(0)?, txt_valid.dim(1)?, txt_valid.dim(2)?);
-        if l_valid == 0 {
-            return Err(Error::Config(
-                "SingleTokenRefinerPerBlock requires at least 1 valid text token (mask[:, 0] forced true)"
-                    .into(),
-            ));
-        }
+    // Optional camera extrinsics MLP: `e = lin(e); e = e + l2(silu(l1(e)))`.
+    let cam_emb = if let Some(ext) = cam_ext {
+        let e = net.linear_bias("extrinsics_embedding_camctrl", ext, 64)?;
+        let h = net.silu(net.linear_bias("c2ws_hidden_states_layer1", e, 64)?)?;
+        let delta = net.linear_bias("c2ws_hidden_states_layer2", h, 64)?;
+        Some(net.add(e, delta)?)
+    } else {
+        None
+    };
 
-        // Masked mean across the valid sequence `[B, L_valid, C] -> [B, C]`.
-        let pooled = mean_over_seq(ctx, txt_valid, b, l_valid, c_dim, dtype)?;
-        let t_emb = self.t_embedder.forward(ctx, timesteps, dtype)?;
-        let mut c = self.c_embedder.forward(ctx, &pooled)?;
-        nn::add_in_place(ctx, &mut c, &t_emb)?;
-
-        let mut x = self.input_embedder.forward(ctx, txt_valid)?;
-        for blk in &self.blocks {
-            blk.forward_in_place(ctx, &mut x, &c)?;
-        }
-        Ok(x)
-    }
+    Ok((img, txt, vec_emb, vec_silu, cam_emb))
 }
 
-/// Final AdaLN output head (`final_layer`).
-#[derive(Debug, Clone)]
-pub struct HyNomasFinalLayer {
-    pub norm_final: LayerNorm,
-    pub adaln_mod: Linear,
-    pub linear: Linear,
+/// One `MMDoubleStreamBlock` returning `(img_out, txt_out, k_cur, v_cur)` (`k_cur`/`v_cur` are
+/// `[B, L_img + L_txt, H, D]` for post-segment KV staging when `update_cache == true`).
+#[allow(clippy::too_many_arguments)]
+pub fn hy_nomas_double_block_forward<'p>(
+    blk: &Net<'p>,
+    cfg: &HyNomasConfig,
+    img: Value<'p>,
+    txt: Value<'p>,
+    vec_silu: Value<'p>,
+    img_cos: Value<'p>,
+    img_sin: Value<'p>,
+    kv_hist: Option<(Value<'p>, Value<'p>)>,
+) -> AuthorResult<(Value<'p>, Value<'p>, Value<'p>, Value<'p>)> {
+    let img_sh = blk.shape(img)?;
+    let txt_sh = blk.shape(txt)?;
+    let (b, l_img, d) = (img_sh[0], img_sh[1], img_sh[2]);
+    let l_txt = txt_sh[1];
+    let ff = cfg.mlp_hidden_size;
+    let eps = cfg.norm_eps;
+
+    let img_mods = blk.linear_bias("img_mod.linear", vec_silu, 6 * d)?;
+    let txt_mods = blk.linear_bias("txt_mod.linear", vec_silu, 6 * d)?;
+
+    let (img_shift1, img_scale1) = prepare_modulate_pair(
+        blk,
+        blk.slice(img_mods, 1, 0, d)?,
+        blk.slice(img_mods, 1, d, d)?,
+        b,
+        l_img,
+    )?;
+    let img_gate1 = blk.slice(img_mods, 1, 2 * d, d)?;
+    let (img_shift2, img_scale2) = prepare_modulate_pair(
+        blk,
+        blk.slice(img_mods, 1, 3 * d, d)?,
+        blk.slice(img_mods, 1, 4 * d, d)?,
+        b,
+        l_img,
+    )?;
+    let img_gate2 = blk.slice(img_mods, 1, 5 * d, d)?;
+
+    let (txt_shift1, txt_scale1) = prepare_modulate_pair(
+        blk,
+        blk.slice(txt_mods, 1, 0, d)?,
+        blk.slice(txt_mods, 1, d, d)?,
+        b,
+        l_txt,
+    )?;
+    let txt_gate1 = blk.slice(txt_mods, 1, 2 * d, d)?;
+    let (txt_shift2, txt_scale2) = prepare_modulate_pair(
+        blk,
+        blk.slice(txt_mods, 1, 3 * d, d)?,
+        blk.slice(txt_mods, 1, 4 * d, d)?,
+        b,
+        l_txt,
+    )?;
+    let txt_gate2 = blk.slice(txt_mods, 1, 5 * d, d)?;
+
+    let attn_net = if cfg.flat_attn_keys {
+        blk.sub("")
+    } else {
+        blk.sub("attn")
+    };
+
+    // 1. Fused F32-internal AdaLN + Q/K/V projections.
+    let img_q = attn_net.reshape(
+        attn_net.modulate_linear(img, img_shift1, img_scale1, "img_attn_q", d, eps)?,
+        [b, l_img, cfg.num_heads, cfg.head_dim],
+    )?;
+    let img_k = attn_net.reshape(
+        attn_net.modulate_linear(img, img_shift1, img_scale1, "img_attn_k", d, eps)?,
+        [b, l_img, cfg.num_heads, cfg.head_dim],
+    )?;
+    let img_v = attn_net.reshape(
+        attn_net.modulate_linear(img, img_shift1, img_scale1, "img_attn_v", d, eps)?,
+        [b, l_img, cfg.num_heads, cfg.head_dim],
+    )?;
+
+    let txt_q_raw = attn_net.reshape(
+        attn_net.modulate_linear(txt, txt_shift1, txt_scale1, "txt_attn_q", d, eps)?,
+        [b, l_txt, cfg.num_heads, cfg.head_dim],
+    )?;
+    let txt_k_raw = attn_net.reshape(
+        attn_net.modulate_linear(txt, txt_shift1, txt_scale1, "txt_attn_k", d, eps)?,
+        [b, l_txt, cfg.num_heads, cfg.head_dim],
+    )?;
+    let txt_v = attn_net.reshape(
+        attn_net.modulate_linear(txt, txt_shift1, txt_scale1, "txt_attn_v", d, eps)?,
+        [b, l_txt, cfg.num_heads, cfg.head_dim],
+    )?;
+
+    // 2. Per-head QK-RMSNorm + 3D interleaved RoPE on img_q/img_k; RMSNorm (no RoPE) on txt_q/txt_k.
+    let (img_q, img_k) = attn_net.qk_norm_rope_named(
+        img_q,
+        img_k,
+        img_cos,
+        img_sin,
+        "img_attn_q_norm",
+        "img_attn_k_norm",
+        eps,
+        true,
+    )?;
+    let txt_q = attn_net.rms_norm_weighted("txt_attn_q_norm", txt_q_raw, eps)?;
+    let txt_k = attn_net.rms_norm_weighted("txt_attn_k_norm", txt_k_raw, eps)?;
+
+    // 3. Joint attention over [history_kv | cur_img_kv | cur_txt_kv] (zero row_bias).
+    let q_cur = attn_net.concat(&[img_q, txt_q], 1)?;
+    let k_cur = attn_net.concat(&[img_k, txt_k], 1)?;
+    let v_cur = attn_net.concat(&[img_v, txt_v], 1)?;
+    let (k_full, v_full) = match kv_hist {
+        Some((kh, vh)) => (
+            attn_net.concat(&[kh, k_cur], 1)?,
+            attn_net.concat(&[vh, v_cur], 1)?,
+        ),
+        None => (k_cur, v_cur),
+    };
+
+    let attn_out = attn_net.attention(
+        q_cur,
+        k_full,
+        v_full,
+        AttentionParams {
+            heads: cfg.num_heads,
+            kv_heads: cfg.num_heads,
+            head_dim: cfg.head_dim,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let attn_flat = attn_net.reshape(attn_out, [b, l_img + l_txt, d])?;
+    let img_attn_slice = attn_net.slice(attn_flat, 1, 0, l_img)?;
+    let txt_attn_slice = attn_net.slice(attn_flat, 1, l_img, l_txt)?;
+
+    let img_proj = attn_net.linear_bias("img_attn_proj", img_attn_slice, d)?;
+    let txt_proj = attn_net.linear_bias("txt_attn_proj", txt_attn_slice, d)?;
+    let img = gated_residual_f32(blk, img, img_proj, img_gate1, l_img)?;
+    let txt = gated_residual_f32(blk, txt, txt_proj, txt_gate1, l_txt)?;
+
+    // 4. Pre-MLP fused F32-internal AdaLN + gelu_tanh FFN + F32 gated residual.
+    let img_mlp = blk.sub("img_mlp");
+    let img_h = img_mlp.gelu(img_mlp.modulate_linear(img, img_shift2, img_scale2, "fc1", ff, eps)?)?;
+    let img_mlp_out = img_mlp.linear_bias("fc2", img_h, d)?;
+    let img = gated_residual_f32(blk, img, img_mlp_out, img_gate2, l_img)?;
+
+    let txt_mlp = blk.sub("txt_mlp");
+    let txt_h = txt_mlp.gelu(txt_mlp.modulate_linear(txt, txt_shift2, txt_scale2, "fc1", ff, eps)?)?;
+    let txt_mlp_out = txt_mlp.linear_bias("fc2", txt_h, d)?;
+    let txt = gated_residual_f32(blk, txt, txt_mlp_out, txt_gate2, l_txt)?;
+
+    Ok((img, txt, k_cur, v_cur))
 }
 
-impl HyNomasFinalLayer {
-    fn load(loader: &WeightLoader, cfg: &HyNomasConfig) -> Result<Self> {
-        Ok(Self {
-            norm_final: LayerNorm::no_affine(cfg.hidden_size, cfg.norm_eps),
-            adaln_mod: loader.linear_bias_no_quant(
-                "adaLN_modulation.1",
-                cfg.hidden_size,
-                2 * cfg.hidden_size,
-            )?,
-            linear: loader.linear_bias_no_quant("linear", cfg.hidden_size, cfg.out_channels)?,
-        })
-    }
+/// One SE(3) camera cross-attention `ActionModule` (`action_modules.{i}`, 9 tensors).
+#[allow(clippy::too_many_arguments)]
+pub fn hy_nomas_action_module_forward<'p>(
+    act: &Net<'p>,
+    cfg: &HyNomasConfig,
+    img: Value<'p>,
+    cam_emb: Value<'p>,
+    t_lat: usize,
+    hw: usize,
+    cam_img_cos: Value<'p>,
+    cam_img_sin: Value<'p>,
+    cam_kb_cos: Value<'p>,
+    cam_kb_sin: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let img_sh = act.shape(img)?;
+    let (b, l_img, d) = (img_sh[0], img_sh[1], img_sh[2]);
+    let cam_h = cfg.camera_num_heads;
+    let cam_hd = cfg.camera_head_dim();
+    let cam_d = cam_h * cam_hd;
+    let cam_e = cfg.camera_embed_dim;
+    let eps = cfg.norm_eps;
+    let theta = cfg.rope_theta as f32;
 
-    pub fn forward(&self, ctx: &StepCtx, img: &Tensor, vec: &Tensor) -> Result<Tensor> {
-        let d = img.dim(2)?;
-        let v_silu = nn::silu(ctx, vec)?;
-        let mod_raw = self.adaln_mod.forward(ctx, &v_silu)?; // [B, 2*D] -> (shift, scale)
-        let normed = apply_batch_adaln_ln(ctx, &self.norm_final, img, &mod_raw, 0, d, d)?;
-        self.linear.forward(ctx, &normed)
-    }
+    let img_q = act.reshape(act.linear("img_attn_q", img, cam_d)?, [b, l_img, cam_h, cam_hd])?;
+    let kb = act.sub("keyboard_embed");
+    let kb_h = kb.silu(kb.linear_bias("0", cam_emb, cam_e)?)?;
+    let kb_h = kb.linear_bias("2", kb_h, cam_e)?;
+    let kb_kv = act.linear("keyboard_attn_kv", kb_h, 2 * cam_d)?;
+    let kb_k = act.reshape(act.slice(kb_kv, 2, 0, cam_d)?, [b, t_lat, cam_h, cam_hd])?;
+    let kb_v = act.reshape(act.slice(kb_kv, 2, cam_d, cam_d)?, [b, t_lat, cam_h, cam_hd])?;
+
+    let img_q = act.rms_norm_weighted("key_attn_q_norm", img_q, eps)?;
+    let img_q = act.rope(img_q, cam_img_cos, cam_img_sin, true, theta)?;
+    let kb_k = act.rms_norm_weighted("key_attn_k_norm", kb_k, eps)?;
+    let kb_k = act.rope(kb_k, cam_kb_cos, cam_kb_sin, true, theta)?;
+
+    let attn_out = if cfg.per_chunk_camera_attn {
+        // Exact per-frame cross-attention (`camera_chunk_size = 1`): batch frame dim with batch!
+        let q_batched = act.reshape(img_q, [b * t_lat, hw, cam_h, cam_hd])?;
+        let k_batched = act.reshape(kb_k, [b * t_lat, 1, cam_h, cam_hd])?;
+        let v_batched = act.reshape(kb_v, [b * t_lat, 1, cam_h, cam_hd])?;
+        let o_batched = act.attention(
+            q_batched,
+            k_batched,
+            v_batched,
+            AttentionParams {
+                heads: cam_h,
+                kv_heads: cam_h,
+                head_dim: cam_hd,
+                mask: AttentionMask::Dense,
+                scale: None,
+            },
+        )?;
+        act.reshape(o_batched, [b, l_img, cam_d])?
+    } else {
+        let o = act.attention(
+            img_q,
+            kb_k,
+            kb_v,
+            AttentionParams {
+                heads: cam_h,
+                kv_heads: cam_h,
+                head_dim: cam_hd,
+                mask: AttentionMask::Dense,
+                scale: None,
+            },
+        )?;
+        act.reshape(o, [b, l_img, cam_d])?
+    };
+
+    let cam_out = act.linear("proj_keyboard", attn_out, d)?;
+    act.add(img, cam_out)
 }
 
-/// Pinned shared modules (`54` tensors) loaded once and kept resident.
-pub struct HyNomasPinned {
-    pub img_in: Conv3d,
-    pub time_in: TimestepEmbedder,
-    pub txt_in: SingleTokenRefinerPerBlock,
-    pub extrinsics_embedding_camctrl: Linear,
-    pub c2ws_hidden_states_layer1: Linear,
-    pub c2ws_hidden_states_layer2: Linear,
-    pub final_layer: HyNomasFinalLayer,
+/// Final AdaLN + output linear head (`final_layer`).
+pub fn hy_nomas_final_layer_forward<'p>(
+    net: &Net<'p>,
+    cfg: &HyNomasConfig,
+    img: Value<'p>,
+    vec_emb: Value<'p>,
+) -> AuthorResult<Value<'p>> {
+    let sh = net.shape(img)?;
+    let (b, l_img, d) = (sh[0], sh[1], sh[2]);
+    let fl = net.sub("final_layer");
+    let v_silu = fl.silu(vec_emb)?;
+    let mod_raw = fl.linear_bias("adaLN_modulation.1", v_silu, 2 * d)?;
+    let (shift, scale) = prepare_modulate_pair(
+        &fl,
+        fl.slice(mod_raw, 1, 0, d)?,
+        fl.slice(mod_raw, 1, d, d)?,
+        b,
+        l_img,
+    )?;
+    fl.modulate_linear(img, shift, scale, "linear", cfg.out_channels, cfg.norm_eps)
 }
 
-impl HyNomasPinned {
-    /// Preprocess packed camera extrinsics `[B, T_lat, 64] -> [B, T_lat, 64]`
-    /// matching `_preprocess_camera`: `e = lin(e); e = e + l2(silu(l1(e)))`.
-    pub fn preprocess_camera(&self, ctx: &StepCtx, packed_ext: &Tensor) -> Result<Tensor> {
-        let mut e = self.extrinsics_embedding_camctrl.forward(ctx, packed_ext)?;
-        let h = self.c2ws_hidden_states_layer1.forward(ctx, &e)?;
-        let h = nn::silu(ctx, &h)?;
-        let delta = self.c2ws_hidden_states_layer2.forward(ctx, &h)?;
-        nn::add_in_place(ctx, &mut e, &delta)?;
-        Ok(e)
-    }
-}
+/// Complete single-recording Hy-Nomas DiT forward (Turn 0 / no-KV fast path + single source of
+/// truth for the 2,268-tensor manifest and 55 block groups!).
+#[allow(clippy::too_many_arguments)]
+pub fn hy_nomas_dit_full_forward<'p>(
+    net: &Net<'p>,
+    cfg: &HyNomasConfig,
+    t_lat: usize,
+    hw: usize,
+    img_tokens_in: Value<'p>,
+    txt_valid: Value<'p>,
+    txt_pooled: Value<'p>,
+    t_freq: Value<'p>,
+    img_cos: Value<'p>,
+    img_sin: Value<'p>,
+    cam_inputs: Option<(Value<'p>, Value<'p>, Value<'p>, Value<'p>, Value<'p>)>,
+) -> AuthorResult<Value<'p>> {
+    let cam_ext = cam_inputs.map(|(ext, _, _, _, _)| ext);
+    let (mut img, mut txt, vec_emb, vec_silu, cam_emb) =
+        hy_nomas_prologue_forward(net, cfg, img_tokens_in, txt_valid, txt_pooled, t_freq, cam_ext)?;
 
-/// One `MMDoubleStreamBlock` (`32` tensors).
-#[derive(Debug, Clone)]
-pub struct MMDoubleStreamBlock {
-    pub layer_idx: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub norm_eps: f32,
-    pub img_mod: Linear,
-    pub txt_mod: Linear,
-    pub img_attn_q: Linear,
-    pub img_attn_k: Linear,
-    pub img_attn_v: Linear,
-    pub img_attn_q_norm: RMSNorm,
-    pub img_attn_k_norm: RMSNorm,
-    pub img_attn_proj: Linear,
-    pub txt_attn_q: Linear,
-    pub txt_attn_k: Linear,
-    pub txt_attn_v: Linear,
-    pub txt_attn_q_norm: RMSNorm,
-    pub txt_attn_k_norm: RMSNorm,
-    pub txt_attn_proj: Linear,
-    pub img_mlp_fc1: Linear,
-    pub img_mlp_fc2: Linear,
-    pub txt_mlp_fc1: Linear,
-    pub txt_mlp_fc2: Linear,
-}
-
-impl MMDoubleStreamBlock {
-    fn load(loader: &WeightLoader, layer_idx: usize, cfg: &HyNomasConfig) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let ff = cfg.mlp_hidden_size;
-        let hd = cfg.head_dim;
-        let attn = if cfg.flat_attn_keys {
-            loader.clone()
-        } else {
-            loader.pp("attn")
-        };
-        let img_mlp = loader.pp("img_mlp");
-        let txt_mlp = loader.pp("txt_mlp");
-        Ok(Self {
-            layer_idx,
-            num_heads: cfg.num_heads,
-            head_dim: hd,
-            norm_eps: cfg.norm_eps,
-            img_mod: loader.linear_bias("img_mod.linear", d, 6 * d)?,
-            txt_mod: loader.linear_bias("txt_mod.linear", d, 6 * d)?,
-            img_attn_q: attn.linear_bias("img_attn_q", d, d)?,
-            img_attn_k: attn.linear_bias("img_attn_k", d, d)?,
-            img_attn_v: attn.linear_bias("img_attn_v", d, d)?,
-            img_attn_q_norm: attn.rms_norm("img_attn_q_norm", hd, cfg.norm_eps)?,
-            img_attn_k_norm: attn.rms_norm("img_attn_k_norm", hd, cfg.norm_eps)?,
-            img_attn_proj: attn.linear_bias("img_attn_proj", d, d)?,
-            txt_attn_q: attn.linear_bias("txt_attn_q", d, d)?,
-            txt_attn_k: attn.linear_bias("txt_attn_k", d, d)?,
-            txt_attn_v: attn.linear_bias("txt_attn_v", d, d)?,
-            txt_attn_q_norm: attn.rms_norm("txt_attn_q_norm", hd, cfg.norm_eps)?,
-            txt_attn_k_norm: attn.rms_norm("txt_attn_k_norm", hd, cfg.norm_eps)?,
-            txt_attn_proj: attn.linear_bias("txt_attn_proj", d, d)?,
-            img_mlp_fc1: img_mlp.linear_bias("fc1", d, ff)?,
-            img_mlp_fc2: img_mlp.linear_bias("fc2", ff, d)?,
-            txt_mlp_fc1: txt_mlp.linear_bias("fc1", d, ff)?,
-            txt_mlp_fc2: txt_mlp.linear_bias("fc2", ff, d)?,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        img: &mut Tensor,
-        txt: &mut Tensor,
-        vec_silu: &Tensor,
-        img_rope: &RopeTable,
-        kv_cache: Option<&mut HyNomasKvCache>,
-        update_cache: bool,
-        step_idx: usize,
-        total_steps: usize,
-    ) -> Result<()> {
-        let (b, l_img, d) = (img.dim(0)?, img.dim(1)?, img.dim(2)?);
-        let l_txt = txt.dim(1)?;
-        let ln_no_affine = LayerNorm::no_affine(d, self.norm_eps);
-
-        let img_mods = self.img_mod.forward(ctx, vec_silu)?; // [B, 6*D]
-        let txt_mods = self.txt_mod.forward(ctx, vec_silu)?; // [B, 6*D]
-
-        // 1-3. Scoped pre-attention AdaLN -> QKV -> joint attention -> output proj + residual.
-        ctx.scope(|s| {
-            let img_n1 = apply_batch_adaln_ln(s, &ln_no_affine, img, &img_mods, 0, d, d)?;
-            let txt_n1 = apply_batch_adaln_ln(s, &ln_no_affine, txt, &txt_mods, 0, d, d)?;
-
-            let mut img_q = self
-                .img_attn_q
-                .forward(s, &img_n1)?
-                .view([b, l_img, self.num_heads, self.head_dim])?;
-            let mut img_k = self
-                .img_attn_k
-                .forward(s, &img_n1)?
-                .view([b, l_img, self.num_heads, self.head_dim])?;
-            let img_v = self
-                .img_attn_v
-                .forward(s, &img_n1)?
-                .view([b, l_img, self.num_heads, self.head_dim])?;
-
-            let txt_q_raw = self
-                .txt_attn_q
-                .forward(s, &txt_n1)?
-                .view([b, l_txt, self.num_heads, self.head_dim])?;
-            let txt_k_raw = self
-                .txt_attn_k
-                .forward(s, &txt_n1)?
-                .view([b, l_txt, self.num_heads, self.head_dim])?;
-            let txt_v = self
-                .txt_attn_v
-                .forward(s, &txt_n1)?
-                .view([b, l_txt, self.num_heads, self.head_dim])?;
-
-            // 2. Per-head QK-RMSNorm + 3D RoPE on img_q/img_k ONLY; RMSNorm (no RoPE) on txt_q/txt_k.
-            img_rope.apply_qk_in_place(
-                s,
-                &mut img_q,
-                &mut img_k,
-                Some(&self.img_attn_q_norm),
-                Some(&self.img_attn_k_norm),
-            )?;
-            let txt_q = self.txt_attn_q_norm.forward(s, &txt_q_raw)?;
-            let txt_k = self.txt_attn_k_norm.forward(s, &txt_k_raw)?;
-
-            // 3. Joint attention over [history_kv | cur_img_kv | cur_txt_kv] (ZERO row_bias!).
-            let q_cur = nn::cat(s, &[&img_q, &txt_q], 1)?;
-            let k_cur = nn::cat(s, &[&img_k, &txt_k], 1)?;
-            let v_cur = nn::cat(s, &[&img_v, &txt_v], 1)?;
-
-            let (k_full, v_full) = match kv_cache {
-                Some(cache) => {
-                    let hist = cache.read_layer_history(s, self.layer_idx, k_cur.dtype())?;
-                    if update_cache {
-                        cache.stage_layer_kv(s, self.layer_idx, &k_cur, &v_cur)?;
-                    }
-                    match hist {
-                        Some((kh, vh)) => (
-                            nn::cat(s, &[&kh, &k_cur], 1)?,
-                            nn::cat(s, &[&vh, &v_cur], 1)?,
-                        ),
-                        None => (k_cur, v_cur),
-                    }
-                }
-                None => (k_cur, v_cur),
-            };
-
-            let attn = Attention::new(self.num_heads, self.head_dim);
-            let spec = AttnSpec::new()
-                .with_layer(self.layer_idx)
-                .with_step(step_idx)
-                .with_total_steps(total_steps);
-            let attn_out = attn
-                .forward(s, &q_cur, &k_full, &v_full, spec)?
-                .view([b, l_img + l_txt, d])?;
-
-            let img_attn_slice = attn_out.narrow(1, 0, l_img)?.contiguous(s)?;
-            let txt_attn_slice = attn_out.narrow(1, l_img, l_txt)?.contiguous(s)?;
-
-            let img_proj = self.img_attn_proj.forward(s, &img_attn_slice)?;
-            let txt_proj = self.txt_attn_proj.forward(s, &txt_attn_slice)?;
-            apply_batch_gate_residual(s, img, &img_proj, &img_mods, 2 * d, d)?;
-            apply_batch_gate_residual(s, txt, &txt_proj, &txt_mods, 2 * d, d)
-        })?;
-
-        // 4. Scoped pre-MLP AdaLN + gelu_tanh FFN + gated residual.
-        ctx.scope(|s| {
-            let img_n2 = apply_batch_adaln_ln(s, &ln_no_affine, img, &img_mods, 3 * d, 4 * d, d)?;
-            let img_h = self.img_mlp_fc1.forward(s, &img_n2)?;
-            let img_h = nn::gelu_tanh(s, &img_h)?;
-            let img_mlp_out = self.img_mlp_fc2.forward(s, &img_h)?;
-            apply_batch_gate_residual(s, img, &img_mlp_out, &img_mods, 5 * d, d)
-        })?;
-
-        ctx.scope(|s| {
-            let txt_n2 = apply_batch_adaln_ln(s, &ln_no_affine, txt, &txt_mods, 3 * d, 4 * d, d)?;
-            let txt_h = self.txt_mlp_fc1.forward(s, &txt_n2)?;
-            let txt_h = nn::gelu_tanh(s, &txt_h)?;
-            let txt_mlp_out = self.txt_mlp_fc2.forward(s, &txt_h)?;
-            apply_batch_gate_residual(s, txt, &txt_mlp_out, &txt_mods, 5 * d, d)
-        })?;
-
-        Ok(())
-    }
-}
-
-/// Per-block SE(3) camera cross-attention module (`action_modules.{i}`, `9` BF16 tensors).
-#[derive(Debug, Clone)]
-pub struct ActionModule {
-    pub layer_idx: usize,
-    pub num_heads: usize,
-    pub head_dim: usize,
-    pub per_chunk_camera_attn: bool,
-    pub img_attn_q: Linear,
-    pub keyboard_embed_0: Linear,
-    pub keyboard_embed_2: Linear,
-    pub keyboard_attn_kv: Linear,
-    pub key_attn_q_norm: RMSNorm,
-    pub key_attn_k_norm: RMSNorm,
-    pub proj_keyboard: Linear,
-}
-
-impl ActionModule {
-    fn load(loader: &WeightLoader, layer_idx: usize, cfg: &HyNomasConfig) -> Result<Self> {
-        let d = cfg.hidden_size;
-        let cam_d = cfg.camera_attention_dim;
-        let cam_e = cfg.camera_embed_dim;
-        let cam_hd = cfg.camera_head_dim();
-        let kb = loader.pp("keyboard_embed");
-        Ok(Self {
-            layer_idx,
-            num_heads: cfg.camera_num_heads,
-            head_dim: cam_hd,
-            per_chunk_camera_attn: cfg.per_chunk_camera_attn,
-            img_attn_q: loader.linear_no_quant("img_attn_q", d, cam_d)?,
-            keyboard_embed_0: kb.linear_bias_no_quant("0", 64, cam_e)?,
-            keyboard_embed_2: kb.linear_bias_no_quant("2", cam_e, cam_e)?,
-            keyboard_attn_kv: loader.linear_no_quant("keyboard_attn_kv", cam_e, 2 * cam_d)?,
-            key_attn_q_norm: loader.rms_norm("key_attn_q_norm", cam_hd, cfg.norm_eps)?,
-            key_attn_k_norm: loader.rms_norm("key_attn_k_norm", cam_hd, cfg.norm_eps)?,
-            proj_keyboard: loader.linear_no_quant("proj_keyboard", cam_d, d)?,
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn forward_in_place(
-        &self,
-        ctx: &StepCtx,
-        img: &mut Tensor,
-        cam_emb: &Tensor,
-        t_lat: usize,
-        hw: usize,
-        cam_img_rope: &RopeTable,
-        cam_kb_rope: &RopeTable,
-    ) -> Result<()> {
-        let (b, l_img, _d) = (img.dim(0)?, img.dim(1)?, img.dim(2)?);
-        let cam_d = self.num_heads * self.head_dim;
-
-        let mut img_q = self
-            .img_attn_q
-            .forward(ctx, img)?
-            .view([b, l_img, self.num_heads, self.head_dim])?;
-
-        let kb_h = self.keyboard_embed_0.forward(ctx, cam_emb)?;
-        let kb_h = nn::silu(ctx, &kb_h)?;
-        let kb_h = self.keyboard_embed_2.forward(ctx, &kb_h)?;
-        let kb_kv = self.keyboard_attn_kv.forward(ctx, &kb_h)?; // [B, T_lat, 2*cam_d]
-
-        let mut kb_k = kb_kv
-            .narrow(2, 0, cam_d)?
-            .contiguous(ctx)?
-            .view([b, t_lat, self.num_heads, self.head_dim])?;
-        let kb_v = kb_kv
-            .narrow(2, cam_d, cam_d)?
-            .contiguous(ctx)?
-            .view([b, t_lat, self.num_heads, self.head_dim])?;
-
-        // Per-head RMSNorm(64) + 1D temporal camera RoPE `[8, 28, 28]`.
-        cam_img_rope.apply_in_place(ctx, &mut img_q, Some(&self.key_attn_q_norm))?;
-        cam_kb_rope.apply_in_place(ctx, &mut kb_k, Some(&self.key_attn_k_norm))?;
-
-        let attn = Attention::new(self.num_heads, self.head_dim);
-        let attn_out = if self.per_chunk_camera_attn {
-            // Exact per-frame cross-attention (`camera_chunk_size = 1`): frame `t`'s spatial
-            // tokens `[B, H*W, 16, 64]` attend exclusively to `kb[t]` (`[B, 1, 16, 64]`).
-            // Zero `row_bias`, mathematically exact, and O(L_img * 1)!
-            let out = ctx.alloc([b, l_img, self.num_heads, self.head_dim], img_q.dtype())?;
-            for t in 0..t_lat {
-                let q_t = img_q.narrow(1, t * hw, hw)?.contiguous(ctx)?;
-                let k_t = kb_k.narrow(1, t, 1)?.contiguous(ctx)?;
-                let v_t = kb_v.narrow(1, t, 1)?.contiguous(ctx)?;
-                let mut o_t = out.narrow(1, t * hw, hw)?;
-                attn.forward_into(
-                    ctx,
-                    &q_t,
-                    &k_t,
-                    &v_t,
-                    AttnSpec::new().with_exact_layer(true),
-                    &mut o_t,
+    for idx in 0..cfg.num_layers {
+        let (next_img, next_txt) = net.block(idx, "double_blocks", |blk| {
+            let (mut i_out, t_out, _, _) =
+                hy_nomas_double_block_forward(blk, cfg, img, txt, vec_silu, img_cos, img_sin, None)?;
+            if let (Some(ce), Some((_, ci_c, ci_s, ck_c, ck_s))) = (cam_emb, cam_inputs) {
+                let act = net.sub(format!("action_modules.{idx}"));
+                i_out = hy_nomas_action_module_forward(
+                    &act, cfg, i_out, ce, t_lat, hw, ci_c, ci_s, ck_c, ck_s,
                 )?;
             }
-            out.view([b, l_img, cam_d])?
+            Ok((i_out, t_out))
+        })?;
+        img = next_img;
+        txt = next_txt;
+    }
+
+    hy_nomas_final_layer_forward(net, cfg, img, vec_emb)
+}
+
+// ============================================================================
+// Graph Recorders & Single-Source-of-Truth Manifest Derivation (2,268 Tensors)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+pub fn record_hy_nomas_full_graph(
+    cfg: &HyNomasConfig,
+    batch: usize,
+    t_lat: usize,
+    hw: usize,
+    l_txt: usize,
+    has_cam: bool,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let l_img = t_lat * hw;
+    let half_hd = cfg.head_dim / 2;
+    let cam_half_hd = cfg.camera_head_dim() / 2;
+    let mut descs = vec![
+        (
+            "img_tokens_in",
+            TensorDesc::contiguous(vec![batch, l_img, cfg.in_channels], dtype),
+        ),
+        (
+            "txt_valid",
+            TensorDesc::contiguous(vec![batch, l_txt, cfg.text_embed_dim], dtype),
+        ),
+        (
+            "txt_pooled",
+            TensorDesc::contiguous(vec![batch, cfg.text_embed_dim], dtype),
+        ),
+        (
+            "t_freq",
+            TensorDesc::contiguous(vec![batch, cfg.time_freq_dim], dtype),
+        ),
+        ("img_cos", TensorDesc::contiguous(vec![l_img, half_hd], DType::F32)),
+        ("img_sin", TensorDesc::contiguous(vec![l_img, half_hd], DType::F32)),
+    ];
+    if has_cam {
+        descs.push(("cam_ext", TensorDesc::contiguous(vec![batch, t_lat, 64], dtype)));
+        descs.push((
+            "cam_img_cos",
+            TensorDesc::contiguous(vec![l_img, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_img_sin",
+            TensorDesc::contiguous(vec![l_img, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_kb_cos",
+            TensorDesc::contiguous(vec![t_lat, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_kb_sin",
+            TensorDesc::contiguous(vec![t_lat, cam_half_hd], DType::F32),
+        ));
+    }
+    Net::record(&descs, resolver, |net, ins| {
+        let cam = if has_cam {
+            Some((ins[6], ins[7], ins[8], ins[9], ins[10]))
         } else {
-            attn.forward(ctx, &img_q, &kb_k, &kb_v, AttnSpec::new().with_exact_layer(true))?
-                .view([b, l_img, cam_d])?
+            None
+        };
+        hy_nomas_dit_full_forward(
+            net, cfg, t_lat, hw, ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], cam,
+        )
+    })
+}
+
+fn record_hy_nomas_prologue_graph(
+    cfg: &HyNomasConfig,
+    batch: usize,
+    t_lat: usize,
+    hw: usize,
+    l_txt: usize,
+    has_cam: bool,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let l_img = t_lat * hw;
+    let mut descs = vec![
+        (
+            "img_tokens_in",
+            TensorDesc::contiguous(vec![batch, l_img, cfg.in_channels], dtype),
+        ),
+        (
+            "txt_valid",
+            TensorDesc::contiguous(vec![batch, l_txt, cfg.text_embed_dim], dtype),
+        ),
+        (
+            "txt_pooled",
+            TensorDesc::contiguous(vec![batch, cfg.text_embed_dim], dtype),
+        ),
+        (
+            "t_freq",
+            TensorDesc::contiguous(vec![batch, cfg.time_freq_dim], dtype),
+        ),
+    ];
+    if has_cam {
+        descs.push(("cam_ext", TensorDesc::contiguous(vec![batch, t_lat, 64], dtype)));
+    }
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let cam_ext = has_cam.then(|| ins[4]);
+        let (img, txt, vec_emb, vec_silu, cam_emb) =
+            hy_nomas_prologue_forward(net, cfg, ins[0], ins[1], ins[2], ins[3], cam_ext)?;
+        let mut outs = vec![img, txt, vec_emb, vec_silu];
+        if let Some(ce) = cam_emb {
+            outs.push(ce);
+        }
+        Ok(outs)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_hy_nomas_layer_graph(
+    cfg: &HyNomasConfig,
+    layer_idx: usize,
+    batch: usize,
+    t_lat: usize,
+    hw: usize,
+    l_txt: usize,
+    hist_len: usize,
+    has_cam: bool,
+    emit_kv: bool,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let l_img = t_lat * hw;
+    let d = cfg.hidden_size;
+    let half_hd = cfg.head_dim / 2;
+    let cam_half_hd = cfg.camera_head_dim() / 2;
+    let mut descs = vec![
+        ("img", TensorDesc::contiguous(vec![batch, l_img, d], dtype)),
+        ("txt", TensorDesc::contiguous(vec![batch, l_txt, d], dtype)),
+        ("vec_silu", TensorDesc::contiguous(vec![batch, d], dtype)),
+        ("img_cos", TensorDesc::contiguous(vec![l_img, half_hd], DType::F32)),
+        ("img_sin", TensorDesc::contiguous(vec![l_img, half_hd], DType::F32)),
+    ];
+    if hist_len > 0 {
+        descs.push((
+            "k_hist",
+            TensorDesc::contiguous(vec![batch, hist_len, cfg.num_heads, cfg.head_dim], dtype),
+        ));
+        descs.push((
+            "v_hist",
+            TensorDesc::contiguous(vec![batch, hist_len, cfg.num_heads, cfg.head_dim], dtype),
+        ));
+    }
+    if has_cam {
+        descs.push(("cam_emb", TensorDesc::contiguous(vec![batch, t_lat, 64], dtype)));
+        descs.push((
+            "cam_img_cos",
+            TensorDesc::contiguous(vec![l_img, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_img_sin",
+            TensorDesc::contiguous(vec![l_img, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_kb_cos",
+            TensorDesc::contiguous(vec![t_lat, cam_half_hd], DType::F32),
+        ));
+        descs.push((
+            "cam_kb_sin",
+            TensorDesc::contiguous(vec![t_lat, cam_half_hd], DType::F32),
+        ));
+    }
+    Net::record_multi(&descs, resolver, |net, ins| {
+        let mut cursor = 5usize;
+        let kv_hist = if hist_len > 0 {
+            let pair = (ins[cursor], ins[cursor + 1]);
+            cursor += 2;
+            Some(pair)
+        } else {
+            None
+        };
+        let cam = if has_cam {
+            Some((
+                ins[cursor],
+                ins[cursor + 1],
+                ins[cursor + 2],
+                ins[cursor + 3],
+                ins[cursor + 4],
+            ))
+        } else {
+            None
+        };
+        let blk = net.sub(format!("double_blocks.{layer_idx}"));
+        let (mut img_out, txt_out, k_cur, v_cur) = hy_nomas_double_block_forward(
+            &blk, cfg, ins[0], ins[1], ins[2], ins[3], ins[4], kv_hist,
+        )?;
+        if let Some((ce, ci_c, ci_s, ck_c, ck_s)) = cam {
+            let act = net.sub(format!("action_modules.{layer_idx}"));
+            img_out = hy_nomas_action_module_forward(
+                &act, cfg, img_out, ce, t_lat, hw, ci_c, ci_s, ck_c, ck_s,
+            )?;
+        }
+        if emit_kv {
+            Ok(vec![img_out, txt_out, k_cur, v_cur])
+        } else {
+            Ok(vec![img_out, txt_out])
+        }
+    })
+}
+
+fn record_hy_nomas_epilogue_graph(
+    cfg: &HyNomasConfig,
+    batch: usize,
+    l_img: usize,
+    dtype: DType,
+    resolver: &dyn WeightResolver,
+) -> AuthorResult<OpGraph> {
+    let d = cfg.hidden_size;
+    let descs = [
+        ("img", TensorDesc::contiguous(vec![batch, l_img, d], dtype)),
+        ("vec_emb", TensorDesc::contiguous(vec![batch, d], dtype)),
+    ];
+    Net::record(&descs, resolver, |net, ins| {
+        hy_nomas_final_layer_forward(net, cfg, ins[0], ins[1])
+    })
+}
+
+struct ManifestProbeResolver;
+impl WeightResolver for ManifestProbeResolver {
+    fn resolve(&self, _slot: &str, _key: &str) -> AuthorResult<WeightMeta> {
+        Ok(WeightMeta::new(2, WeightEncoding::Bf16))
+    }
+    fn contains(&self, _slot: &str, _key: &str) -> bool {
+        true
+    }
+}
+
+/// Derive exact `(ExpectedTensor, BlockGroupSpec)` directly from ONE recording of
+/// [`hy_nomas_dit_full_forward`] (2,268/2,268 canonical bijection with `hy-nomas.json`!).
+pub fn derive_hy_nomas_manifest(
+    cfg: &HyNomasConfig,
+) -> Result<(Vec<ExpectedTensor>, Vec<BlockGroupSpec>)> {
+    cfg.validate()?;
+    let graph = record_hy_nomas_full_graph(cfg, 1, 1, 1, 1, true, DType::Bf16, &ManifestProbeResolver)
+        .map_err(|e| Error::Config(e.to_string()))?;
+
+    let (mut shapes, mut keys, mut seen) = (BTreeMap::new(), Vec::new(), BTreeSet::new());
+    let mut record = |key: &str, shape: Vec<u64>| {
+        if seen.insert(key.to_owned()) {
+            keys.push(key.to_owned());
+            shapes.insert(key.to_owned(), shape);
+        }
+    };
+    for node in &graph.nodes {
+        match &node.op {
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            }
+            | OpKind::ModulateLinear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+                ..
+            } => {
+                let w_shape = if weight.key == "img_in.proj.weight" {
+                    vec![
+                        *out_features as u64,
+                        *in_features as u64,
+                        cfg.patch_size[0] as u64,
+                        cfg.patch_size[1] as u64,
+                        cfg.patch_size[2] as u64,
+                    ]
+                } else {
+                    vec![*out_features as u64, *in_features as u64]
+                };
+                record(&weight.key, w_shape);
+                if let Some(b) = bias {
+                    record(&b.key, vec![*out_features as u64]);
+                }
+            }
+            OpKind::LayerNorm {
+                weight: Some(w),
+                bias,
+                ..
+            } => {
+                let dim = graph
+                    .value_desc(node.inputs[0])
+                    .and_then(|d| d.shape.last().copied())
+                    .unwrap_or(0);
+                record(&w.key, vec![dim as u64]);
+                if let Some(b) = bias {
+                    record(&b.key, vec![dim as u64]);
+                }
+            }
+            OpKind::RmsNorm {
+                weight: Some(w), ..
+            } => {
+                let dim = graph
+                    .value_desc(node.inputs[0])
+                    .and_then(|d| d.shape.last().copied())
+                    .unwrap_or(0);
+                record(&w.key, vec![dim as u64]);
+            }
+            OpKind::QkNormRope {
+                head_dim,
+                q_weight,
+                k_weight,
+                ..
+            } => {
+                record(&q_weight.key, vec![*head_dim as u64]);
+                record(&k_weight.key, vec![*head_dim as u64]);
+            }
+            _ => {}
+        }
+    }
+
+    let expected_tensors = keys
+        .into_iter()
+        .map(|key| ExpectedTensor {
+            shape: shapes.remove(&key).expect("shape recorded"),
+            quantizable: hy_nomas_tensor_lane(QuantLane::Int8ConvRot, &key) != QuantLane::Bf16,
+            optional: false,
+            key,
+        })
+        .collect();
+
+    let mut block_groups = Vec::with_capacity(1 + graph.blocks.len());
+    block_groups.push(BlockGroupSpec {
+        name: "pinned_shared".to_owned(),
+        kind: BlockGroupKind::PinnedShared,
+        tensor_keys: graph.pinned_weights.iter().map(|w| w.key.clone()).collect(),
+        stage_only: false,
+    });
+    for blk in &graph.blocks {
+        block_groups.push(BlockGroupSpec {
+            name: blk.name.strip_prefix("model:").unwrap_or(&blk.name).to_owned(),
+            kind: BlockGroupKind::StreamedBlock,
+            tensor_keys: blk.weights.iter().map(|w| w.key.clone()).collect(),
+            stage_only: false,
+        });
+    }
+    Ok((expected_tensors, block_groups))
+}
+
+// ============================================================================
+// Unified Checkpoint / Memory WeightByteSource with Dtype Cast & LoRA/DoRA
+// ============================================================================
+
+enum BaseWeightStore {
+    Checkpoint {
+        checkpoint: Arc<Checkpoint>,
+        component: String,
+        key_map: BTreeMap<String, (String, DType)>,
+    },
+    Memory {
+        bytes: BTreeMap<String, Vec<u8>>,
+        src_dtype: DType,
+    },
+}
+
+/// Shared read-only weight byte source backing `CudaExecBackend` for both live TensorFS
+/// checkpoints and deterministic synthetic / host-map fixtures, converting checkpoint storage
+/// dtypes (`F16`/`BF16`/`F32`) to `target_dtype` and applying runtime LoRA / DoRA overlays.
+pub struct HyNomasWeightSource {
+    base: BaseWeightStore,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+}
+
+impl WeightByteSource for HyNomasWeightSource {
+    fn load_weight_bytes(&self, slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        let (raw_bytes, raw_dtype) = match &self.base {
+            BaseWeightStore::Checkpoint {
+                checkpoint,
+                component,
+                key_map,
+            } => {
+                let (phys, dt) = key_map
+                    .get(key)
+                    .map(|(k, d)| (k.as_str(), *d))
+                    .unwrap_or((key, self.target_dtype));
+                let data = checkpoint.read(component, phys).map_err(|e| ExecError::Backend {
+                    context: format!("checkpoint.read({component}/{phys})"),
+                    detail: e.to_string(),
+                })?;
+                (data, dt)
+            }
+            BaseWeightStore::Memory { bytes, src_dtype } => {
+                let data = bytes.get(key).cloned().ok_or_else(|| ExecError::MissingWeight {
+                    slot: slot.to_owned(),
+                    key: key.to_owned(),
+                })?;
+                (data, *src_dtype)
+            }
         };
 
-        let cam_out = self.proj_keyboard.forward(ctx, &attn_out)?;
-        nn::add_in_place(ctx, img, &cam_out)?;
-        Ok(())
+        let converted = if raw_dtype == self.target_dtype {
+            raw_bytes
+        } else {
+            let f32s = decode_f32_slice(&raw_bytes, raw_dtype).map_err(|e| ExecError::Backend {
+                context: format!("decode({key})"),
+                detail: e.to_string(),
+            })?;
+            encode_f32_slice(&f32s, self.target_dtype).map_err(|e| ExecError::Backend {
+                context: format!("encode({key})"),
+                detail: e.to_string(),
+            })?
+        };
+
+        let Some(module_key) = key.strip_suffix(".weight") else {
+            return Ok(converted);
+        };
+        let loras = self.loras.read().unwrap_or_else(|e| e.into_inner());
+        if loras.is_empty() {
+            return Ok(converted);
+        }
+        let deltas = loras.deltas_for(module_key);
+        if deltas.is_empty() {
+            return Ok(converted);
+        }
+        apply_lora_deltas_bytes(&converted, self.target_dtype, &deltas)
     }
 }
 
-/// Paired streamed layer (`double_blocks.{i}` + `action_modules.{i}`, `41` tensors total).
-#[derive(Debug, Clone)]
-pub struct HyNomasLayerBlock {
-    pub double: MMDoubleStreamBlock,
-    pub action: ActionModule,
+pub(crate) fn apply_lora_deltas_bytes(
+    base_bytes: &[u8],
+    dtype: DType,
+    deltas: &[LoraDelta<'_>],
+) -> std::result::Result<Vec<u8>, ExecError> {
+    let mut w = decode_f32_slice(base_bytes, dtype).map_err(|e| ExecError::Backend {
+        context: "lora decode".into(),
+        detail: e.to_string(),
+    })?;
+    for d in deltas {
+        let (out_f, in_f, rank) = (d.out_features, d.in_features, d.rank);
+        if w.len() != out_f.saturating_mul(in_f) {
+            return Err(ExecError::Backend {
+                context: format!("lora({})", d.target_module),
+                detail: format!("weight len {} != [{out_f}, {in_f}]", w.len()),
+            });
+        }
+        if let Some(mag) = d.dora_magnitude {
+            for (o, &mag_o) in mag.iter().enumerate().take(out_f) {
+                let row = o * in_f;
+                let mut v_row = vec![0.0_f32; in_f];
+                let mut sq = 0.0_f32;
+                for i in 0..in_f {
+                    let ba: f32 = (0..rank).map(|r| d.up[o * rank + r] * d.down[r * in_f + i]).sum();
+                    v_row[i] = w[row + i] + d.lora_scale * ba;
+                    sq += v_row[i] * v_row[i];
+                }
+                let inv = if sq > 0.0 { mag_o / sq.sqrt() } else { 0.0 };
+                for i in 0..in_f {
+                    w[row + i] += d.strength * (v_row[i] * inv - w[row + i]);
+                }
+            }
+        } else {
+            for o in 0..out_f {
+                let row = o * in_f;
+                for r in 0..rank {
+                    let u = d.up[o * rank + r] * d.effective_scale;
+                    if u == 0.0 {
+                        continue;
+                    }
+                    for i in 0..in_f {
+                        w[row + i] += u * d.down[r * in_f + i];
+                    }
+                }
+            }
+        }
+    }
+    encode_f32_slice(&w, dtype).map_err(|e| ExecError::Backend {
+        context: "lora encode".into(),
+        detail: e.to_string(),
+    })
 }
 
-impl HyNomasLayerBlock {
-    fn load(loader: &WeightLoader, layer_idx: usize, cfg: &HyNomasConfig) -> Result<Self> {
-        let double = MMDoubleStreamBlock::load(
-            &loader.pp(format!("double_blocks.{layer_idx}")),
-            layer_idx,
-            cfg,
-        )?;
-        let action = ActionModule::load(
-            &loader.pp(format!("action_modules.{layer_idx}")),
-            layer_idx,
-            cfg,
-        )?;
-        Ok(Self { double, action })
+pub(crate) fn encoding_for_dtype(dtype: DType) -> Result<WeightEncoding> {
+    match dtype {
+        DType::F32 => Ok(WeightEncoding::F32),
+        DType::Fp16 => Ok(WeightEncoding::F16),
+        DType::Bf16 => Ok(WeightEncoding::Bf16),
+        other => Err(Error::Config(format!("unsupported activation/weight dtype {other}"))),
     }
 }
+
+pub(crate) fn cozy_dtype_to_strassen(dt: &CozyDtype) -> Option<DType> {
+    match dt {
+        CozyDtype::F32 => Some(DType::F32),
+        CozyDtype::F16 => Some(DType::Fp16),
+        CozyDtype::BF16 => Some(DType::Bf16),
+        _ => None,
+    }
+}
+
+/// Build `(HyNomasConfig, MemoryWeightResolver, Arc<dyn WeightByteSource>)` from a TensorFS
+/// checkpoint component (`"transformer"` or `"model"`).
+pub fn build_hy_nomas_checkpoint_source(
+    checkpoint: Arc<Checkpoint>,
+    component: &str,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(HyNomasConfig, MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let comp = checkpoint
+        .component(component)
+        .map_err(|e| Error::Config(format!("checkpoint missing `{component}` component: {e}")))?;
+    let cfg = HyNomasConfig::from_component(comp)?;
+    let target_enc = encoding_for_dtype(target_dtype)?;
+    let mut resolver = MemoryWeightResolver::new();
+    let mut key_map = BTreeMap::new();
+
+    for t in &comp.tensors {
+        let canon = strassen::weights::canonical_component_tensor_key(comp, &t.key).into_owned();
+        let src_dt = match &t.body {
+            Body::Data(_) => match cozy_dtype_to_strassen(&t.dtype) {
+                Some(dt) => dt,
+                None => continue,
+            },
+            Body::Encoded { .. } => {
+                return Err(Error::Unsupported(format!(
+                    "Hy-Nomas strassen::author path requires dense BF16/FP16/F32 weights; tensor `{}` is encoded",
+                    t.key
+                )));
+            }
+        };
+        let mut shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+        // `img_in.proj.weight` is 5D `[D, C_in, 1, 1, 1]` on disk -> 2D `[D, C_in]` for `Net::linear_bias`.
+        if canon == "img_in.proj.weight" && shape.len() == 5 {
+            shape = vec![shape[0], shape[1]];
+        }
+        let numel: u64 = shape.iter().map(|&d| d as u64).product();
+        let bytes = numel * (target_dtype.byte_size() as u64);
+        if resolver
+            .insert_shaped(WeightSlot::DEFAULT, &canon, shape.clone(), target_enc)
+            .is_err()
+        {
+            resolver.insert(WeightSlot::DEFAULT, &canon, bytes, target_enc);
+        }
+        key_map.insert(canon.clone(), (t.key.clone(), src_dt));
+        if let Some(prefix) = canon.strip_suffix(".base_layer.weight") {
+            let bare = format!("{prefix}.weight");
+            if !resolver.contains(WeightSlot::DEFAULT, &bare) {
+                if resolver
+                    .insert_shaped(WeightSlot::DEFAULT, &bare, shape, target_enc)
+                    .is_err()
+                {
+                    resolver.insert(WeightSlot::DEFAULT, &bare, bytes, target_enc);
+                }
+                key_map.insert(bare, (t.key.clone(), src_dt));
+            }
+        }
+    }
+
+    let src: Arc<dyn WeightByteSource> = Arc::new(HyNomasWeightSource {
+        base: BaseWeightStore::Checkpoint {
+            checkpoint,
+            component: component.to_owned(),
+            key_map,
+        },
+        target_dtype,
+        loras,
+    });
+    Ok((cfg, resolver, src))
+}
+
+/// Build `(MemoryWeightResolver, Arc<dyn WeightByteSource>)` from a host BF16/F32 byte map.
+pub fn build_hy_nomas_memory_source(
+    cfg: &HyNomasConfig,
+    bytes: BTreeMap<String, Vec<u8>>,
+    src_dtype: DType,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let (expected, _) = derive_hy_nomas_manifest(cfg)?;
+    let target_enc = encoding_for_dtype(target_dtype)?;
+    let mut resolver = MemoryWeightResolver::new();
+    for exp in &expected {
+        let mut shape: Vec<usize> = exp.shape.iter().map(|&d| d as usize).collect();
+        if exp.key == "img_in.proj.weight" && shape.len() == 5 {
+            shape = vec![shape[0], shape[1]];
+        }
+        resolver
+            .insert_shaped(WeightSlot::DEFAULT, &exp.key, shape, target_enc)
+            .map_err(|e| Error::Config(e.to_string()))?;
+    }
+    let src: Arc<dyn WeightByteSource> = Arc::new(HyNomasWeightSource {
+        base: BaseWeightStore::Memory { bytes, src_dtype },
+        target_dtype,
+        loras,
+    });
+    Ok((resolver, src))
+}
+
+/// Build a deterministic synthetic `(MemoryWeightResolver, Arc<dyn WeightByteSource>)`.
+pub fn build_synthetic_hy_nomas_source(
+    cfg: &HyNomasConfig,
+    seed: u64,
+    target_dtype: DType,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+) -> Result<(MemoryWeightResolver, Arc<dyn WeightByteSource>)> {
+    let (expected, _) = derive_hy_nomas_manifest(cfg)?;
+    let mut map = BTreeMap::new();
+    for (idx, t) in expected.iter().enumerate() {
+        let numel: usize = t.shape.iter().map(|&d| d as usize).product();
+        let vals = synthetic_vals(&t.key, idx, numel, seed);
+        let enc = encode_f32_slice(&vals, target_dtype).map_err(|e| Error::Config(e.to_string()))?;
+        map.insert(t.key.clone(), enc);
+    }
+    build_hy_nomas_memory_source(cfg, map, target_dtype, target_dtype, loras)
+}
+
+pub(crate) fn synthetic_vals(key: &str, idx: usize, numel: usize, seed: u64) -> Vec<f32> {
+    if key.contains("norm") && key.ends_with(".weight") {
+        vec![1.0_f32; numel]
+    } else if key.ends_with(".bias") {
+        vec![0.0_f32; numel]
+    } else {
+        let mut state = seed.wrapping_add((idx as u64).wrapping_mul(17)) ^ 0x9e37_79b9_7f4a_7c15;
+        let mut out = Vec::with_capacity(numel);
+        for _ in 0..numel {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let u = ((state >> 33) as f32) / ((1u64 << 31) as f32) - 1.0;
+            out.push(u * 0.04);
+        }
+        out
+    }
+}
+
+pub(crate) fn default_hw_budget(
+    engine: &Engine,
+    usable_hint: Option<u64>,
+    vram_cap_bytes: Option<u64>,
+) -> HardwareBudget {
+    let usable_vram_bytes = usable_hint
+        .or_else(|| engine.mem_info().map(|(_, total)| total))
+        .unwrap_or(DEFAULT_FALLBACK_VRAM_BYTES);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: HY_NOMAS_DEFAULT_STEPS,
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+/// Execute `graph` over `ladder` using CUDA Graph capture on tier 0 (`FullResident`) when
+/// enabled and stepping down automatically through [`OomStepDownRunner`] on OOM.
+pub(crate) fn execute_plan_with_stepdown(
+    backend: &mut CudaExecBackend,
+    graph: &OpGraph,
+    ladder: &PlanLadder,
+    inputs: &BTreeMap<ValId, Vec<u8>>,
+    allow_graph_capture: bool,
+) -> std::result::Result<(ExecOutput, StepDownReceipt), ExecError> {
+    if allow_graph_capture
+        && backend.config().enable_cuda_graphs
+        && backend.engine().is_cuda()
+        && let Some(primary) = ladder.plans.first()
+        && primary.residency_mode == ResidencyMode::FullResident
+    {
+        match backend.execute_plan_with_graph_capture(graph, primary, inputs) {
+            Ok(out) => {
+                return Ok((
+                    out,
+                    StepDownReceipt {
+                        winning_tier_index: 0,
+                        winning_mode: primary.residency_mode,
+                        step_downs: 0,
+                        attempts: vec![StepDownAttempt {
+                            tier_index: 0,
+                            residency_mode: primary.residency_mode,
+                            peak_total_vram_bytes: primary.peak_total_vram_bytes,
+                            outcome: StepDownOutcome::Succeeded,
+                        }],
+                    },
+                ));
+            }
+            Err(ExecError::OutOfMemory { .. }) if ladder.plans.len() > 1 => {
+                backend.drain_and_release_ephemeral();
+                let remaining = PlanLadder {
+                    graph_fingerprint: ladder.graph_fingerprint,
+                    min_floor_bytes: ladder.min_floor_bytes,
+                    effective_cap_bytes: ladder.effective_cap_bytes,
+                    plans: ladder.plans[1..].to_vec(),
+                };
+                let (out, mut receipt) = OomStepDownRunner::run(graph, &remaining, backend, inputs)?;
+                receipt.winning_tier_index += 1;
+                receipt.step_downs += 1;
+                return Ok((out, receipt));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    OomStepDownRunner::run(graph, ladder, backend, inputs)
+}
+
+// ============================================================================
+// Executable `HyNomasDiT` on `CudaExecBackend` + `OomStepDownRunner`
+// ============================================================================
 
 /// Inputs to one [`HyNomasDiT::forward`] call (denoising step OR post-segment KV write).
 pub struct HyNomasForwardInput<'a> {
-    /// Latent video `[B, C_in, T_lat, H_lat, W_lat]` (canonical `C_in = 32`).
-    pub latents: &'a Tensor,
-    /// Valid text hidden states from `Qwen2.5-VL-7B` `l_out-25` (`[B, L_txt_valid, 3584]`).
-    pub text_hidden_states: &'a Tensor,
+    /// Latent video `[B, C_in, T_lat, H_lat, W_lat]` in FP32.
+    pub latents_f32: &'a [f32],
+    /// Latent shape `[B, C_in, T_lat, H_lat, W_lat]`.
+    pub latent_shape: [usize; 5],
+    /// Valid text hidden states from `Qwen2.5-VL-7B` `l_out-25` (`[B, L_txt_valid, text_embed_dim]`) in FP32.
+    pub text_hidden_states_f32: &'a [f32],
+    /// Text shape `[B, L_txt_valid, text_embed_dim]`.
+    pub text_shape: [usize; 3],
     /// Per-batch scalar timesteps in `[0.0, 1000.0]` (`len == B`).
     pub timesteps: &'a [f32],
-    /// Optional packed normalized camera extrinsics `[B, T_lat, 64]` (when `None`, `ActionModule` is skipped).
-    pub camera_extrinsics: Option<&'a Tensor>,
+    /// Optional packed normalized camera extrinsics `[B, T_lat, 64]` in FP32.
+    pub camera_extrinsics_f32: Option<&'a [f32]>,
     /// Global latent frame counter from prior committed turns (3D RoPE temporal offset).
     pub global_frame_counter: usize,
     /// When `true`, stages current segment `[img_k, txt_k]` / `[img_v, txt_v]` into `kv_cache`.
     pub update_cache: bool,
-    /// Current denoising step index (for attention telemetry/policy).
+    /// Current denoising step index.
     pub step_idx: usize,
     /// Total denoising steps.
     pub total_steps: usize,
 }
 
-/// Complete 8.553B `HyNomasDiT` (`2,268` tensors).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FullPlanKey {
+    batch: usize,
+    t_lat: usize,
+    hw: usize,
+    l_txt: usize,
+    has_cam: bool,
+    dtype: DType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LayerPlanKey {
+    layer_idx: usize,
+    batch: usize,
+    t_lat: usize,
+    hw: usize,
+    l_txt: usize,
+    hist_len: usize,
+    has_cam: bool,
+    emit_kv: bool,
+    dtype: DType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EpiloguePlanKey {
+    batch: usize,
+    l_img: usize,
+    dtype: DType,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct HyNomasRopeCacheKey {
+struct RopeCacheKey {
     t_lat: usize,
     h_lat: usize,
     w_lat: usize,
@@ -712,105 +1396,290 @@ struct HyNomasRopeCacheKey {
     cam_offset: usize,
 }
 
+struct CachedRopeBytes {
+    key: RopeCacheKey,
+    img_cos: Vec<u8>,
+    img_sin: Vec<u8>,
+    cam_img_cos: Option<Vec<u8>>,
+    cam_img_sin: Option<Vec<u8>>,
+    cam_kb_cos: Option<Vec<u8>>,
+    cam_kb_sin: Option<Vec<u8>>,
+}
+
+/// Complete executable 8.553B `HyNomasDiT` on `strassen::author` + `CudaExecBackend`.
 pub struct HyNomasDiT {
     pub config: HyNomasConfig,
-    pub pinned: PinnedModule<HyNomasPinned>,
-    pub layers: StreamedBlocks<HyNomasLayerBlock>,
-    cached_ropes: Option<(HyNomasRopeCacheKey, RopeTable, Option<(RopeTable, RopeTable)>)>,
+    pub compute_dtype: DType,
+    pub hw_budget: HardwareBudget,
+    resolver: MemoryWeightResolver,
+    backend: CudaExecBackend,
+    loras: Arc<RwLock<Arc<LoraSet>>>,
+    full_plans: HashMap<FullPlanKey, (OpGraph, PlanLadder)>,
+    prologue_plans: HashMap<FullPlanKey, (OpGraph, PlanLadder)>,
+    layer_plans: HashMap<LayerPlanKey, (OpGraph, PlanLadder)>,
+    epilogue_plans: HashMap<EpiloguePlanKey, (OpGraph, PlanLadder)>,
+    rope_cache: Option<CachedRopeBytes>,
+    last_receipt: Option<StepDownReceipt>,
 }
 
 impl HyNomasDiT {
-    /// Load (or dry-run manifest) all `2,268` canonical tensors of `HyNomasDiT`.
-    pub fn load(config: &HyNomasConfig, loader: &WeightLoader) -> Result<Self> {
-        config.validate()?;
-        let pinned = loader.pinned_group("pinned_shared", |g| {
-            let img_in_cfg = Conv3dConfig::symmetric(
-                config.in_channels,
-                config.hidden_size,
-                (
-                    config.patch_size[0],
-                    config.patch_size[1],
-                    config.patch_size[2],
-                ),
-                (0, 0, 0),
-            )
-            .with_bias(true);
-            Ok(HyNomasPinned {
-                img_in: g.conv3d("img_in.proj", img_in_cfg)?,
-                time_in: TimestepEmbedder::load(
-                    &g.pp("time_in"),
-                    config.time_freq_dim,
-                    config.hidden_size,
-                )?,
-                txt_in: SingleTokenRefinerPerBlock::load(&g.pp("txt_in"), config)?,
-                extrinsics_embedding_camctrl: g.linear_bias_no_quant(
-                    "extrinsics_embedding_camctrl",
-                    64,
-                    64,
-                )?,
-                c2ws_hidden_states_layer1: g.linear_bias_no_quant(
-                    "c2ws_hidden_states_layer1",
-                    64,
-                    64,
-                )?,
-                c2ws_hidden_states_layer2: g.linear_bias_no_quant(
-                    "c2ws_hidden_states_layer2",
-                    64,
-                    64,
-                )?,
-                final_layer: HyNomasFinalLayer::load(&g.pp("final_layer"), config)?,
-            })
-        })?;
-
-        let layers = loader.streamed_blocks(
-            config.num_layers,
-            |i| format!("double_blocks.{i}"),
-            |i, g| HyNomasLayerBlock::load(g, i, config),
+    /// Construct from a TensorFS checkpoint component (`"transformer"` or `"model"`).
+    pub fn from_checkpoint(
+        engine: Arc<Engine>,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        let compute_dtype = if engine.is_cuda() {
+            DType::Bf16
+        } else {
+            DType::F32
+        };
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let (config, resolver, source) = build_hy_nomas_checkpoint_source(
+            checkpoint,
+            component,
+            compute_dtype,
+            Arc::clone(&loras),
         )?;
-
-        Ok(Self {
-            config: config.clone(),
-            pinned,
-            layers,
-            cached_ropes: None,
-        })
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(source);
+        Ok(Self::from_parts(
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            loras,
+        ))
     }
 
-    /// Drop any cached persistent 3D/camera RoPE tables (e.g. on session scratch release).
+    /// Construct from a host byte map (with automatic `src_dtype` -> `compute_dtype` conversion).
+    pub fn from_host_bytes(
+        engine: Arc<Engine>,
+        config: HyNomasConfig,
+        weights: BTreeMap<String, Vec<u8>>,
+        src_dtype: DType,
+        compute_dtype: DType,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let (resolver, source) = build_hy_nomas_memory_source(
+            &config,
+            weights,
+            src_dtype,
+            compute_dtype,
+            Arc::clone(&loras),
+        )?;
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(source);
+        Ok(Self::from_parts(
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            loras,
+        ))
+    }
+
+    /// Construct with deterministic synthetic weights (for fast unit / parity tests).
+    pub fn synthetic(
+        engine: Arc<Engine>,
+        config: HyNomasConfig,
+        seed: u64,
+        compute_dtype: DType,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let loras = Arc::new(RwLock::new(LoraSet::empty_arc()));
+        let (resolver, source) = build_synthetic_hy_nomas_source(
+            &config,
+            seed,
+            compute_dtype,
+            Arc::clone(&loras),
+        )?;
+        let mut backend = CudaExecBackend::new(engine);
+        backend.bind_weight_source(source);
+        Ok(Self::from_parts(
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            loras,
+        ))
+    }
+
+    fn from_parts(
+        config: HyNomasConfig,
+        compute_dtype: DType,
+        hw_budget: HardwareBudget,
+        resolver: MemoryWeightResolver,
+        backend: CudaExecBackend,
+        loras: Arc<RwLock<Arc<LoraSet>>>,
+    ) -> Self {
+        Self {
+            config,
+            compute_dtype,
+            hw_budget,
+            resolver,
+            backend,
+            loras,
+            full_plans: HashMap::new(),
+            prologue_plans: HashMap::new(),
+            layer_plans: HashMap::new(),
+            epilogue_plans: HashMap::new(),
+            rope_cache: None,
+            last_receipt: None,
+        }
+    }
+
+    pub fn backend(&self) -> &CudaExecBackend {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut CudaExecBackend {
+        &mut self.backend
+    }
+
+    pub fn last_receipt(&self) -> Option<&StepDownReceipt> {
+        self.last_receipt.as_ref()
+    }
+
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        if self.hw_budget != hw_budget {
+            self.hw_budget = hw_budget;
+            self.full_plans.clear();
+            self.prologue_plans.clear();
+            self.layer_plans.clear();
+            self.epilogue_plans.clear();
+        }
+    }
+
+    /// Replace or clear the runtime [`LoraSet`], flushing backend pinned weights so newly
+    /// overlaid adapters take effect on the next forward pass.
+    pub fn set_loras(&mut self, loras: Arc<LoraSet>) {
+        if let Ok(mut guard) = self.loras.write() {
+            *guard = loras;
+        }
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    /// Release ephemeral workspace, cached graphs, and RoPE tables (preserving model config).
+    pub fn release_ephemera(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+        self.rope_cache = None;
+    }
+
+    /// Drop cached RoPE tables.
     pub fn clear_cached_ropes(&mut self) {
-        self.cached_ropes = None;
+        self.rope_cache = None;
     }
 
-    /// Execute one DiT forward pass predicting velocity `[B, C_out, T_lat, H_lat, W_lat]`.
-    ///
-    /// - Uses `ctx.scope` per streamed layer so scratch stays bounded across all 54 blocks.
-    /// - Uses `StepGraph` (with caller-supplied `slot_namespace` via [`StepGraph::with_slot_namespace`])
-    ///   when `graph` is provided and `input.update_cache == false`.
+    fn ensure_rope_bytes(
+        &mut self,
+        t_lat: usize,
+        h_lat: usize,
+        w_lat: usize,
+        global_frame_counter: usize,
+        has_cam: bool,
+    ) -> Result<()> {
+        let cam_offset = if has_cam && self.config.use_global_camera_rope_offset {
+            global_frame_counter
+        } else {
+            0
+        };
+        let key = RopeCacheKey {
+            t_lat,
+            h_lat,
+            w_lat,
+            global_frame_counter,
+            has_cam,
+            cam_offset,
+        };
+        if self.rope_cache.as_ref().is_some_and(|c| c.key == key) {
+            return Ok(());
+        }
+        let hw = h_lat * w_lat;
+        let (ic, is) = compute_hy_nomas_3d_rope_cos_sin(
+            t_lat,
+            h_lat,
+            w_lat,
+            global_frame_counter,
+            self.config.rope_axes_dim,
+            self.config.rope_theta,
+        );
+        let img_cos = encode_f32_slice(&ic, DType::F32).map_err(|e| Error::Config(e.to_string()))?;
+        let img_sin = encode_f32_slice(&is, DType::F32).map_err(|e| Error::Config(e.to_string()))?;
+        let (cam_img_cos, cam_img_sin, cam_kb_cos, cam_kb_sin) = if has_cam {
+            let (cic, cis) = compute_camera_img_rope_cos_sin(
+                t_lat,
+                hw,
+                cam_offset,
+                self.config.camera_rope_axes_dim,
+                self.config.rope_theta,
+            );
+            let (ckc, cks) = compute_camera_temporal_rope_cos_sin(
+                t_lat,
+                cam_offset,
+                self.config.camera_rope_axes_dim,
+                self.config.rope_theta,
+            );
+            (
+                Some(encode_f32_slice(&cic, DType::F32).map_err(|e| Error::Config(e.to_string()))?),
+                Some(encode_f32_slice(&cis, DType::F32).map_err(|e| Error::Config(e.to_string()))?),
+                Some(encode_f32_slice(&ckc, DType::F32).map_err(|e| Error::Config(e.to_string()))?),
+                Some(encode_f32_slice(&cks, DType::F32).map_err(|e| Error::Config(e.to_string()))?),
+            )
+        } else {
+            (None, None, None, None)
+        };
+        self.rope_cache = Some(CachedRopeBytes {
+            key,
+            img_cos,
+            img_sin,
+            cam_img_cos,
+            cam_img_sin,
+            cam_kb_cos,
+            cam_kb_sin,
+        });
+        Ok(())
+    }
+
+    /// Execute one DiT forward pass predicting velocity `[B, C_out, T_lat, H_lat, W_lat]` in FP32.
     pub fn forward(
         &mut self,
-        ctx: &mut StepCtx,
         input: &HyNomasForwardInput<'_>,
         mut kv_cache: Option<&mut HyNomasKvCache>,
-        graph: Option<&mut StepGraph>,
-    ) -> Result<Tensor> {
-        let lat = input.latents;
-        if lat.ndim() != 5 {
+    ) -> Result<Vec<f32>> {
+        let [b, c, t_lat, h_lat, w_lat] = input.latent_shape;
+        if b == 0 || c != self.config.in_channels {
             return Err(Error::Config(format!(
-                "HyNomasDiT expects 5D latents [B, C, T, H, W], got {:?}",
-                lat.shape()
+                "HyNomasDiT latent shape {:?} incompatible with in_channels={}",
+                input.latent_shape, self.config.in_channels
             )));
         }
-        let (b, c, t_lat, h_lat, w_lat) = (
-            lat.dim(0)?,
-            lat.dim(1)?,
-            lat.dim(2)?,
-            lat.dim(3)?,
-            lat.dim(4)?,
-        );
-        if c != self.config.in_channels {
+        let expected_lat = b * c * t_lat * h_lat * w_lat;
+        if input.latents_f32.len() != expected_lat {
             return Err(Error::Config(format!(
-                "HyNomasDiT latent channels {c} != configured {}",
-                self.config.in_channels
+                "HyNomasDiT latents len {} != expected {expected_lat}",
+                input.latents_f32.len()
+            )));
+        }
+        let [tb, l_txt, t_dim] = input.text_shape;
+        if tb != b || l_txt == 0 || t_dim != self.config.text_embed_dim {
+            return Err(Error::Config(format!(
+                "HyNomasDiT text_shape {:?} incompatible with [B={b}, L>=1, {}]",
+                input.text_shape, self.config.text_embed_dim
+            )));
+        }
+        if input.text_hidden_states_f32.len() != tb * l_txt * t_dim {
+            return Err(Error::Config(format!(
+                "HyNomasDiT text_hidden_states len {} != expected {}",
+                input.text_hidden_states_f32.len(),
+                tb * l_txt * t_dim
             )));
         }
         if input.timesteps.len() != b {
@@ -819,317 +1688,311 @@ impl HyNomasDiT {
                 input.timesteps.len()
             )));
         }
-        let dtype = lat.dtype();
-        if let Some(cache) = kv_cache.as_deref_mut() {
-            cache.ensure_active_ready(ctx, dtype)?;
+        if let Some(cam) = input.camera_extrinsics_f32
+            && cam.len() != b * t_lat * 64
+        {
+            return Err(Error::Config(format!(
+                "HyNomasDiT camera_extrinsics len {} != expected {}",
+                cam.len(),
+                b * t_lat * 64
+            )));
         }
+
+        let dtype = self.compute_dtype;
+        if let Some(cache) = kv_cache.as_deref_mut() {
+            cache.ensure_active_ready(dtype)?;
+        }
+        let hist_len = kv_cache.as_deref().map_or(0, HyNomasKvCache::active_token_len);
         let hw = h_lat * w_lat;
         let l_img = t_lat * hw;
-        let l_txt = input.text_hidden_states.dim(1)?;
-        let hist_len = kv_cache.as_deref().map_or(0, HyNomasKvCache::active_token_len);
-        let kv_gen = kv_cache.as_deref().map_or(0u64, HyNomasKvCache::buffer_generation);
+        let has_cam = input.camera_extrinsics_f32.is_some();
 
-        // 1. Pinned shared prologue: scope every temporary (`img_5d`, refiner intermediates,
-        //    camera MLP intermediates) via `ctx.scoped_out` so only compact outputs stay in scratch.
-        let (mut img, mut txt, vec_emb, vec_silu, cam_emb) = self.pinned.with_pinned(ctx, |p| {
-            let img_tok = ctx.scoped_out([b, l_img, self.config.hidden_size], dtype, |s, out| {
-                let img_5d = p.img_in.forward(s, lat)?;
-                let tok = img_5d
-                    .permute(&[0, 2, 3, 4, 1])?
-                    .contiguous(s)?
-                    .view([b, l_img, self.config.hidden_size])?;
-                nn::copy_into(s, &tok, out)
-            })?;
-
-            let vec = ctx.scoped_out([b, self.config.hidden_size], dtype, |s, out| {
-                let v = p.time_in.forward(s, input.timesteps, dtype)?;
-                nn::copy_into(s, &v, out)
-            })?;
-            let vec_silu = nn::silu(ctx, &vec)?;
-
-            let txt_tok = ctx.scoped_out([b, l_txt, self.config.hidden_size], dtype, |s, out| {
-                let t = p
-                    .txt_in
-                    .forward(s, input.text_hidden_states, input.timesteps)?;
-                nn::copy_into(s, &t, out)
-            })?;
-
-            let cam_emb = match input.camera_extrinsics {
-                Some(ext) => {
-                    if ext.dim(0)? != b || ext.dim(1)? != t_lat || ext.dim(2)? != 64 {
-                        return Err(Error::Config(format!(
-                            "HyNomasDiT camera_extrinsics shape {:?} != [{b}, {t_lat}, 64]",
-                            ext.shape()
-                        )));
-                    }
-                    Some(ctx.scoped_out([b, t_lat, 64], dtype, |s, out| {
-                        let ce = p.preprocess_camera(s, ext)?;
-                        nn::copy_into(s, &ce, out)
-                    })?)
+        // Host transpose latents `[B, C_in, T, H, W] -> [B, T*H*W, C_in]`.
+        let mut img_tokens_f32 = vec![0.0_f32; b * l_img * c];
+        for bi in 0..b {
+            for pos in 0..l_img {
+                let dst = (bi * l_img + pos) * c;
+                for ci in 0..c {
+                    img_tokens_f32[dst + ci] = input.latents_f32[(bi * c + ci) * l_img + pos];
                 }
-                None => None,
-            };
+            }
+        }
+        let img_tokens_bytes =
+            encode_f32_slice(&img_tokens_f32, dtype).map_err(|e| Error::Config(e.to_string()))?;
 
-            Ok((img_tok, txt_tok, vec, vec_silu, cam_emb))
-        })?;
+        // Host mean pool text hidden states `[B, L_txt, text_embed_dim] -> [B, text_embed_dim]` in FP64.
+        let mut txt_pooled_f32 = vec![0.0_f32; b * t_dim];
+        let inv_l = 1.0_f64 / (l_txt as f64);
+        for bi in 0..b {
+            for di in 0..t_dim {
+                let mut sum = 0.0_f64;
+                for si in 0..l_txt {
+                    sum += f64::from(input.text_hidden_states_f32[(bi * l_txt + si) * t_dim + di]);
+                }
+                txt_pooled_f32[bi * t_dim + di] = (sum * inv_l) as f32;
+            }
+        }
+        let txt_valid_bytes = encode_f32_slice(input.text_hidden_states_f32, dtype)
+            .map_err(|e| Error::Config(e.to_string()))?;
+        let txt_pooled_bytes =
+            encode_f32_slice(&txt_pooled_f32, dtype).map_err(|e| Error::Config(e.to_string()))?;
 
-        // 2. Reuse or build cached persistent 3D RoPE + optional camera 1D temporal RoPE so
-        //    multi-step `StepGraph` replay never reads freed per-step RoPE GPU memory (`Xid 31`).
-        let has_cam = cam_emb.is_some();
-        let cam_offset = if has_cam && self.config.use_global_camera_rope_offset {
-            input.global_frame_counter
-        } else {
-            0
+        let t_freq_f32 =
+            hy_nomas_sinusoidal_embedding_f32(input.timesteps, self.config.time_freq_dim);
+        let t_freq_bytes =
+            encode_f32_slice(&t_freq_f32, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        let cam_ext_bytes = match input.camera_extrinsics_f32 {
+            Some(cam) => Some(
+                encode_f32_slice(cam, dtype).map_err(|e| Error::Config(e.to_string()))?,
+            ),
+            None => None,
         };
-        let rope_key = HyNomasRopeCacheKey {
-            t_lat,
-            h_lat,
-            w_lat,
-            global_frame_counter: input.global_frame_counter,
-            has_cam,
-            cam_offset,
-        };
-        let (img_rope, cam_ropes) = if let Some((ck, r_img, r_cam)) = self.cached_ropes.as_ref()
-            && ck == &rope_key
-        {
-            (r_img.clone(), r_cam.clone())
-        } else {
-            let r_img = build_hy_nomas_3d_rope(
-                ctx,
+
+        self.ensure_rope_bytes(t_lat, h_lat, w_lat, input.global_frame_counter, has_cam)?;
+
+        let out_tokens_bytes = if hist_len == 0 && !input.update_cache {
+            // Fast unified 54-block graph mode (Turn 0 denoising: 4-regime planning + CUDA Graph!).
+            let plan_key = FullPlanKey {
+                batch: b,
                 t_lat,
-                h_lat,
-                w_lat,
-                input.global_frame_counter,
-                self.config.rope_axes_dim,
-                self.config.rope_theta,
-            )?;
-            let r_cam = if has_cam {
-                let cam_img_rope = build_camera_img_rope(
-                    ctx,
+                hw,
+                l_txt,
+                has_cam,
+                dtype,
+            };
+            if !self.full_plans.contains_key(&plan_key) {
+                let graph = record_hy_nomas_full_graph(
+                    &self.config,
+                    b,
                     t_lat,
                     hw,
-                    cam_offset,
-                    self.config.camera_rope_axes_dim,
-                    self.config.rope_theta,
-                )?;
-                let cam_kb_rope = build_camera_temporal_rope(
-                    ctx,
+                    l_txt,
+                    has_cam,
+                    dtype,
+                    &self.resolver,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                    .map_err(|e| Error::Runtime(format!("Hy-Nomas DiT plan failed: {e}")))?;
+                self.full_plans.insert(plan_key, (graph, ladder));
+            }
+            let (graph, ladder) = &self.full_plans[&plan_key];
+            let rope = self.rope_cache.as_ref().expect("rope populated");
+            let mut inputs = BTreeMap::new();
+            inputs.insert(graph.inputs[0], img_tokens_bytes);
+            inputs.insert(graph.inputs[1], txt_valid_bytes);
+            inputs.insert(graph.inputs[2], txt_pooled_bytes);
+            inputs.insert(graph.inputs[3], t_freq_bytes);
+            inputs.insert(graph.inputs[4], rope.img_cos.clone());
+            inputs.insert(graph.inputs[5], rope.img_sin.clone());
+            if has_cam {
+                inputs.insert(graph.inputs[6], cam_ext_bytes.unwrap());
+                inputs.insert(graph.inputs[7], rope.cam_img_cos.clone().unwrap());
+                inputs.insert(graph.inputs[8], rope.cam_img_sin.clone().unwrap());
+                inputs.insert(graph.inputs[9], rope.cam_kb_cos.clone().unwrap());
+                inputs.insert(graph.inputs[10], rope.cam_kb_sin.clone().unwrap());
+            }
+            let (exec_out, receipt) =
+                execute_plan_with_stepdown(&mut self.backend, graph, ladder, &inputs, true)
+                    .map_err(|e| Error::Runtime(format!("Hy-Nomas DiT exec failed: {e}")))?;
+            self.last_receipt = Some(receipt);
+            exec_out
+                .outputs
+                .get(&graph.outputs[0])
+                .cloned()
+                .ok_or_else(|| Error::Runtime("Hy-Nomas DiT missing output".into()))?
+        } else {
+            // Layer-by-layer KV mode: peak GPU memory stays at 1 layer of weights + 1 layer of KV!
+            let pro_key = FullPlanKey {
+                batch: b,
+                t_lat,
+                hw,
+                l_txt,
+                has_cam,
+                dtype,
+            };
+            if !self.prologue_plans.contains_key(&pro_key) {
+                let graph = record_hy_nomas_prologue_graph(
+                    &self.config,
+                    b,
                     t_lat,
-                    cam_offset,
-                    self.config.camera_rope_axes_dim,
-                    self.config.rope_theta,
-                )?;
-                Some((cam_img_rope, cam_kb_rope))
+                    hw,
+                    l_txt,
+                    has_cam,
+                    dtype,
+                    &self.resolver,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                    .map_err(|e| Error::Runtime(format!("Hy-Nomas prologue plan failed: {e}")))?;
+                self.prologue_plans.insert(pro_key, (graph, ladder));
+            }
+            let (pro_graph, pro_ladder) = &self.prologue_plans[&pro_key];
+            let mut pro_in = BTreeMap::new();
+            pro_in.insert(pro_graph.inputs[0], img_tokens_bytes);
+            pro_in.insert(pro_graph.inputs[1], txt_valid_bytes);
+            pro_in.insert(pro_graph.inputs[2], txt_pooled_bytes);
+            pro_in.insert(pro_graph.inputs[3], t_freq_bytes);
+            if let Some(ce_b) = cam_ext_bytes {
+                pro_in.insert(pro_graph.inputs[4], ce_b);
+            }
+            let (pro_out, _) = execute_plan_with_stepdown(
+                &mut self.backend,
+                pro_graph,
+                pro_ladder,
+                &pro_in,
+                false,
+            )
+            .map_err(|e| Error::Runtime(format!("Hy-Nomas prologue exec failed: {e}")))?;
+
+            let mut cur_img = pro_out.outputs[&pro_graph.outputs[0]].clone();
+            let mut cur_txt = pro_out.outputs[&pro_graph.outputs[1]].clone();
+            let vec_emb_bytes = pro_out.outputs[&pro_graph.outputs[2]].clone();
+            let vec_silu_bytes = pro_out.outputs[&pro_graph.outputs[3]].clone();
+            let cam_emb_bytes = if has_cam {
+                Some(pro_out.outputs[&pro_graph.outputs[4]].clone())
             } else {
                 None
             };
-            self.cached_ropes = Some((rope_key, r_img.clone(), r_cam.clone()));
-            (r_img, r_cam)
-        };
 
-        // 3. Stream all 54 paired (MMDoubleStreamBlock + ActionModule) blocks.
-        // Only capture/replay CUDA graphs during pure denoising (`!update_cache` and float/no KV
-        // host reads); INT8 KV dequant reads host buffers so runs eagerly inside `ctx.scope`.
-        let can_graph = graph.is_some()
-            && !input.update_cache
-            && kv_cache.as_deref().is_none_or(|c| {
-                c.active_token_len() == 0
-                    || matches!(c.config().storage, crate::kv_cache::KvStorageDtype::Float)
-            });
-        let kv_gen_lo = (kv_gen & 0xFFFF_FFFF) as usize;
-        let kv_gen_hi = (kv_gen >> 32) as usize;
-        let lora_fp = ctx.loras().fingerprint();
-        let attn_fp = {
-            const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-            const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-            let repr = format!("{:?}", ctx.attn_policy());
-            let mut h = FNV_OFFSET;
-            for &b in repr.as_bytes() {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(FNV_PRIME);
-            }
-            h
-        };
-        let r_img_cos = img_rope.cos().storage_va_fingerprint();
-        let r_img_sin = img_rope.sin().storage_va_fingerprint();
-        let (r_ci_cos, r_ci_sin, r_ck_cos, r_ck_sin) = match cam_ropes.as_ref() {
-            Some((ci, ck)) => (
-                ci.cos().storage_va_fingerprint(),
-                ci.sin().storage_va_fingerprint(),
-                ck.cos().storage_va_fingerprint(),
-                ck.sin().storage_va_fingerprint(),
-            ),
-            None => (0, 0, 0, 0),
-        };
-        let geom_hash = geometry_hash(&[
-            b,
-            t_lat,
-            h_lat,
-            w_lat,
-            l_txt,
-            hist_len,
-            usize::from(cam_emb.is_some()),
-            input.global_frame_counter,
-            kv_gen_lo,
-            kv_gen_hi,
-            ctx.loras().len(),
-            (lora_fp & 0xffff_ffff) as usize,
-            (lora_fp >> 32) as usize,
-            (attn_fp & 0xffff_ffff) as usize,
-            (attn_fp >> 32) as usize,
-            (r_img_cos & 0xffff_ffff) as usize,
-            (r_img_cos >> 32) as usize,
-            (r_img_sin & 0xffff_ffff) as usize,
-            (r_img_sin >> 32) as usize,
-            (r_ci_cos & 0xffff_ffff) as usize,
-            (r_ci_cos >> 32) as usize,
-            (r_ci_sin & 0xffff_ffff) as usize,
-            (r_ci_sin >> 32) as usize,
-            (r_ck_cos & 0xffff_ffff) as usize,
-            (r_ck_cos >> 32) as usize,
-            (r_ck_sin & 0xffff_ffff) as usize,
-            (r_ck_sin >> 32) as usize,
-        ]);
-
-        let active_graph = if can_graph { graph } else { None };
-        self.layers.for_each_with_geometry(
-            ctx,
-            geom_hash,
-            active_graph,
-            |s, _layer_idx, blk| {
-                s.scope(|sc| {
-                    blk.double.forward_in_place(
-                        sc,
-                        &mut img,
-                        &mut txt,
-                        &vec_silu,
-                        &img_rope,
-                        kv_cache.as_deref_mut(),
-                        input.update_cache,
-                        input.step_idx,
-                        input.total_steps,
+            let emit_kv = input.update_cache && kv_cache.is_some();
+            for layer_idx in 0..self.config.num_layers {
+                let lkey = LayerPlanKey {
+                    layer_idx,
+                    batch: b,
+                    t_lat,
+                    hw,
+                    l_txt,
+                    hist_len,
+                    has_cam,
+                    emit_kv,
+                    dtype,
+                };
+                if !self.layer_plans.contains_key(&lkey) {
+                    let graph = record_hy_nomas_layer_graph(
+                        &self.config,
+                        layer_idx,
+                        b,
+                        t_lat,
+                        hw,
+                        l_txt,
+                        hist_len,
+                        has_cam,
+                        emit_kv,
+                        dtype,
+                        &self.resolver,
+                    )
+                    .map_err(|e| Error::Config(e.to_string()))?;
+                    let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                        .map_err(|e| {
+                            Error::Runtime(format!("Hy-Nomas layer {layer_idx} plan failed: {e}"))
+                        })?;
+                    self.layer_plans.insert(lkey, (graph, ladder));
+                }
+                let (l_graph, l_ladder) = &self.layer_plans[&lkey];
+                let rope = self.rope_cache.as_ref().expect("rope populated");
+                let mut l_in = BTreeMap::new();
+                l_in.insert(l_graph.inputs[0], cur_img);
+                l_in.insert(l_graph.inputs[1], cur_txt);
+                l_in.insert(l_graph.inputs[2], vec_silu_bytes.clone());
+                l_in.insert(l_graph.inputs[3], rope.img_cos.clone());
+                l_in.insert(l_graph.inputs[4], rope.img_sin.clone());
+                let mut cursor = 5usize;
+                if hist_len > 0 {
+                    let (kh_b, vh_b) = kv_cache
+                        .as_deref()
+                        .expect("kv_cache present when hist_len > 0")
+                        .read_layer_history_bytes(layer_idx, dtype)?
+                        .ok_or_else(|| {
+                            Error::Runtime(format!(
+                                "Hy-Nomas KV cache missing active history for layer {layer_idx}"
+                            ))
+                        })?;
+                    l_in.insert(l_graph.inputs[cursor], kh_b);
+                    l_in.insert(l_graph.inputs[cursor + 1], vh_b);
+                    cursor += 2;
+                }
+                if has_cam {
+                    l_in.insert(l_graph.inputs[cursor], cam_emb_bytes.clone().unwrap());
+                    l_in.insert(l_graph.inputs[cursor + 1], rope.cam_img_cos.clone().unwrap());
+                    l_in.insert(l_graph.inputs[cursor + 2], rope.cam_img_sin.clone().unwrap());
+                    l_in.insert(l_graph.inputs[cursor + 3], rope.cam_kb_cos.clone().unwrap());
+                    l_in.insert(l_graph.inputs[cursor + 4], rope.cam_kb_sin.clone().unwrap());
+                }
+                let (l_out, receipt) = execute_plan_with_stepdown(
+                    &mut self.backend,
+                    l_graph,
+                    l_ladder,
+                    &l_in,
+                    false,
+                )
+                .map_err(|e| {
+                    Error::Runtime(format!("Hy-Nomas layer {layer_idx} exec failed: {e}"))
+                })?;
+                self.last_receipt = Some(receipt);
+                cur_img = l_out.outputs[&l_graph.outputs[0]].clone();
+                cur_txt = l_out.outputs[&l_graph.outputs[1]].clone();
+                if emit_kv
+                    && let Some(cache) = kv_cache.as_deref_mut()
+                {
+                    let k_b = &l_out.outputs[&l_graph.outputs[2]];
+                    let v_b = &l_out.outputs[&l_graph.outputs[3]];
+                    cache.stage_layer_kv_bytes(
+                        layer_idx,
+                        k_b,
+                        v_b,
+                        dtype,
+                        [b, l_img + l_txt, self.config.num_heads, self.config.head_dim],
                     )?;
-                    if let (Some(ce), Some((ci_rope, ck_rope))) =
-                        (cam_emb.as_ref(), cam_ropes.as_ref())
-                    {
-                        blk.action.forward_in_place(
-                            sc, &mut img, ce, t_lat, hw, ci_rope, ck_rope,
-                        )?;
-                    }
-                    Ok(())
-                })
-            },
-        )?;
+                }
+            }
 
-        // 4. Final AdaLN + linear projection -> unpatchify [B, C_out, T_lat, H_lat, W_lat].
-        self.pinned.with_pinned(ctx, |p| {
-            ctx.scoped_out([b, self.config.out_channels, t_lat, h_lat, w_lat], dtype, |s, out| {
-                let out_tokens = p.final_layer.forward(s, &img, &vec_emb)?;
-                let out_5d = out_tokens
-                    .view([b, t_lat, h_lat, w_lat, self.config.out_channels])?
-                    .permute(&[0, 4, 1, 2, 3])?
-                    .contiguous(s)?;
-                nn::copy_into(s, &out_5d, out)
-            })
-        })
-    }
-}
+            let ekey = EpiloguePlanKey {
+                batch: b,
+                l_img,
+                dtype,
+            };
+            if !self.epilogue_plans.contains_key(&ekey) {
+                let graph = record_hy_nomas_epilogue_graph(
+                    &self.config,
+                    b,
+                    l_img,
+                    dtype,
+                    &self.resolver,
+                )
+                .map_err(|e| Error::Config(e.to_string()))?;
+                let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)
+                    .map_err(|e| Error::Runtime(format!("Hy-Nomas epilogue plan failed: {e}")))?;
+                self.epilogue_plans.insert(ekey, (graph, ladder));
+            }
+            let (e_graph, e_ladder) = &self.epilogue_plans[&ekey];
+            let mut e_in = BTreeMap::new();
+            e_in.insert(e_graph.inputs[0], cur_img);
+            e_in.insert(e_graph.inputs[1], vec_emb_bytes);
+            let (e_out, _) = execute_plan_with_stepdown(
+                &mut self.backend,
+                e_graph,
+                e_ladder,
+                &e_in,
+                false,
+            )
+            .map_err(|e| Error::Runtime(format!("Hy-Nomas epilogue exec failed: {e}")))?;
+            e_out.outputs[&e_graph.outputs[0]].clone()
+        };
 
-// ============================================================================
-// Internal helpers (zero unsafe, CUDA-graph-safe on B=1 and B>1)
-// ============================================================================
-
-fn upload_2d_f32(
-    ctx: &StepCtx,
-    vals: &[f32],
-    rows: usize,
-    cols: usize,
-    dtype: DType,
-) -> Result<Tensor> {
-    match dtype {
-        DType::Bf16 => ctx.from_host_f32_as_bf16(vals, [rows, cols]),
-        DType::F32 => ctx.from_host_f32(vals, [rows, cols]),
-        other => {
-            let tmp = ctx.from_host_f32(vals, [rows, cols])?;
-            nn::to_dtype(ctx, &tmp, other)
+        // Decode `[B, T*H*W, C_out]` -> transpose back to `[B, C_out, T, H, W]` FP32.
+        let out_tokens_f32 =
+            decode_f32_slice(&out_tokens_bytes, dtype).map_err(|e| Error::Config(e.to_string()))?;
+        let c_out = self.config.out_channels;
+        let mut out_5d = vec![0.0_f32; b * c_out * l_img];
+        for bi in 0..b {
+            for pos in 0..l_img {
+                let src = (bi * l_img + pos) * c_out;
+                for ci in 0..c_out {
+                    out_5d[(bi * c_out + ci) * l_img + pos] = out_tokens_f32[src + ci];
+                }
+            }
         }
+        Ok(out_5d)
     }
-}
-
-fn mean_over_seq(
-    ctx: &StepCtx,
-    x: &Tensor,
-    b: usize,
-    seq: usize,
-    dim: usize,
-    dtype: DType,
-) -> Result<Tensor> {
-    if b == 0 || dim == 0 {
-        return ctx.alloc([b, dim], dtype);
-    }
-    if seq == 0 {
-        return upload_2d_f32(ctx, &vec![0.0_f32; b * dim], b, dim, dtype);
-    }
-    ctx.scoped_out([b, dim], dtype, |s, dst| {
-        let x_c = nn::contiguous(s, x)?;
-        let x_nchw = nn::contiguous(s, &x_c.view([b, seq, dim])?.permute(&[0, 2, 1])?)?
-            .view([b, dim, seq, 1])?;
-        let pooled = nn::adaptive_avg_pool2d_1x1(s, &x_nchw)?.view([b, dim])?;
-        let out = nn::to_dtype(s, &pooled, dtype)?;
-        nn::copy_into(s, &out, dst)
-    })
-}
-
-fn apply_batch_adaln_ln(
-    ctx: &StepCtx,
-    ln: &LayerNorm,
-    x: &Tensor,
-    mod_raw: &Tensor,
-    shift_offset: usize,
-    scale_offset: usize,
-    d: usize,
-) -> Result<Tensor> {
-    let b = x.dim(0)?;
-    if b == 1 {
-        let row = mod_raw.view([mod_raw.dim(1)?])?;
-        let shift = row.narrow(0, shift_offset, d)?;
-        let scale = row.narrow(0, scale_offset, d)?;
-        return ln.forward_adaln(ctx, x, &shift, &scale);
-    }
-    let seq = x.dim(1)?;
-    let out = ctx.alloc([b, seq, d], x.dtype())?;
-    for bi in 0..b {
-        let xb = x.narrow(0, bi, 1)?;
-        let mb = mod_raw.narrow(0, bi, 1)?.view([mod_raw.dim(1)?])?;
-        let shift = mb.narrow(0, shift_offset, d)?;
-        let scale = mb.narrow(0, scale_offset, d)?;
-        let nb = ln.forward_adaln(ctx, &xb, &shift, &scale)?;
-        let mut ob = out.narrow(0, bi, 1)?;
-        nn::copy_into(ctx, &nb, &mut ob)?;
-    }
-    Ok(out)
-}
-
-fn apply_batch_gate_residual(
-    ctx: &StepCtx,
-    x: &mut Tensor,
-    delta: &Tensor,
-    mod_raw: &Tensor,
-    gate_offset: usize,
-    d: usize,
-) -> Result<()> {
-    let b = x.dim(0)?;
-    if b == 1 {
-        let row = mod_raw.view([mod_raw.dim(1)?])?;
-        let gate = row.narrow(0, gate_offset, d)?;
-        return nn::gate_residual_in_place(ctx, x, delta, Some(&gate));
-    }
-    for bi in 0..b {
-        let mut xb = x.narrow(0, bi, 1)?;
-        let db = delta.narrow(0, bi, 1)?;
-        let mb = mod_raw.narrow(0, bi, 1)?.view([mod_raw.dim(1)?])?;
-        let gate = mb.narrow(0, gate_offset, d)?;
-        nn::gate_residual_in_place(ctx, &mut xb, &db, Some(&gate))?;
-    }
-    Ok(())
 }

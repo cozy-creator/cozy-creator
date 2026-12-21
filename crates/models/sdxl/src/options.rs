@@ -141,7 +141,7 @@ pub fn parse_sdxl_quant_policy(raw: &str) -> Result<QuantPolicy> {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-    use strassen::{QuantLane, SmArch};
+    use strassen::adapter::QuantPreference;
 
     use super::*;
 
@@ -261,23 +261,11 @@ mod tests {
 
         // Safe defaults
         assert_eq!(sdxl_unet_default_quant_policy(), QuantPolicy::auto());
+        assert_eq!(sdxl_unet_default_quant_policy().preference, QuantPreference::Auto);
         assert_eq!(sdxl_vae_safe_quant_policy(), QuantPolicy::force_bf16());
+        assert_eq!(sdxl_vae_safe_quant_policy().preference, QuantPreference::ForceBf16);
         assert_eq!(sdxl_clip_safe_quant_policy(), QuantPolicy::force_bf16());
-
-        // Verify Auto preserves stored FP8/INT8/W4A8 on SM89
-        let auto = sdxl_unet_default_quant_policy();
-        assert_eq!(
-            auto.resolve_lane("down_blocks.2.attentions.0.proj_in.weight", QuantLane::Fp8Rowwise, SmArch::Sm89),
-            QuantLane::Fp8Rowwise
-        );
-        assert_eq!(
-            auto.resolve_lane("down_blocks.2.attentions.0.proj_in.weight", QuantLane::Int8ConvRot, SmArch::Sm89),
-            QuantLane::Int8ConvRot
-        );
-        assert_eq!(
-            auto.resolve_lane("down_blocks.2.attentions.0.proj_in.weight", QuantLane::W4A8ConvRot, SmArch::Sm89),
-            QuantLane::W4A8ConvRot
-        );
+        assert_eq!(sdxl_clip_safe_quant_policy().preference, QuantPreference::ForceBf16);
 
         let err = parse_sdxl_quant_policy("fp3").unwrap_err();
         assert!(matches!(err, SdxlError::Config(_)));

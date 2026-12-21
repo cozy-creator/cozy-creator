@@ -1,39 +1,40 @@
 //! Native zero-Python SDXL xinsir `ControlNetUnionModel` ProMax (863 tensors, 6 control modes,
-//! multi-control spatial attention fusion, and UNet skip/mid residual generation) built cleanly
-//! on `strassen::v1` (`#![forbid(unsafe_code)]`).
+//! multi-control spatial attention fusion, and UNet skip/mid residual generation) built cleanly on
+//! `strassen::author::Net` + `strassen::exec::CudaExecBackend` + `OomStepDownRunner`
+//! (`#![forbid(unsafe_code)]`).
 //!
-//! Single source of truth: [`ControlNetUnionModel::load`] drives both live execution (CPU & CUDA
-//! via `PinnedModule` + `StreamedBlocks`) and offline checkpoint manifests
-//! ([`ControlNetUnionModel::weight_manifest`] / [`ControlNetUnionModel::expected_tensors_for`]).
-//!
-//! Matches HuggingFace Diffusers `ControlNetUnionModel` and `xinsir/controlnet-union-sdxl-promax@0.1.0`:
-//! - Mode IDs: `pose: 0`, `depth: 1`, `sketch: 2`, `lineart: 3`, `canny: 3`, `inpaint: 7`
-//!   (`CONTROLNET_UNION_NUM_TYPES = 8`).
-//! - Weight keys: `time_embedding`, `add_embedding`, `control_add_embedding`, `task_embedding`
-//!   `[8, 320]`, `transformer_layes` (upstream spelling), `spatial_ch_projs`,
-//!   `controlnet_cond_embedding`, `conv_in`, 3 SDXL `down_blocks`, `mid_block`, 9 1×1 zero-convs
-//!   `controlnet_down_blocks.0..8`, and `controlnet_mid_block`.
+//! Single source of truth: [`controlnet_union_forward`] drives BOTH live execution (CPU & CUDA via
+//! `compile_plan_for` + `OomStepDownRunner`) and offline checkpoint manifests
+//! ([`ControlNetUnionModel::expected_tensors_for`]).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tensorfs::format::Component;
+use tensorfs::store::Checkpoint;
 
-use strassen::ctx::StepCtx;
-use strassen::models::ExpectedTensor;
-use strassen::nn::{
-    self, AttnSpec, Attention, Conv2d, Conv2dConfig, LayerNorm, Linear, LinearPrologue,
-    UlyssesMode,
+use strassen::DType;
+use strassen::adapter::LoraSet;
+use strassen::author::{
+    AuthorResult, BiasMode, MemoryWeightResolver, Net, Value as NetValue, WeightMeta,
+    WeightResolver, compile_plan_for,
 };
 use strassen::diffusion::f32_to_bf16_bits;
-use strassen::tensor::{DType, Layout, Tensor};
-use strassen::weights::{
-    PinnedModule, StreamedBlocks, WeightLoader, WeightManifest, WeightTensor,
+use strassen::engine::Engine;
+use strassen::exec::{
+    AttentionMask, AttentionParams, CudaExecBackend, ExecBackend, ExecError, HardwareBudget,
+    OpGraph, PlanLadder, TensorDesc, WeightByteSource, WeightEncoding,
 };
+use strassen::models::{BlockGroupSpec, ExpectedTensor};
+use strassen::tensor::Layout;
 
-use crate::clip::{ClipActivation, apply_clip_activation};
-use crate::scheduler::{sdxl_sinusoidal_embedding_bf16, sdxl_sinusoidal_embedding_f32};
+use crate::scheduler::sdxl_sinusoidal_embedding_f32;
 use crate::{
-    CrossAttnDownBlock2D, DownBlock2D, Result, SDXL_LAYER_NORM_EPS, SDXL_NORM_NUM_GROUPS,
-    SdxlConfig, SdxlError, Transformer2DModel, UNetMidBlock2DCrossAttn,
+    ManifestProbeResolver, Result, SDXL_LAYER_NORM_EPS, SDXL_NORM_NUM_GROUPS, SdxlConfig,
+    SdxlError, SdxlWeightSource, broadcast_channel_add_nchw, decode_f32_slice, default_hw_budget,
+    derive_manifest_from_graph, encode_f32_slice, quick_gelu_net, resnet_block_2d_net,
+    run_plan_ladder, transformer_2d_net,
 };
 
 /// Number of control mode slots in xinsir `ControlNetUnionModel` ProMax (`task_embedding` rows).
@@ -49,15 +50,6 @@ pub const CONTROLNET_UNION_NUM_DOWN_RESIDUALS: usize = 9;
 // ControlNet Union Modes & 8-Hot Control Type Encoding
 // ============================================================================
 
-/// Supported control modalities of xinsir's SDXL `ControlNetUnionModel` ProMax.
-///
-/// Exact mode-ID mapping matching `xinsir/controlnet-union-sdxl-1.0` and `packages/sdxl`:
-/// - `Pose => 0` (OpenPose)
-/// - `Depth => 1` (Depth map)
-/// - `Sketch => 2` (HED / PiDiNet / Scribble / TED)
-/// - `Lineart => 3` (Lineart / MLSD)
-/// - `Canny => 3` (Canny edge — shares mode ID `3` with `Lineart`)
-/// - `Inpaint => 7` (ProMax repaint / inpainting — requires `num_control_type >= 8`)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ControlNetUnionMode {
@@ -70,7 +62,6 @@ pub enum ControlNetUnionMode {
 }
 
 impl ControlNetUnionMode {
-    /// All six supported SDXL ControlNet Union ProMax modes.
     pub const ALL: [Self; 6] = [
         Self::Pose,
         Self::Depth,
@@ -80,7 +71,6 @@ impl ControlNetUnionMode {
         Self::Inpaint,
     ];
 
-    /// Exact task-embedding / control-type row index in `ControlNetUnionModel`.
     #[inline]
     pub const fn type_id(self) -> usize {
         match self {
@@ -92,7 +82,6 @@ impl ControlNetUnionMode {
         }
     }
 
-    /// Canonical lowercase name for this control mode.
     #[inline]
     pub const fn name(self) -> &'static str {
         match self {
@@ -105,7 +94,6 @@ impl ControlNetUnionMode {
         }
     }
 
-    /// Parse a canonical control mode name (case-insensitive).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "pose" | "openpose" => Ok(Self::Pose),
@@ -120,15 +108,12 @@ impl ControlNetUnionMode {
         }
     }
 
-    /// Whether a checkpoint with `num_control_type` task rows supports this mode.
     #[inline]
     pub const fn is_supported_by(self, num_control_type: usize) -> bool {
         self.type_id() < num_control_type
     }
 }
 
-/// Build the multi-hot (`[num_control_type]`) control type vector (`1.0` at each active mode's
-/// `type_id()`, `0.0` elsewhere).
 pub fn build_control_type_vector(
     modes: &[ControlNetUnionMode],
     num_control_type: usize,
@@ -152,9 +137,6 @@ pub fn build_control_type_vector(
     Ok(vec)
 }
 
-/// Sinusoidally encode the multi-hot `control_type` vector (`[num_control_type]`) using
-/// `Timesteps(addition_time_embed_dim, flip_sin_to_cos=True, freq_shift=0)` and replicate across
-/// `batch` rows as raw BF16 bytes (`[batch, num_control_type * addition_time_embed_dim]`).
 pub fn encode_control_type_embedding_bf16(
     control_type: &[f32],
     addition_time_embed_dim: usize,
@@ -175,11 +157,29 @@ pub fn encode_control_type_embedding_bf16(
     out
 }
 
+fn encode_control_type_embedding_f32(
+    control_type: &[f32],
+    addition_time_embed_dim: usize,
+    batch: usize,
+) -> Vec<f32> {
+    let mut single = Vec::with_capacity(control_type.len() * addition_time_embed_dim);
+    for &flag in control_type {
+        single.extend_from_slice(&sdxl_sinusoidal_embedding_f32(
+            f64::from(flag),
+            addition_time_embed_dim,
+        ));
+    }
+    let mut out = Vec::with_capacity(single.len() * batch);
+    for _ in 0..batch {
+        out.extend_from_slice(&single);
+    }
+    out
+}
+
 // ============================================================================
 // Pure-Rust Control Image Preprocessing (Bicubic Resize + Inpaint Alpha Mask)
 // ============================================================================
 
-/// Separable 2-pass bicubic resize of interleaved `[H, W, C]` f32 pixels in `[0.0, 1.0]`.
 pub(crate) fn resize_bicubic_interleaved_f32(
     src: &[f32],
     src_w: usize,
@@ -194,8 +194,6 @@ pub(crate) fn resize_bicubic_interleaved_f32(
     .expect("validated bicubic resize dimensions")
 }
 
-/// Preprocess an interleaved 8-bit RGB control image (`[src_h, src_w, 3]`) into a `[1, 3, dst_h, dst_w]`
-/// planar NCHW `f32` vector in `[0.0, 1.0]` using bicubic resampling.
 pub fn preprocess_control_rgb_u8(
     rgb: &[u8],
     src_width: usize,
@@ -248,13 +246,6 @@ pub fn preprocess_control_rgb_u8(
     Ok(chw)
 }
 
-/// Preprocess an interleaved 8-bit RGBA inpaint control image (`[src_h, src_w, 4]`) using bicubic
-/// resampling to `(dst_width, dst_height)`:
-/// - Returns `(control_rgb_chw, redraw_mask_chw)`:
-///   - `control_rgb_chw`: `[1, 3, dst_h, dst_w]` in `[0.0, 1.0]` with RGB pixels zeroed wherever
-///     `alpha < 0.5` (matching Diffusers' ProMax repaint convention and `packages/sdxl`).
-///   - `redraw_mask_chw`: `[1, 1, dst_h, dst_w]` with `1.0` where `alpha < 0.5` (redraw area) and
-///     `0.0` where `alpha >= 0.5` (kept area).
 pub fn preprocess_control_inpaint_rgba_u8(
     rgba: &[u8],
     src_width: usize,
@@ -315,70 +306,66 @@ pub fn preprocess_control_inpaint_rgba_u8(
 /// One prepared control conditioning input passed to [`ControlNetUnionModel::forward`].
 #[derive(Debug, Clone)]
 pub struct ControlNetCondition {
-    /// ControlNet Union modality (`Pose`, `Depth`, `Sketch`, `Lineart`, `Canny`, or `Inpaint`).
     pub mode: ControlNetUnionMode,
-    /// Control image tensor of shape `[1, 3, H, W]` (auto-broadcast across CFG batch) or
-    /// `[B, 3, H, W]` in `[0.0, 1.0]` (`Layout::Nchw`, BF16).
-    pub image: Tensor,
-    /// Per-control conditioning strength (e.g. `0.0..=2.0`, typically `1.0`).
+    /// Planar NCHW `[batch, 3, height, width]` (`batch = 1` auto-broadcasts across CFG batch).
+    pub image_chw_f32: Vec<f32>,
+    pub batch: usize,
+    pub height: usize,
+    pub width: usize,
     pub conditioning_scale: f32,
 }
 
 impl ControlNetCondition {
-    /// Wrap an already-uploaded `[1, 3, H, W]` or `[B, 3, H, W]` control tensor.
-    pub fn new(mode: ControlNetUnionMode, image: Tensor, conditioning_scale: f32) -> Self {
-        Self {
-            mode,
-            image: image.with_layout(Layout::Nchw),
-            conditioning_scale,
-        }
-    }
-
-    /// Upload a preprocessed `[1, 3, H, W]` planar `f32` control image into `ctx` as BF16.
     pub fn from_chw_f32(
-        ctx: &StepCtx,
         mode: ControlNetUnionMode,
         chw: &[f32],
         height: usize,
         width: usize,
         conditioning_scale: f32,
-    ) -> strassen::Result<Self> {
-        let image = ctx
-            .from_host_f32_as_bf16(chw, [1, 3, height, width])?
-            .with_layout(Layout::Nchw);
-        Ok(Self {
+    ) -> Self {
+        Self {
             mode,
-            image,
+            image_chw_f32: chw.to_vec(),
+            batch: 1,
+            height,
+            width,
             conditioning_scale,
-        })
+        }
     }
 }
 
 /// Output residuals produced by [`ControlNetUnionModel::forward`] for injection into
-/// [`crate::SdxlUnet::forward_with_controlnet`] or [`crate::SdxlUnet::denoise_step_with_controlnet`].
+/// [`crate::SdxlUnet::forward_with_conditioning`].
 #[derive(Debug, Clone)]
 pub struct ControlNetResiduals {
     /// Exact 9 down-block residuals added to SDXL UNet skip connections `skips[0..9]`.
-    pub down_block_res_samples: Vec<Tensor>,
+    pub down_block_res_samples: Vec<Vec<f32>>,
     /// Mid-block residual added to SDXL UNet `mid_block` output immediately before `up_blocks`.
-    pub mid_block_res_sample: Tensor,
+    pub mid_block_res_sample: Vec<f32>,
+    pub batch: usize,
+    pub h0: usize,
+    pub w0: usize,
 }
 
 impl ControlNetResiduals {
-    /// Validate that all 9 down-block residuals and 1 mid-block residual match the exact SDXL UNet
-    /// geometry `(batch, h0, w0)` and `cfg`.
     pub fn validate_for_unet(
         &self,
         cfg: &SdxlConfig,
         batch: usize,
         h0: usize,
         w0: usize,
-    ) -> strassen::Result<()> {
+    ) -> Result<()> {
         if self.down_block_res_samples.len() != CONTROLNET_UNION_NUM_DOWN_RESIDUALS {
-            return Err(strassen::Error::Config(format!(
+            return Err(SdxlError::Config(format!(
                 "ControlNetResiduals expected {} down_block_res_samples, got {}",
                 CONTROLNET_UNION_NUM_DOWN_RESIDUALS,
                 self.down_block_res_samples.len()
+            )));
+        }
+        if self.batch != batch || self.h0 != h0 || self.w0 != w0 {
+            return Err(SdxlError::Config(format!(
+                "ControlNetResiduals geometry ({}, {}x{}) != expected ({batch}, {h0}x{w0})",
+                self.batch, self.h0, self.w0
             )));
         }
         let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
@@ -389,36 +376,34 @@ impl ControlNetResiduals {
             cfg.block_out_channels[2] as usize,
         ];
         let expected_down = [
-            [batch, c0, h0, w0],
-            [batch, c0, h0, w0],
-            [batch, c0, h0, w0],
-            [batch, c0, h1, w1],
-            [batch, c1, h1, w1],
-            [batch, c1, h1, w1],
-            [batch, c1, h2, w2],
-            [batch, c2, h2, w2],
-            [batch, c2, h2, w2],
+            batch * c0 * h0 * w0,
+            batch * c0 * h0 * w0,
+            batch * c0 * h0 * w0,
+            batch * c0 * h1 * w1,
+            batch * c1 * h1 * w1,
+            batch * c1 * h1 * w1,
+            batch * c1 * h2 * w2,
+            batch * c2 * h2 * w2,
+            batch * c2 * h2 * w2,
         ];
-        for (idx, (t, exp)) in self
+        for (idx, (t, &exp)) in self
             .down_block_res_samples
             .iter()
             .zip(expected_down.iter())
             .enumerate()
         {
-            t.validate_live()?;
-            if t.shape() != exp.as_slice() {
-                return Err(strassen::Error::Config(format!(
-                    "ControlNetResiduals down_block_res_samples[{idx}] shape {:?} != expected {exp:?}",
-                    t.shape()
+            if t.len() != exp {
+                return Err(SdxlError::Config(format!(
+                    "ControlNetResiduals down_block_res_samples[{idx}] len {} != expected {exp}",
+                    t.len()
                 )));
             }
         }
-        self.mid_block_res_sample.validate_live()?;
-        let exp_mid = [batch, c2, h2, w2];
-        if self.mid_block_res_sample.shape() != exp_mid.as_slice() {
-            return Err(strassen::Error::Config(format!(
-                "ControlNetResiduals mid_block_res_sample shape {:?} != expected {exp_mid:?}",
-                self.mid_block_res_sample.shape()
+        let exp_mid = batch * c2 * h2 * w2;
+        if self.mid_block_res_sample.len() != exp_mid {
+            return Err(SdxlError::Config(format!(
+                "ControlNetResiduals mid_block_res_sample len {} != expected {exp_mid}",
+                self.mid_block_res_sample.len()
             )));
         }
         Ok(())
@@ -429,7 +414,6 @@ impl ControlNetResiduals {
 // ControlNetUnionConfig & Checkpoint Inference
 // ============================================================================
 
-/// Exact structural hyperparameters of xinsir's SDXL `ControlNetUnionModel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlNetUnionConfig {
     pub in_channels: u64,
@@ -453,7 +437,6 @@ pub struct ControlNetUnionConfig {
 }
 
 impl ControlNetUnionConfig {
-    /// Canonical `xinsir/controlnet-union-sdxl-promax@0.1.0` configuration (863 tensors, 8 modes).
     pub fn promax_1_0() -> Self {
         Self {
             in_channels: 4,
@@ -477,7 +460,6 @@ impl ControlNetUnionConfig {
         }
     }
 
-    /// Original `xinsir/controlnet-union-sdxl-1.0` v1 configuration (6 modes, without repaint).
     pub fn base_v1() -> Self {
         Self {
             num_control_type: CONTROLNET_UNION_BASE_NUM_TYPES,
@@ -485,20 +467,17 @@ impl ControlNetUnionConfig {
         }
     }
 
-    /// Input dimension of `control_add_embedding.linear_1` (`addition_time_embed_dim * num_control_type`).
     #[inline]
     pub fn control_add_embed_in_dim(&self) -> usize {
         self.addition_time_embed_dim * self.num_control_type
     }
 
-    /// Spatial downsample factor of `controlnet_cond_embedding` (`2^(blocks - 1)` = `8` for ProMax).
     #[inline]
     pub fn cond_downsample_factor(&self) -> usize {
         let steps = self.conditioning_embedding_out_channels.len().saturating_sub(1);
         1usize << steps
     }
 
-    /// Validate structural invariants of this `ControlNetUnionConfig`.
     pub fn validate(&self) -> Result<()> {
         if self.in_channels == 0 || self.conditioning_channels == 0 {
             return Err(SdxlError::Config(
@@ -564,7 +543,6 @@ impl ControlNetUnionConfig {
         Ok(())
     }
 
-    /// Infer exact [`ControlNetUnionConfig`] from a `tensorfs::format::Component`.
     pub fn from_component(component: &Component) -> Result<Self> {
         let mut cfg = Self::promax_1_0();
         let json: serde_json::Value =
@@ -741,7 +719,6 @@ impl ControlNetUnionConfig {
     }
 }
 
-/// Quick structural check identifying an SDXL `ControlNetUnionModel` component.
 pub fn looks_like_sdxl_controlnet_union(component: &Component) -> bool {
     let has = |k: &str| component.tensors.iter().any(|t| t.key == k);
     has("task_embedding")
@@ -751,515 +728,7 @@ pub fn looks_like_sdxl_controlnet_union(component: &Component) -> bool {
         && has("controlnet_mid_block.weight")
 }
 
-// ============================================================================
-// Declarative Strassen v1 ControlNet Union Submodules
-// ============================================================================
-
-/// Multi-stage convolutional encoder mapping a pixel-space control map `[B, 3, H, W]` down to
-/// latent resolution `[B, block_out_channels[0], H / 8, W / 8]` (`controlnet_cond_embedding`).
-#[derive(Debug)]
-pub struct ControlNetConditioningEmbedding {
-    pub conv_in: Conv2d,
-    pub blocks: Vec<Conv2d>,
-    pub conv_out: Conv2d,
-}
-
-impl ControlNetConditioningEmbedding {
-    pub fn load(
-        w: &WeightLoader,
-        conditioning_channels: usize,
-        conditioning_embedding_channels: usize,
-        block_out_channels: &[u64],
-    ) -> strassen::Result<Self> {
-        let c_first = block_out_channels[0] as usize;
-        let conv_in = w.conv2d(
-            "conv_in",
-            Conv2dConfig::new(conditioning_channels, c_first, (3, 3)).with_padding((1, 1)),
-        )?;
-        let blocks_loader = w.pp("blocks");
-        let mut blocks = Vec::with_capacity(block_out_channels.len().saturating_sub(1) * 2);
-        for i in 0..block_out_channels.len().saturating_sub(1) {
-            let c_in = block_out_channels[i] as usize;
-            let c_out = block_out_channels[i + 1] as usize;
-            blocks.push(blocks_loader.conv2d(
-                &(2 * i).to_string(),
-                Conv2dConfig::new(c_in, c_in, (3, 3)).with_padding((1, 1)),
-            )?);
-            blocks.push(blocks_loader.conv2d(
-                &(2 * i + 1).to_string(),
-                Conv2dConfig::new(c_in, c_out, (3, 3))
-                    .with_stride((2, 2))
-                    .with_padding((1, 1)),
-            )?);
-        }
-        let c_last = *block_out_channels.last().unwrap() as usize;
-        let conv_out = w.conv2d(
-            "conv_out",
-            Conv2dConfig::new(c_last, conditioning_embedding_channels, (3, 3)).with_padding((1, 1)),
-        )?;
-        Ok(Self {
-            conv_in,
-            blocks,
-            conv_out,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, conditioning: &Tensor) -> strassen::Result<Tensor> {
-        let (b, h_in, w_in) = (conditioning.dim(0)?, conditioning.dim(2)?, conditioning.dim(3)?);
-        let downsample_steps = self.blocks.len() / 2;
-        let mut h_out = h_in;
-        let mut w_out = w_in;
-        for _ in 0..downsample_steps {
-            h_out = h_out.div_ceil(2);
-            w_out = w_out.div_ceil(2);
-        }
-        let out_c = self.conv_out.config.out_channels;
-        ctx.scoped_out([b, out_c, h_out, w_out], conditioning.dtype(), |s, out| {
-            let mut cur = s
-                .scoped_out(
-                    [b, self.conv_in.config.out_channels, h_in, w_in],
-                    conditioning.dtype(),
-                    |s2, o| {
-                        let y = nn::silu(s2, &self.conv_in.forward(s2, conditioning)?)?;
-                        nn::copy_into(s2, &y, o)
-                    },
-                )?
-                .with_layout(Layout::Nchw);
-            for blk in &self.blocks {
-                let (hc, wc) = (cur.dim(2)?, cur.dim(3)?);
-                let hn = if blk.config.stride.0 == 2 {
-                    hc.div_ceil(2)
-                } else {
-                    hc
-                };
-                let wn = if blk.config.stride.1 == 2 {
-                    wc.div_ceil(2)
-                } else {
-                    wc
-                };
-                cur = s
-                    .scoped_out([b, blk.config.out_channels, hn, wn], conditioning.dtype(), |s2, o| {
-                        let y = nn::silu(s2, &blk.forward(s2, &cur)?)?;
-                        nn::copy_into(s2, &y, o)
-                    })?
-                    .with_layout(Layout::Nchw);
-            }
-            let final_y = self.conv_out.forward(s, &cur)?;
-            nn::copy_into(s, &final_y, out)
-        })
-        .map(|t| t.with_layout(Layout::Nchw))
-    }
-}
-
-/// CLIP-style QuickGELU MLP inside `ControlNetUnionModel`'s `transformer_layes` (`ResidualAttentionMlp`).
-#[derive(Debug)]
-pub struct ResidualAttentionMlp {
-    pub c_fc: Linear,
-    pub c_proj: Linear,
-}
-
-impl ResidualAttentionMlp {
-    pub fn load(w: &WeightLoader, d_model: usize) -> strassen::Result<Self> {
-        Ok(Self {
-            c_fc: w.linear_bias_no_quant("c_fc", d_model, d_model * 4)?,
-            c_proj: w.linear_bias_no_quant("c_proj", d_model * 4, d_model)?,
-        })
-    }
-
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        ctx.scoped_out(x.dim_vec(), x.dtype(), |s, out| {
-            let h = self.c_fc.forward(s, x)?;
-            let act = if h.dtype() == DType::Bf16 {
-                let mut gate = s.alloc_like(&h)?;
-                nn::copy_into(s, &h, &mut gate)?;
-                nn::scale_in_place(s, &mut gate, 1.702)?;
-                nn::sigmoid_mul(s, &h, &gate)?
-            } else {
-                apply_clip_activation(s, &h, ClipActivation::QuickGelu)?
-            };
-            self.c_proj.forward_into(s, &act, out)
-        })
-    }
-}
-
-/// Pre-LN `ResidualAttentionBlock` used in `ControlNetUnionModel.transformer_layes`.
-///
-/// Exact PyTorch `nn.MultiheadAttention(d_model, n_head)` key layout:
-/// - `ln_1.{weight,bias}` `[D]`
-/// - `attn.in_proj_weight` `[3*D, D]`, `attn.in_proj_bias` `[3*D]`
-/// - `attn.out_proj.{weight,bias}` `[D, D]`, `[D]`
-/// - `ln_2.{weight,bias}` `[D]`
-/// - `mlp.c_fc.{weight,bias}` `[4*D, D]`, `[4*D]`
-/// - `mlp.c_proj.{weight,bias}` `[D, 4*D]`, `[D]`
-#[derive(Debug)]
-pub struct ResidualAttentionBlock {
-    pub ln_1: LayerNorm,
-    pub in_proj: Linear,
-    pub out_proj: Linear,
-    pub ln_2: LayerNorm,
-    pub mlp: ResidualAttentionMlp,
-    pub attn: Attention,
-}
-
-impl ResidualAttentionBlock {
-    pub fn load(w: &WeightLoader, d_model: usize, num_heads: usize) -> strassen::Result<Self> {
-        let head_dim = d_model / num_heads;
-        let attn_w = w.pp("attn");
-        let in_proj_weight = attn_w.tensor("in_proj_weight", [3 * d_model, d_model])?;
-        let in_proj_bias = attn_w.tensor("in_proj_bias", [3 * d_model])?;
-        let in_proj = Linear {
-            lora_target: format!("{}.in_proj", attn_w.prefix()),
-            weight: in_proj_weight,
-            bias: Some(in_proj_bias),
-            in_features: d_model,
-            out_features: 3 * d_model,
-            quantizable: false,
-        };
-        Ok(Self {
-            ln_1: w.layer_norm("ln_1", d_model, SDXL_LAYER_NORM_EPS, true)?,
-            in_proj,
-            out_proj: attn_w.linear_bias_no_quant("out_proj", d_model, d_model)?,
-            ln_2: w.layer_norm("ln_2", d_model, SDXL_LAYER_NORM_EPS, true)?,
-            mlp: ResidualAttentionMlp::load(&w.pp("mlp"), d_model)?,
-            attn: Attention::new(num_heads, head_dim),
-        })
-    }
-
-    /// Execute `x = x + attn(ln_1(x)); x = x + mlp(ln_2(x))` on `[B, S, D]`, matching Diffusers
-    /// `ControlNetUnionModel`'s `nn.MultiheadAttention(d_model, n_head)` (`batch_first=False`,
-    /// where dim 0 is sequence length `L = B` and dim 1 is batch `N = S`).
-    pub fn forward(&self, ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-        let (b, s_len, d) = (x.dim(0)?, x.dim(1)?, x.dim(2)?);
-        let (h, hd) = (self.attn.heads, self.attn.head_dim);
-        ctx.scoped_out([b, s_len, d], x.dtype(), |s, out| {
-            nn::copy_into(s, x, out)?;
-
-            // Self-attention branch: `out += attn(ln_1(out))`
-            s.scope(|s2| {
-                let n1 = self.ln_1.forward(s2, out)?;
-                let qkv = self.in_proj.forward(s2, &n1)?; // [B, S, 3*D]
-                // PyTorch nn.MultiheadAttention(batch_first=False) treats [B, S, D] as [L=B, N=S, D],
-                // i.e., transposing axes (0, 1) yields [batch=S, seq=B, H, Dh].
-                let q = qkv
-                    .narrow(2, 0, d)?
-                    .transpose(0, 1)?
-                    .contiguous(s2)?
-                    .view([s_len, b, h, hd])?;
-                let k = qkv
-                    .narrow(2, d, d)?
-                    .transpose(0, 1)?
-                    .contiguous(s2)?
-                    .view([s_len, b, h, hd])?;
-                let v = qkv
-                    .narrow(2, 2 * d, d)?
-                    .transpose(0, 1)?
-                    .contiguous(s2)?
-                    .view([s_len, b, h, hd])?;
-                let spec = AttnSpec::new().with_ulysses(UlyssesMode::Disabled);
-                let ao = match self.attn.forward(s2, &q, &k, &v, spec) {
-                    Ok(t) => t,
-                    Err(strassen::Error::Unsupported(_)) => sdpa_f32_fallback(s2, &q, &k, &v)?,
-                    Err(err) => return Err(err),
-                };
-                let ao_bsd = ao
-                    .view([s_len, b, d])?
-                    .transpose(0, 1)?
-                    .contiguous(s2)?;
-                let proj = self.out_proj.forward(s2, &ao_bsd)?;
-                nn::add_in_place(s2, out, &proj)
-            })?;
-
-            // MLP branch: `out += mlp(ln_2(out))`
-            s.scope(|s2| {
-                let n2 = self.ln_2.forward(s2, out)?;
-                let m = self.mlp.forward(s2, &n2)?;
-                nn::add_in_place(s2, out, &m)
-            })
-        })
-    }
-}
-
-/// Exact FP32-accumulated non-causal SDPA fallback for tiny `[N, L, H, D]` sequences (e.g.
-/// `head_dim = 40` in `ControlNetUnionModel.transformer_layes` when a CUDA SDPA kernel restricts
-/// `head_dim` alignment).
-fn sdpa_f32_fallback(
-    ctx: &StepCtx,
-    q: &Tensor,
-    k: &Tensor,
-    v: &Tensor,
-) -> strassen::Result<Tensor> {
-    let (n, l, h, d) = (q.dim(0)?, q.dim(1)?, q.dim(2)?, q.dim(3)?);
-    let dtype = q.dtype();
-    let scale = 1.0f32 / (d as f32).sqrt();
-
-    let q_vals = ctx.to_host_f32(&q.contiguous(ctx)?)?;
-    let k_vals = ctx.to_host_f32(&k.contiguous(ctx)?)?;
-    let v_vals = ctx.to_host_f32(&v.contiguous(ctx)?)?;
-
-    let mut out_vals = vec![0.0f32; n * l * h * d];
-    let mut scores = vec![0.0f32; l];
-
-    for ni in 0..n {
-        for hi in 0..h {
-            for qi in 0..l {
-                let q_base = ((ni * l + qi) * h + hi) * d;
-                let mut max_sc = f32::NEG_INFINITY;
-                for (ki, slot) in scores.iter_mut().enumerate().take(l) {
-                    let k_base = ((ni * l + ki) * h + hi) * d;
-                    let mut dot = 0.0f32;
-                    for di in 0..d {
-                        dot += q_vals[q_base + di] * k_vals[k_base + di];
-                    }
-                    let sc = dot * scale;
-                    *slot = sc;
-                    if sc > max_sc {
-                        max_sc = sc;
-                    }
-                }
-                let mut denom = 0.0f32;
-                for slot in scores.iter_mut().take(l) {
-                    let e = (*slot - max_sc).exp();
-                    *slot = e;
-                    denom += e;
-                }
-                let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-                let o_base = ((ni * l + qi) * h + hi) * d;
-                for di in 0..d {
-                    let mut acc = 0.0f32;
-                    for (ki, &p) in scores.iter().enumerate().take(l) {
-                        let v_base = ((ni * l + ki) * h + hi) * d;
-                        acc += (p * inv) * v_vals[v_base + di];
-                    }
-                    out_vals[o_base + di] = acc;
-                }
-            }
-        }
-    }
-
-    upload_f32_with_dtype(ctx, &out_vals, [n, l, h, d], dtype)
-}
-
-/// Upload an `f32` slice into `ctx`'s scratch arena matching `dtype` (`Bf16` or `F32`),
-/// avoiding any per-step persistent device allocation/free churn.
-fn upload_f32_with_dtype<const R: usize>(
-    ctx: &StepCtx,
-    values: &[f32],
-    shape: [usize; R],
-    dtype: DType,
-) -> strassen::Result<Tensor> {
-    match dtype {
-        DType::Bf16 => {
-            let mut bytes = Vec::with_capacity(values.len() * 2);
-            for &v in values {
-                bytes.extend_from_slice(&f32_to_bf16_bits(v).to_le_bytes());
-            }
-            let host = Tensor::from_host_bf16(&bytes, shape)?;
-            let mut dst = ctx.alloc(shape, DType::Bf16)?;
-            nn::copy_into(ctx, &host, &mut dst)?;
-            Ok(dst)
-        }
-        DType::F32 => {
-            let host = Tensor::from_host_f32(values, shape)?;
-            let mut dst = ctx.alloc(shape, DType::F32)?;
-            nn::copy_into(ctx, &host, &mut dst)?;
-            Ok(dst)
-        }
-        other => Err(strassen::Error::Unsupported(format!(
-            "ControlNetUnion expects BF16 or F32 tensor, got {other}"
-        ))),
-    }
-}
-
-/// Choose `(num_heads, head_dim)` factoring `channels` with the largest divisor `head_dim <= 256`
-/// (e.g. `320 -> (2, 160)`).
-#[inline]
-fn spatial_mean_head_dims(channels: usize) -> (usize, usize) {
-    for d in (1..=channels.min(256)).rev() {
-        if channels.is_multiple_of(d) {
-            return (channels / d, d);
-        }
-    }
-    (channels, 1)
-}
-
-/// Compute exact FP32-accumulated spatial mean `[B, C, H, W] -> [B, C]` natively on GPU via
-/// `nn::Attention` with a zero query `Q` (`[B, 1, H_att, D_att]`), so `softmax(0) = 1 / (H * W)`
-/// averages `V = x.view([B, C, HW]).transpose(1, 2)` with zero PCIe D2H transfers.
-fn spatial_mean_nchw_via_attention(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-    let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    let hw = h * w;
-    let (h_att, d_att) = spatial_mean_head_dims(c);
-    ctx.scoped_out([b, c], x.dtype(), |s, out| {
-        let kv = x
-            .contiguous(s)?
-            .view([b, c, hw])?
-            .transpose(1, 2)?
-            .contiguous(s)?
-            .view([b, hw, h_att, d_att])?;
-        let zero_bytes = vec![0u8; b * h_att * d_att * 2];
-        let q_host = Tensor::from_host_bf16(&zero_bytes, [b, 1, h_att, d_att])?;
-        let mut q = s.alloc([b, 1, h_att, d_att], DType::Bf16)?;
-        nn::copy_into(s, &q_host, &mut q)?;
-        let attn = Attention::new(h_att, d_att);
-        let mean_4d = attn.forward(
-            s,
-            &q,
-            &kv,
-            &kv,
-            AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-        )?;
-        let mean_2d = mean_4d.view([b, c])?;
-        nn::copy_into(s, &mean_2d, out)
-    })
-}
-
-/// Spatial mean pool `[B, C, H, W] -> [B, C]` accumulated in FP32 (GPU-native via `nn::Attention`
-/// with zero query on CUDA BF16, zero-copy-safe `H*W == 1` fast path, CPU loop otherwise).
-fn spatial_mean_nchw(ctx: &StepCtx, x: &Tensor) -> strassen::Result<Tensor> {
-    let (b, c, h, w) = (x.dim(0)?, x.dim(1)?, x.dim(2)?, x.dim(3)?);
-    let hw = h * w;
-    if hw == 1 {
-        return ctx.scoped_out([b, c], x.dtype(), |s, out| {
-            let flat = x.contiguous(s)?.view([b, c])?;
-            nn::copy_into(s, &flat, out)
-        });
-    }
-    if ctx.engine().is_cuda() && x.dtype() == DType::Bf16 {
-        return spatial_mean_nchw_via_attention(ctx, x);
-    }
-    let inv_hw = 1.0f64 / (hw as f64);
-    let vals = ctx.to_host_f32(&x.contiguous(ctx)?)?;
-    let mut means = Vec::with_capacity(b * c);
-    for bi in 0..b {
-        for ci in 0..c {
-            let base = (bi * c + ci) * hw;
-            let mut sum = 0.0f64;
-            for &v in &vals[base..base + hw] {
-                sum += f64::from(v);
-            }
-            means.push((sum * inv_hw) as f32);
-        }
-    }
-    upload_f32_with_dtype(ctx, &means, [b, c], x.dtype())
-}
-
-/// Gather row `row_idx` from a `[N, C]` weight tensor and repeat to `[B, C]`.
-fn gather_task_embedding_batch(
-    ctx: &StepCtx,
-    task_embedding: &WeightTensor,
-    row_idx: usize,
-    batch: usize,
-    dtype: DType,
-) -> strassen::Result<Tensor> {
-    let c = task_embedding.shape.as_slice()[1];
-    if ctx.engine().is_cuda() && task_embedding.dtype == dtype {
-        let row = task_embedding.as_tensor().narrow(0, row_idx, 1)?;
-        if batch == 1 {
-            return row.contiguous(ctx);
-        }
-        let rows: Vec<&Tensor> = vec![&row; batch];
-        return Tensor::cat(ctx, &rows, 0);
-    }
-
-    let table = ctx.to_host_f32(task_embedding.as_tensor())?;
-    let row = &table[row_idx * c..(row_idx + 1) * c];
-    let mut repeated = Vec::with_capacity(batch * c);
-    for _ in 0..batch {
-        repeated.extend_from_slice(row);
-    }
-    upload_f32_with_dtype(ctx, &repeated, [batch, c], dtype)
-}
-
-/// Pinned shared ControlNet Union modules (65 tensors on ProMax).
-#[derive(Debug)]
-pub struct ControlNetUnionPinned {
-    pub conv_in: Conv2d,
-    pub time_1: Linear,
-    pub time_2: Linear,
-    pub add_1: Linear,
-    pub add_2: Linear,
-    pub control_add_1: Linear,
-    pub control_add_2: Linear,
-    pub cond_embedding: ControlNetConditioningEmbedding,
-    pub task_embedding: WeightTensor,
-    pub transformer_layes: Vec<ResidualAttentionBlock>,
-    pub spatial_ch_projs: Linear,
-    pub controlnet_down_blocks: Vec<Conv2d>,
-    pub controlnet_mid_block: Conv2d,
-}
-
-impl ControlNetUnionPinned {
-    pub fn load(cfg: &ControlNetUnionConfig, w: &WeightLoader) -> strassen::Result<Self> {
-        let [c0, c1, c2] = [
-            cfg.block_out_channels[0] as usize,
-            cfg.block_out_channels[1] as usize,
-            cfg.block_out_channels[2] as usize,
-        ];
-        let te = cfg.time_embed_dim as usize;
-        let add_in = cfg.add_embed_in_dim as usize;
-        let ctrl_add_in = cfg.control_add_embed_in_dim();
-
-        let t_emb = w.pp("time_embedding");
-        let a_emb = w.pp("add_embedding");
-        let c_emb = w.pp("control_add_embedding");
-        let trans_w = w.pp("transformer_layes");
-
-        let mut transformer_layes = Vec::with_capacity(cfg.num_trans_layer);
-        for i in 0..cfg.num_trans_layer {
-            transformer_layes.push(ResidualAttentionBlock::load(
-                &trans_w.pp(i.to_string()),
-                cfg.num_trans_channel,
-                cfg.num_trans_head,
-            )?);
-        }
-
-        let down_z = w.pp("controlnet_down_blocks");
-        let down_channels = [c0, c0, c0, c0, c1, c1, c1, c2, c2];
-        let mut controlnet_down_blocks = Vec::with_capacity(CONTROLNET_UNION_NUM_DOWN_RESIDUALS);
-        for (i, &ch) in down_channels.iter().enumerate() {
-            controlnet_down_blocks.push(down_z.conv2d(
-                &i.to_string(),
-                Conv2dConfig::new(ch, ch, (1, 1)),
-            )?);
-        }
-
-        Ok(Self {
-            conv_in: w.conv2d(
-                "conv_in",
-                Conv2dConfig::new(cfg.in_channels as usize, c0, (3, 3)).with_padding((1, 1)),
-            )?,
-            time_1: t_emb.linear_bias_no_quant("linear_1", c0, te)?,
-            time_2: t_emb.linear_bias_no_quant("linear_2", te, te)?,
-            add_1: a_emb.linear_bias_no_quant("linear_1", add_in, te)?,
-            add_2: a_emb.linear_bias_no_quant("linear_2", te, te)?,
-            control_add_1: c_emb.linear_bias_no_quant("linear_1", ctrl_add_in, te)?,
-            control_add_2: c_emb.linear_bias_no_quant("linear_2", te, te)?,
-            cond_embedding: ControlNetConditioningEmbedding::load(
-                &w.pp("controlnet_cond_embedding"),
-                cfg.conditioning_channels as usize,
-                c0,
-                &cfg.conditioning_embedding_out_channels,
-            )?,
-            task_embedding: w.tensor(
-                "task_embedding",
-                [cfg.num_control_type, cfg.num_trans_channel],
-            )?,
-            transformer_layes,
-            spatial_ch_projs: w.linear_bias_no_quant(
-                "spatial_ch_projs",
-                cfg.num_trans_channel,
-                cfg.num_proj_channel,
-            )?,
-            controlnet_down_blocks,
-            controlnet_mid_block: w.conv2d(
-                "controlnet_mid_block",
-                Conv2dConfig::new(c2, c2, (1, 1)),
-            )?,
-        })
-    }
-}
-
-/// Sequential streamed stages of `ControlNetUnionModel` (`down_blocks.0..2` + `mid_block`).
+/// Sequential stages of `ControlNetUnionModel` (`down_blocks.0..2` + `mid_block`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlNetStageKind {
     Down0Conv,
@@ -1292,658 +761,890 @@ impl ControlNetStageKind {
     }
 }
 
-/// One streamed stage inside [`ControlNetUnionModel`], reusing SDXL UNet's exact block definitions.
-#[derive(Debug)]
-pub enum ControlNetStage {
-    Down0(Box<DownBlock2D>),
-    CrossDown(Box<CrossAttnDownBlock2D>),
-    Mid(Box<UNetMidBlock2DCrossAttn>),
-}
+// ============================================================================
+// Pure `strassen::author::Net` ControlNet Union Forward (Single Source of Truth!)
+// ============================================================================
 
-impl ControlNetStage {
-    fn load(
-        kind: ControlNetStageKind,
-        cfg: &ControlNetUnionConfig,
-        w: &WeightLoader,
-    ) -> strassen::Result<Self> {
-        let [c0, c1, c2] = [
-            cfg.block_out_channels[0] as usize,
-            cfg.block_out_channels[1] as usize,
-            cfg.block_out_channels[2] as usize,
-        ];
-        let te = cfg.time_embed_dim as usize;
-        let cross = cfg.cross_attention_dim as usize;
-        let (l1, l2, lmid) = (
-            cfg.transformer_layers_per_block[1],
-            cfg.transformer_layers_per_block[2],
-            cfg.mid_block_transformer_layers,
-        );
-        let (g, hd) = (cfg.norm_num_groups, cfg.head_dim as usize);
-        let ds = |p: &str, c: usize| {
-            w.pp(p).conv2d(
-                "conv",
-                Conv2dConfig::new(c, c, (3, 3))
-                    .with_stride((2, 2))
-                    .with_padding((1, 1)),
-            )
-        };
-
-        Ok(match kind {
-            ControlNetStageKind::Down0Conv => Self::Down0(Box::new(DownBlock2D {
-                res0: crate::ResnetBlock2D::load(&w.pp("down_blocks.0.resnets.0"), c0, c0, te, g)?,
-                res1: crate::ResnetBlock2D::load(&w.pp("down_blocks.0.resnets.1"), c0, c0, te, g)?,
-                downsample: ds("down_blocks.0.downsamplers.0", c0)?,
-            })),
-            ControlNetStageKind::Down1Stage0 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
-                resnet: crate::ResnetBlock2D::load(
-                    &w.pp("down_blocks.1.resnets.0"),
-                    c0,
-                    c1,
-                    te,
-                    g,
-                )?,
-                attn: Transformer2DModel::load(
-                    &w.pp("down_blocks.1.attentions.0"),
-                    c1,
-                    cross,
-                    l1,
-                    g,
-                    hd,
-                )?,
-                downsample: None,
-                skip_out: 4,
-                down_skip_out: None,
-            })),
-            ControlNetStageKind::Down1Stage1 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
-                resnet: crate::ResnetBlock2D::load(
-                    &w.pp("down_blocks.1.resnets.1"),
-                    c1,
-                    c1,
-                    te,
-                    g,
-                )?,
-                attn: Transformer2DModel::load(
-                    &w.pp("down_blocks.1.attentions.1"),
-                    c1,
-                    cross,
-                    l1,
-                    g,
-                    hd,
-                )?,
-                downsample: Some(ds("down_blocks.1.downsamplers.0", c1)?),
-                skip_out: 5,
-                down_skip_out: Some(6),
-            })),
-            ControlNetStageKind::Down2Stage0 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
-                resnet: crate::ResnetBlock2D::load(
-                    &w.pp("down_blocks.2.resnets.0"),
-                    c1,
-                    c2,
-                    te,
-                    g,
-                )?,
-                attn: Transformer2DModel::load(
-                    &w.pp("down_blocks.2.attentions.0"),
-                    c2,
-                    cross,
-                    l2,
-                    g,
-                    hd,
-                )?,
-                downsample: None,
-                skip_out: 7,
-                down_skip_out: None,
-            })),
-            ControlNetStageKind::Down2Stage1 => Self::CrossDown(Box::new(CrossAttnDownBlock2D {
-                resnet: crate::ResnetBlock2D::load(
-                    &w.pp("down_blocks.2.resnets.1"),
-                    c2,
-                    c2,
-                    te,
-                    g,
-                )?,
-                attn: Transformer2DModel::load(
-                    &w.pp("down_blocks.2.attentions.1"),
-                    c2,
-                    cross,
-                    l2,
-                    g,
-                    hd,
-                )?,
-                downsample: None,
-                skip_out: 8,
-                down_skip_out: None,
-            })),
-            ControlNetStageKind::MidBlock => Self::Mid(Box::new(UNetMidBlock2DCrossAttn {
-                res0: crate::ResnetBlock2D::load(&w.pp("mid_block.resnets.0"), c2, c2, te, g)?,
-                attn: Transformer2DModel::load(
-                    &w.pp("mid_block.attentions.0"),
-                    c2,
-                    cross,
-                    lmid,
-                    g,
-                    hd,
-                )?,
-                res1: crate::ResnetBlock2D::load(&w.pp("mid_block.resnets.1"), c2, c2, te, g)?,
-            })),
-        })
+/// Map `Net::linear_bias("in_proj", ...)` keys (`*.attn.in_proj.{weight,bias}`) to PyTorch
+/// `nn.MultiheadAttention` safetensors names (`*.attn.in_proj_{weight,bias}`).
+fn map_controlnet_key(key: &str) -> String {
+    if let Some(prefix) = key.strip_suffix(".attn.in_proj.weight") {
+        format!("{prefix}.attn.in_proj_weight")
+    } else if let Some(prefix) = key.strip_suffix(".attn.in_proj.bias") {
+        format!("{prefix}.attn.in_proj_bias")
+    } else {
+        key.to_owned()
     }
 }
 
+struct ControlNetResolver<'a> {
+    inner: &'a MemoryWeightResolver,
+}
+
+impl WeightResolver for ControlNetResolver<'_> {
+    fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        self.inner.resolve(slot, &map_controlnet_key(key))
+    }
+
+    fn contains(&self, slot: &str, key: &str) -> bool {
+        self.inner.contains(slot, &map_controlnet_key(key))
+    }
+}
+
+struct ControlNetWeightSource {
+    inner: Arc<SdxlWeightSource>,
+}
+
+impl WeightByteSource for ControlNetWeightSource {
+    fn load_weight_bytes(&self, _slot: &str, key: &str) -> std::result::Result<Vec<u8>, ExecError> {
+        self.inner.load_key_bytes(&map_controlnet_key(key))
+    }
+}
+
+#[inline]
+fn spatial_mean_head_dims(channels: usize) -> (usize, usize) {
+    for d in (1..=channels.min(256)).rev() {
+        if channels.is_multiple_of(d) {
+            return (channels / d, d);
+        }
+    }
+    (channels, 1)
+}
+
+/// Exact FP32-accumulated spatial mean `[B, C, H, W] -> [B, C]` via zero-query `Attention`
+/// (`softmax(0) = 1 / (H * W)`), with zero-copy fast path when `H * W == 1`.
+fn spatial_mean_nchw_net<'p>(
+    net: &Net<'p>,
+    x: NetValue<'p>,
+    zero_q: NetValue<'p>,
+) -> AuthorResult<NetValue<'p>> {
+    let sh = net.shape(x)?;
+    let [b, c, h, w] = [sh[0], sh[1], sh[2], sh[3]];
+    let hw = h * w;
+    if hw == 1 {
+        return net.reshape(x, [b, c]);
+    }
+    let (h_att, d_att) = spatial_mean_head_dims(c);
+    let kv_cl = net.permute(net.reshape(x, [b, c, hw])?, &[0, 2, 1])?; // [B, HW, C]
+    let kv = net.reshape(kv_cl, [b, hw, h_att, d_att])?;
+    let mean = net.attention(
+        zero_q,
+        kv,
+        kv,
+        AttentionParams {
+            heads: h_att,
+            kv_heads: h_att,
+            head_dim: d_att,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    net.reshape(mean, [b, c])
+}
+
+/// Multi-stage `controlnet_cond_embedding` CNN mapping `[B, 3, H, W] -> [B, c0, H/8, W/8]`.
+fn cond_embedding_net<'p>(
+    net: &Net<'p>,
+    cond: NetValue<'p>,
+    c0: usize,
+    block_out_channels: &[u64],
+) -> AuthorResult<NetValue<'p>> {
+    let c_first = block_out_channels[0] as usize;
+    let mut cur = net.silu(net.conv2d_grouped(
+        "conv_in",
+        cond,
+        c_first,
+        [3, 3],
+        [1, 1],
+        [1, 1],
+        1,
+        BiasMode::Required,
+    )?)?;
+    let blocks = net.sub("blocks");
+    for i in 0..block_out_channels.len().saturating_sub(1) {
+        let c_in = block_out_channels[i] as usize;
+        let c_out = block_out_channels[i + 1] as usize;
+        cur = blocks.silu(blocks.conv2d_grouped(
+            &(2 * i).to_string(),
+            cur,
+            c_in,
+            [3, 3],
+            [1, 1],
+            [1, 1],
+            1,
+            BiasMode::Required,
+        )?)?;
+        cur = blocks.silu(blocks.conv2d_grouped(
+            &(2 * i + 1).to_string(),
+            cur,
+            c_out,
+            [3, 3],
+            [2, 2],
+            [1, 1],
+            1,
+            BiasMode::Required,
+        )?)?;
+    }
+    net.conv2d_grouped("conv_out", cur, c0, [3, 3], [1, 1], [1, 1], 1, BiasMode::Required)
+}
+
+/// Pre-LN `ResidualAttentionBlock` (`transformer_layes.{i}`) matching PyTorch
+/// `nn.MultiheadAttention(batch_first=False)` where dim 0 = sequence `B` and dim 1 = batch `S`.
+fn residual_attention_block_net<'p>(
+    net: &Net<'p>,
+    x: NetValue<'p>,
+    d_model: usize,
+    num_heads: usize,
+) -> AuthorResult<NetValue<'p>> {
+    let sh = net.shape(x)?;
+    let (b, s_len) = (sh[0], sh[1]);
+    let head_dim = d_model / num_heads;
+
+    let n1 = net.layer_norm("ln_1", x, SDXL_LAYER_NORM_EPS, true)?;
+    let attn = net.sub("attn");
+    let qkv = attn.linear_bias("in_proj", n1, 3 * d_model)?; // [B, S, 3*D]
+    let q = attn.reshape(
+        attn.permute(attn.slice(qkv, 2, 0, d_model)?, &[1, 0, 2])?,
+        [s_len, b, num_heads, head_dim],
+    )?;
+    let k = attn.reshape(
+        attn.permute(attn.slice(qkv, 2, d_model, d_model)?, &[1, 0, 2])?,
+        [s_len, b, num_heads, head_dim],
+    )?;
+    let v = attn.reshape(
+        attn.permute(attn.slice(qkv, 2, 2 * d_model, d_model)?, &[1, 0, 2])?,
+        [s_len, b, num_heads, head_dim],
+    )?;
+    let ao = attn.attention(
+        q,
+        k,
+        v,
+        AttentionParams {
+            heads: num_heads,
+            kv_heads: num_heads,
+            head_dim,
+            mask: AttentionMask::Dense,
+            scale: None,
+        },
+    )?;
+    let ao_bsd = attn.permute(attn.reshape(ao, [s_len, b, d_model])?, &[1, 0, 2])?;
+    let proj = attn.linear_bias("out_proj", ao_bsd, d_model)?;
+    let h = net.add(x, proj)?;
+
+    let n2 = net.layer_norm("ln_2", h, SDXL_LAYER_NORM_EPS, true)?;
+    let mlp = net.sub("mlp");
+    let fc = mlp.linear_bias("c_fc", n2, d_model * 4)?;
+    let act = quick_gelu_net(&mlp, fc)?;
+    let m = mlp.linear_bias("c_proj", act, d_model)?;
+    net.add(h, m)
+}
+
+/// Complete single-source-of-truth `ControlNetUnionModel` forward pass returning 10 outputs
+/// (`[down_res_0..down_res_8, mid_res]`).
+#[allow(clippy::too_many_arguments)]
+pub fn controlnet_union_forward<'p>(
+    net: &Net<'p>,
+    sample: NetValue<'p>,
+    t_sin: NetValue<'p>,
+    add_emb_in: NetValue<'p>,
+    ctrl_type_emb: NetValue<'p>,
+    prompt_embeds: NetValue<'p>,
+    text_tokens: usize,
+    zero_q: NetValue<'p>,
+    cond_images: &[NetValue<'p>],
+    task_vecs: &[NetValue<'p>],
+    cond_scales: &[f32],
+    guess_mode: bool,
+    from_multi: bool,
+    cfg: &ControlNetUnionConfig,
+) -> AuthorResult<Vec<NetValue<'p>>> {
+    let [c0, c1, c2] = [
+        cfg.block_out_channels[0] as usize,
+        cfg.block_out_channels[1] as usize,
+        cfg.block_out_channels[2] as usize,
+    ];
+    let te = cfg.time_embed_dim as usize;
+    let g = cfg.norm_num_groups;
+    let hd = cfg.head_dim as usize;
+    let h1_heads = c1 / hd;
+    let h2_heads = c2 / hd;
+    let (l1, l2, lmid) = (
+        cfg.transformer_layers_per_block[1],
+        cfg.transformer_layers_per_block[2],
+        cfg.mid_block_transformer_layers,
+    );
+    let b = net.shape(sample)?[0];
+    let multi_prescale = !from_multi && cond_images.len() > 1;
+
+    // 1. Timestep + add_embedding + control_add_embedding -> emb_silu
+    let t_net = net.sub("time_embedding");
+    let t_emb = t_net.linear_bias("linear_2", t_net.silu(t_net.linear_bias("linear_1", t_sin, te)?)?, te)?;
+    let a_net = net.sub("add_embedding");
+    let a_emb = a_net.linear_bias("linear_2", a_net.silu(a_net.linear_bias("linear_1", add_emb_in, te)?)?, te)?;
+    let c_net = net.sub("control_add_embedding");
+    let c_emb = c_net.linear_bias(
+        "linear_2",
+        c_net.silu(c_net.linear_bias("linear_1", ctrl_type_emb, te)?)?,
+        te,
+    )?;
+    let emb_silu = net.silu(net.add(net.add(t_emb, c_emb)?, a_emb)?)?;
+
+    // 2. conv_in + multi-control spatial attention fusion
+    let mut sample_h = net.conv2d_grouped("conv_in", sample, c0, [3, 3], [1, 1], [1, 1], 1, BiasMode::Required)?;
+    let ce_net = net.sub("controlnet_cond_embedding");
+    let mut cond_feats = Vec::with_capacity(cond_images.len());
+    let mut tokens = Vec::with_capacity(cond_images.len() + 1);
+    for (idx, (&cond_img, &task_vec)) in cond_images.iter().zip(task_vecs.iter()).enumerate() {
+        let mut encoded = cond_embedding_net(&ce_net, cond_img, c0, &cfg.conditioning_embedding_out_channels)?;
+        let mean = spatial_mean_nchw_net(net, encoded, zero_q)?;
+        let mut feat_seq = net.add(mean, task_vec)?;
+        if multi_prescale {
+            let sc = cond_scales[idx];
+            feat_seq = net.scale(feat_seq, sc)?;
+            encoded = net.scale(encoded, sc)?;
+        }
+        tokens.push(net.reshape(feat_seq, [b, 1, c0])?);
+        cond_feats.push(encoded);
+    }
+    let sample_mean = spatial_mean_nchw_net(net, sample_h, zero_q)?;
+    tokens.push(net.reshape(sample_mean, [b, 1, c0])?);
+
+    let mut x = net.concat(&tokens, 1)?; // [B, K+1, c0]
+    let tr_net = net.sub("transformer_layes");
+    for i in 0..cfg.num_trans_layer {
+        x = residual_attention_block_net(&tr_net.sub(i.to_string()), x, cfg.num_trans_channel, cfg.num_trans_head)?;
+    }
+    for (idx, cond_map) in cond_feats.into_iter().enumerate() {
+        let tok = net.reshape(net.slice(x, 1, idx, 1)?, [b, c0])?;
+        let mut alpha = net.linear_bias("spatial_ch_projs", tok, cfg.num_proj_channel)?;
+        if multi_prescale {
+            alpha = net.scale(alpha, cond_scales[idx])?;
+        }
+        let shifted = broadcast_channel_add_nchw(net, cond_map, alpha)?;
+        sample_h = net.add(sample_h, shifted)?;
+    }
+
+    let z_net = net.sub("controlnet_down_blocks");
+    let mut down_res = Vec::with_capacity(CONTROLNET_UNION_NUM_DOWN_RESIDUALS);
+    down_res.push(z_net.conv2d_grouped("0", sample_h, c0, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // 3. Stage 0: Down0Conv
+    let (h_d0_0, h_d0_1, cur) = net.block_named("down_blocks.0", |blk| {
+        let r0 = resnet_block_2d_net(&blk.sub("resnets.0"), sample_h, emb_silu, c0, c0, g)?;
+        let r1 = resnet_block_2d_net(&blk.sub("resnets.1"), r0, emb_silu, c0, c0, g)?;
+        let d = blk.sub("downsamplers.0").conv2d_grouped("conv", r1, c0, [3, 3], [2, 2], [1, 1], 1, BiasMode::Required)?;
+        Ok((r0, r1, d))
+    })?;
+    down_res.push(z_net.conv2d_grouped("1", h_d0_0, c0, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+    down_res.push(z_net.conv2d_grouped("2", h_d0_1, c0, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+    down_res.push(z_net.conv2d_grouped("3", cur, c0, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // Stage 1: Down1Stage0
+    let cur = net.block_named("down_blocks.1", |blk| {
+        let h = resnet_block_2d_net(&blk.sub("resnets.0"), cur, emb_silu, c0, c1, g)?;
+        transformer_2d_net(&blk.sub("attentions.0"), h, prompt_embeds, text_tokens, l1, c1, h1_heads, hd, g, None, None)
+    })?;
+    down_res.push(z_net.conv2d_grouped("4", cur, c1, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // Stage 2: Down1Stage1
+    let (h_d1_1, cur) = net.block_named("down_blocks.1", |blk| {
+        let h = resnet_block_2d_net(&blk.sub("resnets.1"), cur, emb_silu, c1, c1, g)?;
+        let h = transformer_2d_net(&blk.sub("attentions.1"), h, prompt_embeds, text_tokens, l1, c1, h1_heads, hd, g, None, None)?;
+        let d = blk.sub("downsamplers.0").conv2d_grouped("conv", h, c1, [3, 3], [2, 2], [1, 1], 1, BiasMode::Required)?;
+        Ok((h, d))
+    })?;
+    down_res.push(z_net.conv2d_grouped("5", h_d1_1, c1, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+    down_res.push(z_net.conv2d_grouped("6", cur, c1, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // Stage 3: Down2Stage0
+    let cur = net.block_named("down_blocks.2", |blk| {
+        let h = resnet_block_2d_net(&blk.sub("resnets.0"), cur, emb_silu, c1, c2, g)?;
+        transformer_2d_net(&blk.sub("attentions.0"), h, prompt_embeds, text_tokens, l2, c2, h2_heads, hd, g, None, None)
+    })?;
+    down_res.push(z_net.conv2d_grouped("7", cur, c2, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // Stage 4: Down2Stage1
+    let cur = net.block_named("down_blocks.2", |blk| {
+        let h = resnet_block_2d_net(&blk.sub("resnets.1"), cur, emb_silu, c2, c2, g)?;
+        transformer_2d_net(&blk.sub("attentions.1"), h, prompt_embeds, text_tokens, l2, c2, h2_heads, hd, g, None, None)
+    })?;
+    down_res.push(z_net.conv2d_grouped("8", cur, c2, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?);
+
+    // Stage 5: MidBlock
+    let mid_h = net.block_named("mid_block", |blk| {
+        let h = resnet_block_2d_net(&blk.sub("resnets.0"), cur, emb_silu, c2, c2, g)?;
+        let h = transformer_2d_net(&blk.sub("attentions.0"), h, prompt_embeds, text_tokens, lmid, c2, h2_heads, hd, g, None, None)?;
+        resnet_block_2d_net(&blk.sub("resnets.1"), h, emb_silu, c2, c2, g)
+    })?;
+    let mut mid_res = net.conv2d_grouped("controlnet_mid_block", mid_h, c2, [1, 1], [1, 1], [0, 0], 1, BiasMode::Required)?;
+
+    // 4. Residual scaling (exact Diffusers `ControlNetUnionModel.forward` step 6)
+    if guess_mode {
+        let total = CONTROLNET_UNION_NUM_DOWN_RESIDUALS + 1;
+        let base_scale = if from_multi || cond_scales.len() == 1 {
+            cond_scales[0]
+        } else {
+            1.0
+        };
+        for (i, res) in down_res.iter_mut().enumerate() {
+            let s_val = (10.0f64.powf(-1.0 + (i as f64) / ((total - 1) as f64)) as f32) * base_scale;
+            *res = net.scale(*res, s_val)?;
+        }
+        mid_res = net.scale(mid_res, base_scale)?;
+    } else if from_multi || cond_scales.len() == 1 {
+        let scale = cond_scales[0];
+        if (scale - 1.0).abs() > f32::EPSILON {
+            for res in &mut down_res {
+                *res = net.scale(*res, scale)?;
+            }
+            mid_res = net.scale(mid_res, scale)?;
+        }
+    }
+
+    down_res.push(mid_res);
+    Ok(down_res)
+}
+
 // ============================================================================
-// Executable ControlNetUnionModel (CPU & CUDA, Pure Strassen v1)
+// Executable `ControlNetUnionModel` on `strassen::author` + `CudaExecBackend`
 // ============================================================================
 
-/// Executable SDXL xinsir `ControlNetUnionModel` ProMax on `strassen::v1`.
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct CnPlanKey {
+    batch: usize,
+    h0: usize,
+    w0: usize,
+    text_tokens: usize,
+    cond_shapes: Vec<(usize, usize)>,
+    scale_bits: Vec<u32>,
+    guess_mode: bool,
+    from_multi: bool,
+    usable_vram_bytes: u64,
+    vram_cap_bytes: Option<u64>,
+}
+
+/// Executable SDXL xinsir `ControlNetUnionModel` ProMax on `strassen::author` + `CudaExecBackend`.
 pub struct ControlNetUnionModel {
     pub config: ControlNetUnionConfig,
-    pub pinned: PinnedModule<ControlNetUnionPinned>,
-    pub stages: StreamedBlocks<ControlNetStage>,
-    pub manifest: WeightManifest,
+    resolver: MemoryWeightResolver,
+    source: Arc<SdxlWeightSource>,
+    backend: CudaExecBackend,
+    hw_budget: HardwareBudget,
+    dtype: DType,
+    plan_cache: BTreeMap<CnPlanKey, (OpGraph, PlanLadder)>,
+}
+
+impl std::fmt::Debug for ControlNetUnionModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlNetUnionModel")
+            .field("config", &self.config)
+            .field("dtype", &self.dtype)
+            .finish()
+    }
 }
 
 impl ControlNetUnionModel {
-    /// Load `ControlNetUnionModel` from any `strassen::v1::weights::WeightLoader` (manifest dry-run,
-    /// synthetic, host-map, or live checkpoint).
-    pub fn load(config: ControlNetUnionConfig, w: &WeightLoader) -> strassen::Result<Self> {
-        config
-            .validate()
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
-        let pinned =
-            w.pinned_group("controlnet_pinned_shared", |g| ControlNetUnionPinned::load(&config, g))?;
-        let stages = w.streamed_blocks(
-            ControlNetStageKind::ALL.len(),
-            |i| ControlNetStageKind::ALL[i].name().to_owned(),
-            |i, loader| ControlNetStage::load(ControlNetStageKind::ALL[i], &config, loader),
+    pub fn from_checkpoint(
+        config: ControlNetUnionConfig,
+        checkpoint: Arc<Checkpoint>,
+        component: &str,
+        engine: Arc<Engine>,
+        hw_budget: HardwareBudget,
+    ) -> Result<Self> {
+        config.validate()?;
+        let dtype = DType::Bf16;
+        let (source, resolver) = SdxlWeightSource::from_checkpoint(
+            checkpoint,
+            component,
+            None,
+            dtype,
+            LoraSet::empty_arc(),
+            None,
         )?;
-        let manifest = w.finish_manifest();
-        Ok(Self {
+        Ok(Self::from_parts(
             config,
-            pinned,
-            stages,
-            manifest,
+            resolver,
+            Arc::new(source),
+            engine,
+            hw_budget,
+            dtype,
+        ))
+    }
+
+    pub fn from_host_bf16_overrides(
+        config: ControlNetUnionConfig,
+        overrides: BTreeMap<String, Vec<u8>>,
+        engine: Arc<Engine>,
+        seed: u64,
+    ) -> Result<Self> {
+        config.validate()?;
+        let shapes: BTreeMap<String, Vec<usize>> = Self::expected_tensors_for(&config)
+            .into_iter()
+            .map(|t| (t.key, t.shape.into_iter().map(|d| d as usize).collect()))
+            .collect();
+        let mut weights = BTreeMap::new();
+        for (k, sh) in &shapes {
+            if let Some(b) = overrides.get(k) {
+                weights.insert(k.clone(), b.clone());
+            } else {
+                let numel: usize = sh.iter().product();
+                let vals = crate::deterministic_weight_f32(k, numel, seed);
+                weights.insert(k.clone(), encode_f32_slice(&vals, DType::Bf16));
+            }
+        }
+        let dtype = DType::Bf16;
+        let (source, resolver) = SdxlWeightSource::from_host_map(
+            weights,
+            shapes,
+            DType::Bf16,
+            dtype,
+            LoraSet::empty_arc(),
+            None,
+        )?;
+        Ok(Self::from_parts(
+            config,
+            resolver,
+            Arc::new(source),
+            engine,
+            default_hw_budget(1),
+            dtype,
+        ))
+    }
+
+    pub fn synthetic(config: ControlNetUnionConfig, engine: Arc<Engine>, seed: u64) -> Result<Self> {
+        config.validate()?;
+        let shapes: BTreeMap<String, Vec<usize>> = Self::expected_tensors_for(&config)
+            .into_iter()
+            .map(|t| (t.key, t.shape.into_iter().map(|d| d as usize).collect()))
+            .collect();
+        let dtype = DType::Bf16;
+        let (source, resolver) =
+            SdxlWeightSource::synthetic(shapes, seed, dtype, LoraSet::empty_arc(), None)?;
+        Ok(Self::from_parts(
+            config,
+            resolver,
+            Arc::new(source),
+            engine,
+            default_hw_budget(1),
+            dtype,
+        ))
+    }
+
+    fn from_parts(
+        config: ControlNetUnionConfig,
+        resolver: MemoryWeightResolver,
+        source: Arc<SdxlWeightSource>,
+        engine: Arc<Engine>,
+        hw_budget: HardwareBudget,
+        dtype: DType,
+    ) -> Self {
+        let mut backend = CudaExecBackend::new(engine);
+        let wrapped = Arc::new(ControlNetWeightSource {
+            inner: Arc::clone(&source),
+        });
+        backend.bind_weight_source(wrapped as Arc<dyn WeightByteSource>);
+        Self {
+            config,
+            resolver,
+            source,
+            backend,
+            hw_budget,
+            dtype,
+            plan_cache: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_hw_budget(&mut self, hw_budget: HardwareBudget) {
+        self.hw_budget = hw_budget;
+    }
+
+    pub fn release_ephemera(&mut self) {
+        self.backend.drain_and_release_ephemeral();
+    }
+
+    /// Single-source-of-truth manifest derived directly from [`controlnet_union_forward`].
+    pub fn derive_manifest(
+        config: &ControlNetUnionConfig,
+    ) -> (Vec<ExpectedTensor>, Vec<BlockGroupSpec>) {
+        let c0 = config.block_out_channels[0] as usize;
+        let in_c = config.in_channels as usize;
+        let cond_c = config.conditioning_channels as usize;
+        let cross = config.cross_attention_dim as usize;
+        let add_in = config.add_embed_in_dim as usize;
+        let ctrl_add_in = config.control_add_embed_in_dim();
+        let ds = config.cond_downsample_factor();
+        let (h_att, d_att) = spatial_mean_head_dims(c0);
+        let probe = ManifestProbeResolver {
+            encoding: WeightEncoding::Bf16,
+        };
+        let inputs = [
+            (
+                "sample",
+                TensorDesc::new(vec![1, in_c, 4, 4], DType::Bf16, Layout::Nchw),
+            ),
+            ("t_sin", TensorDesc::contiguous(vec![1, c0], DType::Bf16)),
+            (
+                "add_emb_in",
+                TensorDesc::contiguous(vec![1, add_in], DType::Bf16),
+            ),
+            (
+                "ctrl_type_emb",
+                TensorDesc::contiguous(vec![1, ctrl_add_in], DType::Bf16),
+            ),
+            (
+                "prompt_embeds",
+                TensorDesc::contiguous(vec![1, 2, cross], DType::Bf16),
+            ),
+            (
+                "zero_q",
+                TensorDesc::contiguous(vec![1, 1, h_att, d_att], DType::Bf16),
+            ),
+            (
+                "cond_0",
+                TensorDesc::new(vec![1, cond_c, 4 * ds, 4 * ds], DType::Bf16, Layout::Nchw),
+            ),
+            ("task_0", TensorDesc::contiguous(vec![1, c0], DType::Bf16)),
+        ];
+        let graph = Net::record_multi(&inputs, &probe, |net, xs| {
+            controlnet_union_forward(
+                net,
+                xs[0],
+                xs[1],
+                xs[2],
+                xs[3],
+                xs[4],
+                2,
+                xs[5],
+                &[xs[6]],
+                &[xs[7]],
+                &[1.0],
+                false,
+                false,
+                config,
+            )
         })
+        .expect("valid ControlNetUnionConfig forward recording");
+        let stage_names: Vec<&str> = ControlNetStageKind::ALL.iter().map(|s| s.name()).collect();
+        let extra_pinned = [(
+            "task_embedding",
+            vec![
+                config.num_control_type as u64,
+                config.num_trans_channel as u64,
+            ],
+            false,
+        )];
+        let (mut tensors, mut groups) = derive_manifest_from_graph(
+            &graph,
+            "controlnet_pinned_shared",
+            &stage_names,
+            &extra_pinned,
+            |_key, in_block| in_block,
+        );
+        for t in &mut tensors {
+            t.key = map_controlnet_key(&t.key);
+        }
+        for g in &mut groups {
+            for k in &mut g.tensor_keys {
+                *k = map_controlnet_key(k);
+            }
+        }
+        (tensors, groups)
     }
 
-    /// Single-source-of-truth manifest derived directly from [`Self::load`] without allocating
-    /// weights or touching disk/GPU.
-    pub fn weight_manifest(config: &ControlNetUnionConfig) -> WeightManifest {
-        let loader = WeightLoader::manifest();
-        Self::load(config.clone(), &loader)
-            .expect("valid ControlNetUnionConfig manifest dry-run")
-            .manifest
-    }
-
-    /// Expected safetensors entries for `config`.
     pub fn expected_tensors_for(config: &ControlNetUnionConfig) -> Vec<ExpectedTensor> {
-        Self::weight_manifest(config).to_expected_tensors()
+        Self::derive_manifest(config).0
     }
 
-    /// Manifest captured when this model was loaded.
-    #[inline]
-    pub fn manifest(&self) -> &WeightManifest {
-        &self.manifest
-    }
-
-    /// Expected safetensors entries for this loaded model.
     pub fn expected_tensors(&self) -> Vec<ExpectedTensor> {
-        self.manifest.to_expected_tensors()
+        Self::expected_tensors_for(&self.config)
     }
 
-    /// Execute one ControlNet Union forward pass producing 9 down-block residuals + 1 mid-block
-    /// residual (scaled by per-control strength and matching `sample`'s CFG batch size).
-    ///
-    /// - `sample`: `[B, in_channels, h0, w0]` scaled noisy latent (`B = 1` or `2` for CFG).
-    /// - `timestep`: diffusion timestep scalar.
-    /// - `prompt_embeds`: `[B * text_tokens, cross_attention_dim]` or `[B, text_tokens, cross_attention_dim]`.
-    /// - `add_emb_in`: `[B, add_embed_in_dim]` packed SDXL `[pooled_text_embeds, time_ids_sin]`.
-    /// - `conditions`: one or more [`ControlNetCondition`] inputs (each `[1, 3, H, W]` or `[B, 3, H, W]` in `[0, 1]`).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &mut self,
-        ctx: &mut StepCtx,
-        sample: &Tensor,
+        sample_f32: &[f32],
+        batch: usize,
+        h0: usize,
+        w0: usize,
         timestep: f64,
-        prompt_embeds: &Tensor,
-        add_emb_in: &Tensor,
+        prompt_embeds_f32: &[f32],
+        text_tokens: usize,
+        add_emb_in_f32: &[f32],
         conditions: &[ControlNetCondition],
-    ) -> strassen::Result<ControlNetResiduals> {
+    ) -> Result<ControlNetResiduals> {
         self.forward_with_options(
-            ctx,
-            sample,
+            sample_f32,
+            batch,
+            h0,
+            w0,
             timestep,
-            prompt_embeds,
-            add_emb_in,
+            prompt_embeds_f32,
+            text_tokens,
+            add_emb_in_f32,
             conditions,
             false,
             false,
         )
     }
 
-    /// Full Diffusers-parity forward pass exposing `guess_mode` and `from_multi`.
     #[allow(clippy::too_many_arguments)]
     pub fn forward_with_options(
         &mut self,
-        ctx: &mut StepCtx,
-        sample: &Tensor,
+        sample_f32: &[f32],
+        batch: usize,
+        h0: usize,
+        w0: usize,
         timestep: f64,
-        prompt_embeds: &Tensor,
-        add_emb_in: &Tensor,
+        prompt_embeds_f32: &[f32],
+        text_tokens: usize,
+        add_emb_in_f32: &[f32],
         conditions: &[ControlNetCondition],
         guess_mode: bool,
         from_multi: bool,
-    ) -> strassen::Result<ControlNetResiduals> {
-        sample.validate_live()?;
-        prompt_embeds.validate_live()?;
-        add_emb_in.validate_live()?;
-        if sample.ndim() != 4 {
-            return Err(strassen::Error::Config(format!(
-                "ControlNetUnionModel sample must be 4D [B, C, H, W], got {:?}",
-                sample.shape()
-            )));
-        }
-        let (b, in_c, h0, w0) = (sample.dim(0)?, sample.dim(1)?, sample.dim(2)?, sample.dim(3)?);
-        if b == 0 || in_c != self.config.in_channels as usize {
-            return Err(strassen::Error::Config(format!(
-                "ControlNetUnionModel sample shape {:?} incompatible with in_channels={}",
-                sample.shape(),
-                self.config.in_channels
-            )));
-        }
-        if add_emb_in.ndim() != 2
-            || add_emb_in.dim(0)? != b
-            || add_emb_in.dim(1)? != self.config.add_embed_in_dim as usize
-        {
-            return Err(strassen::Error::Config(format!(
-                "ControlNetUnionModel add_emb_in shape {:?} != expected [{b}, {}]",
-                add_emb_in.shape(),
-                self.config.add_embed_in_dim
-            )));
-        }
-        let cross_dim = self.config.cross_attention_dim as usize;
-        let (prompt_2d, text_tokens) = match prompt_embeds.ndim() {
-            2 => {
-                let rows = prompt_embeds.dim(0)?;
-                let d = prompt_embeds.dim(1)?;
-                if d != cross_dim || rows == 0 || !rows.is_multiple_of(b) {
-                    return Err(strassen::Error::Config(format!(
-                        "ControlNetUnionModel prompt_embeds shape {:?} incompatible with batch={b}, cross_dim={cross_dim}",
-                        prompt_embeds.shape()
-                    )));
-                }
-                (prompt_embeds.clone(), rows / b)
-            }
-            3 => {
-                let (pb, tt, d) = (
-                    prompt_embeds.dim(0)?,
-                    prompt_embeds.dim(1)?,
-                    prompt_embeds.dim(2)?,
-                );
-                if pb != b || tt == 0 || d != cross_dim {
-                    return Err(strassen::Error::Config(format!(
-                        "ControlNetUnionModel prompt_embeds shape {:?} incompatible with batch={b}, cross_dim={cross_dim}",
-                        prompt_embeds.shape()
-                    )));
-                }
-                (prompt_embeds.view([b * tt, d])?, tt)
-            }
-            _ => {
-                return Err(strassen::Error::Config(format!(
-                    "ControlNetUnionModel prompt_embeds must be 2D or 3D, got {:?}",
-                    prompt_embeds.shape()
-                )));
-            }
-        };
+    ) -> Result<ControlNetResiduals> {
+        let in_c = self.config.in_channels as usize;
+        let cond_c = self.config.conditioning_channels as usize;
+        let c0 = self.config.block_out_channels[0] as usize;
+        let cross = self.config.cross_attention_dim as usize;
+        let add_in = self.config.add_embed_in_dim as usize;
+        let ctrl_add_in = self.config.control_add_embed_in_dim();
 
+        if batch == 0 || h0 == 0 || w0 == 0 || text_tokens == 0 {
+            return Err(SdxlError::Config("ControlNetUnion requires positive dims".into()));
+        }
+        if sample_f32.len() != batch * in_c * h0 * w0 {
+            return Err(SdxlError::Config(format!(
+                "ControlNetUnion sample len {} != expected {}",
+                sample_f32.len(),
+                batch * in_c * h0 * w0
+            )));
+        }
+        if prompt_embeds_f32.len() != batch * text_tokens * cross {
+            return Err(SdxlError::Config(format!(
+                "ControlNetUnion prompt_embeds len {} != expected {}",
+                prompt_embeds_f32.len(),
+                batch * text_tokens * cross
+            )));
+        }
+        if add_emb_in_f32.len() != batch * add_in {
+            return Err(SdxlError::Config(format!(
+                "ControlNetUnion add_emb_in len {} != expected {}",
+                add_emb_in_f32.len(),
+                batch * add_in
+            )));
+        }
         if conditions.is_empty() {
-            return Err(strassen::Error::Config(
+            return Err(SdxlError::Config(
                 "ControlNetUnionModel::forward requires at least one ControlNetCondition".into(),
             ));
         }
 
         let mut modes = Vec::with_capacity(conditions.len());
+        let mut cond_shapes = Vec::with_capacity(conditions.len());
+        let mut cond_scales = Vec::with_capacity(conditions.len());
+        let mut scale_bits = Vec::with_capacity(conditions.len());
         for (i, cond) in conditions.iter().enumerate() {
-            cond.image.validate_live()?;
             if !cond.conditioning_scale.is_finite() {
-                return Err(strassen::Error::Config(format!(
+                return Err(SdxlError::Config(format!(
                     "ControlNetCondition[{i}] conditioning_scale must be finite, got {}",
                     cond.conditioning_scale
                 )));
             }
-            if cond.image.ndim() != 4 || cond.image.dim(1)? != self.config.conditioning_channels as usize {
-                return Err(strassen::Error::Config(format!(
-                    "ControlNetCondition[{i}] image shape {:?} must be [1|B, {}, H, W]",
-                    cond.image.shape(),
-                    self.config.conditioning_channels
+            if cond.batch != 1 && cond.batch != batch {
+                return Err(SdxlError::Config(format!(
+                    "ControlNetCondition[{i}] batch {} must be 1 or match sample batch {batch}",
+                    cond.batch
                 )));
             }
-            let cb = cond.image.dim(0)?;
-            if cb != 1 && cb != b {
-                return Err(strassen::Error::Config(format!(
-                    "ControlNetCondition[{i}] batch {cb} must be 1 or match sample batch {b}"
+            if cond.image_chw_f32.len() != cond.batch * cond_c * cond.height * cond.width {
+                return Err(SdxlError::Config(format!(
+                    "ControlNetCondition[{i}] image len {} != expected {}",
+                    cond.image_chw_f32.len(),
+                    cond.batch * cond_c * cond.height * cond.width
                 )));
             }
             modes.push(cond.mode);
+            cond_shapes.push((cond.height, cond.width));
+            cond_scales.push(cond.conditioning_scale);
+            scale_bits.push(cond.conditioning_scale.to_bits());
         }
-        let control_type = build_control_type_vector(&modes, self.config.num_control_type)
-            .map_err(|e| strassen::Error::Config(e.to_string()))?;
+        let control_type = build_control_type_vector(&modes, self.config.num_control_type)?;
 
-        let [c0, c1, c2] = [
-            self.config.block_out_channels[0] as usize,
-            self.config.block_out_channels[1] as usize,
-            self.config.block_out_channels[2] as usize,
-        ];
-        let (h1, w1) = ((h0 / 2).max(1), (w0 / 2).max(1));
-        let (h2, w2) = ((h1 / 2).max(1), (w1 / 2).max(1));
-        let dtype = sample.dtype();
-
-        // Allocate the 9 down-block + 1 mid-block output residual tensors in the caller's scope;
-        // every intermediate activation lives inside nested scopes and is reclaimed per block.
-        let down_shapes = [
-            [b, c0, h0, w0],
-            [b, c0, h0, w0],
-            [b, c0, h0, w0],
-            [b, c0, h1, w1],
-            [b, c1, h1, w1],
-            [b, c1, h1, w1],
-            [b, c1, h2, w2],
-            [b, c2, h2, w2],
-            [b, c2, h2, w2],
-        ];
-        let mut down_res = Vec::with_capacity(CONTROLNET_UNION_NUM_DOWN_RESIDUALS);
-        for sh in down_shapes {
-            down_res.push(ctx.alloc(sh, dtype)?.with_layout(Layout::Nchw));
-        }
-        let mut mid_res = ctx.alloc([b, c2, h2, w2], dtype)?.with_layout(Layout::Nchw);
-
-        let te = self.config.time_embed_dim as usize;
-        let ctrl_add_in = self.config.control_add_embed_in_dim();
-        let multi_prescale = !from_multi && conditions.len() > 1;
-        let max_spatial = (c0 * h0 * w0)
-            .max(c1 * h1 * w1)
-            .max(c2 * h2 * w2);
-
-        let pinned = &self.pinned;
-        let stages = &mut self.stages;
-
-        ctx.scope_mut(|s| {
-            // 1. Ping-pong spatial buffers (reclaimed when outer `ctx.scope_mut` exits).
-            let cur_a = s.alloc([b * max_spatial], dtype)?;
-            let cur_b = s.alloc([b * max_spatial], dtype)?;
-
-            // 2. Pinned prefix: timestep + add_embedding + control_add_embedding -> emb_silu,
-            //    plus conv_in + controlnet_cond_embedding + task_embedding + transformer_layes
-            //    multi-control spatial attention fusion -> cur_a + down_res[0].
-            let emb_silu = pinned.with_pinned(s, |p| {
-                let emb_silu = s.scoped_out([b, te], dtype, |s2, out| {
-                    let single_t = sdxl_sinusoidal_embedding_bf16(timestep, c0);
-                    let mut batch_t = Vec::with_capacity(single_t.len() * b);
-                    for _ in 0..b {
-                        batch_t.extend_from_slice(&single_t);
-                    }
-                    let t_host = Tensor::from_host_bf16(&batch_t, [b, c0])?;
-                    let mut t_sin = s2.alloc([b, c0], DType::Bf16)?;
-                    nn::copy_into(s2, &t_host, &mut t_sin)?;
-                    let t_sin_t = if dtype == DType::Bf16 {
-                        t_sin
-                    } else {
-                        t_sin.to_dtype(s2, dtype)?
-                    };
-
-                    let ctrl_bytes = encode_control_type_embedding_bf16(
-                        &control_type,
-                        self.config.addition_time_embed_dim,
-                        b,
-                    );
-                    let ctrl_host = Tensor::from_host_bf16(&ctrl_bytes, [b, ctrl_add_in])?;
-                    let mut ctrl_in = s2.alloc([b, ctrl_add_in], DType::Bf16)?;
-                    nn::copy_into(s2, &ctrl_host, &mut ctrl_in)?;
-                    let ctrl_in_t = if dtype == DType::Bf16 {
-                        ctrl_in
-                    } else {
-                        ctrl_in.to_dtype(s2, dtype)?
-                    };
-
-                    let mut emb = p.time_2.forward_with_prologue(
-                        s2,
-                        &p.time_1.forward(s2, &t_sin_t)?,
-                        LinearPrologue::Silu,
-                    )?;
-                    let a_emb = p.add_2.forward_with_prologue(
-                        s2,
-                        &p.add_1.forward(s2, add_emb_in)?,
-                        LinearPrologue::Silu,
-                    )?;
-                    let c_emb = p.control_add_2.forward_with_prologue(
-                        s2,
-                        &p.control_add_1.forward(s2, &ctrl_in_t)?,
-                        LinearPrologue::Silu,
-                    )?;
-                    nn::add_in_place(s2, &mut emb, &c_emb)?;
-                    nn::add_in_place(s2, &mut emb, &a_emb)?;
-                    let emb_s = nn::silu(s2, &emb)?;
-                    nn::copy_into(s2, &emb_s, out)
-                })?;
-
-                s.scope(|s2| {
-                    let mut sample_h = p.conv_in.forward(s2, sample)?;
-                    if sample_h.shape() != [b, c0, h0, w0] {
-                        return Err(strassen::Error::Config(format!(
-                            "ControlNetUnion conv_in output shape {:?} != expected [{b}, {c0}, {h0}, {w0}]",
-                            sample_h.shape()
-                        )));
-                    }
-
-                    let mut cond_feats = Vec::with_capacity(conditions.len());
-                    let mut token_inputs = Vec::with_capacity(conditions.len() + 1);
-
-                    for cond in conditions {
-                        let cond_encoded = s2
-                            .scoped_out([b, c0, h0, w0], dtype, |s3, o| {
-                                let cond_batch = if cond.image.dim(0)? == 1 && b > 1 {
-                                    let copies: Vec<&Tensor> = vec![&cond.image; b];
-                                    Tensor::cat(s3, &copies, 0)?.with_layout(Layout::Nchw)
-                                } else {
-                                    cond.image.clone().with_layout(Layout::Nchw)
-                                };
-                                let encoded = p.cond_embedding.forward(s3, &cond_batch)?;
-                                if encoded.shape() != [b, c0, h0, w0] {
-                                    return Err(strassen::Error::Config(format!(
-                                        "controlnet_cond_embedding output shape {:?} != latent conv_in shape [{b}, {c0}, {h0}, {w0}]",
-                                        encoded.shape()
-                                    )));
-                                }
-                                nn::copy_into(s3, &encoded, o)
-                            })?
-                            .with_layout(Layout::Nchw);
-
-                        let mut feat_seq = spatial_mean_nchw(s2, &cond_encoded)?;
-                        let task_vec = gather_task_embedding_batch(
-                            s2,
-                            &p.task_embedding,
-                            cond.mode.type_id(),
-                            b,
-                            dtype,
-                        )?;
-                        nn::add_in_place(s2, &mut feat_seq, &task_vec)?;
-
-                        let mut cond_scaled = cond_encoded;
-                        if multi_prescale {
-                            nn::scale_in_place(s2, &mut feat_seq, cond.conditioning_scale)?;
-                            nn::scale_in_place(s2, &mut cond_scaled, cond.conditioning_scale)?;
-                        }
-                        token_inputs.push(feat_seq.unsqueeze(1)?);
-                        cond_feats.push(cond_scaled);
-                    }
-
-                    let sample_mean = spatial_mean_nchw(s2, &sample_h)?;
-                    token_inputs.push(sample_mean.unsqueeze(1)?);
-
-                    let token_refs: Vec<&Tensor> = token_inputs.iter().collect();
-                    let mut x = Tensor::cat(s2, &token_refs, 1)?; // [B, K+1, C0]
-                    for layer in &p.transformer_layes {
-                        x = layer.forward(s2, &x)?;
-                    }
-
-                    for (idx, (mut cond_map, cond)) in
-                        cond_feats.into_iter().zip(conditions.iter()).enumerate()
-                    {
-                        s2.scope(|s3| {
-                            let tok = x.narrow(1, idx, 1)?.contiguous(s3)?.view([b, c0])?;
-                            let mut alpha = p.spatial_ch_projs.forward(s3, &tok)?;
-                            if multi_prescale {
-                                nn::scale_in_place(s3, &mut alpha, cond.conditioning_scale)?;
-                            }
-                            nn::broadcast_channel_add_in_place(s3, &mut cond_map, &alpha)?;
-                            nn::add_in_place(s3, &mut sample_h, &cond_map)
-                        })?;
-                    }
-
-                    let mut cur0 = view_flat_nchw(&cur_a, b, c0, h0, w0)?;
-                    nn::copy_into(s2, &sample_h, &mut cur0)?;
-
-                    let z0 = p.controlnet_down_blocks[0].forward(s2, &sample_h)?;
-                    nn::copy_into(s2, &z0, &mut down_res[0])
-                })?;
-                Ok(emb_silu)
-            })?;
-
-            // 3. Down blocks (stages 0..4) + Mid block (stage 5), projecting each skip
-            //    through its 1x1 zero-conv immediately inside the stage scope!
-            let io_dims: [(usize, usize, usize, usize, usize, usize); 6] = [
-                (c0, h0, w0, c0, h1, w1), // 0: Down0Conv
-                (c0, h1, w1, c1, h1, w1), // 1: Down1Stage0
-                (c1, h1, w1, c1, h2, w2), // 2: Down1Stage1
-                (c1, h2, w2, c2, h2, w2), // 3: Down2Stage0
-                (c2, h2, w2, c2, h2, w2), // 4: Down2Stage1
-                (c2, h2, w2, c2, h2, w2), // 5: MidBlock
+        let (h_att, d_att) = spatial_mean_head_dims(c0);
+        let key = CnPlanKey {
+            batch,
+            h0,
+            w0,
+            text_tokens,
+            cond_shapes: cond_shapes.clone(),
+            scale_bits,
+            guess_mode,
+            from_multi,
+            usable_vram_bytes: self.hw_budget.usable_vram_bytes,
+            vram_cap_bytes: self.hw_budget.vram_cap_bytes,
+        };
+        if !self.plan_cache.contains_key(&key) {
+            let mut in_descs: Vec<(String, TensorDesc)> = vec![
+                (
+                    "sample".into(),
+                    TensorDesc::new(vec![batch, in_c, h0, w0], self.dtype, Layout::Nchw),
+                ),
+                (
+                    "t_sin".into(),
+                    TensorDesc::contiguous(vec![batch, c0], self.dtype),
+                ),
+                (
+                    "add_emb_in".into(),
+                    TensorDesc::contiguous(vec![batch, add_in], self.dtype),
+                ),
+                (
+                    "ctrl_type_emb".into(),
+                    TensorDesc::contiguous(vec![batch, ctrl_add_in], self.dtype),
+                ),
+                (
+                    "prompt_embeds".into(),
+                    TensorDesc::contiguous(vec![batch, text_tokens, cross], self.dtype),
+                ),
+                (
+                    "zero_q".into(),
+                    TensorDesc::contiguous(vec![batch, 1, h_att, d_att], self.dtype),
+                ),
             ];
-
-            stages.for_each(s, None, |c, idx, stage| {
-                let (ci, hi, wi, co, ho, wo) = io_dims[idx];
-                let (src_flat, dst_flat) = if idx.is_multiple_of(2) {
-                    (&cur_a, &cur_b)
-                } else {
-                    (&cur_b, &cur_a)
-                };
-                let src = view_flat_nchw(src_flat, b, ci, hi, wi)?;
-                let mut dst = view_flat_nchw(dst_flat, b, co, ho, wo)?;
-
-                pinned.with_pinned(c, |p| {
-                    c.scope(|s2| {
-                        let out = match stage {
-                            ControlNetStage::Down0(blk) => {
-                                let h = blk.res0.forward(s2, &src, &emb_silu)?;
-                                let z1 = p.controlnet_down_blocks[1].forward(s2, &h)?;
-                                nn::copy_into(s2, &z1, &mut down_res[1])?;
-
-                                let h = blk.res1.forward(s2, &h, &emb_silu)?;
-                                let z2 = p.controlnet_down_blocks[2].forward(s2, &h)?;
-                                nn::copy_into(s2, &z2, &mut down_res[2])?;
-
-                                let d = blk.downsample.forward(s2, &h)?;
-                                let z3 = p.controlnet_down_blocks[3].forward(s2, &d)?;
-                                nn::copy_into(s2, &z3, &mut down_res[3])?;
-                                d
-                            }
-                            ControlNetStage::CrossDown(blk) => {
-                                let h = blk.resnet.forward(s2, &src, &emb_silu)?;
-                                let h = blk.attn.forward(s2, &h, &prompt_2d, text_tokens)?;
-                                let z_skip =
-                                    p.controlnet_down_blocks[blk.skip_out].forward(s2, &h)?;
-                                nn::copy_into(s2, &z_skip, &mut down_res[blk.skip_out])?;
-
-                                if let (Some(ds), Some(dskip)) =
-                                    (&blk.downsample, blk.down_skip_out)
-                                {
-                                    let d = ds.forward(s2, &h)?;
-                                    let z_ds = p.controlnet_down_blocks[dskip].forward(s2, &d)?;
-                                    nn::copy_into(s2, &z_ds, &mut down_res[dskip])?;
-                                    d
-                                } else {
-                                    h
-                                }
-                            }
-                            ControlNetStage::Mid(blk) => {
-                                let h = blk.res0.forward(s2, &src, &emb_silu)?;
-                                let h = blk.attn.forward(s2, &h, &prompt_2d, text_tokens)?;
-                                let h = blk.res1.forward(s2, &h, &emb_silu)?;
-                                let z_mid = p.controlnet_mid_block.forward(s2, &h)?;
-                                nn::copy_into(s2, &z_mid, &mut mid_res)?;
-                                h
-                            }
-                        };
-                        nn::copy_into(s2, &out, &mut dst)
-                    })
-                })
-            })
-        })?;
-
-        // 4. Residual scaling (exact Diffusers `ControlNetUnionModel.forward` step 6).
-        if guess_mode {
-            let total = CONTROLNET_UNION_NUM_DOWN_RESIDUALS + 1;
-            let base_scale = if from_multi || conditions.len() == 1 {
-                conditions[0].conditioning_scale
-            } else {
-                1.0
+            for (i, &(ch, cw)) in cond_shapes.iter().enumerate() {
+                in_descs.push((
+                    format!("cond_{i}"),
+                    TensorDesc::new(vec![batch, cond_c, ch, cw], self.dtype, Layout::Nchw),
+                ));
+            }
+            for i in 0..conditions.len() {
+                in_descs.push((
+                    format!("task_{i}"),
+                    TensorDesc::contiguous(vec![batch, c0], self.dtype),
+                ));
+            }
+            let in_refs: Vec<(&str, TensorDesc)> =
+                in_descs.iter().map(|(n, d)| (n.as_str(), d.clone())).collect();
+            let rec_resolver = ControlNetResolver {
+                inner: &self.resolver,
             };
-            for (i, res) in down_res.iter_mut().enumerate() {
-                let s_val = (10.0f64.powf(-1.0 + (i as f64) / ((total - 1) as f64)) as f32)
-                    * base_scale;
-                nn::scale_in_place(ctx, res, s_val)?;
+            let k_cond = conditions.len();
+            let graph = Net::record_multi(&in_refs, &rec_resolver, |net, xs| {
+                let conds = &xs[6..6 + k_cond];
+                let tasks = &xs[6 + k_cond..6 + 2 * k_cond];
+                controlnet_union_forward(
+                    net,
+                    xs[0],
+                    xs[1],
+                    xs[2],
+                    xs[3],
+                    xs[4],
+                    text_tokens,
+                    xs[5],
+                    conds,
+                    tasks,
+                    &cond_scales,
+                    guess_mode,
+                    from_multi,
+                    &self.config,
+                )
+            })?;
+            let ladder = compile_plan_for(&graph, &self.backend, &self.hw_budget)?;
+            if self.plan_cache.len() >= 8 {
+                self.plan_cache.clear();
             }
-            let mid_scale = base_scale; // 10^0 = 1.0
-            nn::scale_in_place(ctx, &mut mid_res, mid_scale)?;
-        } else if from_multi || conditions.len() == 1 {
-            let scale = conditions[0].conditioning_scale;
-            for res in &mut down_res {
-                nn::scale_in_place(ctx, res, scale)?;
-            }
-            nn::scale_in_place(ctx, &mut mid_res, scale)?;
+            self.plan_cache.insert(key.clone(), (graph, ladder));
         }
+
+        // Gather task_embedding rows on host + encode all inputs
+        let (task_table, _) = self.source.read_raw_f32("task_embedding")?;
+        let single_t = sdxl_sinusoidal_embedding_f32(timestep, c0);
+        let mut batch_t = Vec::with_capacity(c0 * batch);
+        for _ in 0..batch {
+            batch_t.extend_from_slice(&single_t);
+        }
+        let ctrl_emb_f32 = encode_control_type_embedding_f32(
+            &control_type,
+            self.config.addition_time_embed_dim,
+            batch,
+        );
+        let zero_q_f32 = vec![0.0_f32; batch * h_att * d_att];
+
+        let (graph, ladder) = self.plan_cache.get(&key).expect("cached ControlNet plan");
+        let mut in_map = BTreeMap::new();
+        in_map.insert(graph.inputs[0], encode_f32_slice(sample_f32, self.dtype));
+        in_map.insert(graph.inputs[1], encode_f32_slice(&batch_t, self.dtype));
+        in_map.insert(graph.inputs[2], encode_f32_slice(add_emb_in_f32, self.dtype));
+        in_map.insert(graph.inputs[3], encode_f32_slice(&ctrl_emb_f32, self.dtype));
+        in_map.insert(
+            graph.inputs[4],
+            encode_f32_slice(prompt_embeds_f32, self.dtype),
+        );
+        in_map.insert(graph.inputs[5], encode_f32_slice(&zero_q_f32, self.dtype));
+
+        let k_cond = conditions.len();
+        for (i, cond) in conditions.iter().enumerate() {
+            let batched_img = if cond.batch == 1 && batch > 1 {
+                let mut v = Vec::with_capacity(cond.image_chw_f32.len() * batch);
+                for _ in 0..batch {
+                    v.extend_from_slice(&cond.image_chw_f32);
+                }
+                v
+            } else {
+                cond.image_chw_f32.clone()
+            };
+            in_map.insert(
+                graph.inputs[6 + i],
+                encode_f32_slice(&batched_img, self.dtype),
+            );
+            let row_idx = cond.mode.type_id();
+            let row = &task_table[row_idx * c0..(row_idx + 1) * c0];
+            let mut task_batch = Vec::with_capacity(batch * c0);
+            for _ in 0..batch {
+                task_batch.extend_from_slice(row);
+            }
+            in_map.insert(
+                graph.inputs[6 + k_cond + i],
+                encode_f32_slice(&task_batch, self.dtype),
+            );
+        }
+
+        let (out, _) = run_plan_ladder(graph, ladder, &mut self.backend, &in_map)?;
+        let mut down_res = Vec::with_capacity(CONTROLNET_UNION_NUM_DOWN_RESIDUALS);
+        for i in 0..CONTROLNET_UNION_NUM_DOWN_RESIDUALS {
+            down_res.push(decode_f32_slice(&out.outputs[&graph.outputs[i]], self.dtype)?);
+        }
+        let mid_res = decode_f32_slice(
+            &out.outputs[&graph.outputs[CONTROLNET_UNION_NUM_DOWN_RESIDUALS]],
+            self.dtype,
+        )?;
 
         Ok(ControlNetResiduals {
             down_block_res_samples: down_res,
             mid_block_res_sample: mid_res,
+            batch,
+            h0,
+            w0,
         })
     }
 }
-
-fn view_flat_nchw(
-    buf: &Tensor,
-    b: usize,
-    c: usize,
-    h: usize,
-    w: usize,
-) -> strassen::Result<Tensor> {
-    Ok(buf
-        .narrow(0, 0, b * c * h * w)?
-        .view([b, c, h, w])?
-        .with_layout(Layout::Nchw))
-}
-
-// ============================================================================
-// Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
 
+    use strassen::{DitArchitecture, SmArch};
     use strassen::engine::Engine;
-    use strassen::{QuantLane, SmArch};
-    use strassen::DitArchitecture;
     use tensorfs::format::{Body, ClassRef, Component, Config, Dtype, Location, Tensor as TfTensor};
 
     use super::*;
-    use crate::{SdxlStepState, SdxlUnet, deterministic_f32_vec};
+    use crate::{SdxlUnet, deterministic_f32_vec};
 
     fn mini_controlnet_config() -> ControlNetUnionConfig {
         ControlNetUnionConfig {
             in_channels: 4,
             conditioning_channels: 3,
-            conditioning_embedding_out_channels: vec![4, 8], // 2x downsample: 8x8 -> 4x4
+            conditioning_embedding_out_channels: vec![4, 8],
             block_out_channels: [4, 8, 16],
             transformer_layers_per_block: [0, 1, 1],
             mid_block_transformer_layers: 1,
@@ -1988,7 +1689,6 @@ mod tests {
         assert_eq!(ControlNetUnionMode::Canny.type_id(), 3);
         assert_eq!(ControlNetUnionMode::Inpaint.type_id(), 7);
 
-        // Parse round-trip
         for mode in ControlNetUnionMode::ALL {
             assert_eq!(ControlNetUnionMode::parse(mode.name()).unwrap(), mode);
             assert!(mode.is_supported_by(CONTROLNET_UNION_NUM_TYPES));
@@ -1997,14 +1697,10 @@ mod tests {
         assert!(ControlNetUnionMode::Pose.is_supported_by(CONTROLNET_UNION_BASE_NUM_TYPES));
         assert!(ControlNetUnionMode::parse("unknown_mode").is_err());
 
-        // Single-control 8-hot vectors
         let pose = build_control_type_vector(&[ControlNetUnionMode::Pose], 8).unwrap();
         assert_eq!(pose, vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-
         let inpaint = build_control_type_vector(&[ControlNetUnionMode::Inpaint], 8).unwrap();
         assert_eq!(inpaint, vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
-
-        // Multi-control 8-hot combination (pose + depth + canny + inpaint)
         let multi = build_control_type_vector(
             &[
                 ControlNetUnionMode::Pose,
@@ -2017,22 +1713,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(multi, vec![1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
-
-        // Inpaint rejected on 6-mode base checkpoint
         assert!(build_control_type_vector(&[ControlNetUnionMode::Inpaint], 6).is_err());
 
-        // Sinusoidal control_type projection size: batch * num_types * addition_time_embed_dim * 2 bytes
         let encoded = encode_control_type_embedding_bf16(&multi, 256, 2);
         assert_eq!(encoded.len(), 2 * 8 * 256 * 2);
     }
 
     #[test]
     fn control_image_preprocessing_bicubic_and_inpaint_alpha_zeroing() {
-        // 2x2 solid RGB image resized bicubically to 4x4 stays constant in [0, 1].
-        let rgb = vec![
-            255u8, 128, 0, 255, 128, 0, //
-            255, 128, 0, 255, 128, 0,
-        ];
+        let rgb = vec![255u8, 128, 0, 255, 128, 0, 255, 128, 0, 255, 128, 0];
         let chw = preprocess_control_rgb_u8(&rgb, 2, 2, 4, 4).unwrap();
         assert_eq!(chw.len(), 3 * 4 * 4);
         for i in 0..16 {
@@ -2041,15 +1730,11 @@ mod tests {
             assert!(chw[32 + i].abs() < 1e-5);
         }
 
-        // Inpaint RGBA: left half opaque (alpha=255), right half transparent (alpha=0).
-        // Exact size copy: transparent pixels MUST have RGB zeroed and redraw_mask == 1.0.
         let rgba = vec![
-            200u8, 100, 50, 255, 200, 100, 50, 0, // row 0
-            200, 100, 50, 200, 200, 100, 50, 100, // row 1 (alpha 200/255 >= 0.5, 100/255 < 0.5)
+            200u8, 100, 50, 255, 200, 100, 50, 0, 200, 100, 50, 200, 200, 100, 50, 100,
         ];
         let (ctrl_rgb, redraw) = preprocess_control_inpaint_rgba_u8(&rgba, 2, 2, 2, 2).unwrap();
         assert_eq!(redraw, vec![0.0, 1.0, 0.0, 1.0]);
-        // Pixel 0 & 2 kept, pixel 1 & 3 zeroed across all 3 channels
         assert!((ctrl_rgb[0] - 200.0 / 255.0).abs() < 1e-5);
         assert_eq!(ctrl_rgb[1], 0.0);
         assert!((ctrl_rgb[2] - 200.0 / 255.0).abs() < 1e-5);
@@ -2061,8 +1746,9 @@ mod tests {
     #[test]
     fn promax_manifest_matches_xinsir_controlnet_union_sdxl_promax_exact_keys_and_shapes() {
         let cfg = ControlNetUnionConfig::promax_1_0();
-        let expected = ControlNetUnionModel::expected_tensors_for(&cfg);
+        let (expected, groups) = ControlNetUnionModel::derive_manifest(&cfg);
         assert_eq!(expected.len(), CONTROLNET_UNION_PROMAX_TENSOR_COUNT);
+        assert_eq!(groups.len(), 7);
 
         let mut map = BTreeMap::new();
         for t in &expected {
@@ -2074,7 +1760,6 @@ mod tests {
         }
         assert_eq!(map.len(), 863);
 
-        // Exact ProMax-specific key/shape checks matching `diffusion_pytorch_model_promax.safetensors`
         let required_shapes: &[(&str, &[u64])] = &[
             ("conv_in.weight", &[320, 4, 3, 3]),
             ("conv_in.bias", &[320]),
@@ -2117,14 +1802,9 @@ mod tests {
             ("controlnet_mid_block.bias", &[1280]),
         ];
         for &(key, shape) in required_shapes {
-            assert_eq!(
-                map.get(key).map(Vec::as_slice),
-                Some(shape),
-                "mismatch for key {key}"
-            );
+            assert_eq!(map.get(key).map(Vec::as_slice), Some(shape), "mismatch for key {key}");
         }
 
-        // Verify all 798 down_blocks + mid_block keys biject 100% with SDXL UNet's down_blocks + mid_block
         let unet_down_mid: BTreeMap<String, Vec<u64>> = crate::SdxlModel::base_1_0()
             .expected_tensors()
             .into_iter()
@@ -2139,7 +1819,6 @@ mod tests {
         assert_eq!(cn_down_mid.len(), 798);
         assert_eq!(cn_down_mid, unet_down_mid);
 
-        // Verify Component inference round-trips ProMax config
         let comp = Component {
             name: "model".into(),
             class: ClassRef::new("diffusers", "0.36.0", "ControlNetUnionModel"),
@@ -2165,33 +1844,21 @@ mod tests {
             ControlNetUnionConfig::from_component(&comp).unwrap(),
             ControlNetUnionConfig::promax_1_0()
         );
-
-        // Tiny config manifest dry-run also succeeds with unique keys
-        let tiny_manifest = ControlNetUnionModel::weight_manifest(&mini_controlnet_config());
-        assert_eq!(tiny_manifest.groups.len(), 7); // pinned_shared + 6 streamed stages
-        assert!(tiny_manifest.weights.len() > 80);
     }
 
     #[test]
     fn tiny_controlnet_union_forward_and_unet_residual_injection_invariants() {
         let cn_cfg = mini_controlnet_config();
         let unet_cfg = mini_unet_config();
-        let batch = 2usize; // CFG batch=2
+        let batch = 2usize;
         let (h0, w0) = (4usize, 4usize);
         let (img_h, img_w) = (8usize, 8usize);
         let text_tokens = 3usize;
         let timestep = 500.0;
 
         let engine = Engine::cpu(SmArch::Sm89);
-        let unet_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 101);
-        let mut unet = SdxlUnet::load(unet_cfg.clone(), &unet_loader).unwrap();
-
-        // Co-resident ControlNetUnionModel on the SAME Engine as SdxlUnet (verifies zero group-name collision!)
-        let cn_loader = WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 202);
-        let mut cn = ControlNetUnionModel::load(cn_cfg.clone(), &cn_loader).unwrap();
-
-        let mut ctx = StepCtx::with_engine(engine, 512 * 1024).unwrap();
-        let mut state = SdxlStepState::allocate(&ctx, &unet_cfg, batch, h0, w0, text_tokens).unwrap();
+        let mut unet = SdxlUnet::synthetic(unet_cfg.clone(), Arc::clone(&engine), 101).unwrap();
+        let mut cn = ControlNetUnionModel::synthetic(cn_cfg.clone(), Arc::clone(&engine), 202).unwrap();
 
         let prompt_f32 = deterministic_f32_vec(11, batch * text_tokens * 8, 0.15);
         let add_f32 = deterministic_f32_vec(12, batch * 20, 0.15);
@@ -2200,187 +1867,142 @@ mod tests {
         for _ in 0..batch {
             sample_batch.extend_from_slice(&sample_single);
         }
-        let cond_img_a = deterministic_f32_vec(14, 3 * img_h * img_w, 0.4)
+        let cond_img_a: Vec<f32> = deterministic_f32_vec(14, 3 * img_h * img_w, 0.4)
             .into_iter()
             .map(|v| (v + 0.5).clamp(0.0, 1.0))
-            .collect::<Vec<_>>();
-        let cond_img_b = deterministic_f32_vec(15, 3 * img_h * img_w, 0.4)
+            .collect();
+        let cond_img_b: Vec<f32> = deterministic_f32_vec(15, 3 * img_h * img_w, 0.4)
             .into_iter()
             .map(|v| (v + 0.5).clamp(0.0, 1.0))
-            .collect::<Vec<_>>();
+            .collect();
 
-        ctx.upload_f32_as_bf16_into(&mut state.prompt_embeds, &prompt_f32)
+        // 1. Baseline UNet vs `residuals = None` — bit-exact!
+        let out_fwd_f32 = unet
+            .forward(&sample_batch, batch, h0, w0, timestep, &prompt_f32, text_tokens, &add_f32)
             .unwrap();
-        ctx.upload_f32_as_bf16_into(&mut state.add_emb_in, &add_f32)
+        let out_none_f32 = unet
+            .forward_with_conditioning(
+                &sample_batch,
+                batch,
+                h0,
+                w0,
+                timestep,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
+                None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
-
-        // 1. Baseline `SdxlUnet::forward` vs `SdxlUnet::forward_with_controlnet(..., None)` — bit-exact!
-        ctx.begin_step();
-        let sample_t = ctx
-            .from_host_f32_as_bf16(&sample_batch, [batch, 4, h0, w0])
-            .unwrap()
-            .with_layout(Layout::Nchw);
-        let out_fwd = unet
-            .forward(&mut ctx, &mut state, None, &sample_t, timestep)
-            .unwrap();
-        let out_fwd_bytes = ctx.to_host_bytes(&out_fwd).unwrap();
-        let out_fwd_f32 = ctx.to_host_f32(&out_fwd).unwrap();
-
-        let out_none = unet
-            .forward_with_controlnet(&mut ctx, &mut state, None, &sample_t, timestep, None)
-            .unwrap();
-        let out_none_bytes = ctx.to_host_bytes(&out_none).unwrap();
-        assert_eq!(
-            out_fwd_bytes, out_none_bytes,
-            "forward_with_controlnet(None) must be bit-exact with SdxlUnet::forward"
-        );
+        assert_eq!(out_fwd_f32, out_none_f32);
 
         // 2. Zero-initialized zero-convs == `None` residuals bit-exact!
-        //    Uses its own Engine so zero-conv overrides stay isolated from `cn`.
-        {
-            let zero_engine = Engine::cpu(SmArch::Sm89);
-            let mut zero_unet = SdxlUnet::load(
-                unet_cfg.clone(),
-                &WeightLoader::synthetic_on(Arc::clone(&zero_engine), QuantLane::Bf16, 101),
-            )
-            .unwrap();
-            let mut zero_overrides = BTreeMap::new();
-            for w in &ControlNetUnionModel::weight_manifest(&cn_cfg).weights {
-                if w.key.starts_with("controlnet_down_blocks.")
-                    || w.key.starts_with("controlnet_mid_block.")
-                {
-                    zero_overrides.insert(w.key.clone(), vec![0u8; w.logical_bytes as usize]);
-                }
+        let mut zero_overrides = BTreeMap::new();
+        for w in ControlNetUnionModel::expected_tensors_for(&cn_cfg) {
+            if w.key.starts_with("controlnet_down_blocks.")
+                || w.key.starts_with("controlnet_mid_block.")
+            {
+                let numel: usize = w.shape.iter().map(|&d| d as usize).product();
+                zero_overrides.insert(w.key, vec![0u8; numel * 2]);
             }
-            assert_eq!(zero_overrides.len(), 20); // 10 zero-convs * (weight + bias)
-            let zero_cn_loader = WeightLoader::from_host_bytes_map_on_engine(
-                Arc::clone(&zero_engine),
-                zero_overrides,
-                202,
-            );
-            let mut zero_cn =
-                ControlNetUnionModel::load(cn_cfg.clone(), &zero_cn_loader).unwrap();
-
-            let mut z_ctx = StepCtx::with_engine(zero_engine, 512 * 1024).unwrap();
-            let mut z_state =
-                SdxlStepState::allocate(&z_ctx, &unet_cfg, batch, h0, w0, text_tokens).unwrap();
-            z_ctx
-                .upload_f32_as_bf16_into(&mut z_state.prompt_embeds, &prompt_f32)
-                .unwrap();
-            z_ctx
-                .upload_f32_as_bf16_into(&mut z_state.add_emb_in, &add_f32)
-                .unwrap();
-
-            z_ctx.begin_step();
-            let z_sample = z_ctx
-                .from_host_f32_as_bf16(&sample_batch, [batch, 4, h0, w0])
-                .unwrap()
-                .with_layout(Layout::Nchw);
-            let cond_zero = ControlNetCondition::from_chw_f32(
-                &z_ctx,
-                ControlNetUnionMode::Canny,
-                &cond_img_a,
-                img_h,
-                img_w,
-                1.0,
-            )
-            .unwrap();
-            let zero_res = zero_cn
-                .forward(
-                    &mut z_ctx,
-                    &z_sample,
-                    timestep,
-                    &z_state.prompt_embeds,
-                    &z_state.add_emb_in,
-                    &[cond_zero],
-                )
-                .unwrap();
-            assert_eq!(zero_res.down_block_res_samples.len(), 9);
-            for (i, r) in zero_res.down_block_res_samples.iter().enumerate() {
-                let vals = z_ctx.to_host_f32(r).unwrap();
-                assert!(
-                    vals.iter().all(|&v| v == 0.0),
-                    "zero-conv down_block_res_samples[{i}] must be all zeros"
-                );
-            }
-            assert!(z_ctx
-                .to_host_f32(&zero_res.mid_block_res_sample)
-                .unwrap()
-                .iter()
-                .all(|&v| v == 0.0));
-
-            let out_zero = zero_unet
-                .forward_with_controlnet(
-                    &mut z_ctx,
-                    &mut z_state,
-                    None,
-                    &z_sample,
-                    timestep,
-                    Some(&zero_res),
-                )
-                .unwrap();
-            let out_zero_f32 = z_ctx.to_host_f32(&out_zero).unwrap();
-            assert_eq!(
-                out_zero_f32, out_fwd_f32,
-                "zero-initialized zero-convs must match None residuals bit-exact"
-            );
         }
+        assert_eq!(zero_overrides.len(), 20);
+        let mut zero_cn = ControlNetUnionModel::from_host_bf16_overrides(
+            cn_cfg.clone(),
+            zero_overrides,
+            Arc::clone(&engine),
+            202,
+        )
+        .unwrap();
+        let cond_zero = ControlNetCondition::from_chw_f32(
+            ControlNetUnionMode::Canny,
+            &cond_img_a,
+            img_h,
+            img_w,
+            1.0,
+        );
+        let zero_res = zero_cn
+            .forward(
+                &sample_batch,
+                batch,
+                h0,
+                w0,
+                timestep,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
+                &[cond_zero],
+            )
+            .unwrap();
+        assert_eq!(zero_res.down_block_res_samples.len(), 9);
+        for r in &zero_res.down_block_res_samples {
+            assert!(r.iter().all(|&v| v == 0.0));
+        }
+        assert!(zero_res.mid_block_res_sample.iter().all(|&v| v == 0.0));
+        let out_zero = unet
+            .forward_with_conditioning(
+                &sample_batch,
+                batch,
+                h0,
+                w0,
+                timestep,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
+                Some(&zero_res),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(out_zero, out_fwd_f32);
 
         // 3. Non-zero residuals scale linearly with conditioning_scale and shift BOTH CFG batch rows!
         let mut run_scaled = |scale: f32| -> (Vec<f32>, Vec<f32>, Vec<f32>) {
-            ctx.begin_step();
-            let s_t = ctx
-                .from_host_f32_as_bf16(&sample_batch, [batch, 4, h0, w0])
-                .unwrap()
-                .with_layout(Layout::Nchw);
             let cond = ControlNetCondition::from_chw_f32(
-                &ctx,
                 ControlNetUnionMode::Depth,
                 &cond_img_a,
                 img_h,
                 img_w,
                 scale,
-            )
-            .unwrap();
-            let cursor_before_cn = ctx.scratch().cursor();
+            );
             let res = cn
                 .forward(
-                    &mut ctx,
-                    &s_t,
+                    &sample_batch,
+                    batch,
+                    h0,
+                    w0,
                     timestep,
-                    &state.prompt_embeds,
-                    &state.add_emb_in,
+                    &prompt_f32,
+                    text_tokens,
+                    &add_f32,
                     &[cond],
                 )
                 .unwrap();
-            let cursor_after_cn = ctx.scratch().cursor();
-            // Scratch reclamation check: cursor delta holds ONLY the 10 aligned residual outputs!
-            let expected_res_bytes: usize = res
-                .down_block_res_samples
-                .iter()
-                .chain(std::iter::once(&res.mid_block_res_sample))
-                .map(|t| strassen::ctx::align_up_256(t.byte_len()))
-                .sum();
-            assert_eq!(
-                cursor_after_cn - cursor_before_cn,
-                expected_res_bytes,
-                "ControlNetUnionModel::forward must reclaim all intermediate scratch per block"
-            );
-
-            let res0 = ctx.to_host_f32(&res.down_block_res_samples[0]).unwrap();
-            let res_mid = ctx.to_host_f32(&res.mid_block_res_sample).unwrap();
             let out = unet
-                .forward_with_controlnet(&mut ctx, &mut state, None, &s_t, timestep, Some(&res))
+                .forward_with_conditioning(
+                    &sample_batch,
+                    batch,
+                    h0,
+                    w0,
+                    timestep,
+                    &prompt_f32,
+                    text_tokens,
+                    &add_f32,
+                    Some(&res),
+                    None,
+                    None,
+                    None,
+                )
                 .unwrap();
-            let out_f32 = ctx.to_host_f32(&out).unwrap();
-            (res0, res_mid, out_f32)
+            (res.down_block_res_samples[0].clone(), res.mid_block_res_sample.clone(), out)
         };
-
         let (res0_half, mid_half, out_half) = run_scaled(0.5);
         let (res0_full, mid_full, out_full) = run_scaled(1.0);
         let (res0_double, _, out_double) = run_scaled(2.0);
 
-        // Verify exact linear scaling of ControlNet residuals with conditioning_scale
         for (&a, &b) in res0_half.iter().zip(res0_full.iter()) {
             assert!((b - 2.0 * a).abs() <= 0.02 * b.abs().max(1e-2));
         }
@@ -2391,268 +2013,116 @@ mod tests {
             assert!((b - 2.0 * a).abs() <= 0.02 * b.abs().max(1e-2));
         }
 
-        // Verify UNet output shifts proportionally across BOTH CFG batch rows (row 0 = uncond, row 1 = cond)
         let row_len = 4 * h0 * w0;
         for row in 0..batch {
             let base_row = &out_fwd_f32[row * row_len..(row + 1) * row_len];
             let half_row = &out_half[row * row_len..(row + 1) * row_len];
             let full_row = &out_full[row * row_len..(row + 1) * row_len];
             let double_row = &out_double[row * row_len..(row + 1) * row_len];
-
-            let diff_half: f32 = base_row
-                .iter()
-                .zip(half_row.iter())
-                .map(|(a, b)| (b - a).abs())
-                .sum();
-            let diff_full: f32 = base_row
-                .iter()
-                .zip(full_row.iter())
-                .map(|(a, b)| (b - a).abs())
-                .sum();
-            let diff_double: f32 = base_row
-                .iter()
-                .zip(double_row.iter())
-                .map(|(a, b)| (b - a).abs())
-                .sum();
-
-            assert!(
-                diff_half > 1e-3,
-                "CFG row {row} must shift with non-zero ControlNet residuals"
-            );
-            assert!(
-                diff_full > diff_half && diff_double > diff_full,
-                "CFG row {row} shift must grow monotonically with conditioning_scale: half={diff_half}, full={diff_full}, double={diff_double}"
-            );
+            let diff_half: f32 = base_row.iter().zip(half_row).map(|(a, b)| (b - a).abs()).sum();
+            let diff_full: f32 = base_row.iter().zip(full_row).map(|(a, b)| (b - a).abs()).sum();
+            let diff_double: f32 = base_row.iter().zip(double_row).map(|(a, b)| (b - a).abs()).sum();
+            assert!(diff_half > 1e-3);
+            assert!(diff_full > diff_half && diff_double > diff_full);
         }
 
-        // 4. Multi-control fusion (Pose + Inpaint simultaneously) produces finite residuals & shifts UNet!
-        ctx.begin_step();
-        let sample_t = ctx
-            .from_host_f32_as_bf16(&sample_batch, [batch, 4, h0, w0])
-            .unwrap()
-            .with_layout(Layout::Nchw);
-        let c1 = ControlNetCondition::from_chw_f32(
-            &ctx,
-            ControlNetUnionMode::Pose,
-            &cond_img_a,
-            img_h,
-            img_w,
-            0.7,
-        )
-        .unwrap();
-        let c2 = ControlNetCondition::from_chw_f32(
-            &ctx,
-            ControlNetUnionMode::Inpaint,
-            &cond_img_b,
-            img_h,
-            img_w,
-            0.9,
-        )
-        .unwrap();
+        // 4. Multi-control fusion (Pose + Inpaint simultaneously) + guess_mode
+        let c1 = ControlNetCondition::from_chw_f32(ControlNetUnionMode::Pose, &cond_img_a, img_h, img_w, 0.7);
+        let c2 = ControlNetCondition::from_chw_f32(ControlNetUnionMode::Inpaint, &cond_img_b, img_h, img_w, 0.9);
         let multi_res = cn
             .forward(
-                &mut ctx,
-                &sample_t,
+                &sample_batch,
+                batch,
+                h0,
+                w0,
                 timestep,
-                &state.prompt_embeds,
-                &state.add_emb_in,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
                 &[c1, c2],
             )
             .unwrap();
         let out_multi = unet
-            .forward_with_controlnet(
-                &mut ctx,
-                &mut state,
-                None,
-                &sample_t,
+            .forward_with_conditioning(
+                &sample_batch,
+                batch,
+                h0,
+                w0,
                 timestep,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
                 Some(&multi_res),
+                None,
+                None,
+                None,
             )
             .unwrap();
-        let out_multi_f32 = ctx.to_host_f32(&out_multi).unwrap();
-        assert!(out_multi_f32.iter().all(|v| v.is_finite()));
-        assert_ne!(out_multi_f32, out_fwd_f32);
-    }
+        assert!(out_multi.iter().all(|v| v.is_finite()));
+        assert_ne!(out_multi, out_fwd_f32);
 
-    #[test]
-    fn denoise_step_with_controlnet_guess_mode_and_sdpa_fallback_parity() {
-        let cn_cfg = mini_controlnet_config();
-        let unet_cfg = mini_unet_config();
-        let batch = 2usize;
-        let (h0, w0) = (4usize, 4usize);
-        let (img_h, img_w) = (8usize, 8usize);
-        let text_tokens = 3usize;
-
-        let engine = Engine::cpu(SmArch::Sm89);
-        let mut unet = SdxlUnet::load(
-            unet_cfg.clone(),
-            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 303),
-        )
-        .unwrap();
-        let mut cn = ControlNetUnionModel::load(
-            cn_cfg.clone(),
-            &WeightLoader::synthetic_on(Arc::clone(&engine), QuantLane::Bf16, 404),
-        )
-        .unwrap();
-
-        let mut ctx = StepCtx::with_engine(engine, 512 * 1024).unwrap();
-        let mut state_a =
-            SdxlStepState::allocate(&ctx, &unet_cfg, batch, h0, w0, text_tokens).unwrap();
-        let mut state_b =
-            SdxlStepState::allocate(&ctx, &unet_cfg, batch, h0, w0, text_tokens).unwrap();
-        let mut state_c =
-            SdxlStepState::allocate(&ctx, &unet_cfg, batch, h0, w0, text_tokens).unwrap();
-
-        let lat0 = deterministic_f32_vec(21, 4 * h0 * w0, 0.4);
-        let prompt = deterministic_f32_vec(22, batch * text_tokens * 8, 0.15);
-        let add = deterministic_f32_vec(23, batch * 20, 0.15);
-        for st in [&mut state_a, &mut state_b, &mut state_c] {
-            ctx.upload_f32_as_bf16_into(&mut st.latent_x, &lat0).unwrap();
-            ctx.upload_f32_as_bf16_into(&mut st.prompt_embeds, &prompt)
-                .unwrap();
-            ctx.upload_f32_as_bf16_into(&mut st.add_emb_in, &add).unwrap();
-        }
-
-        // 1. denoise_step vs denoise_step_with_controlnet(None) — bit-exact!
-        unet.denoise_step(&mut ctx, &mut state_a, None, 500.0, 3.0, 1.5, 7.0)
-            .unwrap();
-        assert_eq!(ctx.scratch().cursor(), 0);
-        ctx.begin_step();
-        unet.denoise_step_with_controlnet(&mut ctx, &mut state_b, None, 500.0, 3.0, 1.5, 7.0, None)
-            .unwrap();
-        assert_eq!(
-            ctx.to_host_bytes(&state_a.latent_x).unwrap(),
-            ctx.to_host_bytes(&state_b.latent_x).unwrap()
-        );
-
-        // 2. denoise_step_with_controlnet(Some(&residuals)) with guess_mode=true shifts latent cleanly
-        ctx.begin_step();
-        let scaled_lat: Vec<f32> = lat0
-            .iter()
-            .map(|&v| v * crate::scheduler::scale_model_input_factor(3.0))
-            .collect();
-        let mut sample_batch = Vec::with_capacity(scaled_lat.len() * batch);
-        for _ in 0..batch {
-            sample_batch.extend_from_slice(&scaled_lat);
-        }
-        let sample_t = ctx
-            .from_host_f32_as_bf16(&sample_batch, [batch, 4, h0, w0])
-            .unwrap()
-            .with_layout(Layout::Nchw);
-        let cond_img = deterministic_f32_vec(24, 3 * img_h * img_w, 0.4)
-            .into_iter()
-            .map(|v| (v + 0.5).clamp(0.0, 1.0))
-            .collect::<Vec<_>>();
-        let cond = ControlNetCondition::from_chw_f32(
-            &ctx,
-            ControlNetUnionMode::Sketch,
-            &cond_img,
-            img_h,
-            img_w,
-            1.0,
-        )
-        .unwrap();
-        let res = cn
+        let c_guess = ControlNetCondition::from_chw_f32(ControlNetUnionMode::Sketch, &cond_img_a, img_h, img_w, 1.0);
+        let guess_res = cn
             .forward_with_options(
-                &mut ctx,
-                &sample_t,
-                500.0,
-                &state_c.prompt_embeds,
-                &state_c.add_emb_in,
-                &[cond],
+                &sample_batch,
+                batch,
+                h0,
+                w0,
+                timestep,
+                &prompt_f32,
+                text_tokens,
+                &add_f32,
+                &[c_guess],
                 true,
                 false,
             )
             .unwrap();
-        unet.denoise_step_with_controlnet(
-            &mut ctx,
-            &mut state_c,
-            None,
-            500.0,
-            3.0,
-            1.5,
-            7.0,
-            Some(&res),
-        )
-        .unwrap();
-        let lat_a = ctx.to_host_f32(&state_a.latent_x).unwrap();
-        let lat_c = ctx.to_host_f32(&state_c.latent_x).unwrap();
-        assert!(lat_c.iter().all(|v| v.is_finite()));
-        assert_ne!(lat_a, lat_c);
-
-        // 3. sdpa_f32_fallback matches strassen::nn::Attention::forward exactly
-        ctx.begin_step();
-        let q = ctx
-            .from_host_f32_as_bf16(&deterministic_f32_vec(31, 3 * 2 * 2 * 4, 0.3), [3, 2, 2, 4])
-            .unwrap();
-        let k = ctx
-            .from_host_f32_as_bf16(&deterministic_f32_vec(32, 3 * 2 * 2 * 4, 0.3), [3, 2, 2, 4])
-            .unwrap();
-        let v = ctx
-            .from_host_f32_as_bf16(&deterministic_f32_vec(33, 3 * 2 * 2 * 4, 0.3), [3, 2, 2, 4])
-            .unwrap();
-        let attn = Attention::new(2, 4);
-        let ref_out = attn
-            .forward(
-                &ctx,
-                &q,
-                &k,
-                &v,
-                AttnSpec::new().with_ulysses(UlyssesMode::Disabled),
-            )
-            .unwrap();
-        let fb_out = sdpa_f32_fallback(&ctx, &q, &k, &v).unwrap();
-        let ref_v = ctx.to_host_f32(&ref_out).unwrap();
-        let fb_v = ctx.to_host_f32(&fb_out).unwrap();
-        for (&a, &b) in ref_v.iter().zip(fb_v.iter()) {
-            assert!((a - b).abs() < 1e-2, "sdpa fallback drift: {a} vs {b}");
-        }
+        assert!(guess_res.mid_block_res_sample.iter().all(|v| v.is_finite()));
     }
 
     #[test]
-    fn gpu_attention_spatial_mean_scratch_upload_and_config_edge_cases() {
-        let engine = Engine::cpu(SmArch::Sm89);
-        let ctx = StepCtx::with_engine(engine, 2 * 1024 * 1024).unwrap();
-        ctx.begin_step();
-
-        // 1. upload_f32_with_dtype allocates strictly in scratch (never persistent storage)
-        let uploaded = upload_f32_with_dtype(&ctx, &[1.0, -2.0, 0.5, 0.25], [2, 2], DType::Bf16).unwrap();
-        assert!(matches!(
-            uploaded.storage(),
-            strassen::tensor::StorageRef::Scratch { .. }
-        ));
-
-        // 2. Attention-based spatial_mean_nchw matches direct FP32 spatial mean (C=320 & tiny C=4)
+    fn spatial_mean_attention_parity_and_config_edge_cases() {
         assert_eq!(spatial_mean_head_dims(320), (2, 160));
-        for &(b, c, h, w) in &[(2usize, 320usize, 4usize, 4usize), (2, 4, 3, 5)] {
+        let mut backend = CudaExecBackend::new(Engine::cpu(SmArch::Sm89));
+        let budget = default_hw_budget(1);
+        let resolver = MemoryWeightResolver::new();
+        for &(b, c, h, w) in &[(2usize, 320usize, 4usize, 4usize), (2, 4, 3, 5), (1, 4, 1, 1)] {
             let vals = deterministic_f32_vec(71 ^ (c as u64), b * c * h * w, 1.5);
-            let x = upload_f32_with_dtype(&ctx, &vals, [b, c, h, w], DType::Bf16)
-                .unwrap()
-                .with_layout(Layout::Nchw);
-            let ref_mean = ctx.to_host_f32(&spatial_mean_nchw(&ctx, &x).unwrap()).unwrap();
-            let attn_mean = ctx
-                .to_host_f32(&spatial_mean_nchw_via_attention(&ctx, &x).unwrap())
-                .unwrap();
-            assert_eq!(ref_mean.len(), b * c);
-            assert_eq!(attn_mean.len(), b * c);
-            for (i, (&r, &a)) in ref_mean.iter().zip(attn_mean.iter()).enumerate() {
-                assert!(
-                    (r - a).abs() <= 0.02 * r.abs().max(0.1),
-                    "spatial_mean_nchw_via_attention mismatch at {i} for ({b},{c},{h},{w}): ref={r}, attn={a}"
-                );
+            let (h_att, d_att) = spatial_mean_head_dims(c);
+            let inputs = [
+                ("x", TensorDesc::new(vec![b, c, h, w], DType::Bf16, Layout::Nchw)),
+                ("zq", TensorDesc::contiguous(vec![b, 1, h_att, d_att], DType::Bf16)),
+            ];
+            let graph = Net::record(&inputs, &resolver, |net, xs| {
+                spatial_mean_nchw_net(net, xs[0], xs[1])
+            })
+            .unwrap();
+            let ladder = compile_plan_for(&graph, &backend, &budget).unwrap();
+            let mut in_map = BTreeMap::new();
+            in_map.insert(graph.inputs[0], encode_f32_slice(&vals, DType::Bf16));
+            in_map.insert(
+                graph.inputs[1],
+                encode_f32_slice(&vec![0.0_f32; b * h_att * d_att], DType::Bf16),
+            );
+            let (out, _) = run_plan_ladder(&graph, &ladder, &mut backend, &in_map).unwrap();
+            let got = decode_f32_slice(&out.outputs[&graph.outputs[0]], DType::Bf16).unwrap();
+            let hw = h * w;
+            for bi in 0..b {
+                for ci in 0..c {
+                    let base = (bi * c + ci) * hw;
+                    let expected =
+                        vals[base..base + hw].iter().map(|&v| f64::from(v)).sum::<f64>() as f32
+                            / (hw as f32);
+                    let actual = got[bi * c + ci];
+                    assert!(
+                        (expected - actual).abs() <= 0.02 * expected.abs().max(0.1),
+                        "spatial_mean ({b},{c},{h},{w}) [{bi},{ci}]: expected={expected}, got={actual}"
+                    );
+                }
             }
         }
 
-        // 3. H*W == 1 fast path produces independent scratch copy without aliasing input
-        let x1 = upload_f32_with_dtype(&ctx, &[1.0, 2.0, 3.0, 4.0], [1, 4, 1, 1], DType::Bf16)
-            .unwrap()
-            .with_layout(Layout::Nchw);
-        let mut m1 = spatial_mean_nchw(&ctx, &x1).unwrap();
-        assert_eq!(ctx.to_host_f32(&m1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-        nn::scale_in_place(&ctx, &mut m1, 2.0).unwrap();
-        assert_eq!(ctx.to_host_f32(&x1).unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
-
-        // 4. Stale v1 JSON `num_control_type: 6` is overridden by ProMax `task_embedding` [8, 320]
+        // Stale v1 JSON `num_control_type: 6` is overridden by ProMax `task_embedding` [8, 320]
         let promax_expected = ControlNetUnionModel::expected_tensors_for(&ControlNetUnionConfig::promax_1_0());
         let mut stale_cfg = Config::new();
         stale_cfg.insert("num_control_type".into(), serde_json::json!(6));
@@ -2680,7 +2150,6 @@ mod tests {
         assert_eq!(inferred.num_control_type, 8);
         assert_eq!(inferred.addition_time_embed_dim, 256);
 
-        // 5. Destination dimension overflow is refused cleanly via SdxlError::Config
         assert!(preprocess_control_rgb_u8(&[0u8; 3], 1, 1, usize::MAX, 2).is_err());
         assert!(preprocess_control_inpaint_rgba_u8(&[0u8; 4], 1, 1, usize::MAX, 2).is_err());
     }

@@ -299,7 +299,6 @@ pub fn euler_discrete_step_f32(
 }
 
 /// Classifier-free guidance blend: `uncond + guidance * (cond - uncond)`.
-#[cfg(test)]
 pub fn sdxl_cfg_blend(uncond: &[f32], cond: &[f32], guidance: f32, out: &mut [f32]) {
     assert_eq!(uncond.len(), cond.len());
     assert_eq!(uncond.len(), out.len());

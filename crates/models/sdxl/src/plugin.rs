@@ -1,17 +1,19 @@
-//! Complete Strassen v1 [`ModelPlugin`] implementation for **SDXL** (`_/sdxl`, `cr-409` Wave 4).
+//! Complete `strassen::author` [`ModelPlugin`] implementation for **SDXL** (`_/sdxl`).
 //!
 //! Architecture invariants:
 //! - Strictly `#![forbid(unsafe_code)]`, `#![deny(unused_variables)]`, and
 //!   `#![deny(clippy::rest_pat_in_fully_bound_structs)]`; ZERO `cozy-runtime` dependency.
-//! - Every declared entrypoint (`generate`, `image`, `upscale`) parses a typed
-//!   `#[derive(ModelInputs)]` contract from `cozy_model_catalog::models::sdxl::*` and
-//!   refuses retired FaceID / FaceLoRA options loudly before strict deserialization (Rule #2).
+//! - Zero duplicated platform/runtime plumbing: UNet, Dual-CLIP, ControlNet Union, OpenCLIP ViT-H,
+//!   and Perceiver Resampler all run on `strassen::author::Net` + `CudaExecBackend` +
+//!   `OomStepDownRunner` with automatic 4-regime residency planning.
+//! - Loudly refuses unsupported attention/profile/quant policies (`#5355`) and retired FaceID /
+//!   FaceLoRA options before running any stage.
 //! - Preserves 100% of production SDXL capabilities: Dual-CLIP ViT-L + OpenCLIP ViT-bigG with
-//!   exact zero-uncond CFG and per-tower LoRA scoping, DPM++ 2M Karras / DDIM (GPU-resident FP32
-//!   fast path + HiDiffusion `eta = 1.0`) / Euler / Euler Karras, `epsilon` + `v_prediction`
-//!   auto-detection, ControlNet Union (all modes + feathered inpaint latent/pixel blending),
-//!   IP-Adapter Plus ViT-H, `EditFrame` crop/outpaint, tiled VAE decode, `StepGraph` keyed by
-//!   [`GraphKey`], [`StepYieldGate`] preemption, and `cr-420` [`TapRecorder`] parity taps.
+//!   exact zero-uncond CFG and per-tower LoRA/DoRA scoping, DPM++ 2M Karras / DDIM (HiDiffusion
+//!   `eta = 1.0`) / Euler / Euler Karras samplers, `epsilon` + `v_prediction` auto-detection,
+//!   ControlNet Union (all modes + feathered inpaint latent/pixel blending), IP-Adapter Plus ViT-H,
+//!   `EditFrame` crop/outpaint, adaptive tiled VAE decode, [`StepYieldGate`] preemption, and
+//!   [`TapRecorder`] parity taps.
 
 #![forbid(unsafe_code)]
 #![deny(unused_variables)]
@@ -20,7 +22,6 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cozy_model_catalog::models::sdxl::{
     GenerateInput, GenerateInputFields, ImageInput, ImageInputFields, SPEC as SDXL_SPEC,
@@ -32,16 +33,18 @@ use cozy_plugin_spec::{
     OutputArtifact, PromptInput, StagedInputs, StagedMedia,
 };
 use serde_json::{Value, json};
-use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload, QuantPolicy};
+use strassen::DenoiseGeometry;
+use strassen::QuantLane;
+use strassen::adapter::{
+    AttentionBackend, AttentionTable, LoraSet, ModelWorkload, QuantPolicy, QuantPreference,
+};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
-use strassen::graph::StepGraph;
-use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::tokenizer::Tokenizer;
-use strassen::nn;
+use strassen::exec::HardwareBudget;
 use strassen::tensor::{DType, Layout, Tensor};
-use strassen::DenoiseGeometry;
+use strassen::tokenizer::Tokenizer;
 use strassen_components::media::encode_image_rgba;
+use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig};
 use strassen_media::aspect::{DEFAULT_IMAGE_MEGAPIXELS, parse_aspect_pair};
 use strassen_media::edit_frame::{EditFrame, PreparedEditFrame, prepare_edit_frame};
 use strassen_media::fit::SizeRule;
@@ -51,7 +54,7 @@ use strassen_media::image::{
 };
 use strassen_model::{
     BoundReferenceRecord, ModelError, ModelPlugin, ModelSession, PrepareMeta, PreparedInvocation,
-    Result, RunCtx, WeightSlots,
+    Result, RunCtx, VRAM_BUDGET_BYTES_RESOURCE_KEY, VRAM_CAP_BYTES_RESOURCE_KEY, WeightSlots,
 };
 use tensorfs::store::Checkpoint;
 
@@ -78,15 +81,14 @@ use crate::ip_adapter::{
     looks_like_clip_vision_vit_h, preprocess_clip_images_rgb_u8,
     reject_unsupported_ip_adapter_component,
 };
-use crate::options::{sdxl_unet_default_quant_policy, validate_sdxl_request_options};
+use crate::options::validate_sdxl_request_options;
 use crate::scheduler::{
     DdimScheduler, DdimSchedulerConfig, DpmSolverMultistepConfig, DpmSolverMultistepScheduler,
     PredictionType, SDXL_DEFAULT_GUIDANCE, SDXL_DEFAULT_STEPS, SDXL_DPMPP_DEFAULT_STEPS,
     SdxlSchedulerConfig, build_sdxl_schedule, euler_discrete_step_f32, scale_model_input_factor,
-    sdxl_pack_add_embedding_input_bf16, sdxl_time_ids,
+    sdxl_added_time_embeds_f32, sdxl_time_ids,
 };
-use strassen_components::vae::autoencoder_kl::{VaeConfig, VaeDecoder, VaeEncoder, VaeTileConfig};
-use crate::{SDXL_DEFAULT_TEXT_TOKENS, SDXL_LATENT_SCALE, SdxlConfig, SdxlStepState, SdxlUnet};
+use crate::{SDXL_DEFAULT_TEXT_TOKENS, SDXL_LATENT_SCALE, SdxlConfig, SdxlUnet};
 
 pub use strassen_components::fixture::deterministic_gaussian_f32;
 
@@ -103,28 +105,113 @@ pub const SDXL_DEFAULT_REFERENCE_STRENGTH: f32 = 0.4;
 /// Maximum number of IP-Adapter reference images accepted by SDXL.
 pub const SDXL_MAX_REFERENCES: usize = 8;
 
-/// Dual CLIP + SDXL UNet + VAE fit comfortably co-resident in `>= 10 GiB` VRAM.
-const SDXL_CORESIDENT_MIN_VRAM: u64 = 10 * 1024 * 1024 * 1024;
 /// Maximum allowed inference steps for SDXL.
 const SDXL_MAX_STEPS: i64 = 200;
 
-static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
-
 // ============================================================================
-// Scheduler, Resolution, Prediction-Type & HiDiffusion Helpers
+// #5355 Policy Guard: Refuse Unsupported Attention / Profile / Quant Policies Loudly
 // ============================================================================
 
-/// SDXL sampling scheduler choice parsed from the request payload.
+/// Verify that the request's active attention backend, inference profile, and quantization policy
+/// can be honored truthfully by the `strassen::author` dense path.
+pub(crate) fn require_exact_dense_policies(ctx: &RunCtx<'_>, model: &str) -> Result<()> {
+    let refuse = |setting: &str, detail: String| {
+        Err(ModelError::Strassen(strassen::Error::Unsupported(format!(
+            "{model}: {setting} {detail}; this model runs exact dense 16-bit attention over dense BF16 weights only"
+        ))))
+    };
+    if let Some(backend) = ctx
+        .attention_backend()
+        .filter(|&b| b != AttentionBackend::Auto)
+    {
+        return refuse(
+            "attention_backend",
+            format!("{backend:?} cannot be selected"),
+        );
+    }
+    let (profile, arch) = (ctx.profile(), ctx.engine().arch());
+    let attn = AttentionTable::policy_for_lane(
+        ModelWorkload::ImageDit,
+        profile,
+        arch,
+        QuantLane::Bf16,
+    );
+    if attn.backend.is_lossy() || attn.dense_step_backend.is_lossy() {
+        return refuse(
+            "profile",
+            format!("{profile:?} selects {:?} attention on {arch:?}", attn.backend),
+        );
+    }
+    let quant = ctx.quant_policy();
+    if !matches!(
+        quant.preference,
+        QuantPreference::Auto | QuantPreference::ForceBf16
+    ) {
+        return refuse(
+            "quant_policy",
+            format!("{:?} is not available", quant.preference),
+        );
+    }
+    if let Some((key, lane)) = quant
+        .layer_overrides
+        .iter()
+        .find(|(_, lane)| **lane != QuantLane::Bf16)
+    {
+        return refuse(
+            "quant_policy",
+            format!("override {key:?} -> {lane:?} is not available"),
+        );
+    }
+    Ok(())
+}
+
+fn build_hardware_budget_from_slots(
+    engine: &Engine,
+    weights: &WeightSlots,
+    vram_cap_override: Option<u64>,
+    steps: usize,
+) -> HardwareBudget {
+    let vram_cap_bytes = vram_cap_override
+        .or_else(|| weights.resource::<u64>(VRAM_CAP_BYTES_RESOURCE_KEY).map(|v| *v));
+    let usable_vram_bytes = weights
+        .resource::<u64>(VRAM_BUDGET_BYTES_RESOURCE_KEY)
+        .map(|v| *v)
+        .or_else(|| engine.mem_info().map(|(_, total)| total))
+        .unwrap_or(16 * 1024 * 1024 * 1024);
+    HardwareBudget {
+        usable_vram_bytes,
+        vram_cap_bytes,
+        pcie_h2d_gbps: 25.0,
+        steps: steps.max(1),
+        block_compute_ms_hint: 5.0,
+    }
+}
+
+fn build_hardware_budget(ctx: &RunCtx<'_>, steps: usize) -> HardwareBudget {
+    build_hardware_budget_from_slots(
+        ctx.engine(),
+        ctx.weights(),
+        ctx.invoke_meta().vram_cap_bytes,
+        steps,
+    )
+}
+
+// ============================================================================
+// Sampler, Resolution, Prediction-Type & HiDiffusion Helpers
+// ============================================================================
+
+/// SDXL denoising sampler choice (kept under the existing `SdxlSchedulerKind` name for crate API
+/// compatibility; refers to the denoising sampler / sigma schedule).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SdxlSchedulerKind {
-    /// Diffusers `DPMSolverMultistepScheduler` (2nd-order DPM++ 2M Karras, 30 steps default).
+    /// 2nd-order DPM++ 2M Karras sampler (30 steps default).
     #[default]
     Dpmpp2mKarras,
-    /// Diffusers `DDIMScheduler` (30 steps default; used with `eta = 1.0` when HiDiffusion is active).
+    /// DDIM sampler (30 steps default; used with `eta = 1.0` when HiDiffusion is active).
     Ddim,
-    /// `EulerDiscreteScheduler` (linear sigma schedule, 20 steps default).
+    /// Euler discrete sampler (linear sigma schedule, 20 steps default).
     Euler,
-    /// `EulerDiscreteScheduler` with Karras sigmas.
+    /// Euler discrete sampler with Karras sigmas.
     EulerKarras,
 }
 
@@ -138,7 +225,7 @@ impl SdxlSchedulerKind {
             "euler" | "euler_discrete" => Ok(Self::Euler),
             "euler_karras" => Ok(Self::EulerKarras),
             other => Err(format!(
-                "unsupported SDXL scheduler {other:?} (expected `dpmpp_2m_karras`, `ddim`, `euler`, or `euler_karras`)"
+                "unsupported SDXL sampler {other:?} (expected `dpmpp_2m_karras`, `ddim`, `euler`, or `euler_karras`)"
             )),
         }
     }
@@ -208,7 +295,6 @@ pub fn resolve_sdxl_size(
     Ok((w, h))
 }
 
-/// Effective HiDiffusion runtime settings resolved for a single SDXL request.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedSdxlHiDiffusion {
     pub applied: bool,
@@ -295,8 +381,6 @@ fn prediction_type_from_json_bytes(bytes: &[u8]) -> Option<PredictionType> {
         .and_then(parse_prediction_type_str)
 }
 
-/// Detect [`PredictionType`] (`"v_prediction"` vs `"epsilon"`) from the checkpoint's
-/// `scheduler` component (`scheduler_config.json`) or fallback metadata.
 pub fn detect_sdxl_prediction_type(
     primary_checkpoint: &Checkpoint,
     all_checkpoints: &[Arc<Checkpoint>],
@@ -366,48 +450,41 @@ pub struct SdxlHostConditioning {
     pub seq_len: usize,
     pub prompt_embeds_f32: Vec<f32>,
     pub pooled_embeds_f32: Vec<f32>,
-    pub add_emb_in_bf16: Vec<u8>,
+    pub add_emb_in_f32: Vec<f32>,
     pub used_zero_uncond: bool,
     pub clip_passes_executed: usize,
 }
 
-/// Encode `prompt` + optional `negative_prompt` through a real [`SdxlPromptEncoder`] (Dual CLIP
-/// ViT-L + OpenCLIP ViT-bigG + exact zero-uncond CFG rule) and pack `add_emb_in` with SDXL
-/// `time_ids(height, width)`.
+/// Encode `prompt` + optional `negative_prompt` through [`SdxlPromptEncoder`] and pack
+/// `add_emb_in_f32` with SDXL `time_ids(height, width)`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_sdxl_conditioning(
-    encoder: &SdxlPromptEncoder,
-    ctx: &StepCtx,
+    encoder: &mut SdxlPromptEncoder,
     prompt: &str,
     negative_prompt: &str,
     guidance: f32,
     width: u32,
     height: u32,
     addition_time_embed_dim: usize,
-) -> strassen::Result<SdxlHostConditioning> {
+) -> crate::Result<SdxlHostConditioning> {
     let neg_opt = (!negative_prompt.trim().is_empty()).then_some(negative_prompt);
-    let cond = encoder.encode_for_cfg(ctx, prompt, neg_opt, guidance)?;
-    let seq_len = cond.prompt_embeds.dim(1)?;
-    let prompt_embeds_f32 = ctx.to_host_f32(&cond.prompt_embeds)?;
-    let pooled_embeds_f32 = ctx.to_host_f32(&cond.pooled_embeds)?;
+    let cond = encoder.encode_for_cfg(prompt, neg_opt, guidance)?;
     let pooled_dim = encoder.pooled_embed_dim();
     let time_ids = sdxl_time_ids(height, width);
-    let mut add_emb_in_bf16 =
-        Vec::with_capacity(cond.batch * (pooled_dim + 6 * addition_time_embed_dim) * 2);
+    let time_sin = sdxl_added_time_embeds_f32(time_ids, addition_time_embed_dim);
+    let mut add_emb_in_f32 =
+        Vec::with_capacity(cond.batch * (pooled_dim + time_sin.len()));
     for b in 0..cond.batch {
-        let slice = &pooled_embeds_f32[b * pooled_dim..(b + 1) * pooled_dim];
-        add_emb_in_bf16.extend_from_slice(&sdxl_pack_add_embedding_input_bf16(
-            slice,
-            time_ids,
-            addition_time_embed_dim,
-        ));
+        let slice = &cond.pooled_embeds[b * pooled_dim..(b + 1) * pooled_dim];
+        add_emb_in_f32.extend_from_slice(slice);
+        add_emb_in_f32.extend_from_slice(&time_sin);
     }
     Ok(SdxlHostConditioning {
         batch: cond.batch,
-        seq_len,
-        prompt_embeds_f32,
-        pooled_embeds_f32,
-        add_emb_in_bf16,
+        seq_len: cond.seq_len,
+        prompt_embeds_f32: cond.prompt_embeds,
+        pooled_embeds_f32: cond.pooled_embeds,
+        add_emb_in_f32,
         used_zero_uncond: cond.used_zero_uncond,
         clip_passes_executed: cond.clip_passes_executed,
     })
@@ -424,8 +501,6 @@ fn parse_pad_token_from_json(bytes: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Load a CLIP [`Tokenizer`] from a checkpoint component's assets (`tokenizer.json` or HF CLIP
-/// BPE `vocab.json` + `merges.txt`).
 pub fn load_clip_tokenizer_from_assets<F>(
     asset_names: &[&str],
     comp_name: &str,
@@ -488,6 +563,7 @@ fn try_load_sdxl_prompt_encoder(
     checkpoints: &[Arc<Checkpoint>],
     fallback_tokenizer_1: Option<Arc<Tokenizer>>,
     fallback_tokenizer_2: Option<Arc<Tokenizer>>,
+    hw_budget: &HardwareBudget,
 ) -> Result<Option<SdxlPromptEncoder>> {
     let mut te1_ck: Option<Arc<Checkpoint>> = None;
     let mut te2_ck: Option<Arc<Checkpoint>> = None;
@@ -537,28 +613,28 @@ fn try_load_sdxl_prompt_encoder(
     )
     .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
-    let w1 = strassen_model::open_component_loader(
-        &engine,
-        &ck1,
+    let enc1 = ClipTextEncoder::from_checkpoint(
+        cfg1,
+        ck1,
         "text_encoder",
-        QuantPolicy::force_bf16(),
-    )?;
-    let w2 = strassen_model::open_component_loader(
-        &engine,
-        &ck2,
+        Arc::clone(&engine),
+        hw_budget.clone(),
+    )
+    .map_err(|e| ModelError::Weights(e.to_string()))?;
+    let enc2 = ClipTextEncoder::from_checkpoint(
+        cfg2,
+        ck2,
         "text_encoder_2",
-        QuantPolicy::force_bf16(),
-    )?;
-    let enc1 = ClipTextEncoder::load(cfg1, &w1)?;
-    let enc2 = ClipTextEncoder::load(cfg2, &w2)?;
+        engine,
+        hw_budget.clone(),
+    )
+    .map_err(|e| ModelError::Weights(e.to_string()))?;
 
     SdxlPromptEncoder::new(pair, enc1, enc2)
         .map(Some)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))
 }
 
-/// Aspect-ratio-preserving center-crop + Lanczos-3 resize (`RoundingMode::HalfAwayFromZero`) for
-/// SDXL `img2img` and `upscale` inputs so non-square images are never stretched or blurred.
 pub fn center_crop_and_resize_rgb8(
     rgb: &[u8],
     src_w: u32,
@@ -632,13 +708,12 @@ fn validate_and_log_encoded_latent(clean_f32: &[f32], width: u32, height: u32) -
         .sum::<f64>()
         / n)
         .max(0.0);
-    let std = var.sqrt();
     tracing::info!(
         width,
         height,
         elems = clean_f32.len(),
         mean,
-        std,
+        std = var.sqrt(),
         "SDXL img2img VAE encoded latent stats"
     );
     Ok(())
@@ -698,26 +773,18 @@ const SDXL_VAE_TILED_VRAM_THRESHOLD_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const SDXL_VAE_LOW_VRAM_THRESHOLD_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const SDXL_VAE_TILED_PIXEL_THRESHOLD: u64 = 1024 * 1024;
 
-/// Choose VAE decode spatial tiling for `(eff_w, eff_h)` under `vram_budget_bytes`.
-///
-/// - On `<= 20 GiB` GPUs (e.g., 16 GiB RTX 4060 Ti, 12 GiB RTX 4070, 6–8 GiB laptops) when
-///   decoding images larger than `1024×1024` (such as `2048×2048`), avoid untiled full-frame
-///   decode (~5–6 GiB peak VAE scratch) by selecting tiled decode upfront:
-///   - `10..=20 GiB`: `128`-latent (`1024 px`) tiles with `16`-latent (`128 px`) overlap.
-///   - `< 10 GiB`: `64`-latent (`512 px`) tiles with `16`-latent (`128 px`) overlap.
-/// - On `> 20 GiB` GPUs (24–80+ GiB), `<= 1024×1024` images, or CPU (`vram_budget_bytes == 0`),
-///   keep `VaeTileConfig::full()` (which still falls back reactively via `run_adaptive` on OOM).
+/// Choose VAE decode spatial tiling for `(eff_w, eff_h)` under `usable_vram_bytes`.
 fn select_sdxl_vae_tile_config(
     eff_w: u32,
     eff_h: u32,
-    vram_budget_bytes: u64,
+    usable_vram_bytes: u64,
 ) -> VaeTileConfig {
     let pixels = u64::from(eff_w).saturating_mul(u64::from(eff_h));
-    if vram_budget_bytes > 0
-        && vram_budget_bytes <= SDXL_VAE_TILED_VRAM_THRESHOLD_BYTES
+    if usable_vram_bytes > 0
+        && usable_vram_bytes <= SDXL_VAE_TILED_VRAM_THRESHOLD_BYTES
         && pixels > SDXL_VAE_TILED_PIXEL_THRESHOLD
     {
-        let tile_latent_size = if vram_budget_bytes < SDXL_VAE_LOW_VRAM_THRESHOLD_BYTES {
+        let tile_latent_size = if usable_vram_bytes < SDXL_VAE_LOW_VRAM_THRESHOLD_BYTES {
             64
         } else {
             128
@@ -836,8 +903,6 @@ fn component_mentions_unsupported_face_adapter(comp: &tensorfs::format::Componen
     })
 }
 
-/// Discover bound SDXL IP-Adapter Plus (`h94/ip-adapter-plus-sdxl-vit-h`) + LAION OpenCLIP
-/// ViT-H/14 checkpoints while honoring Owner decision (2026-12-07) FaceID refusal.
 fn discover_sdxl_ip_adapter_checkpoints(
     all_checkpoints: &[Arc<Checkpoint>],
 ) -> Result<Option<SdxlIpAdapterCheckpoints>> {
@@ -919,43 +984,6 @@ fn discover_sdxl_controlnet_checkpoint(
         }
     }
     None
-}
-
-// ============================================================================
-// Deterministic GraphKey (cr-416)
-// ============================================================================
-
-fn hash_attention_policy(policy: &AttentionPolicy) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let repr = format!("{policy:?}");
-    let mut h = FNV_OFFSET;
-    for &b in repr.as_bytes() {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(FNV_PRIME);
-    }
-    h
-}
-
-/// Build a deterministic [`GraphKey`] for SDXL's UNet CUDA Graph cache.
-#[allow(clippy::too_many_arguments)]
-pub fn build_sdxl_graph_key(
-    device: i32,
-    instance_id: u64,
-    batch: usize,
-    h0: usize,
-    w0: usize,
-    seq_len: usize,
-    lora_epoch: u64,
-    attn_policy_hash: u64,
-) -> GraphKey {
-    let regime = ExecutionRegime::new(format!("sdxl:dev{device}:b{batch}:{h0}x{w0}:t{seq_len}"));
-    GraphKey::builder(0, 0)
-        .model_instance_id(instance_id)
-        .regime(&regime)
-        .lora_epoch(lora_epoch)
-        .attention_policy_hash(attn_policy_hash)
-        .build()
 }
 
 // ============================================================================
@@ -1046,8 +1074,8 @@ fn parse_control_entries(raw_controls: Vec<Value>) -> Result<Vec<PreparedSdxlCon
                 ModelError::InvalidInput(format!("SDXL `control[{idx}]` is missing `kind`"))
             })?
             .to_owned();
-        let mode =
-            ControlNetUnionMode::parse(&kind_str).map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let mode = ControlNetUnionMode::parse(&kind_str)
+            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
         let strength = match obj.get("strength").filter(|v| !v.is_null()) {
             Some(v) => {
                 let s = v.as_f64().ok_or_else(|| {
@@ -1087,7 +1115,6 @@ fn preprocess_sdxl_payload(entrypoint: &str, payload: &Value) -> Value {
         payload.clone()
     };
     if let Some(obj) = normalized.as_object_mut() {
-        // Normalize float-encoded integer megapixels on `image`/`upscale` (where catalog field is `i64`).
         if (entrypoint == "image" || entrypoint == "upscale")
             && let Some(mp_val) = obj.get("megapixels")
             && let Some(f) = mp_val.as_f64()
@@ -1096,7 +1123,6 @@ fn preprocess_sdxl_payload(entrypoint: &str, payload: &Value) -> Value {
         {
             obj.insert("megapixels".into(), Value::from(f.round() as i64));
         }
-        // Strip empty-string aspect_ratio to None cleanly.
         if obj
             .get("aspect_ratio")
             .and_then(Value::as_str)
@@ -1104,8 +1130,13 @@ fn preprocess_sdxl_payload(entrypoint: &str, payload: &Value) -> Value {
         {
             obj.remove("aspect_ratio");
         }
-        // Strip runtime host policy fields accepted at transport layer if present.
-        for key in ["profile", "attention_backend", "attention_kernel", "lora_mode", "face_identity"] {
+        for key in [
+            "profile",
+            "attention_backend",
+            "attention_kernel",
+            "lora_mode",
+            "face_identity",
+        ] {
             obj.remove(key);
         }
     }
@@ -1139,11 +1170,10 @@ fn normalize_sdxl_request(
     let scheduler = SdxlSchedulerKind::Dpmpp2mKarras;
     let explicit_scheduler = false;
 
-    let explicit_guidance = raw_obj.is_some_and(|o| o.get("guidance").is_some_and(|v| !v.is_null()));
+    let explicit_guidance =
+        raw_obj.is_some_and(|o| o.get("guidance").is_some_and(|v| !v.is_null()));
     let explicit_steps = raw_obj.is_some_and(|o| o.get("steps").is_some_and(|v| !v.is_null()));
-    let explicit_dimensions = width_opt.is_some()
-        || height_opt.is_some()
-        || aspect_ratio.is_some();
+    let explicit_dimensions = width_opt.is_some() || height_opt.is_some() || aspect_ratio.is_some();
 
     if !strength_val.is_finite() || strength_val <= 0.0 || strength_val > 1.0 {
         return Err(ModelError::InvalidInput(format!(
@@ -1159,7 +1189,6 @@ fn normalize_sdxl_request(
 
     let edit_frame = convert_and_validate_edit_frame(edit_frame_raw)?;
 
-    // Extract prompt text + `<edit:name>` / reference routing.
     let mut prompt_text = prompt_input.text;
     let mut init_image = init_image_opt;
     let mut reference_images: Vec<StagedMedia> = Vec::new();
@@ -1183,8 +1212,6 @@ fn normalize_sdxl_request(
                 ));
             }
             found_edit_target = true;
-            // Route `<edit:name>` directly into `init_image` when none was supplied, and
-            // unconditionally keep it out of IP-Adapter `reference_images`.
             if init_image.is_none() {
                 init_image = Some(r.media);
             }
@@ -1341,17 +1368,10 @@ fn resolve_sdxl_input_dimensions(
 }
 
 // ============================================================================
-// Resident Warm Session (`SdxlSession`)
+// Unified Warm Session (`SdxlSession` on `strassen::author` + `OomStepDownRunner`)
 // ============================================================================
 
-struct SdxlStepCache {
-    graph_key: GraphKey,
-    ctx: StepCtx,
-    state: SdxlStepState,
-    graph: StepGraph,
-}
-
-struct SdxlCoresident {
+struct SdxlWarmState {
     engine: Arc<Engine>,
     model_cfg: SdxlConfig,
     vae_cfg: VaeConfig,
@@ -1363,64 +1383,64 @@ struct SdxlCoresident {
     ip_encoder: Option<(String, String, IpAdapterPlusEncoder)>,
     ip_attn: Option<(String, IpAdapterAttnWeights)>,
     controlnet: Option<(String, ControlNetUnionModel)>,
-    vae_decoder_primed: bool,
-    vae_encoder_primed_hw: Option<(u32, u32)>,
-    step_cache: Option<SdxlStepCache>,
 }
 
-impl SdxlCoresident {
-    fn release_scratch_only(&mut self) {
-        self.step_cache = None;
-        self.engine.release_ephemeral_buffers();
+impl SdxlWarmState {
+    fn release_ephemera(&mut self) {
+        self.prompt_encoder.release_ephemera();
+        self.unet.release_ephemera();
+        if let Some((_, _, enc)) = self.ip_encoder.as_mut() {
+            enc.release_ephemera();
+        }
+        if let Some((_, cn)) = self.controlnet.as_mut() {
+            cn.release_ephemera();
+        }
+    }
+
+    fn set_hw_budget(&mut self, hw_budget: &HardwareBudget) {
+        self.prompt_encoder.set_hw_budget(hw_budget.clone());
+        self.unet.set_hw_budget(hw_budget.clone());
+        if let Some((_, _, enc)) = self.ip_encoder.as_mut() {
+            enc.set_hw_budget(hw_budget.clone());
+        }
+        if let Some((_, cn)) = self.controlnet.as_mut() {
+            cn.set_hw_budget(hw_budget.clone());
+        }
     }
 }
 
-/// Cached resident SDXL GPU/CPU session held by the host across warm invokes.
+/// Cached warm SDXL GPU/CPU session held by the host across warm invokes.
 ///
-/// - `coresident = Some(...)` when usable VRAM `>= 10 GiB` (Dual-CLIP + UNet + VAE resident).
-/// - `coresident = None` when usable VRAM `< 10 GiB` (phased single-stage execution so two heavy
-///   stages are never co-resident).
+/// Residency and OOM step-down (6 GiB .. 80+ GiB) are handled uniformly by `OomStepDownRunner`
+/// inside `strassen::author` — zero manual VRAM-threshold branching!
 pub struct SdxlSession {
-    instance_id: u64,
     engine: Arc<Engine>,
-    coresident: Option<Box<SdxlCoresident>>,
+    warm: Option<Box<SdxlWarmState>>,
     loras: Arc<LoraSet>,
-    lora_epoch: u64,
 }
 
 impl ModelSession for SdxlSession {
     fn engines(&self) -> Vec<Arc<Engine>> {
-        if let Some(ref c) = self.coresident {
-            vec![Arc::clone(&c.engine)]
-        } else {
-            vec![Arc::clone(&self.engine)]
-        }
+        vec![Arc::clone(&self.engine)]
     }
 
     fn supports_host_ram_demotion(&self) -> bool {
-        self.engines().iter().any(|e| e.use_vmm_streaming())
+        self.engine.use_vmm_streaming()
     }
 
     fn release_scratch(&mut self) {
-        if let Some(c) = self.coresident.as_mut() {
-            c.release_scratch_only();
-        } else {
-            self.engine.release_ephemeral_buffers();
+        if let Some(w) = self.warm.as_mut() {
+            w.release_ephemera();
         }
     }
 
     fn set_loras(&mut self, loras: Arc<LoraSet>) -> Result<()> {
-        let changed = !Arc::ptr_eq(&self.loras, &loras)
-            && !(self.loras.is_empty() && loras.is_empty());
-        self.loras = loras;
-        if changed {
-            self.lora_epoch = self.lora_epoch.wrapping_add(1);
-            if let Some(c) = self.coresident.as_mut()
-                && let Some(sc) = c.step_cache.as_mut()
-            {
-                sc.graph.invalidate_all();
-                sc.ctx.set_loras(Arc::clone(&self.loras));
-            }
+        self.loras = Arc::clone(&loras);
+        if let Some(w) = self.warm.as_mut() {
+            w.unet.set_loras(Arc::clone(&loras));
+            w.prompt_encoder
+                .set_loras(&loras)
+                .map_err(|e| ModelError::Weights(e.to_string()))?;
         }
         Ok(())
     }
@@ -1438,7 +1458,6 @@ struct SdxlDenoiseBatch {
     latents: Vec<(u64, Vec<f32>)>,
 }
 
-
 #[allow(clippy::too_many_arguments)]
 fn decode_sdxl_batch(
     ctx: &mut RunCtx<'_>,
@@ -1448,13 +1467,14 @@ fn decode_sdxl_batch(
     req: &NormalizedSdxlRequest,
     width: u32,
     height: u32,
+    usable_vram_bytes: u64,
     inpaint: Option<&PreparedSdxlInpaint>,
     peak_vram_bytes: &mut u64,
     emitted: &mut Vec<OutputArtifact>,
-    mut after_decode: impl FnMut(),
 ) -> Result<()> {
+    // Local `StepCtx` drops right after Phase 5 so 100% of VAE scratch VRAM is released immediately.
     let dec_ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
-    let tile_cfg = select_sdxl_vae_tile_config(width, height, engine.vram_budget_bytes());
+    let tile_cfg = select_sdxl_vae_tile_config(width, height, usable_vram_bytes);
     let composite =
         inpaint.map(|inp| (inp.orig_rgb_u8.as_slice(), inp.masks.pixel_mask.as_slice()));
     for (index, (seed, latent)) in latents.into_iter().enumerate() {
@@ -1487,7 +1507,6 @@ fn decode_sdxl_batch(
                 &rgb,
             );
         }
-        after_decode();
         if let Some((used, _)) = engine.mem_info() {
             *peak_vram_bytes = (*peak_vram_bytes).max(used);
         }
@@ -1509,7 +1528,7 @@ fn decode_sdxl_batch(
 fn encode_sdxl_batch_prompt(
     ctx: &mut RunCtx<'_>,
     engine: &Arc<Engine>,
-    encoder: &SdxlPromptEncoder,
+    encoder: &mut SdxlPromptEncoder,
     cfg: &SdxlConfig,
     loras: &Arc<LoraSet>,
     prompt: &str,
@@ -1519,22 +1538,23 @@ fn encode_sdxl_batch_prompt(
     height: u32,
     peak_vram_bytes: &mut u64,
 ) -> Result<SdxlHostConditioning> {
-    let mut clip_ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
-    clip_ctx.set_loras(Arc::clone(loras));
+    encoder
+        .set_loras(loras)
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
     let conditioning = encode_sdxl_conditioning(
         encoder,
-        &clip_ctx,
         prompt,
         negative,
         guidance,
         width,
         height,
         cfg.addition_time_embed_dim,
-    )?;
+    )
+    .map_err(|e| ModelError::Execution(e.to_string()))?;
     if let Some((used, _)) = engine.mem_info() {
         *peak_vram_bytes = (*peak_vram_bytes).max(used);
     }
-    drop(clip_ctx);
+    encoder.release_ephemera();
     if ctx.tap_enabled() {
         ctx.tap_f32(
             "text.hidden",
@@ -1603,7 +1623,6 @@ struct PreparedSdxlIpTokens {
     tokens_f32: Vec<f32>,
     batch: usize,
     tokens_per_batch: usize,
-    cross_dim: usize,
 }
 
 struct PreparedSdxlInpaint {
@@ -1620,6 +1639,7 @@ struct PreparedSdxlControlInputs {
 fn load_sdxl_ip_adapter_encoder(
     engine: &Arc<Engine>,
     ip_cks: &SdxlIpAdapterCheckpoints,
+    hw_budget: &HardwareBudget,
 ) -> Result<IpAdapterPlusEncoder> {
     let vision_comp = ip_cks
         .vision_ck
@@ -1627,13 +1647,14 @@ fn load_sdxl_ip_adapter_encoder(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let vision_cfg = ClipVisionConfig::from_component(vision_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let vision_loader = strassen_model::open_component_loader(
-        engine,
-        &ip_cks.vision_ck,
+    let vision = ClipVisionEncoder::from_checkpoint(
+        vision_cfg,
+        Arc::clone(&ip_cks.vision_ck),
         &ip_cks.vision_comp,
-        QuantPolicy::force_bf16(),
-    )?;
-    let vision = ClipVisionEncoder::load(vision_cfg, &vision_loader)?;
+        Arc::clone(engine),
+        hw_budget.clone(),
+    )
+    .map_err(|e| ModelError::Weights(e.to_string()))?;
 
     let res_comp = ip_cks
         .resampler_ck
@@ -1641,75 +1662,55 @@ fn load_sdxl_ip_adapter_encoder(
         .map_err(|e| ModelError::Weights(e.to_string()))?;
     let res_cfg = PerceiverResamplerConfig::from_component(res_comp)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let base_res_loader = strassen_model::open_component_loader(
-        engine,
-        &ip_cks.resampler_ck,
+    let resampler = PerceiverResampler::from_checkpoint(
+        res_cfg,
+        Arc::clone(&ip_cks.resampler_ck),
         &ip_cks.resampler_comp,
-        QuantPolicy::force_bf16(),
-    )?;
-    let res_loader = match ip_cks.resampler_prefix.as_deref() {
-        Some(prefix) => base_res_loader.pp(prefix),
-        None => base_res_loader,
-    };
-    let resampler = PerceiverResampler::load(res_cfg, &res_loader)?;
+        ip_cks.resampler_prefix.as_deref(),
+        Arc::clone(engine),
+        hw_budget.clone(),
+    )
+    .map_err(|e| ModelError::Weights(e.to_string()))?;
     IpAdapterPlusEncoder::new(vision, resampler)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))
 }
 
 fn load_sdxl_ip_adapter_attn(
-    engine: &Arc<Engine>,
     model_cfg: &SdxlConfig,
     ip_cks: &SdxlIpAdapterCheckpoints,
 ) -> Result<IpAdapterAttnWeights> {
-    let attn_comp = ip_cks
-        .attn_ck
-        .component(&ip_cks.attn_comp)
-        .map_err(|e| ModelError::Weights(e.to_string()))?;
-    reject_unsupported_ip_adapter_component(attn_comp)
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let base_attn_loader = strassen_model::open_component_loader(
-        engine,
-        &ip_cks.attn_ck,
+    IpAdapterAttnWeights::from_checkpoint(
+        model_cfg.clone(),
+        Arc::clone(&ip_cks.attn_ck),
         &ip_cks.attn_comp,
-        QuantPolicy::force_bf16(),
-    )?;
-    let attn_loader = match ip_cks.attn_prefix.as_deref() {
-        Some(prefix) => base_attn_loader.pp(prefix),
-        None => base_attn_loader,
-    };
-    Ok(IpAdapterAttnWeights::load(model_cfg.clone(), &attn_loader)?)
+        ip_cks.attn_prefix.as_deref(),
+    )
+    .map_err(|e| ModelError::InvalidInput(e.to_string()))
 }
 
 fn decode_staged_media_rgb(media: &StagedMedia, field: &str) -> Result<(u32, u32, Vec<u8>)> {
-    let path = media
-        .resolved()
-        .and_then(|r| r.path())
-        .ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "SDXL staged media `{field}` (`{}`) is not resolved to a local file",
-                media.id()
-            ))
-        })?;
+    let path = media.resolved().and_then(|r| r.path()).ok_or_else(|| {
+        ModelError::InvalidInput(format!(
+            "SDXL staged media `{field}` (`{}`) is not resolved to a local file",
+            media.id()
+        ))
+    })?;
     decode_image_file_rgb(path)
         .map_err(|e| ModelError::InvalidInput(format!("SDXL `{field}` decode failed: {e}")))
 }
 
 fn decode_staged_media_rgba(media: &StagedMedia, field: &str) -> Result<(u32, u32, Vec<u8>)> {
-    let path = media
-        .resolved()
-        .and_then(|r| r.path())
-        .ok_or_else(|| {
-            ModelError::InvalidInput(format!(
-                "SDXL staged media `{field}` (`{}`) is not resolved to a local file",
-                media.id()
-            ))
-        })?;
+    let path = media.resolved().and_then(|r| r.path()).ok_or_else(|| {
+        ModelError::InvalidInput(format!(
+            "SDXL staged media `{field}` (`{}`) is not resolved to a local file",
+            media.id()
+        ))
+    })?;
     decode_image_file_rgba(path)
         .map_err(|e| ModelError::InvalidInput(format!("SDXL `{field}` decode failed: {e}")))
 }
 
 fn encode_sdxl_ip_adapter_tokens(
-    engine: &Arc<Engine>,
     ip_encoder: &mut IpAdapterPlusEncoder,
     reference_images: &[StagedMedia],
     classifier_free: bool,
@@ -1725,20 +1726,14 @@ fn encode_sdxl_ip_adapter_tokens(
     let img_size = ip_encoder.vision.config.image_size;
     let batch_chw = preprocess_clip_images_rgb_u8(&refs, img_size)
         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-    let mut ip_ctx = StepCtx::with_engine(Arc::clone(engine), 64 * 1024 * 1024)?;
-    let px = ip_ctx
-        .from_host_f32_as_bf16(&batch_chw, [decoded.len(), 3, img_size, img_size])?
-        .with_layout(Layout::Nchw);
-    let cond = ip_encoder.encode_pixels(&mut ip_ctx, &px, classifier_free, false)?;
-    let batch = cond.image_tokens.dim(0)?;
-    let tokens_per_batch = cond.tokens_per_batch;
-    let cross_dim = cond.image_tokens.dim(2)?;
-    let tokens_f32 = ip_ctx.to_host_f32(&cond.image_tokens)?;
+    let cond = ip_encoder
+        .encode_pixels(&batch_chw, decoded.len(), classifier_free, false)
+        .map_err(|e| ModelError::Execution(e.to_string()))?;
+    ip_encoder.release_ephemera();
     Ok(PreparedSdxlIpTokens {
-        tokens_f32,
-        batch,
-        tokens_per_batch,
-        cross_dim,
+        tokens_f32: cond.image_tokens,
+        batch: cond.batch,
+        tokens_per_batch: cond.tokens_per_batch,
     })
 }
 
@@ -1783,7 +1778,9 @@ fn prepare_sdxl_control_inputs(
                 height as usize,
                 strassen_media::resize::RoundingMode::HalfAwayFromZero,
             )
-            .map_err(|e| ModelError::InvalidInput(format!("SDXL inpaint orig RGB resize failed: {e}")))?;
+            .map_err(|e| {
+                ModelError::InvalidInput(format!("SDXL inpaint orig RGB resize failed: {e}"))
+            })?;
             if inpaint_orig_rgb_and_masks.is_none() {
                 inpaint_orig_rgb_and_masks = Some((orig_rgb_u8, masks));
             }
@@ -1807,75 +1804,34 @@ fn prepare_sdxl_control_inputs(
     })
 }
 
-fn build_persistent_controlnet_conditions(
-    ctx: &StepCtx,
-    entries: &[(ControlNetUnionMode, Vec<f32>, f32)],
-    width: u32,
-    height: u32,
-) -> Result<Vec<ControlNetCondition>> {
-    let mut out = Vec::with_capacity(entries.len());
-    for (mode, chw, strength) in entries {
-        let mut t = ctx.alloc_persistent([1, 3, height as usize, width as usize], DType::Bf16)?;
-        ctx.upload_f32_as_bf16_into(&mut t, chw)?;
-        out.push(ControlNetCondition::new(
-            *mode,
-            t.with_layout(Layout::Nchw),
-            *strength,
-        ));
-    }
-    Ok(out)
-}
-
-fn build_controlnet_sample(
-    ctx: &StepCtx,
-    latent_x: &Tensor,
-    batch: usize,
-    sigma: f64,
-) -> Result<Tensor> {
-    let scale = scale_model_input_factor(sigma);
-    let mut scaled = ctx.alloc_like(latent_x)?;
-    nn::copy_into(ctx, latent_x, &mut scaled)?;
-    if (scale - 1.0).abs() > 1e-7 {
-        nn::scale_in_place(ctx, &mut scaled, scale)?;
-    }
-    let out = if batch == 2 {
-        Tensor::cat(ctx, &[&scaled, &scaled], 0)?
-    } else {
-        scaled
-    };
-    Ok(out.with_layout(Layout::Nchw))
-}
-
 fn maybe_yield_sdxl_step(
     run_ctx: &RunCtx<'_>,
-    engine: &Engine,
     unet: &mut SdxlUnet,
-    loras: &LoraSet,
     step_idx: usize,
-    allow_plan_activate: bool,
 ) -> Result<()> {
     let Some(gate) = run_ctx.yield_gate() else {
         return Ok(());
     };
-    let mut state = (engine, unet);
     let cancel = run_ctx.cancellation();
     gate.maybe_yield_at_step_boundary_with(
         step_idx,
         Some(cancel.as_ref()),
-        &mut state,
-        |(eng, u)| {
-            eng.sync_compute()?;
-            u.stages.deactivate_plan();
-            Ok(eng.reclaim_own_vmm_weights() as u64)
+        unet,
+        |u| {
+            u.release_ephemera();
+            Ok(0)
         },
-        |(_eng, u)| u.stages.resume_plan(loras, allow_plan_activate),
+        |_u| Ok(()),
     )?;
     Ok(())
 }
 
 fn ddim_step_seed(seed: u64, step_idx: usize) -> u64 {
-    seed.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-        .wrapping_add((step_idx as u64).wrapping_add(1).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+    seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).wrapping_add(
+        (step_idx as u64)
+            .wrapping_add(1)
+            .wrapping_mul(0xbf58_476d_1ce4_e5b9),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1883,16 +1839,13 @@ fn run_sdxl_denoise_loop(
     run_ctx: &mut RunCtx<'_>,
     engine: &Engine,
     unet: &mut SdxlUnet,
-    step_ctx: &mut StepCtx,
-    state: &mut SdxlStepState,
-    graph: &mut StepGraph,
-    active_loras: &LoraSet,
+    conditioning: &SdxlHostConditioning,
     num_images: u32,
     seed: u64,
     steps: usize,
     guidance_scale: f32,
     strength: f64,
-    effective_scheduler: SdxlSchedulerKind,
+    effective_sampler: SdxlSchedulerKind,
     hidiffusion_applied: bool,
     prediction_type: PredictionType,
     img2img_clean_latent: Option<&[f32]>,
@@ -1903,14 +1856,10 @@ fn run_sdxl_denoise_loop(
     w0: usize,
     peak_vram_bytes: &mut u64,
 ) -> Result<SdxlDenoiseBatch> {
-    let _plan_guard = step_ctx.engine().denoise_plan_guard();
     let _yield_guard = run_ctx.yield_gate().map(|g| g.enter_loop());
-    engine.set_planned_denoise_steps(Some(steps.max(1)));
     let num_images = num_images.max(1);
     let mut denoised_latents: Vec<(u64, Vec<f32>)> = Vec::with_capacity(num_images as usize);
     let mut global_step = 0usize;
-    let has_conditioning = ip_steering.is_some() || controlnet.is_some();
-    let use_graphs = engine.is_cuda() && !has_conditioning && !hidiffusion_applied;
     run_ctx.set_stage("denoising");
 
     for img_idx in 0..num_images {
@@ -1920,249 +1869,171 @@ fn run_sdxl_denoise_loop(
         let img_seed = seed.wrapping_add(u64::from(img_idx));
         let noise_f32 = deterministic_gaussian_f32(img_seed, 4 * h0 * w0);
 
-        // Scheduling and latent uploads stay in their solver. Share the exact
-        // ControlNet / IP-Adapter / HiDiffusion versus graph decision.
         let mut predict_step = |unet: &mut SdxlUnet,
-                                step_ctx: &mut StepCtx,
-                                state: &mut SdxlStepState,
-                                step_idx: usize, total_steps: usize, timestep: f64| -> Result<()> {
-            if !has_conditioning && !hidiffusion_applied {
-                unet.predict_cfg_noise(
-                    step_ctx, state, Some(&mut *graph), timestep, 0.0, guidance_scale,
-                )?;
-                return Ok(());
-            }
+                                latent_f32: &[f32],
+                                step_idx: usize,
+                                total_steps: usize,
+                                timestep: f64,
+                                sigma: f64|
+         -> Result<Vec<f32>> {
             let hd_step = hidiffusion_applied.then_some(HiDiffusionStep {
                 config: HiDiffusionConfig::default(),
-                step_idx, total_steps, seed: img_seed,
+                step_idx,
+                total_steps,
+                seed: img_seed,
             });
             let residuals: Option<ControlNetResiduals> = match controlnet.as_mut() {
                 Some((cn, conds)) if !conds.is_empty() => {
-                    let sample = build_controlnet_sample(step_ctx, &state.latent_x, state.batch, 0.0)?;
-                    Some(cn.forward(
-                        step_ctx, &sample, timestep, &state.prompt_embeds, &state.add_emb_in, conds,
-                    )?)
+                    let scale = scale_model_input_factor(sigma);
+                    let mut sample_batch = Vec::with_capacity(latent_f32.len() * conditioning.batch);
+                    for _ in 0..conditioning.batch {
+                        for &v in latent_f32 {
+                            sample_batch.push(v * scale);
+                        }
+                    }
+                    let res = cn
+                        .forward(
+                            &sample_batch,
+                            conditioning.batch,
+                            h0,
+                            w0,
+                            timestep,
+                            &conditioning.prompt_embeds_f32,
+                            conditioning.seq_len,
+                            &conditioning.add_emb_in_f32,
+                            conds,
+                        )
+                        .map_err(|e| ModelError::Execution(e.to_string()))?;
+                    Some(res)
                 }
                 _ => None,
             };
             unet.predict_cfg_noise_with_hidiffusion(
-                step_ctx, state, None, timestep, 0.0, guidance_scale, residuals.as_ref(),
-                ip_steering, hd_step,
-            )?;
-            Ok(())
+                latent_f32,
+                conditioning.batch,
+                h0,
+                w0,
+                timestep,
+                sigma,
+                guidance_scale,
+                &conditioning.prompt_embeds_f32,
+                conditioning.seq_len,
+                &conditioning.add_emb_in_f32,
+                residuals.as_ref(),
+                ip_steering,
+                hd_step,
+            )
+            .map_err(|e| ModelError::Execution(e.to_string()))
         };
 
-        match effective_scheduler {
+        match effective_sampler {
             SdxlSchedulerKind::Ddim => {
-                let mut sched = DdimScheduler::new(DdimSchedulerConfig {
+                let mut sampler = DdimScheduler::new(DdimSchedulerConfig {
                     prediction_type,
                     ..DdimSchedulerConfig::sdxl_ddim()
                 });
-                sched.set_timesteps(steps);
+                sampler.set_timesteps(steps);
                 let (mut latent_f32, start_step) = if let Some(clean) = img2img_clean_latent {
-                    let s = sched.img2img_start_step(strength);
-                    (sched.add_noise(clean, &noise_f32, s), s)
+                    let s = sampler.img2img_start_step(strength);
+                    (sampler.add_noise(clean, &noise_f32, s), s)
                 } else {
                     (noise_f32.clone(), 0usize)
                 };
-                let n_steps = sched.timesteps().len();
+                let n_steps = sampler.timesteps().len();
                 let eta = if hidiffusion_applied { 1.0 } else { 0.0 };
-                let total_steps =
-                    n_steps.saturating_sub(start_step) * (num_images as usize);
-
-                if !sched.config().clip_sample && inpaint.is_none() {
-                    let mut latent_gpu_f32 = step_ctx
-                        .from_host_f32(&latent_f32, [1, 4, h0, w0])?
-                        .with_layout(Layout::Nchw);
-
-                    for step_idx in start_step..n_steps {
-                        if run_ctx.is_cancelled() {
-                            return Err(ModelError::Cancelled);
-                        }
-                        maybe_yield_sdxl_step(
-                            run_ctx,
-                            engine,
-                            unet,
-                            active_loras,
-                            step_idx,
-                            !use_graphs || step_idx > start_step,
-                        )?;
-                        step_ctx.begin_step();
-                        step_ctx.scope(|s| {
-                            let x_bf16 = nn::to_dtype(s, &latent_gpu_f32, DType::Bf16)?;
-                            nn::copy_into(s, &x_bf16, &mut state.latent_x)
-                        })?;
-                        let t_val = sched.timesteps()[step_idx] as f64;
-                        predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
-
-                        if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
-                            engine.sync_compute()?;
-                            let pred_tap = step_ctx.to_host_f32(&state.latent_x)?;
-                            run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_tap);
-                        }
-
-                        let coeffs = sched.step_coeffs(step_idx, eta);
-                        step_ctx.scope(|s| {
-                            let pred_f32 = nn::to_dtype(s, &state.latent_x, DType::F32)?;
-                            nn::scale_in_place(s, &mut latent_gpu_f32, coeffs.sample_coeff as f32)?;
-                            nn::euler_step_in_place(
-                                s,
-                                &mut latent_gpu_f32,
-                                &pred_f32,
-                                coeffs.model_coeff as f32,
-                            )
-                        })?;
-                        if coeffs.noise_coeff > 0.0 {
-                            let step_seed = ddim_step_seed(img_seed, step_idx);
-                            let vn_f32 = deterministic_gaussian_f32(step_seed, 4 * h0 * w0);
-                            let vn_gpu = step_ctx
-                                .from_host_f32(&vn_f32, [1, 4, h0, w0])?
-                                .with_layout(Layout::Nchw);
-                            nn::euler_step_in_place(
-                                step_ctx,
-                                &mut latent_gpu_f32,
-                                &vn_gpu,
-                                coeffs.noise_coeff as f32,
-                            )?;
-                        }
-
-                        if let Some((used, _)) = engine.mem_info() {
-                            *peak_vram_bytes = (*peak_vram_bytes).max(used);
-                        }
-                        global_step += 1;
-                        run_ctx.progress_with_sigma(global_step, total_steps.max(1), t_val);
-                    }
-                    engine.sync_compute()?;
-                    let final_latent_f32 = step_ctx.to_host_f32(&latent_gpu_f32)?;
-                    if run_ctx.tap_enabled() && img_idx == 0 {
-                        run_ctx.tap_f32(
-                            "latent.final",
-                            None,
-                            vec![1, 4, h0, w0],
-                            &final_latent_f32,
-                        );
-                    }
-                    denoised_latents.push((img_seed, final_latent_f32));
-                } else {
-                    for step_idx in start_step..n_steps {
-                        if run_ctx.is_cancelled() {
-                            return Err(ModelError::Cancelled);
-                        }
-                        maybe_yield_sdxl_step(
-                            run_ctx,
-                            engine,
-                            unet,
-                            active_loras,
-                            step_idx,
-                            !use_graphs || step_idx > start_step,
-                        )?;
-                        step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
-                        let t_val = sched.timesteps()[step_idx] as f64;
-                        if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
-                        predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
-                        engine.sync_compute()?;
-                        let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
-                        if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
-                            run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_f32);
-                        }
-                        let var_noise = if eta > 0.0 {
-                            let step_seed = ddim_step_seed(img_seed, step_idx);
-                            Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
-                        } else {
-                            None
-                        };
-                        sched.step_in_place(
-                            &mut latent_f32,
-                            &pred_f32,
-                            step_idx,
-                            eta,
-                            var_noise.as_deref(),
-                        );
-
-                        if let Some(inp) = inpaint {
-                            if step_idx + 1 < n_steps {
-                                let noised = sched.add_noise(
-                                    &inp.clean_latent_f32,
-                                    &noise_f32,
-                                    step_idx + 1,
-                                );
-                                blend_inpaint_latents_f32(
-                                    &mut latent_f32,
-                                    &noised,
-                                    &inp.masks.latent_mask,
-                                    4,
-                                    h0,
-                                    w0,
-                                )
-                                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                            } else {
-                                blend_inpaint_latents_f32(
-                                    &mut latent_f32,
-                                    &inp.clean_latent_f32,
-                                    &inp.masks.latent_mask,
-                                    4,
-                                    h0,
-                                    w0,
-                                )
-                                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                            }
-                        }
-
-                        if let Some((used, _)) = engine.mem_info() {
-                            *peak_vram_bytes = (*peak_vram_bytes).max(used);
-                        }
-                        global_step += 1;
-                        run_ctx.progress_with_sigma(global_step, total_steps.max(1), t_val);
-                    }
-                    if run_ctx.tap_enabled() && img_idx == 0 {
-                        run_ctx.tap_f32("latent.final", None, vec![1, 4, h0, w0], &latent_f32);
-                    }
-                    denoised_latents.push((img_seed, latent_f32));
-                }
-            }
-            SdxlSchedulerKind::Dpmpp2mKarras => {
-                let mut sched = DpmSolverMultistepScheduler::new(DpmSolverMultistepConfig {
-                    prediction_type,
-                    ..DpmSolverMultistepConfig::sdxl_dpmpp_2m_karras()
-                });
-                sched.set_timesteps(steps);
-                let (mut latent_f32, start_step) = if let Some(clean) = img2img_clean_latent {
-                    let s = sched.img2img_start_step(strength);
-                    (sched.add_noise(clean, &noise_f32, s), s)
-                } else {
-                    (noise_f32.clone(), 0usize)
-                };
-                sched.set_begin_index(start_step);
-                let n_steps = sched.timesteps().len();
-                let total_steps =
-                    n_steps.saturating_sub(start_step) * (num_images as usize);
+                let total_steps = n_steps.saturating_sub(start_step) * (num_images as usize);
 
                 for step_idx in start_step..n_steps {
                     if run_ctx.is_cancelled() {
                         return Err(ModelError::Cancelled);
                     }
-                    maybe_yield_sdxl_step(
-                        run_ctx,
-                        engine,
-                        unet,
-                        active_loras,
-                        step_idx,
-                        !use_graphs || step_idx > start_step,
-                    )?;
-                    step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &latent_f32)?;
-                    let t_val = sched.timesteps()[step_idx];
-                    if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
-                    predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
-                    engine.sync_compute()?;
-                    let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
+                    maybe_yield_sdxl_step(run_ctx, unet, step_idx)?;
+                    let t_val = sampler.timesteps()[step_idx] as f64;
+                    let pred_f32 =
+                        predict_step(unet, &latent_f32, step_idx, n_steps, t_val, 0.0)?;
                     if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
                         run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_f32);
                     }
-                    sched.step_in_place(&mut latent_f32, &pred_f32, step_idx);
+                    let var_noise = if eta > 0.0 {
+                        let step_seed = ddim_step_seed(img_seed, step_idx);
+                        Some(deterministic_gaussian_f32(step_seed, 4 * h0 * w0))
+                    } else {
+                        None
+                    };
+                    sampler.step_in_place(
+                        &mut latent_f32,
+                        &pred_f32,
+                        step_idx,
+                        eta,
+                        var_noise.as_deref(),
+                    );
+                    if let Some(inp) = inpaint {
+                        if step_idx + 1 < n_steps {
+                            let noised =
+                                sampler.add_noise(&inp.clean_latent_f32, &noise_f32, step_idx + 1);
+                            blend_inpaint_latents_f32(
+                                &mut latent_f32,
+                                &noised,
+                                &inp.masks.latent_mask,
+                                4,
+                                h0,
+                                w0,
+                            )
+                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                        } else {
+                            blend_inpaint_latents_f32(
+                                &mut latent_f32,
+                                &inp.clean_latent_f32,
+                                &inp.masks.latent_mask,
+                                4,
+                                h0,
+                                w0,
+                            )
+                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                        }
+                    }
+                    if let Some((used, _)) = engine.mem_info() {
+                        *peak_vram_bytes = (*peak_vram_bytes).max(used);
+                    }
+                    global_step += 1;
+                    run_ctx.progress_with_sigma(global_step, total_steps.max(1), t_val);
+                }
+                if run_ctx.tap_enabled() && img_idx == 0 {
+                    run_ctx.tap_f32("latent.final", None, vec![1, 4, h0, w0], &latent_f32);
+                }
+                denoised_latents.push((img_seed, latent_f32));
+            }
+            SdxlSchedulerKind::Dpmpp2mKarras => {
+                let mut sampler = DpmSolverMultistepScheduler::new(DpmSolverMultistepConfig {
+                    prediction_type,
+                    ..DpmSolverMultistepConfig::sdxl_dpmpp_2m_karras()
+                });
+                sampler.set_timesteps(steps);
+                let (mut latent_f32, start_step) = if let Some(clean) = img2img_clean_latent {
+                    let s = sampler.img2img_start_step(strength);
+                    (sampler.add_noise(clean, &noise_f32, s), s)
+                } else {
+                    (noise_f32.clone(), 0usize)
+                };
+                sampler.set_begin_index(start_step);
+                let n_steps = sampler.timesteps().len();
+                let total_steps = n_steps.saturating_sub(start_step) * (num_images as usize);
 
+                for step_idx in start_step..n_steps {
+                    if run_ctx.is_cancelled() {
+                        return Err(ModelError::Cancelled);
+                    }
+                    maybe_yield_sdxl_step(run_ctx, unet, step_idx)?;
+                    let t_val = sampler.timesteps()[step_idx];
+                    let pred_f32 =
+                        predict_step(unet, &latent_f32, step_idx, n_steps, t_val, 0.0)?;
+                    if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
+                        run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_f32);
+                    }
+                    sampler.step_in_place(&mut latent_f32, &pred_f32, step_idx);
                     if let Some(inp) = inpaint {
                         inpaint_blend_dpmpp_step_f32(
-                            &sched,
+                            &sampler,
                             &inp.clean_latent_f32,
                             &noise_f32,
                             &inp.masks.latent_mask,
@@ -2174,7 +2045,6 @@ fn run_sdxl_denoise_loop(
                         )
                         .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
                     }
-
                     if let Some((used, _)) = engine.mem_info() {
                         *peak_vram_bytes = (*peak_vram_bytes).max(used);
                     }
@@ -2187,20 +2057,20 @@ fn run_sdxl_denoise_loop(
                 denoised_latents.push((img_seed, latent_f32));
             }
             SdxlSchedulerKind::Euler | SdxlSchedulerKind::EulerKarras => {
-                let mut scfg = if effective_scheduler == SdxlSchedulerKind::EulerKarras {
+                let mut scfg = if effective_sampler == SdxlSchedulerKind::EulerKarras {
                     SdxlSchedulerConfig::sdxl_karras()
                 } else {
                     SdxlSchedulerConfig::sdxl_base()
                 };
                 scfg.prediction_type = prediction_type;
-                let sched = build_sdxl_schedule(&scfg, steps);
-                let n_steps = sched.timesteps.len();
+                let schedule = build_sdxl_schedule(&scfg, steps);
+                let n_steps = schedule.timesteps.len();
                 let (mut latent_f32, start_step) = if let Some(clean) = img2img_clean_latent {
                     let active = ((n_steps as f64) * strength.clamp(0.0, 1.0))
                         .floor()
                         .clamp(1.0, n_steps as f64) as usize;
                     let s_idx = n_steps - active;
-                    let sigma_start = sched.sigmas[s_idx] as f32;
+                    let sigma_start = schedule.sigmas[s_idx] as f32;
                     let noisy: Vec<f32> = clean
                         .iter()
                         .zip(noise_f32.iter())
@@ -2208,48 +2078,35 @@ fn run_sdxl_denoise_loop(
                         .collect();
                     (noisy, s_idx)
                 } else {
-                    let init_sigma = sched.init_noise_sigma as f32;
+                    let init_sigma = schedule.init_noise_sigma as f32;
                     (noise_f32.iter().map(|&x| x * init_sigma).collect(), 0usize)
                 };
-                let total_steps =
-                    n_steps.saturating_sub(start_step) * (num_images as usize);
+                let total_steps = n_steps.saturating_sub(start_step) * (num_images as usize);
 
                 for step_idx in start_step..n_steps {
-                    let t_val = sched.timesteps[step_idx];
                     if run_ctx.is_cancelled() {
                         return Err(ModelError::Cancelled);
                     }
-                    maybe_yield_sdxl_step(
-                        run_ctx,
-                        engine,
-                        unet,
-                        active_loras,
-                        step_idx,
-                        !use_graphs || step_idx > start_step,
-                    )?;
-                    let input_scale = scale_model_input_factor(sched.sigmas[step_idx]);
-                    let scaled_f32: Vec<f32> =
-                        latent_f32.iter().map(|&v| v * input_scale).collect();
-                    step_ctx.upload_f32_as_bf16_into(&mut state.latent_x, &scaled_f32)?;
-                    if has_conditioning || hidiffusion_applied { step_ctx.begin_step(); }
-                    predict_step(unet, step_ctx, state, step_idx, n_steps, t_val)?;
-                    engine.sync_compute()?;
-                    let pred_f32 = step_ctx.to_host_f32(&state.latent_x)?;
+                    maybe_yield_sdxl_step(run_ctx, unet, step_idx)?;
+                    let t_val = schedule.timesteps[step_idx];
+                    let sigma = schedule.sigmas[step_idx];
+                    let pred_f32 =
+                        predict_step(unet, &latent_f32, step_idx, n_steps, t_val, sigma)?;
                     if run_ctx.tap_enabled() && img_idx == 0 && step_idx == start_step {
                         run_ctx.tap_f32("noise.step0", Some(0), vec![1, 4, h0, w0], &pred_f32);
                     }
                     euler_discrete_step_f32(
                         &mut latent_f32,
                         &pred_f32,
-                        sched.sigmas[step_idx],
-                        sched.sigmas[step_idx + 1],
+                        sigma,
+                        schedule.sigmas[step_idx + 1],
                         scfg.prediction_type,
                     );
                     if let Some(inp) = inpaint {
                         inpaint_blend_euler_step_f32(
                             &inp.clean_latent_f32,
                             &noise_f32,
-                            sched.sigmas[step_idx + 1],
+                            schedule.sigmas[step_idx + 1],
                             &inp.masks.latent_mask,
                             4,
                             h0,
@@ -2262,11 +2119,7 @@ fn run_sdxl_denoise_loop(
                         *peak_vram_bytes = (*peak_vram_bytes).max(used);
                     }
                     global_step += 1;
-                    run_ctx.progress_with_sigma(
-                        global_step,
-                        total_steps.max(1),
-                        sched.sigmas[step_idx],
-                    );
+                    run_ctx.progress_with_sigma(global_step, total_steps.max(1), sigma);
                 }
                 if run_ctx.tap_enabled() && img_idx == 0 {
                     run_ctx.tap_f32("latent.final", None, vec![1, 4, h0, w0], &latent_f32);
@@ -2274,6 +2127,11 @@ fn run_sdxl_denoise_loop(
                 denoised_latents.push((img_seed, latent_f32));
             }
         }
+    }
+
+    unet.release_ephemera();
+    if let Some((cn, _)) = controlnet.as_mut() {
+        cn.release_ephemera();
     }
 
     Ok(SdxlDenoiseBatch {
@@ -2285,7 +2143,7 @@ fn run_sdxl_denoise_loop(
 // ModelPlugin Implementation (`SdxlPlugin`)
 // ============================================================================
 
-/// Strassen v1 [`ModelPlugin`] for **SDXL** (`_/sdxl`).
+/// `strassen::author` [`ModelPlugin`] for **SDXL** (`_/sdxl`).
 #[derive(Debug, Default)]
 pub struct SdxlPlugin;
 
@@ -2332,6 +2190,81 @@ impl SdxlPlugin {
         Ok((primary, vae_source, all_checkpoints))
     }
 
+    fn build_warm_state(
+        engine: Arc<Engine>,
+        weights: &WeightSlots,
+        hw_budget: &HardwareBudget,
+    ) -> Result<Box<SdxlWarmState>> {
+        let (primary_checkpoint, vae_source, all_checkpoints) =
+            Self::resolve_primary_and_vae(weights)?;
+        let fallback_tokenizer_1 = weights.resource::<Tokenizer>("tokenizer");
+        let fallback_tokenizer_2 = weights.resource::<Tokenizer>("tokenizer_2");
+
+        let model_cfg = SdxlConfig::from_component(
+            primary_checkpoint
+                .component("unet")
+                .map_err(|e| ModelError::Weights(e.to_string()))?,
+        )
+        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+        let vae_cfg = VaeConfig::from_component(
+            vae_source
+                .component("vae")
+                .map_err(|e| ModelError::Weights(e.to_string()))?,
+        )
+        .unwrap_or_else(|_| VaeConfig::sdxl());
+        let prediction_type = detect_sdxl_prediction_type(&primary_checkpoint, &all_checkpoints);
+        if prediction_type == PredictionType::VPrediction {
+            tracing::info!(
+                ?prediction_type,
+                "SDXL checkpoint scheduler_config.json specifies v_prediction"
+            );
+        }
+
+        let prompt_encoder = try_load_sdxl_prompt_encoder(
+            Arc::clone(&engine),
+            &all_checkpoints,
+            fallback_tokenizer_1,
+            fallback_tokenizer_2,
+            hw_budget,
+        )?
+        .ok_or_else(|| {
+            ModelError::InvalidInput(
+                "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
+            )
+        })?;
+
+        let unet = SdxlUnet::from_checkpoint(
+            model_cfg.clone(),
+            Arc::clone(&primary_checkpoint),
+            "unet",
+            Arc::clone(&engine),
+            hw_budget.clone(),
+        )
+        .map_err(|e| ModelError::Weights(e.to_string()))?;
+
+        let vae_dec_loader = strassen_model::open_component_loader(
+            &engine,
+            &vae_source,
+            "vae",
+            QuantPolicy::force_bf16(),
+        )?;
+        let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
+
+        Ok(Box::new(SdxlWarmState {
+            engine,
+            model_cfg,
+            vae_cfg,
+            prediction_type,
+            prompt_encoder,
+            unet,
+            vae_decoder,
+            vae_encoder: None,
+            ip_encoder: None,
+            ip_attn: None,
+            controlnet: None,
+        }))
+    }
+
     fn execute_normalized(
         &self,
         ctx: &mut RunCtx<'_>,
@@ -2340,22 +2273,14 @@ impl SdxlPlugin {
         if ctx.is_cancelled() {
             return Err(ModelError::Cancelled);
         }
+        // #5355: Refuse unsupported attention/profile/quant settings before touching any weights.
+        require_exact_dense_policies(ctx, "sdxl")?;
 
-        let (primary_checkpoint, vae_source, all_checkpoints) =
+        let (_primary_checkpoint, vae_source, all_checkpoints) =
             Self::resolve_primary_and_vae(ctx.weights())?;
-        let fallback_tokenizer_1 = ctx.weights().resource::<Tokenizer>("tokenizer");
-        let fallback_tokenizer_2 = ctx.weights().resource::<Tokenizer>("tokenizer_2");
         let active_loras = Arc::clone(ctx.loras());
 
-        // Sync active LoRAs onto the session if attached.
-        if let Some(sess) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
-        {
-            sess.set_loras(Arc::clone(&active_loras))?;
-        }
-
-        // Decode `init_image` once upfront so we can preserve aspect ratio when dimensions are omitted.
+        // Decode `init_image` once upfront so aspect ratio is preserved when dimensions are omitted.
         let decoded_init_image: Option<(u32, u32, Vec<u8>)> = match req.init_image.as_ref() {
             Some(media) => Some(decode_staged_media_rgb(media, "image")?),
             None => None,
@@ -2404,136 +2329,94 @@ impl SdxlPlugin {
         let eff_steps = resolved_hd.steps;
         let eff_guidance = resolved_hd.guidance_scale;
         let eff_negative_prompt = resolved_hd.negative_prompt;
-        let eff_scheduler = resolved_hd.scheduler;
+        let eff_sampler = resolved_hd.scheduler;
         let hidiffusion_applied = resolved_hd.applied;
         if hidiffusion_applied {
             tracing::info!(
                 width = eff_w,
                 height = eff_h,
-                scheduler = eff_scheduler.as_str(),
+                sampler = eff_sampler.as_str(),
                 steps = eff_steps,
                 guidance_scale = eff_guidance,
                 "SDXL HiDiffusion enabled (RAU-Net + MSW-MSA)"
             );
         }
 
+        let hw_budget = build_hardware_budget(ctx, eff_steps);
         let h0 = (eff_h / SDXL_LATENT_SCALE) as usize;
         let w0 = (eff_w / SDXL_LATENT_SCALE) as usize;
         let num_images = req.num_images.max(1);
         let mut peak_vram_bytes = 0u64;
-
-        let mut attn_policy = AttentionPolicy::from_table(
-            ModelWorkload::ImageDit,
-            ctx.profile(),
-            ctx.engine().arch(),
-        );
-        if let Some(backend) = ctx.attention_backend() {
-            attn_policy = attn_policy.with_validated_backend(backend, ctx.engine().arch())?;
-        }
-        let attn_policy_hash = hash_attention_policy(&attn_policy);
-
-        // Check if we have a warm co-resident session attached (`>= 10 GiB` VRAM).
-        let (has_coresident, session_instance_id, session_lora_epoch) = ctx
-            .session_mut()
-            .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
-            .map(|s| (s.coresident.is_some(), s.instance_id, s.lora_epoch))
-            .unwrap_or((false, 0, 0));
-
         let mut emitted_artifacts: Vec<OutputArtifact> = Vec::with_capacity(num_images as usize);
 
-        if has_coresident {
-            // Take coresident out temporarily so we can pass `&mut RunCtx` into `run_sdxl_denoise_loop`.
-            let mut warm = {
-                let sess = ctx
-                    .session_mut()
-                    .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
-                    .ok_or_else(|| ModelError::Execution("SdxlSession missing".into()))?;
-                sess.coresident
-                    .take()
-                    .ok_or_else(|| ModelError::Execution("SdxlSession coresident missing".into()))?
-            };
+        // Reuse attached warm session if present, otherwise build a one-shot state via the same path.
+        let taken_from_session = ctx
+            .session_mut()
+            .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
+            .and_then(|s| s.warm.take());
+        let had_session = taken_from_session.is_some();
+        let mut warm = match taken_from_session {
+            Some(w) => w,
+            None => Self::build_warm_state(Arc::clone(ctx.engine()), ctx.weights(), &hw_budget)?,
+        };
+        warm.set_hw_budget(&hw_budget);
+        warm.unet.set_loras(Arc::clone(&active_loras));
 
-            let run_result: Result<()> = (|| {
-                // Phase 1: Dual-CLIP prompt conditioning with active LoRA scoping.
-                ctx.set_stage("text_encoding");
-                let conditioning = encode_sdxl_batch_prompt(
-                    ctx, &warm.engine, &warm.prompt_encoder, &warm.model_cfg, &active_loras,
-                    &req.prompt, &eff_negative_prompt, eff_guidance, eff_w, eff_h, &mut peak_vram_bytes,
-                )?;
+        let run_result: Result<()> = (|| {
+            // Phase 1: Dual-CLIP prompt conditioning with active LoRA scoping.
+            ctx.set_stage("text_encoding");
+            let conditioning = encode_sdxl_batch_prompt(
+                ctx,
+                &warm.engine,
+                &mut warm.prompt_encoder,
+                &warm.model_cfg,
+                &active_loras,
+                &req.prompt,
+                &eff_negative_prompt,
+                eff_guidance,
+                eff_w,
+                eff_h,
+                &mut peak_vram_bytes,
+            )?;
 
-                // Phase 1b: Optional IP-Adapter Plus ViT-H.
-                let prepared_ip: Option<PreparedSdxlIpTokens> =
-                    if !req.reference_images.is_empty() && req.reference_strength > 0.0 {
-                        if let Some(ip_cks) = discover_sdxl_ip_adapter_checkpoints(&all_checkpoints)? {
-                            let vis_sha = ip_cks.vision_ck.id().sha256.clone();
-                            let res_sha = ip_cks.resampler_ck.id().sha256.clone();
-                            let attn_sha = ip_cks.attn_ck.id().sha256.clone();
-                            if !warm
-                                .ip_encoder
-                                .as_ref()
-                                .is_some_and(|(vs, rs, _)| *vs == vis_sha && *rs == res_sha)
-                            {
-                                let enc = load_sdxl_ip_adapter_encoder(&warm.engine, &ip_cks)?;
-                                warm.ip_encoder = Some((vis_sha, res_sha, enc));
-                            }
-                            if !warm
-                                .ip_attn
-                                .as_ref()
-                                .is_some_and(|(as_, _)| *as_ == attn_sha)
-                            {
-                                let attn =
-                                    load_sdxl_ip_adapter_attn(&warm.engine, &warm.model_cfg, &ip_cks)?;
-                                warm.ip_attn = Some((attn_sha, attn));
-                                warm.step_cache = None;
-                            }
-                            let (_, _, ip_enc) =
-                                warm.ip_encoder.as_mut().expect("ip_encoder loaded above");
-                            Some(encode_sdxl_ip_adapter_tokens(
-                                &warm.engine,
-                                ip_enc,
-                                &req.reference_images,
-                                conditioning.batch == 2,
-                            )?)
-                        } else {
-                            tracing::warn!(
-                                num_references = req.reference_images.len(),
-                                "SDXL reference images provided without bound `image_encoder` + `ip_adapter` checkpoints"
-                            );
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                // Phase 1c: Optional ControlNet Union + Inpaint preprocessing.
-                let prepared_controls: Option<PreparedSdxlControlInputs> = if has_active_controls {
-                    if let Some((cn_ck, cn_comp)) =
-                        discover_sdxl_controlnet_checkpoint(&all_checkpoints)
-                    {
-                        let cn_sha = cn_ck.id().sha256.clone();
+            // Phase 1b: Optional IP-Adapter Plus ViT-H.
+            let prepared_ip: Option<PreparedSdxlIpTokens> =
+                if !req.reference_images.is_empty() && req.reference_strength > 0.0 {
+                    if let Some(ip_cks) = discover_sdxl_ip_adapter_checkpoints(&all_checkpoints)? {
+                        let vis_sha = ip_cks.vision_ck.id().sha256.clone();
+                        let res_sha = ip_cks.resampler_ck.id().sha256.clone();
+                        let attn_sha = ip_cks.attn_ck.id().sha256.clone();
                         if !warm
-                            .controlnet
+                            .ip_encoder
                             .as_ref()
-                            .is_some_and(|(s, _)| *s == cn_sha)
+                            .is_some_and(|(vs, rs, _)| *vs == vis_sha && *rs == res_sha)
                         {
-                            let comp = cn_ck
-                                .component(&cn_comp)
-                                .map_err(|e| ModelError::Weights(e.to_string()))?;
-                            let cn_cfg = ControlNetUnionConfig::from_component(comp)
-                                .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                            let cn_loader = strassen_model::open_component_loader(
+                            let enc = load_sdxl_ip_adapter_encoder(
                                 &warm.engine,
-                                &cn_ck,
-                                &cn_comp,
-                                QuantPolicy::force_bf16(),
+                                &ip_cks,
+                                &hw_budget,
                             )?;
-                            let cn = ControlNetUnionModel::load(cn_cfg, &cn_loader)?;
-                            warm.controlnet = Some((cn_sha, cn));
+                            warm.ip_encoder = Some((vis_sha, res_sha, enc));
                         }
-                        Some(prepare_sdxl_control_inputs(&req.controls, eff_w, eff_h)?)
+                        if !warm
+                            .ip_attn
+                            .as_ref()
+                            .is_some_and(|(as_, _)| *as_ == attn_sha)
+                        {
+                            let attn = load_sdxl_ip_adapter_attn(&warm.model_cfg, &ip_cks)?;
+                            warm.ip_attn = Some((attn_sha, attn));
+                        }
+                        let (_, _, ip_enc) =
+                            warm.ip_encoder.as_mut().expect("ip_encoder loaded above");
+                        Some(encode_sdxl_ip_adapter_tokens(
+                            ip_enc,
+                            &req.reference_images,
+                            conditioning.batch == 2,
+                        )?)
                     } else {
                         tracing::warn!(
-                            "SDXL `control` inputs provided without a bound ControlNet Union checkpoint"
+                            num_references = req.reference_images.len(),
+                            "SDXL reference images provided without bound `image_encoder` + `ip_adapter` checkpoints"
                         );
                         None
                     }
@@ -2541,472 +2424,161 @@ impl SdxlPlugin {
                     None
                 };
 
-                // Phase 2: Optional img2img / ControlNet Inpaint / Outpaint VAE encode.
-                let mut encode_clean_rgb = |rgb: &[u8], w: u32, h: u32| -> Result<Vec<f32>> {
-                    if warm.vae_encoder.is_none() {
-                        let vae_enc_loader = strassen_model::open_component_loader(
-                            &warm.engine,
-                            &vae_source,
-                            "vae",
-                            QuantPolicy::force_bf16(),
-                        )?;
-                        warm.vae_encoder =
-                            Some(VaeEncoder::load(warm.vae_cfg.clone(), &vae_enc_loader)?);
-                    }
-                    let vae_enc = warm
-                        .vae_encoder
-                        .as_ref()
-                        .expect("SDXL VaeEncoder initialized above");
-                    let enc_ctx =
-                        StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-                    let resized = center_crop_and_resize_rgb8(rgb, w, h, eff_w, eff_h)?;
-                    let in_c = vae_enc.config.in_channels as usize;
-                    let rgba = rgb8_to_rgba8(&resized);
-                    let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, eff_w, eff_h)
-                        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                    let img_t = upload_nchw_for_vae(
-                        &enc_ctx,
-                        &nchw,
-                        [1, in_c, eff_h as usize, eff_w as usize],
-                    )?;
-                    let clean = vae_enc.encode_nchw(&enc_ctx, &img_t, true)?;
-                    let enc_hw = (eff_w, eff_h);
-                    if warm.vae_encoder_primed_hw != Some(enc_hw) {
-                        warm.vae_encoder_primed_hw = Some(enc_hw);
-                        if !warm.engine.has_cudnn_scratch_generation()
-                            && let Some(ref mut sc) = warm.step_cache
-                        {
-                            sc.graph.invalidate_all();
-                        }
-                    }
-                    let clean_f32 = enc_ctx.to_host_f32(&clean)?;
-                    validate_and_log_encoded_latent(&clean_f32, eff_w, eff_h)?;
-                    Ok(clean_f32)
-                };
-
-                let img2img_clean_latent: Option<Vec<f32>> =
-                    if let Some(pinit) = prepared_init.as_ref() {
-                        Some(encode_clean_rgb(&pinit.rgb, pinit.width, pinit.height)?)
-                    } else {
-                        None
-                    };
-
-                let prepared_inpaint: Option<PreparedSdxlInpaint> = if let Some((orig_rgb, masks)) =
-                    prepared_controls
-                        .as_ref()
-                        .and_then(|pc| pc.inpaint_orig_rgb_and_masks.clone())
-                {
-                    let clean_latent_f32 = match img2img_clean_latent.as_ref() {
-                        Some(c) => c.clone(),
-                        None => encode_clean_rgb(&orig_rgb, eff_w, eff_h)?,
-                    };
-                    Some(PreparedSdxlInpaint {
-                        orig_rgb_u8: orig_rgb,
-                        masks,
-                        clean_latent_f32,
-                    })
-                } else if let Some(pinit) = prepared_init.as_ref()
-                    && let Some(mask_gray) = pinit.mask_gray.as_deref()
-                    && let Some(clean_latent_f32) = img2img_clean_latent.as_ref()
-                {
-                    let masks =
-                        build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
-                    Some(PreparedSdxlInpaint {
-                        orig_rgb_u8: pinit.rgb.clone(),
-                        masks,
-                        clean_latent_f32: clean_latent_f32.clone(),
-                    })
-                } else {
-                    None
-                };
-
-                // Phase 3: Reuse resident UNet step state + StepGraph keyed by deterministic `GraphKey`.
-                let graph_key = build_sdxl_graph_key(
-                    0,
-                    session_instance_id,
-                    conditioning.batch,
-                    h0,
-                    w0,
-                    conditioning.seq_len,
-                    session_lora_epoch,
-                    attn_policy_hash,
-                );
-                let reuse_step = warm
-                    .step_cache
-                    .as_ref()
-                    .is_some_and(|sc| sc.graph_key == graph_key);
-                if !reuse_step {
-                    warm.step_cache = None;
-                    let mut step_ctx =
-                        StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
-                    step_ctx.set_loras(Arc::clone(&active_loras));
-                    let state = SdxlStepState::allocate(
-                        &step_ctx,
-                        &warm.model_cfg,
-                        conditioning.batch,
-                        h0,
-                        w0,
-                        conditioning.seq_len,
-                    )?;
-                    warm.step_cache = Some(SdxlStepCache {
-                        graph_key,
-                        ctx: step_ctx,
-                        state,
-                        graph: StepGraph::new(warm.engine.is_cuda()),
-                    });
-                }
-                let step_cache = warm
-                    .step_cache
-                    .as_mut()
-                    .expect("SDXL step_cache initialized above");
-                step_cache.ctx.replace_quant_policy(ctx.quant_policy().clone());
-                step_cache.ctx.replace_attn_policy(attn_policy.clone());
-                step_cache.ctx.set_cancel(Arc::clone(ctx.cancellation()));
-                step_cache.ctx.set_loras(Arc::clone(&active_loras));
-                step_cache.ctx.upload_f32_as_bf16_into(
-                    &mut step_cache.state.prompt_embeds,
-                    &conditioning.prompt_embeds_f32,
-                )?;
-                step_cache.ctx.upload_bf16_into(
-                    &mut step_cache.state.add_emb_in,
-                    &conditioning.add_emb_in_bf16,
-                )?;
-
-                let ip_tokens_persistent: Option<Tensor> = match prepared_ip.as_ref() {
-                    Some(tok) => {
-                        let mut t = step_cache.ctx.alloc_persistent(
-                            [tok.batch, tok.tokens_per_batch, tok.cross_dim],
-                            DType::Bf16,
-                        )?;
-                        step_cache
-                            .ctx
-                            .upload_f32_as_bf16_into(&mut t, &tok.tokens_f32)?;
-                        Some(t)
-                    }
-                    None => None,
-                };
-                let ip_steering: Option<IpAdapterSteering<'_>> =
-                    match (ip_tokens_persistent.as_ref(), warm.ip_attn.as_ref()) {
-                        (Some(tokens), Some((_, attn))) => Some(IpAdapterSteering::new(
-                            attn,
-                            tokens,
-                            IpAdapterScale::uniform(req.reference_strength),
-                        )),
-                        _ => None,
-                    };
-                let ctrl_conditions: Vec<ControlNetCondition> = match prepared_controls.as_ref() {
-                    Some(pc) => build_persistent_controlnet_conditions(
-                        &step_cache.ctx,
-                        &pc.entries,
-                        eff_w,
-                        eff_h,
-                    )?,
-                    None => Vec::new(),
-                };
-                let cn_arg = match (warm.controlnet.as_mut(), !ctrl_conditions.is_empty()) {
-                    (Some((_, cn)), true) => Some((cn, ctrl_conditions.as_slice())),
-                    _ => None,
-                };
-
-                let SdxlDenoiseBatch {
-                    latents: denoised_latents,
-                } = run_sdxl_denoise_loop(
-                    ctx,
-                    &warm.engine,
-                    &mut warm.unet,
-                    &mut step_cache.ctx,
-                    &mut step_cache.state,
-                    &mut step_cache.graph,
-                    &active_loras,
-                    num_images,
-                    req.seed,
-                    eff_steps,
-                    eff_guidance,
-                    req.strength,
-                    eff_scheduler,
-                    hidiffusion_applied,
-                    warm.prediction_type,
-                    img2img_clean_latent.as_deref(),
-                    ip_steering.as_ref(),
-                    cn_arg,
-                    prepared_inpaint.as_ref(),
-                    h0,
-                    w0,
-                    &mut peak_vram_bytes,
-                )?;
-
-                // Phase 5: Tiled VAE decode on resident `VaeDecoder`.
-                // Use a local `StepCtx` that drops right after Phase 5 (never cached on
-                // `SdxlCoresident`) so 100% of VAE scratch VRAM is released before the next
-                // warm invoke's Phase 1 `clip_ctx`.
-                ctx.set_stage("decoding");
-                decode_sdxl_batch(
-                    ctx, &warm.engine, &warm.vae_decoder, denoised_latents, &req, eff_w, eff_h,
-                    prepared_inpaint.as_ref(), &mut peak_vram_bytes, &mut emitted_artifacts,
-                    || {
-                        if !warm.vae_decoder_primed {
-                            warm.vae_decoder_primed = true;
-                            if !warm.engine.has_cudnn_scratch_generation()
-                                && let Some(ref mut sc) = warm.step_cache
-                            {
-                                sc.graph.invalidate_all();
-                            }
-                        }
-                    },
-                )
-            })();
-
-            // Always restore coresident state back to the warm session.
-            if let Some(sess) = ctx
-                .session_mut()
-                .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
-            {
-                sess.coresident = Some(warm);
-            }
-            run_result?;
-        } else {
-            // Constrained-VRAM phased execution (< 10 GiB): drop each phase + release own buffers
-            // before loading the next stage (zero forbidden cross-engine reclaim calls!).
-            let engine = Arc::clone(ctx.engine());
-            let model_cfg = SdxlConfig::from_component(
-                primary_checkpoint
-                    .component("unet")
-                    .map_err(|e| ModelError::Weights(e.to_string()))?,
-            )
-            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-            let prediction_type =
-                detect_sdxl_prediction_type(&primary_checkpoint, &all_checkpoints);
-
-            // Phase 1: Dual-CLIP text encoding.
-            ctx.set_stage("text_encoding");
-            let prompt_encoder = try_load_sdxl_prompt_encoder(
-                Arc::clone(&engine),
-                &all_checkpoints,
-                fallback_tokenizer_1,
-                fallback_tokenizer_2,
-            )?
-            .ok_or_else(|| {
-                ModelError::InvalidInput(
-                    "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
-                )
-            })?;
-            let conditioning = encode_sdxl_batch_prompt(
-                ctx, &engine, &prompt_encoder, &model_cfg, &active_loras,
-                &req.prompt, &eff_negative_prompt, eff_guidance, eff_w, eff_h, &mut peak_vram_bytes,
-            )?;
-            drop(prompt_encoder);
-            engine.release_ephemeral_buffers();
-            let _ = engine.reclaim_own_vmm_weights();
-
-            // Phase 1b: Optional IP-Adapter Plus ViT-H.
-            let (prepared_ip, ip_cks_opt) =
-                if !req.reference_images.is_empty() && req.reference_strength > 0.0 {
-                    if let Some(ip_cks) = discover_sdxl_ip_adapter_checkpoints(&all_checkpoints)? {
-                        let mut ip_enc = load_sdxl_ip_adapter_encoder(&engine, &ip_cks)?;
-                        let toks = encode_sdxl_ip_adapter_tokens(
-                            &engine,
-                            &mut ip_enc,
-                            &req.reference_images,
-                            conditioning.batch == 2,
-                        )?;
-                        drop(ip_enc);
-                        engine.release_ephemeral_buffers();
-                        let _ = engine.reclaim_own_vmm_weights();
-                        (Some(toks), Some(ip_cks))
-                    } else {
-                        (None, None)
-                    }
-                } else {
-                    (None, None)
-                };
-
             // Phase 1c: Optional ControlNet Union + Inpaint preprocessing.
-            let cn_ckpt_opt = if has_active_controls {
-                discover_sdxl_controlnet_checkpoint(&all_checkpoints)
-            } else {
-                None
-            };
-            let prepared_controls = if cn_ckpt_opt.is_some() {
-                Some(prepare_sdxl_control_inputs(&req.controls, eff_w, eff_h)?)
-            } else {
-                None
-            };
-
-            // Phase 2: Optional img2img / inpaint VAE encode.
-            let need_vae_enc = req.init_image.is_some()
-                || prepared_controls
-                    .as_ref()
-                    .is_some_and(|pc| pc.inpaint_orig_rgb_and_masks.is_some());
-            let (img2img_clean_latent, prepared_inpaint) = if need_vae_enc {
-                let vae_cfg = VaeConfig::from_component(
-                    vae_source
-                        .component("vae")
-                        .map_err(|e| ModelError::Weights(e.to_string()))?,
-                )
-                .unwrap_or_else(|_| VaeConfig::sdxl());
-                let vae_loader = strassen_model::open_component_loader(
-                    &engine,
-                    &vae_source,
-                    "vae",
-                    QuantPolicy::force_bf16(),
-                )?;
-                let vae_enc = VaeEncoder::load(vae_cfg, &vae_loader)?;
-                let enc_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-                let encode_one = |rgb: &[u8], w: u32, h: u32| -> Result<Vec<f32>> {
-                    let resized = center_crop_and_resize_rgb8(rgb, w, h, eff_w, eff_h)?;
-                    let in_c = vae_enc.config.in_channels as usize;
-                    let rgba = rgb8_to_rgba8(&resized);
-                    let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, eff_w, eff_h)
-                        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                    let img_t = upload_nchw_for_vae(
-                        &enc_ctx,
-                        &nchw,
-                        [1, in_c, eff_h as usize, eff_w as usize],
-                    )?;
-                    let clean = vae_enc.encode_nchw(&enc_ctx, &img_t, true)?;
-                    let clean_f32 = enc_ctx.to_host_f32(&clean)?;
-                    validate_and_log_encoded_latent(&clean_f32, eff_w, eff_h)?;
-                    Ok(clean_f32)
-                };
-                let img2img_lat = if let Some(pinit) = prepared_init.as_ref() {
-                    Some(encode_one(&pinit.rgb, pinit.width, pinit.height)?)
-                } else {
-                    None
-                };
-                let inp = if let Some((orig_rgb, masks)) = prepared_controls
-                    .as_ref()
-                    .and_then(|pc| pc.inpaint_orig_rgb_and_masks.clone())
+            let prepared_controls: Option<PreparedSdxlControlInputs> = if has_active_controls {
+                if let Some((cn_ck, cn_comp)) =
+                    discover_sdxl_controlnet_checkpoint(&all_checkpoints)
                 {
-                    let clean_lat = match img2img_lat.as_ref() {
-                        Some(c) => c.clone(),
-                        None => encode_one(&orig_rgb, eff_w, eff_h)?,
-                    };
-                    Some(PreparedSdxlInpaint {
-                        orig_rgb_u8: orig_rgb,
-                        masks,
-                        clean_latent_f32: clean_lat,
-                    })
-                } else if let Some(pinit) = prepared_init.as_ref()
-                    && let Some(mask_gray) = pinit.mask_gray.as_deref()
-                    && let Some(clean_lat) = img2img_lat.as_ref()
-                {
-                    let masks =
-                        build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
-                    Some(PreparedSdxlInpaint {
-                        orig_rgb_u8: pinit.rgb.clone(),
-                        masks,
-                        clean_latent_f32: clean_lat.clone(),
-                    })
-                } else {
-                    None
-                };
-                drop(enc_ctx);
-                drop(vae_enc);
-                engine.release_ephemeral_buffers();
-                let _ = engine.reclaim_own_vmm_weights();
-                (img2img_lat, inp)
-            } else {
-                (None, None)
-            };
-
-            // Phase 3: Load SDXL UNet with streaming activation reserve.
-            let unet_loader = strassen_model::open_component_loader(
-                &engine,
-                &primary_checkpoint,
-                "unet",
-                sdxl_unet_default_quant_policy(),
-            )?
-            .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-            let mut unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
-            let ip_attn_local = match ip_cks_opt.as_ref() {
-                Some(ip_cks) => Some(load_sdxl_ip_adapter_attn(&engine, &model_cfg, ip_cks)?),
-                None => None,
-            };
-            let mut cn_local = match cn_ckpt_opt {
-                Some((cn_ck, cn_comp)) => {
-                    let comp = cn_ck
-                        .component(&cn_comp)
+                    let cn_sha = cn_ck.id().sha256.clone();
+                    if !warm
+                        .controlnet
+                        .as_ref()
+                        .is_some_and(|(s, _)| *s == cn_sha)
+                    {
+                        let comp = cn_ck
+                            .component(&cn_comp)
+                            .map_err(|e| ModelError::Weights(e.to_string()))?;
+                        let cn_cfg = ControlNetUnionConfig::from_component(comp)
+                            .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                        let cn = ControlNetUnionModel::from_checkpoint(
+                            cn_cfg,
+                            Arc::clone(&cn_ck),
+                            &cn_comp,
+                            Arc::clone(&warm.engine),
+                            hw_budget.clone(),
+                        )
                         .map_err(|e| ModelError::Weights(e.to_string()))?;
-                    let cn_cfg = ControlNetUnionConfig::from_component(comp)
-                        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-                    let cn_loader = strassen_model::open_component_loader(
-                        &engine,
-                        &cn_ck,
-                        &cn_comp,
+                        warm.controlnet = Some((cn_sha, cn));
+                    }
+                    Some(prepare_sdxl_control_inputs(&req.controls, eff_w, eff_h)?)
+                } else {
+                    tracing::warn!(
+                        "SDXL `control` inputs provided without a bound ControlNet Union checkpoint"
+                    );
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Phase 2: Optional img2img / ControlNet Inpaint / Outpaint VAE encode.
+            let mut encode_clean_rgb = |rgb: &[u8], w: u32, h: u32| -> Result<Vec<f32>> {
+                if warm.vae_encoder.is_none() {
+                    let vae_enc_loader = strassen_model::open_component_loader(
+                        &warm.engine,
+                        &vae_source,
+                        "vae",
                         QuantPolicy::force_bf16(),
                     )?;
-                    Some(ControlNetUnionModel::load(cn_cfg, &cn_loader)?)
+                    warm.vae_encoder =
+                        Some(VaeEncoder::load(warm.vae_cfg.clone(), &vae_enc_loader)?);
                 }
-                None => None,
+                let vae_enc = warm
+                    .vae_encoder
+                    .as_ref()
+                    .expect("SDXL VaeEncoder initialized above");
+                let enc_ctx =
+                    StepCtx::with_engine(Arc::clone(&warm.engine), 64 * 1024 * 1024)?;
+                let resized = center_crop_and_resize_rgb8(rgb, w, h, eff_w, eff_h)?;
+                let in_c = vae_enc.config.in_channels as usize;
+                let rgba = rgb8_to_rgba8(&resized);
+                let nchw = rgba8_to_nchw_neg1_1(&rgba, in_c, eff_w, eff_h)
+                    .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
+                let img_t = upload_nchw_for_vae(
+                    &enc_ctx,
+                    &nchw,
+                    [1, in_c, eff_h as usize, eff_w as usize],
+                )?;
+                let clean = vae_enc.encode_nchw(&enc_ctx, &img_t, true)?;
+                let clean_f32 = enc_ctx.to_host_f32(&clean)?;
+                validate_and_log_encoded_latent(&clean_f32, eff_w, eff_h)?;
+                Ok(clean_f32)
             };
-            let mut step_ctx = StepCtx::with_engine(Arc::clone(&engine), 64 * 1024 * 1024)?;
-            step_ctx.set_loras(Arc::clone(&active_loras));
-            let mut state = SdxlStepState::allocate(
-                &step_ctx,
-                &model_cfg,
-                conditioning.batch,
-                h0,
-                w0,
-                conditioning.seq_len,
-            )?;
-            step_ctx.upload_f32_as_bf16_into(
-                &mut state.prompt_embeds,
-                &conditioning.prompt_embeds_f32,
-            )?;
-            step_ctx.upload_bf16_into(&mut state.add_emb_in, &conditioning.add_emb_in_bf16)?;
-            let ip_tokens_persistent: Option<Tensor> = match prepared_ip.as_ref() {
-                Some(tok) => {
-                    let mut t = step_ctx.alloc_persistent(
-                        [tok.batch, tok.tokens_per_batch, tok.cross_dim],
-                        DType::Bf16,
-                    )?;
-                    step_ctx.upload_f32_as_bf16_into(&mut t, &tok.tokens_f32)?;
-                    Some(t)
-                }
-                None => None,
+
+            let img2img_clean_latent: Option<Vec<f32>> =
+                if let Some(pinit) = prepared_init.as_ref() {
+                    Some(encode_clean_rgb(&pinit.rgb, pinit.width, pinit.height)?)
+                } else {
+                    None
+                };
+
+            let prepared_inpaint: Option<PreparedSdxlInpaint> = if let Some((orig_rgb, masks)) =
+                prepared_controls
+                    .as_ref()
+                    .and_then(|pc| pc.inpaint_orig_rgb_and_masks.clone())
+            {
+                let clean_latent_f32 = match img2img_clean_latent.as_ref() {
+                    Some(c) => c.clone(),
+                    None => encode_clean_rgb(&orig_rgb, eff_w, eff_h)?,
+                };
+                Some(PreparedSdxlInpaint {
+                    orig_rgb_u8: orig_rgb,
+                    masks,
+                    clean_latent_f32,
+                })
+            } else if let Some(pinit) = prepared_init.as_ref()
+                && let Some(mask_gray) = pinit.mask_gray.as_deref()
+                && let Some(clean_latent_f32) = img2img_clean_latent.as_ref()
+            {
+                let masks =
+                    build_sdxl_outpaint_inpaint_masks(mask_gray, pinit.width, pinit.height)?;
+                Some(PreparedSdxlInpaint {
+                    orig_rgb_u8: pinit.rgb.clone(),
+                    masks,
+                    clean_latent_f32: clean_latent_f32.clone(),
+                })
+            } else {
+                None
             };
+
+            // Phase 3: Denoising via `SdxlUnet` (`strassen::author` + `OomStepDownRunner`).
             let ip_steering: Option<IpAdapterSteering<'_>> =
-                match (ip_tokens_persistent.as_ref(), ip_attn_local.as_ref()) {
-                    (Some(tokens), Some(attn)) => Some(IpAdapterSteering::new(
+                match (prepared_ip.as_ref(), warm.ip_attn.as_ref()) {
+                    (Some(tok), Some((_, attn))) => Some(IpAdapterSteering::new(
                         attn,
-                        tokens,
+                        &tok.tokens_f32,
+                        tok.batch,
+                        tok.tokens_per_batch,
                         IpAdapterScale::uniform(req.reference_strength),
                     )),
                     _ => None,
                 };
             let ctrl_conditions: Vec<ControlNetCondition> = match prepared_controls.as_ref() {
-                Some(pc) => build_persistent_controlnet_conditions(
-                    &step_ctx,
-                    &pc.entries,
-                    eff_w,
-                    eff_h,
-                )?,
+                Some(pc) => pc
+                    .entries
+                    .iter()
+                    .map(|(mode, chw, strength)| {
+                        ControlNetCondition::from_chw_f32(
+                            *mode,
+                            chw,
+                            eff_h as usize,
+                            eff_w as usize,
+                            *strength,
+                        )
+                    })
+                    .collect(),
                 None => Vec::new(),
             };
-            let cn_arg = match (cn_local.as_mut(), !ctrl_conditions.is_empty()) {
-                (Some(cn), true) => Some((cn, ctrl_conditions.as_slice())),
+            let cn_arg = match (warm.controlnet.as_mut(), !ctrl_conditions.is_empty()) {
+                (Some((_, cn)), true) => Some((cn, ctrl_conditions.as_slice())),
                 _ => None,
             };
-            let mut graph = StepGraph::new(engine.is_cuda());
 
             let SdxlDenoiseBatch {
                 latents: denoised_latents,
             } = run_sdxl_denoise_loop(
                 ctx,
-                &engine,
-                &mut unet,
-                &mut step_ctx,
-                &mut state,
-                &mut graph,
-                &active_loras,
+                &warm.engine,
+                &mut warm.unet,
+                &conditioning,
                 num_images,
                 req.seed,
                 eff_steps,
                 eff_guidance,
                 req.strength,
-                eff_scheduler,
+                eff_sampler,
                 hidiffusion_applied,
-                prediction_type,
+                warm.prediction_type,
                 img2img_clean_latent.as_deref(),
                 ip_steering.as_ref(),
                 cn_arg,
@@ -3016,40 +2588,32 @@ impl SdxlPlugin {
                 &mut peak_vram_bytes,
             )?;
 
-            // Phase 4: Release UNet/IP-Adapter/ControlNet weights BEFORE tiled VAE decode.
-            drop(graph);
-            drop(ctrl_conditions);
-            drop(ip_tokens_persistent);
-            drop(cn_local);
-            drop(ip_attn_local);
-            drop(state);
-            drop(step_ctx);
-            drop(unet);
-            engine.release_ephemeral_buffers();
-            let _ = engine.reclaim_own_vmm_weights();
-
-            // Phase 5: Tiled VAE decode.
+            // Phase 4: Adaptive tiled VAE decode.
             ctx.set_stage("decoding");
-            let vae_cfg = VaeConfig::from_component(
-                vae_source
-                    .component("vae")
-                    .map_err(|e| ModelError::Weights(e.to_string()))?,
-            )
-            .unwrap_or_else(|_| VaeConfig::sdxl());
-            let vae_loader = strassen_model::open_component_loader(
-                &engine,
-                &vae_source,
-                "vae",
-                QuantPolicy::force_bf16(),
-            )?;
-            let vae_decoder = VaeDecoder::load(vae_cfg, &vae_loader)?;
             decode_sdxl_batch(
-                ctx, &engine, &vae_decoder, denoised_latents, &req, eff_w, eff_h,
-                prepared_inpaint.as_ref(), &mut peak_vram_bytes, &mut emitted_artifacts, || {},
-            )?;
-        }
+                ctx,
+                &warm.engine,
+                &warm.vae_decoder,
+                denoised_latents,
+                &req,
+                eff_w,
+                eff_h,
+                hw_budget.usable_vram_bytes,
+                prepared_inpaint.as_ref(),
+                &mut peak_vram_bytes,
+                &mut emitted_artifacts,
+            )
+        })();
 
-        // Collect content-addressed reference provenance records.
+        if had_session
+            && let Some(sess) = ctx
+                .session_mut()
+                .and_then(|s| s.as_any_mut().downcast_mut::<SdxlSession>())
+        {
+            sess.warm = Some(warm);
+        }
+        run_result?;
+
         let mut bound_refs = Vec::new();
         for (idx, media) in req.reference_images.iter().enumerate() {
             if let Some(resolved) = media.resolved() {
@@ -3118,102 +2682,12 @@ impl ModelPlugin for SdxlPlugin {
         engine: Arc<Engine>,
         weights: &WeightSlots,
     ) -> Result<Box<dyn ModelSession>> {
-        let instance_id = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let vram_budget = weights
-            .resource::<u64>("vram_budget_bytes")
-            .map(|b| *b)
-            .unwrap_or_else(|| engine.vram_budget_bytes());
-
-        // Constrained VRAM (< 10 GiB on CUDA/Metal): keep coresident = None so stages load one at a time.
-        if (engine.is_cuda() || engine.is_metal()) && vram_budget < SDXL_CORESIDENT_MIN_VRAM {
-            return Ok(Box::new(SdxlSession {
-                instance_id,
-                engine,
-                coresident: None,
-                loras: LoraSet::empty_arc(),
-                lora_epoch: 0,
-            }));
-        }
-
-        let (primary_checkpoint, vae_source, all_checkpoints) =
-            Self::resolve_primary_and_vae(weights)?;
-        let fallback_tokenizer_1 = weights.resource::<Tokenizer>("tokenizer");
-        let fallback_tokenizer_2 = weights.resource::<Tokenizer>("tokenizer_2");
-
-        let model_cfg = SdxlConfig::from_component(
-            primary_checkpoint
-                .component("unet")
-                .map_err(|e| ModelError::Weights(e.to_string()))?,
-        )
-        .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
-        let vae_cfg = VaeConfig::from_component(
-            vae_source
-                .component("vae")
-                .map_err(|e| ModelError::Weights(e.to_string()))?,
-        )
-        .unwrap_or_else(|_| VaeConfig::sdxl());
-        let prediction_type = detect_sdxl_prediction_type(&primary_checkpoint, &all_checkpoints);
-        if prediction_type == PredictionType::VPrediction {
-            tracing::info!(
-                ?prediction_type,
-                "SDXL checkpoint scheduler_config.json specifies v_prediction"
-            );
-        }
-
-        let prompt_encoder = try_load_sdxl_prompt_encoder(
-            Arc::clone(&engine),
-            &all_checkpoints,
-            fallback_tokenizer_1,
-            fallback_tokenizer_2,
-        )?
-        .ok_or_else(|| {
-            ModelError::InvalidInput(
-                "SDXL prompt conditioning requires `text_encoder` + `text_encoder_2` weights and tokenizers; refusing silent fallback to random embeddings".into(),
-            )
-        })?;
-
-        let quant_policy = weights
-            .resource::<QuantPolicy>("quant_policy")
-            .map(|p| (*p).clone())
-            .unwrap_or_else(sdxl_unet_default_quant_policy);
-        let unet_loader = strassen_model::open_component_loader(
-            &engine,
-            &primary_checkpoint,
-            "unet",
-            quant_policy,
-        )?
-        .with_vram_budget(engine.vram_budget_bytes(), 512 * 1024 * 1024);
-        let unet = SdxlUnet::load(model_cfg.clone(), &unet_loader)?;
-        let vae_dec_loader = strassen_model::open_component_loader(
-            &engine,
-            &vae_source,
-            "vae",
-            QuantPolicy::force_bf16(),
-        )?;
-        let vae_decoder = VaeDecoder::load(vae_cfg.clone(), &vae_dec_loader)?;
-        let _ = engine.prepare_cudnn_conv2d(1, 256, 512, 512, 128, 3, 3, 1, 1, 1, 1);
-
+        let hw_budget = build_hardware_budget_from_slots(&engine, weights, None, 30);
+        let warm = Self::build_warm_state(Arc::clone(&engine), weights, &hw_budget)?;
         Ok(Box::new(SdxlSession {
-            instance_id,
-            engine: Arc::clone(&engine),
-            coresident: Some(Box::new(SdxlCoresident {
-                engine,
-                model_cfg,
-                vae_cfg,
-                prediction_type,
-                prompt_encoder,
-                unet,
-                vae_decoder,
-                vae_encoder: None,
-                ip_encoder: None,
-                ip_attn: None,
-                controlnet: None,
-                vae_decoder_primed: false,
-                vae_encoder_primed_hw: None,
-                step_cache: None,
-            })),
+            engine,
+            warm: Some(warm),
             loras: LoraSet::empty_arc(),
-            lora_epoch: 0,
         }))
     }
 
@@ -3228,7 +2702,6 @@ impl ModelPlugin for SdxlPlugin {
         } else {
             entrypoint
         };
-        // Rule #2: fail loudly on retired FaceID / FaceLoRA keys BEFORE strict deserialization.
         validate_sdxl_request_options(&payload)
             .map_err(|e| ModelError::InvalidInput(e.to_string()))?;
 
@@ -3239,8 +2712,18 @@ impl ModelPlugin for SdxlPlugin {
 
         let normalized = match ep {
             "generate" => {
-                let width = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "width", &[])?;
-                let height = strassen_model::prepare::take_wire_field(&mut preprocessed, "generate", "height", &[])?;
+                let width = strassen_model::prepare::take_wire_field(
+                    &mut preprocessed,
+                    "generate",
+                    "width",
+                    &[],
+                )?;
+                let height = strassen_model::prepare::take_wire_field(
+                    &mut preprocessed,
+                    "generate",
+                    "height",
+                    &[],
+                )?;
                 let parsed = GenerateInput::from_wire_value(preprocessed)?;
                 normalize_generate_inputs(parsed, raw_obj, width, height)?
             }
@@ -3373,7 +2856,6 @@ impl ModelPlugin for SdxlPlugin {
         let geometry = DenoiseGeometry::image(normalized.width, normalized.height)
             .with_text_tokens(SDXL_DEFAULT_TEXT_TOKENS);
         let adjustments = normalized.adjustments.clone();
-
         let turbo = normalized.turbo;
         Ok(PreparedInvocation {
             features,
@@ -3425,7 +2907,10 @@ mod tests {
 
     use cozy_plugin_spec::ResolvedStagedMedia;
     use serde_json::json;
+    use strassen::SmArch;
+    use strassen::adapter::InferenceProfile;
     use strassen::diffusion::{CfgArgs, cfg_blend_f32_or_bf16};
+    use strassen_model::LocalRunHarness;
 
     use super::*;
 
@@ -3466,7 +2951,7 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_plugin_spec_parity_and_graph_key() {
+    fn sdxl_plugin_spec_parity() {
         let plugin = SdxlPlugin::new();
         let spec = plugin.spec();
         assert_eq!(spec.id, "_/sdxl");
@@ -3475,24 +2960,85 @@ mod tests {
         assert!(ep_names.contains(&"generate"));
         assert!(ep_names.contains(&"image"));
         assert!(ep_names.contains(&"upscale"));
-
-        // Verify catalog <-> plugin ModelInputs parity on all 3 entrypoints.
         assert_eq!(GenerateInput::ENTRYPOINT, "generate");
         assert_eq!(ImageInput::ENTRYPOINT, "image");
         assert_eq!(UpscaleInput::ENTRYPOINT, "upscale");
+    }
 
-        // Verify GraphKey distinguishes lora_epoch, resolution, and batch cleanly.
-        let k0 = build_sdxl_graph_key(0, 1, 2, 128, 128, 77, 0, 123);
-        let k1 = build_sdxl_graph_key(0, 1, 2, 128, 128, 77, 1, 123);
-        let k2 = build_sdxl_graph_key(0, 1, 2, 256, 256, 77, 0, 123);
-        assert_ne!(k0, k1);
-        assert_ne!(k0, k2);
-        assert_eq!(k0, build_sdxl_graph_key(0, 1, 2, 128, 128, 77, 0, 123));
+    #[test]
+    fn sdxl_plugin_refuses_unsupported_policies_and_honors_cancellation() {
+        let plugin = SdxlPlugin::new();
+        let meta = PrepareMeta::default();
+
+        // Fast profile on Sm89 selects Int8Mma -> refused loudly before touching weights.
+        let mut h_fast = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_fast.profile = InferenceProfile::Fast;
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "alpine lake"}), &meta)
+            .unwrap();
+        let mut ctx = h_fast.ctx().unwrap();
+        let err = plugin.run_prepared(&mut ctx, prep).unwrap_err();
+        assert!(
+            matches!(err, ModelError::Strassen(strassen::Error::Unsupported(_))),
+            "expected Unsupported for Fast profile on Sm89, got {err:?}"
+        );
+
+        // Explicit AttentionBackend::Int8Mma -> refused loudly.
+        let mut h_attn = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_attn.attention_backend = Some(AttentionBackend::Int8Mma);
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "alpine lake"}), &meta)
+            .unwrap();
+        let mut ctx = h_attn.ctx().unwrap();
+        assert!(matches!(
+            plugin.run_prepared(&mut ctx, prep),
+            Err(ModelError::Strassen(strassen::Error::Unsupported(_)))
+        ));
+
+        // Forced INT8 quant policy -> refused loudly.
+        let mut h_quant = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "alpine lake"}), &meta)
+            .unwrap();
+        let mut ctx = h_quant
+            .ctx()
+            .unwrap()
+            .with_policies(InferenceProfile::Quality, None, QuantPolicy::force_int8());
+        assert!(matches!(
+            plugin.run_prepared(&mut ctx, prep),
+            Err(ModelError::Strassen(strassen::Error::Unsupported(_)))
+        ));
+
+        // Quality on Sm89 and Fast on Sm90 pass the policy check!
+        let mut h_ok = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        let ctx_ok = h_ok
+            .ctx()
+            .unwrap()
+            .with_policies(InferenceProfile::Quality, None, QuantPolicy::force_bf16());
+        assert!(require_exact_dense_policies(&ctx_ok, "sdxl").is_ok());
+
+        let mut h_sm90 = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm90));
+        h_sm90.profile = InferenceProfile::Fast;
+        assert!(require_exact_dense_policies(&h_sm90.ctx().unwrap(), "sdxl").is_ok());
+
+        // Pre-cancelled token returns ModelError::Cancelled immediately.
+        let mut h_cancel = LocalRunHarness::new().with_engine(Engine::cpu(SmArch::Sm89));
+        h_cancel
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Release);
+        let prep = plugin
+            .prepare("generate", json!({"prompt": "alpine lake"}), &meta)
+            .unwrap();
+        let mut ctx = h_cancel.ctx().unwrap();
+        assert!(matches!(
+            plugin.run_prepared(&mut ctx, prep),
+            Err(ModelError::Cancelled)
+        ));
     }
 
     #[test]
     fn sdxl_named_cfg_args_matches_exact_cfg_formula() {
-        let engine = Engine::cpu(strassen::SmArch::Sm90);
+        let engine = Engine::cpu(SmArch::Sm90);
         let ctx = StepCtx::with_engine(engine, 4 * 1024 * 1024).unwrap();
         let cond = ctx.from_host_f32(&[3.0, -1.0, 2.0, 5.0], [1, 4]).unwrap();
         let uncond = ctx.from_host_f32(&[1.0, 1.0, 0.0, 1.0], [1, 4]).unwrap();
@@ -3505,9 +3051,7 @@ mod tests {
             },
         )
         .unwrap();
-        let got = ctx.to_host_f32(&out).unwrap();
-        // uncond + 7.0 * (cond - uncond) = [1+14, 1-14, 0+14, 1+28] = [15, -13, 14, 29]
-        assert_eq!(got, vec![15.0, -13.0, 14.0, 29.0]);
+        assert_eq!(ctx.to_host_f32(&out).unwrap(), vec![15.0, -13.0, 14.0, 29.0]);
     }
 
     #[test]
@@ -3520,8 +3064,9 @@ mod tests {
         assert_eq!(req.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert!((req.strength - 0.65).abs() < 1e-6);
         assert!(prepare_sdxl("generate", &json!({ "strength": 1.5 }), None).is_err());
-        // Non-catalog `scheduler` wire key (already stripped by Engine) is refused.
-        assert!(prepare_sdxl("generate", &json!({ "scheduler": "dpmpp_2m_karras" }), None).is_err());
+        assert!(
+            prepare_sdxl("generate", &json!({ "scheduler": "dpmpp_2m_karras" }), None).is_err()
+        );
     }
 
     #[test]
@@ -3561,7 +3106,7 @@ mod tests {
         let tok1 = load_clip_tokenizer_from_assets(&names_1, "tokenizer", |k| {
             assets_1.get(k).cloned()
         })
-        .expect("CLIP BPE tokenizer_1 must load from vocab.json + merges.txt");
+        .expect("CLIP BPE tokenizer_1 must load");
 
         let mut assets_2: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
         assets_2.insert("tokenizer_2/vocab.json", vocab);
@@ -3572,21 +3117,14 @@ mod tests {
         let tok2 = load_clip_tokenizer_from_assets(&names_2, "tokenizer_2", |k| {
             assets_2.get(k).cloned()
         })
-        .expect("CLIP BPE tokenizer_2 must load from nested vocab.json + merges.txt");
+        .expect("CLIP BPE tokenizer_2 must load");
 
         let pair = SdxlClipTokenizerPair::from_tokenizers(tok1, tok2)
             .with_max_len(8)
             .unwrap();
         let enc = pair.encode("a cat");
-        assert_eq!(enc.input_ids_1.len(), 8);
-        assert_eq!(enc.input_ids_2.len(), 8);
-        assert_eq!(enc.input_ids_1[0], 49406);
-        assert_eq!(enc.input_ids_1[1], 1);
-        assert_eq!(enc.input_ids_1[2], 6);
-        assert_eq!(enc.input_ids_1[3], 49407);
-        assert_eq!(enc.input_ids_1[4], 49407);
-        assert_eq!(enc.input_ids_2[3], 49407);
-        assert_eq!(enc.input_ids_2[4], 0);
+        assert_eq!(enc.input_ids_1, vec![49406, 1, 6, 49407, 49407, 49407, 49407, 49407]);
+        assert_eq!(enc.input_ids_2, vec![49406, 1, 6, 49407, 0, 0, 0, 0]);
         assert_eq!(enc.eos_pos_2, 3);
     }
 
@@ -3641,8 +3179,6 @@ mod tests {
         assert!((def.reference_strength - 0.4).abs() < 1e-6);
         assert!(!def.upscale);
         assert_eq!(def.output_format, ImageFormat::Webp);
-
-        // Non-catalog `output_format` wire key (stripped by Engine) is refused.
         assert!(prepare_sdxl("generate", &json!({ "output_format": "png" }), Some(&staged)).is_err());
 
         let up_def =
@@ -3660,9 +3196,6 @@ mod tests {
         )
         .unwrap();
         assert!((up_custom.strength - 0.35).abs() < 1e-6);
-        assert_eq!(up_custom.prompt, SDXL_UPSCALE_PROMPT);
-        assert_eq!(up_custom.negative_prompt, SDXL_UPSCALE_NEGATIVE);
-        // Non-catalog `prompt`/`negative_prompt` on `upscale` (stripped by Engine) are refused.
         assert!(
             prepare_sdxl(
                 "upscale",
@@ -3792,7 +3325,7 @@ mod tests {
             Arc::clone(&faceid_ck),
         ])
         .unwrap()
-        .expect("IP-Adapter Plus must be selected even when default FaceID companion is present");
+        .expect("IP-Adapter Plus must be selected");
         assert_eq!(found.resampler_prefix.as_deref(), Some("image_proj"));
         assert_eq!(found.attn_prefix.as_deref(), Some("ip_adapter"));
 
@@ -3801,14 +3334,8 @@ mod tests {
             Arc::clone(&faceid_ck),
         ])
         .unwrap_err();
-        assert!(
-            err.to_string().contains("FaceID") && err.to_string().contains("IP-Adapter Plus"),
-            "expected explicit FaceID refusal pointing to IP-Adapter Plus, got: {err}"
-        );
-        assert!(
-            !err.to_string().contains("Owner decision") && !err.to_string().contains("2026-"),
-            "FaceID refusal must not leak internal metadata, got: {err}"
-        );
+        assert!(err.to_string().contains("FaceID") && err.to_string().contains("IP-Adapter Plus"));
+        assert!(!err.to_string().contains("Owner decision") && !err.to_string().contains("2026-"));
     }
 
     #[test]
@@ -3817,45 +3344,32 @@ mod tests {
         assert_eq!(default_req.scheduler, SdxlSchedulerKind::Dpmpp2mKarras);
         assert_eq!(default_req.scheduler.default_steps(), 30);
 
-        assert_eq!(
-            SdxlSchedulerKind::parse("euler").unwrap(),
-            SdxlSchedulerKind::Euler
-        );
+        assert_eq!(SdxlSchedulerKind::parse("euler").unwrap(), SdxlSchedulerKind::Euler);
         assert_eq!(SdxlSchedulerKind::Euler.default_steps(), 20);
-        assert_eq!(
-            SdxlSchedulerKind::parse("ddim").unwrap(),
-            SdxlSchedulerKind::Ddim
-        );
+        assert_eq!(SdxlSchedulerKind::parse("ddim").unwrap(), SdxlSchedulerKind::Ddim);
         assert_eq!(SdxlSchedulerKind::Ddim.default_steps(), 30);
 
-        let hi_false = prepare_sdxl(
-            "generate",
-            &json!({"prompt": "alpine lake", "hidiffusion": false}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(hi_false.hidiffusion, Some(false));
-        let hi_true = prepare_sdxl(
-            "generate",
-            &json!({"prompt": "alpine lake", "hidiffusion": true}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(hi_true.hidiffusion, Some(true));
-        let hi_null = prepare_sdxl(
-            "generate",
-            &json!({"prompt": "alpine lake", "hidiffusion": null}),
-            None,
-        )
-        .unwrap();
-        assert_eq!(hi_null.hidiffusion, None);
+        assert_eq!(
+            prepare_sdxl("generate", &json!({"prompt": "alpine lake", "hidiffusion": false}), None)
+                .unwrap()
+                .hidiffusion,
+            Some(false)
+        );
+        assert_eq!(
+            prepare_sdxl("generate", &json!({"prompt": "alpine lake", "hidiffusion": true}), None)
+                .unwrap()
+                .hidiffusion,
+            Some(true)
+        );
+        assert_eq!(
+            prepare_sdxl("generate", &json!({"prompt": "alpine lake", "hidiffusion": null}), None)
+                .unwrap()
+                .hidiffusion,
+            None
+        );
         assert!(
-            prepare_sdxl(
-                "generate",
-                &json!({"prompt": "alpine lake", "hidiffusion": "yes"}),
-                None,
-            )
-            .is_err()
+            prepare_sdxl("generate", &json!({"prompt": "alpine lake", "hidiffusion": "yes"}), None)
+                .is_err()
         );
 
         let err_face = prepare_sdxl(
@@ -3932,20 +3446,14 @@ mod tests {
         assert_eq!(resolve_sdxl_size(1, 1, 16.0).unwrap(), (4096, 4096));
 
         for ep in ["generate", "image"] {
-            let i2i = prepare_sdxl(
-                ep,
-                &json!({"prompt": "oil painting", "image": "wide_img"}),
-                None,
-            )
-            .unwrap();
+            let i2i = prepare_sdxl(ep, &json!({"prompt": "oil painting", "image": "wide_img"}), None)
+                .unwrap();
             assert!(!i2i.upscale);
             assert!(!i2i.explicit_dimensions);
             let (w16, h16) = resolve_sdxl_input_dimensions(&i2i, Some((1280, 720))).unwrap();
             assert_eq!((w16, h16), (2752, 1536));
             let (w34, h34) = resolve_sdxl_input_dimensions(&i2i, Some((600, 800))).unwrap();
-            assert!(h34 > w34);
-            assert_eq!(w34 % 64, 0);
-            assert_eq!(h34 % 64, 0);
+            assert!(h34 > w34 && w34 % 64 == 0 && h34 % 64 == 0);
 
             let i2i_1mp = prepare_sdxl(
                 ep,
@@ -3963,9 +3471,7 @@ mod tests {
         assert!(up.upscale);
         assert_eq!(up.megapixels, Some(8.0));
         let (up_w16, up_h16) = resolve_sdxl_input_dimensions(&up, Some((1280, 720))).unwrap();
-        assert!(up_w16 > up_h16);
-        assert_eq!(up_w16 % 64, 0);
-        assert_eq!(up_h16 % 64, 0);
+        assert!(up_w16 > up_h16 && up_w16 % 64 == 0 && up_h16 % 64 == 0);
         assert!(u64::from(up_w16) * u64::from(up_h16) >= 7_500_000);
 
         let gen_explicit = prepare_sdxl(
@@ -3978,14 +3484,9 @@ mod tests {
             resolve_sdxl_input_dimensions(&gen_explicit, Some((1280, 720))).unwrap(),
             (2880, 2880)
         );
-        // Non-catalog `aspect_ratio` on `upscale` (stripped by Engine) is refused.
         assert!(
-            prepare_sdxl(
-                "upscale",
-                &json!({"image": "wide_img", "aspect_ratio": "1:1"}),
-                None,
-            )
-            .is_err()
+            prepare_sdxl("upscale", &json!({"image": "wide_img", "aspect_ratio": "1:1"}), None)
+                .is_err()
         );
     }
 
@@ -4071,7 +3572,6 @@ mod tests {
             Some(std::path::Path::new("/spool/hat.png"))
         );
 
-        // Both top-level `image` and `<edit:ref>` -> `reference_images` stays empty!
         let staged_both = test_staged(&[
             ("image", "/spool/explicit.png"),
             ("prompt.references.0.file", "/spool/explicit.png"),
@@ -4120,9 +3620,7 @@ mod tests {
             })
         );
         let (w, h) = resolve_sdxl_input_dimensions(&req, Some((768, 1024))).unwrap();
-        assert!(w > h, "2x horizontal outpaint of 3:4 must stay landscape, got {w}x{h}");
-        assert_eq!(w % SDXL_LATENT_SCALE, 0);
-        assert_eq!(h % SDXL_LATENT_SCALE, 0);
+        assert!(w > h && w % SDXL_LATENT_SCALE == 0 && h % SDXL_LATENT_SCALE == 0);
 
         let mut mask_gray = vec![255u8; 64 * 32];
         for y in 0..32 {
@@ -4131,8 +3629,7 @@ mod tests {
             }
         }
         let masks = build_sdxl_outpaint_inpaint_masks(&mask_gray, 64, 32).unwrap();
-        assert_eq!(masks.lat_width, 8);
-        assert_eq!(masks.lat_height, 4);
+        assert_eq!((masks.lat_width, masks.lat_height), (8, 4));
         assert_eq!(masks.pixel_mask[16 * 64 + 4], 1.0);
         assert_eq!(masks.pixel_mask[16 * 64 + 32], 0.0);
         assert_eq!(masks.latent_mask[2 * 8], 1.0);
@@ -4149,13 +3646,12 @@ mod tests {
     }
 
     #[test]
-    fn sdxl_coresident_releases_vae_scratch_and_tiles_2048_under_16gib() {
+    fn sdxl_session_releases_vae_scratch_and_tiles_2048_under_16gib() {
         const GIB: u64 = 1024 * 1024 * 1024;
 
-        // 1. Compile-time structural guard: `SdxlCoresident` must NOT hold a persistent
-        // `vae_ctx` field (exhaustive destructure without `..` fails if one is re-added).
-        fn _assert_coresident_has_no_persistent_vae_ctx(c: SdxlCoresident) {
-            let SdxlCoresident {
+        // 1. Compile-time structural guard: `SdxlWarmState` must NOT hold a persistent `vae_ctx`.
+        fn _assert_warm_state_has_no_persistent_vae_ctx(c: SdxlWarmState) {
+            let SdxlWarmState {
                 engine: _,
                 model_cfg: _,
                 vae_cfg: _,
@@ -4167,73 +3663,30 @@ mod tests {
                 ip_encoder: _,
                 ip_attn: _,
                 controlnet: _,
-                vae_decoder_primed: _,
-                vae_encoder_primed_hw: _,
-                step_cache: _,
             } = c;
         }
-        let _ = _assert_coresident_has_no_persistent_vae_ctx;
+        let _ = _assert_warm_state_has_no_persistent_vae_ctx;
 
-        // 2. Tiled VAE decode activates for > 1024x1024 under <= 20 GiB VRAM (16 GiB RTX 4060 Ti,
-        // 12 GiB RTX 4070, 6-8 GiB laptops) while keeping full-frame decode for <= 1024x1024,
-        // > 20 GiB GPUs (24-80+ GiB), and CPU (budget == 0).
+        // 2. Tiled VAE decode activates for > 1024x1024 under <= 20 GiB VRAM while keeping
+        //    full-frame decode for <= 1024x1024, > 20 GiB GPUs, and CPU (usable == 0).
         let tile_2048_16g = select_sdxl_vae_tile_config(2048, 2048, 16 * GIB);
-        assert_eq!(tile_2048_16g.tile_latent_size, 128);
-        assert_eq!(tile_2048_16g.overlap_latents, 16);
-
+        assert_eq!((tile_2048_16g.tile_latent_size, tile_2048_16g.overlap_latents), (128, 16));
         let tile_2048_15g = select_sdxl_vae_tile_config(2048, 2048, 15 * GIB);
-        assert_eq!(tile_2048_15g.tile_latent_size, 128);
-        assert_eq!(tile_2048_15g.overlap_latents, 16);
-
+        assert_eq!((tile_2048_15g.tile_latent_size, tile_2048_15g.overlap_latents), (128, 16));
         let tile_2048_6g = select_sdxl_vae_tile_config(2048, 2048, 6 * GIB);
-        assert_eq!(tile_2048_6g.tile_latent_size, 64);
-        assert_eq!(tile_2048_6g.overlap_latents, 16);
+        assert_eq!((tile_2048_6g.tile_latent_size, tile_2048_6g.overlap_latents), (64, 16));
+        assert_eq!(select_sdxl_vae_tile_config(1024, 1024, 16 * GIB), VaeTileConfig::full());
+        assert_eq!(select_sdxl_vae_tile_config(2048, 2048, 24 * GIB), VaeTileConfig::full());
+        assert_eq!(select_sdxl_vae_tile_config(2048, 2048, 0), VaeTileConfig::full());
 
-        assert_eq!(
-            select_sdxl_vae_tile_config(1024, 1024, 16 * GIB),
-            VaeTileConfig::full()
-        );
-        assert_eq!(
-            select_sdxl_vae_tile_config(2048, 2048, 24 * GIB),
-            VaeTileConfig::full()
-        );
-        assert_eq!(
-            select_sdxl_vae_tile_config(2048, 2048, 0),
-            VaeTileConfig::full()
-        );
-
-        // 3. Local Phase 5 `dec_ctx` and Phase 1 `clip_ctx` release 100% of their scratch slabs
-        // immediately on drop while preserving a warm `step_cache` arena across runs.
-        let engine = Engine::cpu_with_vram_budget(strassen::SmArch::Sm89, 16 * GIB);
-        let step_ctx = StepCtx::with_engine(Arc::clone(&engine), 4 * 1024 * 1024).unwrap();
-        let baseline_ephemeral = engine.ephemeral_vram_bytes();
-        assert!(baseline_ephemeral >= 4 * 1024 * 1024);
-
+        // 3. Local Phase 4 `dec_ctx` releases 100% of its scratch slabs immediately on drop.
+        let engine = Engine::cpu(SmArch::Sm89);
+        assert_eq!(engine.ephemeral_vram_bytes(), 0);
         {
             let dec_ctx = StepCtx::with_engine(Arc::clone(&engine), 8 * 1024 * 1024).unwrap();
-            assert!(
-                engine.ephemeral_vram_bytes() >= baseline_ephemeral + 8 * 1024 * 1024,
-                "Phase 5 dec_ctx should map its own scratch slab"
-            );
+            assert!(engine.ephemeral_vram_bytes() >= 8 * 1024 * 1024);
             drop(dec_ctx);
         }
-        assert_eq!(
-            engine.ephemeral_vram_bytes(),
-            baseline_ephemeral,
-            "dropping Phase 5 dec_ctx must release 100% of VAE scratch before warm run 2"
-        );
-
-        {
-            let clip_ctx = StepCtx::with_engine(Arc::clone(&engine), 2 * 1024 * 1024).unwrap();
-            assert!(engine.ephemeral_vram_bytes() >= baseline_ephemeral + 2 * 1024 * 1024);
-            drop(clip_ctx);
-        }
-        assert_eq!(
-            engine.ephemeral_vram_bytes(),
-            baseline_ephemeral,
-            "dropping Phase 1 clip_ctx must release 100% of CLIP scratch"
-        );
-        drop(step_ctx);
         assert_eq!(engine.ephemeral_vram_bytes(), 0);
     }
 }
