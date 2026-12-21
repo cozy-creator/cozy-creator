@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use api::calcifer::{Run, Status};
 use api::error::{Error, Kind};
-use api::calcifer::hub::{ModelQuantize, job};
+use api::calcifer::hub::{ModelQuantize, QuantizeLane, job};
 
 use super::Quantize;
 use crate::Context;
@@ -58,19 +58,24 @@ impl PreparedPackage {
 pub(crate) async fn quantize(ctx: &Context, args: Quantize) -> Result<ExitCode, Error> {
     let on = args.placement.on()?;
     let prepared = PreparedPackage::prepare(ctx, &args.package).await?;
-    let (code, _, _) = run_prepared(ctx, &args.model, &args.lane, &prepared, on, true).await?;
+    let lane = match args.recipe {
+        Some(recipe) => QuantizeLane::Pinned { name: args.lane, recipe },
+        None => QuantizeLane::Auto(args.lane),
+    };
+    let (code, _, _) = run_prepared(ctx, &args.model, lane, &prepared, on, true).await?;
     Ok(code)
 }
 
 pub(crate) async fn run_prepared(
     ctx: &Context,
     model: &str,
-    lane: &str,
+    lane: QuantizeLane,
     prepared: &PreparedPackage,
     on: Option<api::calcifer::On>,
     show_next: bool,
 ) -> Result<(ExitCode, Option<api::machine::CheckpointRef>, Option<String>), Error> {
-    let ask = ModelQuantize { model: model.to_owned(), lane: lane.to_owned(), package: prepared.package.clone() };
+    let ask = ModelQuantize { model: model.to_owned(), lane, package: prepared.package.clone() };
+    let lane = ask.lane.name();
     let run = crate::run::job(ctx, job::MODEL_QUANTIZE, &ask, on, prepared.code.clone(), prepared.project.clone()).await?;
     // Its install, no longer followed: nothing was called.
     let run = if settled(&run) { run } else { carry_out(ctx, run).await? };
