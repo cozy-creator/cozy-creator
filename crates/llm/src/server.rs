@@ -61,7 +61,8 @@ use crate::gguf_cache::{
 #[cfg(test)]
 use crate::loader::open_checkpoint_by_id;
 use crate::loader::{
-    GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights, PinnedModelWeightsBuilder,
+    open_checkpoint_by_id_read_only, GgufMetadataPlan, LoadPlanOptions, PinnedModelWeights,
+    PinnedModelWeightsBuilder,
 };
 use crate::lora::LoraOverlay;
 use crate::mmproj::{
@@ -4800,25 +4801,11 @@ fn open_binding_checkpoint(
             })
             .collect::<Result<Vec<_>, _>>()?;
         return store
-            .view(&header, &own)
+            .view_unvalidated(&header, &own)
             .map_err(|e| format!("open memory view: {e}"));
     }
 
-    let hex = binding.snapshot.strip_prefix("sha256:").unwrap_or(&binding.snapshot);
-    if !tensorfs::format::is_digest(hex) {
-        return Err(format!(
-            "checkpoint id `{}` is not a 64-hex sha256 digest",
-            binding.snapshot
-        ));
-    }
-    store.checkpoint_by_digest(hex).map_err(|e| match e {
-        tensorfs::store::Error::Absent(sha) => format!(
-            "checkpoint `{}` is not downloaded locally \
-             (TensorFS object {sha} is absent — check that this model was fetched)",
-            binding.snapshot
-        ),
-        other => format!("open checkpoint `{}`: {other}", binding.snapshot),
-    })
+    open_checkpoint_by_id_read_only(store, &binding.snapshot)
 }
 
 fn mark_cancelled(registry: &Mutex<HashMap<String, Arc<AtomicBool>>>, request_id: &str) {
@@ -9960,6 +9947,54 @@ mod tests {
                 project_scope: None,
             });
             assert_eq!(hs_reply["ok"], true);
+        }
+    }
+
+    #[test]
+    fn open_binding_checkpoint_accepts_q4_0_and_mxfp4_while_strict_readonly_refuses() {
+        use crate::loader::{resolve_tensor_ggml, test_q4_0_mxfp4_fixture, ResolvedSource};
+        use tensorfs::store::StoreWriter;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut writer = StoreWriter::open_exclusive(dir.path()).expect("open writer");
+        writer
+            .complete_reconciliation(&std::collections::BTreeSet::new(), &std::collections::BTreeSet::new())
+            .expect("reconcile");
+        let (header_ref, header_bytes, tree_ref) = test_q4_0_mxfp4_fixture(&mut writer);
+
+        let ro = ReadOnlyStore::open(dir.path()).expect("open readonly");
+        // Strassen's strict ExecLayout::validate_header invariant MUST remain intact.
+        for err in [
+            ro.checkpoint_by_digest(&header_ref.sha256),
+            ro.at_checkpoint(&tree_ref),
+            ro.view(&header_bytes, &[]),
+        ] {
+            assert!(
+                err.unwrap_err().to_string().contains("ggml.q4_0"),
+                "strict ReadOnlyStore open must keep refusing ggml.q4_0"
+            );
+        }
+
+        // cozy-llm's open_binding_checkpoint MUST accept header digest, commit tree digest, and
+        // inline view for Q4_0 + MXFP4 checkpoints.
+        for binding in [
+            executor_api::Binding { snapshot: header_ref.id(), ..executor_api::Binding::default() },
+            executor_api::Binding { snapshot: tree_ref.id(), ..executor_api::Binding::default() },
+            executor_api::Binding {
+                view: Some(executor_api::View {
+                    header: base64::engine::general_purpose::STANDARD.encode(&header_bytes),
+                    own: Vec::new(),
+                }),
+                ..executor_api::Binding::default()
+            },
+        ] {
+            let ck = open_binding_checkpoint(&ro, &binding)
+                .expect("cozy-llm must open Q4_0 + MXFP4 checkpoint cleanly");
+            assert_eq!(resolve_tensor_ggml(ck.tensor("model", "blk.0.attn_q.weight").unwrap()).unwrap().ggml_type.name, "q4_0");
+            let resolved_mx = resolve_tensor_ggml(ck.tensor("model", "blk.0.attn_k.weight").unwrap()).unwrap();
+            assert_eq!(resolved_mx.ggml_type.name, "q8_0");
+            assert!(matches!(resolved_mx.source, ResolvedSource::TranscodeEncodedToQ8_0 { .. }));
+            assert_eq!(ck.read("model", "blk.0.attn_k.weight").unwrap().len(), 2 * 32 * 4);
         }
     }
 }

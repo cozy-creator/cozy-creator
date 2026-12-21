@@ -245,11 +245,15 @@ impl ReadOnlyStore {
         Ok(Tree::from_json(&self.read_document(tree)?)?)
     }
 
-    /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`], enforcing
-    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
-    pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
+    /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`] without
+    /// enforcing Strassen's closed [`crate::ExecLayout::validate_header`] allowlist.
+    ///
+    /// Intended for consumers with broader scheme support (such as `cozy-llm`, which handles all
+    /// `ggml.*` block types and decodable schemes like `mxfp4`, `mxfp8`, `gptq.*`, `awq.*`, and
+    /// `bnb.*` and validates per-tensor on load). Strassen weight loaders MUST continue using
+    /// [`Self::checkpoint`] / [`Self::open_canonical_checkpoint`].
+    pub fn checkpoint_unvalidated(&self, header: &ObjectRef) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(&self.read_document(header)?)?;
-        crate::ExecLayout::validate_header(&parsed)?;
         Ok(Checkpoint::from_store(
             self.clone(),
             header.clone(),
@@ -258,19 +262,27 @@ impl ReadOnlyStore {
         ))
     }
 
+    /// Open a read-only [`Checkpoint`] by its `.cozytensors` header [`ObjectRef`], enforcing
+    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
+    pub fn checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
+        let ck = self.checkpoint_unvalidated(header)?;
+        ck.validate_canonical()?;
+        Ok(ck)
+    }
+
     /// Open a read-only [`Checkpoint`] by header [`ObjectRef`] and strictly enforce
     /// [`crate::ExecLayout::validate_header`] before returning (`tfs-315`, `tfs-316`).
     pub fn open_canonical_checkpoint(&self, header: &ObjectRef) -> Result<Checkpoint> {
         self.checkpoint(header)
     }
 
-    /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`], enforcing
-    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
-    pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
+    /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`] without enforcing
+    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm` and
+    /// other broader-scheme consumers).
+    pub fn at_checkpoint_unvalidated(&self, tree: &ObjectRef) -> Result<Checkpoint> {
         let parsed_tree = self.tree(tree)?;
         let (_, header_ref) = parsed_tree.header()?;
         let parsed_header = Header::from_cbor(&self.read_document(header_ref)?)?;
-        crate::ExecLayout::validate_header(&parsed_header)?;
         let repo_files = parsed_tree
             .repo_files()
             .map(|(p, r)| (p.to_owned(), r.clone()))
@@ -283,9 +295,19 @@ impl ReadOnlyStore {
         ))
     }
 
+    /// Open a read-only [`Checkpoint`] from a commit [`Tree`] [`ObjectRef`], enforcing
+    /// canonical [`crate::ExecLayout::validate_header`] fail-closed before returning (`tfs-315`).
+    pub fn at_checkpoint(&self, tree: &ObjectRef) -> Result<Checkpoint> {
+        let ck = self.at_checkpoint_unvalidated(tree)?;
+        ck.validate_canonical()?;
+        Ok(ck)
+    }
+
     /// Open a read-only [`Checkpoint`] by 64-hex-char digest (auto-detecting commit tree JSON
-    /// vs CBOR `.cozytensors` header), enforcing [`crate::ExecLayout::validate_header`] (`tfs-315`).
-    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
+    /// vs CBOR `.cozytensors` header) without enforcing Strassen's closed
+    /// [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm` and other broader-scheme
+    /// consumers).
+    pub fn checkpoint_by_digest_unvalidated(&self, sha256: &str) -> Result<Checkpoint> {
         let path = self.blob_path(sha256)?;
         let mut file = self.open_blob(sha256)?;
         let length = file.metadata().map_err(fail("stat", &path))?.len();
@@ -300,11 +322,10 @@ impl ReadOnlyStore {
         drop(file);
         if bytes.first() == Some(&b'{') && Tree::from_json(&bytes).is_ok() {
             let tree_ref = ObjectRef::new(sha256, bytes.len() as u64)?;
-            return self.at_checkpoint(&tree_ref);
+            return self.at_checkpoint_unvalidated(&tree_ref);
         }
         let header_ref = ObjectRef::new(sha256, bytes.len() as u64)?;
         let parsed = Header::from_cbor(&bytes)?;
-        crate::ExecLayout::validate_header(&parsed)?;
         Ok(Checkpoint::from_store(
             self.clone(),
             header_ref,
@@ -313,11 +334,19 @@ impl ReadOnlyStore {
         ))
     }
 
+    /// Open a read-only [`Checkpoint`] by 64-hex-char digest (auto-detecting commit tree JSON
+    /// vs CBOR `.cozytensors` header), enforcing [`crate::ExecLayout::validate_header`] (`tfs-315`).
+    pub fn checkpoint_by_digest(&self, sha256: &str) -> Result<Checkpoint> {
+        let ck = self.checkpoint_by_digest_unvalidated(sha256)?;
+        ck.validate_canonical()?;
+        Ok(ck)
+    }
+
     /// Open a read-only in-memory checkpoint view (`header` CBOR + caller-owned small objects
-    /// `own`) backed by this store without writing any files or locks (`tfs-315`).
-    pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
+    /// `own`) backed by this store without writing any files or locks and without enforcing
+    /// Strassen's closed [`crate::ExecLayout::validate_header`] allowlist (for `cozy-llm`).
+    pub fn view_unvalidated(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
         let parsed = Header::from_cbor(header)?;
-        crate::ExecLayout::validate_header(&parsed)?;
         let own_map: std::collections::BTreeMap<String, std::sync::Arc<[u8]>> = own
             .iter()
             .map(|b| (ObjectRef::of(b).sha256, std::sync::Arc::from(b.as_slice())))
@@ -328,5 +357,13 @@ impl ReadOnlyStore {
             parsed,
             own_map,
         ))
+    }
+
+    /// Open a read-only in-memory checkpoint view (`header` CBOR + caller-owned small objects
+    /// `own`) backed by this store without writing any files or locks (`tfs-315`).
+    pub fn view(&self, header: &[u8], own: &[Vec<u8>]) -> Result<Checkpoint> {
+        let ck = self.view_unvalidated(header, own)?;
+        ck.validate_canonical()?;
+        Ok(ck)
     }
 }

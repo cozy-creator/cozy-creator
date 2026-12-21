@@ -54,6 +54,100 @@ pub fn open_checkpoint_by_id(
     })
 }
 
+/// Open a TensorFS checkpoint from a read-only `store` by its header or commit tree digest
+/// (`sha256:<hex>` or `<hex>`), bypassing Strassen's closed `ExecLayout` allowlist so `cozy-llm`
+/// can load all `ggml.*` types (`Q4_0`, `Q3_K_M`, `IQ4_XS`, etc.) and decodable schemes (`mxfp4`,
+/// `mxfp8`, `gptq.*`, `awq.*`, `bnb.*`).
+pub fn open_checkpoint_by_id_read_only(
+    store: &tensorfs::store::ReadOnlyStore,
+    header_id: &str,
+) -> std::result::Result<Checkpoint, String> {
+    let hex = header_id.strip_prefix("sha256:").unwrap_or(header_id);
+    if !tensorfs::format::is_digest(hex) {
+        return Err(format!(
+            "checkpoint id `{header_id}` is not a 64-hex sha256 digest"
+        ));
+    }
+    store.checkpoint_by_digest_unvalidated(hex).map_err(|e| match e {
+        tensorfs::store::Error::Absent(sha) => format!(
+            "checkpoint `{header_id}` is not downloaded locally \
+             (TensorFS object {sha} is absent — check that this model was fetched)"
+        ),
+        other => format!("open checkpoint `{header_id}`: {other}"),
+    })
+}
+
+/// Build a spec-valid `ggml.q4_0` + OCP `mxfp4` test checkpoint (`(header_ref, header_bytes, tree_ref)`).
+#[cfg(test)]
+pub(crate) fn test_q4_0_mxfp4_fixture(
+    writer: &mut tensorfs::store::StoreWriter,
+) -> (tensorfs::format::ObjectRef, Vec<u8>, tensorfs::format::ObjectRef) {
+    use tensorfs::format::{ClassRef, Config, Encoding, Header, Tree, Value as FmtValue};
+
+    let mut chunk = vec![0u8; 12288];
+    (chunk[8192], chunk[8193]) = (127, 127); // F8_E8M0 exponent 127 = 2^0 = 1.0
+    let chunk_ref = writer.put_bytes(&chunk).expect("put chunk");
+    let header = Header::new(
+        vec![chunk_ref],
+        None,
+        vec![Component {
+            name: "model".into(),
+            class: ClassRef::new("transformers", "4", "LlamaForCausalLM"),
+            config: Config::new(),
+            tensors: vec![
+                Tensor {
+                    key: "blk.0.attn_q.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "ggml.q4_0".into(),
+                            params: BTreeMap::from([("block_size".into(), FmtValue::Int(32))]),
+                        },
+                        parts: vec![Part {
+                            role: "blocks".into(), dtype: Dtype::U8, shape: vec![2, 1, 18],
+                            chunk: 0, offset: 0, length: 36,
+                        }],
+                    },
+                },
+                Tensor {
+                    key: "blk.0.attn_k.weight".into(),
+                    dtype: Dtype::F32,
+                    shape: vec![2, 32],
+                    body: Body::Encoded {
+                        encoding: Encoding {
+                            scheme: "mxfp4".into(),
+                            params: BTreeMap::from([
+                                ("block_size".into(), FmtValue::Int(32)),
+                                ("transposed".into(), FmtValue::Bool(false)),
+                            ]),
+                        },
+                        parts: vec![
+                            Part {
+                                role: "weight".into(), dtype: Dtype::F4, shape: vec![2, 32],
+                                chunk: 0, offset: 4096, length: 32,
+                            },
+                            Part {
+                                role: "scale".into(), dtype: Dtype::F8_E8M0, shape: vec![2, 1],
+                                chunk: 0, offset: 8192, length: 2,
+                            },
+                        ],
+                    },
+                },
+            ],
+            assets: BTreeMap::new(),
+            config_file: None,
+        }],
+        BTreeMap::new(),
+    )
+    .expect("header");
+    let header_bytes = header.to_cbor().expect("cbor");
+    let header_ref = writer.put_bytes(&header_bytes).expect("put header");
+    let tree = Tree::of("q4_0", header_ref.clone(), &BTreeMap::new()).expect("tree");
+    let tree_ref = writer.put_bytes(&tree.to_json().expect("tree json")).expect("put tree");
+    (header_ref, header_bytes, tree_ref)
+}
+
 /// Errors raised while building or reading a `cozytensors` → `libllama` load plan.
 #[derive(Debug, thiserror::Error)]
 pub enum LoadError {

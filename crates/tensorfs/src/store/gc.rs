@@ -690,6 +690,156 @@ impl Store {
         }
         Ok(())
     }
+
+    /// One-time v0.29.0 upgrade migration run when opening a writable store (`StoreWriter::open`):
+    /// - Restores any content-verified stranded blobs in legacy `tmp/gc/<sha256>` back into
+    ///   `blobs/<aa>/<bb>/<sha256>` when absent from `blobs/`, removes redundant/corrupt trash
+    ///   entries, and removes the empty `tmp/gc/` directory so subsequent GC decides normally.
+    /// - Removes the legacy `holds/` directory (`holds/gc.lock`, `holds/<pid>-<n>` flock files).
+    pub(super) fn migrate_v029_layout(&self) -> Result<()> {
+        self.migrate_legacy_gc_trash()?;
+        self.remove_legacy_holds_dir()?;
+        Ok(())
+    }
+
+    fn migrate_legacy_gc_trash(&self) -> Result<()> {
+        let trash = self.root.join("tmp").join("gc");
+        match fs::symlink_metadata(&trash) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(fail("stat", &trash)(error)),
+        }
+        let mut restored = 0usize;
+        for entry in list(&trash)? {
+            let meta = match fs::symlink_metadata(&entry) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fail("stat", &entry)(error)),
+            };
+            if !meta.is_file() {
+                tracing::warn!(
+                    "tensorfs: skipping unexpected non-file entry {} in legacy tmp/gc/",
+                    entry.display()
+                );
+                continue;
+            }
+            let Some(sha) = entry.file_name().and_then(|n| n.to_str()).filter(|s| is_digest(s)) else {
+                tracing::warn!(
+                    "tensorfs: removing non-digest file {} from legacy tmp/gc/",
+                    entry.display()
+                );
+                let _ = fs::remove_file(&entry);
+                continue;
+            };
+            let blob = self.blob(sha)?;
+            match fs::symlink_metadata(&blob) {
+                Ok(_) => {
+                    let _ = fs::remove_file(&entry);
+                    continue;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(fail("stat", &blob)(error)),
+            }
+            let mut file = match File::open(&entry) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(fail("open", &entry)(error)),
+            };
+            let actual = super::hash_file(&mut file, &entry)?;
+            drop(file);
+            if actual.sha256 != sha {
+                tracing::warn!(
+                    "tensorfs: removing corrupt legacy tmp/gc blob {} (expected {sha}, hashed {})",
+                    entry.display(),
+                    actual.sha256
+                );
+                let _ = fs::remove_file(&entry);
+                continue;
+            }
+            let shard = blob.parent().expect("a blob has a shard");
+            let created = !shard.is_dir();
+            if created {
+                fs::create_dir_all(shard).map_err(fail("create", shard))?;
+            }
+            match fs::rename(&entry, &blob) {
+                Ok(()) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&blob, fs::Permissions::from_mode(0o444));
+                    }
+                    if self.flushes() {
+                        if created {
+                            let parent = shard.parent().expect("a shard has a parent");
+                            super::sync_dir(parent.parent().expect("blobs/<aa> has a parent"))?;
+                            super::sync_dir(parent)?;
+                        }
+                        super::sync_dir(shard)?;
+                    }
+                    restored += 1;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(fail("restore", &blob)(error)),
+            }
+        }
+        if restored > 0 {
+            tracing::info!(
+                "tensorfs: migrated v0.29.0 store {}: restored {restored} stranded blob(s) from tmp/gc/",
+                self.root.display()
+            );
+        }
+        match fs::remove_dir(&trash) {
+            Ok(()) => {
+                if self.flushes() {
+                    let _ = super::sync_dir(&self.root.join("tmp"));
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(
+                    "tensorfs: legacy tmp/gc directory {} not empty after migration: {error}",
+                    trash.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_legacy_holds_dir(&self) -> Result<()> {
+        let holds = self.root.join("holds");
+        match fs::symlink_metadata(&holds) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(fail("stat", &holds)(error)),
+        }
+        match fs::remove_dir_all(&holds) {
+            Ok(()) => {
+                if self.flushes() {
+                    let _ = super::sync_dir(&self.root);
+                }
+                tracing::info!(
+                    "tensorfs: removed legacy v0.29.0 holds/ directory at {}",
+                    holds.display()
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                if let Ok(entries) = list(&holds) {
+                    for entry in entries {
+                        let _ = fs::remove_file(&entry);
+                    }
+                    let _ = fs::remove_dir(&holds);
+                }
+                tracing::warn!(
+                    "tensorfs: could not completely remove legacy holds/ directory {}: {error}",
+                    holds.display()
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Whether `data_path` (`tmp/partial-<sha256>`) and `journal_path` (`tmp/partial-<sha256>.held`)

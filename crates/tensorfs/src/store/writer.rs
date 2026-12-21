@@ -321,18 +321,74 @@ impl StoreWriter {
         self.store.admit_file(path, lane)
     }
     fn lease_path(&self, lease_id: &str) -> Result<PathBuf> {
-        if lease_id.is_empty() || !lease_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !is_valid_lease_id(lease_id) {
             return Err(invalid(self.root(), format!("invalid lease id {lease_id:?}")));
         }
         Ok(self.root().join(LEASES_DIR).join(format!("{lease_id}.json")))
     }
 }
 
+fn is_valid_lease_id(lease_id: &str) -> bool {
+    !lease_id.is_empty()
+        && lease_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn remove_malformed_lease(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            tracing::warn!(
+                "tensorfs: failed to remove malformed lease file {}: {err}",
+                path.display()
+            );
+            false
+        }
+    }
+}
+
 fn load_persisted_leases(dir: &Path) -> Result<BTreeMap<LeaseId, LeaseRecord>> {
     let mut leases = BTreeMap::new();
+    let mut removed_any = false;
     for path in list(dir)?.into_iter().filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json")) {
-        let rec: LeaseRecord = serde_json::from_slice(&fs::read(&path).map_err(fail("read", &path))?).map_err(|e| invalid(&path, e))?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                tracing::warn!(
+                    "tensorfs: ignoring unreadable lease file {}: {err}",
+                    path.display()
+                );
+                removed_any |= remove_malformed_lease(&path);
+                continue;
+            }
+        };
+        let rec: LeaseRecord = match serde_json::from_slice(&bytes) {
+            Ok(rec) => rec,
+            Err(err) => {
+                tracing::warn!(
+                    "tensorfs: removing malformed lease file {}: {err}",
+                    path.display()
+                );
+                removed_any |= remove_malformed_lease(&path);
+                continue;
+            }
+        };
+        if !is_valid_lease_id(&rec.lease_id) || rec.digests.iter().any(|d| !is_digest(d)) {
+            tracing::warn!(
+                "tensorfs: removing invalid lease record {} (lease_id={:?})",
+                path.display(),
+                rec.lease_id
+            );
+            removed_any |= remove_malformed_lease(&path);
+            continue;
+        }
         leases.insert(rec.lease_id.clone(), rec);
+    }
+    if removed_any && super::Durability::of(dir) == super::Durability::Durable {
+        let _ = super::sync_dir(dir);
     }
     Ok(leases)
 }
@@ -809,5 +865,110 @@ mod tests {
         thread.join().unwrap();
         assert!(matches!(err, Error::Short { .. }), "expected Error::Short, got {err:?}");
         assert!(on_short_calls.load(Ordering::Acquire) >= 1, "on_short callback must have run");
+    }
+
+    #[test]
+    fn malformed_lease_json_is_warned_and_cleaned_up_without_bricking_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w1 = StoreWriter::open_exclusive(dir.path()).unwrap();
+        w1.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+
+        let kept = w1.put_bytes(b"pinned-by-valid-lease").unwrap();
+        w1.used(&kept.sha256, [&kept]).unwrap();
+        let valid_lease = w1.acquire_lease([kept.sha256.clone()], "worker-valid-pid-100").unwrap();
+        drop(w1);
+
+        let leases_dir = dir.path().join(LEASES_DIR);
+        let bad_json = leases_dir.join("bad.json");
+        let empty_json = leases_dir.join("empty.json");
+        let invalid_id_json = leases_dir.join("traversal.json");
+        fs::write(&bad_json, b"{corrupt-not-json").unwrap();
+        fs::write(&empty_json, b"").unwrap();
+        fs::write(
+            &invalid_id_json,
+            br#"{"lease_id":"../escape","worker_id":"w","digests":[],"created_at_ms":1}"#,
+        )
+        .unwrap();
+
+        let mut w2 = StoreWriter::open_exclusive(dir.path())
+            .expect("StoreWriter::open must not be bricked by malformed leases/*.json");
+        assert!(!bad_json.exists(), "corrupt leases/bad.json must be cleaned up");
+        assert!(!empty_json.exists(), "empty leases/empty.json must be cleaned up");
+        assert!(!invalid_id_json.exists(), "invalid lease_id record must be cleaned up");
+        assert_eq!(w2.active_lease_ids(), BTreeSet::from([valid_lease.clone()]));
+        assert!(w2.leased_digests().contains(&kept.sha256));
+
+        let rep = w2
+            .complete_reconciliation(&BTreeSet::from([valid_lease.clone()]), &BTreeSet::new())
+            .unwrap();
+        assert_eq!(rep.retained_leases, vec![valid_lease]);
+        backdate_uses(dir.path());
+        let _ = w2.gc(u64::MAX, Duration::ZERO).unwrap();
+        assert!(w2.store().holds(&kept), "valid lease must continue protecting its blob");
+    }
+
+    #[test]
+    fn v029_upgrade_migration_restores_tmp_gc_blobs_and_removes_legacy_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // Construct a synthetic v0.29.0 store layout with stranded mid-sweep tmp/gc/ blobs and
+        // legacy holds/<pid>-<n> + holds/gc.lock files.
+        fs::write(root.join("format"), format!("{{\"format\":\"{}\"}}", super::super::FORMAT)).unwrap();
+        for d in ["blobs", "refs", "files", "uses", "tmp/gc", "holds"] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(root.join("holds").join("gc.lock"), b"").unwrap();
+        fs::write(root.join("holds").join("99999-0"), b"stale-hold-entry\n").unwrap();
+
+        let stranded_ref_bytes = b"v029-stranded-referenced-blob-bytes".to_vec();
+        let stranded_ref_obj = ObjectRef::of(&stranded_ref_bytes);
+        fs::write(root.join("tmp").join("gc").join(&stranded_ref_obj.sha256), &stranded_ref_bytes).unwrap();
+        fs::write(
+            root.join("uses").join(&stranded_ref_obj.sha256),
+            format!("{}\n", stranded_ref_obj.sha256),
+        )
+        .unwrap();
+
+        let stranded_unref_bytes = b"v029-stranded-unreferenced-blob-bytes".to_vec();
+        let stranded_unref_obj = ObjectRef::of(&stranded_unref_bytes);
+        fs::write(root.join("tmp").join("gc").join(&stranded_unref_obj.sha256), &stranded_unref_bytes).unwrap();
+
+        let dup_bytes = b"v029-already-present-in-blobs".to_vec();
+        let dup_obj = ObjectRef::of(&dup_bytes);
+        let dup_blob_path = root
+            .join("blobs")
+            .join(&dup_obj.sha256[..2])
+            .join(&dup_obj.sha256[2..4])
+            .join(&dup_obj.sha256);
+        fs::create_dir_all(dup_blob_path.parent().unwrap()).unwrap();
+        fs::write(&dup_blob_path, &dup_bytes).unwrap();
+        fs::write(root.join("tmp").join("gc").join(&dup_obj.sha256), &dup_bytes).unwrap();
+
+        let corrupt_expected = ObjectRef::of(b"expected-content-not-on-disk");
+        fs::write(
+            root.join("tmp").join("gc").join(&corrupt_expected.sha256),
+            b"corrupt-bytes-mismatched-digest",
+        )
+        .unwrap();
+
+        let mut w = StoreWriter::open_exclusive(root).unwrap();
+        assert!(w.store().holds(&stranded_ref_obj), "stranded referenced blob must be restored to blobs/");
+        assert_eq!(w.store().read(&stranded_ref_obj).unwrap(), stranded_ref_bytes);
+        assert!(w.store().holds(&stranded_unref_obj), "stranded unreferenced blob must be restored to blobs/");
+        assert_eq!(w.store().read(&stranded_unref_obj).unwrap(), stranded_unref_bytes);
+        assert!(w.store().holds(&dup_obj), "existing blob in blobs/ must stay intact");
+        assert_eq!(w.store().read(&dup_obj).unwrap(), dup_bytes);
+        assert!(!w.store().holds(&corrupt_expected), "corrupt tmp/gc blob must not be installed into blobs/");
+        assert!(!root.join("tmp").join("gc").exists(), "legacy tmp/gc/ directory must be removed");
+        assert!(!root.join("holds").exists(), "legacy holds/ directory must be removed");
+
+        // After boot reconciliation, normal GC decides normally on restored blobs:
+        // unreferenced restored blob is reclaimed while uses-referenced blob stays.
+        w.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let collected = w.gc(0, Duration::ZERO).unwrap();
+        assert!(collected.objects >= 1);
+        assert!(w.store().holds(&stranded_ref_obj));
+        assert!(!w.store().holds(&stranded_unref_obj));
     }
 }

@@ -382,6 +382,7 @@ impl Store {
             _owner_lock,
         };
         store.convert_legacy_refs()?;
+        store.migrate_v029_layout()?;
         Ok(store)
     }
 
