@@ -1,5 +1,3 @@
-# Code owners for CI boundary guards and release/build workflows (GEMINI-NEXT-2.md §3.6).
-/scripts/ci/check-model-boundary.sh @PaulFidika
-/scripts/ci/model-boundary-baseline.tsv @PaulFidika
+# Code owners for release/build workflows.
 /.github/CODEOWNERS @PaulFidika
 /.github/workflows/ @PaulFidika

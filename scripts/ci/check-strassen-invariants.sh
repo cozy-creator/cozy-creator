@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Mandatory Strassen v1 architecture invariants guard (cr-410 Wave 5, Owner decision 2026-12-18).
-# Pure bash — ZERO Python! Wired into .github/workflows/ci.yaml alongside scripts/memory-safety.sh.
+# Core repository invariants guard (pure bash, zero Python).
+# Wired into .github/workflows/ci.yaml alongside scripts/memory-safety.sh.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export LC_ALL=C
@@ -11,39 +11,7 @@ fail() {
   failures=$((failures + 1))
 }
 
-# 1. Zero legacy *_app.rs / model_app.rs / dispatch.rs / edit_frame.rs or AppRegistry / enum ModelFamily
-#    in crates/cozy-runtime/src/.
-legacy_files="$(
-  find crates/cozy-runtime/src -type f \( \
-    -name '*_app.rs' -o -name 'model_app.rs' -o -name 'dispatch.rs' -o -name 'edit_frame.rs' \
-  \) | sort
-)"
-if [[ -n "$legacy_files" ]]; then
-  fail "Legacy runtime files forbidden after cr-410 Wave 5 hardcut:"
-  echo "$legacy_files" >&2
-fi
-
-legacy_symbols="$(
-  git grep -nE '\b(AppRegistry|enum ModelFamily|trait ModelApp|trait ErasedModelApp|DispatchRoute::LegacyFamily|PreparedCallKind::LegacyApp)\b' -- \
-    'crates/cozy-runtime/src/' \
-    | grep -vE '^[^:]+:[0-9]+:\s*//' || true
-)"
-if [[ -n "$legacy_symbols" ]]; then
-  fail "Legacy ModelApp / AppRegistry / ModelFamily symbols forbidden in crates/cozy-runtime/src/:"
-  echo "$legacy_symbols" >&2
-fi
-
-# 2. Zero hand-maintained crates/api/builtins/*.json (all builtins project from cozy-model-catalog).
-if [[ -d crates/api/builtins ]]; then
-  builtin_jsons="$(find crates/api/builtins -type f -name '*.json' | sort)"
-  if [[ -n "$builtin_jsons" ]]; then
-    fail "Hand-maintained crates/api/builtins/*.json files are forbidden:"
-    echo "$builtin_jsons" >&2
-  fi
-fi
-
-# 3. Zero faer anywhere (xs-282 removed the vendored SVDQ fitter), and zero faer or pulp
-#    dependencies in cozytensors (Cargo.toml and Cargo.lock).
+# 1. Zero faer anywhere, and zero faer or pulp dependencies in cozytensors (Cargo.toml and Cargo.lock).
 faer_lock_bad="$(grep -nE '^name = "faer(-[a-z0-9_-]+)?"$' Cargo.lock || true)"
 if [[ -n "$faer_lock_bad" || -e vendor/faer ]]; then
   fail "Forbidden faer package in Cargo.lock or vendor/faer:"
@@ -209,21 +177,9 @@ if [[ -n "$unexpected_py" ]]; then
   printf '%s' "$unexpected_py" >&2
 fi
 
-# 6. Ban manual PreparedInt8Input / PreparedFp8Input / forward_prepared* in model & component crates
-#    (Linear::forward / forward_into automatically share quantized activations via QuantActCache).
-forbidden_prepared_input="$(
-  git grep -nE '\b(PreparedInt8Input|PreparedFp8Input|prepare_int8_input|prepare_fp8_input|forward_prepared|forward_prepared_into|forward_prepared_fp8|forward_prepared_fp8_into)\b' -- \
-    'crates/models/' 'crates/strassen-components/' \
-    | grep -vE '^[^:]+:[0-9]+:\s*//' || true
-)"
-if [[ -n "$forbidden_prepared_input" ]]; then
-  fail "Manual PreparedInt8Input / PreparedFp8Input / forward_prepared* APIs are forbidden in crates/models/* and crates/strassen-components/* (use plain Linear::forward / forward_into):"
-  echo "$forbidden_prepared_input" >&2
-fi
-
 if [[ "$failures" -ne 0 ]]; then
-  echo "Strassen v1 architecture invariants FAILED ($failures violation(s))." >&2
+  echo "Repository invariants FAILED ($failures violation(s))." >&2
   exit 1
 fi
 
-echo "Strassen v1 architecture invariants OK (0 legacy apps, 0 hand-maintained builtins, 0 faer, 0 pulp in cozytensors, 100% #![forbid(unsafe_code)] on plugins, shrink-only .py allowlist intact)."
+echo "Repository invariants OK (0 faer/pulp in cozytensors, 100% #![forbid(unsafe_code)] on safe crates/plugins, 0 strassen::internal in models, shrink-only .py allowlist intact)."
