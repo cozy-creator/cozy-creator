@@ -8,6 +8,8 @@ use crate::{Args, Done};
 
 mod enabled {
     use std::collections::BTreeMap;
+    use std::fs::{File, OpenOptions};
+    use std::io::BufWriter;
     use std::path::Path;
 
     use serde_json::json;
@@ -28,6 +30,52 @@ mod enabled {
         Upload(Ref),
         Local(Ref),
         Dest(&'a Path),
+    }
+
+    // Reserve a new local file before starting a possibly streaming conversion.
+    // Drop an incomplete report on any failure, including a short write or disk full.
+    struct ReportFile<'a> {
+        path: &'a Path,
+        file: Option<File>,
+    }
+
+    impl<'a> ReportFile<'a> {
+        fn reserve(args: &'a Args, output: &Output<'_>) -> Result<Option<Self>> {
+            let Some(path) = args.get("report").map(Path::new) else {
+                return Ok(None);
+            };
+            if args.all("report").len() > 1 || path.as_os_str().is_empty()
+                || path.to_string_lossy().starts_with("--")
+            {
+                return fail(Kind::Invalid, "provide exactly one new path after --report");
+            }
+            let mut opts = OpenOptions::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let file = opts.write(true).create_new(true).open(path).map_err(|err| {
+                let mut failure = Failure::from(err);
+                failure.detail = format!("--report {}: {}", path.display(), failure.detail);
+                failure
+            })?;
+            let report = Self { path, file: Some(file) };
+            if let Output::Dest(dest) = output {
+                if dest.try_exists()? && dest.canonicalize()? == path.canonicalize()? {
+                    return fail(Kind::Invalid, "--report and --dest must have distinct paths");
+                }
+            }
+            Ok(Some(report))
+        }
+    }
+
+    impl Drop for ReportFile<'_> {
+        fn drop(&mut self) {
+            if self.file.take().is_some() {
+                let _ = std::fs::remove_file(self.path);
+            }
+        }
     }
 
     impl<'a> Output<'a> {
@@ -211,6 +259,7 @@ mod enabled {
 
         let selected = select_tensors(&source, &scheme, &components, &includes, &excludes)?;
         let recorded_excludes = effective_excludes(&scheme, &includes, &excludes);
+        let evidence = ReportFile::reserve(args, &output)?;
 
         let writer_options = match &output {
             Output::Upload(target) => WriterOptions {
@@ -249,20 +298,23 @@ mod enabled {
         )?;
 
         let control = ConversionControl::default();
-        let report = writer
-            .quantize(
-                &source,
-                &Quantization {
-                    tensors: &selected,
-                    calibration: None,
-                    component: None,
-                    max_buffer_bytes,
-                    max_new_bytes: u64::MAX,
-                    max_relative_frobenius,
-                    control: &control,
-                },
-            )
-            .await?;
+        let options = Quantization {
+            tensors: &selected,
+            calibration: None,
+            component: None,
+            max_buffer_bytes,
+            max_new_bytes: u64::MAX,
+            max_relative_frobenius,
+            control: &control,
+        };
+        let report = writer.quantize(&source, &options).await?;
+        if let Some(mut evidence) = evidence {
+            let file = evidence.file.as_ref().expect("reserved report file");
+            tensorfs_tools::quantize::write_report(BufWriter::new(file), &source, &options, &report)?;
+            file.sync_all()?;
+            // The report is a measurement receipt, independent of publication.
+            drop(evidence.file.take());
+        }
 
         let committed = writer.commit().await?;
         let out_lane = committed.lane().unwrap_or(lane);

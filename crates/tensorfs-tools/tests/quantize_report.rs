@@ -89,21 +89,25 @@ fn fixture(dir: &Path, interrupt: bool) {
                     },
                 )
                 .unwrap();
-                partial
-                    .quantize(
-                        &source,
-                        &Quantization {
-                            tensors: &specs.tensors,
-                            component: Some("first"),
-                            calibration: None,
-                            max_buffer_bytes: 1 << 20,
-                            max_new_bytes: u64::MAX,
-                            max_relative_frobenius: None,
-                            control: &ConversionControl::default(),
-                        },
-                    )
-                    .await
-                    .unwrap();
+                let options = Quantization {
+                    tensors: &specs.tensors,
+                    component: Some("first"),
+                    calibration: None,
+                    max_buffer_bytes: 1 << 20,
+                    max_new_bytes: u64::MAX,
+                    max_relative_frobenius: None,
+                    control: &ConversionControl::default(),
+                };
+                let result = partial.quantize(&source, &options).await.unwrap();
+                let mut json = Vec::new();
+                use tensorfs_tools::quantize::write_report;
+                write_report(&mut json, &source, &options, &result).unwrap();
+                let report: Value = serde_json::from_slice(&json).unwrap();
+                assert_eq!(report["coverage"]["unmeasured"], 1);
+                assert_eq!(row(&report, "second", "weight")["status"], "unmeasured");
+                assert_eq!(report["worst_relative_frobenius"], Value::Null);
+                // A bounded sink fills before the JSON header finishes.
+                assert!(write_report(&mut [0u8; 8][..], &source, &options, &result).is_err());
                 // Drop before commit so the CLI must resume the first component from the journal.
             }
         });
@@ -207,9 +211,10 @@ fn report_output_errors_do_not_publish_or_replace_a_file() {
     let p = dir.path();
     fixture(p, false);
     fs::write(p.join("occupied"), b"preserve").unwrap();
-    for path in ["occupied", "missing/report", "./out.cozytensors"] {
+    for path in ["occupied", "missing/report", "./out.cozytensors", "--json"] {
         let out = quantize(p, &["--report", path]);
         assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stdout).contains("--report"));
         assert!(!p.join("out.cozytensors").exists());
         assert_eq!(fs::read(p.join("occupied")).unwrap(), b"preserve");
     }
