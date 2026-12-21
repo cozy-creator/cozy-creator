@@ -17,6 +17,43 @@ pub use strassen_media::image::{
 pub use crate::fixture::{convert_bytes_to_bf16, convert_bytes_to_f32, f16_bits_to_f32};
 use crate::{Error, Result};
 
+/// Encode packed RGB8 or RGBA8 directly as four little-endian BF16 planes in `[-1, 1]`.
+/// Keep straight RGB even at zero alpha. RGB inputs receive an opaque alpha plane.
+pub fn source_image_to_rgba_bf16_chw(image: &SourceImage) -> Result<Vec<u8>> {
+    let (width, height, channels) = (image.width, image.height, image.channels);
+    if width == 0 || height == 0 || !matches!(channels, 3 | 4) {
+        return Err(Error::Config(format!("invalid image shape {width}x{height}x{channels}")));
+    }
+    let count = width.checked_mul(height)
+        .ok_or_else(|| Error::Config("image pixel count overflow".into()))?;
+    let bytes = count.checked_mul(4 * 2)
+        .ok_or_else(|| Error::Config("RGBA BF16 byte count overflow".into()))?;
+    if image.pixels.len() != count * channels {
+        return Err(Error::Config(format!(
+            "image buffer length {} does not match {width}x{height}x{channels}", image.pixels.len()
+        )));
+    }
+
+    // Keep the FP32 operation order and round once per input level. Writing each plane
+    // sequentially avoids both an interleaved RGBA copy and a full FP32 image.
+    let levels: [[u8; 2]; 256] = std::array::from_fn(|i| {
+        let value = (i as f32 / 255.0) * 2.0 - 1.0;
+        strassen::diffusion::f32_to_bf16_bits(value).to_le_bytes()
+    });
+    let mut planes = Vec::new();
+    planes.try_reserve_exact(bytes / 2).map_err(|e| {
+        Error::Runtime(format!("cannot reserve {bytes} host bytes for RGBA BF16 input: {e}"))
+    })?;
+    for channel in 0..channels {
+        let pixels = image.pixels.chunks_exact(channels);
+        planes.extend(pixels.map(|pixel| levels[usize::from(pixel[channel])]));
+    }
+    if channels == 3 {
+        planes.resize(bytes / 2, levels[255]);
+    }
+    Ok(planes.into_flattened())
+}
+
 /// Convert raw little-endian BF16 `[3, H, W]` VAE output pixels in `[-1, 1]` to interleaved RGB8
 /// (`H * W * 3` bytes) while computing float-domain [`PixelIntegrityStats`] before clamping.
 pub fn bf16_chw_to_rgb_u8(

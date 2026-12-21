@@ -15,6 +15,7 @@ use strassen::nn::{
     RopeLayout, RopeTable, cat, copy_into, gate_residual_in_place_with_mode, gelu_tanh, silu,
     to_dtype,
 };
+#[cfg(test)]
 use strassen::diffusion::f32_to_bf16_bits;
 use strassen::graph::{StepGraph, geometry_hash};
 use strassen::tensor::{DType, Tensor};
@@ -24,9 +25,9 @@ use crate::SourceImage;
 use crate::pdd::{
     BoundPddOutputHeads, PddOutputHeads, Qwen2AdapterStack, pdd_euler_step_f32_in_place,
 };
+use strassen_components::media::source_image_to_rgba_bf16_chw;
 use strassen_components::vae::qwen_image::{
     DecodedImage, QwenImage21Vae, RowStripConfig, postprocess_decoded_nchw_f32,
-    preprocess_rgba8_to_nchw_f32,
 };
 use crate::{
     PrefixKvCacheSpec, PrefixKvPlacement, PrefixScatterRun, PrefixSegment, QWEN2_SIZE_MULTIPLE,
@@ -591,15 +592,9 @@ impl QwenImage2Pipeline {
                     "reference image ({w}x{h}) must be non-zero multiples of VAE scale {scale}"
                 )));
             }
-            let rgba = source_to_rgba8_bytes(img);
-            let nchw_f32 = preprocess_rgba8_to_nchw_f32(&rgba, img.width, img.height)?;
-            let nchw_bf16: Vec<u8> = nchw_f32
-                .iter()
-                .flat_map(|&v| f32_to_bf16_bits(v).to_le_bytes())
-                .collect();
             let bytes = ctx.scope(|s| {
                 let pixels = s.from_host_bf16(
-                    &nchw_bf16,
+                    &source_image_to_rgba_bf16_chw(img)?,
                     [1, vae.config.in_channels, img.height, img.width],
                 )?;
                 let packed = vae.encode_and_pack_with_strip_cfg(s, &pixels, strip_cfg)?;
@@ -1162,17 +1157,6 @@ impl QwenImage2Pipeline {
 
         Ok((latents, per_step_ms, ctx.telemetry(), kv_spec))
     }
-}
-
-fn source_to_rgba8_bytes(img: &SourceImage) -> Vec<u8> {
-    if img.channels == 4 {
-        return img.pixels.clone();
-    }
-    let mut out = Vec::with_capacity(img.width * img.height * 4);
-    for px in img.pixels.as_chunks::<3>().0 {
-        out.extend_from_slice(&[px[0], px[1], px[2], 255]);
-    }
-    out
 }
 
 pub fn validate_canvas_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {

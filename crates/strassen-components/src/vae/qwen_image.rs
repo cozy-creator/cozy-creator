@@ -4198,6 +4198,72 @@ mod tests {
         );
     }
 
+    fn reference_bf16(rgba: &[u8], width: usize, height: usize) -> Vec<u8> {
+        preprocess_rgba8_to_nchw_f32(rgba, width, height)
+            .unwrap()
+            .into_iter()
+            .flat_map(|v| strassen::diffusion::f32_to_bf16_bits(v).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn planar_bf16_matches_fp32_preprocessing_at_every_channel_level() {
+        use crate::media::{SourceImage, source_image_to_rgba_bf16_chw};
+        use strassen_media::image::{rgb8_to_rgba8, rgba8_to_rgb8};
+
+        let rgba = (0..=255u8)
+            .flat_map(|i| [i, i.wrapping_add(83), 255 - i, i.rotate_left(3)])
+            .collect();
+        let image = SourceImage::rgba8(32, 8, rgba).unwrap();
+        let rgb = SourceImage::rgb8(32, 8, rgba8_to_rgb8(&image.pixels)).unwrap();
+        assert_eq!(
+            source_image_to_rgba_bf16_chw(&image).unwrap(),
+            reference_bf16(&image.pixels, 32, 8),
+        );
+        assert_eq!(
+            source_image_to_rgba_bf16_chw(&rgb).unwrap(),
+            reference_bf16(&rgb8_to_rgba8(&rgb.pixels), 32, 8),
+        );
+    }
+
+    #[test]
+    fn planar_bf16_keeps_translucent_reference_edges_separate_from_white_text_input() {
+        use crate::media::{SourceImage, source_image_to_rgba_bf16_chw};
+        use strassen_media::image::composite_rgba8_over_white;
+        use strassen_media::resize::{RoundingMode, resize_cover_crop_rgb8, resize_cover_crop_rgba8};
+
+        let source: Vec<_> = (0..72 * 48)
+            .flat_map(|i| match i % 72 {
+                0..24 => [255, 0, 127, 0],
+                24..40 => [20, 150, 190, ((i % 72 - 24) * 16) as u8],
+                _ => [111, 43, 2, 255],
+            })
+            .collect();
+        let rounding = RoundingMode::TiesToEven;
+        let rgba = resize_cover_crop_rgba8(&source, 72, 48, 32, 32, rounding).unwrap();
+        let vlm = resize_cover_crop_rgb8(
+            &composite_rgba8_over_white(&source), 72, 48, 32, 32, rounding,
+        ).unwrap();
+        let image = SourceImage::rgba8(32, 32, rgba).unwrap();
+        let rgb = SourceImage::rgb8(32, 32, vlm).unwrap();
+        assert!(image.pixels.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
+        assert_ne!(composite_rgba8_over_white(&image.pixels), rgb.pixels);
+        let encoded = source_image_to_rgba_bf16_chw(&image).unwrap();
+        assert_eq!(encoded, reference_bf16(&image.pixels, 32, 32));
+        assert_ne!(encoded, source_image_to_rgba_bf16_chw(&rgb).unwrap());
+    }
+
+    #[test]
+    fn planar_bf16_rejects_invalid_sources_before_allocating() {
+        use crate::media::{SourceImage, source_image_to_rgba_bf16_chw};
+        for (width, height, channels) in [
+            (1, 1, 2), (0, 1, 3), (2, 2, 4), (usize::MAX, 2, 4), (usize::MAX, 1, 3),
+        ] {
+            let invalid = SourceImage { width, height, channels, pixels: vec![1, 2, 3, 4] };
+            assert!(matches!(source_image_to_rgba_bf16_chw(&invalid), Err(Error::Config(_))));
+        }
+    }
+
     #[test]
     fn preprocess_rgba8_and_pack_unpack_normalize_round_trip() {
         let rgba = [0u8, 128, 255, 255, 255, 0, 128, 0];
