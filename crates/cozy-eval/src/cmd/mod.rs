@@ -22,6 +22,7 @@ use cozy_eval::metrics::vlm_judge::{
 };
 use cozy_eval::{EvalError, Result};
 
+pub(crate) mod precision_plan;
 pub(crate) mod bench;
 pub(crate) mod compare;
 pub(crate) mod list_models;

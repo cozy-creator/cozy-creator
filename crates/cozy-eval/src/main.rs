@@ -44,6 +44,8 @@ enum Commands {
     PromptExpander(cmd::prompt_expander::PromptExpanderArgs),
     /// General-purpose cached benchmark & checking system (`rc`, `seed-cache`, `status`, `run`, `kernel-sweep`, `report`, `serve`).
     Bench(cmd::bench::BenchArgs),
+    /// Minimize worst relative weight error under a measured tensor payload budget.
+    PrecisionPlan(cmd::precision_plan::PrecisionPlanArgs),
 }
 
 impl Commands {
@@ -55,6 +57,7 @@ impl Commands {
             Self::Compare(args) => args.run(),
             Self::PromptExpander(args) => args.run(),
             Self::Bench(args) => args.run(),
+            Self::PrecisionPlan(args) => args.run(),
         }
     }
 }

@@ -108,3 +108,13 @@ fn mismatched_or_missing_evidence_must_fail_closed() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn nvfp4_global_scale_pass_does_not_double_the_storage_bill() {
+    let mut r = measurement("nvfp4", 148, [0.5, 0.10]);
+    r["measurements"][0]["source_bytes_read"] = json!(2048);
+    r["source_bytes_read"] = json!(3072);
+    let p = plan(&[r], 1172, &["--keep", "dit:b"]);
+    assert_eq!(p["source_payload_bytes"], 2048);
+    assert_eq!(p["selected_payload_bytes"], 1172);
+}
