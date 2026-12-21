@@ -1,9 +1,12 @@
 //! Built-in model specification for `_/krea-2`.
 
-use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
+#[path = "../../../../recipes/quantization/krea_2.rs"]
+mod conversion;
+
+use cozy_plugin_spec::{AspectRatio, CanvasPolicy, EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptInput, PromptProfileSetSpec, PromptingSpec, RecommendedDefaultsSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
 use serde_json::Value;
 
-use crate::shared::{IMAGE_RESULT_JSON, MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use crate::shared::IMAGE_RESULT_JSON;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "The full model, Krea 2 Raw (or a fine-tune of it): 52 steps at guidance 3.5, 2048².", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -474,19 +477,6 @@ const IMAGE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Image)
         .with_slots(GENERATE_SLOTS)
@@ -507,13 +497,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("image")
         .with_tool("Image", "image")
         .with_result_json(IMAGE_RESULT_JSON),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -560,53 +544,6 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        module: "krea_2.quantize",
-        export: "FP8",
-        fingerprint: "sha256:5b3d36a4dd35bc60fd1fb8f92386bf8b43f420eb1cc9cc5b2febd60603b1af5a",
-        calibrate: None,
-        model_class: "Krea2",
-        component_use: &[],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_*.weight", "transformer.transformer_blocks.*.ff.*.weight", "text_encoder.language_model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        module: "krea_2.quantize",
-        export: "INT8",
-        fingerprint: "sha256:ce6647908c57f82ef3821fe1b5a9ddff6402c9f13af61050fa72ac3f61deb17b",
-        calibrate: None,
-        model_class: "Krea2",
-        component_use: &[],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.transformer_blocks.*.attn.to_*.weight", "transformer.transformer_blocks.*.ff.*.weight", "text_encoder.language_model.layers.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-];
-
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
     RetiredFieldSpec { name: "keep_unchanged", reason: "The `keep_unchanged` option is retired; use `<edit:name>` in your prompt to edit an image in place, or `<name>` to use it as a reference." },
@@ -635,6 +572,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: true,
     },
     prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };

@@ -1,9 +1,10 @@
 //! Built-in model specification for `_/hy-nomas`.
 
-use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, QuantizePlanSpec, RecipeSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, WeightsOutputSpec, entrypoint_spec};
-use serde_json::Value;
+#[path = "../../../../recipes/quantization/hy_nomas.rs"]
+mod conversion;
 
-use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
+use cozy_plugin_spec::{EntrypointSpec, ModelInputs, ModelSpec, OutputKind, PromptDialectSpec, PromptProfileSetSpec, PromptingSpec, RetiredFieldSpec, RewriterSamplingSpec, RuntimeKind, SlotKind, SlotSpec, StagedMedia, entrypoint_spec};
+use serde_json::Value;
 
 #[derive(Debug, PartialEq, ModelInputs)]
 #[cozy(entrypoint = "generate", summary = "Hy-Nomas (tencent/Hy-Nomas, Apache 2.0 8.55B 8-step segment-autoregressive interactive world model): 720p 24fps T2V, I2V reference seeding, and persistent multi-turn KV continuation with SE(3) camera control. Defaults to the authors' fine-tuned PixelUMM 1-step DMD2 decoder; Apache/MIT DC-AE-V is available as an explicit option.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
@@ -73,19 +74,6 @@ const GENERATE_SLOTS: &[SlotSpec] = &[
     },
 ];
 
-const QUANTIZE_WEIGHTS_OUTPUTS: &[WeightsOutputSpec] = &[
-    WeightsOutputSpec {
-        output_id: "fp8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-    WeightsOutputSpec {
-        output_id: "int8",
-        max_bytes: Some(9007199254740991),
-        mime_type: Some("application/vnd.cozy.model-manifest"),
-    },
-];
-
 const ENTRYPOINTS: &[EntrypointSpec] = &[
     entrypoint_spec::<GenerateInput>(OutputKind::Video)
         .with_slots(GENERATE_SLOTS)
@@ -94,13 +82,7 @@ const ENTRYPOINTS: &[EntrypointSpec] = &[
         .with_prompting("video")
         .with_tool("Hy-Nomas", "video")
         .with_result_json("{\"fields\":[{\"asset_bound\":{\"max_bytes\":1099511627776,\"media_types\":[\"video/mp4\"]},\"name\":\"video\",\"type\":{\"asset\":\"video\"}},{\"name\":\"width\",\"type\":\"int\"},{\"name\":\"height\",\"type\":\"int\"},{\"name\":\"fps\",\"type\":\"float\"},{\"name\":\"frame_count\",\"type\":\"int\"},{\"name\":\"seed\",\"type\":\"int\"},{\"name\":\"prompt\",\"type\":\"str\"},{\"name\":\"session_id\",\"type\":\"str\"},{\"name\":\"turn_index\",\"type\":\"int\"},{\"name\":\"decoder\",\"type\":\"str\"}]}"),
-    entrypoint_spec::<QuantizeInput>(OutputKind::Multi)
-        .with_slots(QUANTIZE_SOURCE_SLOTS)
-        .with_module("cozy_runtime.derive.recipes")
-        .with_memoize(false, &[])
-        .with_accelerator(false)
-        .with_result_json(MODEL_RESULT_JSON)
-        .with_weights_outputs(QUANTIZE_WEIGHTS_OUTPUTS),
+    conversion::QUANTIZE,
 ];
 
 const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
@@ -142,61 +124,6 @@ const PROMPTING_PROFILES: &[PromptProfileSetSpec] = &[
     },
 ];
 
-const RECIPES: &[RecipeSpec] = &[
-    RecipeSpec {
-        name: "int8",
-        lane: "int8",
-        module: "hy_nomas.quantize",
-        export: "INT8",
-        fingerprint: "sha256:3a38289fdbb30c4b33ea752f2ea7abe96436cf305e9cf522c1645a67c4c0fb31",
-        calibrate: None,
-        model_class: "HyNomas",
-        component_use: &[
-            ("decode_video", &["decoder", "vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "int8.convrot",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.double_blocks.*.attn.*_attn_[qkv].weight", "transformer.double_blocks.*.attn.*_attn_proj.weight", "transformer.double_blocks.*.img_mlp.fc*.weight", "transformer.double_blocks.*.txt_mlp.fc*.weight", "transformer.double_blocks.*.*_mod.linear.weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-    RecipeSpec {
-        name: "fp8",
-        lane: "fp8",
-        module: "hy_nomas.quantize",
-        export: "FP8",
-        fingerprint: "sha256:882c22bd2b4c173ec2ab1ed7b2032683cfe15d1a0181db20ae8f9c05f08a72ca",
-        calibrate: None,
-        model_class: "HyNomas",
-        component_use: &[
-            ("decode_video", &["decoder", "vae"]),
-            ("denoise", &["transformer"]),
-            ("encode_video", &["vae"]),
-        ],
-        plan: QuantizePlanSpec {
-            kind: "quantization",
-            encoding: "fp8.rowwise",
-            components: &["transformer", "text_encoder"],
-            include: &["transformer.double_blocks.*.attn.*_attn_[qkv].weight", "transformer.double_blocks.*.attn.*_attn_proj.weight", "transformer.double_blocks.*.img_mlp.fc*.weight", "transformer.double_blocks.*.txt_mlp.fc*.weight", "transformer.double_blocks.*.*_mod.linear.weight", "text_encoder.layers.*.self_attn.[qkvo]_proj.weight", "text_encoder.layers.*.mlp.*_proj.weight"],
-            exclude: &["*visual.*", "*vision_tower.*", "*vision_model.*", "*multi_modal_projector.*", "*mm_projector.*", "*embed_vision.*", "*embed_audio.*", "*mlp.gate.weight", "*shared_expert_gate.weight", "*block_sparse_moe.gate.weight"],
-            encodings: &[
-                ("text_encoder.*", "ggml.q8_0"),
-            ],
-            output_precision: Some("preserve"),
-            hook: None,
-        },
-    },
-];
-
 const RETIRED_FIELDS: &[RetiredFieldSpec] = &[
     RetiredFieldSpec { name: "instructions", reason: "The `instructions` field is retired; use `prompt` instead." },
 ];
@@ -224,6 +151,6 @@ pub const SPEC: ModelSpec = ModelSpec {
         supports_negative: false,
     },
     prompting_profiles: PROMPTING_PROFILES,
-    recipes: RECIPES,
+    recipes: conversion::RECIPES,
     retired_fields: RETIRED_FIELDS,
 };
