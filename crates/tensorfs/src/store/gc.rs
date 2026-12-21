@@ -619,7 +619,7 @@ impl Store {
     /// paired with a readable `.held` journal recording at least one valid in-bounds stretch).
     ///
     /// Valid resumable partials survive boot reconciliation when there is no disk pressure and
-    /// are reclaimed only under disk pressure (`Store::drop_partials` / `StoreWriter::make_room`).
+    /// are reclaimed only under disk pressure (`Store::drop_partials` / `WriterHandle::make_room`).
     ///
     /// Returns `(preserved_resumable_partials, swept_orphan_partials, swept_orphan_staging)`.
     pub(super) fn sweep_orphan_tmp(&self, live_partials: &BTreeSet<String>) -> Result<(usize, usize, usize)> {

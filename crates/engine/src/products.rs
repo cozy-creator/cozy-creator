@@ -541,7 +541,7 @@ mod pin_regression_tests {
         let object = ObjectRef::of(&payload);
         let mut src = Cursor::new(payload.as_slice());
 
-        // Trigger aggressive GC right after put AND right after trees::put_for (before rooting).
+        // Trigger aggressive GC right after put AND right after trees::put_for_pinned (before rooting).
         let native = retain_with_hooks(
             &engine, actor, &run_id, "owner:req-gc-custody-1:video:0", &mut src, &object,
             || { let _ = store.collect_garbage(u64::MAX, Duration::ZERO).unwrap(); },

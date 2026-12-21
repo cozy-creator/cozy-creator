@@ -30,7 +30,7 @@ use api::{
 use tensorfs::{
     err::Code,
     format::ObjectRef,
-    store::{Partial, ReadOnlyStore, Store, StoreWriter, WriterHandle},
+    store::{Partial, ReadOnlyStore, Store, StorePin, StoreWriter, WriterHandle},
 };
 
 use crate::api::{Api, Refusal};
@@ -129,10 +129,16 @@ pub(crate) fn held_for(root: &Path, digest: &Digest) -> Option<PathBuf> {
     in_private.or_else(|| held(digest))
 }
 
-fn held_in(store: &Store, digest: &Digest) -> Option<PathBuf> {
+fn held_pinned(store: &Store, digest: &Digest) -> Option<(PathBuf, StorePin)> {
     let path = store.path(&object(digest, 0)).ok()?;
     let object = object(digest, std::fs::metadata(&path).ok()?.len());
-    (store.reuse(&object).ok()? && store.used(&object.sha256, [&object]).is_ok()).then_some(path)
+    let pin = store.pin_if_present(&object).ok()??;
+    store.used(&object.sha256, [&object]).ok()?;
+    Some((path, pin))
+}
+
+fn held_in(store: &Store, digest: &Digest) -> Option<PathBuf> {
+    held_pinned(store, digest).map(|(path, _pin)| path)
 }
 
 #[cfg(test)]
@@ -199,8 +205,8 @@ struct Upload {
 /// How an upload stands.
 enum Settled {
     Partly(Ranges),
-    /// Named now.
-    Whole,
+    /// Named now; the RAII pin keeps the blob rooted until the caller finishes answering.
+    Whole(StorePin),
     /// Another write named it first.
     Held,
 }
@@ -212,6 +218,10 @@ impl Upload {
 
     /// Whole, its bytes are verified and it is named.
     fn settle(&self) -> Result<Settled, Refusal> {
+        self.settle_with_hook(|| {})
+    }
+
+    fn settle_with_hook(&self, after_commit: impl FnOnce()) -> Result<Settled, Refusal> {
         let _settling = self.settling.lock().expect("settling lock");
         if self.ended.load(Ordering::Acquire) {
             return Ok(Settled::Held);
@@ -223,12 +233,16 @@ impl Upload {
         self.ended.store(true, Ordering::Release);
         let partial = self.partial.lock().expect("partial lock").take().expect("an upload has its partial until it ends");
         let object = object(&self.digest, self.length);
-        let named = partial.commit().and_then(|()| self.storage.store().used(&object.sha256, [&object]).map_err(|e| e.refusal()));
+        let named = partial.commit_pinned().and_then(|pin| {
+            after_commit();
+            self.storage.store().used(&object.sha256, [&object]).map_err(|e| e.refusal())?;
+            Ok(pin)
+        });
         // Until it is named, a write or a look at the same file finds this upload and waits for this settle; only then does one
         // start afresh. A second sender answered before the first had named it, and an update then found no file (cl-864).
         UPLOADS.lock().expect("uploads lock").remove(&(self.storage.root().to_owned(), self.digest));
-        named.map_err(refused)?;
-        Ok(Settled::Whole)
+        let pin = named.map_err(refused)?;
+        Ok(Settled::Whole(pin))
     }
 }
 
@@ -248,10 +262,16 @@ pub(crate) fn held(digest: &Digest) -> Option<PathBuf> {
 }
 
 fn hold_with(handle: &StoreHandle, bytes: &[u8]) -> Result<Digest, Error> {
+    hold_with_hook(handle, bytes, || {})
+}
+
+fn hold_with_hook(handle: &StoreHandle, bytes: &[u8], after_put: impl FnOnce()) -> Result<Digest, Error> {
     let unwritable = |e: tensorfs::store::Error| Error::new(Kind::Internal, "file_unwritable", e.to_string());
     // Use the clonable `WriterHandle` strictly outside `Mutex<StoreWriter>` so `Store::maintain`
-    // -> `on_short` -> `Service::reclaim_for` can never deadlock on the shared writer mutex.
-    let obj = handle.handle.put_bytes(bytes).map_err(unwritable)?;
+    // -> `on_short` -> `Service::reclaim_for` can never deadlock on the shared writer mutex, and
+    // keep the RAII `StorePin` alive until `used()` records the blob against concurrent GC.
+    let (obj, _pin) = handle.handle.put_bytes_pinned(bytes).map_err(unwritable)?;
+    after_put();
     handle.handle.used(&obj.sha256, [&obj]).map_err(unwritable)?;
     Ok(Digest::of(bytes))
 }
@@ -358,13 +378,14 @@ async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Bo
         let file = file(digest, path)?;
         Ok((status, [held_header(&whole(file.length))], Json(file)).into_response())
     };
-    if let Some(path) = held_in(storage.store(), &digest) {
+    if let Some((path, pin)) = held_pinned(storage.store(), &digest) {
         let held = file(digest, &path)?;
         if held.length != length {
             return Err(Refusal(Error::new(Kind::Conflict, "file_length_conflict", format!("Cozy already has {digest} as {} bytes, not {length}.", held.length))));
         }
         let answered = answer(StatusCode::OK, &path);
         // Nothing of the project is written: the rest of the body is read with no hold on it.
+        drop(pin);
         drop(gate);
         // An already-held object needs no write, but the caller still sends this body. Leaving
         // it unread makes HTTP/1 close the connection when the remainder is not buffered yet.
@@ -441,10 +462,13 @@ async fn put_in(storage: StoreHandle, name: String, headers: HeaderMap, body: Bo
     }
     match settled {
         Settled::Partly(held) => Ok((StatusCode::NO_CONTENT, [held_header(&held)]).into_response()),
-        Settled::Whole | Settled::Held => {
-            let status = if matches!(settled, Settled::Whole) { StatusCode::CREATED } else { StatusCode::OK };
+        Settled::Whole(_pin) => {
             let path = held_in(storage.store(), &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
-            answer(status, &path)
+            answer(StatusCode::CREATED, &path)
+        }
+        Settled::Held => {
+            let (path, _pin) = held_pinned(storage.store(), &digest).ok_or_else(|| Refusal(Error::new(Kind::Internal, "file_unwritable", format!("{digest} disappeared while Cozy was saving it."))))?;
+            answer(StatusCode::OK, &path)
         }
     }
 }
@@ -519,17 +543,18 @@ async fn held_of(storage: &StoreHandle, digest: Digest) -> Result<(Option<PathBu
         Some((length, None)) if held_in(storage.store(), &digest).is_none() => Some(opened(storage.clone(), digest, length, None).await?),
         _ => None,
     };
-    let ranges = match upload {
+    let (ranges, _pin) = match upload {
         Some(upload) if upload.held() == whole(upload.length) => {
             // All landed: this waits for it to be verified, and says how that went.
             let settling = upload.clone();
             match tokio::task::spawn_blocking(move || settling.settle()).await.map_err(|e| Refusal(Error::new(Kind::Internal, "file_unwritable", e.to_string())))? {
-                Ok(Settled::Partly(ranges)) => ranges,
-                _ => vec![],
+                Ok(Settled::Partly(ranges)) => (ranges, None),
+                Ok(Settled::Whole(pin)) => (vec![], Some(pin)),
+                _ => (vec![], None),
             }
         }
-        Some(upload) => upload.held(),
-        None => vec![],
+        Some(upload) => (upload.held(), None),
+        None => (vec![], None),
     };
     Ok((held_in(storage.store(), &digest), ranges))
 }
@@ -569,9 +594,8 @@ mod writer_ownership_tests {
         let payload = b"calcifer-single-writer-upload";
         let digest = Digest::of(payload);
         {
-            let mut w = handle.writer.lock().unwrap();
-            let obj = w.put_bytes(payload).unwrap();
-            w.used(&obj.sha256, [&obj]).unwrap();
+            let (obj, _pin) = handle.handle.put_bytes_pinned(payload).unwrap();
+            handle.handle.used(&obj.sha256, [&obj]).unwrap();
         }
         // ReadOnlyStore probe succeeds even while `handle` holds `owner.lock`.
         let found = read_only_held(&uploads_root, &digest).expect("read_only_held finds committed blob");
@@ -727,5 +751,71 @@ mod writer_ownership_tests {
         let payload = b"hold-while-writer-mutex-locked";
         let d = hold_with(&handle, payload).unwrap();
         assert_eq!(std::fs::read(held_in(handle.store(), &d).unwrap()).unwrap(), payload);
+    }
+
+    #[test]
+    fn upload_settle_and_hold_survive_aggressive_gc_before_used_and_reclaim() {
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = StoreWriter::open_exclusive(dir.path()).unwrap();
+        raw.complete_reconciliation(&BTreeSet::new(), &BTreeSet::new()).unwrap();
+        let writer: engine::in_process::SharedStoreWriter = Arc::new(Mutex::new(raw));
+        let handle = StoreHandle::from_shared(writer);
+
+        // 1. `hold_with` pins the admitted blob atomically under `gc_read` until `used()` lands.
+        let hold_payload = vec![0x61u8; 32 << 10];
+        let handle_for_hold_gc = handle.clone();
+        let held_digest = hold_with_hook(&handle, &hold_payload, || {
+            let freed = handle_for_hold_gc
+                .store()
+                .collect_garbage(u64::MAX, Duration::ZERO)
+                .unwrap();
+            assert_eq!(freed.objects, 0, "pinned hold blob must survive GC before used()");
+        })
+        .expect("hold_with_hook must survive GC before used()");
+
+        assert_eq!(handle.store().collect_garbage(0, Duration::ZERO).unwrap().objects, 0);
+        let held_path = held_in(handle.store(), &held_digest).expect("held blob must remain present");
+        assert_eq!(std::fs::read(&held_path).unwrap(), hold_payload);
+        let freed = handle.store().collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(freed.objects, 1);
+        assert_eq!(freed.bytes, hold_payload.len() as u64);
+        assert!(held_in(handle.store(), &held_digest).is_none());
+
+        // 2. `Upload::settle` pins via `Partial::commit_pinned()` across `used()` and returns the
+        // RAII pin in `Settled::Whole(pin)` so post-settle `held_in`/`answer` is also protected.
+        let upload_payload = vec![0x72u8; 48 << 10];
+        let upload_digest = Digest::of(&upload_payload);
+        let upload = open(handle.clone(), upload_digest, upload_payload.len() as u64, None).unwrap();
+        {
+            let partial = upload.partial.lock().unwrap();
+            let mut stretch = partial.as_ref().unwrap().writer().unwrap();
+            stretch.write_at(0, &upload_payload).unwrap();
+        }
+        let handle_for_settle_gc = handle.clone();
+        let Settled::Whole(pin) = upload
+            .settle_with_hook(|| {
+                let freed = handle_for_settle_gc
+                    .store()
+                    .collect_garbage(u64::MAX, Duration::ZERO)
+                    .unwrap();
+                assert_eq!(freed.objects, 0, "pinned upload blob must survive GC before used()");
+            })
+            .expect("settle_with_hook must succeed under aggressive GC")
+        else {
+            panic!("expected Settled::Whole");
+        };
+
+        assert_eq!(handle.store().collect_garbage(u64::MAX, Duration::ZERO).unwrap().objects, 0);
+        let settled_path = held_in(handle.store(), &upload_digest).expect("settled blob must be held");
+        assert_eq!(std::fs::read(&settled_path).unwrap(), upload_payload);
+
+        drop(pin);
+        assert_eq!(handle.store().collect_garbage(0, Duration::ZERO).unwrap().objects, 0);
+        let freed = handle.store().collect_garbage(u64::MAX, Duration::ZERO).unwrap();
+        assert_eq!(freed.objects, 1);
+        assert_eq!(freed.bytes, upload_payload.len() as u64);
+        assert!(held_in(handle.store(), &upload_digest).is_none());
     }
 }

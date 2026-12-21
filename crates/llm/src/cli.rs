@@ -810,7 +810,7 @@ mod tests {
         writer
             .complete_reconciliation(&std::collections::BTreeSet::new(), &std::collections::BTreeSet::new())
             .expect("reconcile");
-        let (header_ref, _, tree_ref) = test_q4_0_mxfp4_fixture(&mut writer);
+        let (header_ref, _, tree_ref) = test_q4_0_mxfp4_fixture(&writer);
 
         let mut model = Model::new("user/q4-mxfp4");
         model.checkpoints.push(tree_ref);
