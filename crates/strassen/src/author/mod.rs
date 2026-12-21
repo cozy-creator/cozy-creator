@@ -19,6 +19,8 @@
 pub mod child;
 pub mod net;
 pub mod pipeline;
+pub mod rope;
+pub mod sampler;
 pub mod tiling;
 pub mod host_tensor;
 pub mod session;
@@ -39,6 +41,12 @@ pub use pipeline::{
     DiffusionRunConfig, LocalComputeHost, OperationId, Request, RequestSpec, StepInput,
     Tiled2dConfig, Tiled2dOutcome, decode_f32_slice, encode_f32_slice, run_diffusion_loop,
     run_tiled_2d,
+};
+pub use rope::{NdRope, NdRopeTables, NtkByParts, RopeAxisSpec, RopeLayout};
+pub use sampler::{
+    ApgState, Dpm2mState, Guidance, Sampler, SamplerKind, StepBranch, StepInfo, UniPcDeviceState,
+    UniPcState, apply_guidance_f32, cfg_zero_star_scale_f32, flow_match_shifted, karras_sigmas,
+    log_snr, step_dpm_2m_f32, step_euler_f32, step_heun_f32, step_unipc_f32,
 };
 pub use tiling::{
     TileGrid2d, TileGrid3d, TileRect2d, TileRect3d, accumulate_tile_nchw_f32,
