@@ -40,7 +40,7 @@ use strassen::adapter::{InferenceProfile, LoraSet, QuantPolicy};
 use strassen::ctx::StepCtx;
 use strassen::engine::Engine;
 use strassen::graph_cache::{ExecutionRegime, GraphKey};
-use strassen::scheduler::{bf16_bits_to_f32, f32_to_bf16_bits};
+use strassen::diffusion::{bf16_bits_to_f32, f32_to_bf16_bits};
 use strassen::weights::WeightLoader;
 use strassen::{DenoiseGeometry, Error, QuantLane};
 use strassen_media::edit_frame::{

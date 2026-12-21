@@ -660,22 +660,6 @@ impl Component {
             || Selection::Assets { component: self.name.clone(), names: Some(vec![name.to_owned()]) },
         )
     }
-    /// Write config and support files, never weights, into `dir`; with `None`, into a folder
-    /// the cache manages and evicts like its other entries. Download Selection::Assets first;
-    /// this synchronous operation never downloads.
-    pub fn export_files(&self, dir: Option<&Path>) -> Result<PathBuf> {
-        let store = &self.data.store;
-        if let Some(dir) = dir {
-            return Ok(self.data.raw.export_component_files(&self.name, dir)?);
-        }
-        let identity = format!("{}:files:{}", self.data.raw.id().sha256, self.name);
-        let name = crate::sha256::hex_digest(identity.as_bytes());
-        store.used(&name, [])?;
-        let dir = store.root().join("snapshots").join(name);
-        self.data.raw.export_component_files(&self.name, &dir)?;
-        store.maintain(0)?;
-        Ok(dir)
-    }
 }
 
 // A plain folder stores repository files outside chunks/ and its header. Keep paths

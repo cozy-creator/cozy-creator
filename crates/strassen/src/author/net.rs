@@ -1,0 +1,1911 @@
+//! Ergonomic `D19` thin-model recording surface (`Net<'p>`, `Value<'p>`, `WeightSlot`,
+//! `WeightResolver`) wrapping [`crate::exec::GraphBuilder`].
+//!
+//! One single recording of `forward(net, inputs)` drives weight validation, shape checking,
+//! kernel selection, liveness arena allocation, 4-regime residency planning, schedule verification,
+//! and execution — eliminating separate `keymap.rs`, weight inventories, dry-runs, and manual
+//! graph descriptions in model crates.
+//!
+//! Strictly `#![forbid(unsafe_code)]`.
+
+#![forbid(unsafe_code)]
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::marker::PhantomData;
+
+use serde::{Deserialize, Serialize};
+use tensorfs::format::{Body, Dtype as CozyDtype, Header};
+
+use crate::exec::check::CheckError;
+use crate::exec::executor::ExecError;
+use crate::exec::graph::{
+    AttentionParams, BlockId, CanonicalF32, DType, ElementwiseOp, GraphBuilder, GraphError,
+    Layout, OpGraph, OpKind, PrecisionReq, StateId, StateKind, StateUse, TensorDesc, ValId,
+    WeightEncoding, WeightRef,
+};
+use crate::exec::kernels::PlanError;
+use crate::raw_weights::quant_lane_from_tensor;
+use crate::kernels::QuantLane;
+
+/// Typed authoring, recording, validation, planning, and execution error surface for thin models.
+#[derive(Debug, thiserror::Error)]
+pub enum AuthorError {
+    #[error("missing weight '{key}' in slot '{slot}'")]
+    MissingWeight { slot: String, key: String },
+    #[error("unknown weight slot '{slot}'")]
+    UnknownSlot { slot: String },
+    #[error(
+        "weight shape mismatch for '{slot}:{key}': expected {expected:?}, checkpoint has {actual:?}"
+    )]
+    WeightShapeMismatch {
+        slot: String,
+        key: String,
+        expected: Vec<usize>,
+        actual: Vec<usize>,
+    },
+    #[error("invalid tensor shape in op '{op}': {detail}")]
+    InvalidShape { op: String, detail: String },
+    #[error("invalid operation '{op}': {detail}")]
+    InvalidOp { op: String, detail: String },
+    #[error("graph recording error: {0}")]
+    Graph(#[from] GraphError),
+    #[error("execution planning error: {0}")]
+    Plan(#[from] PlanError),
+    #[error("schedule verification error: {0}")]
+    Check(#[from] CheckError),
+    #[error("execution error: {0}")]
+    Exec(#[from] ExecError),
+    #[error("request cancelled")]
+    Cancelled,
+    #[error("strassen error: {0}")]
+    Strassen(#[from] crate::Error),
+}
+
+/// Result alias for `strassen::author`.
+pub type AuthorResult<T> = std::result::Result<T, AuthorError>;
+
+/// Strongly-typed named weight slot handle (e.g. `"model"`, `"base"`, `"control"`, `"vae"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct WeightSlot(String);
+
+impl WeightSlot {
+    /// Default single-checkpoint weight slot name.
+    pub const DEFAULT: &'static str = "model";
+
+    /// Construct a named weight slot handle.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// Borrow the canonical slot name.
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Default for WeightSlot {
+    fn default() -> Self {
+        Self(Self::DEFAULT.to_owned())
+    }
+}
+
+impl AsRef<str> for WeightSlot {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for WeightSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Resolved checkpoint weight metadata validated during `Net::record`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightMeta {
+    /// Exact encoded device byte footprint.
+    pub bytes: u64,
+    /// On-device storage encoding driving kernel dispatch and D5 precision rules.
+    pub encoding: WeightEncoding,
+    /// Optional logical tensor shape validated eagerly against op geometry before any launch.
+    pub shape: Option<Vec<usize>>,
+}
+
+impl WeightMeta {
+    /// Construct metadata with known byte size and encoding.
+    pub const fn new(bytes: u64, encoding: WeightEncoding) -> Self {
+        Self {
+            bytes,
+            encoding,
+            shape: None,
+        }
+    }
+
+    /// Attach a concrete logical tensor shape for eager recording-time validation.
+    pub fn with_shape(mut self, shape: impl Into<Vec<usize>>) -> Self {
+        self.shape = Some(shape.into());
+        self
+    }
+
+    /// Compute exact encoded byte size for a dense logical `shape` and `encoding`.
+    pub fn from_shape(shape: impl Into<Vec<usize>>, encoding: WeightEncoding) -> AuthorResult<Self> {
+        let shape = shape.into();
+        let numel = checked_shape_numel(&shape, "weight_meta")?;
+        let bytes = encoded_bytes_for_numel(numel, encoding)?;
+        Ok(Self {
+            bytes,
+            encoding,
+            shape: Some(shape),
+        })
+    }
+}
+
+/// Read-only weight metadata resolver consulted during [`Net::record`] to bind logical tensor
+/// names to concrete checkpoint encodings, byte sizes, and shapes.
+pub trait WeightResolver {
+    /// Resolve required weight metadata for `(slot, key)`.
+    fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta>;
+
+    /// Return `true` if `(slot, key)` exists in this resolver.
+    fn contains(&self, slot: &str, key: &str) -> bool {
+        self.resolve(slot, key).is_ok()
+    }
+
+    /// Return `true` if `slot` is a known/permitted weight slot.
+    fn has_slot(&self, _slot: &str) -> bool {
+        true
+    }
+}
+
+/// In-memory [`WeightResolver`] supporting both direct registration and zero-copy binding from a
+/// parsed TensorFS `cozytensors/1` [`Header`].
+#[derive(Debug, Clone, Default)]
+pub struct MemoryWeightResolver {
+    weights: BTreeMap<(String, String), WeightMeta>,
+    slots: BTreeSet<String>,
+    strict_slots: bool,
+}
+
+impl MemoryWeightResolver {
+    /// Create an empty in-memory resolver.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// When enabled, `net.slot(name)` fails loudly if `name` has no registered entries.
+    pub fn with_strict_slots(mut self, strict: bool) -> Self {
+        self.strict_slots = strict;
+        self
+    }
+
+    /// Register explicit weight metadata for `(slot, key)`.
+    pub fn insert(
+        &mut self,
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        bytes: u64,
+        encoding: WeightEncoding,
+    ) -> &mut Self {
+        let slot = slot.into();
+        self.slots.insert(slot.clone());
+        self.weights
+            .insert((slot, key.into()), WeightMeta::new(bytes, encoding));
+        self
+    }
+
+    /// Register a shaped weight tensor, computing exact encoded byte length automatically.
+    pub fn insert_shaped(
+        &mut self,
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        shape: impl Into<Vec<usize>>,
+        encoding: WeightEncoding,
+    ) -> AuthorResult<&mut Self> {
+        let meta = WeightMeta::from_shape(shape, encoding)?;
+        let slot = slot.into();
+        self.slots.insert(slot.clone());
+        self.weights.insert((slot, key.into()), meta);
+        Ok(self)
+    }
+
+    /// Register an `F32` shaped weight tensor.
+    pub fn insert_f32(
+        &mut self,
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        shape: impl Into<Vec<usize>>,
+    ) -> AuthorResult<&mut Self> {
+        self.insert_shaped(slot, key, shape, WeightEncoding::F32)
+    }
+
+    /// Register a `BF16` shaped weight tensor.
+    pub fn insert_bf16(
+        &mut self,
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        shape: impl Into<Vec<usize>>,
+    ) -> AuthorResult<&mut Self> {
+        self.insert_shaped(slot, key, shape, WeightEncoding::Bf16)
+    }
+
+    /// Register an `F16` shaped weight tensor.
+    pub fn insert_f16(
+        &mut self,
+        slot: impl Into<String>,
+        key: impl Into<String>,
+        shape: impl Into<Vec<usize>>,
+    ) -> AuthorResult<&mut Self> {
+        self.insert_shaped(slot, key, shape, WeightEncoding::F16)
+    }
+
+    /// Populate weight metadata for `slot` directly from a parsed `cozytensors/1` [`Header`].
+    pub fn insert_from_header(
+        &mut self,
+        slot: impl Into<String>,
+        header: &Header,
+        component: &str,
+    ) -> AuthorResult<&mut Self> {
+        let slot = slot.into();
+        let comp = header.component(component).ok_or_else(|| {
+            AuthorError::InvalidOp {
+                op: "from_header".to_owned(),
+                detail: format!("checkpoint header missing component '{component}'"),
+            }
+        })?;
+        self.slots.insert(slot.clone());
+        for t in &comp.tensors {
+            let bytes = match &t.body {
+                Body::Data(loc) => loc.length,
+                Body::Encoded { parts, .. } => parts.iter().fold(0u64, |acc, p| acc.saturating_add(p.length)),
+            };
+            let encoding = match quant_lane_from_tensor(t) {
+                Ok(QuantLane::Bf16) => match t.dtype {
+                    CozyDtype::F32 => WeightEncoding::F32,
+                    CozyDtype::F16 => WeightEncoding::F16,
+                    _ => WeightEncoding::Bf16,
+                },
+                Ok(QuantLane::Fp16) => WeightEncoding::F16,
+                Ok(QuantLane::Int8ConvRot | QuantLane::W4A8ConvRot) => WeightEncoding::Int8,
+                Ok(QuantLane::Fp8Rowwise | QuantLane::Fp8Tensorwise) => WeightEncoding::Fp8,
+                Ok(QuantLane::Nvfp4 | QuantLane::SvdqNvfp4) => WeightEncoding::NvFp4,
+                Err(_) => match t.dtype {
+                    CozyDtype::F32 => WeightEncoding::F32,
+                    CozyDtype::F16 => WeightEncoding::F16,
+                    CozyDtype::BF16 => WeightEncoding::Bf16,
+                    _ => continue,
+                },
+            };
+            let shape: Vec<usize> = t.shape.iter().map(|&d| d as usize).collect();
+            self.weights.insert(
+                (slot.clone(), t.key.clone()),
+                WeightMeta::new(bytes, encoding).with_shape(shape),
+            );
+        }
+        Ok(self)
+    }
+
+    /// Total number of registered weight entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.weights.len()
+    }
+
+    /// True if no weights are registered.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.weights.is_empty()
+    }
+}
+
+impl WeightResolver for MemoryWeightResolver {
+    fn resolve(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        self.weights
+            .get(&(slot.to_owned(), key.to_owned()))
+            .cloned()
+            .ok_or_else(|| AuthorError::MissingWeight {
+                slot: slot.to_owned(),
+                key: key.to_owned(),
+            })
+    }
+
+    fn contains(&self, slot: &str, key: &str) -> bool {
+        self.weights
+            .contains_key(&(slot.to_owned(), key.to_owned()))
+    }
+
+    fn has_slot(&self, slot: &str) -> bool {
+        !self.strict_slots || self.slots.contains(slot)
+    }
+}
+
+/// Scoped, `Copy`, invariant-lifetime tensor value handle valid strictly inside one
+/// [`Net::record`] closure (`D19`).
+///
+/// Cannot escape its recording scope, cannot be stored in a global cache, and cannot be awaited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Value<'p> {
+    id: ValId,
+    _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
+}
+
+impl<'p> Value<'p> {
+    /// Underlying graph [`ValId`].
+    #[inline]
+    pub const fn id(self) -> ValId {
+        self.id
+    }
+}
+
+struct RecordInner {
+    builder: GraphBuilder,
+    value_descs: Vec<TensorDesc>,
+    next_anon_op: usize,
+}
+
+impl RecordInner {
+    fn new() -> Self {
+        Self {
+            builder: GraphBuilder::new(),
+            value_descs: Vec::new(),
+            next_anon_op: 0,
+        }
+    }
+}
+
+/// Object-safe interior-mutable recording sink erasing the resolver's outer lifetime so `Net<'p>`
+/// carries a single clean scope lifetime `'p` matching `07-authoring-contract.md`.
+trait RecordSink {
+    fn resolve_weight(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta>;
+    fn contains_weight(&self, slot: &str, key: &str) -> bool;
+    fn has_slot(&self, slot: &str) -> bool;
+    fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc>;
+    fn next_anon_id(&self) -> usize;
+    fn block_enter(&self, name: String) -> BlockId;
+    fn block_exit(&self, block: BlockId);
+    fn declare_state(&self, name: String, kind: StateKind, desc: TensorDesc) -> StateId;
+    fn state_version(&self, state: StateId) -> AuthorResult<u64>;
+    #[allow(clippy::too_many_arguments)]
+    fn push_op(
+        &self,
+        name: String,
+        op: OpKind,
+        inputs: Vec<ValId>,
+        output_descs: Vec<(String, TensorDesc)>,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> Vec<ValId>;
+}
+
+struct RecordState<'r> {
+    resolver: &'r dyn WeightResolver,
+    inner: RefCell<RecordInner>,
+}
+
+impl RecordSink for RecordState<'_> {
+    fn resolve_weight(&self, slot: &str, key: &str) -> AuthorResult<WeightMeta> {
+        self.resolver.resolve(slot, key)
+    }
+
+    fn contains_weight(&self, slot: &str, key: &str) -> bool {
+        self.resolver.contains(slot, key)
+    }
+
+    fn has_slot(&self, slot: &str) -> bool {
+        self.resolver.has_slot(slot)
+    }
+
+    fn value_desc(&self, id: ValId) -> AuthorResult<TensorDesc> {
+        let inner = self.inner.borrow();
+        inner
+            .value_descs
+            .get(id.index())
+            .cloned()
+            .ok_or_else(|| AuthorError::Graph(GraphError::UnknownValue(id)))
+    }
+
+    fn next_anon_id(&self) -> usize {
+        let mut inner = self.inner.borrow_mut();
+        let id = inner.next_anon_op;
+        inner.next_anon_op = inner.next_anon_op.saturating_add(1);
+        id
+    }
+
+    fn block_enter(&self, name: String) -> BlockId {
+        self.inner.borrow_mut().builder.block_enter(name)
+    }
+
+    fn block_exit(&self, block: BlockId) {
+        self.inner.borrow_mut().builder.block_exit(block);
+    }
+
+    fn declare_state(&self, name: String, kind: StateKind, desc: TensorDesc) -> StateId {
+        self.inner
+            .borrow_mut()
+            .builder
+            .declare_state(name, kind, desc)
+    }
+
+    fn state_version(&self, state: StateId) -> AuthorResult<u64> {
+        self.inner
+            .borrow()
+            .builder
+            .state_version(state)
+            .ok_or(AuthorError::Graph(GraphError::UnknownState(state)))
+    }
+
+    fn push_op(
+        &self,
+        name: String,
+        op: OpKind,
+        inputs: Vec<ValId>,
+        output_descs: Vec<(String, TensorDesc)>,
+        precision: PrecisionReq,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> Vec<ValId> {
+        let mut inner = self.inner.borrow_mut();
+        let descs_copy: Vec<TensorDesc> = output_descs.iter().map(|(_, d)| d.clone()).collect();
+        let out_ids = inner.builder.push_op(
+            name,
+            op,
+            inputs,
+            output_descs,
+            precision,
+            state_reads,
+            state_updates,
+        );
+        inner.value_descs.extend(descs_copy);
+        out_ids
+    }
+}
+
+/// Scoped PyTorch-familiar network recorder (`D19`).
+///
+/// Supports hierarchical name prefixing (`sub`), block region markers (`block`), multi-checkpoint
+/// composition (`slot`), per-layer precision overrides (`with_precision`), explicit state
+/// versioning (`declare_state`, `state_in`, `state_out`), and named weight-backed tensor ops.
+pub struct Net<'p> {
+    sink: &'p (dyn RecordSink + 'p),
+    slot: String,
+    prefix: String,
+    precision: Option<PrecisionReq>,
+    _invariant: PhantomData<fn(&'p ()) -> &'p ()>,
+}
+
+impl<'p> Net<'p> {
+    /// Record a single-output `forward(net, inputs)` into a concrete immutable [`OpGraph`] using
+    /// the default weight slot (`"model"`).
+    pub fn record<F>(
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
+    {
+        Self::record_with_slot(WeightSlot::DEFAULT, input_descs, resolver, f)
+    }
+
+    /// Record a single-output `forward(net, inputs)` with an explicit default weight slot name.
+    pub fn record_with_slot<F>(
+        default_slot: impl Into<String>,
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Value<'a>>,
+    {
+        Self::record_multi_with_slot(default_slot, input_descs, resolver, move |net, inputs| {
+            Ok(vec![f(net, inputs)?])
+        })
+    }
+
+    /// Record a multi-output `forward(net, inputs)` using the default weight slot (`"model"`).
+    pub fn record_multi<F>(
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+    {
+        Self::record_multi_with_slot(WeightSlot::DEFAULT, input_descs, resolver, f)
+    }
+
+    /// Record a multi-output `forward(net, inputs)` with an explicit default weight slot name.
+    pub fn record_multi_with_slot<F>(
+        default_slot: impl Into<String>,
+        input_descs: &[(&str, TensorDesc)],
+        resolver: &dyn WeightResolver,
+        f: F,
+    ) -> AuthorResult<OpGraph>
+    where
+        F: for<'a> FnOnce(&Net<'a>, &[Value<'a>]) -> AuthorResult<Vec<Value<'a>>>,
+    {
+        let state = RecordState {
+            resolver,
+            inner: RefCell::new(RecordInner::new()),
+        };
+
+        let input_ids: Vec<ValId> = {
+            let mut inner = state.inner.borrow_mut();
+            input_descs
+                .iter()
+                .map(|(name, desc)| {
+                    let id = inner.builder.input(*name, desc.clone());
+                    inner.value_descs.push(desc.clone());
+                    id
+                })
+                .collect()
+        };
+
+        let output_ids: Vec<ValId> = {
+            let sink: &dyn RecordSink = &state;
+            let root = Net {
+                sink,
+                slot: default_slot.into(),
+                prefix: String::new(),
+                precision: None,
+                _invariant: PhantomData,
+            };
+            let input_vals: Vec<Value<'_>> = input_ids
+                .iter()
+                .map(|&id| Value {
+                    id,
+                    _invariant: PhantomData,
+                })
+                .collect();
+            let outs = f(&root, &input_vals)?;
+            outs.into_iter().map(|v| v.id).collect()
+        };
+
+        let mut inner = state.inner.into_inner();
+        for out_id in output_ids {
+            inner.builder.mark_output(out_id);
+        }
+        Ok(inner.builder.finish()?)
+    }
+
+    /// Return a scoped [`Net`] bound to a named checkpoint weight slot (e.g., `net.slot("control")?`,
+    /// `net.slot("base")?`) with a fresh empty key prefix, sharing the exact same recording graph
+    /// and memory plan!
+    pub fn slot(&self, slot: impl AsRef<str>) -> AuthorResult<Net<'p>> {
+        let slot_name = slot.as_ref();
+        if !self.sink.has_slot(slot_name) {
+            return Err(AuthorError::UnknownSlot {
+                slot: slot_name.to_owned(),
+            });
+        }
+        Ok(Net {
+            sink: self.sink,
+            slot: slot_name.to_owned(),
+            prefix: String::new(),
+            precision: self.precision,
+            _invariant: PhantomData,
+        })
+    }
+
+    /// Return a child [`Net`] with `name` appended to the dot-separated key prefix.
+    pub fn sub(&self, name: impl AsRef<str>) -> Net<'p> {
+        let segment = name.as_ref();
+        let next_prefix = if self.prefix.is_empty() {
+            segment.to_owned()
+        } else if segment.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}.{segment}", self.prefix)
+        };
+        Net {
+            sink: self.sink,
+            slot: self.slot.clone(),
+            prefix: next_prefix,
+            precision: self.precision,
+            _invariant: PhantomData,
+        }
+    }
+
+    /// Return a scoped [`Net`] overriding the default D5 [`PrecisionReq`] for sensitive layers
+    /// (e.g., outlier projections or exact-F32 attention blocks).
+    pub fn with_precision(&self, req: PrecisionReq) -> Net<'p> {
+        Net {
+            sink: self.sink,
+            slot: self.slot.clone(),
+            prefix: self.prefix.clone(),
+            precision: Some(req),
+            _invariant: PhantomData,
+        }
+    }
+
+    /// Record an indexed transformer/residual block region (`BlockEnter` .. `BlockExit`) under
+    /// prefix `"{collection}.{idx}"`, enabling the 4-regime `PartialResidentPin` + `StreamTail`
+    /// lookahead residency planner automatically!
+    pub fn block<T>(
+        &self,
+        idx: usize,
+        collection: &str,
+        f: impl FnOnce(&Net<'p>) -> AuthorResult<T>,
+    ) -> AuthorResult<T> {
+        let sub_name = if collection.is_empty() {
+            idx.to_string()
+        } else {
+            format!("{collection}.{idx}")
+        };
+        self.block_named(&sub_name, f)
+    }
+
+    /// Record a named block region (`BlockEnter` .. `BlockExit`) under prefix `name`.
+    pub fn block_named<T>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&Net<'p>) -> AuthorResult<T>,
+    ) -> AuthorResult<T> {
+        let child = self.sub(name);
+        let block_label = format!("{}:{}", child.slot, child.prefix);
+        let bid = self.sink.block_enter(block_label);
+        let res = f(&child);
+        self.sink.block_exit(bid);
+        res
+    }
+
+    /// Current active weight slot name.
+    #[inline]
+    pub fn current_slot(&self) -> &str {
+        &self.slot
+    }
+
+    /// Current active dot-separated weight key prefix.
+    #[inline]
+    pub fn current_prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Inspect the concrete [`TensorDesc`] of a recorded [`Value`].
+    pub fn desc(&self, val: Value<'p>) -> AuthorResult<TensorDesc> {
+        self.sink.value_desc(val.id)
+    }
+
+    /// Inspect the concrete shape of a recorded [`Value`].
+    pub fn shape(&self, val: Value<'p>) -> AuthorResult<Vec<usize>> {
+        Ok(self.desc(val)?.shape)
+    }
+
+    /// Inspect the scalar [`DType`] of a recorded [`Value`].
+    pub fn dtype(&self, val: Value<'p>) -> AuthorResult<DType> {
+        Ok(self.desc(val)?.dtype)
+    }
+
+    /// Inspect the semantic [`Layout`] of a recorded [`Value`].
+    pub fn layout(&self, val: Value<'p>) -> AuthorResult<Layout> {
+        Ok(self.desc(val)?.layout)
+    }
+
+    /// Return `true` if `"{prefix}.{local_key}"` exists in the active weight slot.
+    pub fn has_weight(&self, local_key: &str) -> bool {
+        let full = self.full_key(local_key);
+        self.sink.contains_weight(&self.slot, &full)
+    }
+
+    // ------------------------------------------------------------------------
+    // Explicit versioned state (KV cache, recurrent state, prefix reuse)
+    // ------------------------------------------------------------------------
+
+    /// Declare a versioned state buffer (KV cache, recurrent state, or prefix reuse).
+    pub fn declare_state(
+        &self,
+        name: impl Into<String>,
+        kind: StateKind,
+        desc: TensorDesc,
+    ) -> StateId {
+        self.sink.declare_state(name.into(), kind, desc)
+    }
+
+    /// Inspect the current version of a declared [`StateId`].
+    pub fn state_version(&self, state: StateId) -> AuthorResult<u64> {
+        self.sink.state_version(state)
+    }
+
+    /// Capture an explicit [`StateUse`] token for reading `state` at its current version.
+    pub fn state_in(&self, state: StateId) -> AuthorResult<StateUse> {
+        let version = self.sink.state_version(state)?;
+        Ok(StateUse { state, version })
+    }
+
+    /// Record an explicit state commit node advancing `state`'s version after producing `value`.
+    pub fn state_out(
+        &self,
+        name: &str,
+        value: Value<'p>,
+        state: StateId,
+    ) -> AuthorResult<(Value<'p>, StateUse)> {
+        let desc = self.desc(value)?;
+        let op_name = self.scoped_op_name(name);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Reshape {
+                target_shape: desc.shape.clone(),
+            },
+            vec![value.id],
+            vec![(format!("{op_name}.out"), desc)],
+            prec,
+            &[state],
+            &[state],
+        );
+        let new_ver = self.sink.state_version(state)?;
+        Ok((
+            self.wrap_val(outs[0]),
+            StateUse {
+                state,
+                version: new_ver,
+            },
+        ))
+    }
+
+    // ------------------------------------------------------------------------
+    // Named weight-backed neural network ops
+    // ------------------------------------------------------------------------
+
+    /// Linear projection `y = x @ W^T` deriving weight key `"{prefix}.{name}.weight"`.
+    pub fn linear(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'p>> {
+        self.linear_impl(name, x, out_features, BiasMode::None)
+    }
+
+    /// Linear projection with required bias `y = x @ W^T + b` deriving
+    /// `"{prefix}.{name}.weight"` and `"{prefix}.{name}.bias"`.
+    pub fn linear_bias(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'p>> {
+        self.linear_impl(name, x, out_features, BiasMode::Required)
+    }
+
+    /// Linear projection attaching `"{prefix}.{name}.bias"` automatically if present in the
+    /// checkpoint resolver.
+    pub fn linear_opt_bias(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_features: usize,
+    ) -> AuthorResult<Value<'p>> {
+        self.linear_impl(name, x, out_features, BiasMode::Optional)
+    }
+
+    fn linear_impl(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_features: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: self.scoped_op_name(name),
+            detail: "linear requires rank >= 1 input".to_owned(),
+        })?;
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[out_features, in_features]),
+        )?;
+        let bias = self.resolve_bias(name, out_features, bias_mode)?;
+
+        let mut out_shape = x_desc.shape.clone();
+        if let Some(last) = out_shape.last_mut() {
+            *last = out_features;
+        }
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let op_name = self.scoped_op_name(name);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Linear {
+                in_features,
+                out_features,
+                weight,
+                bias,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Affine-less RMSNorm (`weight = None`).
+    pub fn rms_norm(&self, name: &str, x: Value<'p>, eps: f32) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        if x_desc.shape.is_empty() {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: "rms_norm requires rank >= 1 input".to_owned(),
+            });
+        }
+        let op_name = self.scoped_op_name(name);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::RmsNorm {
+                eps: CanonicalF32::new(eps),
+                weight: None,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Weighted RMSNorm deriving `"{prefix}.{name}.weight"` and validating `[dim]`.
+    pub fn rms_norm_weighted(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: self.scoped_op_name(name),
+            detail: "rms_norm_weighted requires rank >= 1 input".to_owned(),
+        })?;
+        let weight = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[dim]))?;
+        let op_name = self.scoped_op_name(name);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::RmsNorm {
+                eps: CanonicalF32::new(eps),
+                weight: Some(weight),
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// LayerNorm with optional affine parameters (`"{prefix}.{name}.weight"` / `".bias"`).
+    pub fn layer_norm(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        eps: f32,
+        affine: bool,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let dim = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: self.scoped_op_name(name),
+            detail: "layer_norm requires rank >= 1 input".to_owned(),
+        })?;
+        let (weight, bias) = if affine {
+            let w = self.resolve_weight_checked(&format!("{name}.weight"), Some(&[dim]))?;
+            let b = self.resolve_bias(name, dim, BiasMode::Optional)?;
+            (Some(w), b)
+        } else {
+            (None, None)
+        };
+        let prec = self.precision.unwrap_or_else(|| match &weight {
+            Some(w) => PrecisionReq::for_weight_encoding(w.encoding),
+            None => PrecisionReq::exact_dense(),
+        });
+        let op_name = self.scoped_op_name(name);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::LayerNorm {
+                eps: CanonicalF32::new(eps),
+                affine,
+                weight,
+                bias,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// GroupNorm (`[N, C, ...]`) deriving optional `"{prefix}.{name}.weight"` and `".bias"`.
+    pub fn group_norm(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        groups: usize,
+        eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        if x_desc.shape.len() < 2 {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!("group_norm requires rank >= 2, got {:?}", x_desc.shape),
+            });
+        }
+        let channels = x_desc.shape[1];
+        if groups == 0 || !channels.is_multiple_of(groups) {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!("group_norm channels={channels} not divisible by groups={groups}"),
+            });
+        }
+        let weight =
+            self.resolve_optional_weight_checked(&format!("{name}.weight"), Some(&[channels]))?;
+        let bias = self.resolve_bias(name, channels, BiasMode::Optional)?;
+        let prec = self.precision.unwrap_or_else(|| match &weight {
+            Some(w) => PrecisionReq::for_weight_encoding(w.encoding),
+            None => PrecisionReq::exact_dense(),
+        });
+        let op_name = self.scoped_op_name(name);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::GroupNorm {
+                groups,
+                eps: CanonicalF32::new(eps),
+                weight,
+                bias,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 2D Convolution (`groups = 1`, optional bias auto-detected) deriving
+    /// `"{prefix}.{name}.weight"` and optional `"{prefix}.{name}.bias"`.
+    pub fn conv2d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+    ) -> AuthorResult<Value<'p>> {
+        self.conv2d_grouped(
+            name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            1,
+            BiasMode::Optional,
+        )
+    }
+
+    /// General grouped 2D Convolution with explicit bias policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_grouped(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+        padding: [usize; 2],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!("conv2d requires 4D input, got {:?}", x_desc.shape),
+            });
+        }
+        let is_nhwc = x_desc.layout == Layout::Nhwc;
+        let (batch, in_channels, h_in, w_in) = if is_nhwc {
+            (
+                x_desc.shape[0],
+                x_desc.shape[3],
+                x_desc.shape[1],
+                x_desc.shape[2],
+            )
+        } else {
+            (
+                x_desc.shape[0],
+                x_desc.shape[1],
+                x_desc.shape[2],
+                x_desc.shape[3],
+            )
+        };
+        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!(
+                    "conv2d in_channels={in_channels}, out_channels={out_channels} invalid for groups={groups}"
+                ),
+            });
+        }
+        let h_out = conv_out_dim(h_in, kernel[0], stride[0], padding[0], &self.scoped_op_name(name))?;
+        let w_out = conv_out_dim(w_in, kernel[1], stride[1], padding[1], &self.scoped_op_name(name))?;
+
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[out_channels, in_channels / groups, kernel[0], kernel[1]]),
+        )?;
+        let bias = self.resolve_bias(name, out_channels, bias_mode)?;
+
+        let out_shape = if is_nhwc {
+            vec![batch, h_out, w_out, out_channels]
+        } else {
+            vec![batch, out_channels, h_out, w_out]
+        };
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let op_name = self.scoped_op_name(name);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Conv2d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                groups,
+                weight,
+                bias,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// 3D Convolution (`[N, C, T, H, W]`, `groups = 1`, optional bias auto-detected).
+    pub fn conv3d(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+    ) -> AuthorResult<Value<'p>> {
+        self.conv3d_grouped(
+            name,
+            x,
+            out_channels,
+            kernel,
+            stride,
+            padding,
+            1,
+            BiasMode::Optional,
+        )
+    }
+
+    /// General grouped 3D Convolution (`[N, C, T, H, W]`) with explicit bias policy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv3d_grouped(
+        &self,
+        name: &str,
+        x: Value<'p>,
+        out_channels: usize,
+        kernel: [usize; 3],
+        stride: [usize; 3],
+        padding: [usize; 3],
+        groups: usize,
+        bias_mode: BiasMode,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        if x_desc.shape.len() != 5 {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!("conv3d requires 5D NCDHW input, got {:?}", x_desc.shape),
+            });
+        }
+        let batch = x_desc.shape[0];
+        let in_channels = x_desc.shape[1];
+        if groups == 0 || !in_channels.is_multiple_of(groups) || !out_channels.is_multiple_of(groups) {
+            return Err(AuthorError::InvalidShape {
+                op: self.scoped_op_name(name),
+                detail: format!(
+                    "conv3d in_channels={in_channels}, out_channels={out_channels} invalid for groups={groups}"
+                ),
+            });
+        }
+        let op_name = self.scoped_op_name(name);
+        let t_out = conv_out_dim(x_desc.shape[2], kernel[0], stride[0], padding[0], &op_name)?;
+        let h_out = conv_out_dim(x_desc.shape[3], kernel[1], stride[1], padding[1], &op_name)?;
+        let w_out = conv_out_dim(x_desc.shape[4], kernel[2], stride[2], padding[2], &op_name)?;
+
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[
+                out_channels,
+                in_channels / groups,
+                kernel[0],
+                kernel[1],
+                kernel[2],
+            ]),
+        )?;
+        let bias = self.resolve_bias(name, out_channels, bias_mode)?;
+
+        let out_desc = TensorDesc::new(
+            vec![batch, out_channels, t_out, h_out, w_out],
+            x_desc.dtype,
+            x_desc.layout,
+        );
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Conv3d {
+                in_channels,
+                out_channels,
+                kernel,
+                stride,
+                padding,
+                groups,
+                weight,
+                bias,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    // ------------------------------------------------------------------------
+    // Attention & explicit D17 fast composites
+    // ------------------------------------------------------------------------
+
+    /// Scaled dot-product attention (`q, k, v` in `[B, S, H, D]` BSHD layout).
+    pub fn attention(
+        &self,
+        q: Value<'p>,
+        k: Value<'p>,
+        v: Value<'p>,
+        params: AttentionParams,
+    ) -> AuthorResult<Value<'p>> {
+        self.attention_with_state("attn", q, k, v, params, &[], &[])
+    }
+
+    /// Scaled dot-product attention with explicit KV-cache / prefix-reuse state dependencies.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_with_state(
+        &self,
+        name: &str,
+        q: Value<'p>,
+        k: Value<'p>,
+        v: Value<'p>,
+        params: AttentionParams,
+        state_reads: &[StateId],
+        state_updates: &[StateId],
+    ) -> AuthorResult<Value<'p>> {
+        let q_desc = self.desc(q)?;
+        let k_desc = self.desc(k)?;
+        let v_desc = self.desc(v)?;
+        let op_name = self.scoped_op_name(name);
+        if q_desc.shape.len() != 4 || k_desc.shape.len() != 4 || v_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "attention requires 4D [B, S, H, D] inputs, got q={:?}, k={:?}, v={:?}",
+                    q_desc.shape, k_desc.shape, v_desc.shape
+                ),
+            });
+        }
+        if q_desc.shape[2] != params.heads || q_desc.shape[3] != params.head_dim {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "attention q shape {:?} disagrees with heads={}, head_dim={}",
+                    q_desc.shape, params.heads, params.head_dim
+                ),
+            });
+        }
+        if k_desc.shape[2] != params.kv_heads || k_desc.shape[3] != params.head_dim {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "attention k shape {:?} disagrees with kv_heads={}, head_dim={}",
+                    k_desc.shape, params.kv_heads, params.head_dim
+                ),
+            });
+        }
+        let base_prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let prec = base_prec.with_sparsity(params.mask.required_sparsity().mask());
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Attention(params),
+            vec![q.id, k.id, v.id],
+            vec![(format!("{op_name}.out"), q_desc)],
+            prec,
+            state_reads,
+            state_updates,
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Explicit D17 composite: fused per-head Q/K RMSNorm + interleaved RoPE using default weight
+    /// names `"norm_q"` and `"norm_k"` (`"{prefix}.norm_q.weight"`, `"{prefix}.norm_k.weight"`).
+    pub fn qk_norm_rope(
+        &self,
+        q: Value<'p>,
+        k: Value<'p>,
+        cos: Value<'p>,
+        sin: Value<'p>,
+        eps: f32,
+    ) -> AuthorResult<(Value<'p>, Value<'p>)> {
+        self.qk_norm_rope_named(q, k, cos, sin, "norm_q", "norm_k", eps, true)
+    }
+
+    /// Explicit D17 composite: fused per-head Q/K RMSNorm + RoPE with explicit norm weight names
+    /// and pairing convention (`interleaved = true` for adjacent pairs, `false` for split-half).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qk_norm_rope_named(
+        &self,
+        q: Value<'p>,
+        k: Value<'p>,
+        cos: Value<'p>,
+        sin: Value<'p>,
+        q_norm_name: &str,
+        k_norm_name: &str,
+        eps: f32,
+        interleaved: bool,
+    ) -> AuthorResult<(Value<'p>, Value<'p>)> {
+        let q_desc = self.desc(q)?;
+        let k_desc = self.desc(k)?;
+        let op_name = self.scoped_op_name("qk_norm_rope");
+        if q_desc.shape.len() != 4 || k_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "qk_norm_rope requires 4D [B, S, H, D] q and k, got q={:?}, k={:?}",
+                    q_desc.shape, k_desc.shape
+                ),
+            });
+        }
+        let heads = q_desc.shape[2];
+        let kv_heads = k_desc.shape[2];
+        let head_dim = q_desc.shape[3];
+        if k_desc.shape[3] != head_dim {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "qk_norm_rope head_dim mismatch: q={}, k={}",
+                    head_dim, k_desc.shape[3]
+                ),
+            });
+        }
+        let q_weight =
+            self.resolve_weight_checked(&format!("{q_norm_name}.weight"), Some(&[head_dim]))?;
+        let k_weight =
+            self.resolve_weight_checked(&format!("{k_norm_name}.weight"), Some(&[head_dim]))?;
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(q_weight.encoding));
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::QkNormRope {
+                heads,
+                kv_heads,
+                head_dim,
+                eps: CanonicalF32::new(eps),
+                interleaved,
+                q_weight,
+                k_weight,
+            },
+            vec![q.id, k.id, cos.id, sin.id],
+            vec![
+                (format!("{op_name}.q"), q_desc),
+                (format!("{op_name}.k"), k_desc),
+            ],
+            prec,
+            &[],
+            &[],
+        );
+        Ok((self.wrap_val(outs[0]), self.wrap_val(outs[1])))
+    }
+
+    /// Explicit D17 composite: AdaLN LayerNorm modulation + Linear projection:
+    /// `Linear(LayerNorm(x, eps) * (1 + scale) + shift, "{prefix}.{name}.weight", optional bias)`.
+    pub fn modulate_linear(
+        &self,
+        x: Value<'p>,
+        shift: Value<'p>,
+        scale: Value<'p>,
+        name: &str,
+        out_features: usize,
+        eps: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let in_features = *x_desc.shape.last().ok_or_else(|| AuthorError::InvalidShape {
+            op: self.scoped_op_name(name),
+            detail: "modulate_linear requires rank >= 1 input".to_owned(),
+        })?;
+        let weight = self.resolve_weight_checked(
+            &format!("{name}.weight"),
+            Some(&[out_features, in_features]),
+        )?;
+        let bias = self.resolve_bias(name, out_features, BiasMode::Optional)?;
+        let mut out_shape = x_desc.shape.clone();
+        if let Some(last) = out_shape.last_mut() {
+            *last = out_features;
+        }
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self
+            .precision
+            .unwrap_or_else(|| PrecisionReq::for_weight_encoding(weight.encoding));
+        let op_name = self.scoped_op_name(name);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::ModulateLinear {
+                in_features,
+                out_features,
+                eps: CanonicalF32::new(eps),
+                weight,
+                bias,
+            },
+            vec![x.id, shift.id, scale.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Explicit D17 composite: gated SiLU activation `silu(gate) * up` (SwiGLU).
+    pub fn silu_mul(&self, gate: Value<'p>, up: Value<'p>) -> AuthorResult<Value<'p>> {
+        let gate_desc = self.desc(gate)?;
+        let up_desc = self.desc(up)?;
+        let op_name = self.anon_op_name("silu_mul");
+        if gate_desc.shape != up_desc.shape {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "silu_mul shape mismatch: gate={:?}, up={:?}",
+                    gate_desc.shape, up_desc.shape
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::SiluMul,
+            vec![gate.id, up.id],
+            vec![(format!("{op_name}.out"), gate_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    // ------------------------------------------------------------------------
+    // Positional, elementwise, cast, layout, and collective ops
+    // ------------------------------------------------------------------------
+
+    /// Apply Rotary Positional Embeddings (`cos`, `sin` tables of shape `[S, head_dim / 2]`).
+    pub fn rope(
+        &self,
+        x: Value<'p>,
+        cos: Value<'p>,
+        sin: Value<'p>,
+        interleaved: bool,
+        theta: f32,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("rope");
+        if x_desc.shape.len() != 4 {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("rope requires 4D [B, S, H, D] input, got {:?}", x_desc.shape),
+            });
+        }
+        let head_dim = x_desc.shape[3];
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::RoPE {
+                head_dim,
+                interleaved,
+                theta: CanonicalF32::new(theta),
+            },
+            vec![x.id, cos.id, sin.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Elementwise addition `a + b`.
+    pub fn add(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.binary_ew("add", ElementwiseOp::Add, a, b)
+    }
+
+    /// Elementwise subtraction `a - b`.
+    pub fn subtract(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.binary_ew("sub", ElementwiseOp::Sub, a, b)
+    }
+
+    /// Elementwise multiplication `a * b`.
+    pub fn mul(&self, a: Value<'p>, b: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.binary_ew("mul", ElementwiseOp::Mul, a, b)
+    }
+
+    /// Elementwise SiLU activation `x * sigmoid(x)`.
+    pub fn silu(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("silu", ElementwiseOp::Silu, x)
+    }
+
+    /// Elementwise approximate GeLU (tanh).
+    pub fn gelu(&self, x: Value<'p>) -> AuthorResult<Value<'p>> {
+        self.unary_ew("gelu", ElementwiseOp::Gelu, x)
+    }
+
+    /// Elementwise scalar scaling `x * factor`.
+    pub fn scale(&self, x: Value<'p>, factor: f32) -> AuthorResult<Value<'p>> {
+        self.unary_ew("scale", ElementwiseOp::Scale(CanonicalF32::new(factor)), x)
+    }
+
+    /// Elementwise dtype conversion (`F32` <-> `Bf16` <-> `Fp16`).
+    pub fn cast(&self, x: Value<'p>, target: DType) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let out_desc = TensorDesc::new(x_desc.shape, target, x_desc.layout);
+        let op_name = self.anon_op_name("cast");
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Cast { target },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Reshape `x` to `target_shape` (validating identical element count).
+    pub fn reshape(
+        &self,
+        x: Value<'p>,
+        target_shape: impl Into<Vec<usize>>,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let target_shape = target_shape.into();
+        let op_name = self.anon_op_name("reshape");
+        let old_n = x_desc.numel()?;
+        let new_n = checked_shape_numel(&target_shape, &op_name)?;
+        if old_n != new_n {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "cannot reshape {:?} ({old_n} elems) to {target_shape:?} ({new_n} elems)",
+                    x_desc.shape
+                ),
+            });
+        }
+        let out_desc = TensorDesc::contiguous(target_shape.clone(), x_desc.dtype);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Reshape { target_shape },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Contiguous slice along `axis` covering `start..start + len`.
+    pub fn slice(
+        &self,
+        x: Value<'p>,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("slice");
+        if axis >= x_desc.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("slice axis {axis} out of bounds for rank {}", x_desc.shape.len()),
+            });
+        }
+        let end = start.checked_add(len).ok_or_else(|| AuthorError::InvalidShape {
+            op: op_name.clone(),
+            detail: "slice start + len overflow".to_owned(),
+        })?;
+        if end > x_desc.shape[axis] {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "slice [{start}..{end}) exceeds axis {axis} length {}",
+                    x_desc.shape[axis]
+                ),
+            });
+        }
+        let mut out_shape = x_desc.shape.clone();
+        out_shape[axis] = len;
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Slice { axis, start, len },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Concatenate one or more tensors along `axis`.
+    pub fn concat(&self, inputs: &[Value<'p>], axis: usize) -> AuthorResult<Value<'p>> {
+        let op_name = self.anon_op_name("concat");
+        if inputs.is_empty() {
+            return Err(AuthorError::InvalidOp {
+                op: op_name,
+                detail: "concat requires at least 1 input tensor".to_owned(),
+            });
+        }
+        let first = self.desc(inputs[0])?;
+        if axis >= first.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("concat axis {axis} out of bounds for rank {}", first.shape.len()),
+            });
+        }
+        let mut total_axis = first.shape[axis];
+        for &inp in &inputs[1..] {
+            let d = self.desc(inp)?;
+            if d.dtype != first.dtype || d.shape.len() != first.shape.len() {
+                return Err(AuthorError::InvalidShape {
+                    op: op_name,
+                    detail: format!(
+                        "concat incompatible input {:?} ({}) vs first {:?} ({})",
+                        d.shape, d.dtype, first.shape, first.dtype
+                    ),
+                });
+            }
+            for (ax, (&a, &b)) in first.shape.iter().zip(d.shape.iter()).enumerate() {
+                if ax != axis && a != b {
+                    return Err(AuthorError::InvalidShape {
+                        op: op_name,
+                        detail: format!(
+                            "concat non-axis dim mismatch on axis {ax}: {a} != {b}"
+                        ),
+                    });
+                }
+            }
+            total_axis = total_axis
+                .checked_add(d.shape[axis])
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: op_name.clone(),
+                    detail: "concat axis length overflow".to_owned(),
+                })?;
+        }
+        let mut out_shape = first.shape.clone();
+        out_shape[axis] = total_axis;
+        let out_desc = TensorDesc::new(out_shape, first.dtype, first.layout);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let ids: Vec<ValId> = inputs.iter().map(|v| v.id).collect();
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Concat { axis },
+            ids,
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    /// Sequence-parallel All-to-All collective (identity when `world_size == 1`).
+    pub fn all_to_all(
+        &self,
+        x: Value<'p>,
+        world_size: usize,
+        scatter_axis: usize,
+        gather_axis: usize,
+        comm_gen: u64,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name("all_to_all");
+        let w = world_size.max(1);
+        if scatter_axis >= x_desc.shape.len() || gather_axis >= x_desc.shape.len() {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "all_to_all axes ({scatter_axis}, {gather_axis}) out of bounds for rank {}",
+                    x_desc.shape.len()
+                ),
+            });
+        }
+        if !x_desc.shape[scatter_axis].is_multiple_of(w) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "all_to_all scatter_axis dim {} not divisible by world_size {w}",
+                    x_desc.shape[scatter_axis]
+                ),
+            });
+        }
+        let mut out_shape = x_desc.shape.clone();
+        if scatter_axis != gather_axis {
+            out_shape[scatter_axis] /= w;
+            out_shape[gather_axis] = out_shape[gather_axis]
+                .checked_mul(w)
+                .ok_or_else(|| AuthorError::InvalidShape {
+                    op: op_name.clone(),
+                    detail: "all_to_all gather dim overflow".to_owned(),
+                })?;
+        }
+        let out_desc = TensorDesc::new(out_shape, x_desc.dtype, x_desc.layout);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::AllToAll {
+                world_size: w,
+                scatter_axis,
+                gather_axis,
+                comm_gen,
+            },
+            vec![x.id],
+            vec![(format!("{op_name}.out"), out_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    // ------------------------------------------------------------------------
+    // Internal helpers
+    // ------------------------------------------------------------------------
+
+    #[inline]
+    fn wrap_val(&self, id: ValId) -> Value<'p> {
+        Value {
+            id,
+            _invariant: PhantomData,
+        }
+    }
+
+    fn full_key(&self, local: &str) -> String {
+        if self.prefix.is_empty() {
+            local.to_owned()
+        } else if local.is_empty() {
+            self.prefix.clone()
+        } else {
+            format!("{}.{local}", self.prefix)
+        }
+    }
+
+    fn scoped_op_name(&self, name: &str) -> String {
+        let key = self.full_key(name);
+        if self.slot == WeightSlot::DEFAULT {
+            key
+        } else {
+            format!("{}:{key}", self.slot)
+        }
+    }
+
+    fn anon_op_name(&self, op: &str) -> String {
+        let id = self.sink.next_anon_id();
+        if self.prefix.is_empty() {
+            format!("{op}_{id}")
+        } else {
+            format!("{}.{op}_{id}", self.prefix)
+        }
+    }
+
+    fn resolve_weight_checked(
+        &self,
+        local_key: &str,
+        expected_shape: Option<&[usize]>,
+    ) -> AuthorResult<WeightRef> {
+        let full = self.full_key(local_key);
+        let meta = self.sink.resolve_weight(&self.slot, &full)?;
+        if let (Some(exp), Some(actual)) = (expected_shape, meta.shape.as_deref()) {
+            if exp != actual {
+                return Err(AuthorError::WeightShapeMismatch {
+                    slot: self.slot.clone(),
+                    key: full,
+                    expected: exp.to_vec(),
+                    actual: actual.to_vec(),
+                });
+            }
+        }
+        Ok(WeightRef::new(
+            self.slot.clone(),
+            full,
+            meta.bytes,
+            meta.encoding,
+        ))
+    }
+
+    fn resolve_optional_weight_checked(
+        &self,
+        local_key: &str,
+        expected_shape: Option<&[usize]>,
+    ) -> AuthorResult<Option<WeightRef>> {
+        let full = self.full_key(local_key);
+        if !self.sink.contains_weight(&self.slot, &full) {
+            return Ok(None);
+        }
+        self.resolve_weight_checked(local_key, expected_shape)
+            .map(Some)
+    }
+
+    fn resolve_bias(
+        &self,
+        layer_name: &str,
+        out_dim: usize,
+        mode: BiasMode,
+    ) -> AuthorResult<Option<WeightRef>> {
+        let bias_key = format!("{layer_name}.bias");
+        match mode {
+            BiasMode::None => Ok(None),
+            BiasMode::Required => self
+                .resolve_weight_checked(&bias_key, Some(&[out_dim]))
+                .map(Some),
+            BiasMode::Optional => {
+                self.resolve_optional_weight_checked(&bias_key, Some(&[out_dim]))
+            }
+        }
+    }
+
+    fn unary_ew(
+        &self,
+        tag: &str,
+        op: ElementwiseOp,
+        x: Value<'p>,
+    ) -> AuthorResult<Value<'p>> {
+        let x_desc = self.desc(x)?;
+        let op_name = self.anon_op_name(tag);
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Elementwise(op),
+            vec![x.id],
+            vec![(format!("{op_name}.out"), x_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+
+    fn binary_ew(
+        &self,
+        tag: &str,
+        op: ElementwiseOp,
+        a: Value<'p>,
+        b: Value<'p>,
+    ) -> AuthorResult<Value<'p>> {
+        let a_desc = self.desc(a)?;
+        let b_desc = self.desc(b)?;
+        let op_name = self.anon_op_name(tag);
+        if a_desc.dtype != b_desc.dtype {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!("{tag} dtype mismatch: {} != {}", a_desc.dtype, b_desc.dtype),
+            });
+        }
+        let a_n = a_desc.numel()?;
+        let b_n = b_desc.numel()?;
+        if a_desc.shape != b_desc.shape && (b_n == 0 || !a_n.is_multiple_of(b_n)) {
+            return Err(AuthorError::InvalidShape {
+                op: op_name,
+                detail: format!(
+                    "{tag} incompatible shapes {:?} and {:?}",
+                    a_desc.shape, b_desc.shape
+                ),
+            });
+        }
+        let prec = self.precision.unwrap_or_else(PrecisionReq::exact_dense);
+        let outs = self.sink.push_op(
+            op_name.clone(),
+            OpKind::Elementwise(op),
+            vec![a.id, b.id],
+            vec![(format!("{op_name}.out"), a_desc)],
+            prec,
+            &[],
+            &[],
+        );
+        Ok(self.wrap_val(outs[0]))
+    }
+}
+
+/// Bias resolution mode for weight-backed projections and convolutions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BiasMode {
+    None,
+    Optional,
+    Required,
+}
+
+fn checked_shape_numel(shape: &[usize], op: &str) -> AuthorResult<usize> {
+    shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("shape {shape:?} element count overflow"),
+        })
+}
+
+fn encoded_bytes_for_numel(numel: usize, encoding: WeightEncoding) -> AuthorResult<u64> {
+    let n = numel as u64;
+    let bytes = match encoding {
+        WeightEncoding::F32 => n.checked_mul(4),
+        WeightEncoding::Bf16 | WeightEncoding::F16 => n.checked_mul(2),
+        WeightEncoding::Int8 | WeightEncoding::Fp8 => Some(n),
+        WeightEncoding::NvFp4 => Some(n.div_ceil(2)),
+        WeightEncoding::GgmlQ8_0 => n.div_ceil(32).checked_mul(34),
+        WeightEncoding::GgmlQ4K => n.div_ceil(256).checked_mul(144),
+    };
+    bytes.ok_or_else(|| AuthorError::InvalidShape {
+        op: "weight_bytes".to_owned(),
+        detail: format!("byte size overflow for {numel} elements ({encoding})"),
+    })
+}
+
+fn conv_out_dim(
+    in_dim: usize,
+    kernel: usize,
+    stride: usize,
+    padding: usize,
+    op: &str,
+) -> AuthorResult<usize> {
+    if stride == 0 || kernel == 0 {
+        return Err(AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("conv stride={stride} and kernel={kernel} must be >= 1"),
+        });
+    }
+    let padded = in_dim + 2 * padding;
+    if padded < kernel {
+        return Err(AuthorError::InvalidShape {
+            op: op.to_owned(),
+            detail: format!("conv padded input {padded} < kernel {kernel}"),
+        });
+    }
+    Ok((padded - kernel) / stride + 1)
+}

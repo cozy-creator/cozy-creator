@@ -204,7 +204,7 @@ Key guarantees of the `ModelSession` / `RunCtx` lifecycle:
 
 [`crates/strassen/src/toolkit/`](../crates/strassen/src/toolkit/) consolidates shared diffusion math, caching, and graph capture so model plugins stay concise and bug-free:
 
-- **PyTorch-Parity CPU RNG (`toolkit/noise.rs`):** `Noise::torch_cpu` reproduces PyTorch's MT19937/Philox normal fill bit-for-bit across seeds and arbitrary non-multiple tail shapes, guaranteeing cross-runtime seed fidelity.
+- **PyTorch CPU RNG port (`toolkit/noise.rs`):** `Noise::torch_cpu`, Strassen's only noise generator, ports PyTorch's CPU MT19937 + Box-Muller `torch.randn`. Bit-for-bit parity is tested only on `torch.randn(5)` at seeds 0 and 42 (the scalar path); the 16-wide block and tail paths are tested for determinism and moments, not against PyTorch output.
 - **Schedulers, Named CFG, RoPE & VAE Tiling (`toolkit/diffusion.rs`):** Unified `TimestepSchedule` (flow-matching shifts, Karras/EDM, Euler/UniPC, ascending and descending schedules), named **`CfgArgs`** (preventing silent positive/negative conditioning swaps), cached RoPE frequencies, and blended spatial/temporal VAE tiling.
 - **Shared Activation Quantization Cache (`toolkit/quant_cache.rs`):** `QuantActCache` quantizes shared block inputs once across sibling projections (e.g., Q/K/V or gate/up FFN projections).
 - **Breakable Segmented `StepGraph` & VA-Safe `GraphCache` (`v1/graph.rs`, `toolkit/graph_cache.rs`):**
@@ -276,6 +276,8 @@ Every built-in Strassen model executes through `PluginHost::with_builtins()` ([`
 | 27 | `_/qwen4` | `NativeLlm` | `qwen-lm` / `cozy-llama` | Qwen4-35B-A3B hybrid GDN+QSA+MoE+PLE+MTP + prompt router/rewriter |
 
 *(Note: `SteppeH3VideoPlugin` is additionally registered on `PluginHost` for Steppe H3 video execution, bringing total live `ModelPlugin` registrations to 23 alongside `Fibo2Plugin`'s companion `rmbg-3` spec.)*
+
+**Weights run under their package's plugin (`cr-425`):** `Load` refuses with `weight_validation_failed`, before planning or any allocation, when the package's `family` names a registered plugin and its checkpoint resolves to another. Families compare through the registry, so `_/orbit` (`minimax-h3`) and `_/rmbg-3` (`fibo-2`) bind their host plugin's weights; P-H3 Image is checked after its H3 trunk is upgraded; packages without a registered family keep detection.
 
 ---
 

@@ -31,7 +31,7 @@ use strassen::adapter::{AttentionPolicy, LoraSet, ModelWorkload};
 use strassen::adapter::QuantPolicy;
 use strassen::engine::Engine;
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::{DenoiseGeometry, Error};
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
 use strassen_components::media::SourceImage;
@@ -1507,7 +1507,7 @@ fn estimate_fibo2_reference_tokens(width: u32, height: u32, ref_count: u32) -> u
 #[cfg(test)]
 mod plugin_tests {
     use super::*;
-    use strassen::scheduler::bf16_bits_to_f32;
+    use strassen::diffusion::bf16_bits_to_f32;
 
     #[test]
     fn fibo2_plugin_prepare_rmbg3_and_bundle_assembly() {

@@ -30,7 +30,7 @@ use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::{self, RopeTable};
 use strassen::noise::Noise;
-use strassen::scheduler::f32_to_bf16_bits;
+use strassen::diffusion::f32_to_bf16_bits;
 use strassen::tensor::DType;
 #[cfg(feature = "cuda")]
 use strassen_model::open_component_loader;
@@ -1557,7 +1557,7 @@ fn decode_tfs_f32(dtype: &tensorfs::format::Dtype, raw: &[u8]) -> Result<Vec<f32
             .as_chunks::<2>()
             .0
             .iter()
-            .map(|&b| strassen::scheduler::bf16_bits_to_f32(u16::from_le_bytes(b)))
+            .map(|&b| strassen::diffusion::bf16_bits_to_f32(u16::from_le_bytes(b)))
             .collect()),
         other => Err(ModelError::Weights(format!(
             "unsupported VAE BN stats dtype {other:?} (expected F32 or BF16)"
