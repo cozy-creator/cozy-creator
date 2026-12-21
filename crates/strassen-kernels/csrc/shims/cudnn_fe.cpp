@@ -498,7 +498,7 @@ bool try_load_cached_plan(const std::filesystem::path& dir, const std::string& f
     std::ifstream in(path, std::ios::binary); std::vector<uint8_t> blob(static_cast<size_t>(sz));
     if (!in.is_open() || !in.read(reinterpret_cast<char*>(blob.data()), static_cast<std::streamsize>(sz)) || static_cast<size_t>(in.gcount()) != static_cast<size_t>(sz)) return false;
     auto graph = std::make_shared<StrassenFeGraph>(); std::vector<fe::NumericalNote_t> notes; int64_t ws = 0;
-    const auto dst = graph->deserialize(handle, blob, false, false);  // `run_warmup=false`: zero GPU alloc
+    auto dst = graph->deserialize(handle, blob, false, false);  // `run_warmup=false`: zero GPU alloc
     const bool ok = dst.is_good() && graph->selected_plan_is_valid() && graph->selected_numeric_notes(notes) && std::none_of(notes.begin(), notes.end(), is_denied_numeric_note) && graph->get_workspace_size(ws).is_good() && ws >= 0 && (max_ws < 0 || ws <= max_ws);
     if (!ok) { if (dst.is_good() || dst.get_code() == fe::error_code_t::INVALID_VALUE) std::filesystem::remove(path, ec); return false; }
     const int64_t bws = graph->selected_backend_workspace_bytes();
