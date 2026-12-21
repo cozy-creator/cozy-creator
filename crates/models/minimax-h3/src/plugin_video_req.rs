@@ -770,7 +770,7 @@ fn parse_story_reference_item(
     alt_field_key: Option<&str>,
     staged_inputs: &StagedInputs,
     anon_counts: &mut [usize; 3],
-) -> std::result::Result<(ParsedStoryRef, String), String> {
+) -> std::result::Result<Option<(ParsedStoryRef, String)>, String> {
     let field_label = inputs_field_key.or(alt_field_key).unwrap_or("references");
     match item {
         Value::Object(rmap) => {
@@ -785,19 +785,19 @@ fn parse_story_reference_item(
             } else {
                 raw_file_id.map(str::to_owned).unwrap_or_else(|| media_source_dedup_key(&parsed.input.source))
             };
-            Ok((parsed, dedup_src))
+            Ok(Some((parsed, dedup_src)))
         }
         Value::String(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
-                return Err(format!("`{field_label}` reference must not be empty"));
+                return Ok(None);
             }
             let mut synth = serde_json::Map::with_capacity(1);
             synth.insert("file".to_owned(), Value::String(trimmed.to_owned()));
             let parsed = parse_story_reference_entry(
                 item, &synth, fallback_key, inputs_field_key, alt_field_key, staged_inputs, anon_counts,
             )?;
-            Ok((parsed, trimmed.to_owned()))
+            Ok(Some((parsed, trimmed.to_owned())))
         }
         _ => Err(format!("`{field_label}` must be a staged reference string or JSON object")),
     }
@@ -811,15 +811,15 @@ fn parse_story_reference_container(
 ) -> std::result::Result<Vec<(ParsedStoryRef, String)>, String> {
     match refs_val {
         Value::Null => Ok(Vec::new()),
-        Value::Array(refs) => refs.iter().enumerate().map(|(i, item)| {
+        Value::Array(refs) => refs.iter().enumerate().filter_map(|(i, item)| {
             parse_story_reference_item(
                 item, None, Some(&format!("{field_prefix}.{i}.file")), Some(&format!("{field_prefix}.{i}")), staged_inputs, anon_counts,
-            )
+            ).transpose()
         }).collect(),
-        Value::Object(map) => map.iter().map(|(k, item)| {
+        Value::Object(map) => map.iter().filter(|(_, item)| !item.is_null()).filter_map(|(k, item)| {
             parse_story_reference_item(
                 item, Some(k.as_str()), Some(&format!("{field_prefix}.{k}.file")), Some(&format!("{field_prefix}.{k}")), staged_inputs, anon_counts,
-            )
+            ).transpose()
         }).collect(),
         _ => Err(format!("`{field_prefix}` must be a JSON array or object")),
     }

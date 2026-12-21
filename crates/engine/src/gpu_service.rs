@@ -5223,7 +5223,7 @@ impl Pool {
             liveness_override: None,
         };
         let _permanent_gpu_guard = self.mark_permanent_gpus_active(&grant.gang_gpus);
-        let reply = grant.execute_gang(payload);
+        let reply = grant.execute_gang_with_stderr_end(payload);
         drop(_permanent_gpu_guard);
         engine.set_liveness(id, None);
         self.sync_permanent_rank_models(
@@ -5235,8 +5235,8 @@ impl Pool {
             weightless_load && reply.is_ok(),
         );
         // P1-1: NEVER call `returned_managed` before checking `reply` (avoids `result_custody_failed`).
-        let reply = match reply {
-            Ok(frame) => frame,
+        let (reply, primary_stderr_end) = match reply {
+            Ok(pair) => pair,
             Err(err) => {
                 if let Some(werr) = err.get_ref().and_then(|i| i.downcast_ref::<crate::scheduler::shell::WorkerCallError>()) {
                     let (mapped, code, stderr_tail) = map_permanent_worker_error(werr);
@@ -5261,9 +5261,10 @@ impl Pool {
             if primary_root.as_os_str().is_empty() {
                 return String::new();
             }
-            crate::process::tail_from(
+            crate::process::tail_range(
                 &primary_root.join("stderr.log"),
                 primary_stderr_from,
+                primary_stderr_end,
                 crate::triage::MAX_STDERR,
             )
         };

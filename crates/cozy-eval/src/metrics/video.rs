@@ -1457,8 +1457,9 @@ fn extract_video_samples(
         OsString::from("-an"),
     ];
     if use_vfr {
-        frame_args.push(OsString::from("-fps_mode"));
-        frame_args.push(OsString::from("vfr"));
+        let [flag, mode] = strassen_media::ffmpeg_vfr_args();
+        frame_args.push(OsString::from(flag));
+        frame_args.push(OsString::from(mode));
     }
     frame_args.extend([
         OsString::from("-vf"),

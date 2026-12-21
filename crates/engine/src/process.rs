@@ -105,22 +105,25 @@ pub(crate) const MESSAGE_TAIL: u64 = 2 << 10;
 
 /// The last `limit` bytes written at or after byte `from`.
 pub(crate) fn tail_from(path: &std::path::Path, from: u64, limit: u64) -> String {
+    tail_range(path, from, u64::MAX, limit)
+}
+
+/// The last `limit` bytes written in `[from, end)`.
+pub(crate) fn tail_range(path: &std::path::Path, from: u64, end: u64, limit: u64) -> String {
     let Ok(mut file) = File::open(path) else {
         return String::new();
     };
     use std::io::{Read, Seek};
-    let length = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let length = file.metadata().map(|m| m.len()).unwrap_or(0).min(end);
     if length <= from {
         return String::new();
     }
-    if file
-        .seek(io::SeekFrom::Start(length.saturating_sub(limit).max(from)))
-        .is_err()
-    {
+    let start = length.saturating_sub(limit).max(from);
+    if file.seek(io::SeekFrom::Start(start)).is_err() {
         return String::new();
     }
     let mut bytes = Vec::new();
-    let _ = file.read_to_end(&mut bytes);
+    let _ = file.take(length - start).read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).trim().to_string()
 }
 
@@ -330,4 +333,21 @@ pub(crate) fn kept_core(status: &ExitStatus) {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = status;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_range_excludes_bytes_appended_after_end_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("stderr.log");
+        let (req_a, req_b) = ("req-A line 1\nreq-A line 2\n", "req-B SECRET line\n");
+        std::fs::write(&log, format!("{req_a}{req_b}")).unwrap();
+        let end_a = req_a.len() as u64;
+        assert_eq!((tail_range(&log, 0, end_a, 4096), tail_range(&log, end_a, end_a, 4096)), (req_a.trim().into(), String::new()));
+        assert_eq!(tail_range(&log, 0, end_a, 13), "req-A line 2");
+        assert!(!tail_range(&log, 0, end_a, 4096).contains("SECRET"));
+    }
 }

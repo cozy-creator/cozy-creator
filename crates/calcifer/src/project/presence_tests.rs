@@ -111,10 +111,14 @@ async fn board_handoff(api: &Arc<Api>, client: &reqwest::Client, base: &str, str
 #[test]
 fn native_presence_orders_and_client_contract() {
     let root = tempfile::tempdir().unwrap();
+    let home_dir = root.path().join("home");
+    std::fs::create_dir_all(&home_dir).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", FIXTURE, "--nocapture"])
         .env("COZY_PRESENCE_ROOT", root.path())
-        .env("TENSORFS_HOME", root.path().join("tensorfs"))
+        .env("HOME", &home_dir)
+        .env("USERPROFILE", &home_dir)
+        .env("LOCALAPPDATA", &home_dir)
         .output().unwrap();
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));

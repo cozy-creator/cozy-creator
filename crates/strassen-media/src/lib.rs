@@ -117,15 +117,16 @@ pub use mux::{
     AudioCrossfadePhase, AudioSpliceSide, DecodedAudioStereoF32, ShotCutConfig, blend_rgb8_frame,
     crossfade_audio_equal_power, crossfade_audio_planar, crossfade_audio_stereo_f32,
     crossfade_video_frames_rgb8, detect_shot_cuts, detect_shot_cuts_with_config,
-    find_shot_cut_near, nearest_shot_cut, splice_audio_crossfade_stereo_f32, splice_audio_waveform,
-    try_decode_wav_stereo_f32,
+    ffmpeg_version_supports_fps_mode, find_shot_cut_near, nearest_shot_cut, parse_ffmpeg_version,
+    splice_audio_crossfade_stereo_f32, splice_audio_waveform, try_decode_wav_stereo_f32,
 };
 #[cfg(feature = "ffmpeg")]
 pub use mux::{
     DecodedVideoRgb8, FFMPEG_DEMUXERS, Mp4AudioConfig, Mp4Probe, Mp4Reader,
     Mp4StreamWriter, Mp4StreamWriterConfig, Mp4WriteSummary, VideoColorRange,
     apply_image_conditioning_crf_rgb8, ffmpeg_available, ffmpeg_input_args,
-    ffmpeg_picture_demuxer, ffprobe_available, splice_mp4_packet_copy,
+    ffmpeg_passthrough_args, ffmpeg_picture_demuxer, ffmpeg_supports_fps_mode, ffmpeg_vfr_args,
+    ffprobe_available, splice_mp4_packet_copy,
 };
 pub use rational::Rational;
 pub use resize::{

@@ -1224,16 +1224,32 @@ fn minimax_h3_staged_string_and_object_refs_match_in_arrays_and_maps_and_reject_
     let mismatch = ModelPlugin::resolve_staged_prepared(&plugin, &mut p_bad, &wrong_kind).unwrap_err();
     assert!(matches!(mismatch, ModelError::Schema(SchemaError::StagedMediaKindMismatch { .. })));
 
-    // 5. Malformed references in array/map MUST error explicitly — never degrade to text-only!
-    for bad in [
+    // 5. Empty strings and `null` map entries are skipped consistently with `PromptInput` schema,
+    //    while unresolved non-empty IDs and malformed types still error strictly!
+    for skipped_only in [
         json!({ "prompt": { "text": "x", "references": [""] } }),
+        json!({ "prompt": { "text": "x", "references": ["   "] } }),
+        json!({ "prompt": { "text": "x", "references": { "Hero": "" } } }),
+        json!({ "prompt": { "text": "x", "references": { "Hero": null } } }),
+    ] {
+        let req = MinimaxH3Request::from_payload(&skipped_only, "generate", &staged)
+            .unwrap_or_else(|e| panic!("expected skipped ref for {skipped_only}, got err: {e}"));
+        assert!(req.references.is_empty(), "expected 0 refs for {skipped_only}");
+    }
+    let mixed_arr = MinimaxH3Request::from_payload(&json!({ "prompt": { "text": "<Image 1>", "references": ["", d1] } }), "generate", &staged).unwrap();
+    let mixed_map = MinimaxH3Request::from_payload(&json!({ "prompt": { "text": "<Hero>", "references": { "Skip": null, "Blank": " ", "Hero": d1 } } }), "generate", &staged).unwrap();
+    assert_eq!((mixed_arr.references.len(), mixed_map.references.len()), (1, 1));
+    let mut p_unresolved = ModelPlugin::prepare(
+        &plugin, "generate", json!({ "prompt": { "text": "<Hero>", "references": { "Hero": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" } } }), &meta,
+    ).unwrap();
+    assert!(ModelPlugin::resolve_staged_prepared(&plugin, &mut p_unresolved, &staged).is_err());
+
+    for bad in [
         json!({ "prompt": { "text": "x", "references": [123] } }),
         json!({ "prompt": { "text": "x", "references": [null] } }),
         json!({ "prompt": { "text": "x", "references": ["data:image/png;base64,AA=="] } }),
         json!({ "prompt": { "text": "x", "references": [{}] } }),
-        json!({ "prompt": { "text": "x", "references": { "Hero": "" } } }),
         json!({ "prompt": { "text": "x", "references": { "Hero": 42 } } }),
-        json!({ "prompt": { "text": "x", "references": { "Hero": null } } }),
         json!({ "prompt": { "text": "x", "references": "not-a-container" } }),
     ] {
         assert!(MinimaxH3Request::from_payload(&bad, "generate", &staged).is_err(), "expected Err for {bad}");

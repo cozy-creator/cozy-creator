@@ -1463,16 +1463,13 @@ pub(crate) trait RunJournal {
                     Acceptance::Stale
                 });
             }
+            let accepted_at = now_ms().max(row.created_at_ms);
+            let started_at = (state.started_at_ms > 0)
+                .then_some((state.started_at_ms as i64).max(accepted_at));
             tx.execute(
                 "UPDATE runs SET state = 'accepted', machine_number = ?2, machine_state = ?3, accepted_at = ?4,
                  started_at = ?5 WHERE id = ?1",
-                params![
-                    id,
-                    state.number as i64,
-                    state.state,
-                    now_ms(),
-                    (state.started_at_ms > 0).then_some(state.started_at_ms as i64)
-                ],
+                params![id, state.number as i64, state.state, accepted_at, started_at],
             )?;
             Ok(Acceptance::Fresh(vec![lifecycle(tx, id)?]))
         })
@@ -1497,7 +1494,8 @@ pub(crate) trait RunJournal {
                 events.extend(put_output(tx, &row, product)?);
             }
             let started = if let Some(at) = batch.started_at_ms.filter(|_| row.started_at_ms.is_none()) {
-                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, at])?;
+                let monotonic = row.accepted_at_ms.map_or(at, |accepted| at.max(accepted));
+                tx.execute("UPDATE runs SET started_at = ?2 WHERE id = ?1", params![id, monotonic])?;
                 true
             } else {
                 false

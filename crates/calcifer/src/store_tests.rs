@@ -381,3 +381,40 @@ fn write_ephemeral_commits_visibly_without_fsync_or_blocking_on_flush_cl1437() {
         .unwrap();
     assert_eq!(code, "PDUR");
 }
+
+#[test]
+fn receipt_started_at_is_monotonic_with_accepted_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("state.db")).unwrap();
+    store.put_machine(&MachineRow {
+        name: "pod-skew".into(), kind: MachineKind::Rental, trust: Trust::Own, hub: String::new(),
+        rental_id: None, endpoint: None, key: dir.path().join("pod-skew.key"),
+        state: MachineState::Ready, served: true, reason: None, tier: None,
+    }).unwrap();
+    let submit_sent = |seed: u8, key: &str| {
+        let id = RunId::mint([seed; 12]);
+        store.submit(key, key, NewRun {
+            project: None, id: id.clone(), kind: Kind::Call, target: "test/fn".into(), hub: None,
+            machine: None, pinned: false, spec: v1::RunSpec::default(), out_dir: dir.path().join(format!("o{seed}")),
+            warnings: vec![], inputs: vec![], wants: None, agreed: None, stays: vec![],
+            batch: String::new(), job: None, task: Task::None,
+        }).unwrap();
+        assert!(store.place(id.as_str(), "pod-skew").unwrap() && store.mark_sent(id.as_str(), "pod-skew").unwrap());
+        id
+    };
+    // 1. Accept with remote worker `started_at_ms` skewed earlier than Calcifer's clock.
+    let id1 = submit_sent(31, "key-skew-accept");
+    let st1 = v1::RunState { number: 1, state: "running".into(), started_at_ms: now_ms().saturating_sub(250).max(1) as u64, ..Default::default() };
+    assert!(matches!(store.accept(id1.as_str(), "pod-skew", &st1).unwrap(), Acceptance::Fresh(_)));
+    let r1 = store.run(id1.as_str()).unwrap().unwrap();
+    assert!(r1.accepted_at_ms.unwrap() >= r1.created_at_ms && r1.started_at_ms.unwrap() >= r1.accepted_at_ms.unwrap());
+    // 2. Observe skewed-early vs normal monotonic `started_at_ms` relative to `accepted_at_ms`.
+    for (seed, key, num, delta, clamped) in [(32, "key-skew-obs", 2, -23i64, true), (33, "key-mono-obs", 3, 120i64, false)] {
+        let id = submit_sent(seed, key);
+        let st = v1::RunState { number: num, state: "queued".into(), started_at_ms: 0, ..Default::default() };
+        assert!(matches!(store.accept(id.as_str(), "pod-skew", &st).unwrap(), Acceptance::Fresh(_)));
+        let acc = store.run(id.as_str()).unwrap().unwrap().accepted_at_ms.unwrap();
+        store.observe(id.as_str(), Batch { cursor: 1, machine_state: Some("running".into()), started_at_ms: Some(acc + delta), ..Default::default() }).unwrap();
+        assert_eq!(store.run(id.as_str()).unwrap().unwrap().started_at_ms, Some(if clamped { acc } else { acc + delta }));
+    }
+}
