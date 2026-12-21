@@ -934,10 +934,37 @@ pub fn compile_plan_ladder_prepared(
     plan_residency_ladder(graph, &arena, hw_budget)
 }
 
+/// Policy controls bounding the residency ladder search space (`#5259` MF6c).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanSearchPolicy {
+    /// Maximum number of candidate tiers evaluated before returning [`PlanError::SearchExhausted`].
+    pub max_candidates: usize,
+    pub allow_full_resident: bool,
+    pub allow_partial_resident_pin: bool,
+    pub allow_double_buffered: bool,
+    pub allow_single_slot: bool,
+    pub allow_activation_striped: bool,
+}
+
+impl Default for PlanSearchPolicy {
+    fn default() -> Self {
+        Self {
+            max_candidates: usize::MAX,
+            allow_full_resident: true,
+            allow_partial_resident_pin: true,
+            allow_double_buffered: true,
+            allow_single_slot: true,
+            allow_activation_striped: true,
+        }
+    }
+}
+
 /// Plan the ordered [`PlanLadder`] for `graph` and its static [`ArenaLayout`] under `hw_budget`.
 ///
-/// Refuses upfront ONLY if the minimum viable floor (`min_activations + largest_single_block +
-/// pinned_non_block + explicit_staging_slots`) exceeds `hw_budget.effective_cap_bytes()`.
+/// Refuses upfront with [`PlanError::InfeasibleFloor`] ONLY if the minimum viable floor
+/// (`min_activations + largest_single_block + pinned_non_block + explicit_staging_slots`) exceeds
+/// `hw_budget.effective_cap_bytes()`. If the proven floor fits but the search space yields no
+/// feasible plan, returns [`PlanError::SearchExhausted`].
 /// Guaranteed invariants:
 /// - `PlanLadder.plans` is **strictly decreasing** in `peak_total_vram_bytes`.
 /// - Every `ActivationStriped` candidate carries a real physically-tiled [`ArenaLayout`] and
@@ -947,6 +974,16 @@ pub fn plan_residency_ladder(
     graph: &OpGraph,
     arena: &ArenaLayout,
     hw_budget: &HardwareBudget,
+) -> Result<PlanLadder, PlanError> {
+    plan_residency_ladder_with_policy(graph, arena, hw_budget, PlanSearchPolicy::default())
+}
+
+/// Plan the ordered [`PlanLadder`] under an explicit [`PlanSearchPolicy`] (`#5259` MF6c).
+pub fn plan_residency_ladder_with_policy(
+    graph: &OpGraph,
+    arena: &ArenaLayout,
+    hw_budget: &HardwareBudget,
+    policy: PlanSearchPolicy,
 ) -> Result<PlanLadder, PlanError> {
     if arena.kernel_choices.len() != graph.nodes.len() {
         return Err(PlanError::InvalidGraph(format!(
@@ -1034,6 +1071,7 @@ pub fn plan_residency_ladder(
 
     let mut plans: Vec<CompiledPlan> = Vec::new();
     let mut seen_modes: BTreeSet<(u8, usize, usize)> = BTreeSet::new();
+    let mut candidates_evaluated: usize = 0;
 
     // Helper closure to build and push a candidate tier if feasible under `cap` AND strictly
     // lower in `peak_total_vram_bytes` than every previously emitted rung. Returns
@@ -1044,6 +1082,9 @@ pub fn plan_residency_ladder(
                              tier_arena: &ArenaLayout,
                              tiles: Option<&[RowTile]>|
      -> Result<Option<u64>, PlanError> {
+        if candidates_evaluated >= policy.max_candidates {
+            return Ok(None);
+        }
         let mode_key = match mode {
             ResidencyMode::FullResident => (0, 0, 0),
             ResidencyMode::PartialResidentPin {
@@ -1057,6 +1098,7 @@ pub fn plan_residency_ladder(
         if !seen_modes.insert(mode_key) {
             return Ok(None);
         }
+        candidates_evaluated = candidates_evaluated.saturating_add(1);
 
         let max_tail_vmm = block_vmm_bytes
             .iter()
@@ -1108,12 +1150,16 @@ pub fn plan_residency_ladder(
     };
 
     // Tier 1: FullResident (0 B/step, 0 B warm-to-warm).
-    let full_resident_peak = try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?;
+    let full_resident_peak = if policy.allow_full_resident {
+        try_push_tier(ResidencyMode::FullResident, num_blocks, 0, arena, None)?
+    } else {
+        None
+    };
 
     // Tier 2: PartialResidentPin { pinned_prefix_blocks: K, tail_ring_slots: 2 }.
     // Scans ALL candidate prefix lengths K using precomputed suffix maxima (no early break on
     // nonmonotonic block sizes!).
-    if num_blocks >= 3 && base_fixed_unstriped <= cap {
+    if policy.allow_partial_resident_pin && num_blocks >= 3 && base_fixed_unstriped <= cap {
         let block_budget = cap - base_fixed_unstriped;
         let max_k = find_max_pinned_prefix(&block_vmm_bytes, block_budget, 2)?;
         if let Some(full_peak) = full_resident_peak {
@@ -1170,7 +1216,7 @@ pub fn plan_residency_ladder(
 
     // Tier 3: FullDoubleBuffered { ring_slots: 2 } (emitted only when strictly smaller than
     // previous tiers — never below a smaller FullResident or PartialResidentPin plan!).
-    if num_blocks >= 2 {
+    if policy.allow_double_buffered && num_blocks >= 2 {
         let _ = try_push_tier(
             ResidencyMode::FullDoubleBuffered { ring_slots: 2 },
             0,
@@ -1181,29 +1227,33 @@ pub fn plan_residency_ladder(
     }
 
     // Tier 4: SingleSlot (1 block resident at a time).
-    if num_blocks >= 1 {
+    if policy.allow_single_slot && num_blocks >= 1 {
         let _ = try_push_tier(ResidencyMode::SingleSlot, 0, 1, arena, None)?;
     }
 
     // Tier 5: ActivationStriped { stripes: 2 | 4 } using REAL physically-tiled ArenaLayouts.
-    let ring_for_striped = usize::from(num_blocks >= 1);
-    for (stripes, tiled_arena, tiles) in &tiled_candidates {
-        let _ = try_push_tier(
-            ResidencyMode::ActivationStriped { stripes: *stripes },
-            0,
-            ring_for_striped,
-            tiled_arena,
-            Some(tiles.as_slice()),
-        )?;
+    if policy.allow_activation_striped {
+        let ring_for_striped = usize::from(num_blocks >= 1);
+        for (stripes, tiled_arena, tiles) in &tiled_candidates {
+            let _ = try_push_tier(
+                ResidencyMode::ActivationStriped { stripes: *stripes },
+                0,
+                ring_for_striped,
+                tiled_arena,
+                Some(tiles.as_slice()),
+            )?;
+        }
     }
 
     if plans.is_empty() {
-        return Err(PlanError::InfeasibleFloor {
+        return Err(PlanError::SearchExhausted {
             min_floor_bytes,
             cap_bytes: cap,
-            min_activation_bytes: min_activation_vmm,
-            largest_block_bytes: largest_single_block_vmm,
-            pinned_bytes: pinned_non_block_vmm,
+            candidates_evaluated,
+            detail: format!(
+                "no candidate tier fit within cap {cap} B under search policy (max_candidates={})",
+                policy.max_candidates
+            ),
         });
     }
 
@@ -1461,7 +1511,8 @@ struct StreamedBlockPlan {
 }
 
 struct ExplicitSlotState {
-    weight_slot_name: String,
+    /// Exact `(slot, key)` weight identity staged in this slot (`#5259` MF3).
+    weight_key: (String, String),
     slot_ref: SlotRef,
     free_event: Option<EventId>,
     last_reader_node: Option<usize>,
@@ -1537,16 +1588,21 @@ fn emit_two_stream_schedule(
     }
 
     // Pre-scan explicit OpKind::WeightH2D nodes to determine each staging generation's last reader.
+    // Match strictly by exact `(slot, key)` identity (`#5259` MF3), never component name alone.
     let mut explicit_last_reader: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     for (idx, node) in graph.nodes.iter().enumerate() {
         if let OpKind::WeightH2D { weight, slot, .. } = &node.op {
             let mut last_reader = None;
             for (next_idx, next_node) in graph.nodes.iter().enumerate().skip(idx + 1) {
                 if let OpKind::WeightH2D {
-                    slot: next_slot, ..
+                    weight: next_weight,
+                    slot: next_slot,
+                    ..
                 } = &next_node.op
                 {
-                    if next_slot == slot {
+                    if next_slot == slot
+                        || (next_weight.slot == weight.slot && next_weight.key == weight.key)
+                    {
                         break;
                     }
                 }
@@ -1554,7 +1610,7 @@ fn emit_two_stream_schedule(
                     .op
                     .weight_refs()
                     .iter()
-                    .any(|w| w.slot == weight.slot)
+                    .any(|w| w.slot == weight.slot && w.key == weight.key)
                 {
                     last_reader = Some(next_idx);
                 }
@@ -1645,7 +1701,7 @@ fn emit_two_stream_schedule(
                 explicit_slots.insert(
                     *slot,
                     ExplicitSlotState {
-                        weight_slot_name: weight.slot.clone(),
+                        weight_key: (weight.slot.clone(), weight.key.clone()),
                         slot_ref,
                         free_event,
                         last_reader_node: last_reader,
@@ -1742,14 +1798,15 @@ fn emit_two_stream_schedule(
                 }
                 let workspace_slice = arena.workspace_slices.get(&node.id).copied();
 
-                // Bind weight slot: explicit staged slot takes precedence, then streamed block slot.
+                // Bind weight slot: explicit staged slot matched strictly by `(slot, key)` takes
+                // precedence over the streamed block slot (`#5259` MF3).
                 let mut matched_explicit_slot: Option<SlotId> = None;
                 let node_weights = node.op.weight_refs();
                 for (&slot_id, state) in &explicit_slots {
                     if !state.freed
                         && node_weights
                             .iter()
-                            .any(|w| w.slot == state.weight_slot_name)
+                            .any(|w| w.slot == state.weight_key.0 && w.key == state.weight_key.1)
                     {
                         matched_explicit_slot = Some(slot_id);
                         break;
@@ -1843,15 +1900,19 @@ fn emit_tiled_two_stream_schedule(
         .collect();
 
     // Pre-scan explicit OpKind::WeightH2D nodes to find each staging slot's last reader per tile.
+    // Match strictly by exact `(slot, key)` identity (`#5259` MF3).
     let mut explicit_last_reader: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     for (idx, node) in graph.nodes.iter().enumerate() {
         if let OpKind::WeightH2D { weight, slot, .. } = &node.op {
             let mut last_reader = None;
             for (next_idx, next_node) in graph.nodes.iter().enumerate().skip(idx + 1) {
                 if let OpKind::WeightH2D {
-                    slot: next_slot, ..
+                    weight: next_weight,
+                    slot: next_slot,
+                    ..
                 } = &next_node.op
-                    && next_slot == slot
+                    && (next_slot == slot
+                        || (next_weight.slot == weight.slot && next_weight.key == weight.key))
                 {
                     break;
                 }
@@ -1859,7 +1920,7 @@ fn emit_tiled_two_stream_schedule(
                     .op
                     .weight_refs()
                     .iter()
-                    .any(|w| w.slot == weight.slot)
+                    .any(|w| w.slot == weight.slot && w.key == weight.key)
                 {
                     last_reader = Some(next_idx);
                 }
@@ -2007,7 +2068,7 @@ fn emit_tiled_two_stream_schedule(
                     explicit_slots.insert(
                         *slot,
                         ExplicitSlotState {
-                            weight_slot_name: weight.slot.clone(),
+                            weight_key: (weight.slot.clone(), weight.key.clone()),
                             slot_ref,
                             free_event,
                             last_reader_node: last_reader,
@@ -2111,7 +2172,7 @@ fn emit_tiled_two_stream_schedule(
                         if !state.freed
                             && node_weights
                                 .iter()
-                                .any(|w| w.slot == state.weight_slot_name)
+                                .any(|w| w.slot == state.weight_key.0 && w.key == state.weight_key.1)
                         {
                             matched_explicit_slot = Some(slot_id);
                             break;

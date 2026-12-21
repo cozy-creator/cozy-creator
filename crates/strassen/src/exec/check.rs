@@ -29,8 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::exec::graph::{
-    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, TensorDesc, ValId, WeightEncoding,
-    WeightRef,
+    BlockId, GraphFingerprint, NodeId, OpGraph, OpKind, SlotId, StateId, TensorDesc, ValId,
+    WeightEncoding, WeightRef,
 };
 use crate::exec::kernels::{ExecTarget, select_kernel};
 use crate::exec::planner::{
@@ -189,6 +189,16 @@ pub enum CheckError {
     },
     #[error("copy stream has undrained SignalCopyReady event(s) at TerminalJoin: {undrained:?}")]
     UndrainedCopyStream { undrained: Vec<EventId> },
+    #[error(
+        "mutable state version mismatch at node {node_id} for {state}: expected {expected_version:?}, got {actual_version} ({detail})"
+    )]
+    StateVersionMismatch {
+        node_id: NodeId,
+        state: StateId,
+        expected_version: Option<u64>,
+        actual_version: u64,
+        detail: String,
+    },
 }
 
 /// Proof receipt emitted when [`verify_schedule`] succeeds.
@@ -890,6 +900,9 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
     let mut drained_copy_events: BTreeSet<EventId> = BTreeSet::new();
 
     let mut executed_nodes_in_pass: BTreeSet<NodeId> = BTreeSet::new();
+    let initial_state_versions: BTreeMap<StateId, u64> =
+        graph.states.iter().map(|s| (s.id, 0u64)).collect();
+    let mut state_versions: BTreeMap<StateId, u64> = initial_state_versions.clone();
     let mut active_tile: Option<RowTile> = None;
     let mut tile_inputs_seen: BTreeSet<ValId> = BTreeSet::new();
     let mut tile_outputs_seen: BTreeSet<ValId> = BTreeSet::new();
@@ -961,6 +974,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                         defined_values.clear();
                         live_slices.clear();
                         executed_nodes_in_pass.clear();
+                        state_versions = initial_state_versions.clone();
                         tile_inputs_seen.clear();
                         tile_outputs_seen.clear();
                     }
@@ -1113,6 +1127,7 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                     defined_values.clear();
                     live_slices.clear();
                     executed_nodes_in_pass.clear();
+                    state_versions = initial_state_versions.clone();
                     tile_inputs_seen.clear();
                     tile_outputs_seen.clear();
                 }
@@ -1360,6 +1375,52 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
                             reservation_bytes: ws.len,
                         });
                     }
+                }
+
+                // 0c. Verify mutable state read/write versions against prior state_out updates
+                //     (`#5259` MF5, strictly honoring `#5338` state scoping).
+                for su in &node.state_in {
+                    let Some(&expected_ver) = state_versions.get(&su.state) else {
+                        return Err(CheckError::StateVersionMismatch {
+                            node_id: *node_id,
+                            state: su.state,
+                            expected_version: None,
+                            actual_version: su.version,
+                            detail: "state_in references undeclared StateId".to_owned(),
+                        });
+                    };
+                    if su.version != expected_ver {
+                        return Err(CheckError::StateVersionMismatch {
+                            node_id: *node_id,
+                            state: su.state,
+                            expected_version: Some(expected_ver),
+                            actual_version: su.version,
+                            detail: "state_in version does not match last state_out version"
+                                .to_owned(),
+                        });
+                    }
+                }
+                for su in &node.state_out {
+                    let Some(&cur_ver) = state_versions.get(&su.state) else {
+                        return Err(CheckError::StateVersionMismatch {
+                            node_id: *node_id,
+                            state: su.state,
+                            expected_version: None,
+                            actual_version: su.version,
+                            detail: "state_out references undeclared StateId".to_owned(),
+                        });
+                    };
+                    let expected_next = cur_ver.saturating_add(1);
+                    if su.version != expected_next {
+                        return Err(CheckError::StateVersionMismatch {
+                            node_id: *node_id,
+                            state: su.state,
+                            expected_version: Some(expected_next),
+                            actual_version: su.version,
+                            detail: "state_out version must be previous version + 1".to_owned(),
+                        });
+                    }
+                    state_versions.insert(su.state, su.version);
                 }
 
                 // A. Verify every input is defined and matches its live arena slice.
@@ -1712,4 +1773,379 @@ pub fn verify_schedule(graph: &OpGraph, plan: &CompiledPlan) -> Result<CheckRece
         slots_verified: copy_slots.len(),
         peak_verified_arena_bytes,
     })
+}
+
+#[cfg(test)]
+mod mf3_mf5_mf6c_tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::exec::executor::{CpuRefBackend, ExecError, execute_plan};
+    use crate::exec::graph::{
+        AttentionMask, AttentionParams, DType, GraphBuilder, PrecisionReq, StateKind, StateUse,
+    };
+    use crate::exec::kernels::{PlanError, select_kernels_for_graph};
+    use crate::exec::planner::{
+        HardwareBudget, PlanSearchPolicy, allocate_arena, compile_plan_ladder,
+        plan_residency_ladder_with_policy,
+    };
+
+    fn f32_to_bytes(vals: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect()
+    }
+
+    /// `#5259` MF3 exact counterexample:
+    /// `weight_h2d(A -> SlotId(0))`, `weight_h2d(B -> SlotId(1))`, `linear(A)`, `linear(B)` with
+    /// both A and B in component `"transformer"`.
+    #[test]
+    fn mf3_explicit_staging_binds_by_slot_and_key_no_double_pin_no_silent_fallback() {
+        let mut gb = GraphBuilder::new();
+        let x = gb.input("x", TensorDesc::contiguous(vec![1, 4], DType::F32));
+        let w_a = WeightRef::new("transformer", "a.weight", 4 * 4 * 4, WeightEncoding::F32);
+        let w_b = WeightRef::new("transformer", "b.weight", 4 * 4 * 4, WeightEncoding::F32);
+
+        gb.weight_h2d("h2d_a", w_a.clone(), SlotId(0));
+        gb.weight_h2d("h2d_b", w_b.clone(), SlotId(1));
+        let h = gb.linear("lin_a", x, 4, 4, w_a, None, PrecisionReq::strict_f32());
+        let y = gb.linear("lin_b", h, 4, 4, w_b, None, PrecisionReq::strict_f32());
+        gb.mark_output(y);
+        let graph = gb.finish().expect("valid MF3 graph");
+
+        // Explicitly staged weights MUST NOT be double-counted as pinned non-block weights.
+        assert!(
+            graph.pinned_weights.is_empty(),
+            "staged weights must not be duplicated in pinned_weights: {:?}",
+            graph.pinned_weights
+        );
+        assert_eq!(graph.pinned_weight_bytes, 0);
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan MF3");
+        let plan = ladder.primary().expect("primary tier");
+
+        // Both explicit staging slots MUST have VMM reservations, and no PinnedNonBlockWeights.
+        assert!(
+            plan.vmm_reservations
+                .iter()
+                .any(|r| r.role == VmmHandleRole::RingSlot(SlotId(0)))
+        );
+        assert!(
+            plan.vmm_reservations
+                .iter()
+                .any(|r| r.role == VmmHandleRole::RingSlot(SlotId(1)))
+        );
+        assert!(
+            !plan
+                .vmm_reservations
+                .iter()
+                .any(|r| r.role == VmmHandleRole::PinnedNonBlockWeights)
+        );
+
+        // Verify `lin_a` binds to SlotId(0) and `lin_b` binds to SlotId(1) (never aliased to SlotId(0)).
+        let lin_a_id = graph.nodes.iter().find(|n| n.name == "lin_a").unwrap().id;
+        let lin_b_id = graph.nodes.iter().find(|n| n.name == "lin_b").unwrap().id;
+        let bound_slot = |nid: NodeId| {
+            plan.schedule
+                .iter()
+                .find_map(|op| match op {
+                    ScheduleOp::ComputeNode {
+                        node_id,
+                        weight_slot,
+                        ..
+                    } if *node_id == nid => *weight_slot,
+                    _ => None,
+                })
+                .expect("compute node has weight_slot")
+        };
+        assert_eq!(bound_slot(lin_a_id), SlotRef { slot: SlotId(0), generation: 1 });
+        assert_eq!(bound_slot(lin_b_id), SlotRef { slot: SlotId(1), generation: 1 });
+
+        verify_schedule(&graph, plan).expect("valid schedule passes checker");
+
+        // Execute and verify exact math: A = 2*I, B = 3*I -> y = 6*x.
+        let mut a_mat = [0.0f32; 16];
+        let mut b_mat = [0.0f32; 16];
+        for i in 0..4 {
+            a_mat[i * 4 + i] = 2.0;
+            b_mat[i * 4 + i] = 3.0;
+        }
+        let mut be = CpuRefBackend::new();
+        be.insert_weight_f32("transformer", "a.weight", &a_mat);
+        be.insert_weight_f32("transformer", "b.weight", &b_mat);
+        let inputs = BTreeMap::from([(x, f32_to_bytes(&[1.0, -2.0, 3.0, 4.0]))]);
+        let out = execute_plan(&graph, plan, &mut be, &inputs).expect("MF3 executes cleanly");
+        assert_eq!(bytes_to_f32(&out.outputs[&y]), vec![6.0, -12.0, 18.0, 24.0]);
+
+        // Negative control 1: mis-binding `lin_b` to SlotId(0) (which holds A, not B) MUST be
+        // rejected by verify_schedule even if SlotId(0) is kept alive until after `lin_b`.
+        let mut bad_plan = plan.clone();
+        let free_slot0 = bad_plan
+            .schedule
+            .iter()
+            .position(|op| {
+                matches!(
+                    op,
+                    ScheduleOp::SignalCopyFree { slot, .. } if slot.slot == SlotId(0)
+                )
+            })
+            .expect("slot 0 free");
+        let free_op = bad_plan.schedule.remove(free_slot0);
+        let term_pos = bad_plan
+            .schedule
+            .iter()
+            .position(|op| matches!(op, ScheduleOp::TerminalJoin { .. }))
+            .expect("terminal join");
+        bad_plan.schedule.insert(term_pos, free_op);
+        for op in &mut bad_plan.schedule {
+            if let ScheduleOp::ComputeNode {
+                node_id,
+                weight_slot,
+                ..
+            } = op
+                && *node_id == lin_b_id
+            {
+                *weight_slot = Some(SlotRef {
+                    slot: SlotId(0),
+                    generation: 1,
+                });
+            }
+        }
+        let err = verify_schedule(&graph, &bad_plan)
+            .expect_err("binding lin_b to SlotId(0) holding A must be refused");
+        assert!(
+            matches!(err, CheckError::WeightBindingMismatch { .. }),
+            "expected WeightBindingMismatch, got {err:?}"
+        );
+
+        // Negative control 2: missing staged weight MUST fail in prepare() before Ready.
+        let mut be_missing = CpuRefBackend::new();
+        be_missing.insert_weight_f32("transformer", "a.weight", &a_mat);
+        let err_missing = execute_plan(&graph, plan, &mut be_missing, &inputs)
+            .expect_err("missing staged weight must fail before Ready");
+        assert_eq!(
+            err_missing,
+            ExecError::MissingWeight {
+                slot: "transformer".to_owned(),
+                key: "b.weight".to_owned(),
+            }
+        );
+    }
+
+    /// `#5259` MF5 checker invariant: `state_in` version must match the latest `state_out`
+    /// version, and `state_out` must strictly advance by +1 over a declared `StateId`.
+    #[test]
+    fn mf5_checker_verifies_state_versions_and_rejects_stale_future_or_undeclared_states() {
+        let mut gb = GraphBuilder::new();
+        let desc = TensorDesc::contiguous(vec![1, 4, 2, 8], DType::F32);
+        let q = gb.input("q", desc.clone());
+        let k = gb.input("k", desc.clone());
+        let v = gb.input("v", desc.clone());
+        let kv = gb.declare_state("kv_cache", StateKind::KvCache, desc);
+        let params = AttentionParams {
+            heads: 2,
+            kv_heads: 2,
+            head_dim: 8,
+            mask: AttentionMask::Dense,
+            scale: None,
+        };
+        let h1 = gb.attention(
+            "attn_write",
+            q,
+            k,
+            v,
+            params.clone(),
+            PrecisionReq::strict_f32(),
+            &[kv],
+            &[kv],
+        );
+        let h2 = gb.attention(
+            "attn_read",
+            h1,
+            k,
+            v,
+            params,
+            PrecisionReq::strict_f32(),
+            &[kv],
+            &[],
+        );
+        gb.mark_output(h2);
+        let graph = gb.finish().expect("valid stateful graph");
+
+        let budget = HardwareBudget {
+            usable_vram_bytes: 64 << 20,
+            vram_cap_bytes: None,
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let ladder = compile_plan_ladder(&graph, ExecTarget::CpuRef, &budget).expect("plan");
+        let plan = ladder.primary().expect("primary tier");
+
+        // Control: valid 0 -> 1 -> read 1 passes.
+        verify_schedule(&graph, plan).expect("valid state versions pass checker");
+
+        // Negative control 1: stale read (`version: 0` after `state_out` wrote `version: 1`).
+        let mut stale_graph = graph.clone();
+        stale_graph.nodes[1].state_in[0].version = 0;
+        stale_graph.fingerprint = stale_graph.compute_fingerprint();
+        let mut stale_plan = plan.clone();
+        stale_plan.graph_fingerprint = stale_graph.fingerprint;
+        let err_stale = verify_schedule(&stale_graph, &stale_plan)
+            .expect_err("stale state_in version must be rejected");
+        assert!(matches!(
+            err_stale,
+            CheckError::StateVersionMismatch {
+                state,
+                expected_version: Some(1),
+                actual_version: 0,
+                ..
+            } if state == kv
+        ));
+
+        // Negative control 2: non-monotonic `state_out` skipping `0 -> 2`.
+        let mut skip_graph = graph.clone();
+        skip_graph.nodes[0].state_out[0].version = 2;
+        skip_graph.nodes[1].state_in[0].version = 2;
+        skip_graph.fingerprint = skip_graph.compute_fingerprint();
+        let mut skip_plan = plan.clone();
+        skip_plan.graph_fingerprint = skip_graph.fingerprint;
+        let err_skip = verify_schedule(&skip_graph, &skip_plan)
+            .expect_err("non-monotonic state_out jump must be rejected");
+        assert!(matches!(
+            err_skip,
+            CheckError::StateVersionMismatch {
+                state,
+                expected_version: Some(1),
+                actual_version: 2,
+                ..
+            } if state == kv
+        ));
+
+        // Negative control 3: undeclared `StateId(99)` in `state_in`.
+        let mut undecl_graph = graph.clone();
+        undecl_graph.nodes[1].state_in.push(StateUse {
+            state: StateId(99),
+            version: 0,
+        });
+        undecl_graph.fingerprint = undecl_graph.compute_fingerprint();
+        let mut undecl_plan = plan.clone();
+        undecl_plan.graph_fingerprint = undecl_graph.fingerprint;
+        let err_undecl = verify_schedule(&undecl_graph, &undecl_plan)
+            .expect_err("undeclared state_in must be rejected");
+        assert!(matches!(
+            err_undecl,
+            CheckError::StateVersionMismatch {
+                state: StateId(99),
+                expected_version: None,
+                actual_version: 0,
+                ..
+            }
+        ));
+    }
+
+    /// `#5259` MF6c: separate `PlanError::SearchExhausted` (when `min_floor <= cap` but search
+    /// policy yields no candidate) from `PlanError::InfeasibleFloor` (when `min_floor > cap`).
+    #[test]
+    fn mf6c_distinguishes_search_exhausted_from_infeasible_floor() {
+        const MIB: u64 = 1024 * 1024;
+        let mut gb = GraphBuilder::new();
+        let mut cur = gb.input("x", TensorDesc::contiguous(vec![1, 64], DType::F32));
+        for b in 0..4 {
+            let bid = gb.block_enter(format!("blk_{b}"));
+            let w = WeightRef::new(format!("b{b}"), "lin.w", 4 * MIB, WeightEncoding::F32);
+            cur = gb.linear(
+                format!("lin_{b}"),
+                cur,
+                64,
+                64,
+                w,
+                None,
+                PrecisionReq::strict_f32(),
+            );
+            gb.block_exit(bid);
+        }
+        gb.mark_output(cur);
+        let graph = gb.finish().expect("4-block graph");
+        let choices = select_kernels_for_graph(&graph, ExecTarget::CpuRef).unwrap();
+        let arena = allocate_arena(&graph, &choices).unwrap();
+
+        // Min floor = 2 MiB arena + 4 MiB largest block = 6 MiB.
+        // 1. Cap 4 MiB < 6 MiB floor -> strictly `InfeasibleFloor`.
+        let too_small = HardwareBudget {
+            usable_vram_bytes: 4 * MIB,
+            vram_cap_bytes: Some(4 * MIB),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let err_floor = plan_residency_ladder_with_policy(
+            &graph,
+            &arena,
+            &too_small,
+            PlanSearchPolicy::default(),
+        )
+        .expect_err("cap below floor must return InfeasibleFloor");
+        assert!(
+            matches!(err_floor, PlanError::InfeasibleFloor { min_floor_bytes, cap_bytes, .. } if min_floor_bytes == 6 * MIB && cap_bytes == 4 * MIB),
+            "expected InfeasibleFloor, got {err_floor:?}"
+        );
+
+        // 2. Cap 6 MiB >= 6 MiB floor (SingleSlot fits!), but policy exhausts search budget after
+        //    evaluating FullResident + DoubleBuffered before reaching SingleSlot -> `SearchExhausted`.
+        let tight_feasible = HardwareBudget {
+            usable_vram_bytes: 6 * MIB,
+            vram_cap_bytes: Some(6 * MIB),
+            pcie_h2d_gbps: 25.0,
+            steps: 1,
+            block_compute_ms_hint: 1.0,
+        };
+        let bounded = PlanSearchPolicy {
+            max_candidates: 2,
+            ..PlanSearchPolicy::default()
+        };
+        let err_exhausted =
+            plan_residency_ladder_with_policy(&graph, &arena, &tight_feasible, bounded)
+                .expect_err("bounded search before SingleSlot must return SearchExhausted");
+        assert!(
+            matches!(
+                err_exhausted,
+                PlanError::SearchExhausted {
+                    min_floor_bytes,
+                    cap_bytes,
+                    candidates_evaluated,
+                    ..
+                } if min_floor_bytes == 6 * MIB && cap_bytes == 6 * MIB && candidates_evaluated == 2
+            ),
+            "expected SearchExhausted, got {err_exhausted:?}"
+        );
+
+        // 3. Control: default unbounded search at exact 6 MiB cap succeeds with SingleSlot!
+        let ladder = plan_residency_ladder_with_policy(
+            &graph,
+            &arena,
+            &tight_feasible,
+            PlanSearchPolicy::default(),
+        )
+        .expect("unbounded search finds SingleSlot at 6 MiB floor");
+        assert_eq!(ladder.primary().unwrap().residency_mode, ResidencyMode::SingleSlot);
+    }
 }

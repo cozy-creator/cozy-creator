@@ -348,6 +348,15 @@ pub enum PlanError {
         largest_block_bytes: u64,
         pinned_bytes: u64,
     },
+    #[error(
+        "residency search exhausted before finding a feasible plan (min_floor={min_floor_bytes} B <= cap={cap_bytes} B, evaluated {candidates_evaluated} candidate(s)): {detail}"
+    )]
+    SearchExhausted {
+        min_floor_bytes: u64,
+        cap_bytes: u64,
+        candidates_evaluated: usize,
+        detail: String,
+    },
 }
 
 const EXACT: PrecisionEffects = PrecisionEffects::EXACT_DENSE_F32;
