@@ -13,6 +13,7 @@
 //! - [`dcae`]: Apache/MIT `DC-AE-V` (`dc-ae-v-1.0-f32t4c32`, 340 tensors, `Hy-Nomas`).
 
 pub mod autoencoder_kl;
+pub mod autoencoder_kl_net;
 pub mod dcae;
 pub mod hunyuan3d;
 pub mod qwen_image;
@@ -82,6 +83,10 @@ pub use autoencoder_kl::{
     VaeDecoderModel, VaeEncoder, VaeEncoderModel, VaeExpectedTensor, VaeTileConfig, VaeVariant,
     check_finite_rgb, flux2_patchify_bn_f32, flux2_unpatchify_bn_f32, plan_reference_prep,
     prepare_reference_rgb,
+};
+pub use autoencoder_kl_net::{
+    AutoencoderKlConfig, autoencoder_kl_decode, autoencoder_kl_encode,
+    autoencoder_kl_encode_moments,
 };
 pub use dcae::{
     DCAE_V_F32T4C32_TENSOR_COUNT, DcaeV, DcaeVConfig, DcaeVDecoder, DcaeVEncoder, DcaeVTileConfig,
