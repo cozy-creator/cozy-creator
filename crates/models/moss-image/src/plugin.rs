@@ -39,11 +39,10 @@ use strassen::diffusion::TimestepSchedule;
 use strassen::engine::Engine;
 use strassen::graph::StepGraph;
 use strassen::nn::RopeTable;
-use strassen::noise::Noise;
 use strassen::scheduler::{MossSnappedSchedule, f32_to_bf16_bits};
 use strassen::DenoiseGeometry;
 use strassen_components::budgets::DEFAULT_TEXT_TOKEN_BUDGET;
-use strassen_components::fixture::{f32_to_bf16_bytes, noise_start_latent_bf16};
+use strassen_components::fixture::noise_start_latent_bf16;
 use strassen_components::rope::persist_rope;
 use strassen_components::schedule::truncate_schedule_for_denoise;
 use strassen_components::vae::{
@@ -69,8 +68,8 @@ use strassen_model::{
 use crate::model::{
     MOSSImageTransformer, MossEndpoint, MossRefKvCache, MossStepLayout, MossVae, SLOT_LATENT_X,
     SLOT_REF_LATENTS, SLOT_TEXT_HIDDEN_COND, SLOT_TEXT_HIDDEN_UNCOND, build_moss_rope_table,
-    moss_joint_positions_with_offset, moss_reference_positions, prepare_moss_control_rgb,
-    prepare_moss_reference_rgb,
+    moss_gaussian_latent_bf16, moss_joint_positions_with_offset, moss_reference_positions,
+    prepare_moss_control_rgb, prepare_moss_reference_rgb,
 };
 use crate::{
     LayoutRegion, MOSS_CONTROL_DEFAULT_GUIDANCE, MOSS_CONTROL_DEFAULT_STEPS,
@@ -138,17 +137,6 @@ impl MossControlKind {
             Self::Mask => "mask",
         }
     }
-}
-
-/// Noise PRNG selection for MOSS-Image initial latents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MossNoiseSource {
-    /// Legacy SplitMix64 + Box-Muller (`Noise::splitmix64`, reproducing Cozy 0.28 / `54bf79feb5`
-    /// `DeterministicNormalRng` saved seeds bit-for-bit).
-    #[default]
-    SplitMix64,
-    /// Exact PyTorch CPU `MT19937` + ATen Box-Muller (`Noise::torch_cpu`, parity mode).
-    TorchCpu,
 }
 
 /// Build the canonical Qwen3.5-9B `FinalNorm` [`TextEncodeRequest`] for MOSS-Image with optional
@@ -851,7 +839,6 @@ impl ModelSession for MossImageSession {
 /// Complete Strassen v1 [`ModelPlugin`] for **MOSS-Image** (`_/moss-image`).
 #[derive(Debug, Clone)]
 pub struct MossImagePlugin {
-    noise_source: MossNoiseSource,
     schedule: MossSnappedSchedule,
 }
 
@@ -862,28 +849,10 @@ impl Default for MossImagePlugin {
 }
 
 impl MossImagePlugin {
-    /// Construct the canonical MOSS-Image plugin (`MossNoiseSource::SplitMix64` default for
-    /// Cozy 0.28 / `54bf79feb5` saved-seed continuity).
     pub fn new() -> Self {
         Self {
-            noise_source: MossNoiseSource::SplitMix64,
             schedule: MossSnappedSchedule::default(),
         }
-    }
-
-    /// Select an explicit initial-latent PRNG source (`TorchCpu` or `SplitMix64`).
-    pub const fn with_noise_source(mut self, source: MossNoiseSource) -> Self {
-        self.noise_source = source;
-        self
-    }
-
-    fn sample_latent_noise_bf16(&self, seed: u64, elems: usize) -> Vec<u8> {
-        let mut noise = match self.noise_source {
-            MossNoiseSource::TorchCpu => Noise::torch_cpu(seed),
-            MossNoiseSource::SplitMix64 => Noise::splitmix64(seed),
-        };
-        let vals = noise.randn_f32(elems);
-        f32_to_bf16_bytes(&vals)
     }
 
     fn execute_normalized(
@@ -1391,8 +1360,7 @@ impl MossImagePlugin {
                     return Err(ModelError::Cancelled);
                 }
                 let img_seed = req.seed.wrapping_add(u64::from(img_idx));
-                let noise_bf16 =
-                    self.sample_latent_noise_bf16(img_seed, img_tokens * latent_channels);
+                let noise_bf16 = moss_gaussian_latent_bf16(img_seed, img_tokens * latent_channels);
                 let init_bf16 = match start_latent_bf16.as_deref() {
                     Some(start_bf16) if req.denoise < 1.0 => {
                         noise_start_latent_bf16(start_bf16, &noise_bf16, sigmas[0])
@@ -1891,11 +1859,13 @@ mod plugin_regression_tests {
 
 
     #[test]
-    fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_matches_54bf79feb5_rng() {
+    fn moss_control_mode_skips_subject_refs_plans_probed_tokens_and_draws_torch_cpu_noise() {
         let plugin = MossImagePlugin::new();
         assert_eq!(
-            plugin.sample_latent_noise_bf16(42, 32),
-            f32_to_bf16_bytes(&strassen::noise::legacy_deterministic_normal_f32(42, 32)),
+            moss_gaussian_latent_bf16(42, 32),
+            strassen_components::fixture::f32_to_bf16_bytes(
+                &strassen::noise::Noise::torch_cpu(42).randn_f32(32)
+            ),
         );
 
         let meta = PrepareMeta::default();

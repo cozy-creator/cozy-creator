@@ -45,6 +45,6 @@ pub use model::{
 };
 pub use plugin::{
     Flux3GenerateInputs, Flux3GenerateInputsFields, Flux3KleinPlugin, Flux3KleinSession,
-    Flux3NoiseSource, flux3_klein_text_encode_request,
+    flux3_klein_text_encode_request,
 };
 pub use strassen_components::vae::autoencoder_kl::{DecodedFlux2Image, Flux2Vae};

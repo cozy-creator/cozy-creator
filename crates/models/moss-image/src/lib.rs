@@ -45,7 +45,7 @@ pub use model::{
 };
 pub use plugin::{
     MOSS_DEFAULT_I2I_STRENGTH, MOSS_DEFAULT_UPSCALE_DENOISE, MOSS_UPSCALE_PROMPT, MossControlKind,
-    MossEditInputs, MossGenerateInputs, MossImagePlugin, MossImageSession, MossNoiseSource,
+    MossEditInputs, MossGenerateInputs, MossImagePlugin, MossImageSession,
     moss_image_text_encode_request,
 };
 
