@@ -1722,6 +1722,37 @@ impl DeviceExecutor {
         self.parts().end()
     }
 
+    /// Ends the executor while capturing the final stderr tail AFTER process exit and BEFORE any
+    /// ephemeral log cleanup deletes `stderr.log` (`P1-1`).
+    pub(crate) fn terminate_with_stderr(mut self, from_offset: u64) -> (io::Result<Ended>, String) {
+        let root = self.root.clone();
+        let log_from = self.log_from.max(from_offset);
+        let call_log = self.call_log.clone();
+        let mut ending = self.parts();
+        let ephemeral = ending.ephemeral_root.take();
+        let ended = ending.end();
+        let stderr_path = root.join("stderr.log");
+        let stderr_tail = match &call_log {
+            Some(log) => crate::process::tail_from(log, 0, crate::triage::MAX_STDERR),
+            None => {
+                let tail = crate::process::tail_from(&stderr_path, log_from, crate::triage::MAX_STDERR);
+                if tail.is_empty() && log_from > 0 {
+                    crate::process::tail_from(&stderr_path, 0, crate::triage::MAX_STDERR)
+                } else {
+                    tail
+                }
+            }
+        };
+        if ended.is_ok() {
+            if let Some(dir) = ephemeral.filter(|p| !p.as_os_str().is_empty()) {
+                let _ = fs::remove_file(dir.join("stdout.log"));
+                let _ = fs::remove_file(dir.join("stderr.log"));
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+        (ended, stderr_tail)
+    }
+
     fn parts(&mut self) -> Ending {
         let _ = self.stream.shutdown(std::net::Shutdown::Both);
         Ending {
