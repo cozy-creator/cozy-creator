@@ -8,10 +8,7 @@ use serde_json::{Map, Value};
 
 use super::box_tool;
 use crate::project::{
-    Doc,
-    folder::{Folder, Lock, Version},
-    graph::name_key,
-    history,
+    Doc, folder::{Folder, Lock, Version}, graph::name_key, history,
     written::{Boxed, Written},
 };
 
@@ -28,8 +25,7 @@ impl Written {
         !self.current_vocab() && matches!(due(folder), Ok(false))
     }
 
-    /// New projects, the first edit of a previously clean legacy project, and a completed
-    /// upgrade all use today's names. Never infer the meaning of a new take from its fields.
+    /// A new take must keep its meaning even after undo, history eviction or sync.
     pub(in crate::project) fn stamp_vocab(&mut self) {
         if !self.current_vocab() {
             self.head.push((VOCAB.to_owned(), Value::from(1)));
@@ -37,7 +33,6 @@ impl Written {
     }
 }
 
-/// Each Diffusers word and the Cozy fields it became: the first of them its function declares.
 static RENAMED: [(&str, &[&str]); 5] = [
     ("num_inference_steps", &["steps"]),
     ("guidance_scale", &["guidance"]),
@@ -46,10 +41,8 @@ static RENAMED: [(&str, &[&str]); 5] = [
     ("inpaint_mask", &["mask"]),
 ];
 
-/// Where the Diffusers word was the declared field itself, so its value is what ran.
 static RAN: [(&str, &str, &str); 1] = [("_/kandinsky-6", "generate", "guidance_scale")];
 
-/// A Diffusers word on a built-in function: the Cozy field it is, and whether its value ran.
 struct Word {
     old: &'static str,
     new: &'static str,
@@ -94,7 +87,6 @@ struct Boxes {
     warnings: Vec<String>,
 }
 
-/// `written`'s boxes, each running as it did; `makes` (`lock.makes`) says which `defaults` each box takes.
 fn migrate_boxes(written: &Written, makes: &BTreeMap<String, String>) -> Boxes {
     let defaults = written.head.iter().find(|(key, _)| key == "defaults").and_then(|(_, value)| value.as_object());
     let mut after = written.clone();
@@ -188,7 +180,6 @@ fn take_due(version: &Version, box_tool: &str) -> bool {
     }))
 }
 
-/// Each box's tool, by its name's key.
 fn box_tools(written: &Written) -> HashMap<String, String> {
     written.boxes.iter().map(|held| (name_key(&held.name), box_tool(held).to_owned())).collect()
 }
@@ -231,9 +222,7 @@ fn restamp(keys: &Keys, name: &str, inputs: &mut String) -> bool {
 fn migrate_asks(folder: &Folder, lock: &Lock, keys: &mut Keys) -> Result<(), Error> {
     let mut moved = HashMap::new();
     for ask in lock.walk.asks.iter().filter(|ask| !ask.digest.is_empty()) {
-        if moved.contains_key(&ask.digest) {
-            continue;
-        }
+        if moved.contains_key(&ask.digest) { continue; }
         let snapshot = folder.asked(ask)?;
         if snapshot.current_vocab() {
             continue;

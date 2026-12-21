@@ -756,6 +756,7 @@ pub fn retired_option_remedy(field: &str) -> &'static str {
         "face_identity" => {
             "Remove `face_identity` and call `_/face-identity` (`extract_faces`, `refine_faces`, or `swap_face`) explicitly in a client workflow script."
         }
+        "guidance_scale" => "Use `guidance` instead of `guidance_scale`.",
         "instructions" => "Use `prompt` instead of `instructions`.",
         "summary" | "beats" | "soundscape" | "music" => {
             "Use `prompt` and `duration_s` instead of retired multi-beat fields."

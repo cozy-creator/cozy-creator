@@ -5,7 +5,7 @@ use cozy_plugin_spec::{AspectRatio, EntrypointSpec, ModelInputs, ModelSpec, Nati
 use crate::shared::{MODEL_RESULT_JSON, QUANTIZE_SOURCE_SLOTS, QuantizeInput};
 
 #[derive(Debug, PartialEq, ModelInputs)]
-#[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead."))]
+#[cozy(entrypoint = "generate", summary = "Kandinsky 6.0 native 44.1 kHz audio and video generation (Lite 3B and Pro 29B, PiFlow 10-step distill and base 50-step): text-to-AV, text-to-video, image/first-last-frame to AV, audio-to-video lip-sync, and video-to-audio foley.", retired("instructions" => "The `instructions` field is retired; use `prompt` instead.", "guidance_scale" => "Use `guidance` instead of `guidance_scale`."))]
 pub struct GenerateInput {
     #[cozy(default = "")]
     pub prompt: String,

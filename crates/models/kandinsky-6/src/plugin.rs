@@ -2393,7 +2393,7 @@ mod tests {
         let err = plugin
             .prepare("generate", json!({"prompt": "hi", "guidance_scale": 4.0}), &meta)
             .unwrap_err();
-        assert!(matches!(err, ModelError::Schema(SchemaError::UnknownField { .. })));
+        assert!(matches!(err, ModelError::Schema(SchemaError::RetiredField { .. })));
     }
 
     #[test]

@@ -806,6 +806,19 @@ mod tests {
     }
 
     #[test]
+    fn queued_kandinsky_must_never_drop_old_guidance() {
+        let iface = api::builtins::find("kandinsky-6").unwrap().interface_value();
+        let entry = api::interface::entrypoint(&iface, "generate").unwrap();
+        let check = |p: &mut Value| validate_and_strip_request_with_interface(Some(&iface), entry, None, p, &[]);
+        let mut old = json!({"guidance_scale": 4.0});
+        assert_eq!(check(&mut old).unwrap_err().code, OPTION_RETIRED_CODE);
+        assert_eq!(old["guidance_scale"], 4.0);
+        let mut new = json!({"guidance": 4.0});
+        assert!(check(&mut new).unwrap().is_empty());
+        assert_eq!(new["guidance"], 4.0);
+    }
+
+    #[test]
     fn refuses_retired_instructions_and_h3_multi_beat_fields_loudly_at_engine_admission() {
         // 1. Qwen-Image 2: `instructions` and `keep_unchanged` refuse loudly with `option_retired`.
         let qwen_iface = api::builtins::find("qwen-image-2").expect("qwen-image-2").interface_value();

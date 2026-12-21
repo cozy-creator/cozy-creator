@@ -941,6 +941,7 @@ impl Doc {
     /// Asset `i`'s inputs as its function is given them: a text's last newline is no one's words.
     pub(crate) fn inputs_of(&self, i: usize) -> Map<String, Value> {
         let mut inputs = self.assets[i].inputs.clone();
+        super::migrate::request_vocab::omit_inherited_aliases(&self.assets[i], &mut inputs);
         inputs.values_mut().for_each(end_trimmed);
         inputs
     }
