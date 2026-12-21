@@ -145,7 +145,8 @@ pub mod prelude {
         AdmissionError, AdmissionReservation, DevicePrepPlan, DeviceRankCapacity, DryRunTape,
         DynamicBound, ObservedOp, OfflineUnknownResolver, StepVerificationMode,
         StepVerificationReport, StepVerifier, TapeOp, VerificationFailure, WorkspaceResolver,
-        record_step_verifier_mismatch, step_verifier_mismatch_count,
+        record_step_verifier_mismatch, step_verifier_checked_steps_count,
+        step_verifier_mismatch_count,
     };
     pub use crate::weights::{
         PinnedModule, SideFileTable, StreamedBlocks, TensorNeedSet, WeightLoader, WeightManifest,

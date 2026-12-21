@@ -1370,7 +1370,8 @@ pub fn validate_plan_verification_evidence(machine: &str, runs: &[(u64, Value)],
     if runs.is_empty() {
         return Err(JourneyError::Assertion("--verify-plan requested, but no GPU run records were supplied".into()));
     }
-    let (mut missing, mut total_mismatches, mut details) = (Vec::new(), 0u64, Vec::new());
+    let (mut missing_mismatches, mut missing_checked, mut total_mismatches, mut total_checked_steps, mut details) =
+        (Vec::new(), Vec::new(), 0u64, 0u64, Vec::new());
     for (run_num, full) in runs {
         match full.pointer("/measurements/plan_verification_mismatches").and_then(Value::as_u64) {
             Some(0) => {}
@@ -1378,7 +1379,16 @@ pub fn validate_plan_verification_evidence(machine: &str, runs: &[(u64, Value)],
                 total_mismatches = total_mismatches.saturating_add(n);
                 details.push(format!("run {run_num}: plan_verification_mismatches={n}"));
             }
-            None => missing.push(*run_num),
+            None => missing_mismatches.push(*run_num),
+        }
+        match full.pointer("/measurements/plan_verification_checked_steps").and_then(Value::as_u64) {
+            Some(0) => {
+                details.push(format!("run {run_num}: plan_verification_checked_steps=0 (no steps verified)"));
+            }
+            Some(n) => {
+                total_checked_steps = total_checked_steps.saturating_add(n);
+            }
+            None => missing_checked.push(*run_num),
         }
     }
     if logs.contains("StepVerifier observed plan drift") || logs.contains("step verification failed") {
@@ -1386,16 +1396,21 @@ pub fn validate_plan_verification_evidence(machine: &str, runs: &[(u64, Value)],
     }
     if !details.is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "--verify-plan failed on `{machine}` (total_mismatches={total_mismatches}): {}",
+            "--verify-plan failed on `{machine}` (total_mismatches={total_mismatches}, total_checked_steps={total_checked_steps}): {}",
             details.join("; ")
         )));
     }
-    if !missing.is_empty() {
+    if !missing_mismatches.is_empty() {
         return Err(JourneyError::Assertion(format!(
-            "--verify-plan requested on `{machine}`, but runs {missing:?} did not emit measurements.plan_verification_mismatches"
+            "--verify-plan requested on `{machine}`, but runs {missing_mismatches:?} did not emit measurements.plan_verification_mismatches"
         )));
     }
-    Ok(json!({ "requested": true, "verified": true, "runs_checked": runs.len(), "total_mismatches": 0 }))
+    if !missing_checked.is_empty() {
+        return Err(JourneyError::Assertion(format!(
+            "--verify-plan requested on `{machine}`, but runs {missing_checked:?} did not emit measurements.plan_verification_checked_steps"
+        )));
+    }
+    Ok(json!({ "requested": true, "verified": true, "runs_checked": runs.len(), "total_mismatches": 0, "total_checked_steps": total_checked_steps }))
 }
 
 /// Inspect real runtime telemetry and machine logs for strict `--verify-plan` evidence.
@@ -2555,11 +2570,14 @@ mod tests {
 
     #[test]
     fn validate_plan_verification_evidence_fails_closed_on_mismatches_or_missing_telemetry() {
-        let clean = vec![(1u64, json!({ "measurements": { "plan_verification_mismatches": 0 } }))];
-        let ok = validate_plan_verification_evidence("pod-1", &clean, "").expect("0 mismatches passes");
-        assert_eq!((ok["verified"].as_bool(), ok["total_mismatches"].as_u64()), (Some(true), Some(0)));
-        assert!(validate_plan_verification_evidence("pod-1", &[(2, json!({ "measurements": { "plan_verification_mismatches": 3 } }))], "").unwrap_err().to_string().contains("plan_verification_mismatches=3"));
-        assert!(validate_plan_verification_evidence("pod-1", &[(3, json!({ "measurements": {} }))], "").unwrap_err().to_string().contains("plan_verification_mismatches"));
+        let clean = vec![(1u64, json!({ "measurements": { "plan_verification_mismatches": 0, "plan_verification_checked_steps": 4 } }))];
+        let ok = validate_plan_verification_evidence("pod-1", &clean, "").expect("positive control passes");
+        assert_eq!((ok["verified"].as_bool(), ok["total_mismatches"].as_u64(), ok["total_checked_steps"].as_u64()), (Some(true), Some(0), Some(4)));
+        // Negative controls:
+        assert!(validate_plan_verification_evidence("pod-1", &[(1, json!({ "measurements": { "plan_verification_mismatches": 0, "plan_verification_checked_steps": 0 } }))], "").unwrap_err().to_string().contains("plan_verification_checked_steps=0"));
+        assert!(validate_plan_verification_evidence("pod-1", &[(2, json!({ "measurements": { "plan_verification_mismatches": 0 } }))], "").unwrap_err().to_string().contains("plan_verification_checked_steps"));
+        assert!(validate_plan_verification_evidence("pod-1", &[(3, json!({ "measurements": { "plan_verification_mismatches": 3, "plan_verification_checked_steps": 4 } }))], "").unwrap_err().to_string().contains("plan_verification_mismatches=3"));
+        assert!(validate_plan_verification_evidence("pod-1", &[(4, json!({ "measurements": {} }))], "").unwrap_err().to_string().contains("plan_verification_mismatches"));
         assert!(validate_plan_verification_evidence("pod-1", &clean, "WARN StepVerifier observed plan drift").unwrap_err().to_string().contains("StepVerifier drift/failure"));
     }
 }
