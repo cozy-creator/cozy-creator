@@ -36,8 +36,10 @@ pub use author::{
     WeightResolver, WeightSlot, run_diffusion_loop, run_tiled_2d,
 };
 pub use exec::{
-    CompiledPlan, CudaExecBackend, ExecTarget, GraphBuilder, HardwareBudget, LiveBackendConfig,
-    LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder, ResidencyMode,
+    BoundExecOutput, BoundOutputValue, CompiledPlan, CudaExecBackend, DeviceTensorId,
+    DeviceTensorStore, ExecInput, ExecOutputBinding, ExecTarget, GraphBuilder, HardwareBudget,
+    LiveBackendConfig, LiveBackendStats, LiveExecBackend, OomStepDownRunner, OpGraph, PlanLadder,
+    ResidencyMode, StateSlot, StateSlotId, execute_plan_with_bindings,
 };
 pub use toolkit::{
     VMM_PAGE_GRANULARITY_BYTES, diffusion, graph_cache, noise, quant_cache, round_up_vmm_page,

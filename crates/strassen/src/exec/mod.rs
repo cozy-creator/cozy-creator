@@ -13,6 +13,7 @@ pub mod executor;
 pub mod graph;
 pub mod kernels;
 pub mod planner;
+pub mod tensor_store;
 
 pub use check::{AliasHazard, CheckError, CheckReceipt, verify_schedule};
 pub use cuda_backend::{
@@ -20,7 +21,11 @@ pub use cuda_backend::{
 };
 pub use executor::{
     CpuFaultInjector, CpuRefBackend, ExecBackend, ExecError, ExecOutput, OomStepDownRunner,
-    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan,
+    StepDownAttempt, StepDownOutcome, StepDownReceipt, execute_plan, execute_plan_with_bindings,
+};
+pub use tensor_store::{
+    BoundExecOutput, BoundOutputValue, DeviceTensorId, DeviceTensorStore, ExecInput,
+    ExecOutputBinding, StateSlot, StateSlotId,
 };
 pub use graph::{
     Accumulation, AccumulationMask, Approximation, AttentionMask, AttentionParams, BlockId,
