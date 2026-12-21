@@ -5930,12 +5930,29 @@ enum CudnnLaunchResult {
     InsufficientWorkspace(Option<Error>),
 }
 
+fn read_tl_cudnn_compile_stats(cudnn: &StrassenCudnnBundle) -> Option<[u64; 4]> {
+    let (f, mut u, mut c, mut h, mut d) = (cudnn.compile_stats?, 0i64, 0i64, 0i64, 0i64);
+    // SAFETY: Stack out-pointers are valid for the call; reads thread-local sidecar counters only.
+    (unsafe { f(1, &mut u, &mut c, &mut h, &mut d) } == 0).then_some([u.max(0) as u64, c.max(0) as u64, h.max(0) as u64, d.max(0) as u64])
+}
+struct CudnnCompileScope<'a>(&'a StrassenCudnnBundle, Option<[u64; 4]>);
+impl<'a> CudnnCompileScope<'a> { #[inline] fn enter(c: &'a StrassenCudnnBundle) -> Self { Self(c, read_tl_cudnn_compile_stats(c)) } }
+impl Drop for CudnnCompileScope<'_> {
+    #[inline] fn drop(&mut self) {
+        if let (Some(b), Some(a)) = (self.1, read_tl_cudnn_compile_stats(self.0)) {
+            crate::v1::telemetry::record_cudnn_compile(a[0].saturating_sub(b[0]), a[1].saturating_sub(b[1]), a[2].saturating_sub(b[2]), a[3].saturating_sub(b[3]));
+        }
+    }
+}
+
 fn launch_cudnn_with_ws(
+    cudnn: &StrassenCudnnBundle,
     init_ws: Option<&DeviceBuf>,
     stream: StreamHandle,
     query_ws: impl FnOnce() -> Option<usize>,
     mut launch: impl FnMut(*mut c_void, usize) -> CuResult,
 ) -> CudnnLaunchResult {
+    let _cudnn_tel = CudnnCompileScope::enter(cudnn);
     let (init_ptr, init_bytes) = init_ws
         .map_or((std::ptr::null_mut(), 0usize), |w| (w.ptr() as *mut c_void, w.bytes()));
     let rc = launch(init_ptr, init_bytes);
@@ -5958,12 +5975,14 @@ fn launch_cudnn_with_ws(
 }
 
 fn launch_cudnn_with_scratch_and_ws(
+    cudnn: &StrassenCudnnBundle,
     init_scratch: Option<(u64, usize)>,
     init_ws: &DeviceBuf,
     stream: StreamHandle,
     query: impl FnOnce() -> Option<(usize, usize)>,
     mut launch: impl FnMut(*mut c_void, usize, *mut c_void, usize) -> CuResult,
 ) -> CudnnLaunchResult {
+    let _cudnn_tel = CudnnCompileScope::enter(cudnn);
     let (init_s_ptr, init_s_bytes) =
         init_scratch.map_or((std::ptr::null_mut(), 0usize), |(p, b)| (p as *mut c_void, b));
     let (init_w_ptr, init_w_bytes) = (init_ws.ptr() as *mut c_void, init_ws.bytes());
@@ -6103,6 +6122,14 @@ impl StrassenKernelOps {
     #[inline]
     pub fn sidecar(&self) -> &KernelSidecarBundle {
         &self.sidecar
+    }
+
+    /// Configure the persistent on-disk cuDNN plan cache directory in the loaded sidecar (`P1.6`).
+    pub fn set_cudnn_cache_dir(&self, dir: &Path) -> Result<()> {
+        let Some(f) = self.sidecar.cudnn().and_then(|c| c.set_cache_dir) else { return Ok(()); };
+        let s = dir.to_string_lossy();
+        // SAFETY: UTF-8 path bytes are valid for the duration of the FFI call.
+        check_cu("cudnn_set_cache_dir", unsafe { f(s.as_ptr(), s.len()) })
     }
 
     #[inline]
@@ -6327,6 +6354,7 @@ impl StrassenKernelOps {
             )
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -6386,6 +6414,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_conv3d_f16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -6452,6 +6481,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_ndhwc_*".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -6518,6 +6548,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export strassen_cudnn_conv3d_*_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -6558,6 +6589,7 @@ impl StrassenKernelOps {
         let cudnn = self.sidecar.cudnn().ok_or_else(|| {
             Error::Kernel("loaded sidecar does not export strassen_cudnn_sdpa_* symbols".into())
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         let rc = unsafe {
             (cudnn.sdpa_prepare)(
@@ -6600,6 +6632,7 @@ impl StrassenKernelOps {
             return Ok(None);
         }
         let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         let (q_s, kv_s) = (i64::from(h_q) * i64::from(head_dim), i64::from(h_kv) * i64::from(head_dim));
         if !has_bias && h_q == h_kv && let Some(f) = if is_f16 { cudnn.sdpa_f16_workspace_bytes } else { cudnn.sdpa_workspace_bytes } {
             // SAFETY: Validated positive dims/strides; sidecar workspace query performs zero GPU allocation.
@@ -6630,9 +6663,11 @@ impl StrassenKernelOps {
         &self, n: i32, c_in: i32, h_in: i32, w_in: i32, c_out: i32, kh: i32, kw: i32,
         sh: i32, sw: i32, ph: i32, pw: i32, dh: i32, dw: i32, is_nhwc: bool, is_f16: bool,
     ) -> Result<Option<u64>> {
-        let Some(f) = self.sidecar.cudnn().and_then(|c| if is_f16 { c.conv2d_f16_workspace_bytes } else { c.conv2d_workspace_bytes }) else {
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let Some(f) = (if is_f16 { cudnn.conv2d_f16_workspace_bytes } else { cudnn.conv2d_workspace_bytes }) else {
             return Ok(None);
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         let mut scratch: usize = 0;
         // SAFETY: Sidecar Conv2d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
         let ws = unsafe { f(n, c_in, h_in, w_in, c_out, kh, kw, sh, sw, ph, pw, dh, dw, c_int::from(is_nhwc), &mut scratch) };
@@ -6646,7 +6681,9 @@ impl StrassenKernelOps {
         st: i32, sh: i32, sw: i32, ptl: i32, ptr: i32, ph: i32, pw: i32, dlt: i32, dlh: i32, dlw: i32,
         dtype_code: c_int, is_ndhwc: bool,
     ) -> Result<Option<u64>> {
-        let Some(f) = self.sidecar.cudnn().and_then(|c| c.conv3d_workspace_bytes) else { return Ok(None); };
+        let Some(cudnn) = self.sidecar.cudnn() else { return Ok(None); };
+        let Some(f) = cudnn.conv3d_workspace_bytes else { return Ok(None); };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         let mut scratch: usize = 0;
         // SAFETY: Sidecar 5D Conv3d workspace query performs zero GPU allocation; `scratch` is a valid out-pointer.
         let ws = unsafe { f(n, c_in, d_in, h_in, w_in, c_out, kt, kh, kw, st, sh, sw, ptl, ptr, ph, pw, dlt, dlh, dlw, dtype_code, c_int::from(is_ndhwc), &mut scratch) };
@@ -6678,6 +6715,7 @@ impl StrassenKernelOps {
     ) -> Result<()> {
         if let Some(cudnn) = self.sidecar.cudnn() {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -6821,6 +6859,7 @@ impl StrassenKernelOps {
             && let Some(func) = cudnn.sdpa_f16
         {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -6935,6 +6974,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_sdpa_causal_f16".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             workspace,
             stream,
             || {
@@ -7023,6 +7063,7 @@ impl StrassenKernelOps {
                 "loaded sidecar does not export cudnn_sdpa_causal_prepare".into(),
             )
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/stride metadata for plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7074,6 +7115,7 @@ impl StrassenKernelOps {
             && let Some(func) = cudnn.sdpa_causal_bf16
         {
             let outcome = launch_cudnn_with_ws(
+                cudnn,
                 workspace,
                 stream,
                 || {
@@ -7185,6 +7227,7 @@ impl StrassenKernelOps {
         let func = cudnn.conv2d_prepare.ok_or_else(|| {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_prepare".into())
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/kernel metadata for NHWC Graph plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7228,6 +7271,7 @@ impl StrassenKernelOps {
                 "loaded sidecar does not export cudnn_conv2d_nhwc_prepare".into(),
             )
         })?;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Validated positive shape/kernel metadata for native NHWC Graph plan caching outside capture.
         let rc = unsafe {
             func(
@@ -7274,6 +7318,7 @@ impl StrassenKernelOps {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_nhwc_bf16".into())
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -7328,6 +7373,7 @@ impl StrassenKernelOps {
             Error::Kernel("loaded sidecar does not export cudnn_conv2d_bf16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -7383,6 +7429,7 @@ impl StrassenKernelOps {
             )
         })?;
         let outcome = launch_cudnn_with_ws(
+            cudnn,
             Some(workspace),
             stream,
             || {
@@ -7435,6 +7482,7 @@ impl StrassenKernelOps {
             Error::Unsupported("loaded sidecar does not export cudnn_conv2d_f16_ex".into())
         })?;
         let outcome = launch_cudnn_with_scratch_and_ws(
+            cudnn,
             None,
             workspace,
             stream,
@@ -14082,6 +14130,7 @@ impl StrassenConvVaeOps {
             return false;
         };
         let stride = (heads * head_dim) as i64;
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Pre-finalizes cuDNN 9 SDPA execution plan for contiguous `[B, S, H, D]`.
         unsafe {
             (cudnn.sdpa_prepare)(
@@ -14121,6 +14170,7 @@ impl StrassenConvVaeOps {
         let Some(prepare) = cudnn.conv2d_prepare else {
             return false;
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
         // SAFETY: Pre-finalizes cuDNN 9 NHWC Graph Conv2d plan outside capture.
         unsafe {
             prepare(
@@ -14250,6 +14300,7 @@ impl StrassenConvVaeOps {
             && let Some(func_ex) = cudnn.conv2d_f16_ex
         {
             let outcome = launch_cudnn_with_scratch_and_ws(
+                cudnn,
                 Some((im2col_buf.ptr(), im2col_buf.bytes())),
                 cublas_ws,
                 stream,
@@ -14503,6 +14554,7 @@ impl StrassenConvVaeOps {
             && let Some(func_ex) = cudnn.conv2d_bf16_ex
         {
             let outcome = launch_cudnn_with_scratch_and_ws(
+                cudnn,
                 Some((im2col_buf.ptr(), im2col_buf.bytes())),
                 cublas_ws,
                 stream,
@@ -15181,6 +15233,7 @@ impl StrassenConvVaeOps {
                 && let Some(cudnn) = self.sidecar.cudnn()
             {
                 let outcome = launch_cudnn_with_ws(
+                    cudnn,
                     None,
                     stream,
                     || {
@@ -15274,6 +15327,7 @@ impl StrassenConvVaeOps {
                 && let Some(func) = cudnn.sdpa_f16
             {
                 let outcome = launch_cudnn_with_ws(
+                    cudnn,
                     None,
                     stream,
                     || {
@@ -17177,6 +17231,7 @@ impl StrassenKernelOps {
         }) else {
             return Ok(false);
         };
+        let _cudnn_tel = CudnnCompileScope::enter(cudnn);
 
         let (bias_ptr, bias_b, bias_h, bias_q, bias_k, bias_is_f32) = match bias {
             Some((ptr, b_key)) => (

@@ -1667,6 +1667,8 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 && !k.name.ends_with("_prepare")
                 && !k.name.ends_with("_prepare_desc")
                 && !k.name.ends_with("_workspace_bytes")
+                && !k.name.ends_with("_compile_stats")
+                && !k.name.ends_with("_set_cache_dir")
             {
                 let arg_names: Vec<&str> = k.args.iter().map(|a| a.name.as_str()).collect();
                 assert!(
@@ -1676,6 +1678,11 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
                 );
             }
         }
+        // P1.6 invariants: lock-free per-key compile, handle pool, UBJSON disk cache, compile_ms stats.
+        for pat in ["struct InFlightBuild", "get_or_build_plan(", "exec_handles", "build_handles", "steady_clock::now()", "cudnn_compile_stats(", "cudnn_set_cache_dir(", "serialize(blob, false)", "deserialize(handle, blob, false, false)", "std::filesystem::rename("] {
+            assert!(cudnn_src.contains(pat), "cudnn_fe.cpp missing P1.6 invariant `{pat}`");
+        }
+        assert!(!cudnn_src.contains("get_or_build_plan_locked") && !cudnn_src.contains("CUDNN_FRONTEND_SKIP_JSON_LIB"));
 
         // 3. Driver-only missing-NVRTC classification (`P1.7`): classify missing NVRTC / optional
         //    cuDNN sublibraries as `Unsupported` (801, cached) AFTER checking OOM.

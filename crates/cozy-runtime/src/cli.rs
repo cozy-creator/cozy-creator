@@ -438,7 +438,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             })?;
         }
     }
-    let _ = (&cli.kernel_cache, &cli.tensorfs_store);
+    let _ = &cli.tensorfs_store;
 
     let env_llm = LlmClientConfig::from_env();
     let llm_client = if cli.isolated_custom_gpu_worker {
@@ -479,6 +479,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
+            kernel_cache: cli.kernel_cache,
             sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
             llm_client,
@@ -500,6 +501,7 @@ fn run(cli: Cli) -> strassen::Result<()> {
             target_arch_explicit: explicit_arch.is_some(),
             transport_challenge: cli.challenge,
             root: cli.root,
+            kernel_cache: cli.kernel_cache,
             sidecar_path: sidecar_override,
             host_ram_budget_bytes: None,
             llm_client,
