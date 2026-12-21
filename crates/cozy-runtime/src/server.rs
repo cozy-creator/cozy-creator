@@ -5854,8 +5854,9 @@ impl ExecutorSession {
             session_devs.clone()
         };
         let poisoned = self.is_cuda_poisoned();
+        let has_active_gpu = self.has_active_gpu_construction();
         #[cfg(any(feature = "cuda", feature = "metal"))]
-        if !poisoned && self.constructions.is_empty() {
+        if !poisoned && !has_active_gpu {
             if session_devs.is_empty() {
                 for dev in self.shared_flux2_vae.clear() {
                     reclaim_gpu_idle(dev);
@@ -5871,47 +5872,48 @@ impl ExecutorSession {
         // `Release` (`cl-1443`): dropping only the client handle leaves `--multi-client` daemons
         // holding 8–16 GiB of TE VRAM for `--idle-timeout-secs 600` behind incoming standalone LLMs.
         if !poisoned {
-            if self.constructions.is_empty() {
-                for &dev in &target_devs {
-                    let dev_llm = self.worker_state.llm_client_for_gpu(dev);
-                    dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
-                    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-                    {
-                        let _ = dev_llm.reclaim_idle_if_above(
-                            dev,
-                            SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
-                            false,
-                        );
-                    }
-                    if let Some(ctx) = self.vram_authority.device(dev) {
-                        if let Some(snap) = dev_llm.last_memory_snapshot() {
-                            ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
-                        } else {
-                            ctx.update_llm_residency(LlmSidecarResidency::default());
+            let active_gpu_tes: Vec<String> = self
+                .constructions
+                .values()
+                .filter(|other| other.warm_runner.residency() == Some(WarmResidency::Gpu))
+                .filter_map(te_key)
+                .collect();
+            match plan_on_release_llm_cleanup(has_active_gpu, &removed_tes, &active_gpu_tes) {
+                OnReleaseLlmAction::FullUnloadAll => {
+                    for &dev in &target_devs {
+                        let dev_llm = self.worker_state.llm_client_for_gpu(dev);
+                        dev_llm.release_idle_constructions(dev, &["*".to_owned()]);
+                        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+                        {
+                            let _ = dev_llm.reclaim_idle_if_above(
+                                dev,
+                                SOFT_UNLOAD_RESIDUAL_LIMIT_BYTES,
+                                false,
+                            );
+                        }
+                        if let Some(ctx) = self.vram_authority.device(dev) {
+                            if let Some(snap) = dev_llm.last_memory_snapshot() {
+                                ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                            } else {
+                                ctx.update_llm_residency(LlmSidecarResidency::default());
+                            }
                         }
                     }
                 }
-            } else if !removed_tes.is_empty() {
-                let unshared_tes: Vec<String> = removed_tes
-                    .into_iter()
-                    .filter(|te| {
-                        !self
-                            .constructions
-                            .values()
-                            .any(|other| te_key(other).as_deref() == Some(te.as_str()))
-                    })
-                    .collect();
-                if !unshared_tes.is_empty() {
+                OnReleaseLlmAction::UnloadUnshared(unshared_tes) => {
                     for &dev in &target_devs {
                         let dev_llm = self.worker_state.llm_client_for_gpu(dev);
                         dev_llm.release_idle_constructions(dev, &unshared_tes);
-                        if let Some(ctx) = self.vram_authority.device(dev)
-                            && let Some(snap) = dev_llm.last_memory_snapshot()
-                        {
-                            ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                        if let Some(ctx) = self.vram_authority.device(dev) {
+                            if let Some(snap) = dev_llm.last_memory_snapshot() {
+                                ctx.update_llm_from_rpc_snapshot(&snap, dev_llm.is_in_flight());
+                            } else {
+                                ctx.update_llm_residency(LlmSidecarResidency::default());
+                            }
                         }
                     }
                 }
+                OnReleaseLlmAction::None => {}
             }
         }
         self.evict_idle_llm_client_if_quiescent();
@@ -10827,26 +10829,68 @@ fn is_llm_application(app: &str) -> bool {
     lc == "llm:app" || ["qwen3:", "qwen3_5:", "qwen3_6:", "qwen4:", "gemma4:"].iter().any(|p| lc.starts_with(p))
 }
 
-/// Combine reclaimable `varena` weight residency and idle shared `cozy-llama` TE sidecar VRAM
-/// reported to `Engine::NodeScheduler` (`cl-1443`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OnReleaseLlmAction {
+    FullUnloadAll,
+    UnloadUnshared(Vec<String>),
+    None,
+}
+
+/// Decide how `ExecutorSession::on_release` should unload idle `cozy-llama` TE residency
+/// (`cl-1443`):
+/// - When no GPU-resident constructions remain (even if `HostRam`/`Cold` siblings stay in
+///   `self.constructions`), or when no remaining GPU construction uses a text encoder at all
+///   (e.g., `ltx-2.5` released while `birefnet` stays on GPU), unload `"*"` + run residual check.
+/// - Otherwise unload only the removed TE keys not shared by any remaining **GPU-resident**
+///   construction.
+fn plan_on_release_llm_cleanup(
+    has_active_gpu_construction: bool,
+    removed_tes: &[String],
+    active_gpu_tes: &[String],
+) -> OnReleaseLlmAction {
+    if !has_active_gpu_construction {
+        return OnReleaseLlmAction::FullUnloadAll;
+    }
+    if removed_tes.is_empty() {
+        return OnReleaseLlmAction::None;
+    }
+    if active_gpu_tes.is_empty() {
+        return OnReleaseLlmAction::FullUnloadAll;
+    }
+    let unshared: Vec<String> = removed_tes
+        .iter()
+        .filter(|te| !active_gpu_tes.iter().any(|active| active == *te))
+        .cloned()
+        .collect();
+    if unshared.is_empty() {
+        OnReleaseLlmAction::None
+    } else {
+        OnReleaseLlmAction::UnloadUnshared(unshared)
+    }
+}
+
+/// Compute disjoint `(varena_reclaimable_bytes, varena_pinned_bytes)` reported to
+/// `Engine::NodeScheduler` (`cl-1443`).
 ///
-/// When `quiescent` is `true` (between invokes), `Command::Release` drops both streamed and
-/// pinned model weights plus the idle `cozy-llama` TE sidecar, so all of `weight_resident_bytes`
-/// plus `idle_llm_sidecar_bytes` are reclaimable for incoming models (preventing permanent
-/// `waiting for a free GPU` stalls when a diffusion model leaves a 14+ GiB TE resident before a
-/// standalone LLM job arrives). Mid-invoke (`quiescent == false`), pinned weights stay excluded.
-fn compute_reported_reclaimable_vram_bytes(
+/// - When `quiescent == true` (between invokes), `Command::Release` drops both streamed and
+///   pinned model weights plus the idle `cozy-llama` TE sidecar, so all of `weight_resident_bytes`
+///   plus `idle_llm_sidecar_bytes` are reported as reclaimable and `varena_pinned_bytes` is `0`
+///   (keeping the two buckets strictly disjoint for `vram_shortfall_on_gpu` under `--vram-cap`).
+/// - Mid-invoke (`quiescent == false`, including Tier-2 yield/restore), `idle_llm_sidecar_bytes`
+///   is NEVER added because standalone borrowers cannot trigger `Command::Release` on an active
+///   permanent worker, and `pinned_bytes` remains excluded from reclaimable VRAM.
+#[cfg(any(test, feature = "cuda"))]
+fn compute_reported_reclaimable_and_pinned_vram(
     weight_resident_bytes: u64,
     pinned_bytes: u64,
     idle_llm_sidecar_bytes: u64,
     quiescent: bool,
-) -> u64 {
-    let varena_rec = if quiescent {
-        weight_resident_bytes
+) -> (u64, u64) {
+    if quiescent {
+        (weight_resident_bytes.saturating_add(idle_llm_sidecar_bytes), 0)
     } else {
-        weight_resident_bytes.saturating_sub(pinned_bytes)
-    };
-    varena_rec.saturating_add(idle_llm_sidecar_bytes)
+        (weight_resident_bytes.saturating_sub(pinned_bytes), pinned_bytes)
+    }
 }
 
 fn build_residency_report_frame(
@@ -10864,11 +10908,16 @@ fn build_residency_report_frame(
         let (weight_res, pin) = stats.map_or((0, 0), |st| {
             (st.weight_resident_bytes as u64, st.pinned_bytes as u64)
         });
-        let llm_idle = worker_state
-            .llm_client_for_gpu(primary_dev)
-            .idle_reclaimable_vram_bytes(|pid| varena::nvml_process_used_bytes(primary_dev, pid));
-        let rec = compute_reported_reclaimable_vram_bytes(weight_res, pin, llm_idle, quiescent);
-        (free, rec, pin)
+        let llm_idle = if quiescent {
+            worker_state
+                .llm_client_for_gpu(primary_dev)
+                .idle_reclaimable_vram_bytes(|pid| varena::nvml_process_used_bytes(primary_dev, pid))
+        } else {
+            0
+        };
+        let (rec, rep_pin) =
+            compute_reported_reclaimable_and_pinned_vram(weight_res, pin, llm_idle, quiescent);
+        (free, rec, rep_pin)
     };
     #[cfg(not(feature = "cuda"))]
     let (nvml_free_bytes, varena_reclaimable_bytes, varena_pinned_bytes) = {
@@ -19572,43 +19621,102 @@ const FakeKernelTable* kernel_table(void) {{ return &kTable; }}
     #[test]
     fn residency_report_includes_idle_llm_sidecar_and_quiescent_pinned_vram() {
         const GIB_U64: u64 = 1024 * 1024 * 1024;
-        // Reproduces the live UI-4 `ltx-2.5 -> qwen4/ask` deadlock (`cl-1443`):
-        // After LTX-2.5 finishes on a 32 GiB GPU, 15 GiB is free in NVML, 2 GiB is resident
-        // in varena (0.5 GiB pinned), and 14.6 GiB is held by an idle shared `cozy-llama` TE
-        // sidecar. When quiescent, NodeScheduler must see both the idle TE and quiescent pinned
-        // weights as reclaimable so a 22 GiB standalone `qwen4/ask` is admitted immediately.
+        let sock_file = tempfile::NamedTempFile::new().unwrap();
+        let sock_path = sock_file.path().to_path_buf();
         let cache = SharedLlmClientCache::new();
-        *cache.shared_daemon.lock().unwrap() = Some((PathBuf::from("/tmp/fake-llama.ipc"), 42_424));
+        *cache.shared_daemon.lock().unwrap() = Some((sock_path.clone(), 42_424));
+
+        // 1. Bare-metal NVML probe returns 14 GiB idle TE; quiescent report folds pinned weights
+        //    + idle TE into reclaimable and sets reported pinned = 0 (disjoint for `--vram-cap`).
         let llm_idle = cache.idle_reclaimable_vram_bytes(|pid| (pid == 42_424).then_some(14 * GIB_U64));
         assert_eq!(llm_idle, 14 * GIB_U64);
-
-        let rec_quiescent =
-            compute_reported_reclaimable_vram_bytes(2 * GIB_U64, 512 << 20, llm_idle, true);
-        assert_eq!(rec_quiescent, 16 * GIB_U64);
+        let (rec_quiescent, pin_quiescent) =
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, true);
+        assert_eq!((rec_quiescent, pin_quiescent), (16 * GIB_U64, 0));
         let avail_for_scheduler = (15 * GIB_U64 + rec_quiescent).min(32 * GIB_U64);
         assert!(
             avail_for_scheduler >= 22 * GIB_U64,
             "quiescent GPU with idle 14 GiB TE must report >= 22 GiB available to NodeScheduler (got {avail_for_scheduler})"
         );
 
-        // Mid-invoke (`quiescent == false`), pinned weights stay excluded from reclaimable VRAM.
-        let rec_active =
-            compute_reported_reclaimable_vram_bytes(2 * GIB_U64, 512 << 20, llm_idle, false);
-        assert_eq!(rec_active, (2 * GIB_U64 - (512 << 20)) + 14 * GIB_U64);
+        // 2. Mid-invoke (`quiescent == false`): MUST exclude `idle_llm_sidecar_bytes` and keep
+        //    pinned bytes separate so Tier-2 borrowing and Tier-1 co-residency never overcount.
+        let (rec_active, pin_active) =
+            compute_reported_reclaimable_and_pinned_vram(2 * GIB_U64, 512 << 20, llm_idle, false);
+        assert_eq!((rec_active, pin_active), (2 * GIB_U64 - (512 << 20), 512 << 20));
 
-        // While a TE RPC is actively in flight, the sidecar must report 0 reclaimable bytes.
+        // 3. Docker PID namespace: NVML `probe(pid)` returns `Some(0)` while authoritative RPC
+        //    snapshot reports 14.6 GiB loaded in the live shared daemon.
+        let docker_te_bytes = 14 * GIB_U64 + (600 << 20);
+        cache.record_memory_snapshot(Some(crate::llm_client::LlmMemorySnapshot {
+            vram_live_bytes: Some(docker_te_bytes),
+            resident_vram_bytes: Some(docker_te_bytes),
+            ..Default::default()
+        }));
+        assert_eq!(
+            cache.idle_reclaimable_vram_bytes(|_| Some(0)),
+            docker_te_bytes,
+            "Docker PID-namespace Some(0) from NVML must fall back to authoritative RPC bytes"
+        );
+        // Bare-metal NVML showing weights + 600 MiB warm context only reports RPC weight bytes.
+        assert_eq!(
+            cache.idle_reclaimable_vram_bytes(|_| Some(docker_te_bytes + (600 << 20))),
+            docker_te_bytes
+        );
+
+        // 4. Warm CUDA context residual (`<= 1.5 GiB`) without loaded weights reports 0.
+        cache.record_memory_snapshot(None);
+        cache.loaded_vram_bytes.store(0, Ordering::Release);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(512 << 20)), 0);
+
+        // 5. While `in_flight > 0` or `preserve_matching_te == true`, report 0 reclaimable bytes.
+        cache.loaded_vram_bytes.store(14 * GIB_U64, Ordering::Release);
         cache.in_flight.store(1, Ordering::Release);
         assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 0);
         cache.in_flight.store(0, Ordering::Release);
+        {
+            let _guard = cache.preserve_matching_te_guard(true);
+            assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 0);
+        }
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(14 * GIB_U64)), 14 * GIB_U64);
 
-        // After synchronous unload confirms 0 VRAM (and NVML shows <= 1.5 GiB context residual),
-        // sidecar reclaimable bytes drop back to 0.
+        // 6. Missing Unix socket for detached shared daemon returns 0 when NVML returns None/Some(0).
+        drop(sock_file);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(0)), 0);
+        assert_eq!(cache.idle_reclaimable_vram_bytes(|_| None), 0);
+
+        // 7. After synchronous unload confirms 0 VRAM (and NVML <= 1.5 GiB context), report 0.
         cache.record_memory_snapshot(Some(crate::llm_client::LlmMemorySnapshot {
             vram_live_bytes: Some(0),
             resident_vram_bytes: Some(0),
             ..Default::default()
         }));
         assert_eq!(cache.idle_reclaimable_vram_bytes(|_| Some(512 << 20)), 0);
+    }
+
+    #[test]
+    fn on_release_llm_cleanup_plan_respects_gpu_residency_and_non_te_siblings() {
+        let te_a = vec!["te-gemma4".to_owned()];
+        // No GPU constructions remain (even if HostRam/Cold siblings remain in `constructions`).
+        assert_eq!(
+            plan_on_release_llm_cleanup(false, &te_a, &[]),
+            OnReleaseLlmAction::FullUnloadAll
+        );
+        // Remaining GPU construction uses no TE (e.g. `ltx-2.5` released while `birefnet` stays on GPU).
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &[]),
+            OnReleaseLlmAction::FullUnloadAll
+        );
+        // Remaining GPU construction uses a different TE (while HostRam sibling sharing `te-gemma4` is ignored).
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &["te-qwen3".to_owned()]),
+            OnReleaseLlmAction::UnloadUnshared(vec!["te-gemma4".to_owned()])
+        );
+        // Remaining GPU construction shares the exact same TE -> keep it warm.
+        assert_eq!(
+            plan_on_release_llm_cleanup(true, &te_a, &["te-gemma4".to_owned()]),
+            OnReleaseLlmAction::None
+        );
     }
 
     #[cfg(not(any(feature = "cuda", feature = "metal")))]

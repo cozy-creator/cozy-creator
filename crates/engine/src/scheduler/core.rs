@@ -727,7 +727,13 @@ impl Core {
         for (rank, gpu) in gang_gpus.iter().enumerate() {
             let r = self.gpus.get_mut(gpu).expect("valid gpu");
             match mode {
-                DispatchMode::Exclusive => (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: spec.id, gang_gpus: gang_gpus.clone(), phase: StagePhase::Encode }, rem, None),
+                DispatchMode::Exclusive => {
+                    // Clear prior quiescent `reclaimable` bytes (which may include idle TE sidecar
+                    // and quiescent pinned weights) so Tier-1 co-residency never relies on stale
+                    // between-invoke reclaimability while this job is active (`cl-1443`).
+                    r.reclaimable = 0;
+                    (r.state, r.remaining_ms, r.last_step_ms) = (GpuState::Busy { job_id: spec.id, gang_gpus: gang_gpus.clone(), phase: StagePhase::Encode }, rem, None);
+                }
                 DispatchMode::Borrowed { victim_job_id } => r.state = GpuState::Suspended { victim_job_id, lending_gpu: gpu.clone(), borrower_job_id: Some(spec.id) },
                 DispatchMode::Tier1Coresident => { self.coresident_by_gpu.insert(gpu.clone(), spec.id); }
             }
@@ -1258,5 +1264,30 @@ mod tests {
         let _ = c3.apply(Tick(15), Event::WorkerExited { gpu: gpu(1), worker_incarnation: 1, reason: "wedged in init".into() });
         let reg_b1 = c3.apply(Tick(16), Event::WorkerRegistered { gpu: gpu(1), worker_incarnation: 2, step_yield: true, nccl_version: 23203, can_serve_concurrent_borrower: false });
         assert!(reg_b1.iter().any(|x| matches!(x, Command::MintNcclUniqueId { gpu: g, worker_incarnation: 2, gang_gpus, .. } if *g == gpu(1) && *gang_gpus == vec![gpu(1), gpu(2)])));
+    }
+
+    #[test]
+    fn exclusive_dispatch_clears_stale_quiescent_reclaimable_for_tier1() {
+        let mut c = boot(1, PairwiseTopology::SingleGpu, 80, 128);
+        // Prior quiescent report had 12 GiB free + 16 GiB idle TE/pinned reclaimable (sum 28 GiB >= 24 GiB).
+        let _ = c.apply(Tick(5), Event::ResidencyReport {
+            gpu: gpu(0),
+            worker_incarnation: 1,
+            residency: GpuResidency {
+                gpu: gpu(0),
+                local_ordinal: 0,
+                worker_incarnation: 1,
+                nvml_free_bytes: 12 * GIB,
+                varena_reclaimable_bytes: 16 * GIB,
+                ..Default::default()
+            },
+        });
+        // Exclusive dispatch must clear stale quiescent `reclaimable` so Tier-1 co-residency
+        // does not assume the idle TE is reclaimable while Job 1 is actively running.
+        let disp = c.apply(Tick(10), Event::SubmitJob(job(1, JobPriority::Normal, "ltx", vec![1])));
+        assert_eq!(dispatched(&disp), vec![JobId(1)]);
+        let ov = &c.gpu_status_overlays()[&gpu(0)];
+        assert_eq!(ov.varena_reclaimable_bytes, 0);
+        assert!(!ov.tier1_capable, "stale quiescent reclaimable must not enable Tier-1 co-residency");
     }
 }
